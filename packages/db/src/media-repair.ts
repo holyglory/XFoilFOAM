@@ -24,6 +24,60 @@ import { resultMediaRepairs } from "./schema";
 import { refreshFullUransRequestsForVerifyQueueInTransaction } from "./urans-ladder";
 
 export const MAX_RESULT_MEDIA_REPAIR_ATTEMPTS = 3;
+
+/** Reopen one bounded presentation attempt when a registered worker supplies
+ * new original video for an archive the older renderer could not resolve. */
+export async function requeueRestoredProgressiveMediaRepair(
+  db: DB, resultId: string, attemptId: string, pointSignature: string,
+): Promise<boolean> {
+  const rows = await db.execute(sql`
+    WITH ready AS (
+      SELECT repair.id FROM result_media_repairs repair
+      JOIN result_attempts raw ON raw.id=repair.result_attempt_id AND raw.result_id=repair.result_id
+      JOIN results cell ON cell.id=raw.result_id AND cell.airfoil_id=raw.airfoil_id
+        AND cell.simulation_preset_revision_id=raw.simulation_preset_revision_id
+      JOIN result_classifications quality ON quality.result_attempt_id=raw.id
+      JOIN sim_jobs job ON job.id=raw.sim_job_id AND job.engine_job_id=raw.engine_job_id
+      JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=job.id AND stop.engine_job_id=job.engine_job_id
+      JOIN progressive_remote_evidence_receipts received ON received.sim_job_id=job.id AND received.result_attempt_id=raw.id
+        AND received.point_content_signature=${pointSignature} AND NOT received.storage_only
+      JOIN solver_evidence_archives archive ON archive.result_attempt_id=raw.id AND archive.result_id=cell.id AND archive.state='current'
+      JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id AND blob.backend='gcs' AND blob."verifiedAt" IS NOT NULL
+      JOIN solver_evidence_artifacts bundle ON bundle.id=archive.source_artifact_id AND bundle.result_attempt_id=raw.id
+      JOIN solver_evidence_artifact_members member ON member.archive_id=archive.id AND member.member_path='evidence_manifest.json'
+      JOIN solver_evidence_artifacts manifest ON manifest.id=member.artifact_id AND manifest.kind='manifest'
+        AND manifest.result_id=cell.id AND manifest.result_attempt_id=raw.id AND manifest.byte_size>0
+        AND bundle.metadata->>'manifestSha256'=manifest.sha256 AND bundle.metadata->>'manifestByteSize'=manifest.byte_size::text
+        AND coalesce(bundle.metadata->>'evidenceBase','')<>''
+      WHERE repair.result_id=${resultId}::uuid AND repair.result_attempt_id=${attemptId}::uuid
+        AND repair.state='blocked' AND repair.claim_token IS NULL AND repair.claim_expires_at IS NULL
+        AND repair.attempt_count=repair.max_attempts
+        AND repair.last_error='media-repair result '||cell.id::text||' has no usable stored evidence manifest'
+        AND repair.evidence_signature=concat_ws(':',raw.engine_job_id,raw.engine_case_slug,manifest.sha256)
+        AND raw.status='done' AND raw.source='solved' AND raw.valid_for_polar AND raw.converged
+        AND raw.regime='urans' AND raw.unsteady AND raw.evidence_payload->>'fidelity'='urans_full'
+        AND (quality.state='accepted' OR (quality.state='rejected' AND quality.reasons=ARRAY['missing-urans-video']::text[]))
+        AND job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL AND job.ingest_lease_token IS NULL
+        AND stop.proof->>'ownership_basis'='recorded_execution_namespace'
+        AND (cell.sim_job_id IS NULL OR cell.sim_job_id=job.id)
+        AND (cell.current_result_attempt_id IS NULL OR cell.current_result_attempt_id=raw.id)
+        AND NOT EXISTS (SELECT FROM result_attempts newer WHERE newer.result_id=cell.id AND
+          (newer."createdAt",newer.id)>(raw."createdAt",raw.id))
+        AND NOT EXISTS (SELECT FROM result_review_verdicts review WHERE review.result_id=cell.id
+          AND review."revokedAt" IS NULL AND review.verdict IN ('exclude','defer'))
+        AND EXISTS (SELECT FROM result_media video WHERE video.result_id=cell.id AND video.result_attempt_id=raw.id
+          AND video.kind='video' AND video.evidence_sha256=manifest.sha256 AND video.sha256 ~ '^[0-9a-f]{64}$'
+          AND video.byte_size>0 AND video."createdAt">repair."updatedAt")
+      FOR UPDATE OF repair SKIP LOCKED
+    )
+    UPDATE result_media_repairs repair SET state='pending',attempt_count=repair.max_attempts-1,
+      last_error=NULL,completed_at=NULL,downstream_finalized_at=NULL,
+      next_attempt_at=clock_timestamp(),"updatedAt"=clock_timestamp()
+    FROM ready WHERE repair.id=ready.id RETURNING repair.id
+  `);
+  return rows.length === 1;
+}
+
 export const RESULT_MEDIA_REPAIR_LEASE_MS = 10 * 60_000;
 export const RESULT_MEDIA_REPAIR_BACKOFF_MS = [30_000, 2 * 60_000] as const;
 export const RESULT_MEDIA_LOCAL_BYTES_UNAVAILABLE_MARKER =

@@ -87,7 +87,7 @@ async function verifyLegacyFailedAttemptAck(db: DB, executionId: string) {
   expect(await db.execute(sql`SELECT sim_job_id FROM progressive_remote_diagnostic_receipts WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
 }
 
-async function retainStoppedArchive(db: DB, delivery: ProgressiveRemoteEvidenceDelivery, resultAttemptId: string) {
+async function retainStoppedArchive(db: DB, delivery: ProgressiveRemoteEvidenceDelivery, resultAttemptId: string, evidenceBase?: string) {
   const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, resultAttemptId));
   const [solver] = await db.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${delivery.solverId}::uuid`);
   const [promised] = await db.execute(sql`SELECT id FROM sync_sweep_promise_points
@@ -115,7 +115,8 @@ async function retainStoppedArchive(db: DB, delivery: ProgressiveRemoteEvidenceD
   const [bundle] = await db.insert(solverEvidenceArtifacts).values({
     ...owner, kind: "engine_bundle", storageKey: identity.objectKey, mimeType: "application/zstd",
     sha256: identity.storedSha256, byteSize: identity.storedByteSize,
-    metadata: { remoteEvidenceUploadId: uploadId, storageBackend: "gcs", ...identity },
+    metadata: { remoteEvidenceUploadId: uploadId, storageBackend: "gcs", ...identity,
+      ...(evidenceBase ? { evidenceBase } : {}) },
   }).returning();
   const [manifest] = await db.insert(solverEvidenceArtifacts).values({
     ...owner, kind: "manifest", storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json",
@@ -850,7 +851,7 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
         const receipt = response.json().progressiveEvidenceReceipts[0];
         expect(receipt.storageOnly).toBe(false);
         ids.push(String(receipt.resultAttemptId));
-        await retainStoppedArchive(connection, delivery, String(receipt.resultAttemptId));
+        await retainStoppedArchive(connection, delivery, String(receipt.resultAttemptId), fullUrans ? "isolated-case" : undefined);
       }
     });
     const [raw] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, ids[0]));
@@ -893,6 +894,7 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
       fence: mixed ? "cancel_marker" : "terminal_result", ownership_basis: "recorded_execution_namespace" };
     await storeProgressiveRemoteReport(connection, { executionId, solverId: envelope.solverId, promiseId: envelope.promiseId, report: final });
     await applyProgressiveRemoteProgress(connection, executionId);
+    if (fullUrans) await verifyRestoredOriginalMediaRetry(connection, executionId, ids[0]);
     if (incomplete) {
       await verifyOriginalStoppedOwnerPublication(connection, envelope, ids, String(job.slug), mode !== "nonsteady-rans");
       await verifyIncompleteStoppedPublication(connection, envelope, ids);
@@ -1155,6 +1157,46 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
       const { verifyCurrentPreciseEvidenceReuse } = await import("./progressive-current-evidence-reuse-fixture");
       await verifyCurrentPreciseEvidenceReuse(connection, envelope, raw.id);
     }
+  });
+}
+
+async function verifyRestoredOriginalMediaRetry(db: DB, executionId: string, attemptId: string) {
+  const { requeueRestoredProgressiveMediaRepair } = await import("../src/media-repair");
+  await withRollbackFixture(db, "Restore stopped registered media recovery fixture", async tx => {
+    const [source] = await tx.execute(sql`SELECT raw.result_id,raw.engine_case_slug,manifest.sha256,receipt.point_content_signature
+      FROM result_attempts raw JOIN progressive_remote_evidence_receipts receipt ON receipt.result_attempt_id=raw.id AND NOT receipt.storage_only
+      JOIN solver_evidence_artifacts manifest ON manifest.result_attempt_id=raw.id AND manifest.kind='manifest'
+      WHERE raw.id=${attemptId}::uuid AND raw.sim_job_id=${executionId}::uuid`);
+    const cell = String(source.result_id), signature = String(source.point_content_signature);
+    const signal = await tx.execute(sql`SELECT raw.cl,raw.cd,raw.cm,raw.valid_for_polar,cell.current_result_attempt_id
+      FROM result_attempts raw JOIN results cell ON cell.id=raw.result_id WHERE raw.id=${attemptId}::uuid`);
+    const reason = `media-repair result ${cell} has no usable stored evidence manifest`;
+    await tx.execute(sql`UPDATE sim_jobs SET status='done',"ingestedAt"=clock_timestamp(),ingest_lease_token=NULL,ingest_lease_expires_at=NULL
+      WHERE id=${executionId}::uuid`);
+    await tx.execute(sql`UPDATE results SET sim_job_id=NULL WHERE id=${cell}::uuid`);
+    const [repair] = await tx.execute(sql`INSERT INTO result_media_repairs(result_id,result_attempt_id,state,evidence_signature,background_owner,
+      attempt_count,max_attempts,last_error,"updatedAt") VALUES(${cell}::uuid,${attemptId}::uuid,'blocked',
+      concat_ws(':',${executionId}::text,${String(source.engine_case_slug)}::text,${String(source.sha256)}::text),true,3,3,${reason},clock_timestamp())
+      ON CONFLICT(result_id) DO UPDATE SET result_attempt_id=excluded.result_attempt_id,state=excluded.state,evidence_signature=excluded.evidence_signature,
+        attempt_count=3,max_attempts=3,last_error=excluded.last_error,claim_token=NULL,claim_expires_at=NULL,"updatedAt"=excluded."updatedAt" RETURNING id`);
+    const requeue = (target: DB, sig = signature) => requeueRestoredProgressiveMediaRepair(target, cell, attemptId, sig);
+    expect(await requeue(tx)).toBe(false);
+    await tx.execute(sql`INSERT INTO result_media(result_id,result_attempt_id,kind,field,role,storage_key,mime_type,
+      evidence_sha256,sha256,byte_size,"createdAt") VALUES(${cell}::uuid,${attemptId}::uuid,'video','pressure','instantaneous',
+      'isolated/restored-pressure.mp4','video/mp4',${String(source.sha256)},${"e".repeat(64)},300,clock_timestamp())`);
+    expect(await requeue(tx,"0".repeat(64))).toBe(false);
+    await withRollbackFixture(tx,"Refuse unrelated repair failures",async nested => {
+      await nested.execute(sql`UPDATE result_media_repairs SET last_error='renderer returned incomplete frames' WHERE id=${repair.id}::uuid`);
+      expect(await requeue(nested)).toBe(false);
+    });
+    expect(await requeue(tx)).toBe(true);
+    expect(await requeue(tx)).toBe(false);
+    expect(await tx.execute(sql`SELECT state,attempt_count,max_attempts FROM result_media_repairs WHERE id=${repair.id}::uuid`))
+      .toEqual([{state:"pending",attempt_count:2,max_attempts:3}]);
+    await tx.execute(sql`UPDATE result_media_repairs SET state='blocked',attempt_count=3,last_error=${reason},"updatedAt"=clock_timestamp() WHERE id=${repair.id}::uuid`);
+    expect(await requeue(tx)).toBe(false);
+    expect(await tx.execute(sql`SELECT raw.cl,raw.cd,raw.cm,raw.valid_for_polar,cell.current_result_attempt_id
+      FROM result_attempts raw JOIN results cell ON cell.id=raw.result_id WHERE raw.id=${attemptId}::uuid`)).toEqual(signal);
   });
 }
 

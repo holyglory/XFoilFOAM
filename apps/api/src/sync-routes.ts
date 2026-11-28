@@ -44,6 +44,7 @@ import {
   resultClassifications,
   resultFieldExtents,
   resultMedia,
+  requeueRestoredProgressiveMediaRepair,
   schedulingProfiles,
   results,
   simulationPresetAirfoilTargets,
@@ -5610,6 +5611,11 @@ export async function importPolarPush(
             );
           }
         }
+      }
+      if (progressivePoint?.receipt && !progressivePoint.receipt.storageOnly &&
+          preparedMedia.some(({ item }) => item.kind === "video")) {
+        await requeueRestoredProgressiveMediaRepair(tx, existing.id, attempt.id,
+          progressivePoint.delivery.progressiveEvidence.pointContentSignature);
       }
       if (point.forceHistory) {
         const association = {
