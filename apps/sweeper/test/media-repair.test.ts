@@ -64,6 +64,7 @@ import {
 import { ensureSimulationPresetRevision } from "@aerodb/db/simulation-setup";
 import { createVerifiedRestartArchiveFixture, VERIFIED_RESTART_ARCHIVE_MEMBERS } from "@aerodb/db/test-fixtures";
 import { withRepairedPreciseMediaFixture } from "../../../packages/db/test/progressive-publication-recovery-fixture";
+import { FIRST_COMPLETION_RETRY_ADMITTED } from "../../../packages/db/src/progressive-completion-retry";
 import {
   ALL_IMAGE_FIELDS,
   type EngineClient,
@@ -901,7 +902,7 @@ afterAll(async () => {
 });
 
 describe("durable result media repair", () => {
-  it.each(["direct", "needs_urans", "hard_solver"] as const)("publishes exact repaired pending precise results and completes gaps without rewriting failed history (%s)", async (recoveryReason) => {
+  it.each(["direct", "needs_urans", "hard_solver", "completion_retry"] as const)("publishes exact repaired pending precise results and closes only gaps or unclaimed completion retries without rewriting failed history (%s)", async (recoveryReason) => {
     const firstAirfoil = await createAirfoil(`precise-media-first-${recoveryReason}`);
     const secondAirfoil = await createAirfoil(`precise-media-second-${recoveryReason}`);
     let sharedCampaign: { id: string; planRevisionId: string } | undefined;
@@ -999,6 +1000,15 @@ describe("durable result media repair", () => {
           FROM progressive_cfd_recovery_plans plan JOIN progressive_cfd_recovery_claims claim ON claim.recovery_plan_id=plan.id
           WHERE plan.unit_id IN (${querySql.join(scope.units.map((entry) => querySql`${entry.id}::uuid`), querySql`, `)}) ORDER BY plan.id,claim.attempt_token`);
         const recoveryBefore = await recoveryChain();
+        const signedBefore = await connection.execute(querySql`SELECT to_jsonb(dispatch) AS dispatch,to_jsonb(job) AS job
+          FROM progressive_remote_dispatches dispatch JOIN sim_jobs job ON job.id=dispatch.sim_job_id
+          WHERE job.campaign_id=${scope.campaignId}::uuid ORDER BY job.id`);
+        if (recoveryReason === "completion_retry") {
+          expect(await connection.execute(querySql`SELECT state,error FROM progressive_cfd_units
+            WHERE id IN (${querySql.join(scope.units.map(u => querySql`${u.id}::uuid`), querySql`, `)})`))
+            .toEqual(scope.units.map(() => ({ state: "pending", error: FIRST_COMPLETION_RETRY_ADMITTED })));
+          expect(signedBefore).toHaveLength(2);
+        }
         for (const fixture of [fixtures[0], fixtures[2], fixtures[1]]) {
           const claim = await claimNextResultMediaRepair(connection, {
             resultId: fixture.resultId,
@@ -1106,6 +1116,12 @@ describe("durable result media repair", () => {
           "missing-stop",
           "wrong-media",
           "invalid-cfd",
+          "later-finished-attempt",
+          "foreign-owner",
+          "stale-selection",
+          "wrong-source",
+          ...(recoveryReason === "completion_retry" ? ["no-typed-retry", "spent-retry", "budget-exhausted",
+            "active-promise", "revoked-sender", "unsigned-source", "foreign-source-receipt", "withdrawn-dispatch", "changed-signed-request"] : []),
         ]) {
           const restore = new Error(`Restore post-media refusal ${scenario}`);
           await connection
@@ -1139,9 +1155,62 @@ describe("durable result media repair", () => {
                   .update(results)
                   .set({ status: "done" })
                   .where(eq(results.id, candidate.resultId));
-              } else if (scenario === "newer-attempt") {
+              } else if (scenario === "newer-attempt" || scenario === "later-finished-attempt") {
                 await target.execute(querySql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,started_at,outcome)
-                  VALUES (gen_random_uuid(),${unit.id}::uuid,'newer owner',clock_timestamp()+interval '1 hour',clock_timestamp(),'running')`);
+                  VALUES (gen_random_uuid(),${unit.id}::uuid,'newer owner',clock_timestamp()+interval '1 hour',clock_timestamp(),
+                    ${scenario === "newer-attempt" ? "running" : "failed"})`);
+              } else if (scenario === "foreign-owner") {
+                const generationId = randomUUID(), workId = randomUUID();
+                await target.execute(querySql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,stage,status)
+                  SELECT ${generationId}::uuid,epoch_id,campaign_id,plan_revision_id,${generationId},scope_signature,3,'active'
+                  FROM progressive_generations WHERE id=${scope.generationId}::uuid`);
+                await target.execute(querySql`INSERT INTO progressive_generation_targets(generation_id,target_id,revision_id,angles,recipes)
+                  SELECT ${generationId}::uuid,target_id,revision_id,angles,recipes FROM progressive_generation_targets
+                  WHERE generation_id=${scope.generationId}::uuid AND target_id=(SELECT target_id FROM progressive_work WHERE id=${unit.workId}::uuid)`);
+                await target.execute(querySql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+                  SELECT ${workId}::uuid,${generationId}::uuid,target_id,3,'pending' FROM progressive_work WHERE id=${unit.workId}::uuid`);
+                await target.execute(querySql`INSERT INTO progressive_cfd_units(work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,
+                  active_budget_seconds,state,lease_token,lease_owner,lease_until)
+                  SELECT ${workId}::uuid,aoa_deg,0,'precise',recipe,reason,policy_version,active_budget_seconds,'leased',gen_random_uuid(),
+                    'foreign cell owner',clock_timestamp()+interval '1 hour' FROM progressive_cfd_units WHERE id=${unit.id}::uuid`);
+              } else if (scenario === "stale-selection") {
+                const [old] = await target.select().from(resultAttempts).where(eq(resultAttempts.id, candidate.resultAttemptId));
+                const otherId = randomUUID();
+                await target.insert(resultAttempts).values({ ...old, id: otherId, engineJobId: randomUUID(),
+                  createdAt: new Date(old.createdAt.getTime() - 60_000) });
+                await target.update(results).set({ currentResultAttemptId: otherId }).where(eq(results.id, candidate.resultId));
+              } else if (scenario === "wrong-source") {
+                expect(await publishRepairedResultAttempt({ db: target, repairId: repair.id, resultId: candidate.resultId,
+                  resultAttemptId: fixtures[1].resultAttemptId, evidenceSignature: repair.evidenceSignature })).toBe("waiting");
+                throw restore;
+              } else if (scenario === "no-typed-retry") {
+                await target.execute(querySql`UPDATE progressive_cfd_units SET error='precise evidence remains unresolved' WHERE id=${unit.id}::uuid`);
+              } else if (scenario === "spent-retry") {
+                await target.execute(querySql`UPDATE progressive_cfd_units SET attempts=2 WHERE id=${unit.id}::uuid`);
+              } else if (scenario === "budget-exhausted") {
+                await target.execute(querySql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${unit.id}::uuid`);
+              } else if (scenario === "active-promise") {
+                await target.execute(querySql`UPDATE sync_sweep_promises SET status='active',"expiresAt"=clock_timestamp()+interval '1 hour'
+                  WHERE id=(SELECT promise_id FROM progressive_remote_dispatches WHERE sim_job_id=${jobs[0]}::uuid)`);
+              } else if (scenario === "revoked-sender") {
+                await target.execute(querySql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()
+                  WHERE id=(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=${jobs[0]}::uuid)`);
+              } else if (scenario === "unsigned-source" || scenario === "foreign-source-receipt") {
+                await target.execute(querySql`CREATE TEMP TABLE progressive_remote_evidence_receipts
+                  (LIKE public.progressive_remote_evidence_receipts INCLUDING DEFAULTS) ON COMMIT DROP`);
+                if (scenario === "foreign-source-receipt") {
+                  await target.execute(querySql`INSERT INTO progressive_remote_evidence_receipts SELECT * FROM public.progressive_remote_evidence_receipts`);
+                  await target.execute(querySql`UPDATE progressive_remote_evidence_receipts SET point_content_signature=${"0".repeat(64)}
+                    WHERE result_attempt_id=${candidate.resultAttemptId}::uuid`);
+                }
+              } else if (scenario === "changed-signed-request") {
+                await target.execute(querySql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
+                  '{engineRequest,solver,flow_solver_family}','"simpleFoam"'::jsonb) WHERE id=${jobs[0]}::uuid`);
+              } else if (scenario === "withdrawn-dispatch") {
+                await target.execute(querySql`CREATE TEMP TABLE progressive_remote_dispatches
+                  (LIKE public.progressive_remote_dispatches INCLUDING DEFAULTS) ON COMMIT DROP`);
+                await target.execute(querySql`UPDATE sim_jobs SET request_payload=request_payload-'remoteProgressiveExecution'
+                  WHERE id=${jobs[0]}::uuid`);
               } else if (scenario === "old-plan") {
                 const planId = randomUUID();
                 await target.execute(querySql`INSERT INTO sim_campaign_plan_revisions(id,campaign_id,revision_number,kind,plan,summary)
@@ -1447,6 +1516,14 @@ describe("durable result media repair", () => {
         expect(await history()).toEqual(historyBefore);
         expect(await budget()).toEqual(budgetBefore);
         expect(await recoveryChain()).toEqual(recoveryBefore);
+        expect(await connection.execute(querySql`SELECT to_jsonb(dispatch) AS dispatch,to_jsonb(job) AS job
+          FROM progressive_remote_dispatches dispatch JOIN sim_jobs job ON job.id=dispatch.sim_job_id
+          WHERE job.campaign_id=${scope.campaignId}::uuid ORDER BY job.id`)).toEqual(signedBefore);
+        if (recoveryReason === "completion_retry") {
+          expect(budgetBefore.every(row => (row.recipe as { selection: { solver: string } }).selection.solver === "simpleFoam")).toBe(true);
+          expect((await connection.select().from(results).where(inArray(results.id, fixtures.map(f => f.resultId))))
+            .every(cell => cell.regime === "urans" && cell.fidelity === "urans_full" && cell.methodKey === "openfoam.urans")).toBe(true);
+        }
         expect(
           await connection
             .select()
@@ -1478,7 +1555,8 @@ describe("durable result media repair", () => {
           ),
         ).toBe(true);
       },
-      { recoveryReason: recoveryReason === "direct" ? undefined : recoveryReason, campaign: sharedCampaign },
+      { recoveryReason: recoveryReason === "needs_urans" || recoveryReason === "hard_solver" ? recoveryReason : undefined,
+        completionRetry: recoveryReason === "completion_retry", campaign: sharedCampaign },
     );
   }, 30_000);
 

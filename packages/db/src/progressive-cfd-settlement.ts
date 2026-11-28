@@ -9,6 +9,8 @@ import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { progressiveUnsteadyRecipe } from "./progressive-cfd-numerical-recovery";
+import { unclaimedPreciseCompletionRetrySql } from "./progressive-completion-retry";
+import { assertProgressiveRemoteEvidenceAttempt } from "./progressive-remote-evidence-receipts";
 import { SOURCE_GEOMETRY_POLICY_VERSION } from "./progressive-evidence-geometry";
 import {
   progressiveCfdNeverStartedAttemptCountSql,
@@ -59,6 +61,8 @@ export async function withRepairedProgressiveCfdEvidence(
       const connection = transaction as unknown as DB;
       const [source] = await connection.execute(sql`
         SELECT job.id, job.request_payload->'progressive' AS progressive,
+          EXISTS (SELECT FROM progressive_remote_evidence_receipts receipt
+            WHERE receipt.sim_job_id = raw.sim_job_id AND receipt.result_attempt_id = raw.id) AS remote_source,
           evidence.attempt_token AS progressive_attempt_token,
           generation.epoch_id, generation.campaign_id
         FROM result_attempts raw
@@ -119,6 +123,7 @@ export async function withRepairedProgressiveCfdEvidence(
           work.stage, work.state AS work_state, ${effectiveProgressiveStageSql()} AS effective_stage,
           unit.id AS unit_id, unit.aoa_deg, unit.state AS unit_state, unit.recipe, unit.lease_token,
           unit.lease_owner, unit.lease_until, attempt.token, attempt.outcome,
+          ${unclaimedPreciseCompletionRetrySql()} AS unclaimed_completion_retry,
           attempt.sim_job_id, attempt.execution_recipe_id,
           recipe.source_revision_id, recipe.execution_revision_id, recipe.recipe AS execution_recipe,
           generation_scope.revision_id AS scope_revision_id,
@@ -139,6 +144,19 @@ export async function withRepairedProgressiveCfdEvidence(
             JOIN progressive_work live_work ON live_work.id = live_unit.work_id
             WHERE live_work.generation_id = generation.id AND live_work.target_id = work.target_id
               AND live_unit.aoa_deg = unit.aoa_deg AND live.outcome = 'running') AS unowned,
+          NOT EXISTS (SELECT FROM progressive_cfd_units owned
+            JOIN progressive_work owned_work ON owned_work.id = owned.work_id
+            WHERE owned_work.target_id = work.target_id AND owned.aoa_deg = unit.aoa_deg
+              AND (owned.lease_token IS NOT NULL OR owned.lease_owner IS NOT NULL OR owned.lease_until IS NOT NULL))
+          AND NOT EXISTS (SELECT FROM sync_sweep_promise_points point
+            JOIN sync_sweep_promises promise ON promise.id = point.promise_id
+            WHERE point.airfoil_id = raw.airfoil_id
+              AND point.simulation_preset_revision_id = raw.simulation_preset_revision_id
+              AND point.aoa_deg = raw.aoa_deg AND point.status = 'active'
+              AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp())
+          AND NOT EXISTS (SELECT FROM progressive_remote_dispatches dispatch
+            JOIN sync_sweep_promises promise ON promise.id = dispatch.promise_id
+            WHERE dispatch.sim_job_id = attempt.sim_job_id AND promise.status = 'active') AS unreserved,
           EXISTS (SELECT 1 FROM solver_evidence_archives archive
             WHERE archive.result_id = raw.result_id AND archive.result_attempt_id = raw.id
               AND archive.state = 'current') AS archived,
@@ -178,6 +196,7 @@ export async function withRepairedProgressiveCfdEvidence(
         !scope.latest ||
         !scope.latest_raw ||
         !scope.unowned ||
+        !scope.unreserved ||
         !scope.archived ||
         !scope.exact_cell ||
         !scope.review_allowed ||
@@ -192,7 +211,7 @@ export async function withRepairedProgressiveCfdEvidence(
         scope.lease_owner != null ||
         scope.lease_until != null ||
         (!replay &&
-          (scope.unit_state !== "gap" ||
+          ((scope.unit_state !== "gap" && scope.unclaimed_completion_retry !== true) ||
             !["pending", "gap"].includes(String(scope.work_state)) ||
             scope.generation_status !== "active" ||
             scope.effective_stage !== 3 ||
@@ -372,6 +391,51 @@ export async function withRepairedProgressiveCfdEvidence(
       );
       if ((stop.proof as EngineExecutionStopProof).job_id !== job.engine_job_id)
         return "waiting";
+      if ((stop.proof as EngineExecutionStopProof).ownership_basis === "never_started_cancellation_fence")
+        return "waiting";
+      // A remote original remains authoritative through its registered signed
+      // point receipt, including historical FULL URANS dispatched from an older
+      // steady recipe. Never rewrite that recipe or infer a new steady solve.
+      const [remote] = await connection.execute(sql`
+        SELECT dispatch.solver_id, dispatch.promise_id, dispatch.envelope, receipt.remote_result_id,
+          receipt.remote_result_attempt_id, receipt.sequence, receipt.point_content_signature,
+          report.content_signature, sender.revoked_at, promise.status AS promise_status,
+          promise.registered_solver_id AS promise_solver_id
+        FROM progressive_remote_dispatches dispatch
+        JOIN registered_remote_solvers sender ON sender.id = dispatch.solver_id
+        JOIN sync_sweep_promises promise ON promise.id = dispatch.promise_id
+        LEFT JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id = dispatch.sim_job_id
+          AND receipt.result_attempt_id = ${input.resultAttemptId}::uuid AND NOT receipt.storage_only
+        LEFT JOIN progressive_remote_reports report ON report.sim_job_id = receipt.sim_job_id AND report.sequence = receipt.sequence
+        WHERE dispatch.sim_job_id = ${job.id}::uuid
+        FOR SHARE OF dispatch, sender, promise
+      `);
+      if (remote || source.remote_source || (job.request_payload as { remoteProgressiveExecution?: unknown }).remoteProgressiveExecution) {
+        if (!remote?.remote_result_attempt_id || !remote.content_signature || remote.revoked_at != null ||
+            remote.promise_status === "active" || remote.promise_solver_id !== remote.solver_id) return "waiting";
+        const envelope = remote.envelope as { scope: unknown; request: { solver?: {
+          flow_solver_family?: string; force_transient?: boolean; urans_fidelity?: string;
+        } } };
+        const request = job.request_payload as { progressive: unknown; engineRequest: unknown };
+        if (canonicalAnalysisJson(request.progressive) !== canonicalAnalysisJson(envelope.scope) ||
+            canonicalAnalysisJson(request.engineRequest) !== canonicalAnalysisJson(envelope.request)) return "waiting";
+        const actual = envelope.request.solver;
+        if (actual?.force_transient !== true || actual.urans_fidelity !== "full" ||
+            !["pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"].includes(actual.flow_solver_family ?? "")) return "waiting";
+        try { await assertProgressiveRemoteEvidenceAttempt(connection, {
+          solverId: String(remote.solver_id), promiseId: String(remote.promise_id), engineJobId: String(job.id),
+          resultAttemptId: input.resultAttemptId, remoteResultId: String(remote.remote_result_id),
+          remoteResultAttemptId: String(remote.remote_result_attempt_id), aoaDeg: Number(scope.aoa_deg),
+          engineCaseSlug: scope.engine_case_slug == null ? null : String(scope.engine_case_slug),
+          progressiveEvidence: { sequence: Number(remote.sequence), reportContentSignature: String(remote.content_signature),
+            pointContentSignature: String(remote.point_content_signature) },
+        }); } catch (error) {
+          const failure = error as { code?: unknown; cause?: { code?: unknown } };
+          if (error instanceof Error && ["Error", "ProgressiveRemoteEvidenceConflict"].includes(error.name) &&
+              !failure.code && !failure.cause?.code) return "waiting";
+          throw error;
+        }
+      }
       const publication = await publish(connection, true);
       if (publication !== "published") return publication;
       const [accepted] = await connection.execute(sql`
@@ -396,7 +460,7 @@ export async function withRepairedProgressiveCfdEvidence(
       if (!replay) {
         const updated = await connection.execute(sql`
           UPDATE progressive_cfd_units SET state = 'complete', error = NULL
-          WHERE id = ${scope.unit_id}::uuid AND state = 'gap'
+          WHERE id = ${scope.unit_id}::uuid AND state = ${scope.unit_state}
             AND lease_token IS NULL AND lease_owner IS NULL AND lease_until IS NULL RETURNING id
         `);
         if (updated.length !== 1) throw lost;

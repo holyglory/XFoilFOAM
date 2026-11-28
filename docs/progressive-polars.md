@@ -726,11 +726,20 @@ and source ownership agree. Conflicting metadata, unsafe paths or missing archiv
 proof remain unavailable; immutable imported artifacts are not rewritten.
 After verified media makes a stopped precise attempt acceptable, an exact
 post-repair transaction may publish its unowned pending cell and complete the
-matching current stage-3 gap. It rechecks the source, manifest, recipe, current
+matching current stage-3 gap or an unclaimed first completion retry. Pending
+closure requires the exact existing retry marker, one finished failed attempt,
+unspent original budget, and no recovery plan, budget extension or publication
+recovery. It never creates a gap or claims another calculation. It rechecks the source, manifest, recipe, current
 epoch and plan, latest attempt, physical stop and absence of newer ownership.
 A durable evidence-reuse receipt records the recovery; the failed attempt history
 and accumulated compute budget remain unchanged. Blocked or interrupted
 publication leaves downstream repair finalization open for a later retry.
+Remote publication also authenticates the exact registered signed point receipt,
+locks its sender and settled promise, and verifies the original FULL transient
+request. Historical URANS retains its actual transient provenance and immutable
+setup, even when the older sealed recipe selected a steady solver; this is reuse
+of the original evidence, never credit for a newly requested steady calculation.
+Active promises, foreign owners, later attempts and stale selections block closure.
 If a shared color scale changes before that publication finishes, discovery may
 reopen the existing exact accepted repair for stale media. This exception requires
 an unowned pending cell, an unfinished repair, the same current stage-3 source and

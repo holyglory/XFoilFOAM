@@ -12,6 +12,21 @@ const COMPLETION_RETRY_REASONS = [
 export const FIRST_COMPLETION_RETRY_ADMITTED =
   "Completion retry admitted after an under-budget unresolved attempt";
 
+/** Publication may discharge this obligation only before its first new claim.
+ * Do not use the admission predicate: repaired evidence can now be accepted. */
+export function unclaimedPreciseCompletionRetrySql(attemptAlias = "attempt") {
+  const attempt = sql.identifier(attemptAlias);
+  return sql`(unit.state = 'pending'
+    AND unit.error = ${FIRST_COMPLETION_RETRY_ADMITTED}
+    AND unit.attempts = 1 AND unit.active_seconds < unit.active_budget_seconds
+    AND ${attempt}.outcome = 'failed' AND ${attempt}.finished_at IS NOT NULL
+    AND ${attempt}.error = 'precise evidence remains unresolved'
+    AND (SELECT count(*) FROM progressive_cfd_attempts history WHERE history.unit_id = unit.id) = 1
+    AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = unit.id)
+    AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id = unit.id)
+    AND NOT EXISTS (SELECT FROM progressive_publication_recoveries recovery WHERE recovery.unit_id = unit.id))`;
+}
+
 export async function requeueProgressiveCompletionRetries(
   db: DB,
   input: { campaignId: string; expectedCount: number; unitIds?: readonly string[] },

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { OPENCFD_2606_ENGINE, type PolarRequest, type JobResult } from "../../engine-client/src";
 import { sql } from "drizzle-orm";
 import { expect } from "vitest";
 import type { DB } from "../src/client";
@@ -11,6 +12,12 @@ import { progressiveCfdOrdinaryAttemptCountSql } from "../src/progressive-attemp
 import { progressiveUnsteadyRecipe } from "../src/progressive-cfd-numerical-recovery";
 import { refreshPolarClassificationsForJob } from "../src/polar-cache";
 import { claimSimJobCancellation } from "../src/job-lifecycle";
+import { requeueProgressiveCompletionRetries } from "../src/progressive-completion-retry";
+import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execution";
+import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
+import { progressiveReportedPointSources } from "../src/progressive-remote-report";
+import { projectSignedProgressivePoint } from "../src/progressive-remote-point-projection";
+import { assertProgressiveRemoteEvidenceAttempt } from "../src/progressive-remote-evidence-receipts";
 import {
   acknowledgeProgressiveCfdExecutionStop,
   settleProgressiveCfdExecution,
@@ -37,6 +44,7 @@ export async function withRepairedPreciseMediaFixture(
   ) => Promise<void>,
   options: {
     recoveryReason?: "needs_urans" | "hard_solver";
+    completionRetry?: boolean;
     campaign?: { id: string; planRevisionId: string };
   } = {},
 ) {
@@ -64,8 +72,7 @@ export async function withRepairedPreciseMediaFixture(
       await connection.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,stage,status)
         VALUES (${generationId}::uuid,${epoch.id}::uuid,${campaignId}::uuid,${planRevisionId}::uuid,${generationId},${"a".repeat(64)},3,'active')`);
       const rawRows =
-        await connection.execute(sql`SELECT id,result_id,airfoil_id,aoa_deg,simulation_preset_revision_id,
-        sim_job_id,engine_job_id,evidence_payload FROM result_attempts
+        await connection.execute(sql`SELECT * FROM result_attempts
         WHERE id IN (${sql.join(
           resultAttemptIds.map((id) => sql`${id}::uuid`),
           sql`, `,
@@ -85,7 +92,7 @@ export async function withRepairedPreciseMediaFixture(
         resultAttemptId: string;
         workId: string;
       }> = [];
-      const recipe: Record<string, unknown> = options.recoveryReason ? {
+      const recipe: Record<string, unknown> = options.recoveryReason || options.completionRetry ? {
         selection: { solver: "simpleFoam", reason: "low_mach_with_sonic_margin" },
       } : {
         selection: { solver: "pimpleFoam", regime: "urans" },
@@ -214,6 +221,70 @@ export async function withRepairedPreciseMediaFixture(
         };
         await connection.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
           VALUES (${jobId}::uuid,${jobId},${epoch.id}::uuid,${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},clock_timestamp())`);
+        if (options.completionRetry) {
+          const owned = rawRows.filter(raw => raw.sim_job_id === jobId);
+          const [physical] = await connection.execute(sql`SELECT physical FROM polar_analysis_targets WHERE id=${job.targetId}`);
+          const target = physical.physical as { geometry: number[][]; speed: number; chord: number };
+          const [revision] = await connection.execute(sql`SELECT snapshot FROM simulation_preset_revisions
+            WHERE id=${owned[0].simulation_preset_revision_id}::uuid`);
+          const snapshot = revision.snapshot as SimulationSetupSnapshot;
+          const speed = snapshot.flowState!.speedMps;
+          const chord = snapshot.referenceGeometry!.referenceLengthM;
+          const solverId = randomUUID(), promiseId = randomUUID();
+          const engineRequest: PolarRequest = {
+            execution_id: jobId, airfoil: { name: "historical actual FULL URANS", points: target.geometry as [number, number][] },
+            chord_lengths: [chord], speeds: [speed], aoa: { angles: owned.map(raw => Number(raw.aoa_deg)) },
+            solver: { warm_start: true, flow_solver_family: "pimpleFoam", force_transient: true, urans_fidelity: "full" },
+            resources: { case_concurrency: 1, case_solver_budget_seconds: 32400 },
+            expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "media-recovery-fixture",
+            expected_mesh_recovery_version: 0, expected_solver_budget_version: 2,
+          };
+          const metadata = { ...request.progressive, executionContract: "progressive-cfd-v1", units: owned.map(raw => {
+            const unit = units.find(u => u.resultAttemptId === raw.id)!;
+            return { unitId: unit.id, token: unit.token, alpha: Number(raw.aoa_deg), activeBudgetSeconds: 32400 };
+          }) };
+          const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: engineRequest, scope: metadata });
+          await connection.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises)
+            VALUES(${solverId}::uuid,${randomUUID()},'original native media source',1,1,1)`);
+          await connection.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
+            aoa_count,"expiresAt",status) VALUES(${promiseId}::uuid,${solverId}::uuid,${owned[0].airfoil_id}::uuid,
+            ${owned[0].simulation_preset_revision_id}::uuid,${owned.length},clock_timestamp(),'fulfilled')`);
+          await connection.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+            VALUES(${jobId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+          await connection.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify({ progressive: metadata, engineRequest,
+            remoteProgressiveExecution: envelope })}::jsonb WHERE id=${jobId}::uuid`);
+          const runtime = { ...OPENCFD_2606_ENGINE, build_id: "media-recovery-fixture", application_source_sha256: "a".repeat(64) };
+          const result: JobResult = { job_id: jobId, state: "completed", engine: runtime, polars: [{ chord, speed, reynolds: snapshot.derived!.reynolds!,
+            mach: snapshot.derived!.mach!, points: owned.map(raw => ({
+              aoa_deg: Number(raw.aoa_deg), case_slug: String(raw.engine_case_slug), cl: Number(raw.cl), cd: Number(raw.cd), cm: Number(raw.cm),
+              cl_cd: Number(raw.cl_cd), cl_std: Number(raw.cl_std), cd_std: Number(raw.cd_std), cm_std: Number(raw.cm_std),
+              stalled: true, unsteady: true, converged: true, first_order_fallback: false, strouhal: Number(raw.strouhal),
+              method_key: String(raw.method_key), fidelity: "urans_full", images: {}, engine: runtime, solver_active_seconds: 25200,
+              ...raw.evidence_payload as object,
+            })) }] };
+          const report = { version: 1 as const, solverId, promiseId, executionId: jobId, assignmentSignature: envelope.contentSignature,
+            sequence: 1, status: { job_id: jobId, state: "completed" as const, total_cases: owned.length, completed_cases: owned.length },
+            result, stopProof: proof as Parameters<typeof acknowledgeProgressiveCfdExecutionStop>[1]["proof"] };
+          const stored = await storeProgressiveRemoteReport(connection, { solverId, promiseId, executionId: jobId, report });
+          for (const source of progressiveReportedPointSources(result)) {
+            const raw = owned.find(row => row.aoa_deg === source.point.aoa_deg)!;
+            const projection = projectSignedProgressivePoint(source.point, source.polar, envelope, undefined, undefined);
+            await connection.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(projection.evidencePayload)}::jsonb
+              WHERE id=${raw.id}::uuid`);
+            await connection.execute(sql`DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${raw.id}::uuid`);
+            await connection.execute(sql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
+              VALUES(${units.find(u => u.resultAttemptId === raw.id)!.token}::uuid,${raw.id}::uuid,${analysisContentHash(projection.evidencePayload)},25200)`);
+            const delivery = { solverId, promiseId, engineJobId: jobId,
+              aoaDeg: Number(raw.aoa_deg), engineCaseSlug: String(raw.engine_case_slug), remoteResultId: randomUUID(), remoteResultAttemptId: randomUUID(),
+              resultAttemptId: String(raw.id), progressiveEvidence: { sequence: 1, reportContentSignature: stored.contentSignature,
+                pointContentSignature: source.contentSignature } };
+            await connection.execute(sql`INSERT INTO progressive_remote_evidence_receipts(sim_job_id,sequence,point_content_signature,
+              result_attempt_id,remote_result_id,remote_result_attempt_id,storage_only)
+              VALUES(${jobId}::uuid,1,${source.contentSignature},${raw.id}::uuid,${delivery.remoteResultId}::uuid,
+                ${delivery.remoteResultAttemptId}::uuid,false)`);
+            await assertProgressiveRemoteEvidenceAttempt(connection, delivery);
+          }
+        }
       }
       if (options.recoveryReason) {
         for (const unit of units) {
@@ -269,6 +340,9 @@ export async function withRepairedPreciseMediaFixture(
           recoveries.push({ planId, token: unit.token, parentToken, parentJobId, diagnosticId });
         }
       }
+      if (options.completionRetry) expect(await requeueProgressiveCompletionRetries(connection, {
+        campaignId, expectedCount: units.length, unitIds: units.map(unit => unit.id),
+      })).toEqual({ requeued: units.length });
       await verify(connection, {
         campaignId,
         planRevisionId,

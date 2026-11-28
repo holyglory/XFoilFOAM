@@ -14,6 +14,7 @@ import { acquireResultEvidenceLock, acquireResultEvidenceLocks } from "./result-
 import { analysisContentHash } from "./analysis-target";
 import { exactValidSolverManifestSql } from "./evidence-manifest";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
+import { unclaimedPreciseCompletionRetrySql } from "./progressive-completion-retry";
 import type { SimulationSetupSnapshot } from "./simulation-setup";
 import {
   recordSolverIncidentInTransaction,
@@ -664,7 +665,7 @@ export async function discoverMissingResultMediaRepairs(
                   AND generation.status = 'active' AND NOT generation.benchmark_only
                   AND campaign.status IN ('active', 'attention', 'paused')
                   AND unit.aoa_deg = attempt.aoa_deg
-                  AND unit.state = 'gap' AND unit.lease_token IS NULL
+                  AND (unit.state = 'gap' OR ${unclaimedPreciseCompletionRetrySql("original")}) AND unit.lease_token IS NULL
                   AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM progressive_cfd_attempts newer WHERE newer.unit_id = unit.id
