@@ -389,7 +389,7 @@ export async function verifyProgressiveEvidenceReuse(
             })),
           };
           cumulative.result!.polars[0].attempts!.push(secondPoint);
-          cumulative.result!.polars[0].points.push(structuredClone(firstPoint), structuredClone(secondPoint));
+          cumulative.result!.polars[0].points = [structuredClone(firstPoint), structuredClone(secondPoint)];
           cumulative.status.completed_cases = 2;
           const append = async (report: ProgressiveRemoteReport) => {
             const sealed = validateProgressiveRemoteReport(report, envelope);
@@ -436,7 +436,7 @@ export async function verifyProgressiveEvidenceReuse(
           expect(stored.raw.every(row => row.status === "failed" && row.valid_for_polar === false)).toBe(true);
           const replay = structuredClone(cumulative);
           replay.sequence += 1;
-          replay.result!.polars[0].points.push(...replay.result!.polars[0].attempts!.map(point => structuredClone(point)));
+          replay.result!.polars[0].points = replay.result!.polars[0].attempts!.map(point => structuredClone(point));
           await append(replay);
           expect(await existingProgressiveReportAttempts(scoped, replay, envelope)).toEqual(staged.resultAttemptIds);
           const changedSource = structuredClone(replay);
