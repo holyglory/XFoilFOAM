@@ -1173,6 +1173,10 @@ async function verifyRestoredOriginalMediaRetry(db: DB, executionId: string, att
     const reason = `media-repair result ${cell} has no usable stored evidence manifest`;
     await tx.execute(sql`UPDATE sim_jobs SET status='done',"ingestedAt"=clock_timestamp(),ingest_lease_token=NULL,ingest_lease_expires_at=NULL
       WHERE id=${executionId}::uuid`);
+    await tx.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp()
+      WHERE sim_job_id=${executionId}::uuid`);
+    await tx.execute(sql`UPDATE progressive_cfd_units SET state='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL
+      WHERE id IN (SELECT unit_id FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}::uuid)`);
     await tx.execute(sql`UPDATE results SET sim_job_id=NULL WHERE id=${cell}::uuid`);
     const [repair] = await tx.execute(sql`INSERT INTO result_media_repairs(result_id,result_attempt_id,state,evidence_signature,background_owner,
       attempt_count,max_attempts,last_error,"updatedAt") VALUES(${cell}::uuid,${attemptId}::uuid,'blocked',

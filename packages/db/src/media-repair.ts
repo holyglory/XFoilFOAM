@@ -41,6 +41,14 @@ export async function requeueRestoredProgressiveMediaRepair(
       JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=job.id AND stop.engine_job_id=job.engine_job_id
       JOIN progressive_remote_evidence_receipts received ON received.sim_job_id=job.id AND received.result_attempt_id=raw.id
         AND received.point_content_signature=${pointSignature} AND NOT received.storage_only
+      JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=raw.id
+      JOIN progressive_cfd_attempts source ON source.token=evidence.attempt_token AND source.sim_job_id=job.id
+      JOIN progressive_cfd_units unit ON unit.id=source.unit_id AND unit.aoa_deg=raw.aoa_deg
+      JOIN progressive_work work ON work.id=unit.work_id AND work.stage=3
+      JOIN progressive_generations generation ON generation.id=work.generation_id AND NOT generation.benchmark_only
+      JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+      JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id AND campaign.id=job.campaign_id
+        AND campaign.current_plan_revision_id=generation.plan_revision_id
       JOIN solver_evidence_archives archive ON archive.result_attempt_id=raw.id AND archive.result_id=cell.id AND archive.state='current'
       JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id AND blob.backend='gcs' AND blob."verifiedAt" IS NOT NULL
       JOIN solver_evidence_artifacts bundle ON bundle.id=archive.source_artifact_id AND bundle.result_attempt_id=raw.id
@@ -59,10 +67,19 @@ export async function requeueRestoredProgressiveMediaRepair(
         AND (quality.state='accepted' OR (quality.state='rejected' AND quality.reasons=ARRAY['missing-urans-video']::text[]))
         AND job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL AND job.ingest_lease_token IS NULL
         AND stop.proof->>'ownership_basis'='recorded_execution_namespace'
+        AND generation.status IN ('active','attention','complete') AND unit.lease_token IS NULL
+        AND unit.lease_owner IS NULL AND unit.lease_until IS NULL AND source.finished_at IS NOT NULL
+        AND source.outcome IN ('complete','failed','cancelled')
         AND (cell.sim_job_id IS NULL OR cell.sim_job_id=job.id)
         AND (cell.current_result_attempt_id IS NULL OR cell.current_result_attempt_id=raw.id)
         AND NOT EXISTS (SELECT FROM result_attempts newer WHERE newer.result_id=cell.id AND
           (newer."createdAt",newer.id)>(raw."createdAt",raw.id))
+        AND NOT EXISTS (SELECT FROM progressive_cfd_attempts newer WHERE newer.unit_id=unit.id
+          AND (newer.started_at,newer.token)>(source.started_at,source.token))
+        AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines quarantine
+          WHERE quarantine.engine_job_id=raw.engine_job_id AND quarantine.engine_case_slug=raw.engine_case_slug)
+        AND NOT EXISTS (SELECT FROM solver_evidence_orphan_quarantines quarantine
+          WHERE quarantine.engine_job_id=raw.engine_job_id AND quarantine.engine_case_slug=raw.engine_case_slug)
         AND NOT EXISTS (SELECT FROM result_review_verdicts review WHERE review.result_id=cell.id
           AND review."revokedAt" IS NULL AND review.verdict IN ('exclude','defer'))
         AND EXISTS (SELECT FROM result_media video WHERE video.result_id=cell.id AND video.result_attempt_id=raw.id
