@@ -46,6 +46,15 @@ export async function existingProgressiveReportAttempts(
   report: ProgressiveRemoteReport,
   envelope: ProgressiveRemoteExecutionEnvelope,
 ): Promise<string[] | null> {
+  const reuse = await reusableProgressiveReportAttempts(db, report, envelope);
+  return reuse?.complete ? [...reuse.bySignature.values()] : null;
+}
+
+export async function reusableProgressiveReportAttempts(
+  db: DB,
+  report: ProgressiveRemoteReport,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+): Promise<{ complete: boolean; bySignature: Map<string, string> } | null> {
   if (
     !report.result ||
     !Number.isSafeInteger(report.sequence) ||
@@ -95,21 +104,24 @@ export async function existingProgressiveReportAttempts(
     JOIN result_attempts attempt ON attempt.id=chosen.result_attempt_id AND attempt.sim_job_id=chosen.sim_job_id
       AND attempt.engine_job_id=chosen.sim_job_id::text`);
   if (rows.length > 2048) return null;
-  const attempts: string[] = [];
+  const bySignature = new Map<string, string>();
+  const originals = new Map<string, ReturnType<typeof validateProgressiveRemoteReport>>();
   for (const source of sources) {
     const candidates = rows.filter(
       (row) => row.point_content_signature === source.contentSignature,
     );
-    if (
-      !candidates.length ||
-      new Set(candidates.map((row) => row.result_attempt_id)).size !== 1
-    )
-      return null;
+    if (!candidates.length) continue;
+    if (new Set(candidates.map((row) => row.result_attempt_id)).size !== 1) return null;
     const candidate = candidates[0];
-    const previous = validateProgressiveRemoteReport(
-      await resolveStoredProgressiveReport(db, "worker", candidate, report.executionId),
-      envelope,
-    );
+    const signature = String(candidate.content_signature);
+    let previous = originals.get(signature);
+    if (!previous) {
+      previous = validateProgressiveRemoteReport(
+        await resolveStoredProgressiveReport(db, "worker", candidate, report.executionId), envelope,
+      );
+      if (previous.contentSignature !== signature) return null;
+      originals.set(signature, previous);
+    }
     if (
       previous.contentSignature !== candidate.content_signature ||
       !previous.report.result
@@ -177,7 +189,8 @@ export async function existingProgressiveReportAttempts(
       )
         return null;
     }
-    attempts.push(String(candidate.result_attempt_id));
+    bySignature.set(source.contentSignature, String(candidate.result_attempt_id));
   }
-  return new Set(attempts).size === attempts.length ? attempts : null;
+  if (new Set(bySignature.values()).size !== bySignature.size) return null;
+  return { complete: bySignature.size === sources.length, bySignature };
 }

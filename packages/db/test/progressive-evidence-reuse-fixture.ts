@@ -9,7 +9,7 @@ import {
 } from "../src/progressive-remote-report";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import type { EngineClient } from "../../engine-client/src";
-import { existingProgressiveReportAttempts } from "../../../apps/sweeper/src/progressive-evidence-reuse";
+import { existingProgressiveReportAttempts, reusableProgressiveReportAttempts } from "../../../apps/sweeper/src/progressive-evidence-reuse";
 import { stageProgressiveWorkerEvidence } from "../../../apps/sweeper/src/progressive-worker-evidence";
 import {
   analysisContentHash,
@@ -384,9 +384,12 @@ export async function verifyProgressiveEvidenceReuse(
             ...structuredClone(firstPoint),
             aoa_deg: nextUnit!.alpha,
             case_slug: "isolated-cumulative-second-case",
-            evidence_artifacts: [],
+            evidence_artifacts: firstPoint.evidence_artifacts?.map(artifact => ({
+              ...artifact, path: artifact.path.replace("isolated-case/", "isolated-cumulative-second-case/"),
+            })),
           };
           cumulative.result!.polars[0].attempts!.push(secondPoint);
+          cumulative.result!.polars[0].points.push(structuredClone(firstPoint), structuredClone(secondPoint));
           cumulative.status.completed_cases = 2;
           const append = async (report: ProgressiveRemoteReport) => {
             const sealed = validateProgressiveRemoteReport(report, envelope);
@@ -394,7 +397,18 @@ export async function verifyProgressiveEvidenceReuse(
               VALUES(${executionId}::uuid,${report.sequence},${sealed.contentSignature},${JSON.stringify(sealed.report)}::jsonb,clock_timestamp())`);
           };
           expect(await existingProgressiveReportAttempts(scoped, cumulative, envelope)).toBeNull();
+          const reuse = await reusableProgressiveReportAttempts(scoped, cumulative, envelope);
+          expect(reuse?.complete).toBe(false);
+          expect([...(reuse?.bySignature.values() ?? [])]).toEqual(before.map(row => row.id));
           await append(cumulative);
+          await scoped.execute(sql`CREATE TEMP TABLE observed_manifest_inserts (attempt uuid) ON COMMIT DROP`);
+          await scoped.execute(sql`CREATE FUNCTION pg_temp.observe_manifest_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              INSERT INTO pg_temp.observed_manifest_inserts VALUES (NEW.result_attempt_id);
+              RETURN NEW;
+            END $$`);
+          await scoped.execute(sql`CREATE TRIGGER observe_cumulative_manifest BEFORE INSERT ON solver_evidence_artifacts
+            FOR EACH ROW WHEN (NEW.kind='manifest') EXECUTE FUNCTION pg_temp.observe_manifest_insert()`);
           const stagingEngine = new Proxy({ baseUrl: "http://isolated-progressive-engine.invalid" }, {
             get(target, property, receiver) {
               if (property === "baseUrl") return Reflect.get(target, property, receiver);
@@ -408,6 +422,10 @@ export async function verifyProgressiveEvidenceReuse(
           expect(staged).not.toHaveProperty("reusedEvidence");
           if (staged.kind !== "staged") throw new Error("Cumulative fixture did not stage");
           expect(staged.resultAttemptIds).toHaveLength(2);
+          const newAttempt = staged.resultAttemptIds.find(id => id !== before[0].id);
+          expect(newAttempt).toBeDefined();
+          expect(await scoped.execute(sql`SELECT attempt FROM pg_temp.observed_manifest_inserts`))
+            .toEqual([{ attempt: newAttempt }]);
           const snapshot = async () => ({
             raw: await scoped.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${executionId}::uuid ORDER BY id`),
             artifacts: await scoped.execute(sql`SELECT * FROM solver_evidence_artifacts WHERE sim_job_id=${executionId}::uuid ORDER BY id`),

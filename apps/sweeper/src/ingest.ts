@@ -15,6 +15,7 @@ import {
   laneKeyId,
   onResultIngested,
   onResultIngestedWithAutomaticPrecalcHandoff,
+  progressiveReportedPointSignature,
   type DB,
   type ResultInsert,
   resultAttempts,
@@ -6200,6 +6201,8 @@ export async function ingestResult(opts: {
   uransFidelity?: UransFidelity;
   result: JobResult;
   remoteProgressiveReportSequence?: number;
+  /** Exact point signatures and immutable attempt IDs verified against an earlier worker staging receipt. */
+  previouslyStagedWorkerPoints?: ReadonlyMap<string, string>;
   /** Job-level failure message stamped onto failed points whose own `error`
    *  is empty (incident 2026-07-04: failed rows landed with NULL error →
    *  failures endpoint errorClass 'unknown'). Only the failed-job ingest path
@@ -6271,6 +6274,7 @@ export async function ingestResult(opts: {
 
   const stagePoint = async (input: {
     point: PolarPoint;
+    previousWorkerAttemptId?: string;
     bcId: string;
     presetRevisionId: string | null;
     mappedMach: number | null;
@@ -6347,39 +6351,22 @@ export async function ingestResult(opts: {
     // Exact immutable evidence is complete before any canonical projection or
     // current pointer can change. Every row carries both owner ids, enforced
     // by the 0053 composite foreign keys.
-    const cleanups = await registerEvidenceArtifactsBatch(
-      {
-        db,
-        engine,
-        resultId: cell.id,
-        resultAttemptId,
-        airfoilId,
-        simJobId,
-        engineJobId,
-        point: p,
-        runtime,
-      },
-      p.evidence_artifacts ?? [],
-    );
-    for (const cleanup of cleanups) {
-      mergePendingRemoteEvidenceCleanup(remoteEvidenceCleanups, cleanup);
-    }
-    if (!failed) {
-      media += await registerShippedMedia(
-        db,
-        engine,
-        cell.id,
-        resultAttemptId,
-        p,
+    const artifacts = p.evidence_artifacts ?? [];
+    // An earlier running report may leave a local archive awaiting terminal
+    // acknowledgement. Keep that archive on the existing cleanup path.
+    if (resultAttemptId !== input.previousWorkerAttemptId ||
+      artifacts.some(artifact => artifact.metadata?.localEvidenceDisposition != null)) {
+      const cleanups = await registerEvidenceArtifactsBatch(
+        { db, engine, resultId: cell.id, resultAttemptId, airfoilId, simJobId, engineJobId, point: p, runtime },
+        artifacts,
       );
-      await registerEvidenceFieldInventory(
-        db,
-        cell.id,
-        resultAttemptId,
-        airfoilId,
-        input.presetRevisionId,
-        p,
-      );
+      for (const cleanup of cleanups) {
+        mergePendingRemoteEvidenceCleanup(remoteEvidenceCleanups, cleanup);
+      }
+      if (!failed) {
+        media += await registerShippedMedia(db, engine, cell.id, resultAttemptId, p);
+        await registerEvidenceFieldInventory(db, cell.id, resultAttemptId, airfoilId, input.presetRevisionId, p);
+      }
     }
     await stageForceHistory(db, cell.id, resultAttemptId, p);
     const stagedInterpretation = await stageEngineResultInterpretation({
@@ -6451,18 +6438,25 @@ export async function ingestResult(opts: {
       mappedMach = match.mach ?? null;
     }
     const canonicalAoas = new Set(polar.points.map((point) => point.aoa_deg));
+    const stagedWorkerPoints = opts.remoteProgressiveReportSequence !== undefined
+      ? new Map<string, StagedPoint>()
+      : null;
+    const stage = async (point: PolarPoint) => {
+      const signature = stagedWorkerPoints ? progressiveReportedPointSignature(result, polar, point) : undefined;
+      const existing = signature && stagedWorkerPoints?.get(signature);
+      if (existing) return existing;
+      const staged = await stagePoint({
+        point, bcId, presetRevisionId, mappedMach: polar.mach ?? mappedMach,
+        reynolds: polar.reynolds, speed: polar.speed, chord: polar.chord,
+        previousWorkerAttemptId: signature ? opts.previouslyStagedWorkerPoints?.get(signature) : undefined,
+      });
+      if (signature) stagedWorkerPoints?.set(signature, staged);
+      return staged;
+    };
     const pointCandidates: StagedPoint[] = [];
     for (const p of polar.points) {
       await heartbeat();
-      const staged = await stagePoint({
-        point: p,
-        bcId,
-        presetRevisionId,
-        mappedMach: polar.mach ?? mappedMach,
-        reynolds: polar.reynolds,
-        speed: polar.speed,
-        chord: polar.chord,
-      });
+      const staged = await stage(p);
       pointCandidates.push(staged);
       points++;
     }
@@ -6471,15 +6465,7 @@ export async function ingestResult(opts: {
     for (const p of polar.attempts ?? []) {
       await heartbeat();
       attempts++;
-      const staged = await stagePoint({
-        point: p,
-        bcId,
-        presetRevisionId,
-        mappedMach: polar.mach ?? mappedMach,
-        reynolds: polar.reynolds,
-        speed: polar.speed,
-        chord: polar.chord,
-      });
+      const staged = await stage(p);
       stagedAttemptByAoa.set(p.aoa_deg, staged);
       if (!canonicalAoas.has(p.aoa_deg))
         attemptOnlyByAoa.set(p.aoa_deg, staged);

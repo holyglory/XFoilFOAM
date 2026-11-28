@@ -19,7 +19,7 @@ import {
 } from "./progressive-staging-selection";
 import { ingestResult } from "./ingest";
 import { coverHistoricalWorkerStagingCopies } from "./progressive-worker-staging-copies";
-import { existingProgressiveReportAttempts } from "./progressive-evidence-reuse";
+import { reusableProgressiveReportAttempts } from "./progressive-evidence-reuse";
 import {
   DEFAULT_INGEST_LEASE_MS,
   IngestLeaseLostError,
@@ -186,13 +186,13 @@ async function stageClaimedProgressiveWorkerEvidence(
   const lease = { jobId: executionId, token: claimed.token };
   try {
     await hooks.afterEvidenceClaimed?.(executionId);
-    const reused = await existingProgressiveReportAttempts(
+    const reuse = await reusableProgressiveReportAttempts(
       db,
       claimed.report,
       claimed.envelope,
     );
-    const ingested = reused
-      ? { resultAttemptIds: reused }
+    const ingested = reuse?.complete
+      ? { resultAttemptIds: [...reuse.bySignature.values()] }
       : await withPeriodicIngestLeaseRenewal(
           () =>
             ingestResult({
@@ -216,6 +216,7 @@ async function stageClaimedProgressiveWorkerEvidence(
                   : undefined,
               result: claimed.result,
               remoteProgressiveReportSequence: claimed.sequence,
+              previouslyStagedWorkerPoints: reuse?.bySignature,
               ingestLeaseToken: claimed.token,
               heartbeat: () => renewIngestLeaseOrThrow(db, lease),
             }),
@@ -292,7 +293,7 @@ async function stageClaimedProgressiveWorkerEvidence(
       sequence: claimed.sequence,
       contentSignature: claimed.signature,
       resultAttemptIds: ingested.resultAttemptIds,
-      ...(reused ? { reusedEvidence: true } : {}),
+      ...(reuse?.complete ? { reusedEvidence: true } : {}),
     };
   } catch (error) {
     await db

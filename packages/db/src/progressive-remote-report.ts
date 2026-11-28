@@ -73,14 +73,16 @@ function pointIdentity(
   };
 }
 
+export function progressiveReportedPointSignature(result: JobResult, polar: ReportPolar, point: ReportPoint): string {
+  return analysisContentHash(pointIdentity(result, polar, point));
+}
+
 export function progressiveReportedPointSources(result: JobResult) {
   const candidates = result.polars.flatMap((polar) =>
     [...polar.points, ...(polar.attempts ?? [])].map((point) => ({
       point,
       polar,
-      contentSignature: analysisContentHash(
-        pointIdentity(result, polar, point),
-      ),
+      contentSignature: progressiveReportedPointSignature(result, polar, point),
     })),
   );
   return [
