@@ -39,6 +39,24 @@ the phase, elapsed registration time and bounded cancellation reason. On
 restart, a saved scalar transfer can reuse a previously sealed receipt for
 the same bytes and generation, including receipts from older releases.
 
+Migration 0242 lets the worker register one execution and sequence range per
+statement. Ranges target at most 128 MiB of original report plus row text;
+report/conflict peers at one sequence stay together, and an indivisible larger
+member retains the ordinary deadline. The archive, generation, full member
+vector, bundle counts and checkpoint stay unchanged. Scientific source checks
+still cover the authenticated same-execution groups. All ranges share the
+original transaction and sorted NOWAIT ownership locks, so any failure rolls
+the whole page back. Reopening the same receipt after a lost acknowledgement
+remains idempotent. Lowering `--rows` does not resize an already pending page.
+
+The same migration builds the compact result header before removing status
+diagnostics. This avoids copying a large inline result while updating a small
+status field. It preserves the original header value and independent archive
+trigger. Bounded statements can repeat verification work; they provide deadline
+headroom rather than a guarantee of lower total transaction time. The existing
+package qualification and both-role migration requirements still apply before
+the original bulk singleton resumes.
+
 ## Configure an operation
 
 Run from a checkout with dependencies installed. Supply nonsecret targets and

@@ -464,21 +464,47 @@ function payload(proof: VerifiedLegacyReportCustodyPage): BoundPage {
   return bound.page;
 }
 
-export interface LegacyReportCustodyOptions { apply?: boolean; readersReady?: boolean }
+export interface LegacyReportCustodyOptions {
+  apply?: boolean;
+  readersReady?: boolean;
+  /** Bound work to one owner without changing the original page/member catalog. */
+  executionId?: string;
+  afterSequence?: number;
+  throughSequence?: number;
+}
 
 /** Each verified scientific result travels once in its original PostgreSQL form.
  * An explicit PostgreSQL escape string keeps receipt identities readable and
  * round-trips quotes and backslashes independently of session settings. */
 export function legacyReportCustodySql(proof: VerifiedLegacyReportCustodyPage, options: LegacyReportCustodyOptions = {}): string {
   if (options.apply && !options.readersReady) throw new Error("Legacy cold custody requires installed legacy report readers");
-  const json = JSON.stringify(payload(proof)).replaceAll("\\", "\\\\").replaceAll("'", "''");
+  const page = payload(proof);
+  if (options.executionId !== undefined && (!LEGACY_UUID.test(options.executionId) ||
+    !page.members.some(member => member.executionId === options.executionId)))
+    throw new Error("Legacy registration execution is outside the verified page");
+  const after = options.afterSequence ?? 0;
+  const through = options.throughSequence ?? Math.max(...page.members.map(member => member.sequence));
+  if ((options.executionId === undefined && (options.afterSequence !== undefined || options.throughSequence !== undefined)) ||
+    !Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(through) || through <= after ||
+    (options.executionId !== undefined && !page.members.some(member => member.executionId === options.executionId &&
+      member.sequence > after && member.sequence <= through)))
+    throw new Error("Legacy registration range is outside the verified page");
+  // Keep every original member so bundle counts and normal product reads still
+  // describe the complete compressed object. Only scientific groups belonging
+  // to another execution are omitted from this statement's temporary input.
+  const registration = options.executionId === undefined ? page : {
+    ...page,
+    scientificResults: page.scientificResults.filter(group => group.executionId === options.executionId),
+  };
+  const json = JSON.stringify(registration).replaceAll("\\", "\\\\").replaceAll("'", "''");
+  const owner = options.executionId === undefined ? "" : `,'${options.executionId}'::uuid,${after}::bigint,${through}::bigint`;
   return `BEGIN;
 SET LOCAL search_path=pg_catalog,public;
 SET LOCAL timezone='UTC';
 SET LOCAL lock_timeout='2s';
 SET LOCAL statement_timeout='30s';
 SET LOCAL idle_in_transaction_session_timeout='35s';
-SELECT public.register_legacy_report_archive_custody(E'${json}'::jsonb)::text;
+SELECT public.register_legacy_report_archive_custody(E'${json}'::jsonb${owner})::text;
 ${options.apply ? "COMMIT" : "ROLLBACK"};\n`;
 }
 

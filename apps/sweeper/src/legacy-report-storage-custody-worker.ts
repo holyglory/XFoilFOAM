@@ -504,6 +504,53 @@ export async function runLegacyCustodyWorker(
 
 /** Exact production SQL branch. Tests pass the real postgres-js transaction
  * from the migrated archive fixture; parameterized queries use extended protocol. */
+/** Keep sequence peers together while bounding each statement's original text.
+ * Planning is separate so conservation is testable without fabricating large bodies. */
+export function planLegacyCustodyRegistrations(
+  members: readonly {
+    executionId: string;
+    sequence: number;
+    reportByteSize: number;
+    rowText: string;
+  }[],
+) {
+  const executionIds = [
+    ...new Set<string>(
+      members.map((member: { executionId: string }) => member.executionId),
+    ),
+  ].sort();
+  const registrations: Array<{
+    executionId: string;
+    afterSequence: number;
+    throughSequence: number;
+  }> = [];
+  for (const executionId of executionIds) {
+    const groups = new Map<number, number>();
+    for (const member of members)
+      if (member.executionId === executionId)
+        groups.set(
+          member.sequence,
+          (groups.get(member.sequence) ?? 0) +
+            member.reportByteSize +
+            Buffer.byteLength(member.rowText),
+        );
+    let afterSequence = 0,
+      throughSequence = 0,
+      bytes = 0;
+    for (const [sequence, size] of [...groups].sort(([a], [b]) => a - b)) {
+      if (bytes && bytes + size > 128 * 1024 ** 2) {
+        registrations.push({ executionId, afterSequence, throughSequence });
+        afterSequence = throughSequence;
+        bytes = 0;
+      }
+      throughSequence = sequence;
+      bytes += size;
+    }
+    registrations.push({ executionId, afterSequence, throughSequence });
+  }
+  return registrations;
+}
+
 export async function applyLegacyCustodyWorkerTransaction(
   tx: LegacyWorkerSqlTransaction,
   input: {
@@ -513,7 +560,13 @@ export async function applyLegacyCustodyWorkerTransaction(
     custody: {
       legacyReportCustodySql: (
         proof: any,
-        options: { apply: boolean; readersReady: boolean },
+        options: {
+          apply: boolean;
+          readersReady: boolean;
+          executionId?: string;
+          afterSequence?: number;
+          throughSequence?: number;
+        },
       ) => string;
     };
     normalization: {
@@ -593,23 +646,71 @@ export async function applyLegacyCustodyWorkerTransaction(
     phase = "catalog_read";
     const before = await catalog();
     phase = "custody_registration";
-    const statement = legacyTransactionBody(
-      custody.legacyReportCustodySql(proof, {
-        apply: true,
-        readersReady: true,
-      }),
-    );
-    const { value, registrationElapsedMs } =
-      await measureLegacyCustodyRegistration(() =>
+    const registrations = planLegacyCustodyRegistrations(page.members);
+    let registrationElapsedMs = 0;
+    const counts = [
+      "duplicateReports",
+      "prunedSharedPayloads",
+      "prunedSharedPayloadBytes",
+      "registeredBundles",
+      "registeredMembers",
+      "compactedReports",
+      "compactedConflicts",
+      "replayedMembers",
+      "aliasesRetained",
+    ] as const;
+    let custodyResult: Record<string, any> | undefined;
+    // Each bounded range gets the existing statement deadline. All statements stay in
+    // this same transaction, after the same sorted NOWAIT ownership locks: a
+    // failure in any owner rolls the entire page back to its sealed receipt.
+    for (const registration of registrations) {
+      const { executionId, afterSequence, throughSequence } = registration;
+      const statement = legacyTransactionBody(
+        custody.legacyReportCustodySql(proof, {
+          apply: true,
+          readersReady: true,
+          ...registration,
+        }),
+      );
+      const measured = await measureLegacyCustodyRegistration(() =>
         tx.unsafe(statement).simple(),
       );
-    const registered = rows(value);
-    const values = registered
-      .flatMap((row) => Object.values(row))
-      .filter((value): value is string => typeof value === "string");
-    if (values.length !== 1)
-      throw new Error("Missing exact custody SQL result");
-    const custodyResult = JSON.parse(values[0]);
+      registrationElapsedMs += measured.registrationElapsedMs;
+      const values = rows(measured.value)
+        .flatMap((row) => Object.values(row))
+        .filter((value): value is string => typeof value === "string");
+      if (values.length !== 1)
+        throw new Error("Missing exact custody SQL result");
+      const registered = JSON.parse(values[0]);
+      if (
+        registered.registrationExecutionId !== executionId ||
+        registered.registrationAfterSequence !== afterSequence ||
+        registered.registrationThroughSequence !== throughSequence ||
+        !Array.isArray(registered.skipped) ||
+        !Array.isArray(registered.changedMembers)
+      )
+        throw new Error(
+          "Missing exact custody registration execution acknowledgement",
+        );
+      const combined: Record<string, any> = custodyResult ?? {
+        ...registered,
+        ...Object.fromEntries(counts.map((key) => [key, 0])),
+        skipped: [],
+        changedMembers: [],
+      };
+      for (const key of counts) {
+        if (!Number.isSafeInteger(registered[key]) || registered[key] < 0)
+          throw new Error("Invalid actual custody registration count");
+        combined[key] += registered[key];
+      }
+      combined.skipped.push(...registered.skipped);
+      combined.changedMembers.push(...registered.changedMembers);
+      custodyResult = combined;
+    }
+    if (!custodyResult) throw new Error("Missing exact custody SQL result");
+    delete custodyResult.registrationExecutionId;
+    delete custodyResult.registrationAfterSequence;
+    delete custodyResult.registrationThroughSequence;
     phase = "report_state";
     const states = reportMembers.length
       ? rows(
@@ -708,6 +809,7 @@ export async function applyLegacyCustodyWorkerTransaction(
         Number(after.members) > Number(before.members),
       archiveMembersReleased: released,
       registrationElapsedMs,
+      registrationStatements: registrations.length,
       replayMembersVerified: replay.length,
       remainingWarmReports: remaining.length,
       normalizedReports: Number(normalized.n),

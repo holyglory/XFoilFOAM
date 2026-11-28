@@ -11,6 +11,7 @@ import {
   vi,
 } from "vitest";
 import { sql } from "drizzle-orm";
+import { analysisContentHash } from "@aerodb/db/analysis-target";
 import { createClient, type DB } from "@aerodb/db/client";
 import {
   legacyNormalizeSql,
@@ -33,6 +34,7 @@ import {
 import { legacyNormalizationTelemetry } from "../src/legacy-report-storage-migration";
 import {
   applyLegacyCustodyWorkerTransaction,
+  planLegacyCustodyRegistrations,
   lockLegacyCustodyWorkerScope,
   legacyCustodyWorkerFailure,
   type LegacyWorkerSqlTransaction,
@@ -155,6 +157,66 @@ it("takes no settings or job locks for an empty worker scope", async () => {
   expect(calls).toBe(0);
 });
 
+it("conserves sparse members and keeps same-sequence report/conflict peers in one bounded range", () => {
+  const member = (executionId: string, sequence: number) => ({
+    executionId,
+    sequence,
+    reportByteSize: 40 * 1024 ** 2,
+    rowText: "original row",
+  });
+  const members = [
+    member("b", 9),
+    member("a", 300),
+    member("a", 200),
+    member("a", 100),
+    member("a", 200),
+  ];
+  const planned = planLegacyCustodyRegistrations(members);
+  expect(planned).toEqual([
+    { executionId: "a", afterSequence: 0, throughSequence: 200 },
+    { executionId: "a", afterSequence: 200, throughSequence: 300 },
+    { executionId: "b", afterSequence: 0, throughSequence: 9 },
+  ]);
+  for (const member of members)
+    expect(
+      planned.filter(
+        (range) =>
+          range.executionId === member.executionId &&
+          member.sequence > range.afterSequence &&
+          member.sequence <= range.throughSequence,
+      ),
+    ).toHaveLength(1);
+  expect(planLegacyCustodyRegistrations([])).toEqual([]);
+});
+
+it("keeps the original compact-header value for null, absent, scalar and diagnostic fields", async () => {
+  const values = [
+    null,
+    {},
+    { result: null, status: null },
+    { result: [1], status: "retained" },
+    {
+      result: { state: "failed", polars: [1] },
+      status: { scheduling: [1], solver_budget_progress: {}, other: null },
+      unknown: [1],
+    },
+    { result: { polars: [] }, status: { kept: 1 } },
+  ];
+  for (const value of values) {
+    const [row] =
+      await client.sql`WITH source AS (SELECT ${JSON.stringify(value)}::jsonb AS v),
+      old_header AS (SELECT v,CASE WHEN jsonb_typeof(v->'status')='object'
+        THEN jsonb_set(v,'{status}',(v->'status')-'solver_budget_progress'-'scheduling',false) ELSE v END AS h FROM source)
+      SELECT public.progressive_report_compact_header(v) IS NOT DISTINCT FROM
+        (CASE WHEN jsonb_typeof(v->'result')='object' THEN jsonb_set(h,'{result}',public.progressive_report_result_header(v->'result'),false)
+          ELSE h END || jsonb_build_object('archivedReport',true)) AS equal FROM old_header`;
+    expect(row.equal).toBe(true);
+  }
+  const [strict] =
+    await client.sql`SELECT public.progressive_report_compact_header(NULL) IS NULL AS equal`;
+  expect(strict.equal).toBe(true);
+});
+
 it.each([false, true])(
   "binds the real worker driver and distinguishes report/conflict retention on replay (mixed=%s)",
   async (mixed) => {
@@ -167,6 +229,7 @@ it.each([false, true])(
           sql`SELECT registered_solver_id::text AS solver_id FROM sync_sweep_promises WHERE id=${fixture.promiseId}::uuid`,
         );
         const solverId = String(owner.solver_id);
+        let secondExecutionId: string | undefined;
         await fixture.db
           .execute(sql`UPDATE sync_api_settings SET instance_id=${instanceId}::uuid,remote_solver_registered_id=${solverId}::uuid,
       upstream_base_url='https://legacy-worker-driver.invalid/api/sync/v1' WHERE id=1`);
@@ -191,11 +254,28 @@ it.each([false, true])(
           await fixture.db.execute(
             sql`UPDATE public.progressive_report_storage_policy SET normalization_enabled=true WHERE id=1`,
           );
+          secondExecutionId = "ffffffff-" + randomUUID().slice(9);
+          await fixture.db.execute(sql`INSERT INTO sim_jobs
+            (id,airfoil_id,bc_ids,reference_chord_m,status,"ingestedAt",engine_job_id,request_payload)
+            SELECT ${secondExecutionId}::uuid,airfoil_id,bc_ids,reference_chord_m,status,"ingestedAt",
+              ${secondExecutionId},request_payload FROM sim_jobs WHERE id=${fixture.executionId}::uuid`);
+          const [last] = await fixture.db
+            .execute(sql`SELECT report FROM progressive_worker_reports
+            WHERE sim_job_id=${fixture.executionId}::uuid ORDER BY sequence DESC LIMIT 1`);
+          const report = structuredClone(last.report) as any;
+          report.executionId = secondExecutionId;
+          report.sequence = 1;
+          report.status.job_id = secondExecutionId;
+          report.stopProof.job_id = secondExecutionId;
+          report.result = null;
+          await fixture.db.execute(sql`INSERT INTO progressive_worker_reports
+            (sim_job_id,sequence,content_signature,report,acknowledged_at)
+            VALUES (${secondExecutionId}::uuid,1,${analysisContentHash(report)},${JSON.stringify(report)}::jsonb,clock_timestamp())`);
         }
         const stored = await fixture.db
           .execute(sql`SELECT 'report' AS kind,r.sim_job_id::text AS id,r.sequence,r.content_signature,r.report->>'solverId' AS solver_id,
       to_jsonb(r.*)::text AS row_text,public.resolve_progressive_report(to_jsonb(r.*))::text AS report_text FROM progressive_worker_reports r
-      WHERE sim_job_id=${fixture.executionId}::uuid
+      WHERE sim_job_id=${fixture.executionId}::uuid OR sim_job_id=${secondExecutionId ?? fixture.executionId}::uuid
       UNION ALL SELECT 'conflict',c.sim_job_id::text,c.sequence,c.content_signature,c.report->>'solverId',to_jsonb(c.*)::text,
         public.resolve_progressive_report(v.report,v.result_payload_hash)::text FROM progressive_worker_report_conflicts c
         JOIN progressive_worker_conflict_storage v USING(sim_job_id,sequence,content_signature) WHERE c.sim_job_id=${fixture.executionId}::uuid ORDER BY sequence,kind DESC`);
@@ -263,17 +343,57 @@ it.each([false, true])(
           productBytes: packed,
           verifiedMembers: members.map((member) => ({ ...member })),
         };
+        if (secondExecutionId) {
+          const second = members.find(
+            (member) => member.executionId === secondExecutionId,
+          )!;
+          const attempted: string[] = [];
+          await native.unsafe("SAVEPOINT before_failed_page").simple();
+          await expect(
+            applyLegacyCustodyWorkerTransaction(native, {
+              ...input,
+              custody: {
+                legacyReportCustodySql: (verified, options) => {
+                  attempted.push(options.executionId!);
+                  const statement = legacyReportCustodySql(verified, options);
+                  return options.executionId === secondExecutionId
+                    ? statement.replace(second.reportSha256, "0".repeat(64))
+                    : statement;
+                },
+              },
+            }),
+          ).rejects.toMatchObject({
+            code: "P0001",
+            workerPhase: "custody_registration",
+          });
+          await native
+            .unsafe("ROLLBACK TO SAVEPOINT before_failed_page")
+            .simple();
+          expect(attempted).toEqual(
+            [fixture.executionId, secondExecutionId].sort(),
+          );
+          const [unchanged] = await fixture.db
+            .execute(sql`SELECT count(*)::integer AS n
+            FROM progressive_worker_reports WHERE (sim_job_id=${fixture.executionId}::uuid
+              OR sim_job_id=${secondExecutionId}::uuid) AND archived_at IS NOT NULL`);
+          expect(unchanged.n).toBe(0);
+          const [catalog] = await fixture.db
+            .execute(sql`SELECT count(*)::integer AS n
+            FROM progressive_report_archive_bundles WHERE bucket=${object.bucket} AND object_key=${object.objectKey}`);
+          expect(catalog.n).toBe(0);
+        }
         const applied = await applyLegacyCustodyWorkerTransaction(
           native,
           input,
         );
         expect(applied).toMatchObject({
-          verifiedReports: mixed ? 4 : 3,
+          registrationStatements: mixed ? 2 : 1,
+          verifiedReports: mixed ? 5 : 3,
           newlyNormalizedReports: mixed ? 1 : 0,
           normalizedReports: mixed ? 1 : 0,
           sourceDatabaseWrites: true,
-          archiveMembersReleased: 4,
-          replayMembersVerified: mixed ? 5 : 4,
+          archiveMembersReleased: mixed ? 5 : 4,
+          replayMembersVerified: mixed ? 6 : 4,
           remainingWarmReports: mixed ? 1 : 0,
         });
         expect(
@@ -283,17 +403,17 @@ it.each([false, true])(
           ),
         ).toMatchObject({
           sourceReportBodiesRetained: mixed ? 1 : 0,
-          archiveMembersReleased: 4,
-          reportRowsVerified: mixed ? 4 : 3,
+          archiveMembersReleased: mixed ? 5 : 4,
+          reportRowsVerified: mixed ? 5 : 3,
         });
         const replay = await applyLegacyCustodyWorkerTransaction(native, input);
         expect(replay).toMatchObject({
-          verifiedReports: mixed ? 4 : 3,
+          verifiedReports: mixed ? 5 : 3,
           newlyNormalizedReports: 0,
           normalizedReports: mixed ? 1 : 0,
           sourceDatabaseWrites: false,
           archiveMembersReleased: 0,
-          replayMembersVerified: mixed ? 5 : 4,
+          replayMembersVerified: mixed ? 6 : 4,
           remainingWarmReports: mixed ? 1 : 0,
         });
         expect(
@@ -332,22 +452,41 @@ describe.sequential(
       vi.unstubAllEnvs();
       installProgressiveReportArchiveReader(null);
     });
-    it.each([false, true])("retires an unstaged native report through its independent hub generation and both registered volume readers, later acknowledgement=%s", async (later) => {
-      const { registeredWorkerRoundtrip } =
-        await import("./registered-worker-report-fixture");
-      await withArchiveFixture(client, "worker", f => registeredWorkerRoundtrip(f, later), {
-        normalized: false,
-        settled: false,
-        reportCount: later ? 8 : 7,
-      });
-    });
+    it.each([false, true])(
+      "retires an unstaged native report through its independent hub generation and both registered volume readers, later acknowledgement=%s",
+      async (later) => {
+        const { registeredWorkerRoundtrip } =
+          await import("./registered-worker-report-fixture");
+        await withArchiveFixture(
+          client,
+          "worker",
+          (f) => registeredWorkerRoundtrip(f, later),
+          {
+            normalized: false,
+            settled: false,
+            reportCount: later ? 8 : 7,
+          },
+        );
+      },
+    );
 
-    it.each([false, true])("restores both shared hub objects on HZ and keeps only referenced SQL payloads, other reference=%s", async (keepPayload) => {
-      const { registeredWorkerRoundtrip } = await import("./registered-worker-report-fixture");
-      await withArchiveFixture(client, "worker", f => registeredWorkerRoundtrip(f, false, true, keepPayload), {
-        normalized: false, settled: false, reportCount: 7,
-      });
-    });
+    it.each([false, true])(
+      "restores both shared hub objects on HZ and keeps only referenced SQL payloads, other reference=%s",
+      async (keepPayload) => {
+        const { registeredWorkerRoundtrip } =
+          await import("./registered-worker-report-fixture");
+        await withArchiveFixture(
+          client,
+          "worker",
+          (f) => registeredWorkerRoundtrip(f, false, true, keepPayload),
+          {
+            normalized: false,
+            settled: false,
+            reportCount: 7,
+          },
+        );
+      },
+    );
 
     it("crosses from the final warm report into cold conflict aliases using one verified original generation", async () => {
       const { readLegacyPage, legacyScopeHash, encodeLegacyPage } =

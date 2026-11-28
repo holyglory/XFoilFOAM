@@ -1695,6 +1695,13 @@
       "when": 1795613168619,
       "tag": "0241_progressive_precise_claim_turn",
       "breakpoints": true
+    },
+    {
+      "idx": 242,
+      "version": "7",
+      "when": 1795887491998,
+      "tag": "0242_bounded_legacy_report_registration",
+      "breakpoints": true
     }
   ]
 }

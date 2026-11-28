@@ -93,6 +93,15 @@ it("authenticates a 128-member, >10MiB page with one hub read, one persistent re
   expect(encoded).toContain(input.object.generation);
   expect(encoded).toContain(input.storageKey);
   expect(encoded).toContain(input.page.members[127].reportSha256);
+  const selected = legacyReportCustodySql(proof, { apply: true, readersReady: true,
+    executionId: input.page.members[0].executionId, afterSequence: 0, throughSequence: 1 });
+  // The work range must not shrink the immutable archive's member vector.
+  expect(selected).toContain(input.page.members[127].reportSha256);
+  expect(selected).toContain(",0::bigint,1::bigint)::text;");
+  expect(() => legacyReportCustodySql(proof, { executionId: randomUUID() })).toThrow("outside the verified page");
+  expect(() => legacyReportCustodySql(proof, { executionId: input.page.members[0].executionId,
+    afterSequence: 128, throughSequence: 129 })).toThrow("range is outside");
+  expect(() => legacyReportCustodySql(proof, { afterSequence: 0, throughSequence: 1 })).toThrow("range is outside");
 }, 120_000);
 
 it("supports a page-only registered GET adapter and hashes/decompresses it once", async () => {
