@@ -70,6 +70,7 @@ export async function readStoppedAcceptedProgressivePublication(
   executionId: string,
   includeOccupied = false,
   status: StoppedPublicationState = "cancelled",
+  originalOwnersOnly = false,
 ) {
   const ingesting = status === "ingesting";
   const [initial] = await db.execute(sql`SELECT campaign_id,request_payload->'progressive'->>'epochId' AS epoch_id
@@ -82,6 +83,7 @@ export async function readStoppedAcceptedProgressivePublication(
   if (!campaign || !["active", "attention", "paused", "completed"].includes(String(campaign.status))) refuse();
   const [job] = await db.execute(sql`SELECT job.airfoil_id,job.simulation_preset_revision_id,job.request_payload,
       dispatch.envelope,dispatch.solver_id,dispatch.promise_id,dispatch.content_signature,promise.status AS promise_status,promise.registered_solver_id,
+      promise."expiresAt">clock_timestamp() AS promise_live,
       stopped.proof,stopped.proof_signature,stopped.epoch_id AS stopped_epoch_id
     FROM sim_jobs job JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=job.id
     JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=job.id AND stopped.engine_job_id=job.id::text
@@ -147,10 +149,20 @@ export async function readStoppedAcceptedProgressivePublication(
   // Retirement still uses whole-job retention in the settlement controller.
   const perPoint = ingesting || units.some(unit => unit.outcome === "running") ||
     (retained.kind === "verified_sources" && retained.incomplete);
+  // A completed producer can still have every original token while the final
+  // report's other blobs are in transit. Publish only into its own empty cells.
+  if (originalOwnersOnly && (includeOccupied || !ingesting || locked.engine_state !== "completed" ||
+      job.promise_status !== "active" || !job.promise_live || !units.every(unit => unit.current_stage && unit.latest &&
+        !unit.competing && !unit.physically_superseded && unit.outcome === "running" && unit.finished_at == null &&
+        unit.state === "leased" && unit.lease_token === unit.token && unit.lease_owner === unit.owner && unit.lease_expired)))
+    return null;
+  if (originalOwnersOnly && !(await db.execute(sql`SELECT promise.id FROM sync_sweep_promises promise
+    WHERE promise.id=${job.promise_id}::uuid AND promise.registered_solver_id=${job.solver_id}::uuid
+      AND promise.status='active' AND promise."expiresAt">clock_timestamp() FOR SHARE SKIP LOCKED`)).length) return null;
   if (perPoint && (envelope.scope.stage !== 3 || job.registered_solver_id !== job.solver_id ||
       retained.report.status.state !== locked.engine_state || !retained.report.stopProof ||
       analysisContentHash(retained.report.stopProof) !== job.proof_signature ||
-      !units.some(unit => unit.finished_at != null))) refuse();
+      (!originalOwnersOnly && !units.some(unit => unit.finished_at != null)))) refuse();
   const final = finalPointSignatures(retained.report);
   const attemptIds: string[] = [];
   for (const entry of retained.sources) {
@@ -170,6 +182,7 @@ export async function readStoppedAcceptedProgressivePublication(
           WHERE review.result_id=result.id AND review."revokedAt" IS NULL
           ORDER BY review."createdAt" DESC,review.id DESC LIMIT 1),'') NOT IN ('exclude','defer')`);
     if (!raw) continue;
+    if (originalOwnersOnly && raw.cell_owner !== executionId) continue;
     const unit = units.find((item) => item.token === raw.attempt_token && item.aoa_deg === raw.aoa_deg);
     if (!unit || unit.airfoil_id !== job.airfoil_id || raw.airfoil_id !== job.airfoil_id ||
       raw.cell_airfoil_id !== raw.airfoil_id || raw.cell_aoa_deg !== raw.aoa_deg ||
@@ -208,12 +221,13 @@ export async function readStoppedAcceptedProgressivePublication(
     assertProgressiveRemotePhysicalCase(source, unit.snapshot as Parameters<typeof assertProgressiveRemotePhysicalCase>[1]);
     attemptIds.push(entry.resultAttemptId);
   }
-  return { executionId, airfoilId: String(job.airfoil_id), simulationPresetRevisionId: String(job.simulation_preset_revision_id), attemptIds };
+  return { executionId, airfoilId: String(job.airfoil_id), simulationPresetRevisionId: String(job.simulation_preset_revision_id),
+    attemptIds, ...(originalOwnersOnly ? { originalOwnersOnly: true } : {}) };
 }
 
 // Run after the polar cache locks and before its result update. Locking here
 // preserves cache -> result order and fences a concurrently claimed result.
-export async function lockStoppedPublicationResults(db: DB, executionId: string, attemptIds: readonly string[]) {
+export async function lockStoppedPublicationResults(db: DB, executionId: string, attemptIds: readonly string[], originalOwnersOnly = false) {
   const retained = await readStoppedPublicationSources(db, executionId);
   if (!retained?.report.result) refuse();
   const final = finalPointSignatures(retained.report);
@@ -236,7 +250,7 @@ export async function lockStoppedPublicationResults(db: DB, executionId: string,
           AND unit.lease_until<=statement_timestamp()))
       AND raw.airfoil_id=result.airfoil_id AND raw.simulation_preset_revision_id=result.simulation_preset_revision_id
       AND result.aoa_deg=raw.aoa_deg AND NOT ${foreignCellPromise(executionId)}
-      AND (result.sim_job_id IS NULL OR result.sim_job_id=raw.sim_job_id)
+      AND (result.sim_job_id=raw.sim_job_id OR (NOT ${originalOwnersOnly} AND result.sim_job_id IS NULL))
       AND NOT ${progressiveBenchmarkAttemptSql(sql`raw.id`)}
       AND raw.sim_job_id=${executionId}::uuid AND raw.status='done' AND raw.valid_for_polar
       AND coalesce((SELECT review.verdict::text FROM result_review_verdicts review

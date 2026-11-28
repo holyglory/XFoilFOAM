@@ -139,6 +139,7 @@ export async function promoteRetainedProgressiveAttempts(
     simulationPresetRevisionId: string;
     attemptIds: readonly string[];
     stoppedPublication?: boolean;
+    originalOwnersOnly?: boolean;
   },
   preparedHistories: readonly PreparedPublicationHistory[] = [],
 ) {
@@ -267,7 +268,7 @@ export async function promoteRetainedProgressiveAttempts(
       {
         beforeEvidenceLoad: async (transaction) => {
           if (input.stoppedPublication)
-            await lockStoppedPublicationResults(transaction, input.executionId, input.attemptIds);
+            await lockStoppedPublicationResults(transaction, input.executionId, input.attemptIds, input.originalOwnersOnly);
           const promoted = await transaction.execute(promotion);
           if (!promoted.length) throw noPromotion;
         },
@@ -280,7 +281,7 @@ export async function promoteRetainedProgressiveAttempts(
   }
 }
 
-async function publishStoppedAttempts(db: DB, executionId: string, status: "cancelled" | "ingesting") {
+async function publishStoppedAttempts(db: DB, executionId: string, status: "cancelled" | "ingesting", originalOwnersOnly = false) {
   const candidate = sql`a.sim_job_id=${executionId}::uuid AND a.status='done' AND a.valid_for_polar
     AND EXISTS (SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id AND c.state='accepted')
     AND EXISTS (SELECT FROM progressive_cfd_evidence receipt WHERE receipt.result_attempt_id=a.id)
@@ -289,7 +290,7 @@ async function publishStoppedAttempts(db: DB, executionId: string, status: "canc
   const histories = await preparePublicationHistories(db, candidate);
   await db.transaction(async transaction => {
     const connection = transaction as unknown as DB;
-    const publication = await readStoppedAcceptedProgressivePublication(connection, executionId, false, status);
+    const publication = await readStoppedAcceptedProgressivePublication(connection, executionId, false, status, originalOwnersOnly);
     if (publication?.attemptIds.length)
       await promoteRetainedProgressiveAttempts(connection, { ...publication, stoppedPublication: true }, histories);
   });
@@ -299,7 +300,9 @@ async function publishAcceptedProgressiveAttempts(db: DB, executionId: string) {
   const state = await stoppedPublicationState(db, executionId);
   if (state === "cancelled") return publishStoppedAttempts(db, executionId, state);
   const [candidate] = await db.execute(sql`
-    SELECT job.airfoil_id, job.simulation_preset_revision_id, job.campaign_id
+    SELECT job.airfoil_id, job.simulation_preset_revision_id, job.campaign_id,
+      (job.status='ingesting' AND job.engine_state='completed' AND job.request_payload#>>'{progressive,stage}'='3'
+       AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at<=clock_timestamp())) AS completed_precise
     FROM sim_jobs job
     JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id = job.id
     JOIN progressive_cfd_execution_stops stopped
@@ -343,8 +346,10 @@ async function publishAcceptedProgressiveAttempts(db: DB, executionId: string) {
   if (!candidate) return;
   const retained = await readProgressiveRemoteRetention(db, executionId);
   if (retained.kind !== "retained") {
-    if (state === "ingesting" && (retained.reason === "raw_evidence" || retained.reason === "archives"))
-      await publishStoppedAttempts(db, executionId, state);
+    if (retained.reason === "raw_evidence" || retained.reason === "archives") {
+      if (state === "ingesting") await publishStoppedAttempts(db, executionId, state);
+      else if (candidate.completed_precise === true) await publishStoppedAttempts(db, executionId, "ingesting", true);
+    }
     return;
   }
   const result = retained.report.result;

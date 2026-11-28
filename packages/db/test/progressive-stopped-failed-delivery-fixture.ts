@@ -894,6 +894,7 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
     await storeProgressiveRemoteReport(connection, { executionId, solverId: envelope.solverId, promiseId: envelope.promiseId, report: final });
     await applyProgressiveRemoteProgress(connection, executionId);
     if (incomplete) {
+      if (mode === "incomplete") await verifyOriginalStoppedOwnerPublication(connection, envelope, ids, String(job.slug));
       await verifyIncompleteStoppedPublication(connection, envelope, ids);
       const { verifySelectedIncompleteUnitReuse } = await import("./progressive-current-evidence-reuse-fixture");
       await verifySelectedIncompleteUnitReuse(connection, envelope, ids, mode !== "nonsteady-rans");
@@ -1154,6 +1155,54 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
       const { verifyCurrentPreciseEvidenceReuse } = await import("./progressive-current-evidence-reuse-fixture");
       await verifyCurrentPreciseEvidenceReuse(connection, envelope, raw.id);
     }
+  });
+}
+
+async function verifyOriginalStoppedOwnerPublication(db: DB, envelope: ProgressiveRemoteExecutionEnvelope, ids: string[], slug: string) {
+  const job = envelope.scope.executionId;
+  await withRollbackFixture(db, "Restore wholly owned stopped final", async c => {
+    await c.execute(sql`UPDATE sim_jobs SET status='ingesting',engine_state='completed',"ingestedAt"=NULL,
+      ingest_lease_token=NULL,ingest_lease_expires_at=NULL WHERE id=${job}::uuid`);
+    await c.execute(sql`UPDATE progressive_cfd_units u SET lease_until=clock_timestamp()-interval '2 minutes'
+      FROM progressive_cfd_attempts a WHERE a.sim_job_id=${job}::uuid AND a.unit_id=u.id AND u.lease_token=a.token`);
+    await c.execute(sql`UPDATE results SET status='queued',current_result_attempt_id=NULL,sim_job_id=${job}::uuid
+      WHERE id IN (SELECT result_id FROM result_attempts WHERE sim_job_id=${job}::uuid)`);
+    const snapshot = (tx: DB) => tx.execute(sql`SELECT a.token,a.outcome,a.finished_at,u.id,u.state,u.lease_token,u.lease_owner,u.lease_until,
+      a.active_seconds,u.active_budget_seconds,u.attempts FROM progressive_cfd_attempts a JOIN progressive_cfd_units u ON u.id=a.unit_id
+      WHERE a.sim_job_id=${job}::uuid ORDER BY u.id`);
+    const before = await snapshot(c);
+    expect(before).toHaveLength(8);
+    expect(before.every(r => r.outcome === "running" && r.finished_at == null && r.state === "leased" && r.token === r.lease_token)).toBe(true);
+    const pointers = (tx: DB) => tx.execute(sql`SELECT cell.id,cell.current_result_attempt_id AS picked FROM result_attempts raw
+      JOIN results cell ON cell.id=raw.result_id WHERE raw.sim_job_id=${job}::uuid AND cell.current_result_attempt_id IS NOT NULL ORDER BY cell.id`);
+    await withRollbackFixture(c, "Preserve an unexpired original lease", async tx => {
+      await tx.execute(sql`UPDATE progressive_cfd_units SET lease_until=clock_timestamp()+interval '1 hour'
+        WHERE id=${envelope.scope.units[0].unitId}::uuid`);
+      await settleProgressiveRemoteJob(tx, job);
+      expect(await pointers(tx)).toHaveLength(0);
+    });
+    await withRollbackFixture(c, "Preserve live ingestion ownership", async tx => {
+      await tx.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,ingest_lease_expires_at=clock_timestamp()+interval '1 hour'
+        WHERE id=${job}::uuid`);
+      await settleProgressiveRemoteJob(tx, job);
+      expect(await pointers(tx)).toHaveLength(0);
+    });
+    expect(await settleProgressiveRemoteJob(c, job)).toMatchObject({ kind: "waiting" });
+    const published = await pointers(c);
+    expect(published.map(r => r.picked).sort()).toEqual([...ids].sort());
+    expect(await snapshot(c)).toEqual(before);
+    expect(await c.execute(sql`SELECT j.status,j."ingestedAt",p.status AS promise FROM sim_jobs j JOIN sync_sweep_promises p
+      ON p.id=${envelope.promiseId}::uuid WHERE j.id=${job}::uuid`)).toEqual([{status:"ingesting",ingestedAt:null,promise:"active"}]);
+    expect(await settleProgressiveRemoteJob(c, job)).toMatchObject({ kind: "waiting" });
+    expect(await pointers(c)).toEqual(published);
+    await withProgressiveSyncApi(c, async app => {
+      await registerRoutes(app);
+      const [row] = await c.execute(sql`SELECT simulation_preset_revision_id AS revision FROM sim_jobs WHERE id=${job}::uuid`);
+      const detail = await app.inject({method:"GET",url:`/api/airfoils/${slug}?revisionId=${row.revision}`});
+      expect(detail.statusCode, detail.body).toBe(200);
+      const points = detail.json().polars.flatMap((p: {points: Array<{resultId: string; classificationState: string}>}) => p.points);
+      for (const r of published) expect(points).toContainEqual(expect.objectContaining({resultId:r.id,classificationState:"accepted"}));
+    });
   });
 }
 
