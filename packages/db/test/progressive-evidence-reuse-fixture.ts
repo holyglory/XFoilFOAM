@@ -378,6 +378,9 @@ export async function verifyProgressiveEvidenceReuse(
           const cumulative = structuredClone(repeated);
           cumulative.sequence += 1;
           const firstPoint = progressiveReportedPointSources(cumulative.result!)[0].point;
+          expect(firstPoint.evidence_artifacts).toContainEqual(expect.objectContaining({
+            kind: "manifest", metadata: { localEvidenceDisposition: "volume" },
+          }));
           const nextUnit = envelope.scope.units.find(unit => unit.alpha !== firstPoint.aoa_deg);
           expect(nextUnit).toBeDefined();
           const secondPoint = {

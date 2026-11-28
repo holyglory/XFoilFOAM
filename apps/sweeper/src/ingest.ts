@@ -6354,8 +6354,11 @@ export async function ingestResult(opts: {
     const artifacts = p.evidence_artifacts ?? [];
     // An earlier running report may leave a local archive awaiting terminal
     // acknowledgement. Keep that archive on the existing cleanup path.
-    if (resultAttemptId !== input.previousWorkerAttemptId ||
-      artifacts.some(artifact => artifact.metadata?.localEvidenceDisposition != null)) {
+    const needsArtifactRegistration = resultAttemptId !== input.previousWorkerAttemptId || artifacts.some(artifact => {
+      const disposition = artifact.metadata?.localEvidenceDisposition;
+      return disposition != null && disposition !== "volume";
+    });
+    if (needsArtifactRegistration) {
       const cleanups = await registerEvidenceArtifactsBatch(
         { db, engine, resultId: cell.id, resultAttemptId, airfoilId, simJobId, engineJobId, point: p, runtime },
         artifacts,
