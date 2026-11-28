@@ -78,6 +78,7 @@ export async function verifyProgressiveWorkerObservation(
                 mime_type: "application/json",
                 sha256: progressiveArchiveManifestSha256,
                 byte_size: progressiveArchiveManifestBytes.byteLength,
+                metadata: { localEvidenceDisposition: "volume" },
               },
             ],
           },
