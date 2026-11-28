@@ -12,6 +12,7 @@ from airfoilfoam.capabilities import LOCAL_TIME_STEP_VERSION, SOLVER_BUDGET_VERS
 from airfoilfoam.celery_app import celery_app
 from airfoilfoam.api.main import app
 from airfoilfoam.storage import JobStore
+from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
 from airfoilfoam.pipeline import CaseOutcome
 from airfoilfoam.models import (
     AirfoilInput,
@@ -873,7 +874,6 @@ def test_stable_queued_cancellation_fences_replay_without_solver_evidence(client
     from uuid import uuid4
     from airfoilfoam import tasks
     from airfoilfoam.execution_stop import execution_stop_proof
-    from airfoilfoam.models import EngineIdentity
 
     identity = str(uuid4())
     calls = []
@@ -896,14 +896,14 @@ def test_stable_queued_cancellation_fences_replay_without_solver_evidence(client
     monkeypatch.setattr(worker_control, "request_worker_control", lambda action, job_id, pool, engine: {
         "stop_proof": execution_stop_proof(store, job_id),
     })
-    request = {"execution_id": identity, "airfoil": {"name": "queued-n12", "coordinates": naca0012_selig_text}, "aoa": {"angles": [0]}}
+    request = {"execution_id": identity, "airfoil": {"name": "queued-n12", "coordinates": naca0012_selig_text}, "aoa": {"angles": [0]}, "expected_engine": OPENCFD_2606_IDENTITY.model_dump(mode="json")}
     if registered:
         submitted = client.post("/polars", json=request)
         assert submitted.status_code == 202 and submitted.json()["state"] == "pending"
         cancelled = client.post(f"/jobs/{identity}/cancel")
     else:
         assert client.post(f"/jobs/{identity}/cancel").status_code == 404
-        cancelled = client.post(f"/jobs/{identity}/cancel", json={"expected_engine": EngineIdentity().model_dump(mode="json")})
+        cancelled = client.post(f"/jobs/{identity}/cancel", json={"expected_engine": OPENCFD_2606_IDENTITY.model_dump(mode="json")})
     assert cancelled.status_code == 200
     assert cancelled.json()["execution_stopped"] is inventory_readable
     if not inventory_readable:
@@ -933,10 +933,9 @@ def test_cancel_terminalizes_partial_result_without_discarding_polars():
 @pytest.mark.parametrize("invalid", ["identity", "pool", "missing_engine"])
 def test_unregistered_cancellation_validates_scope_before_creating_a_tombstone(client, invalid):
     from uuid import uuid4
-    from airfoilfoam.models import EngineIdentity
 
     identity = "not-a-uuid" if invalid == "identity" else str(uuid4())
-    payload = {"expected_engine": EngineIdentity().model_dump(mode="json")}
+    payload = {"expected_engine": OPENCFD_2606_IDENTITY.model_dump(mode="json")}
     if invalid in {"pool", "missing_engine"}:
         payload["expected_execution_pool"] = "unrelated-execution-pool"
     if invalid == "missing_engine":

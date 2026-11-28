@@ -132,7 +132,7 @@ requires = ["schema"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "exec", "vitest", "run", "test/progressive-publication-selection.test.ts"]
 
 [test.exact-completion-retry]
-timeout_seconds = 1200
+timeout_seconds = 1800
 
 [test.exact-completion-retry.postgres]
 image = "postgres:16-alpine"
@@ -160,9 +160,16 @@ command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "typecheck"]
 name = "completion-retry-integration"
 tier = "development"
 requires = ["schema"]
-timeout_seconds = 600
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'bounded completion retry eligibility|bounded progressive numerical recovery' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+timeout_seconds = 1200
+command = ["/bin/bash", "scripts/dev/verify-historical-precise-retirement.sh", "database"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+
+[[test.exact-completion-retry.check]]
+name = "native-stop-and-cancellation"
+tier = "development"
+timeout_seconds = 300
+command = ["/bin/bash", "scripts/dev/verify-historical-precise-retirement.sh", "native"]
+diagnostic_sources = [{ format = "junit", path = "native.xml" }]
 
 [test.worker-outbox-replay]
 timeout_seconds = 900

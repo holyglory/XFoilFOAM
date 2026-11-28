@@ -439,6 +439,14 @@ export async function verifyProgressiveWorkerObservation(
     for (const foreignReply of [false, true]) {
       await expect(
         db.transaction(async (transaction) => {
+          // The last producer write can update the same case after the first
+          // partial read. Preserve those actual final values, not a fabricated
+          // extra case or a relabelled copy of the earlier 48-second snapshot.
+          const lateResult = structuredClone(result);
+          const latePoint = lateResult.polars[0].attempts![0];
+          latePoint.solver_active_seconds = 67;
+          latePoint.cl = 0.43;
+          latePoint.error = "later same-case unconverged history";
           const repairingEngine = {
             getJob: vi.fn(async () => structuredClone(status)),
             getExecutionStopProof: vi.fn(async () => structuredClone(proof)),
@@ -452,7 +460,7 @@ export async function verifyProgressiveWorkerObservation(
                 ...structuredClone(result),
                 state: "running",
               })
-              .mockResolvedValue(structuredClone(result)),
+              .mockResolvedValue(lateResult),
             cancelJob: vi.fn(async () => ({
               job_id: foreignReply ? randomUUID() : executionId,
               cancelled: true,
@@ -475,7 +483,18 @@ export async function verifyProgressiveWorkerObservation(
             WHERE sim_job_id=${executionId}::uuid ORDER BY sequence DESC LIMIT 1`);
             expect(
               (sealed.report as unknown as { result: JobResult }).result,
-            ).toEqual(persistedResult());
+            ).toEqual(normalizeProgressiveRemoteReportJson(lateResult));
+            const finalPoint = (sealed.report as unknown as { result: JobResult })
+              .result.polars[0].attempts![0];
+            expect(finalPoint).toMatchObject({
+              case_slug: result.polars[0].attempts![0].case_slug,
+              aoa_deg: result.polars[0].attempts![0].aoa_deg,
+              solver_active_seconds: 67,
+              cl: 0.43,
+              converged: false,
+            });
+            expect((sealed.report as unknown as { result: JobResult })
+              .result.polars[0].attempts).toHaveLength(1);
           }
           expect(repairingEngine.cancelJob).toHaveBeenCalledTimes(1);
           throw restore;

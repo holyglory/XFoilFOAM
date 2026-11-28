@@ -16404,9 +16404,25 @@ describe("subsonic through precise priority", () => {
       }));
     }
     await source.record(evidence);
+    // Exercise the shared admin/sweeper cancellation boundary. Cancellation
+    // alone must not release these measured historical units for a new solve.
+    expect(await claimSimJobCancellation(db, source.composed.jobId,
+      "historical precise dispatch retired after source preservation"))
+      .toMatchObject({ kind: "cancelled", remoteProgressive: false });
+    await expect(settleProgressiveCfdExecution(db, source.composed.jobId))
+      .rejects.toThrow("no persisted stop acknowledgement");
+    await expect(requeueProgressiveCompletionRetries(db, { campaignId: fixture.campaignId,
+      unitIds: first.map(lease => lease.id), expectedCount: 4 }))
+      .rejects.toThrow("candidate count changed");
+    expect(await db.execute(sql`SELECT unit.state,attempt.outcome,
+      unit.active_seconds,attempt.active_seconds AS attempt_seconds
+      FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+      WHERE attempt.sim_job_id=${source.composed.jobId}::uuid ORDER BY unit.ordinal`))
+      .toEqual(seconds.map(active => ({ state: "leased", outcome: "running",
+        active_seconds: active, attempt_seconds: active })));
     await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: source.composed.jobId,
       proof: executionStopProof(source.engineJobId) });
-    await db.update(simJobs).set({ status: "failed", ingestedAt: new Date() }).where(eq(simJobs.id, source.composed.jobId));
+    await db.update(simJobs).set({ engineState: "cancelled", ingestedAt: new Date() }).where(eq(simJobs.id, source.composed.jobId));
     await releaseResultClaimsForJob(db, source.composed.jobId, ["queued", "running"]);
     expect(await settleProgressiveCfdExecution(db, source.composed.jobId)).toMatchObject({ gaps: 4 });
     expect(await requeueProgressiveCompletionRetries(db, { campaignId: fixture.campaignId,
