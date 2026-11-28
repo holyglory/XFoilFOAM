@@ -642,6 +642,20 @@ This reduces repeated database requests, not the evidence required for completio
 An older worker's late failure cannot recreate a retry after a replacement has
 already staged that report. Archive references prefer the source report already
 acknowledged by the hub, even if an earlier report is staged later.
+
+When a worker report repeats earlier angles, the worker authenticates their
+signed point content and stored attempts. Artifacts already recorded on the
+worker volume can be reused. New angles still go through full ingestion.
+Archives awaiting a cleanup acknowledgement keep their existing verification.
+
+After a precise batch physically completes, the hub can add an accepted angle
+to its public polar while other angles in the final report are transferring.
+The final signed point, verified archive, reviewed classification and original
+solver recipe must agree. If every original unit still holds its expired lease,
+the hub checks the original promise and result owner again before publishing
+into an empty result slot. Unresolved angles keep their own campaign state
+and budget. Whole-batch settlement still checks all expected sources.
+
 Transient compact-delivery failures receive a durable retry deadline; an exact
 source conflict remains blocked instead of repeatedly occupying the transfer loop.
 Other eligible sources can continue. A successful exact replay clears its own
