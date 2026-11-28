@@ -1,6 +1,7 @@
 import fcntl
 import json
 import multiprocessing
+import time
 from uuid import uuid4
 
 import pytest
@@ -9,9 +10,46 @@ from airfoilfoam.config import Settings
 from airfoilfoam.execution_stop import execution_stop_proof, record_execution_owner
 from airfoilfoam.storage import JobStore
 from airfoilfoam.models import Polar, PolarPoint, PolarRequest, JobPhase, JobResult, JobState, JobStatus
-from airfoilfoam import tasks
 from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
 from airfoilfoam.submission import fence_stable_submission, register_stable_submission, SubmissionError
+
+
+CHILD_READY_TIMEOUT_S = 30
+CHILD_RELEASE_TIMEOUT_S = 60
+CHILD_EXIT_TIMEOUT_S = 10
+
+
+def wait_for_child_event(event, process, phase, timeout=CHILD_READY_TIMEOUT_S):
+    """Wait for actual readiness, reporting early child death independently."""
+    started = time.monotonic()
+    while not event.wait(min(0.05, max(0, timeout - (time.monotonic() - started)))):
+        elapsed = time.monotonic() - started
+        if process.exitcode is not None:
+            raise AssertionError(
+                f"{phase}: child exited before signaling (exitcode={process.exitcode}, elapsed={elapsed:.3f}s)"
+            )
+        if elapsed >= timeout:
+            raise AssertionError(
+                f"{phase}: child has not signaled after {elapsed:.3f}s "
+                f"(alive={process.is_alive()}, exitcode={process.exitcode})"
+            )
+    return time.monotonic() - started
+
+
+def stop_test_child(process):
+    if process.pid is None:
+        return
+    if process.is_alive():
+        process.terminate()
+    process.join(CHILD_EXIT_TIMEOUT_S)
+    if process.is_alive():
+        process.kill()
+        process.join(CHILD_EXIT_TIMEOUT_S)
+    assert not process.is_alive(), "Owned publication-test child did not exit"
+
+
+def exit_without_readiness():
+    return
 
 
 def retained_partial(job_id):
@@ -31,7 +69,7 @@ def publish_late_snapshot(settings, job_id, ready, release):
     status = JobStatus(job_id=job_id, state=JobState.running, phase=JobPhase.solving_urans,
                        completed_cases=2, total_cases=7)
     ready.set()
-    if not release.wait(5):
+    if not release.wait(CHILD_RELEASE_TIMEOUT_S):
         raise TimeoutError("Test never released the delayed publication")
     store.write_result(result)
     store.write_status(status)
@@ -42,14 +80,18 @@ def publish_paused_result(settings, job_id, ready, release):
         def _write_json_atomic(self, path, payload):
             if path.name == "result.json":
                 ready.set()
-                if not release.wait(5):
+                if not release.wait(CHILD_RELEASE_TIMEOUT_S):
                     raise TimeoutError("Test never released the result replacement")
             super()._write_json_atomic(path, payload)
 
     PausedStore(settings).write_result(retained_partial(job_id))
 
 
-def fail_after_partial(settings, job_id, started, finished):
+def fail_after_partial(settings, job_id, started, finished, startup_delay=0):
+    # Model a child that is alive but still starting while its sibling owns the
+    # publication lock. Success remains the event, exit and stored-result proof.
+    if startup_delay:
+        time.sleep(startup_delay)
     started.set()
     JobStore(settings).terminalize_result(JobResult(job_id=job_id, state=JobState.failed, message="worker failed"))
     finished.set()
@@ -94,6 +136,21 @@ def test_stop_requires_the_real_execution_lock_and_no_remaining_children(executi
     assert stopped["fence"] == "cancel_marker"
 
 
+def test_publication_readiness_rejects_a_child_that_exits_without_signaling():
+    context = multiprocessing.get_context("spawn")
+    ready = context.Event()
+    child = context.Process(target=exit_without_readiness)
+    child.start()
+    try:
+        with pytest.raises(AssertionError, match="child exited before signaling .*exitcode=0"):
+            wait_for_child_event(ready, child, "exited producer")
+        child.join(CHILD_EXIT_TIMEOUT_S)
+        assert child.exitcode == 0
+        assert not ready.is_set()
+    finally:
+        stop_test_child(child)
+
+
 @pytest.mark.parametrize("terminal_state", [JobState.completed, JobState.failed, JobState.cancelled])
 @pytest.mark.parametrize("status_first", [False, True])
 def test_completed_execution_is_inspected_without_cancelling_or_modifying_its_result(execution, terminal_state, status_first):
@@ -107,7 +164,7 @@ def test_completed_execution_is_inspected_without_cancelling_or_modifying_its_re
     writer = context.Process(target=publish_late_snapshot, args=(store.settings, job_id, ready, release))
     writer.start()
     try:
-        assert ready.wait(5)
+        wait_for_child_event(ready, writer, "late publisher ready")
         terminal = partial.model_copy(update={"state": terminal_state, "message": "authoritative terminal result"})
         status = JobStatus(job_id=job_id, state=terminal_state, phase=JobPhase(terminal_state.value),
                            completed_cases=2, total_cases=7, message=terminal.message)
@@ -123,7 +180,7 @@ def test_completed_execution_is_inspected_without_cancelling_or_modifying_its_re
         status_original = (store.job_dir(job_id) / "status.json").read_bytes()
         sidecars = {path.name: path.read_bytes() for path in (store.job_dir(job_id) / "continuation-metadata").glob("*.json")}
         release.set()
-        writer.join(5)
+        writer.join(CHILD_EXIT_TIMEOUT_S)
         assert writer.exitcode == 0
         assert store.read_status(job_id).state is terminal_state
         assert (store.job_dir(job_id) / "status.json").read_bytes() == status_original
@@ -141,9 +198,7 @@ def test_completed_execution_is_inspected_without_cancelling_or_modifying_its_re
         assert result_path.read_bytes() == original
     finally:
         release.set()
-        if writer.is_alive():
-            writer.terminate()
-        writer.join(5)
+        stop_test_child(writer)
     result_path = store.job_dir(job_id) / "result.json"
     proof = execution_stop_proof(store, job_id)
     assert proof["execution_stopped"] is True
@@ -159,7 +214,8 @@ def test_completed_execution_is_inspected_without_cancelling_or_modifying_its_re
     assert execution_stop_proof(store, job_id)["execution_stopped"] is True
 
 
-def test_terminal_publication_serializes_with_partial_replacement_across_processes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("terminal_startup_delay", [0, 5.25], ids=["normal-start", "slow-start"])
+def test_terminal_publication_serializes_with_partial_replacement_across_processes(tmp_path, monkeypatch, terminal_startup_delay):
     settings = Settings(data_dir=tmp_path / "data")
     store = JobStore(settings)
     job_id = "partial-replacement-race"
@@ -171,19 +227,19 @@ def test_terminal_publication_serializes_with_partial_replacement_across_process
     context = multiprocessing.get_context("spawn")
     ready, release, started, finished = [context.Event() for _ in range(4)]
     partial = context.Process(target=publish_paused_result, args=(settings, job_id, ready, release))
-    terminal = context.Process(target=fail_after_partial, args=(settings, job_id, started, finished))
+    terminal = context.Process(target=fail_after_partial, args=(settings, job_id, started, finished, terminal_startup_delay))
     partial.start()
     try:
-        assert ready.wait(5)
+        wait_for_child_event(ready, partial, "partial publisher holds lock")
         with (store.job_dir(job_id) / ".publication.lock").open("a") as contender:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         terminal.start()
-        assert started.wait(5)
+        wait_for_child_event(started, terminal, "terminal publisher started")
         assert not finished.is_set()
         release.set()
-        partial.join(5)
-        terminal.join(5)
+        partial.join(CHILD_EXIT_TIMEOUT_S)
+        terminal.join(CHILD_EXIT_TIMEOUT_S)
         assert partial.exitcode == terminal.exitcode == 0
         assert finished.is_set()
         result = store.read_result(job_id)
@@ -194,13 +250,11 @@ def test_terminal_publication_serializes_with_partial_replacement_across_process
     finally:
         release.set()
         for process in (partial, terminal):
-            if process.pid is not None:
-                if process.is_alive():
-                    process.terminate()
-                process.join(5)
+            stop_test_child(process)
 
 
 def test_worker_exception_preserves_partial_histories_and_terminal_stop_proof(tmp_path, monkeypatch):
+    from airfoilfoam import tasks
     from types import SimpleNamespace
     from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
 
@@ -261,6 +315,7 @@ def test_missing_or_wrong_scope_evidence_never_certifies_cancellation(execution,
 
 
 def test_cancelled_redelivery_cannot_restart_or_reassign_execution_ownership(tmp_path, monkeypatch):
+    from airfoilfoam import tasks
     settings = Settings(data_dir=tmp_path / "data")
     store = JobStore(settings)
     request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"},
@@ -286,6 +341,7 @@ def test_cancelled_redelivery_cannot_restart_or_reassign_execution_ownership(tmp
 
 
 def test_queued_cancellation_can_prove_no_execution_without_inventing_a_worker_owner(tmp_path, monkeypatch):
+    from airfoilfoam import tasks
     settings = Settings(data_dir=tmp_path / "data")
     store = JobStore(settings)
     request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"}, "aoa": {"angles": [0]}, "expected_engine": OPENCFD_2606_IDENTITY})
