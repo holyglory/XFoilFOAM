@@ -264,7 +264,7 @@ def test_cancelled_redelivery_cannot_restart_or_reassign_execution_ownership(tmp
     settings = Settings(data_dir=tmp_path / "data")
     store = JobStore(settings)
     request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"},
-                                          "aoa": {"angles": [0]}})
+                                          "aoa": {"angles": [0]}, "expected_engine": OPENCFD_2606_IDENTITY})
     job_id = "cancelled-redelivery"
     store.create(job_id, request)
     record_execution_owner(store, job_id)
@@ -288,7 +288,7 @@ def test_cancelled_redelivery_cannot_restart_or_reassign_execution_ownership(tmp
 def test_queued_cancellation_can_prove_no_execution_without_inventing_a_worker_owner(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path / "data")
     store = JobStore(settings)
-    request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"}, "aoa": {"angles": [0]}})
+    request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"}, "aoa": {"angles": [0]}, "expected_engine": OPENCFD_2606_IDENTITY})
     job_id = "cancelled-before-first-worker"
     store.create(job_id, request)
     store.mark_cancelled(job_id)
@@ -361,7 +361,7 @@ def test_current_route_unregistered_cancellation_requires_real_fence_and_blocks_
 @pytest.mark.parametrize("invalid", ["wrong_marker", "missing_marker", "running_status", "terminal_result", "remaining_child"])
 def test_never_started_proof_rejects_missing_or_contradictory_evidence(tmp_path, monkeypatch, invalid):
     store = JobStore(Settings(data_dir=tmp_path / "data"))
-    request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"}, "aoa": {"angles": [0]}})
+    request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"}, "aoa": {"angles": [0]}, "expected_engine": OPENCFD_2606_IDENTITY})
     job_id = "invalid-never-started-proof"
     store.create(job_id, request)
     store.mark_cancelled(job_id)
@@ -385,7 +385,7 @@ def test_never_started_proof_rejects_missing_or_contradictory_evidence(tmp_path,
 
 def test_starting_execution_consumes_the_unstarted_fence_before_physical_work(tmp_path):
     store = JobStore(Settings(data_dir=tmp_path / "data"))
-    request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"}, "aoa": {"angles": [0]}})
+    request = PolarRequest.model_validate({"airfoil": {"name": "unused", "coordinates": "not loaded"}, "aoa": {"angles": [0]}, "expected_engine": OPENCFD_2606_IDENTITY})
     job_id = "starting-consumes-fence"
     store.create(job_id, request)
     marker = store.job_dir(job_id) / ".execution-not-started.json"
