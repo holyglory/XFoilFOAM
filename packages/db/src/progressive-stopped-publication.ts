@@ -9,7 +9,8 @@ import { readProgressiveRemoteRetention, readStoppedPublicationSources } from ".
 import { progressiveReportedPointSources, type ProgressiveRemoteReport } from "./progressive-remote-report";
 import { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
 import { assertProgressiveRemoteEvidenceAttempt } from "./progressive-remote-evidence-receipts";
-import { assertProgressiveRemotePhysicalCase } from "./progressive-remote-point-projection";
+import { assertProgressiveRemotePhysicalCase, precisePointMatchesSignedSolver } from "./progressive-remote-point-projection";
+import type { SimulationSetupSnapshot } from "./simulation-setup";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import { progressiveEvidencePreservesGeometry } from "./progressive-evidence-geometry";
 import { ProgressiveCfdEvidenceScopeClosed } from "./progressive-storage-recovery-scope";
@@ -182,7 +183,6 @@ export async function readStoppedAcceptedProgressivePublication(
           WHERE review.result_id=result.id AND review."revokedAt" IS NULL
           ORDER BY review."createdAt" DESC,review.id DESC LIMIT 1),'') NOT IN ('exclude','defer')`);
     if (!raw) continue;
-    if (originalOwnersOnly && raw.cell_owner !== executionId) continue;
     const unit = units.find((item) => item.token === raw.attempt_token && item.aoa_deg === raw.aoa_deg);
     if (!unit || unit.airfoil_id !== job.airfoil_id || raw.airfoil_id !== job.airfoil_id ||
       raw.cell_airfoil_id !== raw.airfoil_id || raw.cell_aoa_deg !== raw.aoa_deg ||
@@ -192,6 +192,9 @@ export async function readStoppedAcceptedProgressivePublication(
       canonicalAnalysisJson(unit.current_recipe) !== canonicalAnalysisJson(unit.recipe) ||
       analysisContentHash({ sourceRevisionId: unit.source_revision_id, recipe: unit.recipe }) !== unit.execution_recipe_id ||
       !matchesOriginalAttemptDigest(raw, raw.evidence_signature)) refuse();
+    if (originalOwnersOnly && (raw.cell_owner !== executionId ||
+        !precisePointMatchesSignedSolver(String(raw.regime), unit.snapshot as SimulationSetupSnapshot, unit.recipe, envelope.request)))
+      continue;
     const unleased = unit.lease_token == null && unit.lease_owner == null && unit.lease_until == null;
     const retired = unit.outcome !== "running" && unleased && ["pending","gap","complete"].includes(String(unit.state));
     if (raw.selected == null && (raw.foreign_promise || unit.physically_superseded ||

@@ -1,4 +1,7 @@
 import type { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
+import { progressiveSolverIsTransient } from "@aerodb/core";
+import type { SimulationSetupSnapshot } from "./simulation-setup";
+import type { PolarRequest } from "../../engine-client/src";
 import {
   failedForPoint,
   fidelityForPoint,
@@ -9,6 +12,27 @@ import {
   stalledForPoint,
   steadyHistoryForPoint,
 } from "../../engine-client/src";
+
+export function precisePointMatchesSignedSolver(
+  regime: string, snapshot: SimulationSetupSnapshot, recipe: unknown, request: PolarRequest,
+): boolean {
+  const solver = snapshot.solver;
+  const family = solver.flowSolverFamily;
+  const signed = request.solver;
+  const selection = (recipe as { selection?: { solver?: string } } | null)?.selection;
+  if (!family || selection?.solver !== family || signed?.flow_solver_family !== family) return false;
+  let transient: boolean;
+  try {
+    transient = progressiveSolverIsTransient(family, solver.timeCoordinate);
+  } catch {
+    return false;
+  }
+  if (regime === "urans") return transient && signed.force_transient === true && signed.urans_fidelity === "full";
+  return regime === "rans" && !transient && ["simpleFoam", "rhoSimpleFoam", "rhoCentralFoam"].includes(family) &&
+    (signed.force_transient === false || signed.force_transient === undefined) &&
+    (family !== "rhoCentralFoam" || (request.expected_local_time_step_version === 1 &&
+      signed.local_time_step_smoothing === solver.localTimeStepSmoothing));
+}
 
 type ReportedSource = NonNullable<
   Awaited<ReturnType<typeof resolveProgressiveRemoteEvidence>>

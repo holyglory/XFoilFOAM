@@ -894,7 +894,7 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
     await storeProgressiveRemoteReport(connection, { executionId, solverId: envelope.solverId, promiseId: envelope.promiseId, report: final });
     await applyProgressiveRemoteProgress(connection, executionId);
     if (incomplete) {
-      if (mode === "incomplete") await verifyOriginalStoppedOwnerPublication(connection, envelope, ids, String(job.slug));
+      await verifyOriginalStoppedOwnerPublication(connection, envelope, ids, String(job.slug), mode !== "nonsteady-rans");
       await verifyIncompleteStoppedPublication(connection, envelope, ids);
       const { verifySelectedIncompleteUnitReuse } = await import("./progressive-current-evidence-reuse-fixture");
       await verifySelectedIncompleteUnitReuse(connection, envelope, ids, mode !== "nonsteady-rans");
@@ -1158,7 +1158,7 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
   });
 }
 
-async function verifyOriginalStoppedOwnerPublication(db: DB, envelope: ProgressiveRemoteExecutionEnvelope, ids: string[], slug: string) {
+async function verifyOriginalStoppedOwnerPublication(db: DB, envelope: ProgressiveRemoteExecutionEnvelope, ids: string[], slug: string, matchesRecipe: boolean) {
   const job = envelope.scope.executionId;
   await withRollbackFixture(db, "Restore wholly owned stopped final", async c => {
     await c.execute(sql`UPDATE sim_jobs SET status='ingesting',engine_state='completed',"ingestedAt"=NULL,
@@ -1189,7 +1189,7 @@ async function verifyOriginalStoppedOwnerPublication(db: DB, envelope: Progressi
     });
     expect(await settleProgressiveRemoteJob(c, job)).toMatchObject({ kind: "waiting" });
     const published = await pointers(c);
-    expect(published.map(r => r.picked).sort()).toEqual([...ids].sort());
+    expect(published.map(r => r.picked).sort()).toEqual(matchesRecipe ? [...ids].sort() : []);
     expect(await snapshot(c)).toEqual(before);
     expect(await c.execute(sql`SELECT j.status,j."ingestedAt",p.status AS promise FROM sim_jobs j JOIN sync_sweep_promises p
       ON p.id=${envelope.promiseId}::uuid WHERE j.id=${job}::uuid`)).toEqual([{status:"ingesting",ingestedAt:null,promise:"active"}]);

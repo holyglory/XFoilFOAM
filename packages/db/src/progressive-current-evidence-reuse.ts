@@ -2,7 +2,6 @@ import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-ev
 import { resolveStoredProgressiveReport } from "./progressive-report-reader";
 import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
-import { progressiveSolverIsTransient } from "@aerodb/core";
 import type { SimulationSetupSnapshot } from "./simulation-setup";
 import { precalcCellLockKey } from "./precalc-cell-lock";
 import type { DB } from "./client";
@@ -16,7 +15,7 @@ import { isFinalProgressiveRemoteReport, validateProgressiveRemoteReport } from 
 import { progressiveRetentionReader, readSelectedPrecisePointSource, withPreparedProgressiveRemoteRetention } from "./progressive-remote-retention";
 import { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
 import { assertProgressiveRemoteEvidenceAttempt } from "./progressive-remote-evidence-receipts";
-import { assertProgressiveRemotePhysicalCase } from "./progressive-remote-point-projection";
+import { assertProgressiveRemotePhysicalCase, precisePointMatchesSignedSolver } from "./progressive-remote-point-projection";
 import { POLAR_COMPATIBILITY_VERSION, resolveRevisionMethodCompatibilityHash } from "./polar-compatibility-cache";
 
 const MAX_CURRENT_REUSE_UNITS = 64;
@@ -243,16 +242,8 @@ async function reuseCurrentUnit(db: DB, candidate: Candidate): Promise<"reused" 
       FOR UPDATE OF cell FOR SHARE OF classification`);
     requireProof(accepted, "selected accepted precise point changed or reserved");
     if (accepted.regime === "rans") {
-      const solver = (scope.snapshot as SimulationSetupSnapshot).solver;
-      const request = sourceEnvelope.request.solver;
-      const selection = (scope.recipe as { selection?: { solver?: string } }).selection;
-      const family = solver.flowSolverFamily;
-      requireProof(family && ["simpleFoam", "rhoSimpleFoam", "rhoCentralFoam"].includes(family) &&
-        selection?.solver === family && request?.flow_solver_family === family && (request.force_transient === false || request.force_transient === undefined) &&
-        !await authenticate(() => progressiveSolverIsTransient(family, solver.timeCoordinate)) &&
-        (family !== "rhoCentralFoam" || (sourceEnvelope.request.expected_local_time_step_version === 1 &&
-          request.local_time_step_smoothing === solver.localTimeStepSmoothing)),
-      "RANS evidence requires its original signed steady request");
+      requireProof(precisePointMatchesSignedSolver("rans", scope.snapshot as SimulationSetupSnapshot, scope.recipe, sourceEnvelope.request),
+        "RANS evidence requires its original signed steady request");
     }
     const [currentGeometry] = await connection.execute(sql`SELECT points FROM airfoils WHERE id=${scope.airfoil_id}::uuid FOR SHARE`);
     requireProof(currentGeometry && canonicalAnalysisJson(currentGeometry.points) === canonicalAnalysisJson(scope.points), "geometry changed during reconciliation");
