@@ -117,4 +117,4 @@ def inside(request):
 
 
 if __name__ == "__main__":
-    print(json.dumps(inside(json.loads(sys.argv[1])), separators=(",", ":")))
+    print(json.dumps(inside(json.load(sys.stdin)), separators=(",", ":")))

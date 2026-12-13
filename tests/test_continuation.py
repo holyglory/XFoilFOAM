@@ -69,7 +69,8 @@ from airfoilfoam.openfoam.dialects import (
     OPENCFD_2406_IDENTITY,
     OPENCFD_2606_IDENTITY,
 )
-from airfoilfoam.openfoam.runner import InfrastructureError, OpenFOAMError
+from airfoilfoam.openfoam.budget import BudgetedRunner, begin_case_budget, case_solver_seconds
+from airfoilfoam.openfoam.runner import InfrastructureError, OpenFOAMError, RunResult, Runner
 from airfoilfoam.openfoam.execution import configure_flow_execution
 from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
 from airfoilfoam.pipeline import (
@@ -2267,12 +2268,419 @@ def test_timed_out_transient_leaves_restartable_state_for_continuation(tmp_path,
     assert (tmp_path / "staged" / "transient" / "0.05" / "U").is_file()
 
 
+
+@pytest.fixture
+def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
+    """Drive the real budget adapter, transient orchestration and staging seam."""
+    clock = [100.0]
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: clock[0])
+
+    class PublicationBuilder:
+        def write_transient(self, *_args, **_kwargs):
+            pass
+
+    def make(*, family="pimpleFoam", fidelity="full", mode="saved",
+             budgeted=True, n_proc=2, budget_seconds=10.0, resume=True):
+        case_dir = tmp_path / "source" / "cases" / "publication"
+        if family == "rhoPimpleFoam":
+            request = _make_compressible_saved_case(case_dir, naca0012_selig_text)
+            solver = SolverParams.model_validate({**request.solver.model_dump(), "urans_fidelity": fidelity})
+            fluid = request.fluid
+        else:
+            _make_saved_case(case_dir)
+            request = None
+            solver = SolverParams(
+                flow_solver_family=family, force_transient=True,
+                urans_fidelity=fidelity, transient_discard_fraction=0.0,
+                transient_auto_refine=False, write_images=[],
+            )
+            fluid = FLUID
+        tcase = case_dir / "transient"
+        monkeypatch.setattr(pipeline, "_case_builder", lambda *_args, **_kwargs: PublicationBuilder())
+        # For a fresh attempt, the existing prepare seam supplies this already
+        # staged mesh/state; the repair itself neither remeshes nor alters it.
+        monkeypatch.setattr(pipeline, "_prepare_transient_case", lambda *_a, **_k: (MeshParams(), {}))
+        controls_before = {p.name: p.read_bytes() for p in (tcase / "system").iterdir() if p.is_file()}
+        solver_before = solver.model_dump()
+        fields = {
+            p.name.removesuffix(".gz") for p in (tcase / "0.1").iterdir()
+            if p.is_file() and not p.name.startswith(".")
+        } | {"U", "p", "phi"}
+        if family == "rhoPimpleFoam":
+            fields |= {"T", "rho"}
+        commands, solver_timeouts, reconstruction_timeouts = [], [], []
+        cancelled = [False]
+
+        def native_time(directory, name):
+            saved = directory / name
+            saved.mkdir(parents=True, exist_ok=True)
+            for field in sorted(fields):
+                field_class = (
+                    "volVectorField" if field == "U"
+                    else "surfaceScalarField" if field == "phi" else "volScalarField"
+                )
+                value = "(1 0 0)" if field == "U" else "1"
+                (saved / field).write_text(
+                    f"FoamFile {{ version 2.0; format ascii; class {field_class}; object {field}; }}\n"
+                    f"dimensions [0 0 0 0 0 0 0];\ninternalField uniform {value};\nboundaryField {{}}\n"
+                    "// ************************************************************************* //\n"
+                )
+
+        def damage_gzip(field, kind):
+            data = field.read_bytes()
+            # Valid gzip header, reserved DEFLATE block type: a real zlib.error,
+            # distinct from an invalid gzip header or a truncated trailer.
+            corrupt_deflate = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x07" + b"\x00" * 8
+            if kind == "incomplete-gzip":
+                payload = gzip.compress(data)[:-8]
+            elif kind == "late-corrupt-gzip":
+                # A valid first member passes the initial read. The verifier
+                # must still consume the rest and reject the damaged member.
+                payload = gzip.compress(
+                    data + b" " * 8192 + b"\n// ************************************************************************* //\n"
+                ) + corrupt_deflate
+            elif kind == "partial-plain-valid-gzip":
+                payload = gzip.compress(data)
+                field.write_bytes(data[:-30])
+            else:
+                payload = corrupt_deflate
+            (field.parent / (field.name + ".gz")).write_bytes(payload)
+            if kind not in {"partial-plain-valid-gzip", "valid-plain-corrupt-gzip"}:
+                field.unlink()
+
+        class PublicationRunner(Runner):
+            external_paths_visible = False
+            settings = SimpleNamespace(
+                engine_identity=lambda: OPENCFD_2606_IDENTITY,
+                resolved_worker_cpu_budget=lambda: 4,
+            )
+
+            def run(self, root, command, timeout=7200, monitor=None):
+                commands.append((command, timeout))
+                if command.startswith("decomposePar") and " && " not in command:
+                    return RunResult(command, 0, "decomposed initial fields")
+                if command.startswith("reconstructPar"):
+                    reconstruction_timeouts.append(timeout)
+                    # All failures keep the exact native log for diagnosis.
+                    reconstruction_seconds = 0.5 if mode == "healthy" else 4.0
+                    clock[0] += min(reconstruction_seconds, timeout)
+                    if mode == "cancel-during-reconstruction":
+                        cancelled[0] = True
+                    if mode == "bad-reconstruction":
+                        return RunResult(command, 1, "native reconstructPar parse failure")
+                    if mode in {"reconstruction-timeout", "timeout-returncode"} or timeout < reconstruction_seconds:
+                        return RunResult(
+                            command, 124, "native reconstructPar timeout",
+                            timed_out=mode != "timeout-returncode",
+                        )
+                    if mode != "missing-root":
+                        if mode == "many-times":
+                            for i in range(1, 117):
+                                native_time(root, f"{0.1 + i * 0.0004:.8g}")
+                        native_time(root, "0.16" if mode == "different-root-time" else "0.15")
+                        if mode == "incomplete-root":
+                            field = root / "0.15" / "omega"
+                            field.write_bytes(field.read_bytes()[:-30])
+                        elif mode == "corrupt-deflate-root":
+                            damage_gzip(root / "0.15" / "omega", "corrupt-deflate")
+                        elif mode in {"newer-partial-root", "newer-complete-root"}:
+                            native_time(root, "0.16")
+                            if mode == "newer-partial-root":
+                                (root / "0.16" / "omega").unlink()
+                    return RunResult(command, 0, "native reconstructed time 0.15")
+
+                assert family in command, command
+                assert "stopAtWriteNowSignal" not in command
+                solver_timeouts.append(timeout)
+                clock[0] += min(2.0 if mode == "healthy" else 10.0, timeout)
+                segment = root / "postProcessing/forceCoeffs1/0.1/coefficient.dat"
+                segment.parent.mkdir(parents=True, exist_ok=True)
+                segment.write_text(_coeff_rows(0.1005, 0.15, dt=0.0005))
+                roots = [root / f"processor{rank}" for rank in range(n_proc)] if n_proc > 1 else [root]
+                for rank, rank_root in enumerate(roots):
+                    native_time(rank_root, "0.1")
+                    if mode == "many-times":
+                        for i in range(1, 117):
+                            native_time(rank_root, f"{0.1 + i * 0.0004:.8g}")
+                    if mode == "no-evolved-fields" or (mode == "missing-rank" and rank == n_proc - 1):
+                        continue
+                    saved_time = "0.16" if mode == "different-rank-times" and rank == n_proc - 1 else "0.15"
+                    native_time(rank_root, saved_time)
+                    if rank == 0:
+                        if mode in {"missing-omega", "missing-phi", "missing-rho"}:
+                            (rank_root / saved_time / mode.removeprefix("missing-")).unlink()
+                        elif mode == "incomplete-rank":
+                            field = rank_root / saved_time / "U"
+                            field.write_bytes(field.read_bytes()[:-30])
+                        elif mode in {
+                            "incomplete-gzip", "corrupt-deflate", "late-corrupt-gzip",
+                            "partial-plain-valid-gzip", "valid-plain-corrupt-gzip",
+                        }:
+                            damage_gzip(rank_root / saved_time / "omega", mode)
+                        elif mode in {"newer-partial-rank", "newer-complete-rank"}:
+                            native_time(rank_root, "0.16")
+                            if mode == "newer-partial-rank":
+                                (rank_root / "0.16" / "omega").unlink()
+                if mode == "cancel-after-solve":
+                    cancelled[0] = True
+                if mode == "march-stop":
+                    pipeline.write_march_stop(root, "march-rate guard: checkpoint status is unverified")
+                    return RunResult(command, 143, "Time = 0.15\nmarch stopped\n")
+                if mode == "healthy":
+                    return RunResult(command, 0, "Time = 0.15\nEnd\n")
+                return RunResult(command, 124, "Time = 0.15\nsolver timeout\n", timed_out=True)
+
+        inner = PublicationRunner()
+        if request is not None:
+            configure_flow_execution(inner, request)
+        runner = BudgetedRunner(inner, budget_seconds) if budgeted else inner
+        begin_case_budget(runner, SPEC)
+        if mode == "cancel-during-proof":
+            original_verify = pipeline._complete_march_field
+
+            def cancel_after_field_read(path, name):
+                valid = original_verify(path, name)
+                cancelled[0] = True
+                return valid
+
+            monkeypatch.setattr(pipeline, "_complete_march_field", cancel_after_field_read)
+
+        def cancel_check():
+            if cancelled[0]:
+                raise pipeline.JobCancelled("publication cancelled")
+
+        def call(*, outer_deadline=None):
+            if outer_deadline is not None:
+                return _run_transient_attempt(
+                    tcase, None, MeshParams(), {}, SPEC, fluid, RoughnessParams(),
+                    solver, runner, n_proc, 10.0, run_time=0.2, delta_t=1e-5,
+                    coeff_start_time=0.0, cancel_check=cancel_check,
+                    deadline=outer_deadline, solver_deadline=110.0,
+                )
+            return pipeline._run_transient(
+                case_dir, None, MeshParams(), SPEC, fluid, RoughnessParams(),
+                solver, runner, n_proc, 10.0, cancel_check=cancel_check,
+                resume=TransientResume(transient_start=0.0, resume_from=0.1) if resume else None,
+            )
+
+        return SimpleNamespace(
+            call=call, case_dir=case_dir, tcase=tcase, runner=runner, solver=solver,
+            commands=commands, solver_timeouts=solver_timeouts,
+            reconstruction_timeouts=reconstruction_timeouts, clock=clock,
+            controls_before=controls_before, solver_before=solver_before,
+            restart_fields=fields,
+        )
+
+    return make
+
+
+@pytest.mark.parametrize("family", ["pimpleFoam", "rhoPimpleFoam"])
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("budget_seconds", [10.0, 12.0])
+def test_precise_mpi_spent_solver_deadline_publishes_restart_without_more_solver_time(
+    precise_mpi_publication, tmp_path, family, resume, budget_seconds,
+):
+    """Must catch the zero-before-start incident through the real orchestration."""
+    case = precise_mpi_publication(family=family, resume=resume, budget_seconds=budget_seconds)
+    result = case.call()
+
+    assert result is not None and not result.quality.ok and not result.quality.can_refine
+    assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    assert case.solver_timeouts == [10.0]
+    assert case.reconstruction_timeouts == [300.0]  # Independent, finite non-solver allowance.
+    assert case.clock[0] == 114.0
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+    assert case.runner.progress("publication").cases[0].solver_running is False
+    assert case.solver.model_dump() == case.solver_before
+    assert {p.name: p.read_bytes() for p in (case.tcase / "system").iterdir() if p.is_file()} == case.controls_before
+
+    # Staging uses reconstructed root fields, conserves their bytes and leaves
+    # every source rank and native log in place. Repeated staging is lossless.
+    fields_before = {p.relative_to(case.tcase): _sha256(p) for p in case.tcase.glob("processor*/0.15/*")}
+    root_before = {p.name: _sha256(p) for p in (case.tcase / "0.15").iterdir()}
+    for name in ("staged", "staged-again"):
+        staged = tmp_path / name
+        source = stage_continuation_case(case.case_dir, staged)
+        assert source.resume_from == pytest.approx(0.15)
+        assert {p.name: _sha256(p) for p in (staged / "transient/0.15").iterdir()} == root_before
+        assert not list((staged / "transient").glob("processor*"))
+    assert fields_before == {p.relative_to(case.tcase): _sha256(p) for p in case.tcase.glob("processor*/0.15/*")}
+    assert "native reconstructed time 0.15" in (case.tcase / "log.reconstructPar").read_text()
+    assert "solver timeout" in (case.tcase / "log.pimpleFoam").read_text()
+    assert not (case.tcase / pipeline.URANS_RECOVERY_CHECKPOINT_DIR).exists()
+
+    # Even when the physical allocation has two seconds left, publication
+    # cannot reset the original tier deadline or launch another solver.
+    commands_before = list(case.commands)
+    with pytest.raises(pipeline.TransientTimeoutError, match="before the next same-case chunk"):
+        _run_transient_attempt(
+            case.tcase, None, MeshParams(), {}, SPEC, FLUID, RoughnessParams(),
+            case.solver, case.runner, 2, 10.0, run_time=0.2, delta_t=1e-5,
+            solver_deadline=110.0,
+        )
+    assert case.commands == commands_before
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+
+
+def test_healthy_precise_mpi_keeps_its_existing_shared_timing(precise_mpi_publication):
+    case = precise_mpi_publication(mode="healthy")
+    result = case.call(outer_deadline=110.0)
+    assert result is not None
+    assert pipeline.URANS_BUDGET_STOP_MARKER not in result.quality.reason
+    # The real adapter's latestTime reconstruction precedes the pipeline's
+    # newTimes publication. Neither gets a fresh timeout on a healthy solve.
+    assert case.reconstruction_timeouts == [10.0, 7.5]
+    assert case.clock[0] == 103.0
+    assert case_solver_seconds(case.runner, SPEC) == 2.0
+
+
+@pytest.mark.parametrize("mode", [
+    "no-evolved-fields", "missing-rank", "different-rank-times", "missing-omega",
+    "missing-phi", "missing-rho", "incomplete-rank", "incomplete-gzip",
+    "corrupt-deflate", "late-corrupt-gzip", "corrupt-deflate-root",
+    "partial-plain-valid-gzip", "valid-plain-corrupt-gzip",
+    "newer-partial-rank", "newer-complete-rank",
+    "newer-partial-root", "newer-complete-root",
+    "missing-root", "incomplete-root", "different-root-time",
+])
+def test_precise_mpi_publication_requires_complete_matching_rank_and_root_fields(
+    precise_mpi_publication, mode,
+):
+    case = precise_mpi_publication(family="rhoPimpleFoam", mode=mode)
+    with pytest.raises(pipeline.TransientTimeoutError) as caught:
+        case.call()
+    assert caught.value.restartable is False
+    assert pipeline.URANS_BUDGET_STOP_MARKER not in str(caught.value)
+    root_failure = mode in {
+        "missing-root", "incomplete-root", "different-root-time", "corrupt-deflate-root",
+        "newer-partial-root", "newer-complete-root",
+    }
+    assert case.reconstruction_timeouts == ([300.0] if root_failure else [])
+    expected_reason = "no evolved reconstructed checkpoint" if root_failure else "no evolved checkpoint"
+    assert expected_reason in str(caught.value)
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+    assert not (case.tcase / pipeline.URANS_RECOVERY_CHECKPOINT_DIR).exists()
+    assert (case.tcase / "processor0/0.1/U").is_file()  # Original/rank evidence retained.
+    if mode.startswith("newer-"):
+        retained = case.tcase if root_failure else case.tcase / "processor0"
+        assert (retained / "0.15" / "omega").is_file()  # Older complete data cannot mask latestTime.
+        assert (retained / "0.16" / "U").is_file()  # Newer forensic state also stays untouched.
+    if mode == "corrupt-deflate-root":
+        # The independent continuation consumer uses the same integrity reader;
+        # corrupt DEFLATE is a truthful unavailable source, never an escaping
+        # low-level zlib exception or an accepted restart.
+        with pytest.raises(OpenFOAMError, match="missing or incomplete fields"):
+            stage_continuation_case(case.case_dir, case.case_dir.parent / "corrupt-stage")
+
+
+@pytest.mark.parametrize("n_proc", [2, 4])
+def test_precise_mpi_streams_every_selected_restart_field_without_rereading_116_older_times(
+    precise_mpi_publication, monkeypatch, n_proc,
+):
+    case = precise_mpi_publication(family="rhoPimpleFoam", mode="many-times", n_proc=n_proc)
+    original_verify = pipeline._complete_march_field
+    verified = []
+
+    def verify(path, name):
+        valid = original_verify(path, name)
+        verified.append((path, valid))
+        return valid
+
+    monkeypatch.setattr(pipeline, "_complete_march_field", verify)
+    result = case.call()
+    assert result is not None and not result.quality.ok
+    selected_roots = [case.tcase] + [case.tcase / f"processor{rank}" for rank in range(n_proc)]
+    relied_on = {
+        directory / "0.15" / name
+        for directory in selected_roots for name in case.restart_fields
+    }
+    assert {path for path, _valid in verified} == relied_on
+    assert len(verified) == len(relied_on)  # One full EOF/CRC proof for every selected field.
+    assert all(valid for _path, valid in verified)
+    assert case.reconstruction_timeouts == [300.0]
+    for directory in selected_roots:
+        assert (directory / "0.1004" / "U").is_file()
+        assert (directory / "0.1464" / "U").is_file()
+
+
+@pytest.mark.parametrize("mode", ["bad-reconstruction", "reconstruction-timeout", "timeout-returncode"])
+def test_precise_mpi_independent_publication_failure_never_claims_continuation(
+    precise_mpi_publication, mode,
+):
+    case = precise_mpi_publication(mode=mode)
+    with pytest.raises(InfrastructureError, match="MPI reconstruction") as caught:
+        case.call()
+    assert pipeline.URANS_BUDGET_STOP_MARKER not in str(caught.value)
+    assert case.reconstruction_timeouts == [300.0]
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+    assert "native reconstructPar" in (case.tcase / "log.reconstructPar").read_text()
+    assert (case.tcase / "processor1/0.15/U").is_file()
+    assert not (case.tcase / pipeline.URANS_RECOVERY_CHECKPOINT_DIR).exists()
+
+
+@pytest.mark.parametrize("outer_deadline,expected_timeout", [(110.0, None), (111.5, 1.5)])
+def test_precise_mpi_publication_never_extends_explicit_infrastructure_deadline(
+    precise_mpi_publication, outer_deadline, expected_timeout,
+):
+    case = precise_mpi_publication()
+    with pytest.raises(InfrastructureError, match="MPI reconstruction"):
+        case.call(outer_deadline=outer_deadline)
+    assert case.reconstruction_timeouts == ([] if expected_timeout is None else [expected_timeout])
+    assert case.clock[0] <= outer_deadline
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+
+
+@pytest.mark.parametrize("mode", ["cancel-after-solve", "cancel-during-proof", "cancel-during-reconstruction"])
+def test_precise_mpi_publication_preserves_cancellation(
+    precise_mpi_publication, mode,
+):
+    case = precise_mpi_publication(mode=mode)
+    with pytest.raises(pipeline.JobCancelled):
+        case.call()
+    assert case.reconstruction_timeouts == ([300.0] if mode == "cancel-during-reconstruction" else [])
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+
+
+@pytest.mark.parametrize("fidelity,budgeted", [("precalc", True), ("full", False)])
+def test_fast_and_unbudgeted_mpi_keep_the_original_shared_deadline(
+    precise_mpi_publication, fidelity, budgeted,
+):
+    case = precise_mpi_publication(fidelity=fidelity, budgeted=budgeted)
+    with pytest.raises(InfrastructureError, match="could not start before the shared tier deadline"):
+        case.call()
+    assert case.reconstruction_timeouts == []
+    assert case.solver_timeouts == [10.0]
+
+
+def test_precise_serial_does_not_acquire_an_mpi_publication_stage(precise_mpi_publication):
+    case = precise_mpi_publication(n_proc=1)
+    result = case.call()
+    assert result is not None and not result.quality.ok
+    assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    assert case.reconstruction_timeouts == []
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+
+
+def test_precise_mpi_march_stop_keeps_signal_policy_and_requires_saved_rank_fields(
+    precise_mpi_publication, tmp_path,
+):
+    case = precise_mpi_publication(mode="march-stop")
+    result = case.call()
+    assert result is not None and not result.quality.ok
+    assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    assert case.reconstruction_timeouts == [300.0]
+    marker = pipeline.read_march_budget_marker(case.tcase)
+    assert "write_stop_signal" not in marker  # No new native opt-in or signal behavior.
+    assert all("stopAtWriteNowSignal" not in command for command, _timeout in case.commands)
+    assert stage_continuation_case(case.case_dir, tmp_path / "continued").resume_from == pytest.approx(0.15)
+
+
 @pytest.mark.parametrize("with_coefficients", [True, False])
 @pytest.mark.parametrize("timeout_attr", [True, False])
 def test_mpi_reconstruction_timeout_fails_without_false_continuation_marker(
     tmp_path, monkeypatch, with_coefficients, timeout_attr
 ):
-    """The common tier deadline covers MPI reconstruction too.
+    """A reconstruction timeout never proves a safely published checkpoint.
 
     Real MPI writes live under ``processor*`` until reconstruction succeeds.
     The continuation copier deliberately excludes those directories and can

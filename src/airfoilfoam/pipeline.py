@@ -9,6 +9,7 @@ Two entry points:
 from __future__ import annotations
 
 import gzip
+import zlib
 import hashlib
 import json
 import logging
@@ -5620,27 +5621,75 @@ def _complete_march_field(path: Path, name: str) -> bool:
             and re.search(rb'\bobject\s+"?' + re.escape(name.encode()) + rb'"?\s*;', header) is not None
             and tail.rstrip().endswith(b"// ************************************************************************* //")
         )
-    except (OSError, EOFError):
+    except (OSError, EOFError, zlib.error):
+        # BadGzipFile is an OSError; a damaged DEFLATE stream can instead
+        # raise zlib.error while streaming, including after a valid member.
         return False
 
 
 def _march_checkpoint_times(
     case_dir: Path, start_t: float, fields: tuple[str, ...], *, complete: bool = False,
 ) -> set[float]:
-    """Saved evolved times with every restart field; initial conditions do not count."""
-    times = set()
-    for child in case_dir.iterdir() if case_dir.is_dir() else ():
-        try:
-            value = float(child.name)
-            if not child.is_dir() or not math.isfinite(value) or value <= start_t:
-                continue
-            if all(any((child / suffix).is_file() and (child / suffix).stat().st_size > 0
-                       and (not complete or _complete_march_field(child / suffix, name))
-                       for suffix in (name, f"{name}.gz")) for name in fields):
-                times.add(value)
-        except (OSError, ValueError):
-            continue
-    return times
+    """Prove the evolved checkpoint that latestTime would actually select.
+
+    Never fall back to an older complete time below a newer partial write.
+    Discover times cheaply, then stream every required field of only the
+    selected restart to EOF. Earlier evidence stays untouched, but is not
+    relied on to authorize this continuation.
+    """
+    try:
+        latest = _latest_time_dir(case_dir) if case_dir.is_dir() else None
+        if latest is None:
+            return set()
+        value = float(latest.name)
+        if not math.isfinite(value) or value <= start_t:
+            return set()
+        for name in fields:
+            candidates = [
+                latest / suffix for suffix in (name, f"{name}.gz")
+                if (latest / suffix).exists() or (latest / suffix).is_symlink()
+            ]
+            # If both representations exist, neither may hide a partial or
+            # corrupt sibling that a restart reader could select.
+            if not candidates or not all(
+                path.is_file() and path.stat().st_size > 0
+                and (not complete or _complete_march_field(path, name))
+                for path in candidates
+            ):
+                return set()
+        if _latest_time_dir(case_dir) != latest:
+            return set()  # A newer write appeared during proof; do not certify the old one.
+        return {value}
+    except (OSError, ValueError):
+        return set()
+
+
+#: Publication is not physical integration (docs/progressive-polars.md).
+#: Keep one reconstructPar call finite and within the existing task hard limit;
+#: never add this allowance to a solver command or reset the tier solver clock.
+URANS_MPI_RECONSTRUCTION_TIMEOUT_S = 300.0
+
+
+def _precise_mpi_reconstruction_timeout(runner, spec, solver_params, n_proc) -> float | None:
+    if (
+        n_proc > 1
+        and solver_params.urans_fidelity == UransFidelity.full
+        and case_solver_remaining_seconds(runner, spec) is not None
+    ):
+        return URANS_MPI_RECONSTRUCTION_TIMEOUT_S
+    return None
+
+
+def _transient_attempt_deadlines(runner, spec, solver_params, n_proc, tier_deadline):
+    # This caller-created clock bounds solver integration across every chunk.
+    # An explicit whole-operation deadline on _run_transient_attempt remains
+    # independent and continues to cap reconstruction as well.
+    key = (
+        "solver_deadline"
+        if _precise_mpi_reconstruction_timeout(runner, spec, solver_params, n_proc) is not None
+        else "deadline"
+    )
+    return {key: tier_deadline}
 
 
 def _run_transient_attempt(
@@ -5663,8 +5712,12 @@ def _run_transient_attempt(
     coeff_start_time: float | None = None,
     cancel_check: CancelCheck = None,
     deadline: float | None = None,
+    solver_deadline: float | None = None,
 ) -> Optional[TransientResult]:
     _check_cancel(cancel_check)
+    reconstruction_timeout = _precise_mpi_reconstruction_timeout(
+        runner, spec, solver_params, n_proc
+    )
     dialect = dialect_for_runner(runner)
     if is_compressible(runner):
         if write_interval is None:
@@ -5686,11 +5739,12 @@ def _run_transient_attempt(
     start_t = _latest_time(tcase)
     end_t = start_t + run_time
     initial_remaining_timeout = float(timeout)
-    if deadline is not None:
-        initial_remaining_timeout = min(
-            initial_remaining_timeout,
-            max(0.0, float(deadline) - time.monotonic()),
-        )
+    for limit in (deadline, solver_deadline):
+        if limit is not None:
+            initial_remaining_timeout = min(
+                initial_remaining_timeout,
+                max(0.0, float(limit) - time.monotonic()),
+            )
     if initial_remaining_timeout <= 0.0:
         raise TransientTimeoutError(
             "URANS integration stopped by the wall-clock budget guard before "
@@ -5714,11 +5768,12 @@ def _run_transient_attempt(
     ) -> tuple[object, float, str | None, bool, OpenFOAMError | None]:
         nonlocal wall_seconds
         remaining = float(timeout)
-        if deadline is not None:
-            remaining = min(
-                remaining,
-                max(0.0, float(deadline) - time.monotonic()),
-            )
+        for limit in (deadline, solver_deadline):
+            if limit is not None:
+                remaining = min(
+                    remaining,
+                    max(0.0, float(limit) - time.monotonic()),
+                )
         if remaining <= 0.0:
             raise TransientTimeoutError(
                 "URANS integration stopped by the wall-clock budget guard before "
@@ -5931,31 +5986,44 @@ def _run_transient_attempt(
     checkpoint_fields = ("U", "p", "T") if is_compressible(runner) else ("U", "p")
     marker = read_march_budget_marker(tcase)
     native_checkpoint = bool(marker and marker.get("write_stop_signal") == MARCH_WRITE_STOP_SIGNAL)
-    if native_checkpoint:
-        # Preserve all launch fields, including the selected turbulence model's
-        # state. rhoPimpleFoam also AUTO_WRITEs rho and the face flux phi even
-        # when those two fields were calculated rather than supplied in 0/.
-        checkpoint_fields = tuple(sorted(launch_fields | {"U", "p", "T", "rho", "phi"}))
-    if march_stop:
+    precise_budget_stop = reconstruction_timeout is not None and timed_out
+    complete_checkpoint = native_checkpoint or precise_budget_stop
+    if complete_checkpoint:
+        # The independent publication window cannot turn initial or incomplete
+        # rank data into a continuation. Preserve every launch field, turbulence
+        # state and AUTO_WRITE flux/density field on every rank and at the root.
+        required_fields = launch_fields | {"U", "p", "phi"}
+        if native_checkpoint or is_compressible(runner):
+            required_fields |= {"T", "rho"}
+        checkpoint_fields = tuple(sorted(required_fields))
+    checkpoint_stop = march_stop or "solver timeout"
+    if march_stop or precise_budget_stop:
         roots = [tcase / f"processor{i}" for i in range(n_proc)] if n_proc > 1 else [tcase]
         checkpoint_times = set.intersection(*(
-            _march_checkpoint_times(root, start_t, checkpoint_fields, complete=native_checkpoint) for root in roots
+            _march_checkpoint_times(root, start_t, checkpoint_fields, complete=complete_checkpoint) for root in roots
         ))
         if not checkpoint_times:
             _remove_transient_recovery_checkpoint(checkpoint)
             raise TransientTimeoutError(
-                f"URANS {march_stop}; no evolved checkpoint was saved on every solver rank; "
+                f"URANS {checkpoint_stop}; no evolved checkpoint was saved on every solver rank; "
                 "continuation is unavailable (initial fields are not a restart of this trajectory)",
                 restartable=False,
             )
 
     if n_proc > 1:
-        reconstruct_timeout = remaining_timeout
-        if deadline is not None:
-            reconstruct_timeout = min(
-                reconstruct_timeout,
-                max(0.0, float(deadline) - time.monotonic()),
-            )
+        reconstruct_timeout = (
+            reconstruction_timeout if precise_budget_stop else remaining_timeout
+        )
+        # Only a stopped, registered precise MPI solve gets an independent
+        # publication window. Healthy, FAST and unbudgeted calls retain their
+        # previous shared timing. An outer deadline always caps publication.
+        limits = (deadline,) if precise_budget_stop else (deadline, solver_deadline)
+        for limit in limits:
+            if limit is not None:
+                reconstruct_timeout = min(
+                    reconstruct_timeout,
+                    max(0.0, float(limit) - time.monotonic()),
+                )
         if reconstruct_timeout <= 0.0:
             _check_cancel(cancel_check)
             _remove_transient_recovery_checkpoint(checkpoint)
@@ -5965,6 +6033,8 @@ def _run_transient_attempt(
                 "reconstructed and is not safely continuable"
             )
         else:
+            if precise_budget_stop:
+                _check_cancel(cancel_check)  # Integrity streaming may outlast a cancellation request.
             reconstruction = runner.application(
                 tcase,
                 "reconstructPar -newTimes",
@@ -6003,12 +6073,12 @@ def _run_transient_attempt(
                     "field state was not published and is not safely continuable"
                 )
         _check_cancel(cancel_check)
-    if march_stop and not checkpoint_times.intersection(
-        _march_checkpoint_times(tcase, start_t, checkpoint_fields, complete=native_checkpoint)
+    if (march_stop or precise_budget_stop) and not checkpoint_times.intersection(
+        _march_checkpoint_times(tcase, start_t, checkpoint_fields, complete=complete_checkpoint)
     ):
         _remove_transient_recovery_checkpoint(checkpoint)
         raise TransientTimeoutError(
-            f"URANS {march_stop}; no evolved reconstructed checkpoint was verified; "
+            f"URANS {checkpoint_stop}; no evolved reconstructed checkpoint was verified; "
             "continuation is unavailable", restartable=False,
         )
     _remove_transient_recovery_checkpoint(checkpoint)
@@ -6802,7 +6872,7 @@ def _extend_transient_until_periods(
                 refined=result.refined,
                 coeff_start_time=transient_start,
                 cancel_check=cancel_check,
-                deadline=deadline,
+                **_transient_attempt_deadlines(runner, spec, solver_params, n_proc, deadline),
             )
         except TransientTimeoutError as exc:
             if not exc.restartable:
@@ -7016,7 +7086,7 @@ def _run_transient(
             max_delta_t=write_interval,
             coeff_start_time=transient_start,
             cancel_check=cancel_check,
-            deadline=tier_deadline,
+            **_transient_attempt_deadlines(runner, spec, solver_params, n_proc, tier_deadline),
         )
     else:
         effective_steady_field_dir = steady_field_dir
@@ -7066,7 +7136,7 @@ def _run_transient(
             max_delta_t=STARTUP_MAX_DELTA_T_FACTOR * initial_delta_t,
             coeff_start_time=transient_start,
             cancel_check=cancel_check,
-            deadline=tier_deadline,
+            **_transient_attempt_deadlines(runner, spec, solver_params, n_proc, tier_deadline),
         )
     if first is None:
         return None
@@ -7209,7 +7279,7 @@ def _run_transient(
             refined=True,
             coeff_start_time=first.start_time,
             cancel_check=cancel_check,
-            deadline=tier_deadline,
+            **_transient_attempt_deadlines(runner, spec, solver_params, n_proc, tier_deadline),
         )
     except TransientTimeoutError as exc:
         if not exc.restartable:

@@ -277,6 +277,67 @@ def test_cleanup_rejects_unbounded_or_malformed_settings(
     assert not docker_log.exists()
 
 
+@pytest.mark.parametrize("kind", ["missing", "symlink"])
+def test_cleanup_and_core_guard_refuse_missing_or_symlinked_deploy_lock(tmp_path, monkeypatch, kind):
+    import importlib
+
+    root = tmp_path / "deploy"
+    root.mkdir()
+    env = _prune_env(tmp_path, root)
+    lock = Path(env["AIRFOILS_PRO_DEPLOY_LOCK_FILE"])
+    lock.unlink()
+    target = tmp_path / "unrelated-lock"
+    target.write_text("preserve this inode\n")
+    identity = target.stat()
+    if kind == "symlink":
+        lock.symlink_to(target)
+    completed = _run_prune(env)
+    assert completed.returncode == 2
+    assert "existing non-symlink regular file" in completed.stderr
+    assert not Path(env["DOCKER_LOG"]).exists()
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/deploy"))
+    maintenance = importlib.import_module("solver_core_maintenance")
+    monkeypatch.setattr(maintenance, "Path", lambda p: lock if p == "/tmp/airfoils-pro-deploy.lock" else Path(p))
+    with pytest.raises(maintenance.Held, match="canonical deployment lock missing"):
+        with maintenance.deploy_guard():
+            pytest.fail("an unsafe deployment lock must not admit maintenance")
+    assert lock.is_symlink() == (kind == "symlink")
+    if kind == "missing":
+        assert not lock.exists()
+    else:
+        assert lock.resolve() == target
+    assert target.stat() == identity
+    assert target.read_text() == "preserve this inode\n"
+
+
+def test_core_guard_shares_the_exact_deploy_inode_and_excludes_deployment(tmp_path, monkeypatch):
+    import importlib
+
+    lock = tmp_path / "deploy.lock"
+    lock.write_text("canonical inode\n")
+    lock.chmod(0o444)
+    before = lock.stat()
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/deploy"))
+    maintenance = importlib.import_module("solver_core_maintenance")
+    monkeypatch.setattr(maintenance, "Path", lambda p: lock if p == "/tmp/airfoils-pro-deploy.lock" else Path(p))
+    with maintenance.deploy_guard(), lock.open("rb") as probe:
+        assert (os.fstat(probe.fileno()).st_dev, os.fstat(probe.fileno()).st_ino) == (before.st_dev, before.st_ino)
+        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with lock.open("rb") as deployment:
+        fcntl.flock(deployment, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            with maintenance.deploy_guard():
+                pytest.fail("an exclusive deployment must exclude maintenance")
+    after = lock.stat()
+    assert (after.st_dev, after.st_ino, after.st_mode, after.st_uid, after.st_gid, after.st_mtime_ns) == (
+        before.st_dev, before.st_ino, before.st_mode, before.st_uid, before.st_gid, before.st_mtime_ns)
+    assert lock.read_text() == "canonical inode\n"
+
+
 def test_solver_core_soft_limit_is_inherited_and_reversible_for_the_exact_tree(tmp_path: Path) -> None:
     import json
     import resource
@@ -473,8 +534,115 @@ def test_preexisting_native_reader_holds_the_job_even_for_a_different_file(core_
     finally:child.terminate();child.wait(timeout=4)
 
 
+def _exercise_installed_worker_limit_transport(lib, project, tmp_path, monkeypatch):
+    import json
+    import resource
+    import runpy
+    import sys
+
+    host = runpy.run_path(str(lib / "solver_core_host.py"))
+    policy = runpy.run_path(str(lib / "solver_core_limits.py"))
+    program = (lib / "solver_core_limits.py").read_text()
+    script = """import ctypes,resource,subprocess,sys
+assert ctypes.CDLL(None).prctl(15,b'celery',0,0,0)==0
+hard=resource.getrlimit(resource.RLIMIT_CORE)[1]
+initial=min(8388608,hard) if hard>=0 else 8388608
+resource.setrlimit(resource.RLIMIT_CORE,(initial,hard))
+p=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(60)'])
+print(initial,flush=True)
+for line in sys.stdin:
+ if line.strip()=='inherit':
+  print(subprocess.check_output([sys.executable,'-I','-c','import resource;print(resource.getrlimit(resource.RLIMIT_CORE)[0])'],text=True).strip(),flush=True)
+ else:break
+p.terminate();p.wait()
+"""
+    process = subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, text=True, cwd=tmp_path, env={"PATH": os.defpath})
+    assert process.stdin and process.stdout
+    try:
+        initial = int(process.stdout.readline())
+        assert initial > 0
+        leader, live = policy["inspect_tree"](process.pid)
+        assert len(live) == 2
+        worker = dict(id="a" * 64, image="sha256:" + "b" * 64, started="2026-11-28T00:00:00Z",
+                      project=project, service="worker", pid=process.pid, pidMode="private",
+                      ulimits=[dict(Name="core", Soft=0, Hard=-1)])
+        binding = {k: worker[k] for k in ("id", "image", "started", "project", "service", "pid")}
+        # Many extinct generations of the same PID must remain reversible history,
+        # never authorization to restore a replacement process to a retired limit.
+        original = dict(worker=binding, leader=leader, rows={})
+        retired = next(r for r in live if r["pid"] == process.pid)
+        for index in range(2048):
+            row = {**retired, "start": leader["start"] + index + 1,
+                   "name": "retired-celery", "core": [initial // 2, retired["core"][1]]}
+            original["rows"][f"{row['pid']}:{row['start']}"] = row
+        original["rows"].update({f"{r['pid']}:{r['start']}": r for r in live})
+        state = tmp_path / "limits-state"
+        receipt = state / "limits" / worker["id"] / "original.json"
+        host["atomic_json"](receipt, original)
+        durable = receipt.read_bytes()
+        assert len(durable) > 279027 and len(original["rows"]) > 1759
+        pattern = tmp_path / "kernel-core-pattern"
+        pattern.write_text("core\n")
+        namespace = host["worker_limits"].__globals__
+        monkeypatch.setitem(namespace, "Path", lambda p: pattern if str(p) == "/proc/sys/kernel/core_pattern" else Path(p))
+        def container(selected, service):
+            assert (selected, service) == (project, "worker")
+            return worker.copy()
+        monkeypatch.setitem(namespace, "container", container)
+        actions = []
+        lose_reply = {"disable"}
+        # A disposable real tree stands in for PID 1's private container tree.
+        # Execute the installed program and its actual stdin entry point in a
+        # separate interpreter; only the inspection root is adapted for the fixture.
+        entry = '\nif __name__ == "__main__":'
+        assert program.count(entry) == 1
+        bridge = f'\n_fixture_inspect_tree = inspect_tree\ndef inspect_tree(root):\n    return _fixture_inspect_tree({process.pid} if root == 1 else root)\n'
+        code = program.replace(entry, bridge + entry)
+        def docker(*args, input=None, timeout=30):
+            assert args == ("exec", "-i", worker["id"], "python3", "-I", "-c", program)
+            assert timeout == 45
+            request = json.loads(input)
+            actions.append(request["action"])
+            if request["action"] != "inspect":
+                assert len(input.encode()) > 279027
+                assert {f"{r['pid']}:{r['start']}": r for r in request["rows"]} == original["rows"]
+                assert request["leader"] == leader and receipt.read_bytes() == durable
+            actual = subprocess.run([sys.executable, "-I", "-c", code], input=input,
+                                    text=True, capture_output=True, check=True, timeout=10,
+                                    env={"PATH": os.defpath})
+            if request["action"] in lose_reply:
+                lose_reply.remove(request["action"])
+                raise subprocess.TimeoutExpired("fixture-docker", timeout)
+            return actual.stdout.strip()
+        monkeypatch.setitem(namespace, "docker", docker)
+        own = resource.getrlimit(resource.RLIMIT_CORE)
+        with pytest.raises(subprocess.TimeoutExpired):
+            host["worker_limits"](project, state, "disable")
+        assert receipt.read_bytes() == durable
+        assert not (receipt.parent / "disable.json").exists()
+        assert all(r["core"][0] == 0 for r in policy["inspect_tree"](process.pid)[1])
+        worker["started"] = "2026-12-13T00:00:00Z"
+        count = len(actions)
+        with pytest.raises(RuntimeError, match="worker generation differs"):
+            host["worker_limits"](project, state, "restore")
+        assert actions[count:] == ["inspect"] and receipt.read_bytes() == durable
+        worker["started"] = binding["started"]
+        disabled = host["worker_limits"](project, state, "disable")
+        assert not disabled["held"] and not disabled["nonzeroSurvivors"]
+        process.stdin.write("inherit\n"); process.stdin.flush()
+        assert process.stdout.readline().strip() == "0"
+        restored = host["worker_limits"](project, state, "restore")
+        assert not restored["held"] and restored["originalSha256"] == disabled["originalSha256"]
+        assert receipt.read_bytes() == durable
+        assert policy["inspect_tree"](process.pid)[1] == live
+        assert resource.getrlimit(resource.RLIMIT_CORE) == own
+    finally:
+        process.communicate("exit\n", timeout=8)
+
+
 @pytest.mark.parametrize("explicit_lib", [False, True])
-def test_real_top_level_installer_installs_and_validates_the_solver_core_dropin(tmp_path, explicit_lib):
+def test_real_top_level_installer_installs_and_validates_the_solver_core_dropin(tmp_path, explicit_lib, monkeypatch):
     from shutil import which
 
     units=tmp_path/"units";sbin=tmp_path/"prefix"/"sbin"
@@ -511,6 +679,7 @@ def test_real_top_level_installer_installs_and_validates_the_solver_core_dropin(
                            str(units/"airfoils-docker-storage-prune.timer")],env=env,text=True,capture_output=True)
     assert verify.returncode==0,verify.stderr
     assert "enable --now airfoils-docker-storage-prune.timer" in (tmp_path/"ctl.log").read_text()
+    _exercise_installed_worker_limit_transport(lib, project, tmp_path, monkeypatch)
 
 
 def test_core_inspection_of_an_interrupted_claim_is_strictly_read_only(core_case):

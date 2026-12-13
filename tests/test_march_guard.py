@@ -404,6 +404,7 @@ def test_must_catch_march_stopped_chunk_grades_continuable(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("family,fidelity,n_proc,native,budgeted", [
     ("pimpleFoam", "precalc", 2, False, True),
+    ("pimpleFoam", "full", 2, False, True),
     ("rhoPimpleFoam", "full", 2, False, True),
     ("rhoPimpleFoam", "precalc", 1, False, True),
     ("rhoPimpleFoam", "precalc", 2, True, True),
@@ -594,7 +595,8 @@ def test_native_signal_fails_closed_when_pidfd_is_unavailable(tmp_path, monkeypa
 @pytest.mark.parametrize("mode", [
     "saved", "saved-interrupted", "absent", "partial-ranks", "missing-root", "incomplete-root",
     "missing-omega", "missing-phi", "missing-rho", "incomplete-write", "incomplete-gzip",
-    "bad-reconstruction", "reconstruction-timeout",
+    "bad-reconstruction", "reconstruction-timeout", "corrupt-deflate",
+    "newer-partial-rank", "newer-partial-root",
 ])
 def test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpoint(
     tmp_path, monkeypatch, mode,
@@ -632,10 +634,18 @@ def test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpo
             elif mode == "incomplete-write":
                 field = damaged / "nut"
                 field.write_bytes(field.read_bytes()[:-30])
-            elif mode == "incomplete-gzip":
+            elif mode in {"incomplete-gzip", "corrupt-deflate"}:
                 field = damaged / "omega"
-                (damaged / "omega.gz").write_bytes(gzip.compress(field.read_bytes())[:-8])
+                payload = (
+                    gzip.compress(field.read_bytes())[:-8]
+                    if mode == "incomplete-gzip"
+                    else b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x07" + b"\x00" * 8
+                )
+                (damaged / "omega.gz").write_bytes(payload)
                 field.unlink()
+            elif mode == "newer-partial-rank":
+                _write_time_dir(root / "processor2", "0.003")
+                (root / "processor2/0.003/omega").unlink()
         return True
 
     class InnerRunner:
@@ -665,6 +675,9 @@ def test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpo
                     _write_time_dir(root, saved_time)
                     if mode == "incomplete-root":
                         (root / saved_time / "omega").unlink()
+                    elif mode == "newer-partial-root":
+                        _write_time_dir(root, "0.003")
+                        (root / "0.003/omega").unlink()
                 return RunResult(app, 0, f"native reconstructed time {saved_time}")
             assert app == mpi_command
             assert "-opt-switch stopAtWriteNowSignal=12" in app
@@ -702,11 +715,14 @@ def test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpo
         with pytest.raises(error) as caught:
             call()
         assert URANS_BUDGET_STOP_MARKER not in str(caught.value)
-        if mode in {"absent", "partial-ranks", "missing-omega", "missing-phi", "missing-rho", "incomplete-write", "incomplete-gzip"}:
+        if mode in {
+            "absent", "partial-ranks", "missing-omega", "missing-phi", "missing-rho",
+            "incomplete-write", "incomplete-gzip", "corrupt-deflate", "newer-partial-rank",
+        }:
             assert "no evolved checkpoint" in str(caught.value)
             assert caught.value.restartable is False
             assert not any(app.startswith("reconstructPar") for app in commands)
-        elif mode in {"missing-root", "incomplete-root"}:
+        elif mode in {"missing-root", "incomplete-root", "newer-partial-root"}:
             assert "no evolved reconstructed checkpoint" in str(caught.value)
             assert caught.value.restartable is False
         else:
@@ -718,7 +734,10 @@ def test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpo
     expected_commands = ["decomposePar -latestTime -force", mpi_command]
     if mode == "saved":
         expected_commands.append("reconstructPar -latestTime")
-    if mode in {"saved", "saved-interrupted", "missing-root", "incomplete-root", "bad-reconstruction", "reconstruction-timeout"}:
+    if mode in {
+        "saved", "saved-interrupted", "missing-root", "incomplete-root",
+        "newer-partial-root", "bad-reconstruction", "reconstruction-timeout",
+    }:
         expected_commands.append("reconstructPar -newTimes")
     assert commands == expected_commands
 

@@ -21,12 +21,27 @@ const input = JSON.parse(bytes.toString("utf8"));
 const apply = mode === "--apply";
 if (apply && (!input || Object.keys(input).sort().join(",") !== "checkpoint,manifest"))
   throw new Error("Apply requires exactly the reviewed manifest and separate operator checkpoint confirmation");
+const selection = apply ? (input.manifest as UnusedCheckpointManifest)?.selection : input as UnusedCheckpointSelection;
+let verifyLegacyCheckpoint: import("./progressive-legacy-checkpoint-rearm").LegacyCheckpointLiveVerifier | undefined;
+if (selection?.recoveryKind === "legacy-same-owner-destination-v1") {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "hub" || !process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim())
+    throw new Error("Legacy recovery requires the configured hub and canonical report archive reader");
+  const { ProgressiveReportArchiveStore } = await import("../../../apps/sweeper/src/progressive-report-archive-store");
+  const { installProgressiveReportArchiveReader } = await import("./progressive-report-reader");
+  const bucket = process.env.AIRFOILFOAM_EVIDENCE_BUCKET.trim();
+  const store = new ProgressiveReportArchiveStore(bucket);
+  installProgressiveReportArchiveReader({read:(identity)=>{
+    if(identity.bucket!==bucket)throw new Error("Legacy report belongs to another archive bucket");
+    return store.read(identity);
+  }});
+  if (apply) ({ verifyLegacyCheckpointLive: verifyLegacyCheckpoint } = await import("./progressive-legacy-checkpoint-live"));
+}
 const { db, sql } = createClient({ max: 1,
   ...(!apply ? { connection: { default_transaction_read_only: "on" } } : {}) });
 try {
   const result = apply
     ? await rearmUnusedProgressiveCheckpoint(db, (input.manifest as UnusedCheckpointManifest)?.selection,
-      { apply: true, manifest: input.manifest as UnusedCheckpointManifest, checkpoint: input.checkpoint as SavedCheckpointConfirmation })
+      { apply: true, manifest: input.manifest as UnusedCheckpointManifest, checkpoint: input.checkpoint as SavedCheckpointConfirmation, verifyLegacyCheckpoint })
     : await rearmUnusedProgressiveCheckpoint(db, input as UnusedCheckpointSelection);
   console.log(JSON.stringify(result));
 } finally {

@@ -79,8 +79,10 @@ def worker_limits(project, state, action, service="worker"):
     native_pattern = Path("/proc/sys/kernel/core_pattern").read_text().strip()
     program = Path(__file__).with_name("solver_core_limits.py").read_text()
     def inside(request):
-        return json.loads(docker("exec", "-i", worker["id"], "python3", "-I", "-",
-                                 json.dumps(request, separators=(",", ":")), input=program, timeout=45))
+        # Keep the versioned program on argv and unbounded PID:start history
+        # on stdin; one receipt can exceed the kernel limit for a single argument.
+        return json.loads(docker("exec", "-i", worker["id"], "python3", "-I", "-c", program,
+                                 input=json.dumps(request, separators=(",", ":")), timeout=45))
     now = inside({"action": "inspect"})
     explicit = next((l for l in worker["ulimits"] or [] if l["Name"] == "core"), None)
     binding = {k: worker[k] for k in ("id", "image", "started", "project", "service", "pid")}

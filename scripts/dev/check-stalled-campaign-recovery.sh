@@ -36,8 +36,15 @@ case "$campaign_profile" in
     campaign_pattern='ingests native NUL failure diagnostics|polls long-unpolled and incremental jobs|budget continuation checkpoint authority|uses the effective stage for remote|admits one exact saved-case FAST continuation|continues one bounded precise full-URANS case|reopens only settled FAST budget gaps|refuses FAST budget extension|reconciles budget stops without releasing work|progressive remote dispatch composes only after authenticated capabilities|prefers one complete registered short-work group|progressive durable stage transitions|closes settled fast anchors without a NeuralFoil prior|progressive remote dispatch pins one exact'
     set -- @aerodb/db test/campaign-profile-enrollment.test.ts -t "$campaign_pattern"
     ;;
+  ordinary-original)
+    set -- @aerodb/sweeper test/ordinary-original-recovery.test.ts
+    ;;
   stage-selection)
     set -- @aerodb/db test/progressive-fast-v2-cohorts.test.ts
+    ;;
+  settlement)
+    # Full file: retain cold-history, independent-obligation and active-priority cases.
+    set -- @aerodb/db test/progressive-delivery-selection.test.ts
     ;;
   unused-checkpoint)
     set -- @aerodb/db test/progressive-unused-checkpoint-rearm.test.ts
@@ -63,6 +70,9 @@ case "$campaign_profile" in
   engine-evidence)
     set -- tests/test_retention.py tests/test_evidence_archive_verify_api.py
     ;;
+  recovery-operations)
+    set -- tests/test_ordinary_original_recovery.py tests/test_historical_original_recovery.py tests/test_deployment_storage_prune.py
+    ;;
   driver)
     set -- scripts/dev/test_stalled_campaign_coverage.py
     ;;
@@ -74,7 +84,7 @@ esac
 
 campaign_status=0
 case "$campaign_profile" in
-  driver|engine|engine-evidence)
+  driver|engine|engine-evidence|recovery-operations)
     "$campaign_python" -m pytest -q "$@" \
       --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml" || campaign_status=$?
     ;;

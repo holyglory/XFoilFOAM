@@ -843,6 +843,60 @@ it("selects closed terminal jobs with retained evidence for classification settl
     const readyIds = readyRows.map((row) => String(row.id));
     const unfinishedRows = await transaction.execute(sql`SELECT id FROM sim_jobs WHERE status='ingesting' ORDER BY id`);
     const unfinishedIds = new Set(unfinishedRows.map((row) => String(row.id)));
+    // One stopped job can satisfy several reasons at once. It must keep its
+    // closed-lane position exactly once, even with multiple expired units.
+    const overlapProbe = new Error("Restore overlapping settlement reasons");
+    await transaction.transaction(async (nested) => {
+      const overlapId = readyIds[0];
+      const clockId = readyIds[1];
+      const rawId = randomUUID();
+      const resultId = randomUUID();
+      const secondUnit = randomUUID();
+      await nested.execute(sql`UPDATE progressive_cfd_attempts SET outcome='running'
+        WHERE sim_job_id=${overlapId}::uuid`);
+      await nested.execute(sql`UPDATE progressive_cfd_units SET state='leased',lease_token=id,
+        lease_until=clock_timestamp()-interval '1 second' WHERE id=${overlapId}::uuid`);
+      await nested.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,state,lease_token,lease_until)
+        VALUES (${secondUnit}::uuid,${overlapId}::uuid,'leased',${secondUnit}::uuid,clock_timestamp()-interval '1 second')`);
+      await nested.execute(sql`INSERT INTO progressive_cfd_attempts(token,sim_job_id,outcome,unit_id,started_at)
+        VALUES (${secondUnit}::uuid,${overlapId}::uuid,'running',${secondUnit}::uuid,timestamptz '2020-01-01')`);
+      await nested.execute(sql`INSERT INTO results(id,current_result_attempt_id,sim_job_id)
+        VALUES (${resultId}::uuid,NULL,${overlapId}::uuid)`);
+      await nested.execute(sql`INSERT INTO result_attempts(id,result_id,sim_job_id,status,valid_for_polar)
+        VALUES (${rawId}::uuid,${resultId}::uuid,${overlapId}::uuid,'done',true)`);
+      await nested.execute(sql`INSERT INTO result_classifications VALUES (${rawId}::uuid,'accepted')`);
+      await nested.execute(sql`INSERT INTO progressive_remote_evidence_receipts
+        VALUES (${overlapId}::uuid,false,'physical',${rawId}::uuid)`);
+      const rawBefore = await nested.execute(sql`SELECT * FROM result_attempts WHERE id=${rawId}::uuid`);
+      const scope = [unfinishedRows[0].id, overlapId].map(String);
+      const overlapping = await selectSettlementJobs(nested, scope);
+      expect(overlapping.map((row) => row.sim_job_id)).toEqual(scope);
+      expect(overlapping.filter((row) => row.sim_job_id === overlapId)).toHaveLength(1);
+      expect(await nested.execute(sql`SELECT * FROM result_attempts WHERE id=${rawId}::uuid`)).toEqual(rawBefore);
+
+      // A long transaction must use the live wall clock for both kinds of
+      // lease. Setting the deadline after transaction start catches now().
+      await nested.execute(sql`UPDATE sim_jobs SET ingest_lease_token='clock-owner',
+        ingest_lease_expires_at=clock_timestamp()+interval '1 day' WHERE id=${clockId}::uuid`);
+      expect(await selectSettlementJobs(nested, [clockId])).toEqual([]);
+      await nested.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=clock_timestamp()
+        WHERE id=${clockId}::uuid`);
+      const [ingestClock] = await nested.execute(sql`SELECT ingest_lease_expires_at>now() AS after_start,
+        ingest_lease_expires_at<=clock_timestamp() AS due FROM sim_jobs WHERE id=${clockId}::uuid`);
+      expect(ingestClock).toMatchObject({ after_start: true, due: true });
+      expect(await selectSettlementJobs(nested, [clockId])).toHaveLength(1);
+      await nested.execute(sql`UPDATE sim_jobs SET "ingestedAt"=clock_timestamp() WHERE id=${clockId}::uuid`);
+      await nested.execute(sql`UPDATE progressive_cfd_units SET state='leased',lease_token=id,
+        lease_until=clock_timestamp()+interval '1 day' WHERE id=${clockId}::uuid`);
+      expect(await selectSettlementJobs(nested, [clockId])).toEqual([]);
+      await nested.execute(sql`UPDATE progressive_cfd_units SET lease_until=clock_timestamp()
+        WHERE id=${clockId}::uuid`);
+      const [unitClock] = await nested.execute(sql`SELECT lease_until>now() AS after_start,
+        lease_until<=clock_timestamp() AS due FROM progressive_cfd_units WHERE id=${clockId}::uuid`);
+      expect(unitClock).toMatchObject({ after_start: true, due: true });
+      expect(await selectSettlementJobs(nested, [clockId])).toHaveLength(1);
+      throw overlapProbe;
+    }).catch((error) => { if (error !== overlapProbe) throw error; });
     for (let pass = 0; pass < 2; pass += 1) {
       const selected = await selectSettlementJobs(transaction);
       const selectedIds = selected.map((row) => String(row.sim_job_id));
@@ -900,9 +954,42 @@ it("selects closed terminal jobs with retained evidence for classification settl
       VALUES (md5('late-attempt')::uuid,md5('late-result')::uuid,${lateId}::uuid,'done',false)`);
     await transaction.execute(sql`INSERT INTO progressive_remote_evidence_receipts(sim_job_id,storage_only)
       VALUES (${lateId}::uuid,false)`);
-    expect(await selectSettlementJobs(transaction, historyIds)).toEqual([
-      { sim_job_id: lateId, campaign_id: String(selected[0].campaign_id) },
-    ]);
+    const retainedByPreviousQuery = [{ sim_job_id: lateId, campaign_id: String(selected[0].campaign_id) }];
+    const invalidBefore = await transaction.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${lateId}::uuid`);
+    // Already-ingested invalid-only history has no publication action. This
+    // is the intentional eligibility delta from the frozen previous selector.
+    expect(await selectSettlementJobs(transaction, historyIds, retainedByPreviousQuery)).toEqual([]);
+    expect(await transaction.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${lateId}::uuid`)).toEqual(invalidBefore);
+    const obligationProbe = new Error("Restore invalid-only independent obligations");
+    await transaction.transaction(async (nested) => {
+      // Ingestion still owns invalid raw that has not been ingested yet.
+      await nested.execute(sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${lateId}::uuid`);
+      expect(await selectSettlementJobs(nested, [lateId])).toEqual(retainedByPreviousQuery);
+      await nested.execute(sql`UPDATE sim_jobs SET "ingestedAt"=timestamptz '2020-01-01' WHERE id=${lateId}::uuid`);
+      // Invalid raw must not suppress a stale lease or a cleared blocked unit.
+      await nested.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,state,lease_token,lease_until)
+        VALUES (${lateId}::uuid,${lateId}::uuid,'leased',${lateId}::uuid,clock_timestamp()-interval '1 second')`);
+      await nested.execute(sql`INSERT INTO progressive_cfd_attempts(token,sim_job_id,outcome,unit_id,started_at)
+        VALUES (${lateId}::uuid,${lateId}::uuid,'failed',${lateId}::uuid,timestamptz '2020-01-01')`);
+      expect(await selectSettlementJobs(nested, [lateId])).toEqual(retainedByPreviousQuery);
+      await nested.execute(sql`UPDATE progressive_cfd_units SET state='blocked',lease_token=NULL,lease_until=NULL
+        WHERE id=${lateId}::uuid`);
+      expect(await selectSettlementJobs(nested, [lateId])).toEqual(retainedByPreviousQuery);
+      // A newer attempt still suppresses that old unit recovery reason.
+      await nested.execute(sql`INSERT INTO progressive_cfd_attempts(token,sim_job_id,outcome,unit_id,started_at)
+        VALUES (md5('late-new-owner')::uuid,md5('late-foreign-job')::uuid,'complete',${lateId}::uuid,timestamptz '2020-01-02')`);
+      expect(await selectSettlementJobs(nested, [lateId], retainedByPreviousQuery)).toEqual([]);
+      // A stale running flag and an active promise are independent reasons.
+      await nested.execute(sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE token=${lateId}::uuid`);
+      expect(await selectSettlementJobs(nested, [lateId])).toEqual(retainedByPreviousQuery);
+      await nested.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed' WHERE token=${lateId}::uuid`);
+      await nested.execute(sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${lateId}::uuid`);
+      expect(await selectSettlementJobs(nested, [lateId])).toEqual(retainedByPreviousQuery);
+      throw obligationProbe;
+    }).catch((error) => { if (error !== obligationProbe) throw error; });
+    // A potentially valid unclassified raw row retains the ingested job.
+    await transaction.execute(sql`UPDATE result_attempts SET valid_for_polar=true WHERE sim_job_id=${lateId}::uuid`);
+    expect(await selectSettlementJobs(transaction, historyIds)).toEqual(retainedByPreviousQuery);
     await transaction.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,received_at)
       VALUES (${lateId}::uuid,2,clock_timestamp()-interval '2 hours')`);
     expect(await selectSettlementJobs(transaction, historyIds)).toEqual([]);
@@ -921,7 +1008,6 @@ it("selects closed terminal jobs with retained evidence for classification settl
     // Ingestion can finish before late evidence arrives. Classification releases
     // that history, while accepted evidence with a missing canonical point still
     // needs the independent publication repair path.
-    const retainedByPreviousQuery = [{ sim_job_id: lateId, campaign_id: String(selected[0].campaign_id) }];
     await transaction.execute(sql`INSERT INTO result_classifications(result_attempt_id,state)
       VALUES (md5('late-attempt')::uuid,'rejected')`);
     expect(await selectSettlementJobs(transaction, historyIds, retainedByPreviousQuery)).toEqual([]);

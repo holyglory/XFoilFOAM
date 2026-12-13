@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { verifyLegacyCheckpointRecovery, legacyScenarios } from "./progressive-legacy-checkpoint-rearm-fixture";
 import { sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { OPENCFD_2606_ENGINE } from "../../engine-client/src/engine-identity";
@@ -19,7 +20,7 @@ import {
 // checkpoint-authority integration fixtures cover normal claim/composition;
 // this isolated schema adds genuine concurrent recovery transactions without
 // changing their shared campaign fixtures or any public/canonical rows.
-const schema = `unused_checkpoint_${randomUUID().replaceAll("-", "")}`;
+const schema = `unused_checkpoint_${randomUUID().replace(/-/g, "")}`;
 const admin = createClient({ max: 1 });
 const client = createClient({ max: 3, connection: { search_path: `${schema},pg_catalog` } });
 const tables = [
@@ -34,6 +35,7 @@ const tables = [
   "progressive_cfd_recovery_plans", "progressive_cfd_recovery_claims", "progressive_publication_recoveries",
   "progressive_publication_recovery_claims", "campaign_local_step_policies", "progressive_cfd_local_step_claims",
   "progressive_scope_requests", "progressive_cfd_claim_turns", "polar_analysis_targets",
+  "sync_brokered_evidence_uploads", "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs", "force_history",
 ] as const;
 const id = Object.fromEntries(["campaign", "plan", "epoch", "generation", "work", "unit", "revision",
   "executionRevision", "airfoil", "older", "source", "failed", "sourceJob", "failedJob", "raw", "solver", "otherSolver", "promise"]
@@ -396,4 +398,16 @@ describe("explicit unused cross-host checkpoint recovery", () => {
     await expect(rearmUnusedProgressiveCheckpoint(client.db, { ...chosen, failedAttemptToken: later }))
       .rejects.toThrow(/latest stopped|another continuation/);
   });
+});
+
+// Separate legacy fixture extends this nearest operational suite and keeps all
+// original cross-host cases intact. Real immutable archive catalog rows are
+// rolled back; no trigger or public fixture cleanup exception is introduced.
+it.each(legacyScenarios)("authenticated legacy destination recovery: %s", async scenario => {
+  const rollback = new Error("rollback isolated legacy checkpoint fixture");
+  await expect(client.db.transaction(async raw => {
+    await verifyLegacyCheckpointRecovery(raw as unknown as DB,
+      { id, chosen, confirmation, recipe, target, request, scope, stop, insert }, scenario);
+    throw rollback;
+  })).rejects.toBe(rollback);
 });

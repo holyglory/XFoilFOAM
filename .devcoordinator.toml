@@ -5608,7 +5608,7 @@ diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [test.progressive-report-archive]
 # Host admission time counts against the complete graph's deadline.
-timeout_seconds = 7200
+timeout_seconds = 28800
 
 [[test.progressive-report-archive.check]]
 name = "deployment-storage-cleanup"
@@ -6456,7 +6456,7 @@ command = ["/bin/bash", "scripts/dev/verify-sweeper-retention-image.sh"]
 # Every database case owns its own PostgreSQL fixture. Existing release graphs
 # remain independent; this block creates no delivery target or publication step.
 [test.stalled-campaign-recovery]
-timeout_seconds = 7200
+timeout_seconds = 28800
 
 [test.stalled-campaign-recovery.postgres]
 image = "postgres:16-alpine"
@@ -6492,7 +6492,9 @@ env = { NODE_ENV = "test" }
 case_command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh"]
 cases = [
   { id = "campaign", args = ["campaign"], postgres = "default" },
+  { id = "ordinary-original", args = ["ordinary-original"], postgres = "default" },
   { id = "stage-selection", args = ["stage-selection"], postgres = "default" },
+  { id = "settlement", args = ["settlement"], postgres = "default" },
   { id = "unused-checkpoint", args = ["unused-checkpoint"], postgres = "default" },
   { id = "diagnostics", args = ["diagnostics"], postgres = "default" },
   { id = "authority", args = ["authority"], postgres = "default" },
@@ -6516,4 +6518,12 @@ tier = "development"
 requires = ["coverage-driver-contract"]
 timeout_seconds = 900
 command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "engine-evidence"]
+diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+
+[[test.stalled-campaign-recovery.check]]
+name = "python-recovery-operations"
+tier = "development"
+requires = ["coverage-driver-contract"]
+timeout_seconds = 900
+command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "recovery-operations"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]

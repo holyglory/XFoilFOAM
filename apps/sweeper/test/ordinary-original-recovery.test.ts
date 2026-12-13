@@ -1,0 +1,150 @@
+import { createHash, randomUUID } from 'node:crypto';
+import Fastify from 'fastify';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { sql } from 'drizzle-orm';
+import { createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
+  syncApiPermissions } from '@aerodb/db';
+import { withArchiveFixture } from './progressive-report-archive-fixture';
+import { register } from 'tsx/cjs/api';
+const unregister = register();
+const { ordinaryAuthority, withOrdinarySource } = await import('../../../scripts/deploy/hz-ordinary-original-authority.mjs');
+
+// Keep the real API routes/authentication and all real PG queries on the fixture's
+// rollback connection. Only the object-store engine is a controlled HTTP peer.
+const connection = vi.hoisted(() => ({db:null as unknown}));
+vi.mock('../../api/src/db', async original => ({
+  ...await original<typeof import('../../api/src/db')>(),
+  get db() { return connection.db; }, get syncDb() { return connection.db; },
+}));
+const client = createClient({max:1});
+beforeAll(() => {
+  expect(process.env.DATABASE_URL, 'This assertion requires its governed PostgreSQL case').toBeTruthy();
+  expect(process.env.PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB).toBe('1');
+});
+afterAll(async () => { await client.sql.end(); unregister(); });
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+it('authenticates ordinary restore through the real registered API and PG custody, refuses changed owners and exact generation drift', async () => {
+  await withArchiveFixture(client,'worker',async f => {
+    const db = f.db;
+    connection.db = db;
+    vi.stubEnv('AIRFOILFOAM_DEPLOYMENT_ROLE','remote-solver');
+    const token = 'isolated-ordinary-solver', control = 'isolated-ordinary-engine';
+    const app = Fastify(), engine = Fastify();
+    const { env } = await import('../../api/src/env');
+    const prior = {engineUrl:env.engineUrl,engineControlPlaneToken:env.engineControlPlaneToken};
+    let wrongGeneration = false, engineReads = 0;
+    const body = Buffer.from('The Python suite authenticates the real complete tar+zstd member stream.');
+    const sha = createHash('sha256').update(body).digest('hex');
+    const [j] = await db.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${f.executionId}::uuid`);
+    const envelope = (j.request_payload as {remoteProgressiveExecution:Record<string,any>}).remoteProgressiveExecution;
+    const [a] = await db.execute(sql`SELECT id,result_id,aoa_deg,engine_case_slug,airfoil_id FROM result_attempts WHERE id=${f.attemptId}::uuid`);
+    const report = f.reports[1]!;
+    const point = '1'.repeat(64), upload = randomUUID(), generation = '1793123873666597';
+    const remote = {bucket:'isolated-ordinary',objectKey:`solver-evidence/v1/sha256/${sha.slice(0,2)}/${sha}.tar.zst`,
+      generation,storedSha256:sha,storedByteSize:body.length,tarSha256:'2'.repeat(64),tarByteSize:8192,
+      manifestSha256:'3'.repeat(64),manifestByteSize:512,zstdLevel:10,bundledFileCount:2,crc32c:'AAAAAA=='};
+    const receipt = {schemaVersion:1 as const,kind:'hub-progressive-evidence-custody' as const,
+      brokeredUploadId:upload,source:{solverId:String(envelope.solverId),promiseId:f.promiseId,engineJobId:f.executionId,
+        remoteResultAttemptId:String(a.id),remoteResultId:String(a.result_id),engineCaseSlug:String(a.engine_case_slug),
+        aoaDeg:Number(a.aoa_deg),progressiveEvidence:{sequence:report.sequence,reportContentSignature:report.contentSignature,pointContentSignature:point}},
+      remote,canonical:{resultId:randomUUID(),resultAttemptId:randomUUID(),artifactId:randomUUID(),archiveId:randomUUID()},
+      boundAt:new Date().toISOString()};
+    const signed = signProgressiveEvidenceCustodyReceipt(receipt,token);
+    try {
+      engine.post('/internal/evidence-uploads/download',async(req,reply) => {
+        expect(req.headers.authorization).toBe('Bearer '+control);
+        expect(req.body).toMatchObject({generation,storedSha256:sha});
+        engineReads++;
+        return reply.type('application/zstd').header('content-length',body.length).header('x-content-sha256',sha)
+          .header('x-gcs-generation',wrongGeneration?'1793123873666598':generation).send(body);
+      });
+      env.engineUrl = await engine.listen({host:'127.0.0.1',port:0});
+      env.engineControlPlaneToken = control;
+      const { registerSyncRoutes } = await import('../../api/src/sync-routes');
+      await registerSyncRoutes(app);
+      const origin = await app.listen({host:'127.0.0.1',port:0});
+      const base = origin+'/api/sync/v1';
+      const [settings] = await db.execute(sql`SELECT instance_id FROM sync_api_settings WHERE id=1`);
+      await db.execute(sql`UPDATE registered_remote_solvers SET instance_id=${String(settings.instance_id)},
+        auth_token_hash=${createHash('sha256').update(token).digest('hex')} WHERE id=${String(envelope.solverId)}::uuid`);
+      await db.execute(sql`UPDATE sync_api_settings SET enabled=true,remote_solver_auth_token=${token},
+        remote_solver_registered_id=${String(envelope.solverId)}::uuid,upstream_base_url=${base},remote_solver_enabled=true WHERE id=1`);
+      await db.insert(syncApiPermissions).values({dataType:'sweeps',canFetch:true,canPush:true}).onConflictDoUpdate({
+        target:syncApiPermissions.dataType,set:{canFetch:true,canPush:true}});
+      await db.execute(sql`UPDATE sync_sweep_promises SET source_base_url=${base} WHERE id=${f.promiseId}::uuid`);
+      await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload||jsonb_build_object('upstreamBaseUrl',${base}::text)
+        WHERE id=${f.executionId}::uuid`);
+      // Reuse migrated constraints/defaults/indexes; temp copies keep the wire
+      // fixture isolated from unrelated data and restore automatically on rollback.
+      for (const name of ['progressive_worker_hub_receipts','progressive_worker_archive_receipts',
+        'progressive_worker_archive_reclaims','solver_evidence_artifacts','sync_brokered_evidence_uploads'])
+        await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE public.${sql.identifier(name)} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES) ON COMMIT DROP`);
+      await db.execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+        VALUES(${f.executionId}::uuid,${report.sequence},${String(a.id)}::uuid,${point},
+          ${JSON.stringify({resultId:receipt.canonical.resultId,resultAttemptId:receipt.canonical.resultAttemptId})}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_worker_archive_receipts(sim_job_id,point_content_signature,brokered_upload_id,receipt)
+        VALUES(${f.executionId}::uuid,${point},${upload}::uuid,${JSON.stringify(signed)}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_worker_archive_reclaims(sim_job_id,point_content_signature,completed_at)
+        VALUES(${f.executionId}::uuid,${point},clock_timestamp())`);
+      await db.execute(sql`INSERT INTO solver_evidence_artifacts(result_id,result_attempt_id,engine_job_id,engine_case_slug,airfoil_id,kind,storage_key,mime_type,sha256,byte_size)
+        VALUES(${String(a.result_id)}::uuid,${String(a.id)}::uuid,${f.executionId},${String(a.engine_case_slug)},${String(a.airfoil_id)}::uuid,
+          'manifest',${'jobs/'+f.executionId+'/cases/'+a.engine_case_slug+'/a0/evidence/evidence_manifest.json'},'application/json',${remote.manifestSha256},${remote.manifestByteSize})`);
+      await db.insert(syncBrokeredEvidenceUploads).values({id:upload,idempotencyKey:randomUUID(),promiseId:f.promiseId,promisePointId:randomUUID(),
+        solverId:String(envelope.solverId),sourceInstanceId:randomUUID(),remoteResultId:String(a.result_id),remoteResultAttemptId:String(a.id),
+        aoaDeg:Number(a.aoa_deg),engineJobId:f.executionId,engineCaseSlug:String(a.engine_case_slug),...remote,
+        state:'bound',verifiedAt:new Date(),boundAt:new Date(),canonicalResultId:receipt.canonical.resultId,
+        canonicalResultAttemptId:receipt.canonical.resultAttemptId,canonicalArtifactId:receipt.canonical.artifactId});
+      // The assignment route uses its ordinary dispatch and real acknowledged
+      // remote-report metadata; preserve the fixture's original immutable report.
+      await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+        VALUES(${f.executionId}::uuid,${f.promiseId}::uuid,${String(envelope.solverId)}::uuid,1,${String(envelope.contentSignature)},${JSON.stringify(envelope)}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+        SELECT sim_job_id,sequence,content_signature,report FROM progressive_worker_reports WHERE sim_job_id=${f.executionId}::uuid`);
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=clock_timestamp() WHERE sim_job_id=${f.executionId}::uuid`);
+      const pin = {uploadId:upload,sourceSolverId:String(envelope.solverId),sourceJobId:f.executionId,sourceResultAttemptId:String(a.id),
+        engineCaseSlug:String(a.engine_case_slug),evidenceBase:'a0/evidence',...remote,memberSetSha256:'4'.repeat(64),
+        sourceResultId:String(a.result_id),sourceInstanceId:String(settings.instance_id),
+        canonicalResultId:receipt.canonical.resultId,canonicalResultAttemptId:receipt.canonical.resultAttemptId};
+      const request = {version:1,nonce:randomUUID(),ordinaryArchive:pin};
+      const url = base+'/evidence-uploads/'+upload+'/download';
+      expect((await fetch(url)).status).toBe(401);
+      expect((await fetch(url,{headers:{'x-xfoilfoam-sync-secret':'operator-assertion'}})).status).toBe(401);
+      expect((await fetch(url,{headers:{'x-xfoilfoam-solver-token':'wrong-registered-owner'}})).status).toBe(401);
+      expect(engineReads).toBe(0);
+      const response = await fetch(url,{headers:{'x-xfoilfoam-solver-token':token}});
+      expect(response.status,await response.clone().text()).toBe(200);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(body);
+      expect(response.headers.get('x-gcs-generation')).toBe(generation);
+      const known = await ordinaryAuthority(db,request);
+      expect(known.facts.signedReceipt).toEqual(signed);
+      for (const changed of [{sourceJobId:randomUUID()},{engineCaseSlug:'different-original'},
+        {generation:'1793123873666598'},{canonicalResultAttemptId:randomUUID()}])
+        await expect(ordinaryAuthority(db,{...request,ordinaryArchive:{...pin,...changed}})).rejects.toThrow();
+      await db.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${f.executionId}::uuid`);
+      await expect(ordinaryAuthority(db,request)).rejects.toThrow('No unique stopped ordinary source');
+      await db.execute(sql`UPDATE sim_jobs SET status='failed' WHERE id=${f.executionId}::uuid`);
+      await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=${JSON.stringify({...signed,receiptHmac:'0'.repeat(64)})}::jsonb
+        WHERE sim_job_id=${f.executionId}::uuid`);
+      await expect(ordinaryAuthority(db,request)).rejects.toThrow('signature');
+      await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=${JSON.stringify(signed)}::jsonb
+        WHERE sim_job_id=${f.executionId}::uuid`);
+
+      await withOrdinarySource(db,request,async(facts,current,download) => {
+        expect(await current()).toEqual(facts);
+        const pieces:Uint8Array[]=[];
+        for await (const chunk of await download()) pieces.push(chunk);
+        expect(Buffer.concat(pieces)).toEqual(body);
+      });
+      wrongGeneration=true;
+      expect((await fetch(url,{headers:{'x-xfoilfoam-solver-token':token}})).status).toBe(409);
+      wrongGeneration=false;
+      await db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${String(envelope.solverId)}::uuid`);
+      expect((await fetch(url,{headers:{'x-xfoilfoam-solver-token':token}})).status).toBe(401);
+      await expect(ordinaryAuthority(db,request)).rejects.toThrow();
+    } finally {
+      env.engineUrl=prior.engineUrl; env.engineControlPlaneToken=prior.engineControlPlaneToken;
+      await app.close(); await engine.close();
+    }
+  },{normalized:false,reportCount:3});
+},120_000);

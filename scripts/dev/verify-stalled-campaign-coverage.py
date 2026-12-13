@@ -34,6 +34,16 @@ REQUIRED = {
         ("physically-stopped-gap", r"settles physically stopped benchmark gaps with exhausted measured angles beside 8,208 open precise units", 1),
         ("immutable-stage-closure", r"appends immutable stage-[23] closure history after the same units are reopened", 2),
     ],
+    "settlement": [
+        # The retained-evidence case includes cold invalid-only versus valid raw,
+        # scoped parity, independent obligations and newer-owner suppression.
+        ("cold-history-and-independent-obligations", r"selects closed terminal jobs with retained evidence for classification settlement$", 1),
+        ("active-settlement-fairness", r"settles fulfilled and active jobs fairly while expired work keeps arriving$", 1),
+        ("active-delivery-priority", r"preserves exact eligible deliveries, active priority, fallback and cumulative-report ordering$", 1),
+        ("real-pending-delivery-projection", r"installs the full ordered journal and the real pending-delivery projection on the fresh database$", 1),
+        ("bounded-terminal-lane", r"reserves a bounded terminal lane with", 4),
+        ("concurrent-late-aliases", r"claims disjoint signed points and reopens every racing late alias across worker connections$", 1),
+    ],
     "unused-checkpoint": [
         ("original-allocation", r"previews read-only, then reuses exactly the original allocation and preserves all evidence and billing", 1),
         ("concurrent-exact-replay", r"serializes concurrent explicit uses into one rearm and one exact replay", 1),
@@ -41,6 +51,41 @@ REQUIRED = {
         ("original-source-host", r"derives remote source authority from the original verified source rather than the failed child's host", 1),
         ("local-usability-required", r"requires a separately retained local usability check and refuses an archive-only assertion", 1),
         ("signed-accounting-refusal", r"refuses a correctly signed earlier work report even when the last report and persisted accounting say zero", 1),
+        ("legacy-positive", r"authenticated legacy destination recovery: positive$", 1),
+        ("legacy-rollback", r"authenticated legacy destination recovery: rollback$", 1),
+        ("legacy-replayed-live-proof", r"authenticated legacy destination recovery: replayed-live-proof$", 1),
+        ("legacy-changed-deployment", r"authenticated legacy destination recovery: changed-deployment$", 1),
+        ("legacy-missing-live-proof", r"authenticated legacy destination recovery: missing-live-proof$", 1),
+        ("legacy-corrupt-member", r"authenticated legacy destination recovery: corrupt-member$", 1),
+        ("legacy-replayed-archive-aad", r"authenticated legacy destination recovery: replayed-archive-aad$", 1),
+        ("legacy-changed-generation", r"authenticated legacy destination recovery: changed-generation$", 1),
+        ("legacy-source-owner-changed", r"authenticated legacy destination recovery: source-owner-changed$", 1),
+        ("legacy-accepted-history", r"authenticated legacy destination recovery: accepted-history$", 1),
+        ("legacy-newer-claim", r"authenticated legacy destination recovery: newer-claim$", 1),
+        ("legacy-diagnostic-has-work", r"authenticated legacy destination recovery: diagnostic-has-work$", 1),
+        ("legacy-different-destination", r"authenticated legacy destination recovery: different-destination$", 1),
+        ("legacy-extra-diagnostic", r"authenticated legacy destination recovery: extra-diagnostic$", 1),
+        ("legacy-archive-row-only", r"authenticated legacy destination recovery: archive-row-only$", 1),
+        ("legacy-lost-live-lease", r"authenticated legacy destination recovery: lost-live-lease$", 1),
+    ],
+    "ordinary-original": [
+        ("registered-api-and-signed-pg-custody", r"authenticates ordinary restore through the real registered API and PG custody, refuses changed owners and exact generation drift", 1),
+    ],
+    "recovery-operations": [
+        ("ordinary-real-reader", r"test_ordinary_restore_authenticates_all_members_and_real_restart_reader_without_changing_originals", 1),
+        ("ordinary-identical-replay", r"test_ordinary_restore_replay_retains_exact_existing_archive_and_never_fetches_again", 1),
+        ("ordinary-corrupt-archive", r"test_ordinary_restore_rejects_corrupted_or_incomplete_archive_without_publication", 3),
+        ("ordinary-late-owner", r"test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_source", 4),
+        ("ordinary-local-only", r"test_local_proof_refuses_missing_archive_without_implicit_download", 1),
+        ("ordinary-leased-proof", r"test_nonce_bound_local_proof_holds_native_owner_until_explicit_release", 4),
+        ("proof-wire-coalescing", r"test_proof_wire_preserves_coalesced_frames", 1),
+        ("proof-wire-loss", r"test_proof_wire_refuses_eof_or_timeout_before_release", 2),
+        ("historical-behavior-preserved", r"test_atomic_registered_original_recovery_preserves_completed_reclaim_and_foreground", 1),
+        ("maintenance-missing-lock", r"test_cleanup_and_core_guard_refuse_missing_or_symlinked_deploy_lock", 2),
+        ("maintenance-exact-deploy-inode", r"test_core_guard_shares_the_exact_deploy_inode_and_excludes_deployment", 1),
+        ("maintenance-large-private-transport", r"test_real_top_level_installer_installs_and_validates_the_solver_core_dropin", 2),
+        ("maintenance-reversible-worker-limits", r"test_solver_core_soft_limit_is_inherited_and_reversible_for_the_exact_tree", 1),
+        ("maintenance-bounded-prune", r"test_cleanup_bounds_releases_and_staging_without_touching_live_or_fresh_sources", 1),
     ],
     "diagnostics": [
         ("native-codec", r"keeps exact original UTF-8 bytes distinct", 1),
@@ -80,6 +125,18 @@ REQUIRED = {
         ("compressible-execution", r"test_compressible_execution", 1),
         ("march-stop", r"test_march_guard", 1),
         ("steady-hold-resume", r"test_rans_hold_continuation", 1),
+        ("precise-mpi-publication", r"test_precise_mpi_spent_solver_deadline_publishes_restart_without_more_solver_time", 8),
+        ("precise-mpi-native-fields", r"test_precise_mpi_publication_requires_complete_matching_rank_and_root_fields", 20),
+        ("precise-mpi-publication-failure", r"test_precise_mpi_independent_publication_failure_never_claims_continuation", 3),
+        ("precise-mpi-outer-deadline", r"test_precise_mpi_publication_never_extends_explicit_infrastructure_deadline", 2),
+        ("precise-mpi-cancellation", r"test_precise_mpi_publication_preserves_cancellation", 3),
+        ("healthy-mpi-timing", r"test_healthy_precise_mpi_keeps_its_existing_shared_timing", 1),
+        ("fast-mpi-budget", r"test_fast_and_unbudgeted_mpi_keep_the_original_shared_deadline", 2),
+        ("serial-scope", r"test_precise_serial_does_not_acquire_an_mpi_publication_stage", 1),
+        ("precise-march-policy", r"test_precise_mpi_march_stop_keeps_signal_policy_and_requires_saved_rank_fields", 1),
+        ("precise-mpi-streamed-fields", r"test_precise_mpi_streams_every_selected_restart_field_without_rereading_116_older_times", 2),
+        ("march-remaining-physical-budget", r"test_pipeline_march_marker_uses_remaining_physical_case_budget", 6),
+        ("short-mpi-march-checkpoint", r"test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpoint", 16),
     ],
     "engine-evidence": [
         ("retained-originals", r"test_retention", 1),
@@ -93,18 +150,23 @@ def main() -> int:
     required = REQUIRED[profile]
     report = Path(report_name)
     passed = set()
+    skipped = []
     parse_error = None
     try:
         if report.stat().st_size > 16 * 1024 * 1024:
             raise ValueError("JUnit report exceeds coverage-reader bound")
         root = ET.parse(report).getroot()
         for case in root.iter("testcase"):
+            if case.find("skipped") is not None:
+                skipped.append(" ".join((case.get("classname", ""), case.get("name", ""))))
             if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
                 passed.add(" ".join((case.get("classname", ""), case.get("name", ""))))
     except (OSError, ValueError, ET.ParseError) as error:
         parse_error = str(error)
     rows = [(name, minimum, sorted(case for case in passed if re.search(pattern, case)))
             for name, pattern, minimum in required]
+    if profile == "settlement":
+        rows.append(("settlement-no-skips", 1, [] if skipped else ["All reported settlement cases executed"]))
     missing = [name for name, minimum, matches in rows if len(matches) < minimum]
     suite = ET.Element("testsuite", name=f"required recovery coverage: {profile}",
                        tests=str(len(rows)), failures=str(len(missing)))
