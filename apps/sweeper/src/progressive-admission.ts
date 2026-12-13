@@ -82,12 +82,13 @@ export async function admitProgressiveCfdBatch(
           AND solver.metadata->'progressiveExecution' IS NOT NULL
         ORDER BY solver.last_heartbeat_at, solver.id LIMIT 1
       `);
+      let checkpointContinuationsOnly = false;
       if (remoteSolver) {
         const reserved = await progressiveRemoteAdmissionReservedSlots(
           connection,
           String(remoteSolver.id),
         );
-        if (Number(remoteSolver.capacity) - reserved > 0) return null;
+        checkpointContinuationsOnly = Number(remoteSolver.capacity) - reserved > 0;
       }
       const capacity = effectiveMaxConcurrentJobs(
         Number(state.max_concurrent_jobs),
@@ -99,6 +100,7 @@ export async function admitProgressiveCfdBatch(
         owner: input.owner ?? `progressive-cfd-${randomUUID()}`,
         leaseSeconds: 120,
         requireSweeperEnabled: true,
+        checkpointContinuationsOnly,
         solverBudgetVersion: input.solverBudgetVersion,
         localTimeStepVersion: input.localTimeStepVersion,
         allowPhysicalTime:

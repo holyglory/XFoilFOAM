@@ -3,6 +3,7 @@ import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attem
 import { installProgressiveRetentionReader } from "@aerodb/db/progressive-remote-retention";
 import { runRemoteTransferSteps } from "./remote-transfer-steps";
 import { reconcileTerminalProgressiveMirror } from "./progressive-terminal-mirror";
+import { retainedCompletedWorkerResult } from "./progressive-terminal-result";
 import { activeReconcileConcurrency, runWithConcurrency } from "./reconcile";
 import { promiseRenewalRetries, remotePromiseRenewalConcurrency, renewIndependentPromises } from "./remote-promise-renewal";
 import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
@@ -5959,7 +5960,7 @@ async function pushOneRemoteResult(
   }
 }
 
-async function releaseUnacceptedPromiseResults(
+export async function releaseUnacceptedPromiseResults(
   db: DB,
   settings: Settings,
 ): Promise<void> {
@@ -5970,6 +5971,7 @@ async function releaseUnacceptedPromiseResults(
         error = NULL,
         "updatedAt" = now()
     WHERE rejected_result.status = 'done'
+      AND NOT ${retainedCompletedWorkerResult(sql`rejected_result`)}
       AND EXISTS (
         SELECT 1
         FROM sync_sweep_promise_points promise_point

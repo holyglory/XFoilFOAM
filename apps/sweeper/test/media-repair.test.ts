@@ -55,10 +55,12 @@ import {
   sweepDefinitions,
   type DB,
   type LegacyResultMediaPhysicalRecoveryTarget,
+  type ResultMediaRepairDiscoveryCursor,
   refreshPolarCacheForRevision,
   requeueLegacyResultMediaRenderTimeouts,
   requeueLegacyResultMediaPhysicalContext,
   satisfyPrecalcObligationFromAcceptedResult,
+  satisfiedResultMediaRepairs,
   withEvidenceArtifactWriteLocks,
 } from "@aerodb/db";
 import { ensureSimulationPresetRevision } from "@aerodb/db/simulation-setup";
@@ -77,6 +79,7 @@ import {
   type RenderDefaultMediaResponse,
 } from "@aerodb/engine-client";
 import { and, eq, inArray, sql as querySql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -171,6 +174,7 @@ async function createSolvedResult(
   label: string,
   opts: {
     airfoilId?: string;
+    resultId?: string;
     aoa?: number;
     unsteady?: boolean;
     fidelity?: "rans" | "urans_precalc" | "urans_full";
@@ -192,6 +196,7 @@ async function createSolvedResult(
   const [result] = await db
     .insert(results)
     .values({
+      id: opts.resultId,
       airfoilId,
       bcId,
       simulationPresetRevisionId: revisionId,
@@ -1478,6 +1483,12 @@ describe("durable result media repair", () => {
                 throw restore;
               }).catch(error => { if (error !== restore) throw error; });
             }
+            const cursor: ResultMediaRepairDiscoveryCursor = {};
+            for (let scan = 0; scan < fixtures.length; scan++) {
+              await discoverMissingResultMediaRepairs(connection, { airfoilId: fixture.airfoilId, limit: 1, cursor });
+            }
+            expect((await connection.select().from(resultMediaRepairs)
+              .where(eq(resultMediaRepairs.resultId, fixture.resultId)))[0].state).toBe("pending");
           }
           const tick = await resultMediaRepairTick(connection, engineWith(), { resultId: fixture.resultId });
           expect(tick).toMatchObject({ finalized: 1, claimed: fixture === fixtures[2] });
@@ -3779,6 +3790,155 @@ describe("durable result media repair", () => {
       .from(resultMediaRepairs)
       .where(eq(resultMediaRepairs.resultId, target.resultId));
     expect(targetRepair?.state).toBe("pending");
+  });
+
+  it("rotates bounded discovery past empty/blocked prefixes and revisits newly eligible evidence", async () => {
+    const airfoilId = await createAirfoil("discovery-cycle");
+    const suffix = randomUUID().slice(9);
+    const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+    const [producer] = await db.insert(simJobs).values({
+      airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+      referenceChordM: 0.15, status: "running",
+    }).returning();
+    const make = (ordinal: number, simJobId?: string) => createSolvedResult(`discovery-cycle-${ordinal}`, {
+      airfoilId, resultId: id(ordinal), aoa: ordinal, simJobId,
+      unsteady: false, fidelity: "rans", regime: "rans",
+    });
+    const deferred = await make(1, producer.id);
+    const blocked = await make(3);
+    const complete = await make(4);
+    const target = await make(5);
+    const tail = await make(6);
+    await discoverMissingResultMediaRepairs(db, { resultId: blocked.resultId });
+    const [blockedBefore] = await db.update(resultMediaRepairs)
+      .set({ state: "blocked", attemptCount: 3, lastError: "permanent" })
+      .where(eq(resultMediaRepairs.resultId, blocked.resultId)).returning();
+    expect((await resultMediaRepairTick(db, engineWith(), { resultId: complete.resultId })).finalized).toBe(1);
+    const attemptIds = [deferred, blocked, complete, target, tail].map((fixture) => fixture.resultAttemptId);
+    const rawBefore = await db.select().from(resultAttempts)
+      .where(inArray(resultAttempts.id, attemptIds)).orderBy(resultAttempts.id);
+    const cursor: ResultMediaRepairDiscoveryCursor = {};
+    const discoverPage = () => discoverMissingResultMediaRepairs(db, { airfoilId, limit: 1, cursor });
+
+    expect(await discoverPage()).toBe(0);
+    expect(cursor).toEqual({ afterResultId: id(1), throughResultId: id(6) });
+    expect(await discoverPage()).toBe(0);
+    expect(cursor.afterResultId).toBe(id(3));
+    await db.update(simJobs).set({ status: "done" }).where(eq(simJobs.id, producer.id));
+    // Neither new rows behind the cursor nor a growing tail can prevent the
+    // pinned cycle from finishing. Both enter the following complete cycle.
+    const insertedBehind = await make(2);
+    const insertedAhead = await make(7);
+    for (const expected of [0, 1, 1]) expect(await discoverPage()).toBe(expected);
+    expect(cursor).toEqual({});
+    const lateIds = [deferred, insertedBehind, insertedAhead].map((fixture) => fixture.resultId);
+    expect(await db.select().from(resultMediaRepairs).where(inArray(resultMediaRepairs.resultId, lateIds))).toHaveLength(0);
+    for (const expected of [1, 1, 0, 0, 0, 0, 1]) expect(await discoverPage()).toBe(expected);
+    expect(cursor).toEqual({});
+    const lateRepairs = await db.select().from(resultMediaRepairs).where(inArray(resultMediaRepairs.resultId, lateIds));
+    expect(lateRepairs).toHaveLength(3);
+    for (const fixture of [deferred, insertedBehind, insertedAhead]) {
+      expect(lateRepairs.find((repair) => repair.resultId === fixture.resultId)).toMatchObject({
+        state: "pending", resultAttemptId: fixture.resultAttemptId,
+        evidenceSignature: `${fixture.engineJobId}:${fixture.caseSlug}:${fixture.manifestSha}`,
+      });
+    }
+    expect((await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, blocked.resultId)))[0]).toEqual(blockedBefore);
+    expect((await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, complete.resultId)))[0].state).toBe("done");
+    expect(await db.select().from(resultAttempts).where(inArray(resultAttempts.id, attemptIds)).orderBy(resultAttempts.id)).toEqual(rawBefore);
+  });
+
+  it("bounds scanned rows even when no result has discoverable evidence", async () => {
+    const airfoilId = await createAirfoil("discovery-empty-pages");
+    const suffix = randomUUID().slice(9);
+    const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+    await db.insert(results).values(Array.from({ length: 257 }, (_, index) => ({
+      id: id(index + 1), airfoilId, bcId, simulationPresetRevisionId: revisionId,
+      aoaDeg: index / 10 - 12.8, status: "pending" as const, source: "queued" as const,
+    })));
+    const cursor: ResultMediaRepairDiscoveryCursor = {};
+    expect(await discoverMissingResultMediaRepairs(db, { airfoilId, limit: 1_000, cursor })).toBe(0);
+    expect(cursor).toEqual({ afterResultId: id(256), throughResultId: id(257) });
+    // Deleting an unattempted terminal key cannot strand the cursor forever.
+    await db.delete(results).where(eq(results.id, id(257)));
+    expect(await discoverMissingResultMediaRepairs(db, { airfoilId, limit: 1_000, cursor })).toBe(0);
+    expect(cursor).toEqual({});
+  });
+
+  it("keeps the discovery position unchanged on failure and retries the same page", async () => {
+    const airfoilId = await createAirfoil("discovery-page-retry");
+    const suffix = randomUUID().slice(9);
+    const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+    const first = await createSolvedResult("discovery-page-retry-a", { airfoilId, resultId: id(1), aoa: 1 });
+    const second = await createSolvedResult("discovery-page-retry-b", { airfoilId, resultId: id(2), aoa: 2 });
+    const failure = new Error("discovery connection interrupted");
+    const dialect = new PgDialect();
+    const interrupted = {
+      execute: async (statement: Parameters<DB["execute"]>[0]) => {
+        const query = typeof statement === "string" ? statement : dialect.sqlToQuery(statement.getSQL()).sql;
+        if (query.includes("INSERT INTO result_media_repairs")) throw failure;
+        return db.execute(statement);
+      },
+    } as unknown as DB;
+    const cursor: ResultMediaRepairDiscoveryCursor = {};
+    await expect(discoverMissingResultMediaRepairs(interrupted, { airfoilId, limit: 1, cursor })).rejects.toBe(failure);
+    expect(cursor).toEqual({});
+    expect(await discoverMissingResultMediaRepairs(db, { airfoilId, limit: 1, cursor })).toBe(1);
+    expect(cursor).toEqual({ afterResultId: id(1), throughResultId: id(2) });
+    expect((await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, first.resultId)))[0])
+      .toMatchObject({ state: "pending", resultAttemptId: first.resultAttemptId });
+    expect(await discoverMissingResultMediaRepairs(db, { resultId: second.resultId, cursor })).toBe(1);
+    expect(cursor).toEqual({ afterResultId: id(1), throughResultId: id(2) });
+    expect(await discoverMissingResultMediaRepairs(db, { airfoilId, limit: 1, cursor })).toBe(0);
+    expect(cursor).toEqual({});
+  });
+
+  it("bounds completion checks and rotates beyond repairs with incomplete media", async () => {
+    const suffix = randomUUID().slice(9);
+    const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+    const fixtures: Fixture[] = [];
+    for (const ordinal of [1, 2, 3]) {
+      fixtures.push(await createSolvedResult(`completion-page-${ordinal}`, {
+        resultId: id(ordinal), unsteady: false, fidelity: "rans", regime: "rans",
+      }));
+    }
+    await discoverMissingResultMediaRepairs(db, { resultId: fixtures[0].resultId });
+    await db.update(resultMediaRepairs).set({ state: "blocked", attemptCount: 3 })
+      .where(eq(resultMediaRepairs.resultId, fixtures[0].resultId));
+    for (const fixture of fixtures.slice(1)) {
+      expect((await resultMediaRepairTick(db, engineWith(), { resultId: fixture.resultId })).finalized).toBe(1);
+      await db.update(resultMediaRepairs).set({ downstreamFinalizedAt: null })
+        .where(eq(resultMediaRepairs.resultId, fixture.resultId));
+    }
+    const resultIds = fixtures.map((fixture) => fixture.resultId);
+    const before = await db.select().from(resultMediaRepairs)
+      .where(inArray(resultMediaRepairs.resultId, resultIds)).orderBy(resultMediaRepairs.id);
+    const cursor: ResultMediaRepairDiscoveryCursor = {};
+    const next = () => satisfiedResultMediaRepairs(db, { resultIds, limit: 1, cursor });
+    expect(await next()).toEqual([]);
+    expect(cursor).toEqual({ afterResultId: id(1), throughResultId: id(3) });
+    expect((await next()).map((repair) => repair.resultId)).toEqual([id(2)]);
+    expect(cursor.afterResultId).toBe(id(2));
+    // An exact renderer follow-up neither scans unrelated work nor advances
+    // the background completion cursor.
+    expect((await satisfiedResultMediaRepairs(db, { resultId: id(3), cursor }))
+      .map((repair) => repair.resultId)).toEqual([id(3)]);
+    expect(cursor.afterResultId).toBe(id(2));
+    const failure = new Error("completion query interrupted");
+    const dialect = new PgDialect();
+    const interrupted = {
+      execute: async (statement: Parameters<DB["execute"]>[0]) => {
+        const query = typeof statement === "string" ? statement : dialect.sqlToQuery(statement.getSQL()).sql;
+        if (query.includes("SELECT repair.id,")) throw failure;
+        return db.execute(statement);
+      },
+    } as unknown as DB;
+    await expect(satisfiedResultMediaRepairs(interrupted, { resultIds, limit: 1, cursor })).rejects.toBe(failure);
+    expect(cursor.afterResultId).toBe(id(2));
+    expect((await next()).map((repair) => repair.resultId)).toEqual([id(3)]);
+    expect(cursor).toEqual({});
+    expect(await db.select().from(resultMediaRepairs)
+      .where(inArray(resultMediaRepairs.resultId, resultIds)).orderBy(resultMediaRepairs.id)).toEqual(before);
   });
 
   it("preserves background provenance when a catalog result is linked to a campaign before discovery", async () => {

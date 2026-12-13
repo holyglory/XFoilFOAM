@@ -21,6 +21,7 @@ import {
 } from "@aerodb/db";
 import { EngineError, OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
+import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
 import {
   type ClosedProgressiveBackend,
   closedProgressiveJob,
@@ -35,9 +36,16 @@ const promiseId = randomUUID(),
   root = "https://hub.example/api/sync/v1",
   token = "fixture-token";
 const clock = new Date("2031-01-01");
+const assignmentSignatures = new Map<string, string>();
+function checkpointOwnerResponse(input: unknown) {
+  const id = new URL(String(input)).pathname.match(/^\/api\/sync\/v1\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
+  return id ? Response.json({ version: 1, executionId: id, solverId: solver, promiseId,
+    assignmentSignature: assignmentSignatures.get(id), historicalRaw: false },
+  { headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } }) : undefined;
+}
 const tableDefinitions = [
   'sim_jobs(id uuid primary key,status text,engine_job_id text,request_payload jsonb,stripped_at timestamptz,strip_report jsonb,"finishedAt" timestamptz,"ingestedAt" timestamptz,"updatedAt" timestamptz,"createdAt" timestamptz,ingest_lease_token uuid,ingest_lease_expires_at timestamptz,parent_job_id uuid)',
-  "progressive_cfd_attempts(sim_job_id uuid,outcome text)",
+  "progressive_cfd_attempts(sim_job_id uuid,outcome text,token uuid,unit_id uuid,active_seconds float8,started_at timestamptz,finished_at timestamptz)",
   "progressive_worker_reports(sim_job_id uuid,acknowledged_at timestamptz,stopped_engine_job_id text)",
   "sim_urans_requests(continue_from_result_id uuid,state text)",
   "results(id uuid,sim_job_id uuid,current_result_attempt_id uuid)",
@@ -81,6 +89,7 @@ async function fixture(db: DB, id: string, points: number, opts: {
       chord_lengths:[1],speeds:[30],aoa:{angles:[0]},solver:{warm_start:true},
       resources:{case_concurrency:1,case_solver_budget_seconds:900}}}) : undefined;
   const req = {remoteSolver:true,remoteProgressiveExecution:assignment ?? {},syncPromiseId:promiseId,upstreamBaseUrl:opts.base ?? root};
+  assignmentSignatures.set(id, assignment?.contentSignature ?? sha(id));
   await db.execute(
     sql`INSERT INTO sim_jobs(id,engine_job_id,status,request_payload,"finishedAt") VALUES(${id},${id},'done',${JSON.stringify(req)}::jsonb,'2025-01-01')`,
   );
@@ -212,6 +221,8 @@ it("rotates blocked and 409 jobs, authenticates every object before reclaim and 
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (url) => {
+        const owner = checkpointOwnerResponse(url);
+        if (owner) return owner;
         const upload = new URL(String(url)).pathname.split("/").at(-2)!;
         const obj = objects.get(upload)!;
         fetched.push(upload);
@@ -355,11 +366,11 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   const assignments=new Map<string,string>(), protectedJobs=new Set([historicalOwner]), ownerProbes=new Map<string,number>();
   const server = createServer(async (req,res) => {
     if (req.headers["x-xfoilfoam-solver-token"]!==token) {res.writeHead(403).end();return;}
-    const owner = req.url?.match(/^\/api\/sync\/v1\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
+    const owner = new URL(req.url!, "http://hub.fixture").pathname.match(/^\/api\/sync\/v1\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
     if (owner) {
       ownerProbes.set(owner,(ownerProbes.get(owner)??0)+1);
-      if (owner===oldHub) { res.writeHead(404).end();return; }
-      res.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify({version:1,executionId:owner,solverId:solver,promiseId,
+      res.writeHead(200,{"content-type":"application/json",
+        ...(owner===oldHub ? {} : { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY })}).end(JSON.stringify({version:1,executionId:owner,solverId:solver,promiseId,
         assignmentSignature:assignments.get(owner),historicalRaw:protectedJobs.has(owner) || readFault==="historical-owner"}));
       return;
     }
@@ -467,7 +478,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     expect(existsSync(sourceFile(transferred))).toBe(true);
     expect(existsSync(sourceFile(oldHub))).toBe(true);
     expect((await connection.db.execute(sql`SELECT strip_report#>>'{closedProgressiveScan,reason}' AS held FROM sim_jobs WHERE id=${oldHub}`))[0]!.held).toBe("registered-owner-unavailable");
-    expect(ownerProbes.get(transferred)).toBe(2);
+    expect(ownerProbes.get(transferred)).toBe(3);
     await tick(4,1); // genuinely empty tail wraps the persisted cursor
     await tick(5,1);
     expect(await receipt()).toMatchObject({stripped_at:null,files:{complete:true,files:2,verifiedArchives:1,automaticVerification:{state:"verified"}}});
@@ -596,6 +607,8 @@ it.each(["rans", "urans", "superseded-urans"])("keeps %s point-owned images and 
     const spy = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (input) => {
+        const owner = checkpointOwnerResponse(input);
+        if (owner) return owner;
         const u = new URL(String(input));
         const path = u.pathname;
         routes.push(path);
@@ -768,6 +781,8 @@ it("binds an explicitly empty URANS image set to its normal per-job proof", asyn
       },
     };
     const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const owner = checkpointOwnerResponse(input);
+      if (owner) return owner;
       expect(new URL(String(input)).pathname).toBe(`/api/sync/v1/evidence-uploads/${point!.upload}/download`);
       return new Response(point!.upload, {headers: {"content-type": "application/zstd",
         "content-length": String(point!.upload.length), "x-content-sha256": point!.remote.storedSha256,
@@ -844,6 +859,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     };
     const routes: string[] = [];
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url,init) => {
+      const owner = checkpointOwnerResponse(url);
+      if (owner) return owner;
       const path = new URL(String(url)).pathname;
       routes.push(path);
       if (path === `/api/sync/v1/progressive-executions/${id}`) {

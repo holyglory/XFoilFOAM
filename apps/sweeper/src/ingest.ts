@@ -27,6 +27,8 @@ import {
   resultMediaRepairs,
   refreshPolarCacheForRevision,
   results,
+  simJobs,
+  solverDirectLifecycleSql,
   resultMedia,
   simulationPresetRevisions,
   solverEvidenceArtifacts,
@@ -107,6 +109,10 @@ import {
   resultMediaLocalPath,
 } from "./media-object-store";
 import type { RansRetryScope } from "./retry-plan";
+import {
+  escapeNativeFailureDiagnostic,
+  nativeFailureEvidencePayload,
+} from "./native-failure-diagnostic";
 
 const execFileAsync = promisify(execFile);
 export const DEFAULT_RENDER_PROFILE_KEY = "default:v1:zoom2";
@@ -1332,6 +1338,7 @@ async function insertResultAttempt(opts: {
   /** Extra honest markers appended to the attempt's quality warnings (replace
    *  guard: "higher-tier attempt rejected: …"). Never duplicated. */
   extraQualityWarnings?: string[];
+  nativeFailureDiagnostic?: { originalError: string | null };
 }): Promise<string | null> {
   const {
     db,
@@ -1362,12 +1369,18 @@ async function insertResultAttempt(opts: {
   for (const extra of opts.extraQualityWarnings ?? []) {
     if (!warnings.includes(extra)) warnings.push(extra);
   }
-  const evidencePayload = solverPointEvidencePayload(p, {
+  const originalEvidencePayload = solverPointEvidencePayload(p, {
     fidelity,
     frameTrack: derived?.frameTrack,
     steadyHistory: derived?.steadyHistory,
     meshRecoveryVersion: opts.meshRecoveryVersion,
   });
+  const evidencePayload = opts.nativeFailureDiagnostic
+    ? nativeFailureEvidencePayload(
+        originalEvidencePayload,
+        opts.nativeFailureDiagnostic.originalError,
+      )
+    : originalEvidencePayload;
   const [inserted] = await db
     .insert(resultAttempts)
     .values({
@@ -6272,6 +6285,32 @@ export async function ingestResult(opts: {
     PendingRemoteEvidenceCleanup
   >();
 
+  // Only a native, unsigned engine failure may use the lossless SQL encoding.
+  // Worker/hub signed projections must continue to match their original point
+  // signatures verbatim. Check once, and only for a diagnostic that needs it.
+  let nativeDiagnosticOwner: Promise<void> | undefined;
+  const requireNativeDiagnosticOwner = () => {
+    if (
+      opts.remoteProgressiveReportSequence !== undefined ||
+      opts.previouslyStagedWorkerPoints !== undefined
+    )
+      throw new Error("Cannot escape a signed progressive failure diagnostic");
+    return nativeDiagnosticOwner ??= (async () => {
+      const [owner] = await db
+        .select({ id: simJobs.id })
+        .from(simJobs)
+        .where(and(
+          eq(simJobs.id, simJobId),
+          eq(simJobs.engineJobId, engineJobId),
+          solverDirectLifecycleSql(),
+          sql`${simJobs.requestPayload}->>'remoteSolver' IS DISTINCT FROM 'true'`,
+        ))
+        .limit(1);
+      if (!owner)
+        throw new Error("Cannot escape a signed or foreign solver failure diagnostic");
+    })();
+  };
+
   const stagePoint = async (input: {
     point: PolarPoint;
     previousWorkerAttemptId?: string;
@@ -6294,12 +6333,17 @@ export async function ingestResult(opts: {
       : failed || (p.converged === false && !hasStableSteadyMean(p))
         ? (opts.failedPointErrorFallback ?? null)
         : null;
+    const nativeFailureDiagnostic = failed &&
+      (p.error?.includes("\u0000") || pointError?.includes("\u0000"));
+    if (nativeFailureDiagnostic) await requireNativeDiagnosticOwner();
     const pointContext = `job ${engineJobId}, case ${p.case_slug ?? "?"}, aoa ${p.aoa_deg}`;
     const derived = {
       frameTrack: frameTrackForPoint(p, pointContext),
       fidelity: fidelityForPoint(p, opts.uransFidelity, pointContext),
       steadyHistory: steadyHistoryForPoint(p, pointContext),
-      error: pointError,
+      error: nativeFailureDiagnostic
+        ? escapeNativeFailureDiagnostic(pointError)
+        : pointError,
     };
     const cell = await ensureIngestCell({
       db,
@@ -6342,6 +6386,9 @@ export async function ingestResult(opts: {
       meshRecoveryVersion: result.mesh_recovery_version ?? null,
       derived,
       extraQualityWarnings,
+      ...(nativeFailureDiagnostic
+        ? { nativeFailureDiagnostic: { originalError: pointError } }
+        : {}),
     });
     if (!resultAttemptId) {
       throw new Error(`failed to stage exact attempt (${pointContext})`);

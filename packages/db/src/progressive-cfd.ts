@@ -42,6 +42,7 @@ import {
 } from "./progressive-cfd-budget-extension";
 import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressive-cfd-numerical-recovery";
 import type { SealedPolarTarget } from "./progressive-campaigns";
+import { progressiveCheckpointOwnerSql } from "./progressive-checkpoint-authority";
 
 interface WorkScope {
   id: string;
@@ -239,6 +240,7 @@ export async function claimProgressiveCfdUnit(
     solverBudgetVersion?: number | null;
     localTimeStepVersion?: number | null;
     remoteSolverId?: string;
+    checkpointContinuationsOnly?: boolean;
     campaignLockMode?: "skip" | "wait";
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;
@@ -303,7 +305,7 @@ export async function claimProgressiveCfdUnit(
       ? sql`EXISTS (SELECT 1 FROM registered_remote_solvers solver
           WHERE solver.id = ${input.remoteSolverId}::uuid AND solver.revoked_at IS NULL)`
       : sql`true`;
-    const recoveryOwner = input.remoteSolverId
+    const recoveryPlanOwner = input.remoteSolverId
       ? sql`(${remoteOwner} AND (${recoveryParent} IS NULL
           OR EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = ${recoveryParent} AND dispatch.solver_id = ${input.remoteSolverId}::uuid)
           OR EXISTS (SELECT 1 FROM sim_jobs parent
@@ -314,6 +316,9 @@ export async function claimProgressiveCfdUnit(
               AND NOT EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch
                 WHERE dispatch.sim_job_id = parent.id))) )`
       : sql`(${recoveryParent} IS NULL OR NOT EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = ${recoveryParent}))`;
+    const recoveryOwner = sql`(${remoteOwner} AND CASE WHEN ${pendingBudgetExtension}
+      THEN ${progressiveCheckpointOwnerSql(input.remoteSolverId)} ELSE ${recoveryPlanOwner} END
+      ${input.checkpointContinuationsOnly ? sql`AND ${pendingBudgetExtension}` : sql``})`;
     const publicationRecovery = sql`EXISTS(SELECT 1 FROM progressive_publication_recoveries recovery
       WHERE recovery.unit_id=unit.id AND recovery.attempts_before=unit.attempts AND unit.active_seconds>=recovery.active_seconds
         AND NOT EXISTS(SELECT 1 FROM progressive_publication_recovery_claims claimed WHERE claimed.unit_id=recovery.unit_id))`;
@@ -780,6 +785,7 @@ export async function claimProgressiveCfdBatch(
     solverBudgetVersion?: number | null;
     localTimeStepVersion?: number | null;
     remoteSolverId?: string;
+    checkpointContinuationsOnly?: boolean;
     campaignLockMode?: "skip" | "wait";
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;

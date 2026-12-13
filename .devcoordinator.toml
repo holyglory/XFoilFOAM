@@ -6451,3 +6451,69 @@ name = "installed-sweeper-image"
 tier = "development"
 timeout_seconds = 1800
 command = ["/bin/bash", "scripts/dev/verify-sweeper-retention-image.sh"]
+
+# One focused candidate graph for the shared stalled-campaign recovery batch.
+# Every database case owns its own PostgreSQL fixture. Existing release graphs
+# remain independent; this block creates no delivery target or publication step.
+[test.stalled-campaign-recovery]
+timeout_seconds = 7200
+
+[test.stalled-campaign-recovery.postgres]
+image = "postgres:16-alpine"
+database = "aerodb"
+user = "aerodb"
+
+[[test.stalled-campaign-recovery.check]]
+name = "coverage-driver-contract"
+tier = "development"
+timeout_seconds = 120
+command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "driver"]
+diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+
+[[test.stalled-campaign-recovery.check]]
+name = "workspace"
+tier = "development"
+timeout_seconds = 600
+command = ["/usr/bin/corepack", "pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--offline"]
+
+[[test.stalled-campaign-recovery.check]]
+name = "workspace-types"
+tier = "development"
+requires = ["workspace"]
+timeout_seconds = 600
+command = ["/usr/bin/corepack", "pnpm", "-r", "typecheck"]
+
+[[test.stalled-campaign-recovery.check]]
+name = "backend-integration"
+tier = "development"
+requires = ["workspace", "coverage-driver-contract"]
+timeout_seconds = 1200
+env = { NODE_ENV = "test" }
+case_command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh"]
+cases = [
+  { id = "campaign", args = ["campaign"], postgres = "default" },
+  { id = "stage-selection", args = ["stage-selection"], postgres = "default" },
+  { id = "unused-checkpoint", args = ["unused-checkpoint"], postgres = "default" },
+  { id = "diagnostics", args = ["diagnostics"], postgres = "default" },
+  { id = "authority", args = ["authority"], postgres = "default" },
+  { id = "registered-retention", args = ["registered-retention"], postgres = "default" },
+  { id = "restart-retention", args = ["restart-retention"], postgres = "default" },
+  { id = "media", args = ["media"], postgres = "default" },
+]
+diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+
+[[test.stalled-campaign-recovery.check]]
+name = "python-engine"
+tier = "development"
+requires = ["coverage-driver-contract"]
+timeout_seconds = 900
+command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "engine"]
+diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+
+[[test.stalled-campaign-recovery.check]]
+name = "python-evidence"
+tier = "development"
+requires = ["coverage-driver-contract"]
+timeout_seconds = 900
+command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "engine-evidence"]
+diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]

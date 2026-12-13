@@ -51,7 +51,7 @@ describe("foreground reconciliation budget", () => {
     );
     expect(DEFAULT_ACTIVE_RECONCILE_CONCURRENCY).toBe(4);
     expect(activeReconcileConcurrency("2")).toBe(2);
-    expect(activeReconcileConcurrency("200")).toBe(8);
+    expect(activeReconcileConcurrency("200")).toBe(16);
     expect(activeReconcileConcurrency("0")).toBe(
       DEFAULT_ACTIVE_RECONCILE_CONCURRENCY,
     );
@@ -60,7 +60,7 @@ describe("foreground reconciliation budget", () => {
     );
   });
 
-  it("MUST-CATCH: prioritizes terminal-looking rows so completion bursts release CPU reservations first", () => {
+  it("reserves oldest polls while terminal-looking rows can release reservations", () => {
     const selected = prioritizeActiveReconcileJobs(
       [
         { id: "live-oldest", engineJobId: "engine-live-a" },
@@ -84,8 +84,29 @@ describe("foreground reconciliation budget", () => {
     );
 
     expect(selected.map((job) => job.id)).toEqual([
+      "live-oldest",
       "terminal-oldest",
-      "terminal-newer",
     ]);
+  });
+
+  it("MUST-CATCH: more than eight poison failures cannot consume every running-partial slot", () => {
+    const live = Array.from({ length: 4 }, (_, i) => ({
+      id: `unpolled-${i}`, engineJobId: `live-${i}`,
+    }));
+    const poison = Array.from({ length: 60 }, (_, i) => ({
+      id: `poison-${i}`, engineJobId: `failed-${i}`,
+    }));
+    const candidates = [...live, ...poison];
+    const selected = prioritizeActiveReconcileJobs(candidates, {
+      queue_depth: 0, active: [], reserved: [], scheduled: [],
+      active_count: 4, reserved_count: 0, scheduled_count: 0,
+      job_ids: live.map(job => job.engineJobId), duplicates: {}, redelivered: [],
+    }, 8);
+    expect(selected).toHaveLength(8);
+    expect(selected.slice(0, 4)).toEqual(live);
+    expect(selected.slice(4)).toEqual(poison.slice(0, 4));
+    expect(new Set(selected).size).toBe(8);
+    expect(prioritizeActiveReconcileJobs(candidates, null, 8)).toEqual(candidates.slice(0, 8));
+    expect(prioritizeActiveReconcileJobs(candidates, null, 1)).toEqual([live[0]]);
   });
 });

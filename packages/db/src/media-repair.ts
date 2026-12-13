@@ -7,7 +7,7 @@
  * SKIP LOCKED transition so multiple sweepers cannot render the same result.
  */
 
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 
 import type { DB } from "./client";
 import { acquireResultEvidenceLock, acquireResultEvidenceLocks } from "./result-evidence-lock";
@@ -516,6 +516,58 @@ const exactAttemptMediaComplete = sql`
   )
 `;
 
+/** Scan position only; repair rows, evidence and their locks remain the
+ * authority. A restart safely starts another bounded traversal. */
+export interface ResultMediaRepairDiscoveryCursor {
+  afterResultId?: string;
+  throughResultId?: string;
+}
+
+const MAX_MEDIA_DISCOVERY_PAGE_RESULTS = 256;
+
+interface ResultMediaRepairScanPage {
+  resultIds: string[];
+  throughResultId?: string;
+}
+
+async function readResultMediaRepairScanPage(
+  db: DB,
+  source: SQL,
+  cursor: ResultMediaRepairDiscoveryCursor,
+  limit: number,
+): Promise<ResultMediaRepairScanPage> {
+  let throughResultId = cursor.throughResultId;
+  if (!throughResultId) {
+    const boundary = (await db.execute(sql`
+      SELECT id FROM (${source}) scan ORDER BY id DESC LIMIT 1
+    `)) as unknown as Array<{ id: string }>;
+    throughResultId = boundary[0]?.id;
+  }
+  const keys = throughResultId
+    ? ((await db.execute(sql`
+        SELECT id FROM (${source}) scan
+        WHERE id <= ${throughResultId}::uuid
+          ${cursor.afterResultId ? sql`AND id > ${cursor.afterResultId}::uuid` : sql``}
+        ORDER BY id LIMIT ${Math.min(limit, MAX_MEDIA_DISCOVERY_PAGE_RESULTS)}
+      `)) as unknown as Array<{ id: string }>)
+    : [];
+  return { resultIds: keys.map((row) => row.id), throughResultId };
+}
+
+function advanceResultMediaRepairScan(
+  cursor: ResultMediaRepairDiscoveryCursor,
+  page: ResultMediaRepairScanPage,
+): void {
+  const lastId = page.resultIds[page.resultIds.length - 1];
+  if (!lastId || lastId === page.throughResultId) {
+    delete cursor.afterResultId;
+    delete cursor.throughResultId;
+  } else {
+    cursor.afterResultId = lastId;
+    cursor.throughResultId = page.throughResultId;
+  }
+}
+
 /**
  * Discover coefficient-complete preliminary/unsteady results whose default
  * media is not complete for every evidence-backed field. Existing extents are
@@ -534,11 +586,27 @@ export async function discoverMissingResultMediaRepairs(
     now?: Date;
     resultId?: string;
     airfoilId?: string;
+    cursor?: ResultMediaRepairDiscoveryCursor;
   } = {},
 ): Promise<number> {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 1_000));
   const now = opts.now ?? new Date();
   const nowIso = now.toISOString();
+  // Select stable keys before any attempt, manifest or media predicates. The
+  // repair_source CTE contains volatile lease checks and is materialized by
+  // PostgreSQL: a LIMIT after it otherwise repeats the entire catalog scan.
+  // Exact operator scopes retain their existing selection/limit semantics.
+  const cursor = opts.resultId ? undefined : opts.cursor;
+  const page = cursor ? await readResultMediaRepairScanPage(db, sql`
+    SELECT id FROM results
+    WHERE true ${opts.airfoilId ? sql`AND airfoil_id = ${opts.airfoilId}::uuid` : sql``}
+  `, cursor, limit) : undefined;
+  const pageIds = page?.resultIds;
+  if (cursor && page && !pageIds?.length) {
+    advanceResultMediaRepairScan(cursor, page);
+    return 0;
+  }
+  const pageKeys = sql.join((pageIds ?? []).map((id) => sql`${id}::uuid`), sql`, `);
   // Once an exact remote generation has been accepted by the authoritative
   // hub, output recovery belongs to that hub's generation-pinned GCS archive.
   // The remote node may already have reclaimed its local archive after the
@@ -552,9 +620,12 @@ export async function discoverMissingResultMediaRepairs(
       AND delivery.result_attempt_id = repair.result_attempt_id
       AND delivery.state IN ('delivered', 'superseded')
       AND repair.state <> 'running'
+      ${pageIds ? sql`AND repair.result_id IN (${pageKeys})` : sql``}
   `);
   const rows = (await db.execute(sql`
-    WITH repair_source AS (
+    WITH ${pageIds ? sql`discovery_page AS MATERIALIZED (
+      SELECT unnest(ARRAY[${pageKeys}]::uuid[]) AS id
+    ),` : sql``} repair_source AS (
       SELECT
         r.id AS result_id,
         candidate.id AS result_attempt_id,
@@ -580,7 +651,7 @@ export async function discoverMissingResultMediaRepairs(
           COALESCE(candidate.engine_case_slug, ''),
           manifest.sha256
         ) AS evidence_signature
-      FROM results r
+      FROM ${pageIds ? sql`discovery_page page JOIN results r ON r.id = page.id` : sql`results r`}
       JOIN LATERAL (
         SELECT
           attempt.*,
@@ -929,6 +1000,12 @@ export async function discoverMissingResultMediaRepairs(
       )
     RETURNING id
   `)) as unknown as Array<{ id: string }>;
+  if (cursor && page) {
+    // Advance on scanned keys, including empty/blocked prefixes, only after
+    // successful discovery. At most one candidate exists per result and the
+    // page is no larger than the output limit, so no page tail is discarded.
+    advanceResultMediaRepairScan(cursor, page);
+  }
   return rows.length;
 }
 
@@ -1268,10 +1345,32 @@ export async function reconcileBlockedFinalMediaRepairVerifications(
  */
 export async function satisfiedResultMediaRepairs(
   db: DB,
-  opts: { limit?: number; resultId?: string } = {},
+  opts: {
+    limit?: number;
+    resultId?: string;
+    resultIds?: readonly string[];
+    cursor?: ResultMediaRepairDiscoveryCursor;
+  } = {},
 ): Promise<SatisfiedResultMediaRepair[]> {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 1_000));
-  return (await db.execute(sql`
+  if (opts.resultIds?.length === 0) return [];
+  const resultScope = opts.resultIds
+    ? sql`AND repair.result_id IN (${sql.join(opts.resultIds.map((id) => sql`${id}::uuid`), sql`, `)})`
+    : sql``;
+  const cursor = opts.resultId ? undefined : opts.cursor;
+  const page = cursor ? await readResultMediaRepairScanPage(db, sql`
+    SELECT repair.result_id AS id FROM result_media_repairs repair
+    WHERE (repair.state <> 'done' OR repair.downstream_finalized_at IS NULL) ${resultScope}
+  `, cursor, limit) : undefined;
+  if (cursor && page && !page.resultIds.length) {
+    advanceResultMediaRepairScan(cursor, page);
+    return [];
+  }
+  const pageKeys = sql.join((page?.resultIds ?? []).map((id) => sql`${id}::uuid`), sql`, `);
+  const rows = (await db.execute(sql`
+    ${page ? sql`WITH media_repair_page AS MATERIALIZED (
+      SELECT unnest(ARRAY[${pageKeys}]::uuid[]) AS result_id
+    )` : sql``}
     SELECT repair.id,
            repair.result_id AS "resultId",
            repair.result_attempt_id AS "resultAttemptId",
@@ -1295,17 +1394,20 @@ export async function satisfiedResultMediaRepairs(
            attempt.status::text AS status,
            attempt.regime::text AS regime,
            attempt.evidence_payload ->> 'fidelity' AS fidelity
-    FROM result_media_repairs repair
+    FROM ${page ? sql`media_repair_page page JOIN result_media_repairs repair ON repair.result_id = page.result_id` : sql`result_media_repairs repair`}
     JOIN results r ON r.id = repair.result_id
     JOIN result_attempts attempt
       ON attempt.id = repair.result_attempt_id
      AND attempt.result_id = r.id
     WHERE (repair.state <> 'done' OR repair.downstream_finalized_at IS NULL)
       AND (${opts.resultId ?? null}::uuid IS NULL OR repair.result_id = ${opts.resultId ?? null}::uuid)
+      ${resultScope}
       AND ${exactAttemptMediaComplete}
     ORDER BY repair."updatedAt", repair.id
     LIMIT ${limit}
   `)) as unknown as SatisfiedResultMediaRepair[];
+  if (cursor && page) advanceResultMediaRepairScan(cursor, page);
+  return rows;
 }
 
 /** Fenced completion for an active renderer claim. */

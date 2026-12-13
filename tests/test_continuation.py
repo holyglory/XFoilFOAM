@@ -19,6 +19,7 @@ Covers (no real OpenFOAM solves — fake runners shaped like prod output):
     stages successfully for continuation (latestTime fields intact).
 """
 import base64
+import gzip
 import hashlib
 import json
 import math
@@ -33,6 +34,7 @@ from types import SimpleNamespace
 import pytest
 
 from airfoilfoam import evidence_runtime, jobs, pipeline
+from airfoilfoam.airfoil import Airfoil, parse_airfoil
 from airfoilfoam.capabilities import URANS_RECOVERY_VERSION
 from airfoilfoam.celery_app import TASK_TIME_LIMIT_MARGIN_S, task_hard_time_limit_s
 from airfoilfoam.config import get_settings
@@ -62,11 +64,14 @@ from airfoilfoam.models import (
     SolverParams,
     urans_budget_seconds,
 )
+from airfoilfoam.meshing.base import BoundaryPatch
 from airfoilfoam.openfoam.dialects import (
     OPENCFD_2406_IDENTITY,
     OPENCFD_2606_IDENTITY,
 )
 from airfoilfoam.openfoam.runner import InfrastructureError, OpenFOAMError
+from airfoilfoam.openfoam.execution import configure_flow_execution
+from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
 from airfoilfoam.pipeline import (
     CaseOutcome,
     ContinuationPermanentError,
@@ -121,10 +126,15 @@ def _make_saved_case(
     tcase = case_dir / "transient"
     (tcase / "system").mkdir(parents=True)
     (tcase / "system" / "controlDict").write_text(
-        'FoamFile { version 2.0; }\nstartFrom       latestTime;\nendTime         0.1;\n'
+        'FoamFile { version 2.0; }\napplication pimpleFoam;\n'
+        'startFrom       latestTime;\nendTime         0.1;\n'
     )
+    for name in ("fvSchemes", "fvSolution"):
+        (tcase / "system" / name).write_text(f"FoamFile {{ object {name}; }}\n")
     (tcase / "constant" / "polyMesh").mkdir(parents=True)
     (tcase / "constant" / "polyMesh" / "points").write_text("mesh points")
+    for name in ("faces", "owner", "neighbour", "boundary"):
+        (tcase / "constant" / "polyMesh" / name).write_text(f"saved mesh {name}")
     (tcase / "constant" / "transportProperties").write_text(
         "FoamFile { object transportProperties; }\n"
     )
@@ -265,11 +275,14 @@ def _write_source_job_metadata(
     quality_warnings: list[str] | None = None,
     frame_track: dict[str, object] | None = None,
     continuation_transient_subdir: str | None = None,
+    solver: SolverParams | None = None,
 ) -> None:
     cases_root = next(parent for parent in case_dir.parents if parent.name == "cases")
     job_root = cases_root.parent
     case_slug = case_dir.relative_to(cases_root).as_posix()
-    request: dict[str, object] = {}
+    request: dict[str, object] = {
+        "solver": (solver or SolverParams(force_transient=True)).model_dump(mode="json")
+    }
     status: dict[str, object] = {}
     result: dict[str, object] = {
         "polars": [
@@ -305,6 +318,65 @@ def _write_source_job_metadata(
     (job_root / "request.json").write_text(json.dumps(request), encoding="utf-8")
     (job_root / "status.json").write_text(json.dumps(status), encoding="utf-8")
     (job_root / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+
+def _write_compressible_time_dir(case: Path, name: str) -> None:
+    """A complete native-shaped checkpoint using the generated fixture fields."""
+    directory = case / name
+    directory.mkdir(exist_ok=True)
+    for original in (case / "0").iterdir():
+        if original.is_file():
+            content = original.read_text().replace('location    "0";', f'location    "{name}";')
+            (directory / original.name).write_text(
+                content.rstrip() + "\n// ************************************************************************* //\n"
+            )
+
+
+def _make_compressible_saved_case(
+    case_dir: Path,
+    coordinates: str,
+    *,
+    family: str = "rhoPimpleFoam",
+) -> PolarRequest:
+    """Use the production request-scoped builder, without a transportProperties shim."""
+    transient = _make_saved_case(case_dir)
+    gas = GasThermodynamics(
+        gas_constant=287.05, heat_capacity_cp=1005, transport_model="constant",
+        reference_dynamic_viscosity=1.82e-5, reference_temperature_k=298,
+        prandtl=0.71, provenance="isolated compressible continuation regression",
+    )
+    state = ThermodynamicState(temperature_k=298, pressure_pa=100000)
+    request = PolarRequest(
+        airfoil=AirfoilInput(name="n0012", coordinates=coordinates),
+        chord_lengths=[SPEC.chord],
+        speeds=[3 * gas.speed_of_sound(state) if family == "rhoCentralFoam" else SPEC.speed],
+        aoa=AoASpec(angles=[SPEC.aoa_deg]),
+        fluid=FluidProperties(density=gas.density(state),
+                              dynamic_viscosity=gas.dynamic_viscosity(state.temperature_k), gas=gas),
+        flow_state=state,
+        solver=SolverParams(flow_solver_family=family, force_transient=True,
+                            turbulent_prandtl=0.85, write_images=[],
+                            transient_discard_fraction=0.0, urans_min_periods=7,
+                            transient_auto_refine=False),
+        expected_engine=OPENCFD_2606_IDENTITY,
+    )
+    runner = SimpleNamespace()
+    configure_flow_execution(runner, request)
+    builder = pipeline._case_builder(
+        runner, Airfoil.from_contour("n0012", parse_airfoil(coordinates)),
+        [BoundaryPatch("airfoil", "wall"), BoundaryPatch("inlet", "inlet"),
+         BoundaryPatch("outlet", "outlet"), BoundaryPatch("frontAndBack", "empty")],
+        request.mesh, request.cases()[0], request.fluid, request.roughness, request.solver,
+    )
+    builder.write(transient)
+    builder.write_transient(transient, 0.0, 0.1, 1e-5, write_interval=0.001)
+    (transient / "constant" / "transportProperties").unlink()
+    _write_compressible_time_dir(transient, "0.1")
+    _write_source_job_metadata(
+        case_dir, engine_identity=OPENCFD_2606_IDENTITY, solver=request.solver,
+    )
+    (case_dir.parent.parent / "request.json").write_text(request.model_dump_json())
+    return request
 
 
 def _continuation_request(naca0012_selig_text, **overrides) -> PolarRequest:
@@ -1382,6 +1454,193 @@ def test_opencfd_continuation_requires_both_constant_dictionaries_before_solver_
         )
 
 
+@pytest.mark.parametrize("family", ["rhoSimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"])
+@pytest.mark.parametrize("storage", ["live", "canonical", "legacy"])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_compressible_continuation_preserves_original_restart_inputs(
+    tmp_path, naca0012_selig_text, family, storage, compressed,
+):
+    src = tmp_path / "source" / "cases" / "saved"
+    original = _make_compressible_saved_case(src, naca0012_selig_text, family=family)
+    transient = src / "transient"
+    control = transient / "system" / "controlDict"
+    control.write_text("/* application pimpleFoam; an ignored comment */\n" + control.read_text())
+    if compressed:
+        for path in (transient / "0.1").iterdir():
+            path.with_name(path.name + ".gz").write_bytes(gzip.compress(path.read_bytes()))
+            path.unlink()
+    protected = {
+        path.relative_to(transient): _sha256(path)
+        for folder in ("system", "constant", "0", "0.1", "postProcessing")
+        for path in (transient / folder).rglob("*") if path.is_file()
+    }
+    request_path = src.parent.parent / "request.json"
+    request_sha = _sha256(request_path)
+    archive = None
+    if storage != "live":
+        archive, _ = _build_continuation_evidence(
+            src, archive_kind=storage, engine_identity=OPENCFD_2606_IDENTITY,
+        )
+        archive_sha = _sha256(archive)
+        assert not transient.exists()
+
+    dst = tmp_path / "destination"
+    staged = stage_continuation_case(
+        src, dst, settings=get_settings(), aoa_deg=SPEC.aoa_deg,
+        expected_engine=OPENCFD_2606_IDENTITY,
+    )
+
+    assert staged.transient_subdir == "transient"
+    assert staged.transient_start == 0.0
+    assert staged.resume_from == pytest.approx(0.1)
+    assert {name: _sha256(dst / "transient" / name) for name in protected} == protected
+    assert _sha256(request_path) == request_sha
+    assert json.loads(request_path.read_text())["solver"] == original.solver.model_dump(mode="json")
+    assert not (dst / "transient" / "constant" / "transportProperties").exists()
+    # Native thermodynamics initializes rho/energy; inventing those fields or
+    # demanding an incompressible dictionary would reject this supported layout.
+    assert not (dst / "transient" / "0.1" / "rho").exists()
+    assert not (dst / "transient" / "0.1" / "e").exists()
+    if archive is not None:
+        assert _sha256(archive) == archive_sha
+    else:
+        assert {name: _sha256(transient / name) for name in protected} == protected
+    assert not list(dst.parent.glob(f".{dst.name}.continuation-*"))
+
+
+@pytest.mark.parametrize("storage", ["live", "canonical"])
+@pytest.mark.parametrize("missing", [
+    "constant/thermophysicalProperties", "constant/turbulenceProperties",
+    "system/controlDict", "system/fvSchemes", "system/fvSolution",
+    *(f"0.1/{field}" for field in ("U", "p", "T", "k", "omega", "nut", "alphat")),
+    *(f"constant/polyMesh/{name}" for name in ("points", "faces", "owner", "neighbour", "boundary")),
+])
+def test_compressible_continuation_rejects_missing_original_restart_inputs(
+    tmp_path, naca0012_selig_text, storage, missing,
+):
+    src = tmp_path / "source" / "cases" / "incomplete"
+    _make_compressible_saved_case(src, naca0012_selig_text)
+    (src / "transient" / missing).unlink()
+    # An incompressible property file must never fill a missing gas dictionary.
+    (src / "transient" / "constant" / "transportProperties").write_text("wrong case properties")
+    archive = None
+    if storage == "canonical":
+        archive, _ = _build_continuation_evidence(
+            src, archive_kind=storage, engine_identity=OPENCFD_2606_IDENTITY,
+        )
+        archive_sha = _sha256(archive)
+    dst = tmp_path / "preserved-destination"
+    dst.mkdir()
+    (dst / "keep").write_text("prior valuable state")
+
+    with pytest.raises(ContinuationPermanentError, match="not restartable"):
+        stage_continuation_case(
+            src, dst, settings=get_settings(), aoa_deg=SPEC.aoa_deg,
+            expected_engine=OPENCFD_2606_IDENTITY,
+        )
+
+    assert (dst / "keep").read_text() == "prior valuable state"
+    assert sorted(path.name for path in dst.iterdir()) == ["keep"]
+    assert not list(dst.parent.glob(f".{dst.name}.continuation-*"))
+    if archive is not None:
+        assert _sha256(archive) == archive_sha
+
+
+@pytest.mark.parametrize("storage", ["live", "canonical"])
+@pytest.mark.parametrize("damage", ["wrong-object", "truncated", "truncated-gzip"])
+def test_compressible_continuation_rejects_incomplete_checkpoint_fields(
+    tmp_path, naca0012_selig_text, storage, damage,
+):
+    src = tmp_path / "source" / "cases" / "bad-field"
+    _make_compressible_saved_case(src, naca0012_selig_text)
+    path = src / "transient" / "0.1" / "T"
+    original = path.read_bytes()
+    if damage == "wrong-object":
+        path.write_bytes(re.sub(rb"\bobject\s+T;", b"object p;", original, count=1))
+    elif damage == "truncated":
+        path.write_bytes(original[:-30])
+    else:
+        path.with_name("T.gz").write_bytes(gzip.compress(original)[:-8])
+        path.unlink()
+    if storage == "canonical":
+        _build_continuation_evidence(src, archive_kind=storage, engine_identity=OPENCFD_2606_IDENTITY)
+
+    with pytest.raises(ContinuationPermanentError, match="incomplete fields T"):
+        stage_continuation_case(src, tmp_path / "never-launched", expected_engine=OPENCFD_2606_IDENTITY)
+    assert not (tmp_path / "never-launched").exists()
+
+
+@pytest.mark.parametrize("storage", ["live", "canonical"])
+@pytest.mark.parametrize("control_kind", ["pimpleFoam", "rhoSimpleFoam", "rhoCentralFoam", "comment", "nested", "duplicate"])
+def test_compressible_continuation_rejects_wrong_case_solver(
+    tmp_path, naca0012_selig_text, storage, control_kind,
+):
+    src = tmp_path / "source" / "cases" / "wrong-solver"
+    _make_compressible_saved_case(src, naca0012_selig_text)
+    path = src / "transient" / "system" / "controlDict"
+    replacement = {
+        "comment": "/* application rhoPimpleFoam; */",
+        "nested": "functions { decoy { application rhoPimpleFoam; } }",
+        "duplicate": "application rhoPimpleFoam;\napplication rhoPimpleFoam;",
+    }.get(control_kind, f"application {control_kind};")
+    path.write_text(re.sub(r"(?m)^application\s+[^;]+;", lambda _: replacement, path.read_text()))
+    if storage == "canonical":
+        _build_continuation_evidence(src, archive_kind=storage, engine_identity=OPENCFD_2606_IDENTITY)
+    dst = tmp_path / "never-launched"
+
+    with pytest.raises(ContinuationPermanentError, match="does not match source request solver rhoPimpleFoam"):
+        stage_continuation_case(src, dst, aoa_deg=SPEC.aoa_deg, expected_engine=OPENCFD_2606_IDENTITY)
+    assert not dst.exists()
+
+
+@pytest.mark.parametrize("storage", ["live", "canonical"])
+@pytest.mark.parametrize("intent", ["missing", "null", "unknown"])
+def test_continuation_never_infers_solver_intent_from_case_properties(
+    tmp_path, naca0012_selig_text, storage, intent,
+):
+    src = tmp_path / "source" / "cases" / "missing-intent"
+    _make_compressible_saved_case(src, naca0012_selig_text)
+    request_path = src.parent.parent / "request.json"
+    request = json.loads(request_path.read_text())
+    if intent == "missing":
+        del request["solver"]
+    elif intent == "null":
+        request["solver"] = None
+    else:
+        request["solver"]["flow_solver_family"] = "inventedFoam"
+    request_path.write_text(json.dumps(request))
+    if storage == "canonical":
+        _build_continuation_evidence(src, archive_kind=storage, engine_identity=OPENCFD_2606_IDENTITY)
+
+    with pytest.raises(ContinuationPermanentError, match="resolved solver"):
+        stage_continuation_case(src, tmp_path / "never-launched", expected_engine=OPENCFD_2606_IDENTITY)
+    assert not (tmp_path / "never-launched").exists()
+
+
+@pytest.mark.parametrize("storage", ["live", "canonical"])
+@pytest.mark.parametrize("key,value", [
+    ("solver_family", "rhoSimpleFoam"),
+    ("physical_time_history", False),
+    ("time_coordinate", "steady_iterations"),
+    ("compressible_energy_form", "sensibleEnthalpy"),
+])
+def test_compressible_continuation_rejects_changed_stage_or_energy_recipe(
+    tmp_path, naca0012_selig_text, storage, key, value,
+):
+    src = tmp_path / "source" / "cases" / "wrong-stage"
+    _make_compressible_saved_case(src, naca0012_selig_text)
+    path = src / "transient" / "constant" / "numericalExecution.json"
+    execution = json.loads(path.read_text())
+    execution[key] = value
+    path.write_text(json.dumps(execution))
+    if storage == "canonical":
+        _build_continuation_evidence(src, archive_kind=storage, engine_identity=OPENCFD_2606_IDENTITY)
+
+    with pytest.raises(ContinuationPermanentError, match="saved numerical execution"):
+        stage_continuation_case(src, tmp_path / "never-launched", expected_engine=OPENCFD_2606_IDENTITY)
+    assert not (tmp_path / "never-launched").exists()
+
+
 def test_transient_start_recovery_without_marker(tmp_path):
     # Warm-seeded transient (no in-case init log): transient owns segment 0.
     warm = tmp_path / "warm"
@@ -1409,23 +1668,49 @@ def test_transient_start_recovery_without_marker(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-def test_resume_restarts_from_latest_time_and_merges_both_segments(tmp_path):
+@pytest.mark.parametrize("family", [None, "rhoPimpleFoam"])
+@pytest.mark.parametrize("source_storage", ["live", "canonical"])
+def test_resume_restarts_from_latest_time_and_merges_both_segments(
+    tmp_path, naca0012_selig_text, family, source_storage,
+):
     """Real breakage shape: a budget-stopped campaign point (5 shedding periods
     saved, stopped at t=0.1) is continued in a NEW job. The resumed transient
     must restart pimpleFoam from latestTime (restart=True, controlDict
     startTime = saved latest) and grade the history MERGED across the job
     boundary — never re-prepare/wipe the case, never restart physics at 0."""
-    case_dir = tmp_path / "case"
-    _make_saved_case(case_dir)
+    solver = SolverParams(
+        force_transient=True,
+        write_images=[],
+        transient_discard_fraction=0.0,
+        urans_min_periods=7,
+        transient_auto_refine=False,
+    )
+    case_dir = tmp_path / "original" / "cases" / "saved"
+    original_request = None
+    if family is None:
+        _make_saved_case(case_dir)
+        _write_source_job_metadata(case_dir, engine_identity=OPENCFD_2606_IDENTITY, solver=solver)
+    else:
+        original_request = _make_compressible_saved_case(case_dir, naca0012_selig_text)
+    saved_velocity = (case_dir / "transient" / "0.1" / "U").read_bytes()
+    archive = None
+    if source_storage == "canonical":
+        archive, _ = _build_continuation_evidence(
+            case_dir, archive_kind=source_storage, engine_identity=OPENCFD_2606_IDENTITY,
+        )
+        archive_sha = _sha256(archive)
     dst = tmp_path / "staged"
-    source = stage_continuation_case(case_dir, dst)
+    source = stage_continuation_case(
+        case_dir, dst, aoa_deg=SPEC.aoa_deg, expected_engine=OPENCFD_2606_IDENTITY,
+    )
     tcase = dst / "transient"
     # This test exercises a seven-period terminal grade.  The production gate
     # now requires 20 *real saved field times* per retained period, so shape
     # both the pre-restart and resumed segments like pimpleFoam's actual
     # write cadence instead of treating four illustrative time dirs as frames.
-    for millis in range(1, 101):
-        _write_time_dir(tcase, f"{millis / 1_000:g}")
+    write_fields = _write_time_dir if family is None else _write_compressible_time_dir
+    for millis in range(1, 100):
+        write_fields(tcase, f"{millis / 1_000:g}")
 
     calls: dict[str, object] = {}
 
@@ -1448,7 +1733,7 @@ def test_resume_restarts_from_latest_time_and_merges_both_segments(tmp_path):
             # while the independently-written field dirs remain 20/cycle.
             seg.write_text(_coeff_rows(start + 0.0005, 0.2, dt=0.0005))
             for millis in range(round(start * 1_000) + 1, 201):
-                _write_time_dir(Path(cdir), f"{millis / 1_000:g}")
+                write_fields(Path(cdir), f"{millis / 1_000:g}")
             return SimpleNamespace(ok=True, returncode=0, timed_out=False, stdout="Time = 0.2\n")
 
         def application(self, *_args, **_kwargs):
@@ -1456,22 +1741,23 @@ def test_resume_restarts_from_latest_time_and_merges_both_segments(tmp_path):
 
     # Full-tier period target (7): the retained integer-period window (0.14 s)
     # can only exist if the history MERGES across the 0.1 s job boundary.
-    solver = SolverParams(
-        force_transient=True,
-        write_images=[],
-        transient_discard_fraction=0.0,
-        urans_min_periods=7,
-        transient_auto_refine=False,
-    )
+    runner = FakeRunner()
+    fluid = FLUID
+    airfoil = None
+    if original_request is not None:
+        configure_flow_execution(runner, original_request)
+        solver = original_request.solver
+        fluid = original_request.fluid
+        airfoil = Airfoil.from_contour("n0012", parse_airfoil(naca0012_selig_text))
     result = pipeline._run_transient(
         dst,
-        airfoil=None,
+        airfoil=airfoil,
         resolved=MeshParams(),
         spec=SPEC,
-        fluid=FLUID,
+        fluid=fluid,
         roughness=RoughnessParams(),
         solver_params=solver,
-        runner=FakeRunner(),
+        runner=runner,
         n_proc=1,
         timeout=21600,
         resume=TransientResume(
@@ -1481,20 +1767,30 @@ def test_resume_restarts_from_latest_time_and_merges_both_segments(tmp_path):
 
     assert result is not None
     # One resumed solver run with restart mechanics and the overridden budget.
-    assert calls["n"] == 1 and calls["app"] == "pimpleFoam"
+    assert calls["n"] == 1 and calls["app"] == (family or "pimpleFoam")
     assert calls["restart"] is True
     # The resumed solve shares one monotonic tier deadline, so the subprocess
     # receives the real remaining budget (a few scheduling microseconds below
     # the nominal 21600 s), never a freshly reset full timeout per chunk.
     assert calls["timeout"] == pytest.approx(21600, abs=0.1)
-    assert "latestTime" in calls["controlDict"]
+    if family is None:
+        assert "latestTime" in calls["controlDict"]
+    else:
+        assert re.search(r"startFrom\s+startTime;", calls["controlDict"])
     assert re.search(r"startTime\s+0\.1;", calls["controlDict"]), calls["controlDict"]
     max_delta_t = float(re.search(r"maxDeltaT\s+([0-9.eE+-]+);", calls["controlDict"]).group(1))
     write_interval = float(re.search(r"writeInterval\s+([0-9.eE+-]+);", calls["controlDict"]).group(1))
-    assert max_delta_t == pytest.approx(write_interval)
+    if family is None:
+        assert max_delta_t == pytest.approx(write_interval)
+    else:
+        assert 0 < max_delta_t <= write_interval
     assert write_interval == pytest.approx(PERIOD_S / pipeline.URANS_FRAME_WRITE_PER_CYCLE, rel=0.05)
     # The saved state was NOT wiped or re-prepared.
-    assert (tcase / "0.1" / "U").read_text() == "saved U at 0.1"
+    assert (tcase / "0.1" / "U").read_bytes() == saved_velocity
+    if archive is not None:
+        assert _sha256(archive) == archive_sha
+    else:
+        assert (case_dir / "transient" / "0.1" / "U").read_bytes() == saved_velocity
     # Merged history: coefficient segments of BOTH jobs feed the grade, and
     # the retained integer-period window CROSSES the job boundary at t=0.1
     # (7 periods x 0.02 s = 0.14 s > the 0.1 s continuation segment alone).

@@ -1,5 +1,5 @@
 import { verifySpentMaterialPages } from "../test-support/spent-material-pages";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   adoptProgressiveSubsonicPriority,
   progressiveAdmissionFrontierSql,
@@ -65,7 +65,7 @@ import {
   vi,
 } from "vitest";
 import { EngineClient, EngineError } from "../../engine-client/src/client";
-import type { EngineExecutionStopProof, PolarRequest } from "../../engine-client/src/types";
+import type { EngineExecutionStopProof, JobResult, PolarRequest } from "../../engine-client/src/types";
 import type { SteadyHistory } from "../../engine-client/src/fidelity";
 import {
   acknowledgeProgressiveCfdExecutionStop,
@@ -98,6 +98,9 @@ import { verifyProgressiveClaimDeferral } from "./progressive-claim-deferral-fix
 import { admitProgressiveCfdBatch } from "../../../apps/sweeper/src/progressive-admission";
 import { reconcileProgressiveExecutions } from "../../../apps/sweeper/src/progressive-execution";
 import {
+  activeReconcileCandidates,
+  pollActiveReconcileJob,
+  prioritizeActiveReconcileJobs,
   reconcileProgressiveCfdJob,
   reconcile,
   resetOrphans,
@@ -8225,6 +8228,155 @@ describe("progressive execution stop and settlement", () => {
       ).toHaveLength(0);
     },
   );
+
+  it.each([2, 3] as const)("ingests native NUL failure diagnostics losslessly without losing earlier attempts or accepting coefficients (stage %s)", async stage => {
+    const fixture = await fitFixture(stage, false, [-2, 2]);
+    const initialUnits = await db.execute(sql`SELECT unit.id,unit.active_budget_seconds FROM progressive_cfd_units unit
+      JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+      WHERE attempt.sim_job_id=${fixture.composed.jobId}::uuid ORDER BY unit.aoa_deg`);
+    const engine = new EngineClient("http://unused.invalid");
+    const runtime = {
+      ...fixture.composed.request.expected_engine!,
+      build_id: `native-nul-${sequence}`,
+      application_source_sha256: analysisContentHash({ fixture: PREFIX, sequence }),
+    };
+    const first = {
+      aoa_deg: -2, solver_active_seconds: 5, cl: null, cd: null, cm: null,
+      converged: false, unsteady: false, first_order_fallback: false,
+      fidelity: "rans" as const, images: {}, evidence_artifacts: [],
+      failure_disposition: "infrastructure" as const,
+      error: "InfrastructureError: earlier stored failure",
+    };
+    const diagnostic = "InfrastructureError: MPI failed; literal \\u0000; λ\n\u0000";
+    const second = { ...first, aoa_deg: 2, solver_active_seconds: 7, error: diagnostic };
+    const polar = {
+      speed: fixture.execution.snapshot.flowState.speedMps,
+      chord: fixture.execution.snapshot.referenceGeometry.referenceLengthM,
+      reynolds: fixture.execution.snapshot.flowState.density *
+        fixture.execution.snapshot.flowState.speedMps *
+        fixture.execution.snapshot.referenceGeometry.referenceLengthM /
+        fixture.execution.snapshot.flowState.dynamicViscosity,
+      points: [first], attempts: [first],
+    };
+    const result: JobResult = {
+      job_id: fixture.engineJobId, state: "running", engine: runtime,
+      mesh_recovery_version: 1, polars: [polar],
+    };
+    const getJob = vi.spyOn(engine, "getJob").mockResolvedValue({
+      job_id: fixture.engineJobId, state: "running", total_cases: 2, completed_cases: 1,
+    } as never);
+    const getResult = vi.spyOn(engine, "getResult").mockResolvedValue(result);
+    vi.spyOn(engine, "getExecutionStopProof").mockResolvedValue(executionStopProof(fixture.engineJobId));
+    const load = async () => (await db.select().from(simJobs).where(eq(simJobs.id, fixture.composed.jobId)))[0];
+    await reconcileProgressiveCfdJob(db, engine, await load());
+    const [prior] = await db.select().from(resultAttempts).where(eq(resultAttempts.simJobId, fixture.composed.jobId));
+    expect(prior).toMatchObject({ aoaDeg: -2, status: "failed", validForPolar: false });
+    const priorBytes = JSON.stringify(prior);
+    const final: JobResult = { ...result, state: "failed", polars: [{ ...polar,
+      points: [first, second], attempts: [first, second],
+    }] };
+    const originalBytes = JSON.stringify(final);
+    getJob.mockResolvedValue({ job_id: fixture.engineJobId, state: "failed",
+      total_cases: 2, completed_cases: 1, message: "All cases failed" } as never);
+    getResult.mockResolvedValue(final);
+    await reconcileProgressiveCfdJob(db, engine, await load());
+    expect(await load()).toMatchObject({ status: "failed", engineState: "failed", ingestedAt: expect.any(Date) });
+    expect(JSON.stringify(final)).toBe(originalBytes);
+    expect(second.error).toBe(diagnostic);
+    const saved = await db.select().from(resultAttempts).where(eq(resultAttempts.simJobId, fixture.composed.jobId));
+    expect(saved).toHaveLength(2); // points + attempts replay the same immutable identities.
+    expect(JSON.stringify(saved.find(row => row.id === prior.id))).toBe(priorBytes);
+    const encoded = saved.find(row => row.aoaDeg === 2)!;
+    expect(encoded).toMatchObject({ status: "failed", validForPolar: false, cl: null, cd: null, cm: null,
+      error: diagnostic.replaceAll("\u0000", "\\u0000") });
+    const payload = encoded.evidencePayload as Record<string, unknown>;
+    const forensic = payload.native_failure_diagnostic as {
+      sourcePayloadSha256: string; sourceError: { base64: string; byteSize: number; sha256: string };
+    };
+    const bytes = Buffer.from(forensic.sourceError.base64, "base64");
+    expect(bytes.equals(Buffer.from(diagnostic, "utf8"))).toBe(true);
+    expect(forensic.sourceError.byteSize).toBe(bytes.length);
+    expect(forensic.sourceError.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    const { native_failure_diagnostic: _, ...storedPoint } = payload;
+    expect(analysisContentHash({ ...storedPoint, error: bytes.toString("utf8") })).toBe(forensic.sourcePayloadSha256);
+    expect(payload.failure_disposition).toBe("infrastructure");
+    const [custody] = await db.execute(sql`SELECT evidence_signature FROM progressive_cfd_evidence
+      WHERE result_attempt_id=${encoded.id}::uuid`);
+    expect(custody.evidence_signature).toBe(analysisContentHash(payload));
+    const cells = await db.select().from(results).where(eq(results.simJobId, fixture.composed.jobId));
+    expect(cells.every(row => row.currentResultAttemptId === null && row.cl === null && row.cd === null && row.cm === null)).toBe(true);
+    expect(await activeReconcileCandidates(db, [fixture.composed.jobId])).toEqual([]);
+    const settled = await reconcileProgressiveExecutions(db, engine, { jobIds: [fixture.composed.jobId] });
+    expect(settled.errors).toEqual([]);
+    expect(settled.complete).toBe(0);
+    expect(settled.retry + settled.gaps + settled.waiting).toBe(2);
+    if (stage === 3) expect(settled.waiting).toBe(0);
+    const units = await db.execute(sql`SELECT unit.id,unit.state,unit.active_seconds,unit.active_budget_seconds,
+      unit.lease_token,attempt.active_seconds AS attempt_seconds,attempt.outcome
+      FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+      WHERE attempt.sim_job_id=${fixture.composed.jobId}::uuid ORDER BY unit.aoa_deg`);
+    expect(units.map(row => Number(row.attempt_seconds))).toEqual([5, 7]);
+    expect(units.map(row => ({ id: row.id, active_budget_seconds: row.active_budget_seconds }))).toEqual([...initialUnits]);
+    expect(units.every(row => Number(row.active_seconds) < Number(row.active_budget_seconds))).toBe(true);
+    expect(units.every(row => row.state !== "complete" && row.outcome !== "complete")).toBe(true);
+    // FAST fitting may legitimately remain outstanding; never bypass it to
+    // manufacture settlement. Precise failures release through the normal gate.
+    if (stage === 3) expect(units.every(row => row.lease_token === null && row.outcome === "failed")).toBe(true);
+  });
+
+  it("polls long-unpolled and incremental jobs despite more than 64 repeating terminal failures", async () => {
+    // Exercise the real LIMIT/order query against an isolated metadata table;
+    // no solver evidence, canonical jobs or campaign fixtures are fabricated.
+    await db.transaction(async raw => {
+      const tx = raw as unknown as DB;
+      await tx.execute(sql`CREATE TEMP TABLE sim_jobs (LIKE public.sim_jobs INCLUDING DEFAULTS) ON COMMIT DROP`);
+      const old = new Date(Date.now() - 3_600_000);
+      const recent = new Date(Date.now() - 60_000);
+      const poison = Array.from({ length: 72 }, () => randomUUID());
+      const live = Array.from({ length: 4 }, () => randomUUID());
+      await tx.insert(simJobs).values([...poison, ...live].map((id, i) => ({
+        id, airfoilId: originalId, bcIds: [], referenceChordM: 1,
+        engineJobId: id, totalCases: i < poison.length ? 2 : 64, completedCases: 0,
+        status: i < poison.length ? "ingesting" as const : "running" as const,
+        engineState: i < poison.length ? "failed" : "running",
+        requestPayload: { progressive: { stage: 2, executionId: id } },
+        submittedAt: old, createdAt: old, updatedAt: new Date(),
+        polledAt: i < poison.length ? recent : (i % 2 ? null : old),
+        ingestLeaseExpiresAt: i < poison.length ? old : null,
+      })));
+      const queue = { queue_depth: 0, active: [], reserved: [], scheduled: [],
+        active_count: live.length, reserved_count: 0, scheduled_count: 0,
+        job_ids: live, duplicates: {}, redelivered: [],
+      };
+      const visits = new Map<string, number>();
+      for (let pass = 0; pass < 20; pass++) {
+        const candidates = await activeReconcileCandidates(tx);
+        expect(candidates).toHaveLength(64);
+        const selected = prioritizeActiveReconcileJobs(candidates, queue, 8);
+        expect(selected).toHaveLength(8);
+        if (pass === 0) expect(selected.slice(0, 4).map(row => row.id).sort()).toEqual([...live].sort());
+        for (const job of selected) {
+          const before = job.updatedAt;
+          const failed = new Error("repeat poison failure");
+          const poll = pollActiveReconcileJob(tx, job.id, async () => {
+            visits.set(job.id, (visits.get(job.id) ?? 0) + 1);
+            if (poison.includes(job.id)) throw failed;
+            await tx.execute(sql`UPDATE sim_jobs SET completed_cases=completed_cases+1 WHERE id=${job.id}::uuid`);
+          });
+          if (poison.includes(job.id)) await expect(poll).rejects.toBe(failed);
+          else await poll;
+          const [after] = await tx.select().from(simJobs).where(eq(simJobs.id, job.id));
+          expect(after.updatedAt).toEqual(before); // legacy null-lease grace is not renewed.
+        }
+      }
+      expect(poison.every(id => (visits.get(id) ?? 0) >= 1)).toBe(true);
+      expect(live.every(id => (visits.get(id) ?? 0) >= 2)).toBe(true);
+      const progressed = await tx.select().from(simJobs).where(inArray(simJobs.id, live));
+      expect(progressed.every(row => row.completedCases >= 2)).toBe(true);
+      expect(await activeReconcileCandidates(tx, [])).toEqual([]);
+      expect(await activeReconcileCandidates(tx, [...poison, ...live])).toHaveLength(76);
+    });
+  });
 
   it("ingests cancelled final attempt histories only after physical stop without inventing omitted angles or legacy retries", async () => {
     const fixture = await fitFixture();
@@ -18139,5 +18291,30 @@ describe("sealed dispatch cutover compatibility", () => {
       await db.update(solverExecutionPools).set({ enabled: pool.enabled }).where(eq(solverExecutionPools.id, pool.id));
       await db.execute(sql`UPDATE sweeper_state SET enabled=${state.enabled} WHERE id=1`);
     }
+  }, 120_000);
+});
+
+import { verifyProgressiveCheckpointAuthority } from "./progressive-checkpoint-authority-fixture";
+
+describe("budget continuation checkpoint authority", () => {
+  it.each([false, true])("keeps exact checkpoint ownership through admission, binding and start (remote source=%s)", async remote => {
+    const speed = remote ? 90.763283 : 90.763281;
+    const physical = { chordM: remote ? 0.763283 : 0.763281 };
+    const parent = await cfdEvidenceFixture(speed, 3, [], [0], false, undefined, physical, 1);
+    const diagnosis = await parent.save(20, "rans", 0, { failure_disposition: "material_domain" });
+    await parent.record([diagnosis]);
+    await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: parent.composed.jobId,
+      proof: executionStopProof(parent.engineJobId) });
+    await db.execute(sql`UPDATE sim_jobs SET status='failed',"ingestedAt"=clock_timestamp()
+      WHERE id=${parent.composed.jobId}::uuid`);
+    expect(await recordProgressiveCfdMaterialDomainRecoveryPlans(db, parent.composed.jobId)).toBe(1);
+    expect(await settleProgressiveCfdExecution(db, parent.composed.jobId)).toMatchObject({ retry: 1 });
+    const recovery = await claimProgressiveCfdBatch(db, { owner: "checkpoint-source-material-recovery",
+      leaseSeconds: 120, solverBudgetVersion: 2, localTimeStepVersion: 1,
+      preferredWorkId: parent.leases[0].workId });
+    expect(recovery).toHaveLength(1);
+    const source = await cfdEvidenceFixture(speed, 3, [], [0], false,
+      { campaignId: parent.campaignId, leases: recovery }, physical, 1);
+    await verifyProgressiveCheckpointAuthority(db, source, remote, executionStopProof);
   }, 120_000);
 });

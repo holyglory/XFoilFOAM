@@ -318,6 +318,7 @@ async function prepareRemoteDispatch(
       claimedLeases = leases;
       admissionPhase = "compose";
       const composed = await composeProgressiveCfdJob(connection, leases, {
+        remoteSolverId: solverId,
         cpuSlots: available,
         meshRecoveryVersion: capabilities.meshRecoveryVersion,
         uransRecoveryVersion: capabilities.uransRecoveryVersion,

@@ -7,6 +7,8 @@ import { EngineClient } from "../../engine-client/src";
 import type { ProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
 import type { ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import { reclaimProgressiveRestartState } from "../../../apps/sweeper/src/progressive-restart-retention";
+import { registeredWorkerArchiveOwner } from "../src/registered-worker-archive-owner";
+import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "../src/progressive-checkpoint-authority";
 
 export function brokeredRetentionMetadata(
   signed: { receipt: ProgressiveEvidenceCustodyReceipt; receiptHmac: string },
@@ -48,9 +50,23 @@ export async function verifyProgressiveRestartRetention(
   executionId: string,
 ) {
   const rollback = new Error("Restore isolated restart retention fixture");
+  let restoreFetch: (() => void) | undefined;
   try {
     await db.transaction(async (transaction) => {
       const connection = transaction as unknown as DB;
+      const owner = await registeredWorkerArchiveOwner(connection, executionId);
+      let checkpointHeld = false;
+      const originalFetch = globalThis.fetch;
+      const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input) !== `${owner.baseUrl}/progressive-executions/${executionId}/historical-raw-archives/retention-owner?checkpoint=v1`)
+          return originalFetch(input, init);
+        expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(owner.authToken);
+        return Response.json(checkpointHeld ? { code: "progressive_checkpoint_retained" } : {
+          version: 1, executionId, solverId: owner.envelope.solverId, promiseId: owner.envelope.promiseId,
+          assignmentSignature: owner.envelope.contentSignature, historicalRaw: false,
+        }, { status: checkpointHeld ? 409 : 200, headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } });
+      });
+      restoreFetch = () => fetcher.mockRestore();
       const stripJob = vi.fn(async () => ({
         job_id: executionId,
         unknown_entries: [],
@@ -135,6 +151,11 @@ export async function verifyProgressiveRestartRetention(
       const previousStrip = { audit, no_op: true, marker_path: "previous-engine-marker" };
       await connection.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(previousStrip)}::jsonb
         WHERE id=${executionId}::uuid`);
+      checkpointHeld = true;
+      expect(await reclaimProgressiveRestartState(connection, { stripJob }, executionId))
+        .toMatchObject({ stripped: 0, bytesFreed: 0, error: expect.stringContaining("HTTP 409") });
+      expect(stripJob).not.toHaveBeenCalled();
+      checkpointHeld = false;
       expect(
         await reclaimProgressiveRestartState(
           connection,
@@ -288,5 +309,5 @@ export async function verifyProgressiveRestartRetention(
     });
   } catch (error) {
     if (error !== rollback) throw error;
-  }
+  } finally { restoreFetch?.(); }
 }

@@ -4,6 +4,7 @@ import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import { PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS } from "./progressive-remote-start";
+import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
 export async function readProgressiveRemoteContinuation(
   db: DB,
@@ -134,6 +135,14 @@ export async function readProgressiveRemoteContinuation(
           kind: "stop",
           reason: "The execution no longer owns its exact case attempts",
         };
+      try {
+        await assertProgressiveCheckpointExecutionOwner(connection, {
+          request: envelope.request, scope: envelope.scope, remoteSolverId: input.solverId,
+        });
+      } catch (error) {
+        if (!(error instanceof ProgressiveCheckpointAuthorityError)) throw error;
+        return { kind: "stop", reason: error.message };
+      }
       return {
         kind: "continue",
         reason:

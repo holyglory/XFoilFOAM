@@ -15,6 +15,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { withArchiveFixture } from "./progressive-report-archive-fixture";
 import { verifyDiagnosticMirror } from "./progressive-terminal-diagnostic-fixture";
+import { verifyCompletedResultMirror } from "./progressive-terminal-result-fixture";
 import { persistClaimedRemotePromise } from "../src/remote-solver";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
 
@@ -338,10 +339,14 @@ async function verifyUnstartedCancellation(
 }
 
 describe("registered terminal progressive mirror reconciliation", () => {
-  it.each([true, false])(
-    "closes only cutoff-matched, stopped, delivery-settled local ownership (normalized %s)",
-    async (normalized) => {
-      const reportCount = normalized ? 4 : 130;
+  it.each([
+    [true, true],
+    [false, false],
+    [false, true],
+  ])(
+    "closes only cutoff-matched, stopped, delivery-settled local ownership (normalized %s, diagnostic %s)",
+    async (normalized, metadataOnlyDiagnostic) => {
+      const reportCount = normalized ? 6 : 130;
       vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
       try {
         await withArchiveFixture(
@@ -492,6 +497,31 @@ describe("registered terminal progressive mirror reconciliation", () => {
                   token,
                 ),
               );
+            if (metadataOnlyDiagnostic)
+              for (const repeat of [true, "running"] as const)
+                await fork((c) =>
+                  verifyDiagnosticMirror(
+                    c,
+                    envelope as ProgressiveRemoteExecutionEnvelope,
+                    attemptId!,
+                    fixture.reports.at(repeat === "running" ? -3 : -2)!.text,
+                    fixture.reports.at(-1)!.text,
+                    url,
+                    token,
+                    repeat,
+                  ),
+                );
+            if (normalized)
+              for (const count of [2, 3] as const)
+                await fork((c) =>
+                  verifyCompletedResultMirror(
+                    { ...fixture, db: c },
+                    envelope as ProgressiveRemoteExecutionEnvelope,
+                    url,
+                    token,
+                    count,
+                  ),
+                );
             await db.execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
         VALUES(${executionId}::uuid,2,${attemptId}::uuid,${point},'{}')`);
             // The still-unclaimed archive is an obligation even with an empty outbox.
@@ -700,7 +730,7 @@ describe("registered terminal progressive mirror reconciliation", () => {
             settled: false,
             reportCount,
             historyRepeats: 1,
-            metadataOnlyDiagnostic: normalized,
+            metadataOnlyDiagnostic,
           },
         );
       } finally {

@@ -9,6 +9,8 @@ import {
 } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
 import { assertProgressiveWorkerEvidenceJob } from "./progressive-remote-jobs";
+import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
+import { assertRegisteredCheckpointReleased } from "./registered-retention-owner";
 
 const BROKERED_RECEIPT_NAMES = [
   "brokered_hub_binding.database.json",
@@ -264,6 +266,7 @@ export async function reclaimProgressiveRestartState(
           WHERE report.sim_job_id=job.id AND report.stopped_engine_job_id=job.id::text)
         AND NOT EXISTS (SELECT 1 FROM live_jobs child
           WHERE child.parent_job_id=job.id OR child.continuation=job.id::text)
+        AND NOT ${progressiveCheckpointRetentionHoldSql(sql`job.id`, sql`job.engine_job_id`)}
         AND NOT EXISTS (SELECT 1 FROM sim_urans_requests request JOIN results result ON result.id=request.continue_from_result_id
           WHERE result.sim_job_id=job.id AND request.state IN ('pending','submitted','running','ingesting'))
         AND NOT EXISTS (SELECT 1 FROM sim_precalc_obligation_attempts source
@@ -297,6 +300,7 @@ export async function reclaimProgressiveRestartState(
     if (!owned)
       throw new Error("Restart reclamation has no exact worker evidence owner");
     try {
+      await assertRegisteredCheckpointReleased(connection, id, AbortSignal.timeout(10_000));
       const receipt = await engine.stripJob(
         id,
         { keep_case_state: false },

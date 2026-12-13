@@ -559,6 +559,8 @@ export async function verifyHistoricalRawArchive(
           expect((await retentionOwner("owner",randomUUID())).statusCode).toBe(404);
           const noHistoricalCustody = await retentionOwner("owner");
           expect(noHistoricalCustody.statusCode,noHistoricalCustody.body).toBe(200);
+          expect(noHistoricalCustody.headers["x-xfoilfoam-checkpoint-retention"]).toBe("v1");
+          expect(noHistoricalCustody.headers["cache-control"]).toContain("no-store");
           expect(noHistoricalCustody.json()).toEqual({version:1,executionId:job,promiseId:envelope.promiseId,
             solverId:owner.id,assignmentSignature:envelope.contentSignature,historicalRaw:false});
           expect((await download("owner")).statusCode).toBe(409);

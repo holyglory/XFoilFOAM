@@ -5,6 +5,7 @@ import type { DB } from "./client";
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
+import { assertProgressiveCheckpointExecutionOwner } from "./progressive-checkpoint-authority";
 import {
   sealProgressiveRemoteExecution,
   verifyProgressiveRemoteExecution,
@@ -205,16 +206,19 @@ export async function bindProgressiveRemoteDispatch(
     const [existing] = await connection.execute(sql`
       SELECT * FROM progressive_remote_dispatches WHERE sim_job_id = ${input.simJobId}::uuid
     `);
-    if (existing)
+    if (existing) {
+      const envelope = verifyProgressiveRemoteExecution(existing.envelope, {
+        solverId: input.solverId, promiseId: input.promiseId,
+        executionId: input.simJobId, contentSignature: String(existing.content_signature),
+      });
+      await assertProgressiveCheckpointExecutionOwner(connection, {
+        request: envelope.request, scope: envelope.scope, remoteSolverId: input.solverId,
+      });
       return {
         replayed: true,
-        envelope: verifyProgressiveRemoteExecution(existing.envelope, {
-          solverId: input.solverId,
-          promiseId: input.promiseId,
-          executionId: input.simJobId,
-          contentSignature: String(existing.content_signature),
-        }),
+        envelope,
       };
+    }
     const [job] = await connection.execute(sql`
       SELECT job.airfoil_id, job.simulation_preset_revision_id, job.admission_cpu_slots, job.request_payload
       FROM sim_jobs job WHERE job.id = ${input.simJobId}::uuid
@@ -237,6 +241,9 @@ export async function bindProgressiveRemoteDispatch(
       throw new Error(
         "Remote dispatch cannot replace the hub execution identity",
       );
+    await assertProgressiveCheckpointExecutionOwner(connection, {
+      request: envelope.request, scope: envelope.scope, remoteSolverId: input.solverId,
+    });
     const [promise] = await connection.execute(sql`
       SELECT promise.id, promise.aoa_count FROM sync_sweep_promises promise
       WHERE promise.id = ${input.promiseId}::uuid

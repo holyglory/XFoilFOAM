@@ -188,8 +188,8 @@ const MAX_ACTIVE_RECONCILE_CONCURRENCY = 16;
 
 /** Bound one foreground scheduler pass so partial-result ingestion at high
  * concurrency cannot postpone CPU refill until every active polar has been
- * polled. `updatedAt` ordering below rotates the batch: every status/partial
- * update moves a visited job behind older siblings. Explicit test/operator
+ * polled. Last-attempt ordering below rotates the batch even when unrelated
+ * metadata is refreshed or ingestion keeps failing. Explicit test/operator
  * scopes remain exact and are never truncated. */
 export function activeReconcileJobLimit(
   raw = process.env.SWEEPER_ACTIVE_RECONCILE_JOB_LIMIT,
@@ -238,9 +238,10 @@ export async function runWithConcurrency<T>(
   await Promise.all(Array.from({ length: workerCount }, worker));
 }
 
-/** Prefer jobs no longer present in the live engine queue: those rows are most
- * likely terminal and releasing them immediately is what opens replacement
- * CPU slots. Preserve the existing oldest-first order inside both groups. */
+/** Reserve half the pass for the least recently polled jobs, then prefer
+ * terminal-looking work in the remaining slots. Queue absence is useful for
+ * releasing reservations, but cannot let persistent terminal errors exclude
+ * running partial results from every pass. Candidates arrive oldest first. */
 export function prioritizeActiveReconcileJobs<
   T extends { engineJobId: string | null },
 >(
@@ -249,7 +250,8 @@ export function prioritizeActiveReconcileJobs<
   limit: number,
 ): T[] {
   if (!queue) return candidates.slice(0, limit);
-  return candidates
+  const oldest = candidates.slice(0, Math.max(1, Math.ceil(limit / 2)));
+  const remaining = candidates.slice(oldest.length)
     .map((job, index) => ({
       job,
       index,
@@ -259,8 +261,54 @@ export function prioritizeActiveReconcileJobs<
       if (left.live !== right.live) return left.live ? 1 : -1;
       return left.index - right.index;
     })
-    .slice(0, limit)
     .map(({ job }) => job);
+  return [...oldest, ...remaining].slice(0, limit);
+}
+
+/** The SQL bound must be fair too: application sorting cannot recover a
+ * running job excluded by a terminal-first LIMIT. Explicit owner scopes retain
+ * every requested row and use the same eligibility/lease predicates. */
+export async function activeReconcileCandidates(db: DB, jobIds?: string[]) {
+  if (jobIds?.length === 0) return [];
+  const filters = [
+    solverDirectLifecycleSql(),
+    or(
+      inArray(simJobs.status, activeJobStatuses),
+      and(
+        inArray(simJobs.status, ["failed", "cancelled"]),
+        isNull(simJobs.ingestedAt),
+        isNotNull(simJobs.engineJobId),
+        sql`${simJobs.requestPayload}->'progressive' IS NOT NULL`,
+      ),
+    ),
+    outsideLiveIngestLeaseWhere(),
+  ];
+  if (jobIds) filters.push(inArray(simJobs.id, jobIds));
+  const query = db
+    .select()
+    .from(simJobs)
+    .where(and(...filters))
+    .orderBy(
+      sql`COALESCE(${simJobs.polledAt}, ${simJobs.submittedAt}, ${simJobs.createdAt})`,
+      asc(simJobs.id),
+    );
+  return jobIds ? await query : await query.limit(MAX_ACTIVE_RECONCILE_JOB_LIMIT);
+}
+
+/** Count a real reconciliation attempt even when its engine/ingest call
+ * throws. Raw SQL deliberately leaves updatedAt untouched: refreshing that
+ * field would renew the grace period of a legacy tokenless ingest lease. */
+export async function pollActiveReconcileJob(
+  db: DB,
+  jobId: string,
+  poll: () => Promise<void>,
+) {
+  try {
+    await poll();
+  } finally {
+    await db.execute(sql`UPDATE sim_jobs SET "polledAt" = clock_timestamp()
+      WHERE id = ${jobId}::uuid`);
+  }
 }
 
 function deterministicMeshEvidenceSql(
@@ -4501,36 +4549,7 @@ export async function reconcile(
     await recoverFailedEngineJobs(db, engine, options.recoverFailedJobIds);
   }
 
-  const activeFilters = [
-    solverDirectLifecycleSql(),
-    or(
-      inArray(simJobs.status, activeJobStatuses),
-      and(
-        inArray(simJobs.status, ["failed", "cancelled"]),
-        isNull(simJobs.ingestedAt),
-        isNotNull(simJobs.engineJobId),
-        sql`${simJobs.requestPayload}->'progressive' IS NOT NULL`,
-      ),
-    ),
-    outsideLiveIngestLeaseWhere(),
-  ];
-  if (options.jobIds?.length)
-    activeFilters.push(inArray(simJobs.id, options.jobIds));
-
-  const activeJobQuery = db
-    .select()
-    .from(simJobs)
-    .where(and(...activeFilters))
-    .orderBy(
-      sql`CASE WHEN ${simJobs.requestPayload}->'progressive' IS NOT NULL
-        AND ${simJobs.engineState} IN ('completed', 'failed', 'cancelled')
-        THEN 0 ELSE 1 END`,
-      asc(simJobs.updatedAt),
-      asc(simJobs.id),
-    );
-  const candidates = options.jobIds?.length
-    ? await activeJobQuery
-    : await activeJobQuery.limit(MAX_ACTIVE_RECONCILE_JOB_LIMIT);
+  const candidates = await activeReconcileCandidates(db, options.jobIds);
 
   let queue: EngineQueueState | null = null;
   try {
@@ -4570,7 +4589,8 @@ export async function reconcile(
     );
   }
 
-  await runWithConcurrency(jobs, activeReconcileConcurrency(), async (job) => {
+  await runWithConcurrency(jobs, activeReconcileConcurrency(), (job) =>
+    pollActiveReconcileJob(db, job.id, async () => {
     if (requestPayload(job).progressive) {
       await pollProgressiveCfdJob(db, engine, job, {
         runtime: job.engineJobId
@@ -4695,7 +4715,7 @@ export async function reconcile(
         status.continuation_failure_kind,
       );
     }
-  });
+  }));
 
   const progressive = await reconcileProgressiveExecutions(db, engine, {
     jobIds: options.jobIds,

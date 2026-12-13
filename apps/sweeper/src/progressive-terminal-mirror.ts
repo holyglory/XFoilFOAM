@@ -17,6 +17,11 @@ import {
   readTerminalDiagnostics,
   type TerminalDiagnostics,
 } from "./progressive-terminal-diagnostic";
+import {
+  provenTerminalCompletedResult,
+  readTerminalCompletedResults,
+  type TerminalCompletedResults,
+} from "./progressive-terminal-result";
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): value is Row =>
@@ -88,10 +93,12 @@ const terminal = sql`p.status='active' AND p.request_payload->>'remoteSolver'='t
 // outstanding even if no archive queue row has been allocated yet.
 const settled = (
   diagnostics: TerminalDiagnostics,
+  completed: TerminalCompletedResults,
 ) => sql`NOT EXISTS (SELECT FROM sync_remote_result_deliveries d
     WHERE (d.promise_id=p.id OR d.sim_job_id=j.id) AND d.state NOT IN ('delivered','superseded'))
   AND NOT EXISTS (SELECT FROM sync_remote_promise_cancellations c WHERE c.promise_id=p.id AND c.state<>'delivered')
-  AND NOT EXISTS (SELECT FROM results live WHERE live.sim_job_id=j.id AND live.status IN ('pending','stale','queued','running'))
+  AND NOT EXISTS (SELECT FROM results live WHERE live.sim_job_id=j.id AND live.status IN ('pending','stale','queued','running')
+    AND NOT (live.status='stale' AND ${provenTerminalCompletedResult(completed, sql`live`)}))
   AND NOT EXISTS (SELECT FROM progressive_worker_reports r WHERE r.sim_job_id=j.id AND r.acknowledged_at IS NULL)
   AND NOT EXISTS (SELECT FROM progressive_worker_report_conflicts c WHERE c.sim_job_id=j.id)
   AND NOT EXISTS (SELECT FROM progressive_worker_staging_failures f WHERE f.sim_job_id=j.id)
@@ -236,7 +243,11 @@ const reportStamp = sql`sha256(pg_catalog.record_send(ROW(r.sequence,r.content_s
 const stagingReceipt = sql`LEFT JOIN progressive_worker_evidence_receipts e ON e.sim_job_id=r.sim_job_id AND e.sequence=r.sequence
   LEFT JOIN LATERAL (SELECT string_agg(a.point_content_signature||':'||a.result_attempt_id::text,',' ORDER BY a.point_content_signature COLLATE "C",a.result_attempt_id) AS points
     FROM progressive_worker_evidence_attempts a WHERE a.sim_job_id=r.sim_job_id AND a.sequence=r.sequence) links ON true`;
-function startScan(m: Mirror, diagnostics: TerminalDiagnostics) {
+function startScan(
+  m: Mirror,
+  diagnostics: TerminalDiagnostics,
+  completed: TerminalCompletedResults,
+) {
   return {
     promiseId: m.id,
     final: m.finalSignature,
@@ -245,6 +256,7 @@ function startScan(m: Mirror, diagnostics: TerminalDiagnostics) {
     engineJobId: m.engineJobId,
     intentToken: m.intentToken,
     diagnostics,
+    completed,
     after: 0,
     anchors: new Map<string, { sequence: number; points: boolean }>(),
     required: new Set<string>(),
@@ -482,13 +494,20 @@ async function reconcileTerminalMirror(
   }
   const diagnostics = resume
     ? previous.diagnostics
-    : await readTerminalDiagnostics(db, m.execution, m.envelope);
-  const obligations = settled(diagnostics);
+    : await readTerminalDiagnostics(db, m.execution, m.envelope, {
+        sequence: m.sequence,
+        signature: m.finalSignature,
+        stopSignature: m.stopSignature,
+      });
+  const completed = resume
+    ? previous.completed
+    : await readTerminalCompletedResults(db, m.execution, m.envelope, m.token);
+  const obligations = settled(diagnostics, completed);
   const [ready] = await db.execute(
     sql`SELECT 1 ${owner} WHERE ${binding(m)} AND ${terminal} AND ${obligations}`,
   );
   if (!ready) return { ...identity, outcome: "unsettled" } as const;
-  const scan = resume ? previous : startScan(m, diagnostics);
+  const scan = resume ? previous : startScan(m, diagnostics, completed);
   if (named) {
     if (!cache.has(named) && cache.size >= 64)
       cache.delete(cache.keys().next().value!);
@@ -540,6 +559,12 @@ async function reconcileTerminalMirror(
     distinctResults: scan.required.size,
     provedResults: scan.verified.size,
     reportBinding: proof,
+    ...(completed.length
+      ? {
+          completedResultReceipts: completed.length,
+          completedResultReceiptSetSignature: analysisContentHash(completed),
+        }
+      : {}),
     ...(diagnostics.signature
       ? {
           diagnosticReceipts: diagnostics.pins.length,
@@ -575,6 +600,8 @@ async function reconcileTerminalMirror(
         'registeredTerminalMirror',jsonb_build_object('executionId',${m.execution}::text,'solverId',${m.solver}::text,
           'assignmentSignature',${m.signature}::text,'sequence',${m.sequence}::bigint,'reportSignature',${m.finalSignature}::text,
           'engineJobId',${m.engineJobId}::text,'stopProofSignature',${m.stopSignature}::text,
+          'completedResultReceipts',${completed.length}::int,
+          'completedResultReceiptSetSignature',${completed.length ? analysisContentHash(completed) : null}::text,
           'diagnosticReceiptSetSignature',${diagnostics.signature}::text))
       WHERE id IN (${qualified}) AND status='active' RETURNING id`);
     if (update.length !== 1) return "changed";

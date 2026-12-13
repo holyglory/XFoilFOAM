@@ -19,6 +19,10 @@ const PROGRESSIVE_FAST_BUDGET_RECOVERY_REASON =
 const PROGRESSIVE_PRECISE_LEGACY_RECOVERY_REASON =
   "bounded precise URANS continuation admitted from retained wall-clock evidence";
 
+// Explicit operator-only rearm of the same unused allocation; no maintenance
+// loop calls this, and no additional budget or ordinary attempt is granted.
+export { rearmUnusedProgressiveCheckpoint } from "./progressive-unused-checkpoint-rearm";
+
 export type ProgressiveFastBudgetExtensionRecovery = {
   campaignId: string;
   expectedCount: number;

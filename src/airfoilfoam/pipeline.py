@@ -2490,6 +2490,7 @@ class ContinuationJobMetadata:
     engine: EngineIdentity | None
     result: dict[str, object] | None
     has_canonical_metadata: bool
+    solver: SolverParams | None = None
 
 
 _CONTINUATION_METADATA_MAX_BYTES = 64 * 1024**2
@@ -2720,7 +2721,15 @@ def _load_continuation_job_metadata(src_case: Path) -> ContinuationJobMetadata:
     identities: list[tuple[str, EngineIdentity]] = []
     namespaces: list[tuple[str, str]] = []
     request = documents["request"]
+    source_solver = None
     if request is not None:
+        if "solver" in request:
+            try:
+                source_solver = SolverParams.model_validate(request["solver"])
+            except ValueError as exc:
+                raise _continuation_permanent(
+                    "source request has invalid resolved solver parameters"
+                ) from exc
         identity = _logical_engine_identity(
             request.get("expected_engine"),
             label="source request",
@@ -2783,6 +2792,7 @@ def _load_continuation_job_metadata(src_case: Path) -> ContinuationJobMetadata:
         engine=engine,
         result=result,
         has_canonical_metadata=has_metadata,
+        solver=source_solver,
     )
 
 
@@ -3137,10 +3147,37 @@ def _copy_case_tree(src_case: Path, dst_case: Path) -> None:
             shutil.copy2(src, dst, follow_symlinks=True)
 
 
+def _continuation_control_entry(control: str, key: str) -> str | None:
+    """Read one literal root entry; comments and nested entries are not proof."""
+    tokens = re.findall(
+        r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|[{};]|[^\s{};"]+',
+        control,
+        flags=re.DOTALL,
+    )
+    depth = 0
+    values = []
+    for index, token in enumerate(tokens):
+        if token.startswith(("//", "/*")):
+            continue
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+        elif depth == 0 and token == key:
+            if index + 2 < len(tokens) and tokens[index + 2] == ";":
+                values.append(tokens[index + 1].strip('"'))
+            else:
+                return None
+        if depth < 0:
+            return None
+    return values[0] if depth == 0 and len(values) == 1 else None
+
+
 def _validate_restartable_continuation_case(
     src_case: Path,
     expected_subdir: str | None = None,
     expected_engine: EngineIdentity | None = None,
+    source_solver: SolverParams | None = None,
 ) -> str:
     """Return the exact restartable transient subdir or fail truthfully."""
 
@@ -3152,20 +3189,51 @@ def _validate_restartable_continuation_case(
             f"saved transient {src_case.name}/{transient_subdir} has no time directories; "
             f"nothing to restart from"
         )
-    missing_fields = [name for name in ("U", "p") if not (latest / name).is_file()]
+    family = source_solver.flow_solver_family if source_solver is not None else None
+    compressible = family in {"rhoSimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"}
+    required_fields = ("U", "p")
+    if compressible and source_solver is not None:
+        if (
+            expected_engine is None
+            or expected_engine.distribution != "opencfd"
+            or expected_engine.version != "2606"
+            or source_solver.turbulence.model.value != "kOmegaSST"
+        ):
+            raise OpenFOAMError(
+                "saved compressible transient requires its original OpenCFD 2606 SST "
+                "solver request; not restartable"
+            )
+        if family == "rhoCentralFoam" and not source_solver.force_transient:
+            raise OpenFOAMError(
+                "source request uses local-steady rhoCentralFoam, not a physical-time "
+                "transient; not restartable"
+            )
+        required_fields += ("T", "k", "omega", "nut", "alphat")
+    missing_fields = [
+        name for name in required_fields
+        if not any(
+            path.is_file() and path.stat().st_size > 0
+            and (not compressible or _complete_march_field(path, name))
+            for path in (latest / name, latest / f"{name}.gz")
+        )
+    ]
     if missing_fields:
+        field_problem = "has missing or incomplete fields" if compressible else "is missing fields"
         raise OpenFOAMError(
             f"saved transient {src_case.name}/{transient_subdir} latestTime {latest.name} "
-            f"is missing fields {', '.join(missing_fields)}; not restartable"
+            f"{field_problem} {', '.join(missing_fields)}; not restartable"
         )
-    if not (src_t / "system" / "controlDict").is_file():
+    control_path = src_t / "system" / "controlDict"
+    if not control_path.is_file():
         raise OpenFOAMError(
             f"saved transient {src_case.name}/{transient_subdir} has no system/controlDict; "
             f"not restartable"
         )
     open_cfd_dictionaries = ("transportProperties", "turbulenceProperties")
     foundation_dictionaries = ("physicalProperties", "momentumTransport")
-    if expected_engine is not None:
+    if compressible:
+        required_dictionaries = ("thermophysicalProperties", "turbulenceProperties")
+    elif expected_engine is not None:
         if expected_engine.distribution == "opencfd":
             required_dictionaries = open_cfd_dictionaries
         elif expected_engine.distribution == "foundation":
@@ -3192,7 +3260,56 @@ def _validate_restartable_continuation_case(
             f"saved transient {src_case.name}/{transient_subdir} is missing required "
             f"constant dictionaries {', '.join(missing_dictionaries)}; not restartable"
         )
-    if not (src_t / "constant" / "polyMesh" / "points").exists():
+    if source_solver is not None:
+        missing_system = [
+            name for name in ("fvSchemes", "fvSolution")
+            if not (src_t / "system" / name).is_file()
+        ]
+        if missing_system:
+            raise OpenFOAMError(
+                f"saved transient {src_case.name}/{transient_subdir} is missing required "
+                f"system dictionaries {', '.join(missing_system)}; not restartable"
+            )
+        control_key = (
+            "solver" if expected_engine is not None
+            and expected_engine.distribution == "foundation" else "application"
+        )
+        expected_application = (
+            "rhoCentralFoam" if family == "rhoCentralFoam"
+            else "rhoPimpleFoam" if compressible
+            else "incompressibleFluid" if control_key == "solver"
+            else "pimpleFoam"
+        )
+        if _continuation_control_entry(control_path.read_text(), control_key) != expected_application:
+            raise OpenFOAMError(
+                f"saved transient {src_case.name}/{transient_subdir} {control_key} "
+                f"does not match source request solver {expected_application}; not restartable"
+            )
+        execution_path = src_t / "constant" / "numericalExecution.json"
+        if compressible and execution_path.exists():
+            execution = _read_continuation_metadata_file(
+                execution_path, label="saved numerical execution"
+            )
+            if (
+                execution is None
+                or execution.get("solver_family") != expected_application
+                or execution.get("physical_time_history") is not True
+                or execution.get("time_coordinate") != "physical_time_seconds"
+                or execution.get("compressible_energy_form") != source_solver.compressible_energy_form
+            ):
+                raise OpenFOAMError(
+                    "saved numerical execution does not match the original physical-time "
+                    "compressible request; not restartable"
+                )
+    mesh_files = (
+        ("points", "faces", "owner", "neighbour", "boundary")
+        if source_solver is not None else ("points",)
+    )
+    if any(
+        not any((src_t / "constant" / "polyMesh" / suffix).is_file()
+                for suffix in (name, f"{name}.gz"))
+        for name in mesh_files
+    ):
         raise OpenFOAMError(
             f"saved transient {src_case.name}/{transient_subdir} mesh is missing "
             f"(constant/polyMesh cleaned or its shared-mesh symlink dangles); not restartable"
@@ -3536,6 +3653,12 @@ def stage_continuation_case(
                 f"case and AoA {aoa_deg:g}"
             )
     source_result = _require_exact_source_result_point(metadata, aoa_deg)
+    if expected_engine is not None and metadata.solver is None:
+        raise _continuation_permanent(
+            "source job has no resolved solver request; continuation cannot infer "
+            "a solver from saved case dictionaries"
+        )
+    source_engine = expected_engine or metadata.engine
     corrective_tail_periods = _continuation_corrective_tail_periods(
         source_result,
         corrective_tail_periods,
@@ -3555,7 +3678,8 @@ def stage_continuation_case(
             transient_subdir = _validate_restartable_continuation_case(
                 src_case,
                 selected_transient_subdir,
-                expected_engine,
+                source_engine,
+                metadata.solver,
             )
         except OpenFOAMError as exc:
             live_error = exc
@@ -3596,7 +3720,8 @@ def stage_continuation_case(
         _materialize_archived_continuation_case(restored, staged_case)
         transient_subdir = _validate_restartable_continuation_case(
             staged_case,
-            expected_engine=expected_engine,
+            expected_engine=source_engine,
+            source_solver=metadata.solver,
         )
 
     try:

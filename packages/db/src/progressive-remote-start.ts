@@ -3,6 +3,7 @@ import type { DB } from "./client";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
+import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
 export const PROGRESSIVE_REMOTE_START_LEASE_SECONDS = 900;
 export const PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS =
@@ -195,6 +196,14 @@ export async function authorizeProgressiveRemoteStart(
         kind: "stop",
         reason: "The registered request differs from the immutable assignment",
       };
+    try {
+      await assertProgressiveCheckpointExecutionOwner(connection, {
+        request: envelope.request, scope: envelope.scope, remoteSolverId: input.solverId,
+      });
+    } catch (error) {
+      if (!(error instanceof ProgressiveCheckpointAuthorityError)) throw error;
+      return { kind: "stop", reason: error.message };
+    }
     const [clock] = await connection.execute(
       sql`SELECT clock_timestamp() AS now`,
     );

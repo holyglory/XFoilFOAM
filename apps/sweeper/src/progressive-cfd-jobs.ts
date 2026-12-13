@@ -24,6 +24,7 @@ import {
 import { claimAoas } from "./claim";
 import { requireExecutionPoolForSetup } from "./engine-pool";
 import { ProgressiveEvidenceCellOwned } from "./progressive-claim-deferral";
+import { assertProgressiveCheckpointExecutionOwner } from "@aerodb/db/progressive-checkpoint-authority";
 
 const DEFAULT_PROGRESSIVE_FAST_SOLVER_PROCESSES = 4;
 const DEFAULT_PROGRESSIVE_PRECISE_SOLVER_PROCESSES = 4;
@@ -88,6 +89,7 @@ export async function composeProgressiveCfdJob(
     uransRecoveryVersion?: number | null;
     solverBudgetVersion?: number | null;
     localTimeStepVersion?: number | null;
+    remoteSolverId?: string;
   },
 ): Promise<{ jobId: string; request: PolarRequest; replayed: boolean }> {
   if (
@@ -195,6 +197,9 @@ export async function composeProgressiveCfdJob(
         throw new Error(
           "Stored CFD job scope does not match the requested lease batch",
         );
+      await assertProgressiveCheckpointExecutionOwner(connection, {
+        request: payload.engineRequest, scope: payload.progressive, remoteSolverId: input.remoteSolverId,
+      });
       return { jobId: job.id, request: payload.engineRequest, replayed: true };
     }
     const execution = await materializeProgressiveCfdExecution(
@@ -336,6 +341,9 @@ export async function composeProgressiveCfdJob(
             },
           }
         : {}),
+    });
+    await assertProgressiveCheckpointExecutionOwner(connection, {
+      request, scope: progressive, remoteSolverId: input.remoteSolverId,
     });
     const boundaryId = execution.snapshot.preset.legacyBoundaryConditionId!;
     await connection.insert(simJobs).values({

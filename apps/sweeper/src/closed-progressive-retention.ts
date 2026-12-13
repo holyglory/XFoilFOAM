@@ -1,4 +1,5 @@
-import { assertOrdinaryRegisteredCustody } from "./registered-retention-owner";
+import { assertOrdinaryRegisteredCustody, assertRegisteredCheckpointReleased } from "./registered-retention-owner";
+import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
 import { createHash } from "node:crypto";
 import { EngineError } from "@aerodb/engine-client";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
@@ -570,6 +571,7 @@ function eligible(
     AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
     AND NOT EXISTS(SELECT 1 FROM sim_jobs child WHERE child.status IN ${LIVE} AND
       (child.parent_job_id=j.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.engine_job_id))
+    AND NOT ${progressiveCheckpointRetentionHoldSql(sql`j.id`, sql`j.engine_job_id`)}
     AND NOT EXISTS(SELECT 1 FROM progressive_cfd_attempts ca WHERE ca.sim_job_id=j.id AND ca.outcome='running')
     AND NOT EXISTS(SELECT 1 FROM progressive_worker_reports wr WHERE wr.sim_job_id=j.id AND wr.acknowledged_at IS NULL)
     AND EXISTS(SELECT 1 FROM progressive_worker_reports wr WHERE wr.sim_job_id=j.id AND wr.stopped_engine_job_id=j.engine_job_id)
@@ -1136,6 +1138,7 @@ export async function closedProgressiveJob(
   });
   const restoreSignal = options.signal ?? AbortSignal.timeout(20 * 60_000);
   const ordinaryAssignment = verifyNative ? await assertOrdinaryRegisteredCustody(db,id,restoreSignal) : undefined;
+  const checkpointOptions = { legacyAssignment: !verifyNative, historical: Boolean(options.historicalRaw) };
   const manifests = source.archives.map((a) => a.manifest);
   const plan = await engine.reclaimClosedProgressiveFiles(id, manifests, undefined, undefined, options.signal);
   checkReceipt(plan, id, "planned");
@@ -1198,6 +1201,7 @@ export async function closedProgressiveJob(
     )
       throw Error("Kept media differ from the pinned proof");
   }
+  const checkpointAssignment = await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions);
   const readbacks: ClosedProgressiveReadback[] = [];
   if (plan.state !== "absent" && plan.files) {
     const signal = options.signal ?? AbortSignal.timeout(20 * 60_000);
@@ -1384,6 +1388,8 @@ export async function closedProgressiveJob(
     throw Error("Registered terminal ownership changed during preflight");
   if (options.automatic && await assertOrdinaryRegisteredCustody(db,id,restoreSignal) !== ordinaryAssignment)
     throw Error("Registered retention assignment changed during restore");
+  if (await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions) !== checkpointAssignment)
+    throw Error("Registered checkpoint ownership changed during restore");
   const settled = await db.transaction(async (raw) => {
     const tx = raw as unknown as DB;
     await tx.execute(

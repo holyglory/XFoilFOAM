@@ -4,6 +4,7 @@ import {
   completeResultMediaRepairFinalization,
   completeSatisfiedResultMediaRepair,
   type DB,
+  type ResultMediaRepairDiscoveryCursor,
   discoverMissingResultMediaRepairs,
   enqueuePrecalcVerifications,
   failClaimedResultMediaRepair,
@@ -60,6 +61,12 @@ export interface ResultMediaRepairTickOptions {
   heartbeat?: () => Promise<void>;
 }
 
+// Position is local to this database client, never render ownership. The
+// finite upper bound lets maintenance finish a cycle even as new rows arrive;
+// wrapping revisits earlier results whose evidence/media eligibility changed.
+const discoveryCursors = new WeakMap<DB, ResultMediaRepairDiscoveryCursor>();
+const finalizationCursors = new WeakMap<DB, ResultMediaRepairDiscoveryCursor>();
+
 /** Resolve ownership one row at a time, then run only those fenced owners in
  * parallel. Sequential claiming makes each committed running scale scope
  * visible to the next selector while preserving bounded render concurrency. */
@@ -107,7 +114,15 @@ export async function finalizeSatisfiedResultMediaRepairs(
   db: DB,
   opts: { limit?: number; resultId?: string } = {},
 ): Promise<{ finalized: number; dirtyLanes: CampaignLaneKey[] }> {
-  const satisfied = await satisfiedResultMediaRepairs(db, opts);
+  let cursor: ResultMediaRepairDiscoveryCursor | undefined;
+  if (!opts.resultId) {
+    cursor = finalizationCursors.get(db);
+    if (!cursor) {
+      cursor = {};
+      finalizationCursors.set(db, cursor);
+    }
+  }
+  const satisfied = await satisfiedResultMediaRepairs(db, { ...opts, cursor });
   const dirty = new Map<string, CampaignLaneKey>();
   let finalized = 0;
   for (const repair of satisfied) {
@@ -248,9 +263,18 @@ export async function prepareResultMediaRepairPass(
     db,
     { limit: opts.discoveryLimit },
   );
+  let cursor: ResultMediaRepairDiscoveryCursor | undefined;
+  if (!opts.resultId) {
+    cursor = discoveryCursors.get(db);
+    if (!cursor) {
+      cursor = {};
+      discoveryCursors.set(db, cursor);
+    }
+  }
   const discovered = await discoverMissingResultMediaRepairs(db, {
     limit: opts.discoveryLimit,
     resultId: opts.resultId,
+    cursor,
   });
 
   const pre = await finalizeSatisfiedResultMediaRepairs(db, {

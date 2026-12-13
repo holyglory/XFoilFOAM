@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${DEVCOORDINATOR_RUN_ID:?Run through the declared Coordinator graph}"
+: "${DEVCOORDINATOR_DIAGNOSTICS_DIR:?Coordinator diagnostics directory required}"
+campaign_profile=${1:?Expected a declared recovery check profile}
+shift
+if (( $# != 0 )); then
+  echo 'Recovery check profiles do not accept additional commands' >&2
+  exit 2
+fi
+# The managed execution snapshot need not carry the original Git common dir or
+# a virtualenv. Reuse this project's approved environment, but import only the
+# captured source below (not its older editable-install checkout).
+campaign_python=/home/projects/xfoilfoam/repos/xfoilfoam/primary/.venv/bin/python
+test -x "$campaign_python"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export XFOILFOAM_PYTHON="$campaign_python"
+"$campaign_python" - <<'PY'
+import importlib.util
+from pathlib import Path
+import sys
+
+environment = Path("/home/projects/xfoilfoam/repos/xfoilfoam/primary/.venv").resolve()
+source = (Path.cwd() / "src").resolve()
+spec = importlib.util.find_spec("airfoilfoam")
+if Path(sys.prefix).resolve() != environment or spec is None or spec.origin is None:
+    raise SystemExit("The approved Python environment is unavailable")
+if not Path(spec.origin).resolve().is_relative_to(source):
+    raise SystemExit("Python engine imports must resolve from the captured checkout")
+PY
+
+case "$campaign_profile" in
+  campaign)
+    campaign_pattern='ingests native NUL failure diagnostics|polls long-unpolled and incremental jobs|budget continuation checkpoint authority|uses the effective stage for remote|admits one exact saved-case FAST continuation|continues one bounded precise full-URANS case|reopens only settled FAST budget gaps|refuses FAST budget extension|reconciles budget stops without releasing work|progressive remote dispatch composes only after authenticated capabilities|prefers one complete registered short-work group|progressive durable stage transitions|closes settled fast anchors without a NeuralFoil prior|progressive remote dispatch pins one exact'
+    set -- @aerodb/db test/campaign-profile-enrollment.test.ts -t "$campaign_pattern"
+    ;;
+  stage-selection)
+    set -- @aerodb/db test/progressive-fast-v2-cohorts.test.ts
+    ;;
+  unused-checkpoint)
+    set -- @aerodb/db test/progressive-unused-checkpoint-rearm.test.ts
+    ;;
+  diagnostics)
+    set -- @aerodb/sweeper test/native-failure-diagnostic.test.ts test/reconcile-budget.test.ts test/progressive-terminal-mirror.test.ts
+    ;;
+  authority)
+    set -- @aerodb/sweeper test/progressive-cfd-jobs.test.ts test/progressive-remote-admission.test.ts test/admission-predicate-transitions.test.ts test/closed-progressive-retention.test.ts
+    ;;
+  registered-retention)
+    set -- @aerodb/sweeper test/legacy-report-storage-custody-worker.test.ts -t 'native report custody, durable storage and normal readers'
+    ;;
+  restart-retention)
+    set -- @aerodb/sweeper test/progressive-restart-retention.test.ts test/registered-retention-owner.test.ts
+    ;;
+  media)
+    set -- @aerodb/sweeper test/media-repair.test.ts test/media-repair-worker-policy.test.ts
+    ;;
+  engine)
+    set -- tests/test_continuation.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_march_guard.py tests/test_solver_budget.py tests/test_rans_hold_continuation.py
+    ;;
+  engine-evidence)
+    set -- tests/test_retention.py tests/test_evidence_archive_verify_api.py
+    ;;
+  driver)
+    set -- scripts/dev/test_stalled_campaign_coverage.py
+    ;;
+  *)
+    echo "Unknown recovery check profile: $campaign_profile" >&2
+    exit 2
+    ;;
+esac
+
+campaign_status=0
+case "$campaign_profile" in
+  driver|engine|engine-evidence)
+    "$campaign_python" -m pytest -q "$@" \
+      --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml" || campaign_status=$?
+    ;;
+  *)
+    # Each invocation is a Coordinator case with postgres="default". Never
+    # inherit an absent DATABASE_URL by falling back to the shared dev database.
+    : "${DATABASE_URL:?Isolated case PostgreSQL required}"
+    : "${PGHOST:?Coordinator PostgreSQL host required}"
+    : "${PGPORT:?Coordinator PostgreSQL port required}"
+    : "${PGUSER:?Coordinator PostgreSQL user required}"
+    : "${PGPASSWORD:?Coordinator PostgreSQL password required}"
+    : "${PGDATABASE:?Coordinator PostgreSQL database required}"
+    "$campaign_python" - <<'PY'
+import os
+from urllib.parse import unquote, urlsplit
+
+connection = urlsplit(os.environ["DATABASE_URL"])
+if (connection.scheme not in {"postgres", "postgresql"}
+        or connection.hostname != os.environ["PGHOST"]
+        or (connection.port or 5432) != int(os.environ["PGPORT"])
+        or unquote(connection.username or "") != os.environ["PGUSER"]
+        or unquote(connection.password or "") != os.environ["PGPASSWORD"]
+        or unquote(connection.path.removeprefix("/")) != os.environ["PGDATABASE"]):
+    raise SystemExit("DATABASE_URL must name the Coordinator case PostgreSQL fixture")
+PY
+    export PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB=1
+    /usr/bin/corepack pnpm --filter @aerodb/db migrate
+    /usr/bin/corepack pnpm --filter @aerodb/db seed
+    /bin/bash scripts/dev/run-vitest-with-diagnostics.sh "$@" || campaign_status=$?
+    ;;
+esac
+
+if [[ "$campaign_profile" == driver ]]; then
+  exit "$campaign_status"
+fi
+
+campaign_coverage_status=0
+"$campaign_python" scripts/dev/verify-stalled-campaign-coverage.py "$campaign_profile" \
+  "$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml" || campaign_coverage_status=$?
+if (( campaign_status != 0 )); then
+  exit "$campaign_status"
+fi
+exit "$campaign_coverage_status"

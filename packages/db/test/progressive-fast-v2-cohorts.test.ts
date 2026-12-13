@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
 import { createClient, type DB } from "../src/client";
 import { advanceGeneration } from "../src/progressive-campaigns";
@@ -529,6 +530,120 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(await sealedState(db)).toEqual(immutable);
         expect(await db.execute(sql`SELECT count(*)::int AS open FROM progressive_cfd_units WHERE state='pending'`)).toEqual([{ open: 8208 }]);
       }, grid);
+    });
+
+    it("keeps campaign preselection independent of a large evidence catalog while preserving linked-fit priority", async () => {
+      await withCohortFixture(async ({ db, campaignId, generations, preciseCampaignId, preciseGenerationId }) => {
+        await installStageTables(db);
+        // Two ordinary fast generations are eligible for the full selector;
+        // the higher-priority one must still wait for its evidence-linked fit.
+        const lowGeneration = generations[0];
+        await db.execute(sql`UPDATE progressive_generations SET benchmark_only=false,stage=2
+          WHERE id IN (${lowGeneration}::uuid,${preciseGenerationId}::uuid)`);
+        await db.execute(sql`UPDATE progressive_work SET state=CASE WHEN stage=1 THEN 'complete' ELSE 'pending' END
+          WHERE generation_id IN (${lowGeneration}::uuid,${preciseGenerationId}::uuid) AND stage IN (1,2)`);
+        const [high] = await db.execute(sql`SELECT id,target_id FROM progressive_work
+          WHERE generation_id=${preciseGenerationId}::uuid AND stage=2`);
+        const [low] = await db.execute(sql`SELECT id FROM progressive_work WHERE generation_id=${lowGeneration}::uuid AND stage=2`);
+        await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+          SELECT gen_random_uuid(),generation_id,target_id,3,'pending' FROM progressive_work WHERE id=${low.id}::uuid`);
+        await db.execute(sql`INSERT INTO progressive_cfd_units
+          (work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,active_seconds,attempts,state)
+          SELECT work.id,angle,ordinal-1,'initial',scope.recipes->'fast','retained fast gap','test',900,20,1,'gap'
+          FROM progressive_work work JOIN progressive_generation_targets scope USING(generation_id,target_id)
+          CROSS JOIN unnest(ARRAY[-4,7]) WITH ORDINALITY a(angle,ordinal)
+          WHERE work.id IN (${high.id}::uuid,${low.id}::uuid)`);
+
+        // A separate active generation supplies both the >8,192 open-unit
+        // backlog and 20,000 distinct retained evidence targets. A settled
+        // ordinary scope above keeps the non-benchmark query path active.
+        const backlog = randomUUID();
+        await db.execute(sql`INSERT INTO progressive_generations
+          (id,campaign_id,epoch_id,plan_revision_id,benchmark_only,stage,status,scope_signature)
+          SELECT ${backlog}::uuid,campaign_id,epoch_id,plan_revision_id,false,3,'active','retained-stage-backlog'
+          FROM progressive_generations WHERE id=${preciseGenerationId}::uuid`);
+        await db.execute(sql`INSERT INTO progressive_generation_targets
+          SELECT ${backlog}::uuid,md5('stage-selector-history-' || n),gen_random_uuid(),source.angles,source.recipes
+          FROM generate_series(1,20000) n CROSS JOIN progressive_generation_targets source
+          WHERE source.generation_id=${preciseGenerationId}::uuid`);
+        await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+          SELECT gen_random_uuid(),generation_id,target_id,3,'pending' FROM progressive_generation_targets
+          WHERE generation_id=${backlog}::uuid`);
+        await db.execute(sql`INSERT INTO progressive_cfd_units
+          (work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,active_seconds,attempts,state)
+          SELECT work.id,-4,0,'precise',scope.recipes->'precise','retained retry','test',43200,20,1,'pending'
+          FROM progressive_work work JOIN progressive_generation_targets scope USING(generation_id,target_id)
+          WHERE work.generation_id=${backlog}::uuid`);
+        await db.execute(sql`INSERT INTO progressive_cfd_attempts
+          (token,unit_id,owner,lease_until,outcome,active_seconds,finished_at)
+          SELECT gen_random_uuid(),unit.id,'retained-stage-history',now(),'failed',20,now()
+          FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+          WHERE work.generation_id=${backlog}::uuid OR work.id=${high.id}::uuid`);
+        await db.execute(sql`INSERT INTO progressive_cfd_evidence
+          (attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
+          SELECT token,gen_random_uuid(),encode(sha256(uuid_send(token)),'hex'),active_seconds FROM progressive_cfd_attempts`);
+        const prediction = "e".repeat(64);
+        await db.execute(sql`INSERT INTO neuralfoil_predictions(id,epoch_id,target_id,payload)
+          SELECT ${prediction},epoch_id,${high.target_id},'{"kind":"prediction","method":"neuralfoil","cfd_evidence":false}'::jsonb
+          FROM progressive_generations WHERE id=${preciseGenerationId}::uuid`);
+        await db.execute(sql`INSERT INTO progressive_prediction_links SELECT id,${prediction} FROM progressive_work
+          WHERE generation_id=${preciseGenerationId}::uuid AND stage=1`);
+        await db.execute(sql`INSERT INTO progressive_polar_fit_work(prediction_id,state) VALUES(${prediction},'pending')`);
+
+        const retained = () => db.execute(sql`SELECT
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY token)) FROM progressive_cfd_attempts item) AS attempts,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY attempt_token,result_attempt_id)) FROM progressive_cfd_evidence item) AS evidence,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY id)) FROM progressive_cfd_units item) AS units,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY generation_id,target_id)) FROM progressive_generation_targets item) AS targets,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY id)) FROM sim_jobs item) AS jobs,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY id)) FROM sim_campaigns item) AS campaigns`);
+        const before = await retained();
+        type Plan = { "Subplan Name"?: string; "CTE Name"?: string; Plans?: Plan[] };
+        const plans: Plan[] = [];
+        const dialect = new PgDialect();
+        const observed = new Proxy(db, {
+          get(target, property, receiver) {
+            if (property !== "transaction") return Reflect.get(target, property, receiver);
+            return (run: (connection: DB) => Promise<unknown>) => target.transaction(async (nested) => {
+              const connection = nested as unknown as DB;
+              return run(new Proxy(connection, {
+                get(transaction, key, nestedReceiver) {
+                  if (key !== "execute") return Reflect.get(transaction, key, nestedReceiver);
+                  return async (statement: Parameters<DB["execute"]>[0]) => {
+                    const query = typeof statement === "string" ? sql.raw(statement) : statement.getSQL();
+                    if (dialect.sqlToQuery(query).sql.includes("candidate_campaigns AS MATERIALIZED")) {
+                      const [explained] = await transaction.execute(sql`EXPLAIN (FORMAT JSON) ${query}`);
+                      plans.push((explained["QUERY PLAN"] as Array<{ Plan: Plan }>)[0].Plan);
+                    }
+                    return transaction.execute(statement);
+                  };
+                },
+              }));
+            });
+          },
+        });
+        expect(await advanceProgressiveCfdStages(observed)).toMatchObject({ admitted: 0, closed: 1 });
+        expect(plans).toHaveLength(1);
+        const flatten = (plan: Plan): Plan[] => [plan, ...(plan.Plans ?? []).flatMap(flatten)];
+        const candidate = flatten(plans[0]).find(plan => plan["Subplan Name"] === "CTE candidate_campaigns");
+        expect(candidate).toBeDefined();
+        expect(flatten(candidate!).filter(plan => plan["CTE Name"] === "progressive_stage_evidence_targets")).toEqual([]);
+        expect(flatten(plans[0]).some(plan => plan["CTE Name"] === "progressive_stage_evidence_targets")).toBe(true);
+        expect(await db.execute(sql`SELECT work_id FROM progressive_cfd_stage_decisions`)).toEqual([{ work_id: low.id }]);
+        expect(await db.execute(sql`SELECT state FROM progressive_work WHERE id=${high.id}::uuid`)).toEqual([{ state: "pending" }]);
+        expect(await retained()).toEqual(before);
+
+        await db.execute(sql`UPDATE progressive_polar_fit_work SET state='gap' WHERE prediction_id=${prediction}`);
+        expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: 1 });
+        expect(await db.execute(sql`SELECT work_id FROM progressive_cfd_stage_decisions ORDER BY work_id`))
+          .toEqual([high.id,low.id].sort().map(work_id => ({ work_id })));
+        expect(await retained()).toEqual(before);
+        expect(await db.execute(sql`SELECT count(*)::int AS pending FROM progressive_cfd_units unit
+          JOIN progressive_work work ON work.id=unit.work_id WHERE work.generation_id=${backlog}::uuid AND unit.state='pending'`))
+          .toEqual([{ pending: 20000 }]);
+        expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${preciseCampaignId}::uuid`)).toEqual([{ priority: 5 }]);
+        expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${campaignId}::uuid`)).toEqual([{ priority: 4 }]);
+      });
     });
 
     it.each([2, 3])("appends immutable stage-%s closure history after the same units are reopened", async (stage) => {

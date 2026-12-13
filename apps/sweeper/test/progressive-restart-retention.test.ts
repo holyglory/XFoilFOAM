@@ -5,6 +5,7 @@ import { canonicalAnalysisJson } from "@aerodb/db";
 import { brokeredRetentionMetadata } from "../../../packages/db/test/progressive-restart-retention-fixture";
 import type { EngineStripJobResponse } from "@aerodb/engine-client";
 import * as ownership from "../src/progressive-remote-jobs";
+import * as checkpointRetention from "../src/registered-retention-owner";
 import { reclaimProgressiveRestartState } from "../src/progressive-restart-retention";
 
 afterEach(() => {
@@ -147,10 +148,13 @@ function fixture(
   const owned = vi
     .spyOn(ownership, "assertProgressiveWorkerEvidenceJob")
     .mockResolvedValue(true);
+  const released = vi.spyOn(checkpointRetention, "assertRegisteredCheckpointReleased")
+    .mockResolvedValue("a".repeat(64));
   return {
     db,
     execute,
     owned,
+    released,
     files,
     signed,
     stored,
@@ -192,6 +196,8 @@ it("authenticates exact worker ownership and requests only checkpoint stripping"
     { keep_case_state: false },
     { timeoutMs: 30000 },
   );
+  expect(state.released).toHaveBeenCalledWith(state.db, executionId, expect.any(AbortSignal));
+  expect(state.released.mock.invocationCallOrder[0]).toBeLessThan(state.engine.stripJob.mock.invocationCallOrder[0]);
   const dialect = new PgDialect();
   expect(dialect.sqlToQuery(state.execute.mock.calls[0][0]).sql).not.toContain(
     "FOR UPDATE",
@@ -208,6 +214,8 @@ it("authenticates exact worker ownership and requests only checkpoint stripping"
     "sim_urans_requests",
     "sim_precalc_obligations",
     "sim_urans_verify_queue",
+    "progressive_cfd_budget_extensions",
+    "claim_attempt_token",
   ])
     expect(selected).toContain(guard);
   const sourcePlanGuard = selected.indexOf("'closedProgressiveFiles'");
@@ -217,6 +225,16 @@ it("authenticates exact worker ownership and requests only checkpoint stripping"
   expect(saved.sql).toContain("strip_report=");
   expect(saved.sql).not.toContain("ingestedAt");
 });
+
+it.each(["retained checkpoint (HTTP 409)", "older hub without checkpoint checks", "hub unavailable"])(
+  "does not remove saved state when the hub refuses: %s", async reason => {
+    const state = fixture();
+    state.released.mockRejectedValue(new Error(reason));
+    expect(await reclaimProgressiveRestartState(state.db, state.engine))
+      .toMatchObject({ stripped: 0, bytesFreed: 0, error: expect.stringContaining(reason) });
+    expect(state.engine.stripJob).not.toHaveBeenCalled();
+  },
+);
 
 it.each([false, "foreign report"])(
   "refuses missing or changed evidence ownership %s",
