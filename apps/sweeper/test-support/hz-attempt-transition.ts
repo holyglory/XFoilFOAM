@@ -44,7 +44,7 @@ import { hzAttemptStorage } from "../src/hz-attempt-storage-cli";
 import { join } from "node:path";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { HistoryOperationError, SETTLED_REPORT_SIZE_LIMIT } from "@aerodb/core/point-history-protocol";
 
 function objectStore(originalCopy = false) {
@@ -126,6 +126,7 @@ export async function verifyHzAttemptTransition(
   shortProofJourney = false,
   tinyDelivery?: "received" | "failed",
   canonicalSubtrees?: "steady_history" | "frame_track",
+  ownerRace = false,
 ) {
   const fixture = await createSettlementFixture(true,true,!!canonicalSubtrees),
     db = fixture.db;
@@ -250,6 +251,222 @@ export async function verifyHzAttemptTransition(
     if (canonicalSubtrees) {
       const {verifyCanonicalSubtreeJourney}=await import("./canonical-result-history-fixture");
       await verifyCanonicalSubtreeJourney(db,id,String(input.executionId),original,fixture.namespace,config,io,objects,root,canonicalSubtrees);
+      return;
+    }
+    if (ownerRace) {
+      const { packHzAttemptSource } = await import("../src/hz-attempt-custody");
+      const { loadSettledAttemptEvidenceCopy } = await import("@aerodb/db/attempt-evidence-storage");
+      expect(Buffer.byteLength(original)).toBeGreaterThan(262144);
+      const packed = await packHzAttemptSource(await loadSettledAttemptEvidenceCopy(db,id));
+      const binding = await relay.worker({operation:"bound"});
+      const fresh = await relay.hub({operation:"put",instance,solver:binding.solver,...packed});
+      const staged = await relay.worker({operation:"stage",...fresh,enable:true,retained:true,settled:true,
+        requireTransfers:true,owner:{instance,solver:binding.solver}},true);
+      const [baseline] = await db.execute(sql`SELECT status FROM sim_jobs WHERE id=${input.executionId}::uuid`);
+      const [receipt] = await db.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts WHERE result_attempt_id=${id}::uuid`);
+      const claim = () => db.execute(sql`UPDATE sim_jobs SET status='ingesting',ingest_lease_previous_status=${baseline.status}::sim_job_status,
+        ingest_lease_token=${randomUUID()},ingest_lease_claimed_at=clock_timestamp(),ingest_lease_expires_at=clock_timestamp()+interval '2 minutes'
+        WHERE id=${input.executionId}::uuid`);
+      const release = () => db.execute(sql`UPDATE sim_jobs SET status=${baseline.status}::sim_job_status,ingest_lease_previous_status=NULL,
+        ingest_lease_token=NULL,ingest_lease_claimed_at=NULL,ingest_lease_expires_at=NULL WHERE id=${input.executionId}::uuid`);
+      const unchanged = async () => {
+        const [row] = await db.execute(sql`SELECT evidence_archive_id pointer,evidence_payload::text payload FROM result_attempts WHERE id=${id}::uuid`);
+        expect(row).toEqual({pointer:null,payload:original});
+      };
+      const settledArgs = ["--include-settled-receipts",...config];
+      // Both races occur after the real report, API and object proofs. The
+      // failed native transaction must leave no event or projection behind.
+      for (const reason of ["live_ingestion_lease","live_delivery_claim"] as const) {
+        const eventsBefore = await db.execute(sql`SELECT id FROM attempt_evidence_storage_events WHERE action='shorten' ORDER BY id`);
+        const projectionsBefore = await db.execute(sql`SELECT result_attempt_id,archive_id FROM attempt_evidence_history_projections ORDER BY result_attempt_id,archive_id`);
+        let commits=0,prepares=0,science=0,forced=0,normal=0,hubReads=0;
+        const proofs: unknown[]=[];
+        const racing: AttemptRelay = {...relay,async worker(request,write) {
+          if (request.operation === "prepare") prepares++;
+          if (request.operation === "science") science++;
+          if (request.operation === "commit") {
+            proofs.push(request.proof);
+            if (++commits === 1) {
+              if (reason === "live_ingestion_lease") await claim();
+              else await db.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+                (sim_job_id,sequence,result_attempt_id,point_content_signature,claim_token,claim_expires_at)
+                SELECT sim_job_id,sequence,result_attempt_id,point_content_signature,gen_random_uuid(),clock_timestamp()+interval '2 minutes'
+                FROM progressive_worker_hub_receipts WHERE result_attempt_id=${id}::uuid`);
+              // An older controller cannot consume the new result contract.
+              // It must retain the original fail-closed RPC error.
+              if (reason === "live_ingestion_lease") {
+                const legacy={...request};
+                delete legacy.ownerRetryProtocol;
+                let failure: unknown;
+                try { await relay.worker(legacy,write); } catch(error) { failure=error; }
+                expect(failure).toBeDefined();
+                expect(hzAttemptRpcFailure("attempt_commit",failure)).toEqual({operation:"attempt_commit",category:"integrity",retryable:false});
+              }
+              const value=await relay.worker(request,write);
+              expect(value).toEqual({retryOwner:reason});
+              await unchanged();
+              expect(await db.execute(sql`SELECT id FROM attempt_evidence_storage_events WHERE action='shorten' ORDER BY id`)).toEqual(eventsBefore);
+              expect(await db.execute(sql`SELECT result_attempt_id,archive_id FROM attempt_evidence_history_projections ORDER BY result_attempt_id,archive_id`)).toEqual(projectionsBefore);
+              if (reason === "live_ingestion_lease") await release();
+              else await db.execute(sql`DELETE FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=${input.executionId}::uuid`);
+              return value;
+            }
+          }
+          return relay.worker(request,write);
+        },hub(request) {
+          if (request.operation === "read") hubReads++;
+          return relay.hub(request);
+        },async api(request) {
+          if (request.forceArchive) forced++; else normal++;
+          return relay.api(request);
+        }};
+        const finish=new AbortController();
+        await hzAttemptStorage(["watch",...settledArgs,"--directory",join(root,reason)],{...io,relay:racing,signal:finish.signal,report(value) {
+          reports.push(value as Record<string,any>);
+          if ((value as {complete?:boolean}).complete) finish.abort();
+        }});
+        expect({commits,prepares,science,forced,normal,hubReads}).toEqual({commits:2,prepares:2,science:2,forced:2,normal:1,hubReads:4});
+        expect(proofs[1]).not.toBe(proofs[0]);
+        expect(reports.at(-1)).toMatchObject({complete:true,checkpoint:{verified:1,limited:0,ownerRetry:null}});
+        expect(await readStoredAttemptEvidenceText(db,id)).toBe(original);
+        await hzAttemptStorage(["restore",...config,"--id",id],io);
+        await unchanged();
+      }
+      let heldCommits=0,heldPrepares=0;
+      const held: AttemptRelay = {...relay,async worker(request,write) {
+        if (request.operation === "prepare") heldPrepares++;
+        if (request.operation === "commit" && ++heldCommits === 1) await claim();
+        return relay.worker(request,write);
+      }};
+      await expect(hzAttemptStorage(["migrate",...settledArgs,"--id",id],{...io,relay:held}))
+        .rejects.toMatchObject({operation:"attempt_owner_retry_exhausted",category:"database_busy",retryable:false});
+      expect({heldCommits,heldPrepares}).toEqual({heldCommits:1,heldPrepares:3});
+      await release();
+      heldCommits=0;heldPrepares=0;
+      const directory=join(root,"owner-held-watch"),stop=new AbortController();
+      await hzAttemptStorage(["watch",...settledArgs,"--directory",directory],{...io,relay:held,signal:stop.signal,report(value) {
+        const message=value as Record<string,any>;
+        reports.push(message);
+        if (message.ownerRetryDeferred) stop.abort();
+      }});
+      expect({heldCommits,heldPrepares}).toEqual({heldCommits:1,heldPrepares:3});
+      await unchanged();
+      const checkpoint=join(directory,"attempt-watch-settled-receipts.json");
+      const waiting=JSON.parse(await readFile(checkpoint,"utf8"));
+      expect(waiting).toMatchObject({after:"00000000-0000-0000-0000-000000000000",verified:0,scanned:0,complete:false,
+        ownerRetry:{row:{id},retry:{reason:"live_ingestion_lease"}}});
+      await release();
+      const finish=new AbortController();
+      let resumed=false;
+      await hzAttemptStorage(["watch",...settledArgs,"--directory",directory],{...io,signal:finish.signal,relay:{...relay,worker(request,write) {
+        if (!resumed && request.operation === "page") throw Error("Held owner was skipped on restart");
+        if (request.operation === "prepare") {
+          expect(request.retryOwnerProof).toBeDefined();
+          resumed=true;
+        }
+        return relay.worker(request,write);
+      }},report(value) {
+        reports.push(value as Record<string,any>);
+        if ((value as {complete?:boolean}).complete) finish.abort();
+      }});
+      expect(resumed).toBe(true);
+      expect(JSON.parse(await readFile(checkpoint,"utf8"))).toMatchObject({ownerRetry:null,verified:1});
+      await hzAttemptStorage(["restore",...config,"--id",id],io);
+      const pin={attempt:id,result:fresh.identity.resultId,job:fresh.identity.simJobId,archive:staged.id,
+        generation:fresh.identity.generation,source_sha256:fresh.identity.sourceSha256,source_byte_size:fresh.identity.sourceByteSize,
+        stored_sha256:fresh.identity.storedSha256,stored_byte_size:fresh.identity.storedByteSize};
+      const content=JSON.stringify(pin)+"\n",checksum=createHash("sha256").update(content).digest("hex");
+      const rosterFile=join(root,"owner-roster.jsonl.gz"),rosterDirectory=join(root,"owner-roster-watch");
+      await writeFile(rosterFile,gzipSync(content));
+      const rosterArgs=["watch",...settledArgs,"--directory",rosterDirectory,"--registered-roster",rosterFile,"--registered-roster-sha256",checksum];
+      heldCommits=0;heldPrepares=0;
+      let loseRetryReply=true;
+      const disconnected: AttemptRelay={...held,worker(request,write) {
+        if (loseRetryReply && request.operation === "prepare" && request.retryOwnerProof) {
+          loseRetryReply=false;
+          heldPrepares++;
+          throw new HistoryOperationError("read","transport",true);
+        }
+        return held.worker(request,write);
+      }};
+      for (let restart=0;restart<2;restart++) {
+        const stop=new AbortController();
+        await hzAttemptStorage(rosterArgs,{...io,relay:disconnected,signal:stop.signal,report(value) {
+          const message=value as Record<string,any>;
+          if (message.registeredRoster?.ownerRetryDeferred) {
+            expect(message.registeredRoster).toMatchObject({after:0,ownerRetryDeferred:id});
+            stop.abort();
+          }
+        }});
+      }
+      expect({heldCommits,heldPrepares,loseRetryReply}).toEqual({heldCommits:1,heldPrepares:5,loseRetryReply:false});
+      await release();
+      const rosterFinish=new AbortController();
+      await hzAttemptStorage(rosterArgs,{...io,signal:rosterFinish.signal,report(value) {
+        const message=value as Record<string,any>;
+        if (message.registeredRoster) {
+          expect(message.registeredRoster).toMatchObject({after:1,confirmed:1,held:0});
+          rosterFinish.abort();
+        }
+      }});
+      await hzAttemptStorage(["restore",...config,"--id",id],io);
+      // A matching SQL error without an unchanged, acknowledged owner is still
+      // integrity. Even a simultaneous live lease cannot hide real source loss.
+      const [logicalPolicy] = await db.execute(sql`SELECT min_logical_bytes FROM attempt_evidence_storage_policy WHERE id=1`);
+      for (const failure of ["no-live-owner","expired-lease","unknown-lease","changed-source","changed-receipt","new-dependency","stale-proof","wrong-generation","logical-size-loss"] as const) {
+        let commits=0;
+        const broken: AttemptRelay = {...relay,async worker(request,write) {
+          if (request.operation === "commit") {
+            commits++;
+            if (failure !== "no-live-owner") await claim();
+            if (failure === "expired-lease") await db.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=${input.executionId}::uuid`);
+            if (failure === "unknown-lease") await db.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL WHERE id=${input.executionId}::uuid`);
+            if (failure === "stale-proof") request={...request,proof:{...(request.proof as AttemptEvidenceFreshVerification),
+              direct:{...(request.proof as AttemptEvidenceFreshVerification).direct,verifiedAt:new Date(Date.now()-180000).toISOString()}}};
+            if (failure === "wrong-generation") request={...request,proof:{...(request.proof as AttemptEvidenceFreshVerification),
+              direct:{...(request.proof as AttemptEvidenceFreshVerification).direct,generation:"1"}}};
+            if (failure === "logical-size-loss") await db.execute(sql`UPDATE attempt_evidence_storage_policy SET min_logical_bytes=${Buffer.byteLength(original)+1} WHERE id=1`);
+            if (failure === "changed-source") await db.execute(sql`UPDATE result_attempts SET evidence_payload=evidence_payload||'{"changed":true}'::jsonb WHERE id=${id}::uuid`);
+            if (failure === "no-live-owner") await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${input.executionId}::uuid`);
+            if (failure === "changed-receipt") await db.execute(sql`UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{resultAttemptId}',to_jsonb(gen_random_uuid())) WHERE result_attempt_id=${id}::uuid`);
+            if (failure === "new-dependency") await db.execute(sql`INSERT INTO result_media_repairs(id,result_id,result_attempt_id,state,claim_expires_at)
+              SELECT gen_random_uuid(),result_id,id,'running',clock_timestamp()+interval '2 minutes' FROM result_attempts WHERE id=${id}::uuid`);
+          }
+          try { return await relay.worker(request,write); }
+          catch(error) {
+            expect(hzAttemptRpcFailure("attempt_"+request.operation,error)).toEqual({operation:"attempt_commit",category:"integrity",retryable:false});
+            throw error;
+          }
+        }};
+        await expect(hzAttemptStorage(["migrate",...settledArgs,"--id",id],{...io,relay:broken})).rejects.toThrow();
+        expect(commits).toBe(1);
+        expect((await db.execute(sql`SELECT evidence_archive_id FROM result_attempts WHERE id=${id}::uuid`))[0].evidence_archive_id).toBeNull();
+        await release();
+        await db.execute(sql`UPDATE result_attempts SET evidence_payload=${original}::jsonb WHERE id=${id}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=clock_timestamp() WHERE sim_job_id=${input.executionId}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET receipt=${JSON.stringify(receipt.receipt)}::jsonb WHERE result_attempt_id=${id}::uuid`);
+        await db.execute(sql`DELETE FROM result_media_repairs WHERE result_attempt_id=${id}::uuid`);
+        await db.execute(sql`UPDATE attempt_evidence_storage_policy SET min_logical_bytes=${logicalPolicy.min_logical_bytes} WHERE id=1`);
+        await unchanged();
+      }
+      let savingsCommits=0;
+      const [policy] = await db.execute(sql`SELECT min_net_value_bytes FROM attempt_evidence_storage_policy WHERE id=1`);
+      const insufficient: AttemptRelay = {...relay,async worker(request,write) {
+        if (request.operation === "commit") {
+          savingsCommits++;
+          const floor=await measuredFixtureFloor(db,id,String(request.archiveId),request.proof as AttemptEvidenceFreshVerification);
+          await db.execute(sql`UPDATE attempt_evidence_storage_policy SET min_net_value_bytes=${floor} WHERE id=1`);
+        }
+        return relay.worker(request,write);
+      }};
+      try {
+        await hzAttemptStorage(["migrate",...settledArgs,"--id",id],{...io,relay:insufficient});
+        expect(savingsCommits).toBe(1);
+        expect(reports.at(-1)).toEqual({limited:"insufficient-net-savings"});
+        await unchanged();
+      } finally {
+        await db.execute(sql`UPDATE attempt_evidence_storage_policy SET min_net_value_bytes=${policy.min_net_value_bytes} WHERE id=1`);
+      }
       return;
     }
     if (independentAttempt) {

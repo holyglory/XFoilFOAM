@@ -8,6 +8,7 @@ import type { DB } from "@aerodb/db/client";
 import { HistoryOperationError } from "@aerodb/core/point-history-protocol";
 import { atomicJson } from "./hz-point-history-relay-service";
 import { exactId } from "./hz-attempt-wire";
+import type { HzAttemptOwnerRetry } from "./hz-attempt-migration";
 
 export interface RegisteredAttemptPin {
   attempt: string;
@@ -146,6 +147,7 @@ export async function openRegisteredAttemptRoster(
   await mkdir(scope, { recursive: true, mode: 0o700 });
   const checkpoint = join(scope, "checkpoint.json");
   let after = 0;
+  let ownerRetry: { attempt: string; retry: HzAttemptOwnerRetry } | undefined;
   try {
     const saved = JSON.parse(await readFile(checkpoint, "utf8"));
     if (
@@ -159,6 +161,13 @@ export async function openRegisteredAttemptRoster(
     )
       throw Error("Invalid registered roster checkpoint");
     after = saved.after;
+    if (saved.ownerRetry) {
+      const pin = pins.slice(after,after+PAGE_SIZE).find(pin => pin.attempt === saved.ownerRetry.attempt);
+      if (!pin || saved.ownerRetry.retry?.proof?.direct?.attemptId !== pin.attempt ||
+          saved.ownerRetry.retry.proof.direct.archiveId !== pin.archive)
+        throw Error("Invalid registered owner retry");
+      ownerRetry = saved.ownerRetry;
+    }
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
@@ -168,7 +177,7 @@ export async function openRegisteredAttemptRoster(
     },
     async advance(
       states: (page: RegisteredAttemptPin[]) => Promise<State[]>,
-      migrate: (pin: RegisteredAttemptPin) => Promise<{ limited?: string }>,
+      migrate: (pin: RegisteredAttemptPin, retry?: HzAttemptOwnerRetry) => Promise<{ limited?: string; deferredOwner?: HzAttemptOwnerRetry }>,
       signal: AbortSignal,
     ) {
       if (after === pins.length) return null;
@@ -186,7 +195,12 @@ export async function openRegisteredAttemptRoster(
           holds.set(pin.attempt, "another-current-original");
         else if (!prior.app_readback) {
           try {
-            const result = await migrate(pin);
+            const result = await migrate(pin,ownerRetry?.attempt === pin.attempt ? ownerRetry.retry : undefined);
+            if (result.deferredOwner) {
+              ownerRetry = { attempt: pin.attempt, retry: result.deferredOwner };
+              await atomicJson(checkpoint,{sha256,binding,total:pins.length,after,ownerRetry});
+              return { ownerRetryDeferred: pin.attempt, reason: result.deferredOwner.reason, after, total: pins.length };
+            }
             if (result.limited) holds.set(pin.attempt, result.limited);
           } catch (e) {
             if (
@@ -237,6 +251,7 @@ export async function openRegisteredAttemptRoster(
         after: next,
       });
       after = next;
+      ownerRetry = undefined;
       return {
         after,
         total: pins.length,

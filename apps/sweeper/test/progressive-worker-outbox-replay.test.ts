@@ -97,6 +97,7 @@ async function withFixture(
     includeManifest = false,
     includeHistory = false,
     periodicHistory = false,
+    periodicCycles = 6,
     tinyHistory = false,
     steadySamples = 1100,
     singleUncertifiedPeriod = false,
@@ -107,6 +108,7 @@ async function withFixture(
     includeManifest?: boolean;
     includeHistory?: boolean;
     periodicHistory?: boolean;
+    periodicCycles?: number;
     tinyHistory?: boolean;
     steadySamples?: number;
     singleUncertifiedPeriod?: boolean;
@@ -322,7 +324,7 @@ async function withFixture(
               first_order_fallback: false,
               ...(periodicHistory
                 ? {
-                    ...periodicPoint(alpha, singleUncertifiedPeriod ? 1 : 6, !singleUncertifiedPeriod),
+                    ...periodicPoint(alpha, singleUncertifiedPeriod ? 1 : periodicCycles, !singleUncertifiedPeriod),
                     case_slug: `fixture-${alpha}`,
                     converged: !((failedPoints || unconvergedMeasured) && alpha >= 7),
                   }
@@ -1347,10 +1349,10 @@ it("runs CLI help and refuses ambiguous flags before connecting to a database", 
   });
 }, 30000);
 
-it.each(["steady", "periodic", "contended", "tiny received", "tiny undelivered", "canonical result", "canonical frames"])(
+it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tiny undelivered", "canonical result", "canonical frames"])(
   "reads and migrates the %s attempt through its actual worker report and rejects stale custody",
   async (kind) => {
-    const periodic = kind === "periodic" || kind === "canonical frames";
+    const periodic = kind === "periodic" || kind === "canonical frames" || kind === "owner lease";
     const tiny = kind.startsWith("tiny");
     const root = await mkdtemp(join(tmpdir(), "hz-attempt-report-"));
     vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", root);
@@ -1417,6 +1419,11 @@ it.each(["steady", "periodic", "contended", "tiny received", "tiny undelivered",
               kind === "tiny undelivered" ? "failed" : "received");
             return;
           }
+          if (kind === "owner lease") {
+            await storeWorkerReportVolume(Readable.from([bytes]),{storedSha256:sha,storedByteSize:bytes.length},root);
+            await verifyHzAttemptTransition(db,id,input,source,root,full,true,undefined,false,undefined,undefined,true);
+            return;
+          }
           const read = () =>
             readStoredAttemptEvidenceText(db, id, { source: "worker-report" });
           await expect(read()).rejects.toThrow("archive");
@@ -1470,6 +1477,7 @@ it.each(["steady", "periodic", "contended", "tiny received", "tiny undelivered",
           includeHistory: true,
           pendingCount: kind === "contended" ? 2 : 1,
           periodicHistory: periodic,
+          periodicCycles: kind === "owner lease" ? 60 : 6,
           tinyHistory: tiny,
           steadySamples: kind === "canonical result" ? 36 : 1100,
           singleUncertifiedPeriod: kind === "canonical frames",
@@ -1481,5 +1489,5 @@ it.each(["steady", "periodic", "contended", "tiny received", "tiny undelivered",
       await rm(root, { recursive: true, force: true });
     }
   },
-  60000,
+  120000,
 );

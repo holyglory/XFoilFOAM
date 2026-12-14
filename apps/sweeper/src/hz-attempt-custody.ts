@@ -269,6 +269,122 @@ export async function commitHzAttempt(
 ) {
   return shortenAttemptEvidence(db, id, archiveId, proof);
 }
+
+/** This is a retry witness, never permission to shorten. The native writer must
+ * accept a new complete proof after the live owner releases the original. */
+export async function settledOwnerRetry(
+  db: DB,
+  id: string,
+  archiveId: string,
+  proof: AttemptEvidenceFreshVerification,
+  requireFreshProof = true,
+) {
+  const dependencies = proof?.dependencies as Record<string, any> | undefined;
+  const scope = dependencies?.workerScope;
+  if (dependencies?.contractVersion !== 1 || dependencies.verifier !== "server-consumers/hz-settled-receipt-v3" ||
+      scope?.contract !== "settled-receipt-v3" || scope.attempt !== id || scope.archive !== archiveId ||
+      typeof scope.storageOnly !== "boolean" || !/^[a-f0-9]{64}$/.test(dependencies.applicationSha256 ?? "") ||
+      proof.direct?.attemptId !== id || proof.direct.archiveId !== archiveId ||
+      dependencies.attemptId !== id || dependencies.archiveId !== archiveId ||
+      dependencies.sourceSha256 !== proof.direct.sourceSha256 ||
+      ["classificationEquivalent", "equalityEquivalent", "scientificEquivalent", "readDependenciesSatisfied"]
+        .some(key => dependencies[key] !== true) ||
+      proof.app?.source !== "worker-volume" || proof.app.forceArchive !== true ||
+      proof.app.attemptId !== id || proof.app.archiveId !== archiveId ||
+      proof.app.sourceSha256 !== proof.direct.sourceSha256 || proof.app.sourceByteSize !== proof.direct.sourceByteSize)
+    return null;
+  if (requireFreshProof) {
+    const now = Date.now();
+    if ([proof.direct.verifiedAt,proof.app.verifiedAt].some(value => {
+      const age = now - new Date(value).getTime();
+      return !Number.isFinite(age) || age < -5000 || age > 120000;
+    })) return null;
+  }
+  const [row] = await db.execute(sql`SELECT
+    j.ingest_lease_token IS NOT NULL AND j.ingest_lease_expires_at>statement_timestamp() AS ingest,
+    EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id
+      AND c.claim_expires_at>statement_timestamp()) AS delivery
+    FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.result_attempt_id=a.id
+      AND ar.id=${archiveId}::uuid AND ar.result_id=a.result_id AND ar.sim_job_id=a.sim_job_id
+    JOIN attempt_evidence_storage_policy policy ON policy.id=1 AND policy.hz_settled_receipts_enabled
+      AND policy.hz_worker_only AND policy.shortening_enabled AND policy.consumer_contract_version=1
+      AND (policy.canary_attempt_id IS NULL OR policy.canary_attempt_id=a.id)
+      AND ar.history_byte_size>=policy.min_logical_bytes
+      AND ar.source_byte_size-octet_length(attempt_evidence_compact(a.evidence_payload)::text)>=policy.min_logical_bytes
+    JOIN sim_jobs j ON j.id=a.sim_job_id AND j.id=${scope.job}::uuid
+    JOIN results r ON r.id=a.result_id AND r.id=${scope.result}::uuid
+      AND r.airfoil_id=a.airfoil_id AND r.bc_id=a.bc_id AND r.aoa_deg=a.aoa_deg
+      AND r.simulation_preset_revision_id=a.simulation_preset_revision_id
+    JOIN sync_api_settings cfg ON cfg.id=1 AND cfg.remote_solver_enabled
+      AND cfg.instance_id::text=${scope.instance} AND ar.source_instance=cfg.instance_id::text
+      AND cfg.upstream_base_url=j.request_payload->>'upstreamBaseUrl'
+    JOIN registered_remote_solvers worker ON worker.id=cfg.remote_solver_registered_id
+      AND worker.id=${scope.solver}::uuid AND worker.instance_id=cfg.instance_id::text AND worker.revoked_at IS NULL
+    JOIN sync_sweep_promises p ON p.id=${scope.promise}::uuid AND p.id::text=j.request_payload->>'syncPromiseId'
+      AND p.registered_solver_id=worker.id AND p.source_base_url=cfg.upstream_base_url
+      AND p.airfoil_id=a.airfoil_id AND p.simulation_preset_revision_id=a.simulation_preset_revision_id
+      AND p.status IN ('expired','cancelled','fulfilled')
+    JOIN progressive_worker_submission_intents intent ON intent.sim_job_id=j.id
+      AND intent.assignment_signature=${scope.assignment}
+      AND intent.authorization @> jsonb_build_object('kind','authorized','executionId',j.id,'contentSignature',intent.assignment_signature)
+    JOIN progressive_worker_hub_receipts h ON h.result_attempt_id=a.id AND h.sim_job_id=j.id
+      AND h.sequence=${scope.sequence} AND h.point_content_signature=${scope.point}
+      AND h.receipt->>'resultId' ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+      AND h.receipt->>'resultAttemptId' ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+      AND h.receipt @> jsonb_build_object('version',1,'kind','retained-progressive-attempt',
+        'remoteResultAttemptId',a.id,'remoteResultId',r.id,'executionId',j.id,'sequence',h.sequence,
+        'pointContentSignature',h.point_content_signature,'resultId',${scope.hubResult}::text,
+        'resultAttemptId',${scope.hubAttempt}::text,'storageOnly',${scope.storageOnly}::boolean)
+    JOIN progressive_worker_evidence_attempts ea ON ea.sim_job_id=j.id AND ea.result_attempt_id=a.id
+      AND ea.sequence=h.sequence AND ea.point_content_signature=h.point_content_signature
+    JOIN progressive_worker_evidence_receipts er ON er.sim_job_id=j.id AND er.sequence=ea.sequence
+    JOIN progressive_worker_reports w ON w.sim_job_id=j.id AND w.sequence=ea.sequence
+      AND w.content_signature=er.content_signature AND w.content_signature=${scope.report}
+      AND w.assignment_signature=intent.assignment_signature AND w.acknowledged_at IS NOT NULL
+    JOIN LATERAL (SELECT z.sequence,z.content_signature,z.assignment_signature,z.acknowledged_at,z.stopped_engine_job_id
+      FROM progressive_worker_reports z WHERE z.sim_job_id=j.id ORDER BY z.sequence DESC LIMIT 1) head
+      ON head.sequence=${scope.stopSequence} AND head.content_signature=${scope.stopReport}
+      AND head.assignment_signature=w.assignment_signature AND head.acknowledged_at IS NOT NULL AND head.stopped_engine_job_id=j.id::text
+    WHERE a.id=${id}::uuid AND a.evidence_archive_id IS NULL
+      AND ((a.status='done' AND a.source='solved') OR (a.status='failed' AND a.source='queued'))
+      AND j.engine_job_id=j.id::text AND a.engine_job_id=j.engine_job_id
+      AND j.airfoil_id=a.airfoil_id AND j.simulation_preset_revision_id=a.simulation_preset_revision_id AND j.bc_ids ? a.bc_id::text
+      AND j.engine_state IN ('completed','failed','cancelled') AND j."ingestedAt" IS NOT NULL
+      AND (j.status IN ('done','failed','cancelled') OR (j.status='ingesting' AND j.ingest_lease_previous_status IN ('done','failed','cancelled')))
+      AND j.request_payload->>'remoteSolver'='true'
+      AND j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'=intent.assignment_signature
+      AND j.request_payload#>>'{remoteProgressiveExecution,scope,executionId}'=j.id::text
+      AND j.request_payload#>>'{remoteProgressiveExecution,promiseId}'=p.id::text
+      AND j.request_payload#>>'{remoteProgressiveExecution,solverId}'=worker.id::text
+      AND j.request_payload->'engineRequest'=j.request_payload#>'{remoteProgressiveExecution,request}'
+      AND ar.source_byte_size BETWEEN 262145 AND 8388608 AND ar.stored_byte_size BETWEEN 1 AND 1048576
+      AND ar.source_sha256=${proof.direct.sourceSha256} AND ar.source_byte_size=${proof.direct.sourceByteSize}
+      AND ar.generation=${proof.direct.generation} AND ar.stored_sha256=${proof.direct.storedSha256}
+      AND ar.stored_byte_size=${proof.direct.storedByteSize} AND ar.bucket=${proof.direct.bucket}
+      AND ar.object_key=${proof.direct.objectKey} AND ar.crc32c=${proof.direct.crc32c}
+      AND ar.object_key=concat('attempt-evidence/v1/',ar.source_instance,'/',a.id,'/',ar.source_sha256,'/',ar.stored_sha256,'.json.gz')
+      AND ar.source_byte_size=octet_length(a.evidence_payload::text)
+      AND ar.source_sha256=encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex')
+      AND attempt_evidence_hz_selection_sha256(a.id)=${scope.selectionSha256}
+      AND attempt_evidence_hz_settled_scope(a.id,ar.id) IS NULL
+      AND attempt_evidence_hz_supported_limiter(a.id,ar.id)='worker-shortening-source-byte-limit'
+      AND NOT EXISTS(SELECT FROM progressive_worker_report_conflicts q WHERE q.sim_job_id=j.id AND q.sequence IN(w.sequence,head.sequence))
+      AND NOT EXISTS(SELECT FROM progressive_worker_delivery_failures q WHERE q.sim_job_id=j.id AND q.point_content_signature=h.point_content_signature)
+      AND NOT EXISTS(SELECT FROM sync_remote_result_deliveries q WHERE (q.result_attempt_id=a.id OR q.sim_job_id=j.id) AND q.state NOT IN ('delivered','superseded','conflict'))
+      AND NOT EXISTS(SELECT FROM result_media_repairs q WHERE q.result_attempt_id=a.id AND q.state='running' AND (q.claim_expires_at IS NULL OR q.claim_expires_at>statement_timestamp()))
+      AND NOT EXISTS(SELECT FROM progressive_cfd_evidence q WHERE q.result_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses q WHERE q.source_result_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM progressive_cfd_budget_extensions q WHERE q.source_result_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans q WHERE q.diagnostic_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM progressive_polar_model_evidence q WHERE q.result_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM sim_urans_requests q WHERE q.continue_from_result_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM sim_urans_verify_queue q WHERE q.precalc_result_attempt_id=a.id OR q.latest_result_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM sim_precalc_obligation_attempts q WHERE q.result_attempt_id=a.id)
+      AND NOT EXISTS(SELECT FROM sim_rans_polar_promotions q WHERE q.trigger_result_attempt_id=a.id)`);
+  if (!row || (row.ingest !== true && row.delivery !== true)) return null;
+  if (dependencies.jobDecisionsSha256 !== await storedJobDecisionSha256(db, id, true)) return null;
+  return row.ingest === true ? "live_ingestion_lease" as const : "live_delivery_claim" as const;
+}
 export async function verifyHzOutboxReplay(db: DB, id: string) {
   const scope = await readAttemptWorkerReplayScope(db,id) as {
     contract?: string;

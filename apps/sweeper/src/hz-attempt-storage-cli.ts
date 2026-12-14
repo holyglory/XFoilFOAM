@@ -12,7 +12,7 @@ import { HistoryOperationError, SETTLED_REPORT_SIZE_LIMIT } from "@aerodb/core/p
 import { HistorySshEndpoint } from "./hz-point-history-relay";
 import { atomicJson, lockDirectory } from "./hz-point-history-relay-service";
 import { ZERO_ID, exactId } from "./hz-attempt-custody";
-import { migrateHzAttempt, type AttemptRelay } from "./hz-attempt-migration";
+import { migrateHzAttempt, MAX_ATTEMPT_OWNER_TRIES, type HzAttemptOwnerRetry, type AttemptRelay } from "./hz-attempt-migration";
 
 export async function hzAttemptStorage(
   args = process.argv.slice(2),
@@ -256,6 +256,10 @@ export async function hzAttemptStorage(
       const result = await retry(() =>
         migrateHzAttempt(relay, id, instance, mode === "restore"),
       );
+      if (result.deferredOwner) {
+        report({ ownerRetryDeferred: id, reason: result.deferredOwner.reason, maxAttempts: MAX_ATTEMPT_OWNER_TRIES });
+        throw new HistoryOperationError("attempt_owner_retry_exhausted", "database_busy");
+      }
       report(result);
       return;
     }
@@ -301,6 +305,7 @@ export async function hzAttemptStorage(
       alreadyArchived: 0,
       logicalBytes: 0,
       netBytes: 0,
+      ownerRetry: null as { row: Record<string, any>; retry: HzAttemptOwnerRetry } | null,
     };
     if (file) {
       try {
@@ -313,6 +318,10 @@ export async function hzAttemptStorage(
           throw Error("Invalid checkpoint");
         exactId(saved.after);
         exactId(saved.high);
+        if (saved.ownerRetry && (!write || !settled || saved.complete || saved.ownerRetry.row?.limiter !== null || saved.ownerRetry.row.archive !== null ||
+            exactId(saved.ownerRetry.row?.id) <= saved.after || saved.ownerRetry.row.id > saved.high ||
+            saved.ownerRetry.retry?.proof?.direct?.attemptId !== saved.ownerRetry.row.id))
+          throw Error("Invalid held owner checkpoint");
         state = saved;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
@@ -324,16 +333,20 @@ export async function hzAttemptStorage(
     const roster = v["registered-roster"] ? await (await import("./hz-attempt-registered-roster")).openRegisteredAttemptRoster(
       v["registered-roster"],v["registered-roster-sha256"]!,dir!,binding,
     ) : undefined;
+    let nextRegisteredOwnerCheck = 0;
     async function visitRegisteredPage() {
-      if (!roster || roster.complete) return;
+      if (!roster || roster.complete || Date.now() < nextRegisteredOwnerCheck) return;
       const result = await retry(() => roster.advance(
         pins => relay.worker({operation:"registered-state",pins}),
-        async pin => {
-          const value=await migrateHzAttempt(relay,pin.attempt,instance,false,pin);
-          return {limited:value.limited};
+        async (pin, ownerRetry) => {
+          const value=await migrateHzAttempt(relay,pin.attempt,instance,false,pin,ownerRetry);
+          return {limited:value.limited, deferredOwner:value.deferredOwner};
         },control.signal,
       ));
-      if (result) report({registeredRoster:result});
+      if (result) {
+        if ("ownerRetryDeferred" in result) nextRegisteredOwnerCheck = Date.now() + poll * 1000;
+        report({registeredRoster:result});
+      }
     }
     // An already committed event survives disconnects. Job-row contention
     // during its post-read must not monopolize the sole worker. Explicit
@@ -342,10 +355,10 @@ export async function hzAttemptStorage(
     let nextPendingCheck = 0;
     let afterEvent = ZERO_ID;
     let previousPending: string | null = null;
-    async function transfer(id: string, observed?: { id: string; event?: string }) {
+    async function transfer(id: string, observed?: { id: string; event?: string }, retryOwner?: HzAttemptOwnerRetry) {
       return retry(async () => {
         try {
-          return await migrateHzAttempt(relay, id, instance);
+          return await migrateHzAttempt(relay, id, instance, false, undefined, retryOwner);
         } catch (error) {
           if (!watching || !(error instanceof HistoryOperationError) || error.category !== "database_busy" || !error.retryable) throw error;
           const durable = observed ??
@@ -392,7 +405,7 @@ export async function hzAttemptStorage(
       }
       if (watching) await revisitPending();
       if (state.complete) await visitRegisteredPage();
-      for (
+      scan: for (
         let pass = 0;
         !state.complete && (continuous || pass < pages);
         pass++
@@ -404,7 +417,8 @@ export async function hzAttemptStorage(
             15,
             control.signal,
           );
-        const rows = await retry(() =>
+        const heldOwner = state.ownerRetry;
+        const rows = heldOwner ? [heldOwner.row] : await retry(() =>
           relay.worker({
             operation: "page",
             canonicalFields: settled && bound.canonical_subtrees===true,
@@ -439,7 +453,17 @@ export async function hzAttemptStorage(
             await transfer(key, {id:key});
           if (!row.archive && row.limiter === null) {
             if (write) {
-              const r = await transfer(key);
+              const r = await transfer(key, undefined, heldOwner?.retry);
+              if ("deferredOwner" in r && r.deferredOwner) {
+                state.ownerRetry = { row, retry: r.deferredOwner };
+                if (file) await atomicJson(file, state);
+                report({ ownerRetryDeferred: key, reason: r.deferredOwner.reason,
+                  maxAttempts: MAX_ATTEMPT_OWNER_TRIES, retryInSeconds: watching ? poll : null });
+                if (!watching) throw new HistoryOperationError("attempt_owner_retry_exhausted", "database_busy");
+                // Keep this exact row before the cursor, including on restart.
+                // The next poll starts a new bounded burst with fresh proofs.
+                break scan;
+              }
               if ("pendingReadback" in r) {
                 state.deferredReadbacks = (state.deferredReadbacks ?? 0) + 1;
               } else if (r.limited) {
@@ -455,6 +479,7 @@ export async function hzAttemptStorage(
             state.sourceStoredBytes += Number(row.stored);
             state.logicalBytes += Number(row.logical);
           }
+          state.ownerRetry = null;
           if (row.archive) state.alreadyArchived++;
           else if (row.limiter !== null) {
             state.excluded++;
@@ -464,7 +489,7 @@ export async function hzAttemptStorage(
           state.after = key;
           if (file) await atomicJson(file, state);
         }
-        state.complete = rows.length < limit || state.after === state.high;
+        state.complete = (!heldOwner && rows.length < limit) || state.after === state.high;
         if (file) await atomicJson(file, state);
         report({ ...state });
         if (!state.complete && continuous)
@@ -496,6 +521,7 @@ export async function hzAttemptStorage(
       const next = await retry(() => relay.worker({ operation: "bound" }));
       if (next.instance !== instance || next.solver !== bound.solver)
         throw Error("Worker identity changed");
+      if (state.ownerRetry) continue;
       state = {
         ...state,
         high: next.high || ZERO_ID,

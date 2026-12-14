@@ -26,6 +26,7 @@ export async function attemptWorkerOperation(db: DB, r: Record<string, any>) {
     prepareHzEnvelope,
     restoreHzAttempt,
     stageHzEnvelope,
+    settledOwnerRetry,
   } = await import("./hz-attempt-custody");
   const owner = r.owner && {
     instance: exactId(r.owner.instance),
@@ -107,8 +108,15 @@ export async function attemptWorkerOperation(db: DB, r: Record<string, any>) {
   ${r.attemptId === undefined ? sql`` : sql`AND a.id=${exactId(r.attemptId)}::uuid`}
   ${after === null ? sql`ORDER BY e.created_at,e.id LIMIT 8` : sql`AND e.id>${after}::uuid ORDER BY e.id LIMIT 1`}`);
     }
-    case "prepare":
-      return prepareHzEnvelope(db, exactId(r.attemptId), r.retained === true, r.settled === true);
+    case "prepare": {
+      const id = exactId(r.attemptId);
+      if (r.retryOwnerProof) {
+        if (r.ownerRetryProtocol !== 1) throw new HistoryOperationError("attempt_owner_retry_protocol", "input");
+        const retryOwner = await settledOwnerRetry(db, id, exactId(r.retryOwnerProof.direct?.archiveId), r.retryOwnerProof, false);
+        if (retryOwner) return { retryOwner };
+      }
+      return prepareHzEnvelope(db, id, r.retained === true, r.settled === true);
+    }
     case "stage": {
       const ar = await stageHzEnvelope(
         db,
@@ -134,6 +142,14 @@ export async function attemptWorkerOperation(db: DB, r: Record<string, any>) {
           ),
         );
       } catch (e) {
+        const outer = e as { code?: string; message?: string; cause?: { code?: string; message?: string } };
+        const pg = outer?.cause?.code ? outer.cause : outer;
+        // withActiveHzTransfer and the native shortening transaction have both
+        // rolled back. A size-limit message alone is never a retry witness.
+        if (r.ownerRetryProtocol === 1 && pg?.code === "P0001" && pg.message === "Attempt shortening limited: worker-shortening-source-byte-limit") {
+          const retryOwner = await settledOwnerRetry(db, exactId(r.attemptId), exactId(r.archiveId), r.proof).catch(() => null);
+          if (retryOwner) return { retryOwner };
+        }
         if (
           (e as { code?: string }).code === "P0002" ||
           (e as { cause?: { code?: string } }).cause?.code === "P0002"

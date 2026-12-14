@@ -11,6 +11,17 @@ export interface AttemptRelay {
   api: (request: Record<string, unknown>) => Promise<any>;
   hub: (request: Record<string, unknown>) => Promise<any>;
 }
+export type HzAttemptOwnerRetry = {
+  reason: "live_ingestion_lease" | "live_delivery_claim";
+  proof: AttemptEvidenceFreshVerification;
+};
+export const MAX_ATTEMPT_OWNER_TRIES = 3;
+
+function ownerRetry(reason: unknown, proof?: AttemptEvidenceFreshVerification): HzAttemptOwnerRetry {
+  if (!proof || (reason !== "live_ingestion_lease" && reason !== "live_delivery_claim"))
+    throw new HistoryOperationError("attempt_owner_retry", "integrity");
+  return { reason, proof };
+}
 function matchesRegisteredPin(pin: RegisteredAttemptPin, ar: {
   id?: string; attemptId: string; resultId: string | null; simJobId: string | null;
   generation: string; sourceSha256: string; sourceByteSize: number; storedSha256: string; storedByteSize: number;
@@ -45,10 +56,22 @@ export async function migrateHzAttempt(
   instance: string,
   restore = false,
   registered?: RegisteredAttemptPin,
+  retryOwner?: HzAttemptOwnerRetry,
 ) {
   try {
-    return await transferHzAttempt(relay, id, instance, restore, registered);
+    for (let attempt = 1; ; attempt++) {
+      const result = await transferHzAttempt(relay, id, instance, restore, registered, retryOwner);
+      if (!result.deferredOwner) return result;
+      retryOwner = result.deferredOwner;
+      if (attempt === MAX_ATTEMPT_OWNER_TRIES) return result;
+      await delay(250 * attempt);
+    }
   } catch (error) {
+    // Keep an observed owner race pinned across a lost retry/read response.
+    // The watch must not restart without the witness and count a limiter as a
+    // finished visit. Permanent failures retain their original meaning.
+    if (retryOwner && error instanceof HistoryOperationError && error.retryable)
+      return { deferredOwner: retryOwner };
     // A report can change representation after selection. The transition
     // restores a committed row before propagating a failed post-read.
     if (!restore && error instanceof HistoryOperationError &&
@@ -58,9 +81,23 @@ export async function migrateHzAttempt(
   }
 }
 
-async function transferHzAttempt(relay: AttemptRelay, id: string, instance: string, restore: boolean, registered?: RegisteredAttemptPin) {
-  const prep = await relay.worker({ operation: "prepare", attemptId: id });
-  if (prep.limited) return { limited: prep.limited };
+async function transferHzAttempt(relay: AttemptRelay, id: string, instance: string, restore: boolean, registered?: RegisteredAttemptPin, retryOwner?: HzAttemptOwnerRetry) {
+  const prep = await relay.worker({ operation: "prepare", attemptId: id,
+    ...(retryOwner ? { retryOwnerProof: retryOwner.proof, ownerRetryProtocol: 1 } : {}),
+  });
+  if (prep.retryOwner !== undefined) return { deferredOwner: ownerRetry(prep.retryOwner, retryOwner?.proof) };
+  // A retry never converts a lost source/owner into a successful limited visit.
+  if (prep.limited) {
+    if (retryOwner) throw new HistoryOperationError("attempt_owner_recheck", "integrity");
+    return { limited: prep.limited };
+  }
+  if (retryOwner) {
+    const pinned = retryOwner.proof.direct;
+    if (!prep.archive || prep.archive.id !== pinned.archiveId ||
+        ["bucket", "objectKey", "generation", "crc32c", "sourceSha256", "sourceByteSize", "storedSha256", "storedByteSize"]
+          .some(key => prep.archive[key] !== pinned[key as keyof typeof pinned]))
+      throw new HistoryOperationError("attempt_owner_source_changed", "integrity");
+  }
   if (registered && (!prep.archive || prep.archive.sourceInstance !== instance || !matchesRegisteredPin(registered, prep.archive)))
     return { limited: "registered-original-no-longer-matches" };
   if (restore && !prep.cold) return { alreadyInline: true };
@@ -162,9 +199,10 @@ async function transferHzAttempt(relay: AttemptRelay, id: string, instance: stri
       dependencies,
     };
     measurement = await relay.worker(
-      { operation: "commit", ...owner, proof },
+      { operation: "commit", ...owner, proof, ownerRetryProtocol: 1 },
       true,
     );
+    if (measurement.retryOwner !== undefined) return { deferredOwner: ownerRetry(measurement.retryOwner, proof) };
     if (measurement.limited) return { limited: measurement.limited };
     eventId = measurement.eventId;
   }
