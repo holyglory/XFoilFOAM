@@ -503,16 +503,26 @@ export async function discoverResultMediaStorageUploads(
   limit = 64,
 ): Promise<number> {
   const rows = (await db.execute(sql`
+    -- Keep the catalog-wide anti-joins on IDs before reading media identity.
+    -- Apply eligibility and the ordered limit afterwards so old arrivals and
+    -- invalid rows cannot hide eligible work behind a discovery cursor/page.
+    WITH unseen AS MATERIALIZED (
+      SELECT media.id
+      FROM result_media media
+      WHERE NOT EXISTS (
+        SELECT 1 FROM result_media_storage_uploads upload
+        WHERE upload.result_media_id = media.id
+      )
+        AND NOT EXISTS (
+          SELECT 1 FROM result_media_storage_bindings binding
+          WHERE binding.result_media_id = media.id
+        )
+    )
     INSERT INTO result_media_storage_uploads (result_media_id, state)
     SELECT media.id, 'pending'::result_media_storage_upload_state
-    FROM result_media media
-    LEFT JOIN result_media_storage_bindings binding
-      ON binding.result_media_id = media.id
-    LEFT JOIN result_media_storage_uploads upload
-      ON upload.result_media_id = media.id
-    WHERE binding.result_media_id IS NULL
-      AND upload.result_media_id IS NULL
-      AND media.sha256 ~ '^[0-9a-f]{64}$'
+    FROM unseen
+    JOIN result_media media ON media.id = unseen.id
+    WHERE media.sha256 ~ '^[0-9a-f]{64}$'
       AND media.byte_size > 0
       AND media.storage_key ~ '^(jobs|sync-imports)/'
     ORDER BY media."createdAt" ASC, media.id ASC
