@@ -266,6 +266,83 @@ REQUIRED = {
 }
 
 
+# Every R14 variant must execute in its owning module. A different dialect,
+# failure mode, angle, or unrelated test cannot replace a missing pass.
+_force_filenames = ("coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat")
+_force_stems = ("coefficient", "forceCoeffs")
+R14 = [
+    ("engine", "watchdog-marker", "tests.test_divergence_watchdog", "test_check_and_condemn_kills_case_and_writes_truthful_marker[{variant}]", _force_filenames),
+    ("engine", "watchdog-stale", "tests.test_divergence_watchdog", "test_stale_coefficient_segments_are_ignored[{variant}]", _force_filenames),
+    ("engine", "watchdog-restart", "tests.test_divergence_watchdog", "test_watchdog_restart_generation_resets_verdict_and_never_borrows_old[{variant}]", _force_stems),
+    ("engine", "progress-mtime", "tests.test_media_grind_guardrails", "test_newest_progress_file_mtime_tracks_coeffs_frames_and_vtus[{variant}]", _force_filenames),
+    ("engine", "progress-case", "tests.test_media_grind_guardrails", "test_active_case_progress_mtime_is_targeted_and_never_invented[{variant}]", _force_filenames),
+    ("engine", "progress-restart", "tests.test_media_grind_guardrails", "test_runtime_progress_follows_numbered_restart_without_borrowing_old[{variant}]", _force_stems),
+    ("engine", "progress-names", "tests.test_media_grind_guardrails", "test_progress_ignores_noncanonical_numbered_names_and_unrelated_paths[{variant}]", _force_stems),
+    ("engine", "progress-links", "tests.test_media_grind_guardrails", "test_progress_readers_never_follow_symlink_escapes[{variant}]",
+     tuple(f"{escape}-{stem}" for escape in ("file", "segment", "ancestor", "case") for stem in _force_stems)),
+    ("engine", "march-marker", "tests.test_march_guard", "test_heartbeat_stops_hopeless_case_and_spares_healthy_and_unarmed[{variant}]", _force_filenames),
+    ("engine", "march-restart", "tests.test_march_guard", "test_heartbeat_march_restart_generation_resets_sampling[{variant}]", _force_stems),
+    ("engine", "cold-retry", "tests.test_compressible_execution", "test_failed_steady_cold_retry_preserves_bytes_before_starting_clean[{variant}]",
+     tuple(f"{marched}-{failure}" for marched in (False, True) for failure in (
+         "nonzero", "timeout", "seal", "verify", "layout-links", "already-upwind", "outer-seal", "outer-verify",
+         "cleanup-interrupt", "loose-extra", "inner-corrupt", "remote-failure")) + ("False-material",)),
+    *[("engine", guard, "tests.test_rans_hold_continuation", name, ("",)) for guard, name in (
+        ("hold-generations", "test_force_files_choose_one_numeric_generation_and_keep_continuations"),
+        ("hold-ambiguous", "test_force_files_fail_closed_on_invalid_or_ambiguous_newest"),
+        ("hold-overlap", "test_force_files_skip_nonfinite_and_overlapping_segment_starts"),
+    )],
+    *[("engine", guard, "tests.test_archive_reduction", name, ("",)) for guard, name in (
+        ("archive-generations", "test_archive_coefficient_members_select_only_the_current_generation"),
+        ("archive-ambiguous", "test_archive_coefficient_members_refuse_ambiguous_numeric_generations"),
+        ("archive-no-fallback", "test_archive_reduction_does_not_fall_back_to_an_older_generation"),
+    )],
+    *[("engine-evidence", guard, "tests.test_retention", name, ("",)) for guard, name in (
+        ("retained-generation", "test_preserved_solver_samples_current_force_coefficient_generation"),
+        ("retained-originals", "test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_original_urls"),
+    )],
+    ("engine-evidence", "retained-measurement", "tests.test_retained_polar_measurement",
+     "test_replays_canonical_over_budget_steady_suffix_and_rejects_tampering", ("",)),
+    *[("force-core", guard, "test/rans-hold-certificate-contract.test.ts", name, ("",)) for guard, name in (
+        ("core-dialects", "detects newest classic-plus-numbered force files per nested case and dialect"),
+        ("core-metadata", "fails closed on duplicate numeric generations while ignoring malformed paths and metadata"),
+        ("core-classification", "makes the path bit reject steady RANS without changing URANS"),
+    )],
+    ("force-cache", "atomic-refresh", "test/polar-cache-atomicity.test.ts", "rejects ambiguous raw RANS force generations in both attempt and result refreshes", ("",)),
+    ("force-fit", "archived-fit", "test/progressive-fit-archived-evidence.test.ts", "rebuilds and historically replays a receipt-bearing fitted history across shorten and restore", ("",)),
+    ("force-fit", "over-budget-fit", "test/progressive-fit-archived-evidence.test.ts",
+     "derives and replays a complete over-budget steady history joint fit", ("",)),
+    ("force-precalc", "precalc-numbered", "test/precalc-continuation-progress.test.ts",
+     "accepts the exact numbered retained coefficient dialect {variant}", ("coefficient_0.dat", "forceCoeffs_0.dat")),
+    ("force-precalc", "precalc-malformed", "test/precalc-continuation-progress.test.ts",
+     "does not restart from malformed coefficient member {variant}", ("coefficient_0.dat.bak", "forceCoeffs_1.0.dat")),
+    ("campaign", "fit-settlement", "test/campaign-profile-enrollment.test.ts", "excludes ambiguous RANS forces from fits and settlement before reclassification ({variant})",
+     ("2/false/accepted", "2/true/needs_urans", "3/false/accepted")),
+    ("campaign", "withdrawal", "test/campaign-profile-enrollment.test.ts",
+     "withdraws ambiguous RANS force generations from exact classifications and live fits ({variant})",
+     ("accepted", "needs_urans", "rejected", "unclassified", "superseded_by_urans")),
+    ("campaign", "withdrawal-archive", "test/campaign-profile-enrollment.test.ts",
+     "withdraws ambiguous RANS force generations after history shortening while preserving the original archive and proof", ("",)),
+    ("campaign", "withdrawal-plan", "test/campaign-profile-enrollment.test.ts",
+     "withdraws ambiguous RANS force generations only from an unchanged reviewed plan and refuses live, modified or resolved sources", ("",)),
+    ("campaign", "withdrawal-mirror", "test/campaign-profile-enrollment.test.ts",
+     "withdraws ambiguous RANS force generations on a standalone unqualified HZ mirror with exact CAS (selected={variant})", ("true", "false")),
+    ("authority", "interpretation", "test/result-interpretations-rans-hold.test.ts", "rejects conflicting final RANS force generations with a {variant} hold certificate", ("present", "missing", "omitted")),
+    ("authority", "interpretation-continuation", "test/result-interpretations-rans-hold.test.ts", "keeps a legitimate RANS continuation with conflicts only in an earlier directory eligible", ("",)),
+    ("authority", "retained-solver", "test/closed-progressive-retention.test.ts",
+     "keeps an unreported solver readable and records only its signed siblings as released (linked continuation {variant})", ("false", "true")),
+]
+for _profile, _guard, _module, _name, _variants in R14:
+    for _variant in _variants:
+        REQUIRED.setdefault(_profile, []).append((
+            f"r14-{_guard}" + (f"-{_variant}" if _variant else ""),
+            rf"^{re.escape(_module)} (?:.* > )?{re.escape(_name.format(variant=_variant))}$", 1,
+        ))
+REQUIRED["campaign"].append((
+    "r14-withdrawal",
+    r"^test/campaign-profile-enrollment\.test\.ts (?:.* > )?withdraws ambiguous RANS force generations(?: .*)?$", 1,
+))
+
+
 def main() -> int:
     profile, report_name = sys.argv[1:]
     required = list(REQUIRED[profile])

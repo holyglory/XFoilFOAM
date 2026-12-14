@@ -18,6 +18,92 @@ DRIVER = Path(__file__).with_name("check-stalled-campaign-recovery.sh")
 ROOT = Path(__file__).resolve().parents[2]
 
 
+# Independent expected JUnit identities; do not derive these from REQUIRED.
+R14_CASES = [
+    *[("engine", f"r14-{guard}-{filename}", module, f"{name}[{filename}]")
+      for module, guard, name in (
+          ("tests.test_divergence_watchdog", "watchdog-marker", "test_check_and_condemn_kills_case_and_writes_truthful_marker"),
+          ("tests.test_divergence_watchdog", "watchdog-stale", "test_stale_coefficient_segments_are_ignored"),
+          ("tests.test_media_grind_guardrails", "progress-mtime", "test_newest_progress_file_mtime_tracks_coeffs_frames_and_vtus"),
+          ("tests.test_media_grind_guardrails", "progress-case", "test_active_case_progress_mtime_is_targeted_and_never_invented"),
+          ("tests.test_march_guard", "march-marker", "test_heartbeat_stops_hopeless_case_and_spares_healthy_and_unarmed"),
+      ) for filename in ("coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat")],
+    *[("engine", f"r14-{guard}-{stem}", module, f"{name}[{stem}]")
+      for module, guard, name in (
+          ("tests.test_divergence_watchdog", "watchdog-restart", "test_watchdog_restart_generation_resets_verdict_and_never_borrows_old"),
+          ("tests.test_media_grind_guardrails", "progress-restart", "test_runtime_progress_follows_numbered_restart_without_borrowing_old"),
+          ("tests.test_media_grind_guardrails", "progress-names", "test_progress_ignores_noncanonical_numbered_names_and_unrelated_paths"),
+          ("tests.test_march_guard", "march-restart", "test_heartbeat_march_restart_generation_resets_sampling"),
+      ) for stem in ("coefficient", "forceCoeffs")],
+    *[("engine", f"r14-progress-links-{escape}-{stem}", "tests.test_media_grind_guardrails",
+       f"test_progress_readers_never_follow_symlink_escapes[{escape}-{stem}]")
+      for escape in ("file", "segment", "ancestor", "case") for stem in ("coefficient", "forceCoeffs")],
+    *[("engine", f"r14-cold-retry-{variant}", "tests.test_compressible_execution",
+       f"test_failed_steady_cold_retry_preserves_bytes_before_starting_clean[{variant}]")
+      for variant in [f"{marched}-{failure}" for marched in (False, True) for failure in (
+          "nonzero", "timeout", "seal", "verify", "layout-links", "already-upwind", "outer-seal", "outer-verify",
+          "cleanup-interrupt", "loose-extra", "inner-corrupt", "remote-failure")] + ["False-material"]],
+    *[("engine", f"r14-{guard}", "tests.test_rans_hold_continuation", name) for guard, name in (
+        ("hold-generations", "test_force_files_choose_one_numeric_generation_and_keep_continuations"),
+        ("hold-ambiguous", "test_force_files_fail_closed_on_invalid_or_ambiguous_newest"),
+        ("hold-overlap", "test_force_files_skip_nonfinite_and_overlapping_segment_starts"),
+    )],
+    *[("engine", f"r14-{guard}", "tests.test_archive_reduction", name) for guard, name in (
+        ("archive-generations", "test_archive_coefficient_members_select_only_the_current_generation"),
+        ("archive-ambiguous", "test_archive_coefficient_members_refuse_ambiguous_numeric_generations"),
+        ("archive-no-fallback", "test_archive_reduction_does_not_fall_back_to_an_older_generation"),
+    )],
+    *[("engine-evidence", f"r14-{guard}", "tests.test_retention", name) for guard, name in (
+        ("retained-generation", "test_preserved_solver_samples_current_force_coefficient_generation"),
+        ("retained-originals", "test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_original_urls"),
+    )],
+    ("engine-evidence", "r14-retained-measurement", "tests.test_retained_polar_measurement",
+     "test_replays_canonical_over_budget_steady_suffix_and_rejects_tampering"),
+    *[("force-core", f"r14-{guard}", "test/rans-hold-certificate-contract.test.ts", name) for guard, name in (
+        ("core-dialects", "detects newest classic-plus-numbered force files per nested case and dialect"),
+        ("core-metadata", "fails closed on duplicate numeric generations while ignoring malformed paths and metadata"),
+        ("core-classification", "makes the path bit reject steady RANS without changing URANS"),
+    )],
+    ("force-cache", "r14-atomic-refresh", "test/polar-cache-atomicity.test.ts", "rejects ambiguous raw RANS force generations in both attempt and result refreshes"),
+    ("force-fit", "r14-archived-fit", "test/progressive-fit-archived-evidence.test.ts", "rebuilds and historically replays a receipt-bearing fitted history across shorten and restore"),
+    ("force-fit", "r14-over-budget-fit", "test/progressive-fit-archived-evidence.test.ts",
+     "derives and replays a complete over-budget steady history joint fit"),
+    *[("force-precalc", f"r14-precalc-numbered-{filename}", "test/precalc-continuation-progress.test.ts",
+       f"accepts the exact numbered retained coefficient dialect {filename}")
+      for filename in ("coefficient_0.dat", "forceCoeffs_0.dat")],
+    *[("force-precalc", f"r14-precalc-malformed-{filename}", "test/precalc-continuation-progress.test.ts",
+       f"does not restart from malformed coefficient member {filename}")
+      for filename in ("coefficient_0.dat.bak", "forceCoeffs_1.0.dat")],
+    *[("campaign", f"r14-fit-settlement-{variant}", "test/campaign-profile-enrollment.test.ts",
+       f"excludes ambiguous RANS forces from fits and settlement before reclassification ({variant})")
+      for variant in ("2/false/accepted", "2/true/needs_urans", "3/false/accepted")],
+    *[("campaign", f"r14-withdrawal-{state}", "test/campaign-profile-enrollment.test.ts",
+       f"withdraws ambiguous RANS force generations from exact classifications and live fits ({state})")
+      for state in ("accepted", "needs_urans", "rejected", "unclassified", "superseded_by_urans")],
+    ("campaign", "r14-withdrawal-archive", "test/campaign-profile-enrollment.test.ts",
+     "withdraws ambiguous RANS force generations after history shortening while preserving the original archive and proof"),
+    ("campaign", "r14-withdrawal-plan", "test/campaign-profile-enrollment.test.ts",
+     "withdraws ambiguous RANS force generations only from an unchanged reviewed plan and refuses live, modified or resolved sources"),
+    *[("campaign", f"r14-withdrawal-mirror-{selected}", "test/campaign-profile-enrollment.test.ts",
+       f"withdraws ambiguous RANS force generations on a standalone unqualified HZ mirror with exact CAS (selected={selected})")
+      for selected in ("true", "false")],
+    *[("authority", f"r14-interpretation-{variant}", "test/result-interpretations-rans-hold.test.ts",
+       f"rejects conflicting final RANS force generations with a {variant} hold certificate")
+      for variant in ("present", "missing", "omitted")],
+    ("authority", "r14-interpretation-continuation", "test/result-interpretations-rans-hold.test.ts", "keeps a legitimate RANS continuation with conflicts only in an earlier directory eligible"),
+    *[("authority", f"r14-retained-solver-{linked}", "test/closed-progressive-retention.test.ts",
+       f"keeps an unreported solver readable and records only its signed siblings as released (linked continuation {linked})")
+      for linked in ("false", "true")],
+]
+
+
+def add_r14_cases(suite, profile):
+    for selected, _, module, name in R14_CASES:
+        if selected == profile:
+            ET.SubElement(suite, "testcase", classname=module, name=name)
+    return suite
+
+
 def diagnostic_report() -> ET.Element:
     suite = ET.Element("testsuite", name="isolated Vitest-format fixture")
     names = [
@@ -226,7 +312,7 @@ def completion_campaign_report() -> ET.Element:
     ]
     for name in names:
         ET.SubElement(suite, "testcase", classname="test/campaign-profile-enrollment.test.ts", name=name)
-    return suite
+    return add_r14_cases(suite, "campaign")
 
 
 def test_campaign_gate_requires_executed_completion_and_existing_priority_journeys(tmp_path):
@@ -298,6 +384,7 @@ def test_pytest_module_classnames_supply_file_identity(tmp_path):
     suite = ET.Element("testsuite", name="pytest-format fixture")
     ET.SubElement(suite, "testcase", classname="tests.test_retention", name="test_retained_originals")
     ET.SubElement(suite, "testcase", classname="tests.test_evidence_archive_verify_api", name="test_authenticated_bytes")
+    add_r14_cases(suite, "engine-evidence")
     result, _ = verify(tmp_path, suite, "engine-evidence")
     assert result.returncode == 0
 
@@ -446,7 +533,7 @@ def engine_report() -> ET.Element:
         ET.SubElement(suite, "testcase", classname="tests.test_frame_track",
                       name=f"test_continuation_budget_stop_grades_retained_periods_honestly[{timeout}]")
     ET.SubElement(suite, "testcase", classname="tests.test_no_shedding_urans", name=PRIVATE_REPLAY)
-    return suite
+    return add_r14_cases(suite, "engine")
 
 
 def recovery_operations_report() -> ET.Element:
@@ -477,7 +564,7 @@ def authority_report() -> ET.Element:
         ET.SubElement(suite, "testcase", classname=f"test/{module}.test.ts", name="existing authority guard")
     for name in PARALLEL_ADMISSION_CASES:
         ET.SubElement(suite, "testcase", classname="test/progressive-parallel-admission.test.ts", name=name)
-    return suite
+    return add_r14_cases(suite, "authority")
 
 
 TRANSFER_CASES = [
@@ -704,7 +791,8 @@ def test_engine_profile_discovers_private_evidence_without_losing_portable_tests
     assert selected == expected
     assert tests == ["tests/test_continuation.py", "tests/test_compressible_case.py", "tests/test_compressible_execution.py",
                      "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py",
-                     "tests/test_archive_reduction.py", "tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly"]
+                     "tests/test_archive_reduction.py", "tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly",
+                     "tests/test_divergence_watchdog.py", "tests/test_media_grind_guardrails.py"]
 
 
 def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite(tmp_path):
@@ -720,13 +808,14 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     assert all(case["id"] != "campaign" for case in checks["backend-integration"]["cases"])
     _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
     assert campaign[:3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
-    for name in completion_campaign_report()[-2:]:
+    for name in completion_campaign_report()[31:33]:
         full_name = name.get("name")
         assert full_name in campaign[3].split("|")
         assert re.search(campaign[3], full_name)
     _, *authority = profile_setup(tmp_path, "authority", dict(os.environ))
     assert authority == ["@aerodb/sweeper", "test/progressive-cfd-jobs.test.ts", "test/progressive-remote-admission.test.ts",
-                         "test/admission-predicate-transitions.test.ts", "test/closed-progressive-retention.test.ts", "test/progressive-parallel-admission.test.ts"]
+                         "test/admission-predicate-transitions.test.ts", "test/closed-progressive-retention.test.ts", "test/progressive-parallel-admission.test.ts",
+                         "test/result-interpretations-rans-hold.test.ts"]
     transfers = [case for case in checks["backend-integration"]["cases"] if case["id"] == "transfer-close"]
     assert transfers == [{"id": "transfer-close", "args": ["transfer-close"], "postgres": "default"}]
     _, *selected = profile_setup(tmp_path, "transfer-close", dict(os.environ))
@@ -742,3 +831,86 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
     assert selected == ["@aerodb/sweeper", "test/retention.test.ts", "test/media-object-store.test.ts",
                         "-t", "media upload discovery|result media object storage"]
+
+
+def r14_report(profile):
+    existing = {"engine": engine_report, "campaign": completion_campaign_report, "authority": authority_report}
+    if profile in existing:
+        return existing[profile]()
+    suite = ET.Element("testsuite", name=f"R14 {profile} fixture")
+    if profile == "engine-evidence":
+        ET.SubElement(suite, "testcase", classname="tests.test_evidence_archive_verify_api", name="test_authenticated_bytes")
+    return add_r14_cases(suite, profile)
+
+
+@pytest.mark.parametrize("profile", sorted({profile for profile, *_ in R14_CASES}))
+def test_r14_profiles_require_all_fresh_behavioral_passes(tmp_path, profile):
+    result, coverage = verify(tmp_path, r14_report(profile), profile)
+    assert result.returncode == 0, result.stderr
+    assert coverage.get("failures") == "0"
+
+
+@pytest.mark.parametrize("profile,guard,module,name,change", [
+    (*case, change) for case in R14_CASES
+    for change in ("absent", "skipped", "failure", "error", "wrong-module", "name-prefix", "name-suffix", "duplicate")
+])
+def test_r14_coverage_rejects_missing_or_substituted_behavior(tmp_path, profile, guard, module, name, change):
+    suite = r14_report(profile)
+    case = next(case for case in suite if case.get("classname") == module and case.get("name") == name)
+    other = next((other for other in suite if other is not case), ET.Element("testcase", name="unrelated fixture"))
+    if change == "wrong-module":
+        case.set("classname", "test/unrelated.test.ts")
+    elif change in ("name-prefix", "name-suffix"):
+        case.set("name", "unrelated " + name if change == "name-prefix" else name + " unrelated")
+    elif change == "duplicate":
+        suite.remove(case)
+        suite.extend([deepcopy(other), deepcopy(other)])
+    elif change == "absent":
+        suite.remove(case)
+    else:
+        ET.SubElement(case, change)
+    result, coverage = verify(tmp_path, suite, profile)
+    assert result.returncode == 1, result.stdout
+    assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
+    assert int(coverage.get("failures")) == 1
+
+
+def test_r14_graph_keeps_separate_database_cases_and_complete_suites(tmp_path):
+    configuration = (ROOT / ".devcoordinator.toml").read_bytes()
+    assert len(configuration) <= 262144
+    graphs = tomllib.loads(configuration.decode())["test"]
+    graph = graphs["stalled-campaign-recovery"]
+    checks = {check["name"]: check for check in graph["check"]}
+    cases = checks["backend-integration"]["cases"]
+    for profile, workspace, module, database in (
+        ("force-core", "@aerodb/core", "test/rans-hold-certificate-contract.test.ts", None),
+        ("force-cache", "@aerodb/db", "test/polar-cache-atomicity.test.ts", "default"),
+        ("force-fit", "@aerodb/db", "test/progressive-fit-archived-evidence.test.ts", "default"),
+    ):
+        expected = {"id": profile, "args": [profile]}
+        if database is not None:
+            expected["postgres"] = database
+        assert [case for case in cases if case["id"] == profile] == [expected]
+        _, *selected = profile_setup(tmp_path, profile, dict(os.environ))
+        assert selected == [workspace, module]  # No title filter may hide a new case.
+    assert [case for case in cases if case["id"] == "force-precalc"] == [
+        {"id": "force-precalc", "args": ["force-precalc"], "postgres": "default"}]
+    _, *precalc = profile_setup(tmp_path, "force-precalc", dict(os.environ))
+    assert precalc[:-1] == ["@aerodb/db", "test/precalc-continuation-progress.test.ts", "-t"]
+    assert precalc[-1].split("|") == ["accepts the exact numbered retained coefficient dialect",
+                                      "does not restart from malformed coefficient member"]
+    _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
+    for profile, _, _, name in R14_CASES:
+        if profile == "campaign":
+            assert re.search(campaign[-1], name)
+        if profile == "force-precalc":
+            assert re.search(precalc[-1], name)
+    _, *evidence = profile_setup(tmp_path, "engine-evidence", dict(os.environ))
+    assert evidence == ["tests/test_retention.py", "tests/test_evidence_archive_verify_api.py",
+                        "tests/test_retained_polar_measurement.py"]
+    # Both the alias and diagnostic delivery regressions run in the existing
+    # worker suite. Keep that invocation unfiltered and its seeded DB separate.
+    replay = next(check for check in graphs["progressive-report-archive"]["check"] if check["name"] == "worker-replay")
+    assert replay["command"] == ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh",
+                                 "@aerodb/sweeper", "test/progressive-worker-outbox-replay.test.ts"]
+    assert "seed" in replay["requires"]

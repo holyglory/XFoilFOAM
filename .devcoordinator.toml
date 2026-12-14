@@ -6511,6 +6511,10 @@ cases = [
   { id = "media", args = ["media"], postgres = "default" },
   { id = "media-uploads", args = ["media-uploads"], postgres = "default" },
   { id = "transfer-close", args = ["transfer-close"], postgres = "default" },
+  { id = "force-core", args = ["force-core"] },
+  { id = "force-cache", args = ["force-cache"], postgres = "default" },
+  { id = "force-fit", args = ["force-fit"], postgres = "default" },
+  { id = "force-precalc", args = ["force-precalc"], postgres = "default" },
 ]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
 

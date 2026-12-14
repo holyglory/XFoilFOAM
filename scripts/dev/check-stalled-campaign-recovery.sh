@@ -33,7 +33,8 @@ PY
 
 case "$campaign_profile" in
   campaign)
-    campaign_pattern='preserves candidate-prefix eligibility|completion-aware precise|alternates measured operator-requeued steady repairs|gives required low initial FAST retries|keeps a reserved low initial FAST retry batch|prioritizes untouched initial fast anchors|inherits priority on new-profile enrollment|claims multiple precise units in order|ingests native NUL failure diagnostics|polls long-unpolled and incremental jobs|budget continuation checkpoint authority|uses the effective stage for remote|admits one exact saved-case FAST continuation|continues one bounded precise full-URANS case|reopens only settled FAST budget gaps|refuses FAST budget extension|reconciles budget stops without releasing work|progressive remote dispatch composes only after authenticated capabilities|prefers one complete registered short-work group|progressive durable stage transitions|closes settled fast anchors without a NeuralFoil prior|progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop|composes a sequential stage-2 marched multi-AoA remote execution'
+    campaign_pattern='preserves candidate-prefix eligibility|completion-aware precise|alternates measured operator-requeued steady repairs|gives required low initial FAST retries|keeps a reserved low initial FAST retry batch|prioritizes untouched initial fast anchors|inherits priority on new-profile enrollment|claims multiple precise units in order|ingests native NUL failure diagnostics|polls long-unpolled and incremental jobs|budget continuation checkpoint authority|uses the effective stage for remote|admits one exact saved-case FAST continuation|continues one bounded precise full-URANS case|reopens only settled FAST budget gaps|refuses FAST budget extension|reconciles budget stops without releasing work|progressive remote dispatch composes only after authenticated capabilities|prefers one complete registered short-work group|progressive durable stage transitions|closes settled fast anchors without a NeuralFoil prior|progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop|composes a sequential stage-2 marched multi-AoA remote execution|excludes ambiguous RANS forces from fits and settlement before reclassification'
+    campaign_pattern+='|withdraws ambiguous RANS force generations'
     set -- @aerodb/db test/campaign-profile-enrollment.test.ts -t "$campaign_pattern"
     ;;
   ordinary-original)
@@ -77,7 +78,20 @@ PY
     set -- @aerodb/sweeper test/native-failure-diagnostic.test.ts test/reconcile-budget.test.ts test/progressive-terminal-mirror.test.ts
     ;;
   authority)
-    set -- @aerodb/sweeper test/progressive-cfd-jobs.test.ts test/progressive-remote-admission.test.ts test/admission-predicate-transitions.test.ts test/closed-progressive-retention.test.ts test/progressive-parallel-admission.test.ts
+    set -- @aerodb/sweeper test/progressive-cfd-jobs.test.ts test/progressive-remote-admission.test.ts test/admission-predicate-transitions.test.ts test/closed-progressive-retention.test.ts test/progressive-parallel-admission.test.ts test/result-interpretations-rans-hold.test.ts
+    ;;
+  force-core)
+    set -- @aerodb/core test/rans-hold-certificate-contract.test.ts
+    ;;
+  force-cache)
+    set -- @aerodb/db test/polar-cache-atomicity.test.ts
+    ;;
+  force-fit)
+    set -- @aerodb/db test/progressive-fit-archived-evidence.test.ts
+    ;;
+  force-precalc)
+    set -- @aerodb/db test/precalc-continuation-progress.test.ts \
+      -t 'accepts the exact numbered retained coefficient dialect|does not restart from malformed coefficient member'
     ;;
   registered-retention)
     set -- @aerodb/sweeper test/legacy-report-storage-custody-worker.test.ts -t 'native report custody, durable storage and normal readers'
@@ -105,10 +119,11 @@ PY
       fi
     fi
     set -- tests/test_continuation.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_march_guard.py tests/test_solver_budget.py tests/test_rans_hold_continuation.py tests/test_no_shedding_urans.py \
-      tests/test_archive_reduction.py tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly
+      tests/test_archive_reduction.py tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly \
+      tests/test_divergence_watchdog.py tests/test_media_grind_guardrails.py
     ;;
   engine-evidence)
-    set -- tests/test_retention.py tests/test_evidence_archive_verify_api.py
+    set -- tests/test_retention.py tests/test_evidence_archive_verify_api.py tests/test_retained_polar_measurement.py
     ;;
   recovery-operations)
     set -- tests/test_ordinary_original_recovery.py tests/test_historical_original_recovery.py tests/test_deployment_storage_prune.py
@@ -127,6 +142,10 @@ case "$campaign_profile" in
   driver|engine|engine-evidence|recovery-operations)
     "$campaign_python" -m pytest -q "$@" \
       --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml" || campaign_status=$?
+    ;;
+  force-core)
+    /bin/bash scripts/dev/run-vitest-with-diagnostics.sh "$@" \
+      --testTimeout 120000 --hookTimeout 120000 || campaign_status=$?
     ;;
   *)
     # The registered round uses the run's disposable PostgreSQL container.
