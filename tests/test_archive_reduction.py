@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -920,6 +921,85 @@ def _seal_fixture_members(manifest, members):
         entry.update(byteSize=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
+class _NonReentrantEvidenceObjectStore(EvidenceObjectStore):
+    """Use the real reader, but fail before a nested member could deadlock."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.active_member = None
+        self.member_reads = []
+
+    @contextmanager
+    def member_source(self, pointer, member_path):
+        assert self.active_member is None, "archive member access must not be reentrant"
+        self.active_member = member_path
+        try:
+            with super().member_source(pointer, member_path) as source:
+                self.member_reads.append(member_path)
+                yield source
+        finally:
+            self.active_member = None
+
+    def verify_all_manifest_members(self, pointer, **kwargs):
+        assert self.active_member is None, "verification must not overlap a member lease"
+        return super().verify_all_manifest_members(pointer, **kwargs)
+
+
+@pytest.mark.parametrize("member_count", [1, 2, 12])
+@pytest.mark.parametrize("consumer_fails", [False, True])
+def test_archive_coefficient_sources_keep_bytes_and_release_leases(
+    tmp_path, member_count, consumer_fails,
+):
+    names = [
+        f"postProcessing/forceCoeffs1/{time}/coefficient.dat.gz"
+        for time in range(10, 10 + member_count)
+    ]
+    payloads = {name: gzip.compress(f"# exact member {index}\n".encode(), mtime=0) for index, name in enumerate(names)}
+    # Reuse and evict one backend path to expose both byte aliasing and any
+    # reliance on a member after its protecting context has exited.
+    cache_path = tmp_path / "coefficient.dat.gz"
+
+    class EvictingStore:
+        active = None
+
+        @contextmanager
+        def member_source(self, pointer, member):
+            assert self.active is None, "nested member lease"
+            self.active = member
+            cache_path.write_bytes(payloads[member])
+            try:
+                yield cache_path
+            finally:
+                cache_path.unlink()
+                self.active = None
+
+    store = EvictingStore()
+    observed = []
+
+    def consume():
+        with archive_reduction._coefficient_sources(store, _pointer(), names) as paths:
+            observed.extend(paths)
+            assert len(set(paths)) == len(names)
+            assert [path.read_bytes() for path in paths] == [payloads[name] for name in names]
+            if member_count == 1:
+                assert paths == [cache_path] and store.active == names[0]
+            else:
+                assert store.active is None
+                assert [path.name for path in paths] == ["coefficient.dat.gz"] * member_count
+                assert [path.parent.name for path in paths] == [cache_path.parent.name] * member_count
+                assert sorted(map(str, paths)) == list(map(str, paths))
+            if consumer_fails:
+                raise ValueError("coefficient consumer failed")
+
+    if consumer_fails:
+        with pytest.raises(ValueError, match="coefficient consumer failed"):
+            consume()
+    else:
+        consume()
+    assert store.active is None and not cache_path.exists()
+    assert observed and all(not path.exists() for path in observed)
+
+
 def _local_producer_archive(tmp_path, manifest, members):
     """Small synthetic archive with actual checksums and the producer layout."""
     manifest_bytes = _manifest_bytes(manifest)
@@ -944,7 +1024,7 @@ def _local_producer_archive(tmp_path, manifest, members):
     archive = tmp_path / "producer.tar.zst"
     archive.write_bytes(compressed)
     transport = _LocalPinnedArchiveTransport(archive, pointer)
-    store = EvidenceObjectStore(pointer.bucket, tmp_path / "cache", client=transport)
+    store = _NonReentrantEvidenceObjectStore(pointer.bucket, tmp_path / "cache", client=transport)
     return store, pointer, transport
 
 
@@ -1084,8 +1164,23 @@ def _producer_revalidation(manifest, point):
     )
 
 
-def test_archive_real_producer_shape_requires_explicit_full_revalidation(tmp_path):
+@pytest.mark.parametrize("split_transient", [False, True])
+def test_archive_real_producer_shape_requires_explicit_full_revalidation(tmp_path, split_transient):
     manifest, members, point = _producer_no_shedding_source(tmp_path)
+    if split_transient:
+        # Two actual bundle members share a basename but have distinct time
+        # parents. Preserve every original row, header and certificate.
+        first = "openfoam/postProcessing/forceCoeffs1/10/coefficient.dat"
+        lines = members[first].splitlines(keepends=True)
+        header = b"".join(line for line in lines if line.startswith(b"#"))
+        rows = [line for line in lines if line.strip() and not line.startswith(b"#")]
+        middle = len(rows) // 2
+        boundary = float(rows[middle].split()[0])
+        second = f"openfoam/postProcessing/forceCoeffs1/{boundary:.17g}/coefficient.dat"
+        members[first] = header + b"".join(rows[:middle])
+        members[second] = header + b"".join(rows[middle:])
+        manifest["files"].append({"path": second, "role": "force_coefficients"})
+        _seal_fixture_members(manifest, members)
     store, pointer, transport = _local_producer_archive(tmp_path, manifest, members)
     before = hashlib.sha256(transport.archive.read_bytes()).hexdigest()
     with pytest.raises(ArchiveReductionError, match="not marked as URANS"):
@@ -1112,6 +1207,10 @@ def test_archive_real_producer_shape_requires_explicit_full_revalidation(tmp_pat
     assert result.diagnostics["rawManifestSha256"] == revalidation.manifest_sha256
     assert transport.downloads >= 2  # independent full-reader fresh verification
     assert hashlib.sha256(transport.archive.read_bytes()).hexdigest() == before
+    assert store.active_member is None
+    coefficient_members = archive_reduction._coefficient_members(manifest["files"])
+    assert len(coefficient_members) == (3 if split_transient else 2)
+    assert all(store.member_reads.count(member) == 1 for member in coefficient_members)
 
 
 @pytest.mark.parametrize("method_key", [None, "openfoam.urans"])
@@ -1657,7 +1756,7 @@ def test_full_observation_retained_s3025_archives(tmp_path, alpha):
 
     transport = _LocalPinnedArchiveTransport(directory / "archive.tar.zst", pointer)
     # A new production reader and empty cache for each exact real archive.
-    store = EvidenceObjectStore(pointer.bucket, tmp_path / "fresh-cache", client=transport)
+    store = _NonReentrantEvidenceObjectStore(pointer.bucket, tmp_path / "fresh-cache", client=transport)
     context = SteadyEquivalentArchiveRevalidation(
         manifest_sha256=registered_manifest["sha256"],
         chord_m=row["physical"]["reference"]["referenceLengthM"],
@@ -1669,6 +1768,10 @@ def test_full_observation_retained_s3025_archives(tmp_path, alpha):
     result = reduce_remote_archive_clean_cycles(
         store, pointer, fidelity="urans_full", steady_equivalent_revalidation=context,
     )
+    assert store.active_member is None
+    coefficient_members = archive_reduction._coefficient_members(manifest["files"])
+    assert len(coefficient_members) > 1, "real replay must exercise multiple member leases"
+    assert all(store.member_reads.count(member) == 1 for member in coefficient_members)
     assert result.state == "accepted"
     assert result.diagnostics["regime"] == "steady_equivalent"
     assert result.diagnostics["unsteadyEvidence"] is True

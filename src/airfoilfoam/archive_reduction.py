@@ -12,14 +12,16 @@ the sweeper stores its response in the append-only interpretation ledger.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 from pathlib import Path, PurePosixPath
 import re
-from typing import Any, Iterable, Mapping, Protocol
+import shutil
+from tempfile import TemporaryDirectory
+from typing import Any, Iterable, Iterator, Mapping, Protocol
 
 from .evidence_store import EvidenceObjectStore, RemoteEvidencePointer
 from .models import (
@@ -214,6 +216,42 @@ def _coefficient_members(entries: Iterable[Mapping[str, object]]) -> list[str]:
             continue
         paths.append(_safe_member_path(entry.get("path"), "force coefficient path"))
     return sorted(set(paths))
+
+
+@contextmanager
+def _coefficient_sources(
+    store: ArchiveMemberStore | EvidenceObjectStore,
+    pointer: RemoteEvidencePointer,
+    members: list[str],
+) -> Iterator[list[Path]]:
+    """Keep at most one authenticated member context open for this pointer.
+
+    Member contexts protect the cache with a shared lock after materializing
+    under an exclusive lock. Entering another context while one is yielded
+    would wait on our own shared lock. Multiple histories therefore need
+    independent byte copies before reduction, not overlapping cache leases.
+    """
+    if len(members) == 1:
+        with store.member_source(pointer, members[0]) as source:
+            yield [Path(source)]
+        return
+    with TemporaryDirectory(prefix="airfoilfoam-archive-coefficients-") as temporary:
+        paths = []
+        width = len(str(len(members)))
+        for index, member in enumerate(members):
+            # Preserve the numeric time parent and exact filename/suffix for
+            # segment ordering and gzip readers. Distinct roots prevent any
+            # basename or backend-materialization alias from sharing bytes.
+            with store.member_source(pointer, member) as source:
+                original = Path(source)
+                destination = (
+                    Path(temporary) / f"member-{index:0{width}d}"
+                    / original.parent.name / original.name
+                )
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(original, destination)
+            paths.append(destination)
+        yield paths
 
 
 def _authenticated_transient_start(
@@ -888,11 +926,7 @@ def reduce_remote_archive_clean_cycles(
         )
 
     try:
-        with ExitStack() as stack:
-            raw_coefficient_paths = [
-                Path(stack.enter_context(store.member_source(pointer, member)))
-                for member in coefficient_paths
-            ]
+        with _coefficient_sources(store, pointer, coefficient_paths) as raw_coefficient_paths:
             reduction_paths = raw_coefficient_paths
             if steady_equivalent_revalidation is not None:
                 # A warm-start iteration label must never become transient
