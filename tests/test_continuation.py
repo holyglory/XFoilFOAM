@@ -355,7 +355,9 @@ def _make_compressible_saved_case(
         fluid=FluidProperties(density=gas.density(state),
                               dynamic_viscosity=gas.dynamic_viscosity(state.temperature_k), gas=gas),
         flow_state=state,
-        solver=SolverParams(flow_solver_family=family, force_transient=True,
+        # rhoSimpleFoam records a steady request whose fallback produced the
+        # saved rhoPimpleFoam trajectory; it is not a forced-transient solver.
+        solver=SolverParams(flow_solver_family=family, force_transient=family != "rhoSimpleFoam",
                             turbulent_prandtl=0.85, write_images=[],
                             transient_discard_fraction=0.0, urans_min_periods=7,
                             transient_auto_refine=False),
@@ -370,7 +372,11 @@ def _make_compressible_saved_case(
         request.mesh, request.cases()[0], request.fluid, request.roughness, request.solver,
     )
     builder.write(transient)
-    builder.write_transient(transient, 0.0, 0.1, 1e-5, write_interval=0.001)
+    # Preserve the fixture step and field cadence, with an explicit physical
+    # step ceiling instead of relying on an absent builder default.
+    builder.write_transient(
+        transient, 0.0, 0.1, 1e-5, write_interval=0.001, max_delta_t=1e-5,
+    )
     (transient / "constant" / "transportProperties").unlink()
     _write_compressible_time_dir(transient, "0.1")
     _write_source_job_metadata(
@@ -533,6 +539,7 @@ def test_continuation_uses_bounded_case_metadata_when_batch_result_is_oversized(
     case_slug = "c0p1_u25_a15"
     src = store.case_dir(job_id, case_slug)
     _make_saved_case(src)
+    _write_source_job_metadata(src, engine_identity=OPENCFD_2606_IDENTITY)
     store.write_result(
         JobResult(
             job_id=job_id,
@@ -1465,6 +1472,12 @@ def test_compressible_continuation_preserves_original_restart_inputs(
     original = _make_compressible_saved_case(src, naca0012_selig_text, family=family)
     transient = src / "transient"
     control = transient / "system" / "controlDict"
+    expected_application = "rhoCentralFoam" if family == "rhoCentralFoam" else "rhoPimpleFoam"
+    assert re.search(rf"(?m)^application\s+{expected_application};", control.read_text())
+    assert float(re.search(r"maxDeltaT\s+([^;]+);", control.read_text()).group(1)) == pytest.approx(1e-5)
+    assert float(re.search(r"writeInterval\s+([^;]+);", control.read_text()).group(1)) == pytest.approx(0.001)
+    assert original.solver.force_transient is (family != "rhoSimpleFoam")
+    assert original.solver.transient_fallback is True
     control.write_text("/* application pimpleFoam; an ignored comment */\n" + control.read_text())
     if compressed:
         for path in (transient / "0.1").iterdir():
@@ -1534,7 +1547,17 @@ def test_compressible_continuation_rejects_missing_original_restart_inputs(
     dst.mkdir()
     (dst / "keep").write_text("prior valuable state")
 
-    with pytest.raises(ContinuationPermanentError, match="not restartable"):
+    if missing.startswith("0.1/"):
+        message = rf"missing or incomplete fields {re.escape(Path(missing).name)};"
+    elif missing == "system/controlDict":
+        message = "no system/controlDict"
+    elif missing.startswith("system/"):
+        message = rf"missing required system dictionaries {re.escape(Path(missing).name)};"
+    elif missing.startswith("constant/polyMesh/"):
+        message = "mesh is missing"
+    else:
+        message = rf"missing required constant dictionaries {re.escape(Path(missing).name)};"
+    with pytest.raises(ContinuationPermanentError, match=message):
         stage_continuation_case(
             src, dst, settings=get_settings(), aoa_deg=SPEC.aoa_deg,
             expected_engine=OPENCFD_2606_IDENTITY,
@@ -2122,8 +2145,9 @@ def test_execute_job_continuation_wiring(monkeypatch, naca0012_selig_text):
     assert completed_count_observations == [True]
 
 
+@pytest.mark.parametrize("source_metadata", [False, True], ids=["missing-job", "missing-case"])
 def test_execute_job_continuation_missing_source_fails_honestly(
-    monkeypatch, naca0012_selig_text
+    tmp_path, monkeypatch, naca0012_selig_text, source_metadata,
 ):
     """A missing saved case fails without inventing a fresh CFD execution."""
 
@@ -2135,16 +2159,27 @@ def test_execute_job_continuation_missing_source_fails_honestly(
     request = _continuation_request(
         naca0012_selig_text,
         continue_from=ContinueFrom(engine_job_id="f" * 32, case_slug="never_existed"),
+        expected_engine=OPENCFD_2606_IDENTITY,
     )
-    settings = get_settings()
+    settings = get_settings().model_copy(update={"data_dir": tmp_path / "data"})
     store = JobStore(settings)
+    source = store.case_dir(request.continue_from.engine_job_id, request.continue_from.case_slug)
+    if source_metadata:
+        # Valid job provenance must let a cleaned case reach the missing
+        # checkpoint gate, rather than fail at the earlier solver gate.
+        _write_source_job_metadata(
+            source, engine_identity=OPENCFD_2606_IDENTITY, solver=request.solver,
+        )
+    assert not source.exists()
     result = jobs.execute_job("continuation-missing-src", request, store=store, settings=settings)
 
     assert result.state.value == "failed"
     assert result.failure_disposition is None
     assert result.continuation_failure_kind == ContinuationFailureKind.permanent
     assert "continuation failed" in (result.message or "")
-    assert "not found" in (result.message or "")
+    expected_message = "not found" if source_metadata else "no resolved solver request"
+    assert expected_message in (result.message or "")
+    assert not store.case_dir("continuation-missing-src", SPEC.slug).exists()
     assert result.polars == [] or all(not polar.points for polar in result.polars)
     status = store.read_status("continuation-missing-src")
     assert status is not None and status.state.value == "failed"

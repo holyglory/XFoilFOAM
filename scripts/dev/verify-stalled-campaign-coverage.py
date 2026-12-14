@@ -111,6 +111,19 @@ REQUIRED = {
     "media": [
         ("persistent-media-repair", r"media-repair\.test", 1),
         ("media-worker-policy", r"media-repair-worker-policy", 1),
+        ("steady-first-repair-public-journey", r"recovers unclassified ingested precise steady evidence through first archive media repair and regular stable-ID public reads$", 1),
+        ("steady-review-contention-replay", r"retries precise steady publication after real review-lock contention without rerendering or changing solver allowances$", 1),
+        *[(f"steady-archived-source-{scenario}", rf"requires authenticated archived signed steady sources prepared before publication \({re.escape(scenario)}\)$", 1)
+          for scenario in ("prepared", "missing-reader", "corrupt-bytes")],
+        *[(f"steady-hold-{scenario}", rf"keeps unproved steady precise evidence distinct and grants no URANS allowance \({re.escape(scenario)}\)$", 1)
+          for scenario in ("missing", "malformed", "coefficient-mismatch", "legacy-absent")],
+        *[(f"steady-classification-{scenario}", rf"bounds ingested steady classification to current unowned scope \({re.escape(scenario)}\)$", 1)
+          for scenario in ("old-plan", "old-epoch", "new-owner", "newer-attempt")],
+        *[(f"steady-publication-{scenario}", rf"refuses exact steady recovery after guarded proof changes and retains evidence \({re.escape(scenario)}\)$", 1)
+          for scenario in ("missing-media", "wrong-media", "exclude", "defer", "old-plan", "old-epoch", "newer-raw", "newer-attempt",
+                           "new-owner", "competing-promise", "live-ingestion", "wrong-condition", "wrong-target", "wrong-recipe", "changed-signed-request",
+                           "revoked-sender", "unsigned-source", "wrong-receipt", "missing-stop", "changed-stop", "wrong-archive-generation",
+                           "missing-archive-member", "changed-hold", "stale-classification", "public-disqualification")],
     ],
     "engine": [
         ("compressible-live-archives", r"test_compressible_continuation_preserves_original_restart_inputs", 18),

@@ -16,7 +16,7 @@ campaign_python=/home/projects/xfoilfoam/repos/xfoilfoam/primary/.venv/bin/pytho
 test -x "$campaign_python"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
-export XFOILFOAM_PYTHON="$campaign_python"
+export XFOILFOAM_PYTHON="$campaign_python" AIRFOILFOAM_RETENTION_PYTHON="$campaign_python"
 "$campaign_python" - <<'PY'
 import importlib.util
 from pathlib import Path
@@ -111,9 +111,19 @@ if (connection.scheme not in {"postgres", "postgresql"}
     raise SystemExit("DATABASE_URL must name the Coordinator case PostgreSQL fixture")
 PY
     export PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB=1
-    /usr/bin/corepack pnpm --filter @aerodb/db migrate
-    /usr/bin/corepack pnpm --filter @aerodb/db seed
-    /bin/bash scripts/dev/run-vitest-with-diagnostics.sh "$@" || campaign_status=$?
+    if [[ "$campaign_profile" == campaign ]]; then
+      # This suite checks ownership and emptiness, then migrates the assigned
+      # case database itself. It must not create another database on the host.
+      export CAMPAIGN_ENROLLMENT_CASE_DB=1
+    else
+      /usr/bin/corepack pnpm --filter @aerodb/db migrate
+      /usr/bin/corepack pnpm --filter @aerodb/db seed
+    fi
+    # A cold case may still own transaction-level advisory locks when the
+    # Vitest 5s default expires. Let real PostgreSQL setup and rollback finish
+    # before the next test. Explicit test budgets and the outer case limit stay.
+    /bin/bash scripts/dev/run-vitest-with-diagnostics.sh "$@" \
+      --testTimeout 120000 --hookTimeout 120000 || campaign_status=$?
     ;;
 esac
 

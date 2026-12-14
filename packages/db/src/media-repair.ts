@@ -630,6 +630,8 @@ export async function discoverMissingResultMediaRepairs(
         r.id AS result_id,
         candidate.id AS result_attempt_id,
         candidate.classification_state = 'accepted' AND r.current_result_attempt_id IS NULL AS unfinished_accepted,
+        candidate.classification_state = 'accepted' AND candidate.regime = 'rans'
+          AND r.current_result_attempt_id IS NULL AS initial_steady_recovery,
         COALESCE(candidate."solvedAt", candidate."createdAt") AS evidence_at,
         CASE
           WHEN producing_job.id IS NULL THEN true
@@ -685,6 +687,85 @@ export async function discoverMissingResultMediaRepairs(
                     AND verify_item.state = 'pending'
                     AND verify_item.last_outcome = 'media_repair_pending'
                 )
+              )
+            )
+            OR (
+              -- The first steady repair has no preceding failed video repair.
+              -- It is output recovery for an exact, stopped current precise cell.
+              classification.state = 'accepted' AND attempt.regime = 'rans'
+              AND attempt.evidence_payload->>'fidelity' = 'rans'
+              AND attempt.valid_for_polar AND attempt.converged
+              AND attempt.unsteady IS NOT TRUE AND attempt.stalled IS NOT TRUE
+              AND r.status = 'pending' AND r.current_result_attempt_id IS NULL AND r.sim_job_id IS NULL
+              AND attempt.airfoil_id = r.airfoil_id AND attempt.aoa_deg = r.aoa_deg
+              AND attempt.simulation_preset_revision_id = r.simulation_preset_revision_id
+              AND NOT EXISTS (SELECT FROM result_attempts newer WHERE newer.result_id = r.id
+                AND (newer."createdAt", newer.id) > (attempt."createdAt", attempt.id))
+              AND NOT EXISTS (SELECT FROM result_review_verdicts review WHERE review.result_id = r.id
+                AND review."revokedAt" IS NULL AND review.verdict IN ('exclude', 'defer'))
+              AND ${exactValidSolverManifestSql(sql`r.id`, sql`attempt.id`)}
+              AND EXISTS (
+                SELECT FROM progressive_cfd_evidence evidence
+                JOIN progressive_cfd_attempts original ON original.token = evidence.attempt_token
+                  AND original.sim_job_id = attempt.sim_job_id AND original.outcome = 'failed'
+                  AND original.finished_at IS NOT NULL
+                JOIN progressive_cfd_units unit ON unit.id = original.unit_id
+                JOIN progressive_work work ON work.id = unit.work_id
+                JOIN progressive_generations generation ON generation.id = work.generation_id
+                JOIN calculation_epochs epoch ON epoch.id = generation.epoch_id AND epoch.current
+                JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
+                  AND campaign.current_plan_revision_id = generation.plan_revision_id
+                JOIN progressive_generation_targets scope ON scope.generation_id = generation.id AND scope.target_id = work.target_id
+                JOIN polar_analysis_targets target ON target.id = work.target_id AND target.airfoil_id = attempt.airfoil_id
+                JOIN progressive_cfd_execution_recipes recipe ON recipe.id = original.execution_recipe_id
+                  AND recipe.source_revision_id = scope.revision_id
+                  AND recipe.execution_revision_id = attempt.simulation_preset_revision_id AND recipe.recipe = unit.recipe
+                JOIN sim_jobs producer ON producer.id = original.sim_job_id AND producer.engine_job_id = attempt.engine_job_id
+                  AND producer.campaign_id = campaign.id AND producer.airfoil_id = attempt.airfoil_id
+                  AND producer.simulation_preset_revision_id = recipe.execution_revision_id
+                JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = producer.id
+                  AND stopped.engine_job_id = producer.engine_job_id AND stopped.epoch_id = epoch.id
+                JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id = producer.id
+                JOIN registered_remote_solvers sender ON sender.id = dispatch.solver_id AND sender.revoked_at IS NULL
+                JOIN sync_sweep_promises promise ON promise.id = dispatch.promise_id
+                  AND promise.registered_solver_id = sender.id AND promise.status <> 'active'
+                JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id = producer.id
+                  AND receipt.result_attempt_id = attempt.id AND NOT receipt.storage_only
+                JOIN solver_evidence_archives archive ON archive.result_id = r.id
+                  AND archive.result_attempt_id = attempt.id AND archive.state = 'current'
+                JOIN solver_evidence_blobs blob ON blob.id = archive.blob_id AND blob."verifiedAt" IS NOT NULL
+                JOIN solver_evidence_artifacts manifest ON manifest.result_id = r.id
+                  AND manifest.result_attempt_id = attempt.id AND manifest.kind = 'manifest'
+                JOIN solver_evidence_artifact_members member ON member.archive_id = archive.id
+                  AND member.artifact_id = manifest.id AND member.member_path = 'evidence_manifest.json'
+                WHERE evidence.result_attempt_id = attempt.id AND work.stage = 3
+                  AND work.state IN ('pending', 'gap') AND ${effectiveProgressiveStageSql()} = 3
+                  AND generation.status = 'active' AND NOT generation.benchmark_only
+                  AND campaign.status IN ('active', 'attention', 'paused')
+                  AND unit.aoa_deg = attempt.aoa_deg AND attempt.aoa_deg = ANY(scope.angles)
+                  AND (unit.state = 'gap' OR ${unclaimedPreciseCompletionRetrySql("original")})
+                  AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
+                  AND producer.status IN ('done', 'failed', 'cancelled') AND producer."ingestedAt" IS NOT NULL
+                  AND (producer.ingest_lease_expires_at <= clock_timestamp()
+                    OR (producer.ingest_lease_token IS NULL AND producer.ingest_lease_expires_at IS NULL))
+                  AND producer.request_payload->'progressive' = dispatch.envelope->'scope'
+                  AND producer.request_payload->'engineRequest' = dispatch.envelope->'request'
+                  AND producer.request_payload#>>'{engineRequest,solver,flow_solver_family}' = recipe.recipe#>>'{selection,solver}'
+                  AND coalesce(producer.request_payload#>'{engineRequest,solver,force_transient}', 'false'::jsonb) = 'false'::jsonb
+                  AND NOT EXISTS (SELECT FROM progressive_cfd_attempts newer WHERE newer.unit_id = unit.id
+                    AND (newer.started_at, newer.token) > (original.started_at, original.token))
+                  AND NOT EXISTS (SELECT FROM progressive_cfd_units owned JOIN progressive_work owned_work ON owned_work.id = owned.work_id
+                    WHERE owned_work.target_id = work.target_id AND owned.aoa_deg = unit.aoa_deg
+                      AND (owned.lease_token IS NOT NULL OR owned.lease_owner IS NOT NULL OR owned.lease_until IS NOT NULL
+                        OR EXISTS (SELECT FROM progressive_cfd_attempts live WHERE live.unit_id = owned.id AND live.outcome = 'running')))
+                  AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = unit.id)
+                  AND NOT EXISTS (SELECT FROM sync_sweep_promise_points point JOIN sync_sweep_promises promised ON promised.id = point.promise_id
+                    WHERE point.airfoil_id = r.airfoil_id AND point.simulation_preset_revision_id = r.simulation_preset_revision_id
+                      AND point.aoa_deg = r.aoa_deg AND point.status = 'active' AND promised.status = 'active'
+                      AND promised."expiresAt" > clock_timestamp())
+                  AND NOT EXISTS (SELECT FROM sim_precalc_obligations obligation WHERE obligation.airfoil_id = r.airfoil_id
+                    AND obligation.revision_id = r.simulation_preset_revision_id AND obligation.aoa_deg = r.aoa_deg
+                    AND obligation.state IN ('pending', 'running', 'blocked'))
               )
             )
             OR (
@@ -921,12 +1002,19 @@ export async function discoverMissingResultMediaRepairs(
           AND current_repair.claim_token IS NULL AND current_repair.claim_expires_at IS NULL
         FOR UPDATE OF current_cell, current_repair SKIP LOCKED
       ) locked_repair ON true
+      LEFT JOIN LATERAL (
+        SELECT current_cell.id FROM results current_cell
+        WHERE repair_source.initial_steady_recovery AND existing.id IS NULL
+          AND current_cell.id = repair_source.result_id AND current_cell.status = 'pending'
+          AND current_cell.current_result_attempt_id IS NULL AND current_cell.sim_job_id IS NULL
+        FOR UPDATE OF current_cell SKIP LOCKED
+      ) locked_initial ON true
       WHERE (existing.id IS NULL
          OR existing.result_attempt_id IS DISTINCT FROM repair_source.result_attempt_id
          OR existing.evidence_signature IS DISTINCT FROM repair_source.evidence_signature
          OR existing.state = 'done'
          OR (existing.background_owner = false AND repair_source.background_owner))
-        AND (repair_source.unfinished_accepted IS NOT TRUE OR locked_repair.id IS NOT NULL)
+        AND (repair_source.unfinished_accepted IS NOT TRUE OR locked_repair.id IS NOT NULL OR locked_initial.id IS NOT NULL)
       ORDER BY repair_source.evidence_at, repair_source.result_id
       LIMIT ${limit}
     )

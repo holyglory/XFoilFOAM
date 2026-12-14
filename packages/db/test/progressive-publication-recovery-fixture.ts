@@ -45,6 +45,7 @@ export async function withRepairedPreciseMediaFixture(
   options: {
     recoveryReason?: "needs_urans" | "hard_solver";
     completionRetry?: boolean;
+    steady?: boolean;
     campaign?: { id: string; planRevisionId: string };
   } = {},
 ) {
@@ -71,6 +72,31 @@ export async function withRepairedPreciseMediaFixture(
       }
       await connection.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,stage,status)
         VALUES (${generationId}::uuid,${epoch.id}::uuid,${campaignId}::uuid,${planRevisionId}::uuid,${generationId},${"a".repeat(64)},3,'active')`);
+      // Build a distinct immutable execution revision for the signed steady
+      // fixture. The original source revision and unrelated URANS fixtures stay
+      // unchanged; all of this fixture's rows roll back together below.
+      if (options.steady) {
+        const sourceRevisions = await connection.execute(sql`SELECT DISTINCT simulation_preset_revision_id AS id
+          FROM result_attempts WHERE id IN (${sql.join(resultAttemptIds.map(id => sql`${id}::uuid`), sql`, `)})`);
+        for (const source of sourceRevisions) {
+          const [original] = await connection.execute(sql`SELECT snapshot FROM simulation_preset_revisions WHERE id=${source.id}::uuid`);
+          const snapshot = structuredClone(original.snapshot) as SimulationSetupSnapshot;
+          snapshot.solver.flowSolverFamily = "simpleFoam";
+          const [revision] = await connection.execute(sql`INSERT INTO simulation_preset_revisions
+            (preset_id,revision_number,signature_hash,reynolds,mach,reference_length_m,snapshot,solver_implementation_id)
+            SELECT preset_id,(SELECT max(revision_number)+1 FROM simulation_preset_revisions WHERE preset_id=source.preset_id),
+              ${analysisContentHash(snapshot)},reynolds,mach,reference_length_m,${JSON.stringify(snapshot)}::jsonb,solver_implementation_id
+            FROM simulation_preset_revisions source WHERE id=${source.id}::uuid RETURNING id`);
+          await connection.execute(sql`UPDATE results SET simulation_preset_revision_id=${revision.id}::uuid
+            WHERE id IN (SELECT result_id FROM result_attempts WHERE id IN (${sql.join(resultAttemptIds.map(id => sql`${id}::uuid`), sql`, `)})
+              AND simulation_preset_revision_id=${source.id}::uuid)`);
+          await connection.execute(sql`UPDATE sim_jobs SET simulation_preset_revision_id=${revision.id}::uuid
+            WHERE id IN (SELECT sim_job_id FROM result_attempts WHERE id IN (${sql.join(resultAttemptIds.map(id => sql`${id}::uuid`), sql`, `)})
+              AND simulation_preset_revision_id=${source.id}::uuid)`);
+          await connection.execute(sql`UPDATE result_attempts SET simulation_preset_revision_id=${revision.id}::uuid
+            WHERE id IN (${sql.join(resultAttemptIds.map(id => sql`${id}::uuid`), sql`, `)}) AND simulation_preset_revision_id=${source.id}::uuid`);
+        }
+      }
       const rawRows =
         await connection.execute(sql`SELECT * FROM result_attempts
         WHERE id IN (${sql.join(
@@ -92,7 +118,7 @@ export async function withRepairedPreciseMediaFixture(
         resultAttemptId: string;
         workId: string;
       }> = [];
-      const recipe: Record<string, unknown> = options.recoveryReason || options.completionRetry ? {
+      const recipe: Record<string, unknown> = options.recoveryReason || options.completionRetry || options.steady ? {
         selection: { solver: "simpleFoam", reason: "low_mach_with_sonic_margin" },
       } : {
         selection: { solver: "pimpleFoam", regime: "urans" },
@@ -221,7 +247,7 @@ export async function withRepairedPreciseMediaFixture(
         };
         await connection.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
           VALUES (${jobId}::uuid,${jobId},${epoch.id}::uuid,${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},clock_timestamp())`);
-        if (options.completionRetry) {
+        if (options.completionRetry || options.steady) {
           const owned = rawRows.filter(raw => raw.sim_job_id === jobId);
           const [physical] = await connection.execute(sql`SELECT physical FROM polar_analysis_targets WHERE id=${job.targetId}`);
           const target = physical.physical as { geometry: number[][]; speed: number; chord: number };
@@ -230,11 +256,13 @@ export async function withRepairedPreciseMediaFixture(
           const snapshot = revision.snapshot as SimulationSetupSnapshot;
           const speed = snapshot.flowState!.speedMps;
           const chord = snapshot.referenceGeometry!.referenceLengthM;
-          const solverId = randomUUID(), promiseId = randomUUID();
+          const solverId = randomUUID(), promiseId = randomUUID(), sourceInstanceId = randomUUID();
           const engineRequest: PolarRequest = {
             execution_id: jobId, airfoil: { name: "historical actual FULL URANS", points: target.geometry as [number, number][] },
             chord_lengths: [chord], speeds: [speed], aoa: { angles: owned.map(raw => Number(raw.aoa_deg)) },
-            solver: { warm_start: true, flow_solver_family: "pimpleFoam", force_transient: true, urans_fidelity: "full" },
+            solver: options.steady
+              ? { warm_start: true, flow_solver_family: "simpleFoam", force_transient: false }
+              : { warm_start: true, flow_solver_family: "pimpleFoam", force_transient: true, urans_fidelity: "full" },
             resources: { case_concurrency: 1, case_solver_budget_seconds: 32400 },
             expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "media-recovery-fixture",
             expected_mesh_recovery_version: 0, expected_solver_budget_version: 2,
@@ -244,22 +272,31 @@ export async function withRepairedPreciseMediaFixture(
             return { unitId: unit.id, token: unit.token, alpha: Number(raw.aoa_deg), activeBudgetSeconds: 32400 };
           }) };
           const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: engineRequest, scope: metadata });
-          await connection.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises)
-            VALUES(${solverId}::uuid,${randomUUID()},'original native media source',1,1,1)`);
+          await connection.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash)
+            VALUES(${solverId}::uuid,${sourceInstanceId},'original native media source',1,1,1,${analysisContentHash(sourceInstanceId)})`);
           await connection.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
-            aoa_count,"expiresAt",status) VALUES(${promiseId}::uuid,${solverId}::uuid,${owned[0].airfoil_id}::uuid,
-            ${owned[0].simulation_preset_revision_id}::uuid,${owned.length},clock_timestamp(),'fulfilled')`);
+            aoa_count,"expiresAt",status,source_instance_id,request_payload) VALUES(${promiseId}::uuid,${solverId}::uuid,${owned[0].airfoil_id}::uuid,
+            ${owned[0].simulation_preset_revision_id}::uuid,${owned.length},clock_timestamp(),'fulfilled',${sourceInstanceId},
+            ${JSON.stringify({ solverId })}::jsonb)`);
           await connection.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
             VALUES(${jobId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
           await connection.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify({ progressive: metadata, engineRequest,
             remoteProgressiveExecution: envelope })}::jsonb WHERE id=${jobId}::uuid`);
           const runtime = { ...OPENCFD_2606_ENGINE, build_id: "media-recovery-fixture", application_source_sha256: "a".repeat(64) };
+          const manifests = options.steady ? await connection.execute(sql`SELECT result_attempt_id,sha256,byte_size
+            FROM solver_evidence_artifacts WHERE result_attempt_id IN (${sql.join(owned.map(raw => sql`${raw.id}::uuid`), sql`, `)})
+              AND kind='manifest'`) : [];
           const result: JobResult = { job_id: jobId, state: "completed", engine: runtime, polars: [{ chord, speed, reynolds: snapshot.derived!.reynolds!,
             mach: snapshot.derived!.mach!, points: owned.map(raw => ({
               aoa_deg: Number(raw.aoa_deg), case_slug: String(raw.engine_case_slug), cl: Number(raw.cl), cd: Number(raw.cd), cm: Number(raw.cm),
-              cl_cd: Number(raw.cl_cd), cl_std: Number(raw.cl_std), cd_std: Number(raw.cd_std), cm_std: Number(raw.cm_std),
-              stalled: true, unsteady: true, converged: true, first_order_fallback: false, strouhal: Number(raw.strouhal),
-              method_key: String(raw.method_key), fidelity: "urans_full", images: {}, engine: runtime, solver_active_seconds: 25200,
+              cl_cd: Number(raw.cl_cd), cl_std: options.steady ? null : Number(raw.cl_std),
+              cd_std: options.steady ? null : Number(raw.cd_std), cm_std: options.steady ? null : Number(raw.cm_std),
+              stalled: !options.steady, unsteady: !options.steady, converged: true, first_order_fallback: false,
+              strouhal: options.steady ? null : Number(raw.strouhal),
+              method_key: String(raw.method_key), fidelity: options.steady ? "rans" : "urans_full", images: {}, engine: runtime, solver_active_seconds: 25200,
+              ...(options.steady ? { evidence_artifacts: [{ kind: "manifest", path: "evidence/evidence_manifest.json", mime_type: "application/json",
+                sha256: String(manifests.find(m => m.result_attempt_id === raw.id)!.sha256),
+                byte_size: Number(manifests.find(m => m.result_attempt_id === raw.id)!.byte_size) }] } : {}),
               ...raw.evidence_payload as object,
             })) }] };
           const report = { version: 1 as const, solverId, promiseId, executionId: jobId, assignmentSignature: envelope.contentSignature,
@@ -283,6 +320,39 @@ export async function withRepairedPreciseMediaFixture(
               VALUES(${jobId}::uuid,1,${source.contentSignature},${raw.id}::uuid,${delivery.remoteResultId}::uuid,
                 ${delivery.remoteResultAttemptId}::uuid,false)`);
             await assertProgressiveRemoteEvidenceAttempt(connection, delivery);
+            if (options.steady) {
+              const pointId = randomUUID(), uploadId = randomUUID();
+              await connection.execute(sql`INSERT INTO sync_sweep_promise_points
+                (id,promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+                VALUES(${pointId}::uuid,${promiseId}::uuid,${raw.airfoil_id}::uuid,
+                  ${raw.simulation_preset_revision_id}::uuid,${raw.aoa_deg},'fulfilled')`);
+              await connection.execute(sql`INSERT INTO sync_brokered_evidence_uploads
+                (id,idempotency_key,promise_id,promise_point_id,solver_id,source_instance_id,remote_result_id,remote_result_attempt_id,
+                  aoa_deg,engine_job_id,engine_case_slug,bucket,object_key,generation,stored_sha256,stored_byte_size,
+                  tar_sha256,tar_byte_size,manifest_sha256,manifest_byte_size,zstd_level,bundled_file_count,crc32c,
+                  state,verified_at)
+                SELECT ${uploadId}::uuid,${randomUUID()}::uuid,${promiseId}::uuid,${pointId}::uuid,${solverId}::uuid,${sourceInstanceId},
+                  ${delivery.remoteResultId}::uuid,${delivery.remoteResultAttemptId}::uuid,${delivery.aoaDeg},${jobId},${delivery.engineCaseSlug},
+                  blob.bucket,blob.object_key,blob.generation,blob.sha256,blob.byte_size,blob.uncompressed_tar_sha256,blob.uncompressed_tar_byte_size,
+                  manifest.sha256,manifest.byte_size,10,
+                  (SELECT count(*)-1 FROM solver_evidence_artifact_members WHERE archive_id=archive.id),blob.crc32c,
+                  'verified',clock_timestamp()
+                FROM solver_evidence_archives archive JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id
+                JOIN solver_evidence_artifacts manifest ON manifest.result_attempt_id=archive.result_attempt_id AND manifest.kind='manifest'
+                WHERE archive.result_attempt_id=${raw.id}::uuid AND archive.state='current'`);
+              await connection.execute(sql`UPDATE solver_evidence_artifacts artifact
+                SET metadata=artifact.metadata||jsonb_build_object('remoteEvidenceUploadId',upload.id::text,
+                  'storageBackend','gcs','bucket',upload.bucket,'objectKey',upload.object_key,'generation',upload.generation,
+                  'crc32c',upload.crc32c,'tarSha256',upload.tar_sha256,'tarByteSize',upload.tar_byte_size,
+                  'manifestSha256',upload.manifest_sha256,'manifestByteSize',upload.manifest_byte_size)
+                FROM solver_evidence_archives archive,sync_brokered_evidence_uploads upload
+                WHERE archive.result_attempt_id=${raw.id}::uuid AND upload.id=${uploadId}::uuid
+                  AND archive.state='current' AND artifact.id=archive.source_artifact_id`);
+              await connection.execute(sql`UPDATE sync_brokered_evidence_uploads upload SET state='bound',bound_at=clock_timestamp(),
+                canonical_result_id=archive.result_id,canonical_result_attempt_id=archive.result_attempt_id,canonical_artifact_id=archive.source_artifact_id
+                FROM solver_evidence_archives archive WHERE upload.id=${uploadId}::uuid
+                  AND archive.result_attempt_id=${raw.id}::uuid AND archive.state='current'`);
+            }
           }
         }
       }

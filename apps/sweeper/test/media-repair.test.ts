@@ -84,7 +84,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createRequire } from "node:module";
+import { Readable } from "node:stream";
+import { Storage } from "@google-cloud/storage";
+import { withPreparedProgressiveRemoteRetention } from "@aerodb/db/progressive-remote-retention";
+import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
+import { readProgressiveReportArchiveText, verifyProgressiveReportArchive } from "@aerodb/db/progressive-report-archive";
+import { archiveProgressiveReportBatch } from "../src/progressive-report-archive-service";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { classifyRetainedProgressiveEvidence, type RetainedProgressiveClassificationCursor } from "../src/progressive-service";
 
 import {
   finalizeSatisfiedResultMediaRepairs,
@@ -92,6 +100,14 @@ import {
 } from "../src/media-repair";
 import { publishRepairedResultAttempt, repairDefaultMediaForStoredResult } from "../src/ingest";
 import { bindResultMediaObject } from "../src/media-object-store";
+
+// Keep the real public route and database reader on the same rollback
+// connection as each recovery journey. No result or attempt response is mocked.
+const publicConnection = vi.hoisted(() => ({ db: null as unknown }));
+vi.mock("../../api/src/db", async original => ({
+  ...await original<typeof import("../../api/src/db")>(),
+  get db() { return publicConnection.db; }, get syncDb() { return publicConnection.db; },
+}));
 
 const { db, sql } = createClient({ max: 4 });
 const PREFIX = `media-repair-${process.pid}-${Date.now().toString(36)}`;
@@ -176,11 +192,14 @@ async function createSolvedResult(
     airfoilId?: string;
     resultId?: string;
     aoa?: number;
+    cl?: number;
     unsteady?: boolean;
     fidelity?: "rans" | "urans_precalc" | "urans_full";
     regime?: "rans" | "urans";
     simJobId?: string;
     engineJobId?: string;
+    ransHoldCertificate?: unknown;
+    classify?: boolean;
   } = {},
 ): Promise<Fixture> {
   const airfoilId = opts.airfoilId ?? (await createAirfoil(label));
@@ -209,10 +228,10 @@ async function createSolvedResult(
       speed: 25,
       chord: 0.15,
       mach: 0.07,
-      cl: 0.81,
+      cl: opts.cl ?? 0.81,
       cd: 0.041,
       cm: -0.032,
-      clCd: 19.75,
+      clCd: opts.cl === undefined ? 19.75 : opts.cl / 0.041,
       clStd: unsteady ? 0.02 : null,
       cdStd: unsteady ? 0.002 : null,
       cmStd: unsteady ? 0.001 : null,
@@ -223,7 +242,7 @@ async function createSolvedResult(
       frameTrack: unsteady ? frameTrack : null,
       engineJobId,
       engineCaseSlug: caseSlug,
-      methodKey: "openfoam.urans",
+      methodKey: fidelity === "rans" ? "openfoam.rans" : "openfoam.urans",
       solverImplementationId,
       simJobId: opts.simJobId ?? null,
       solvedAt: new Date(),
@@ -248,16 +267,16 @@ async function createSolvedResult(
       simJobId: opts.simJobId ?? null,
       engineJobId,
       engineCaseSlug: caseSlug,
-      methodKey: "openfoam.urans",
+      methodKey: fidelity === "rans" ? "openfoam.rans" : "openfoam.urans",
       solverImplementationId,
       status: "done",
       source: "solved",
       regime,
       validForPolar: true,
-      cl: 0.81,
+      cl: opts.cl ?? 0.81,
       cd: 0.041,
       cm: -0.032,
-      clCd: 19.75,
+      clCd: opts.cl === undefined ? 19.75 : opts.cl / 0.041,
       clStd: unsteady ? 0.02 : null,
       cdStd: unsteady ? 0.002 : null,
       cmStd: unsteady ? 0.001 : null,
@@ -269,6 +288,7 @@ async function createSolvedResult(
         fidelity,
         frame_track: unsteady ? frameTrack : null,
         force_history: force,
+        ...("ransHoldCertificate" in opts ? { rans_hold_certificate: opts.ransHoldCertificate } : {}),
       },
       solvedAt: new Date(),
     })
@@ -280,7 +300,7 @@ async function createSolvedResult(
     simJobId: opts.simJobId ?? null,
     engineJobId,
     engineCaseSlug: caseSlug,
-    methodKey: "openfoam.urans",
+    methodKey: fidelity === "rans" ? "openfoam.rans" : "openfoam.urans",
     solverImplementationId,
     aoaDeg: aoa,
     kind: "manifest",
@@ -307,7 +327,7 @@ async function createSolvedResult(
   // Classify the exact attempt before deciding whether it can own the public
   // pointer. Missing transient media must remain rejected/unselected until the
   // exact-attempt repair finishes and reclassification accepts it.
-  await refreshPolarCacheForRevision(db, airfoilId, revisionId);
+  if (opts.classify !== false) await refreshPolarCacheForRevision(db, airfoilId, revisionId);
   const [classification] = await db
     .select({ state: resultClassifications.state })
     .from(resultClassifications)
@@ -702,6 +722,84 @@ function engineWith(
   } as unknown as EngineClient;
 }
 
+function steadyRecoveryHold(cl = 0.81) {
+  const channel = (mean: number) => ({ mean, min_value: mean, max_value: mean, peak_to_peak: 0, relative_spread: 0 });
+  return { reducer_version: "rans-hold-v1", sample_count: 200, required_sample_count: 200,
+    start_iteration: 801, end_iteration: 1000, relative_tolerance: 0.002, absolute_floor: 1e-3,
+    certified: true, cl: channel(cl), cd: channel(0.041), cm: channel(-0.032) };
+}
+
+async function withUnclassifiedSteadyRecovery(
+  label: string,
+  verify: (connection: DB, context: {
+    fixtures: Fixture[]; jobId: string; revisionId: string;
+    scope: Parameters<Parameters<typeof withRepairedPreciseMediaFixture>[2]>[1];
+  }) => Promise<void>,
+  holds: unknown[] = [steadyRecoveryHold()],
+  startAoa = 1,
+) {
+  const airfoilId = await createAirfoil(`steady-${label}`);
+  const jobId = randomUUID();
+  await db.insert(simJobs).values({ id: jobId, airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+    referenceChordM: 0.15, status: "done", engineJobId: jobId, ingestedAt: new Date() });
+  const fixtures: Fixture[] = [];
+  for (const [ordinal, hold] of holds.entries()) {
+    const fixture = await createSolvedResult(`steady-${label}-${ordinal}`, { airfoilId, aoa: ordinal + startAoa,
+      cl: 0.81 + ordinal * 0.12, fidelity: "rans", unsteady: false, regime: "rans",
+      simJobId: jobId, engineJobId: jobId, ransHoldCertificate: hold, classify: false });
+    await createImportedManifestArchive(fixture);
+    await db.update(results).set({ status: "pending", source: "queued", simJobId: null,
+      engineJobId: null, engineCaseSlug: null, currentResultAttemptId: null, chord: null, speed: null })
+      .where(eq(results.id, fixture.resultId));
+    fixtures.push(fixture);
+  }
+  await withRepairedPreciseMediaFixture(db, fixtures.map(f => f.resultAttemptId), async (connection, scope) => {
+    const [raw] = await connection.select({ revisionId: resultAttempts.simulationPresetRevisionId })
+      .from(resultAttempts).where(eq(resultAttempts.id, fixtures[0].resultAttemptId));
+    await verify(connection, { fixtures, jobId, revisionId: raw.revisionId!, scope });
+  }, { steady: true });
+}
+
+async function steadyRecoveryPublicApi(connection: DB) {
+  publicConnection.db = connection;
+  // Resolve Fastify from its owning API workspace; sweeper has no direct
+  // Fastify dependency and the captured workspace preserves that boundary.
+  const requireApi = createRequire(resolve(here, "../../api/package.json"));
+  const app: Awaited<ReturnType<typeof import("../../api/src/server").buildServer>> = requireApi("fastify")({ logger: false });
+  const { registerRoutes } = await import("../../api/src/routes");
+  await registerRoutes(app);
+  await app.ready();
+  return app;
+}
+
+async function steadyRecoverySnapshot(connection: DB, jobId: string, generationId: string) {
+  const histories = await connection.execute(querySql`SELECT to_jsonb(attempt) AS attempt FROM progressive_cfd_attempts attempt
+    WHERE attempt.sim_job_id=${jobId}::uuid ORDER BY attempt.token`);
+  const budget = await connection.execute(querySql`SELECT unit.id,unit.attempts,unit.active_seconds,unit.active_budget_seconds,unit.recipe
+    FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+    WHERE work.generation_id=${generationId}::uuid ORDER BY unit.id`);
+  const source = await connection.execute(querySql`SELECT to_jsonb(job) AS job,to_jsonb(dispatch) AS dispatch
+    FROM sim_jobs job JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=job.id WHERE job.id=${jobId}::uuid`);
+  const raw = await connection.select().from(resultAttempts).where(eq(resultAttempts.simJobId, jobId)).orderBy(resultAttempts.id);
+  const archives = await connection.execute(querySql`SELECT to_jsonb(archive) AS archive,to_jsonb(blob) AS blob
+    FROM solver_evidence_archives archive JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id
+    JOIN result_attempts raw ON raw.id=archive.result_attempt_id WHERE raw.sim_job_id=${jobId}::uuid ORDER BY archive.id`);
+  const artifacts = await connection.execute(querySql`SELECT to_jsonb(artifact) AS artifact FROM solver_evidence_artifacts artifact
+    JOIN result_attempts raw ON raw.id=artifact.result_attempt_id WHERE raw.sim_job_id=${jobId}::uuid ORDER BY artifact.id`);
+  const uploads = await connection.execute(querySql`SELECT to_jsonb(upload) AS upload FROM sync_brokered_evidence_uploads upload
+    WHERE upload.engine_job_id=${jobId} ORDER BY upload.id`);
+  const originalText = await connection.execute(querySql`SELECT id,evidence_payload::text AS original FROM result_attempts
+    WHERE sim_job_id=${jobId}::uuid ORDER BY id`);
+  return { histories, budget, source, raw, archives, artifacts, uploads, originalText };
+}
+
+async function obsoleteSteadyRecoveryPlan(connection: DB, campaignId: string) {
+  const [plan] = await connection.execute(querySql`INSERT INTO sim_campaign_plan_revisions(campaign_id,revision_number,kind,plan,summary)
+    SELECT ${campaignId}::uuid,max(revision_number)+1,'edit','{}','{}' FROM sim_campaign_plan_revisions
+    WHERE campaign_id=${campaignId}::uuid RETURNING id`);
+  await connection.execute(querySql`UPDATE sim_campaigns SET current_plan_revision_id=${plan.id}::uuid WHERE id=${campaignId}::uuid`);
+}
+
 beforeAll(async () => {
   const [medium] = await db
     .insert(mediums)
@@ -907,6 +1005,335 @@ afterAll(async () => {
 });
 
 describe("durable result media repair", () => {
+  it("recovers unclassified ingested precise steady evidence through first archive media repair and regular stable-ID public reads", async () => {
+    await withUnclassifiedSteadyRecovery("public-journey", async (connection, { fixtures, jobId, revisionId, scope }) => {
+      const before = await steadyRecoverySnapshot(connection, jobId, scope.generationId);
+      const app = await steadyRecoveryPublicApi(connection);
+      const [airfoil] = await connection.select({ slug: airfoils.slug }).from(airfoils).where(eq(airfoils.id, fixtures[0].airfoilId));
+      const read = (fixture: Fixture) => app.inject({ method: "GET", url: `/api/airfoils/${airfoil.slug}/sim?resultId=${fixture.resultId}` });
+      const ids = fixtures.map(f => f.resultAttemptId);
+      try {
+        expect(await connection.select().from(resultClassifications).where(inArray(resultClassifications.resultAttemptId, ids))).toHaveLength(0);
+        expect(await connection.select().from(resultMediaRepairs).where(inArray(resultMediaRepairs.resultAttemptId, ids))).toHaveLength(0);
+        expect(await connection.select().from(resultMedia).where(inArray(resultMedia.resultAttemptId, ids))).toHaveLength(0);
+        for (const fixture of fixtures) expect((await read(fixture)).statusCode).toBe(404);
+        expect(await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId], limit: 1 })).toBe(3);
+        const classified = await connection.select().from(resultClassifications)
+          .where(inArray(resultClassifications.resultAttemptId, ids)).orderBy(resultClassifications.aoaDeg);
+        expect(classified.map(row => row.state)).toEqual(["accepted", "accepted", "needs_urans"]);
+        expect(classified[2].reasons).toContain("missing-rans-hold-certificate");
+        expect(await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId] })).toBe(0);
+        const cursor: ResultMediaRepairDiscoveryCursor = {};
+        let discovered = 0;
+        for (let page = 0; page < fixtures.length; page++)
+          discovered += await discoverMissingResultMediaRepairs(connection, { airfoilId: fixtures[0].airfoilId, limit: 1, cursor });
+        expect(discovered).toBe(2);
+        expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, fixtures[2].resultId))).toHaveLength(0);
+        const engine = engineWith();
+        const extents = vi.spyOn(engine, "computeFieldExtents");
+        const render = vi.spyOn(engine, "renderDefaultMedia");
+        for (const fixture of fixtures.slice(0, 2)) {
+          const tick = await resultMediaRepairTick(connection, engine, { resultId: fixture.resultId });
+          expect(tick).toMatchObject({ claimed: true, finalized: 1 });
+          expect(tick.repairedMedia).toBeGreaterThan(0);
+          const [archive] = await connection.select({ blob: solverEvidenceBlobs }).from(solverEvidenceArchives)
+            .innerJoin(solverEvidenceBlobs, eq(solverEvidenceBlobs.id, solverEvidenceArchives.blobId))
+            .where(eq(solverEvidenceArchives.resultAttemptId, fixture.resultAttemptId));
+          const extentRequest = extents.mock.calls.find(([id, request]) => id === jobId && request.case_slug === fixture.caseSlug)?.[1];
+          expect(extentRequest).toMatchObject({ source_mode: "archive",
+            remote: { bucket: archive.blob.bucket, objectKey: archive.blob.objectKey, generation: archive.blob.generation,
+              storedSha256: archive.blob.sha256, storedSize: archive.blob.byteSize, tarSha256: archive.blob.uncompressedTarSha256,
+              tarSize: archive.blob.uncompressedTarByteSize, crc32c: archive.blob.crc32c } });
+          expect(render.mock.calls.find(([id, request]) => id === jobId && request.case_slug === fixture.caseSlug)?.[1])
+            .toMatchObject({ unsteady: false, remote: { generation: archive.blob.generation, storedSha256: archive.blob.sha256 } });
+          const [cell] = await connection.select().from(results).where(eq(results.id, fixture.resultId));
+          expect(cell).toMatchObject({ status: "done", source: "solved", currentResultAttemptId: fixture.resultAttemptId,
+            simJobId: jobId, simulationPresetRevisionId: revisionId, regime: "rans", fidelity: "rans" });
+          const media = await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId, fixture.resultAttemptId));
+          expect(media.length).toBeGreaterThan(0);
+          expect(media.every(row => row.kind === "image" && row.role === "instantaneous" && row.evidenceSha256 === fixture.manifestSha)).toBe(true);
+          for (const row of media) {
+            const bytes = readFileSync(resolve(MEDIA_ROOT, row.storageKey));
+            expect(bytes.byteLength).toBe(row.byteSize);
+            expect(createHash("sha256").update(bytes).digest("hex")).toBe(row.sha256);
+          }
+          const response = await read(fixture);
+          expect(response.statusCode, response.body).toBe(200);
+          expect(response.json()).toMatchObject({ resultId: fixture.resultId, status: "solved", fidelity: "rans" });
+          expect(response.json().availableFields).toContain("pressure");
+          const [manifest] = await connection.select({ id: solverEvidenceArtifacts.id }).from(solverEvidenceArtifacts)
+            .where(and(eq(solverEvidenceArtifacts.resultAttemptId, fixture.resultAttemptId), eq(solverEvidenceArtifacts.kind, "manifest")));
+          expect(response.json().evidenceArtifacts.some((artifact: { id: string }) => artifact.id === manifest.id)).toBe(true);
+          expect(await finalizeSatisfiedResultMediaRepairs(connection, { resultId: fixture.resultId })).toMatchObject({ finalized: 0 });
+          expect((await resultMediaRepairTick(connection, engine, { resultId: fixture.resultId })).claimed).toBe(false);
+        }
+        const renderCount = render.mock.calls.length;
+        for (const fixture of fixtures.slice(0, 2)) expect((await read(fixture)).statusCode).toBe(200);
+        expect(render).toHaveBeenCalledTimes(renderCount);
+        expect((await read(fixtures[2])).statusCode).toBe(404);
+        expect(await steadyRecoverySnapshot(connection, jobId, scope.generationId)).toEqual(before);
+        const units = await connection.execute(querySql`SELECT unit.state FROM progressive_cfd_units unit
+          JOIN progressive_work work ON work.id=unit.work_id WHERE work.generation_id=${scope.generationId}::uuid ORDER BY unit.aoa_deg`);
+        expect(units.map(row => row.state)).toEqual(["complete", "complete", "gap"]);
+        expect(await connection.execute(querySql`SELECT source_result_attempt_id FROM progressive_cfd_evidence_reuses
+          WHERE successor_unit_id IN (${querySql.join(scope.units.map(unit => querySql`${unit.id}::uuid`), querySql`, `)})`)).toHaveLength(2);
+        for (const table of ["progressive_cfd_budget_extensions", "progressive_cfd_recovery_plans", "progressive_publication_recoveries"])
+          expect(await connection.execute(querySql`SELECT id FROM ${querySql.identifier(table)}
+            WHERE unit_id IN (${querySql.join(scope.units.map(unit => querySql`${unit.id}::uuid`), querySql`, `)})`)).toHaveLength(0);
+      } finally { await app.close(); }
+    }, [steadyRecoveryHold(), steadyRecoveryHold(0.93), null]);
+  });
+
+  it("retries precise steady publication after real review-lock contention without rerendering or changing solver allowances", async () => {
+    await withUnclassifiedSteadyRecovery("review-lock", async (connection, { fixtures: [fixture], jobId, scope }) => {
+      await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId] });
+      const before = await steadyRecoverySnapshot(connection, jobId, scope.generationId);
+      let markLocked!: () => void, release!: () => void;
+      const locked = new Promise<void>(resolve => { markLocked = resolve; });
+      const released = new Promise<void>(resolve => { release = resolve; });
+      const blocker = db.transaction(async other => {
+        await other.execute(querySql`SELECT pg_advisory_xact_lock(hashtextextended(${`result-review-verdict:${fixture.resultId}`},0))`);
+        markLocked();
+        await released;
+      });
+      const engine = engineWith();
+      const render = vi.spyOn(engine, "renderDefaultMedia");
+      try {
+        await Promise.race([locked, blocker]);
+        const tick = await resultMediaRepairTick(connection, engine, { resultId: fixture.resultId });
+        expect(tick).toMatchObject({ claimed: true, finalized: 0 });
+        expect(tick.repairedMedia).toBeGreaterThan(0);
+        expect((await connection.select().from(results).where(eq(results.id, fixture.resultId)))[0].currentResultAttemptId).toBeNull();
+        expect(await connection.execute(querySql`SELECT successor_unit_id FROM progressive_cfd_evidence_reuses
+          WHERE successor_unit_id=${scope.units[0].id}::uuid`)).toHaveLength(0);
+      } finally { release(); await blocker; }
+      const renders = render.mock.calls.length;
+      expect((await resultMediaRepairTick(connection, engine, { resultId: fixture.resultId }))).toMatchObject({ claimed: false, finalized: 1 });
+      expect(render).toHaveBeenCalledTimes(renders);
+      expect(await steadyRecoverySnapshot(connection, jobId, scope.generationId)).toEqual(before);
+      expect(await finalizeSatisfiedResultMediaRepairs(connection, { resultId: fixture.resultId })).toMatchObject({ finalized: 0 });
+    });
+  });
+
+  it.each(["prepared", "missing-reader", "corrupt-bytes"] as const)(
+    "requires authenticated archived signed steady sources prepared before publication (%s)", async scenario => {
+      await withUnclassifiedSteadyRecovery(`cold-${scenario}`, async (connection, { fixtures: [fixture], jobId, scope }) => {
+        await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId] });
+        expect(await discoverMissingResultMediaRepairs(connection, { resultId: fixture.resultId })).toBe(1);
+        const claim = await claimNextResultMediaRepair(connection, { resultId: fixture.resultId });
+        await repairDefaultMediaForStoredResult({ db: connection, engine: engineWith(), resultId: fixture.resultId,
+          resultAttemptId: fixture.resultAttemptId, heartbeat: async () => undefined, repairFence: {
+            repairId: claim!.id, resultAttemptId: fixture.resultAttemptId, claimToken: claim!.claimToken!, evidenceSignature: claim!.evidenceSignature } });
+        expect(await completeSatisfiedResultMediaRepair(connection, claim!.id, fixture.resultAttemptId, claim!.evidenceSignature)).toBe(true);
+        const objects = new Map<string, Buffer>();
+        const generation = String(BigInt(`0x${randomUUID().replaceAll("-", "").slice(0, 12)}`) + 1n);
+        const put: Parameters<typeof archiveProgressiveReportBatch>[3] = async (path, local, source, executionId) => {
+          const bytes = readFileSync(path);
+          const crc = new Storage({ projectId: "steady-recovery-fixture" }).crc32cGenerator();
+          crc.update(bytes);
+          const identity = { bucket: "steady-recovery-fixture", objectKey: `${source}/${executionId}/${local.sha256}.jsonl.gz`,
+            generation, mimeType: "application/gzip" as const, compression: "gzip" as const, archiveFormat: "jsonl" as const,
+            storedSha256: local.sha256, storedByteSize: local.byteSize, crc32c: crc.toString(), verifiedAt: new Date() };
+          expect(createHash("sha256").update(bytes).digest("hex")).toBe(local.sha256);
+          await verifyProgressiveReportArchive(Readable.from([bytes]), identity);
+          objects.set(identity.objectKey, bytes);
+          return identity;
+        };
+        expect(await archiveProgressiveReportBatch(connection, "remote", jobId, put)).toBe(1);
+        let publishing = false, reads = 0;
+        installProgressiveReportArchiveReader(scenario === "missing-reader" ? null : { async read(identity) {
+          expect(publishing, "Archived bytes must be read before publication locks").toBe(false);
+          expect(identity.generation).toBe(generation);
+          reads++;
+          const bytes = objects.get(identity.objectKey)!;
+          return readProgressiveReportArchiveText(Readable.from([scenario === "corrupt-bytes" ? bytes.subarray(0, bytes.length - 1) : bytes]), identity);
+        } });
+        const before = await steadyRecoverySnapshot(connection, jobId, scope.generationId);
+        const reportBefore = await connection.execute(querySql`SELECT to_jsonb(report) AS report FROM progressive_remote_reports report WHERE sim_job_id=${jobId}::uuid`);
+        const publish = () => withPreparedProgressiveRemoteRetention(connection, jobId, {
+          async read() { throw new Error("This fixture's attempt is inline; only its signed report is cold"); },
+        }, async () => {
+          const preparedReads = reads;
+          publishing = true;
+          try {
+            const outcome = await publishRepairedResultAttempt({ db: connection, repairId: claim!.id, resultId: fixture.resultId,
+              resultAttemptId: fixture.resultAttemptId, evidenceSignature: claim!.evidenceSignature });
+            expect(reads).toBe(preparedReads);
+            return outcome;
+          } finally { publishing = false; }
+        }, [fixture.resultAttemptId]);
+        try {
+          if (scenario === "prepared") {
+            expect(await publish()).toBe("published");
+            expect(reads).toBeGreaterThan(0);
+            expect((await connection.select().from(results).where(eq(results.id, fixture.resultId)))[0].currentResultAttemptId).toBe(fixture.resultAttemptId);
+          } else {
+            await expect(publish()).rejects.toThrow();
+            expect((await connection.select().from(results).where(eq(results.id, fixture.resultId)))[0].currentResultAttemptId).toBeNull();
+            expect(await connection.execute(querySql`SELECT successor_unit_id FROM progressive_cfd_evidence_reuses
+              WHERE successor_unit_id=${scope.units[0].id}::uuid`)).toHaveLength(0);
+          }
+          expect(await steadyRecoverySnapshot(connection, jobId, scope.generationId)).toEqual(before);
+          expect(await connection.execute(querySql`SELECT to_jsonb(report) AS report FROM progressive_remote_reports report WHERE sim_job_id=${jobId}::uuid`)).toEqual(reportBefore);
+        } finally { installProgressiveReportArchiveReader(null); }
+      });
+    });
+
+  it.each(["missing", "malformed", "coefficient-mismatch", "legacy-absent"] as const)(
+    "keeps unproved steady precise evidence distinct and grants no URANS allowance (%s)", async scenario => {
+      const hold = scenario === "legacy-absent" ? undefined : scenario === "missing" ? null
+        : scenario === "malformed" ? { ...steadyRecoveryHold(), certified: false }
+        : { ...steadyRecoveryHold(), cl: { ...steadyRecoveryHold().cl, mean: 0.82, min_value: 0.82, max_value: 0.82 } };
+      await withUnclassifiedSteadyRecovery(`hold-${scenario}`, async (connection, { fixtures: [fixture], jobId, scope }) => {
+        const before = await steadyRecoverySnapshot(connection, jobId, scope.generationId);
+        await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId] });
+        const [verdict] = await connection.select().from(resultClassifications)
+          .where(eq(resultClassifications.resultAttemptId, fixture.resultAttemptId));
+        if (scenario !== "legacy-absent") expect(verdict.state).toBe("needs_urans");
+        expect(await discoverMissingResultMediaRepairs(connection, { resultId: fixture.resultId })).toBe(scenario === "legacy-absent" ? 1 : 0);
+        if (scenario === "legacy-absent") {
+          const tick = await resultMediaRepairTick(connection, engineWith(), { resultId: fixture.resultId });
+          expect(tick.finalized).toBe(0);
+        }
+        const [cell] = await connection.select().from(results).where(eq(results.id, fixture.resultId));
+        expect(cell.currentResultAttemptId).toBeNull();
+        expect(await steadyRecoverySnapshot(connection, jobId, scope.generationId)).toEqual(before);
+        expect(await connection.execute(querySql`SELECT state,attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units
+          WHERE id=${scope.units[0].id}::uuid`)).toEqual([{ state: "gap", attempts: 1, active_seconds: 25200, active_budget_seconds: 32400 }]);
+        expect(await connection.execute(querySql`SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=${scope.units[0].id}::uuid`)).toHaveLength(0);
+        expect(await connection.execute(querySql`SELECT id FROM progressive_cfd_budget_extensions WHERE unit_id=${scope.units[0].id}::uuid`)).toHaveLength(0);
+      }, [hold]);
+    });
+
+  it.each(["old-plan", "old-epoch", "new-owner", "newer-attempt"] as const)(
+    "bounds ingested steady classification to current unowned scope (%s)", async scenario => {
+      await withUnclassifiedSteadyRecovery(`classification-${scenario}`, async (connection, { fixtures: [fixture], jobId, scope }) => {
+        if (scenario === "old-plan") await obsoleteSteadyRecoveryPlan(connection, scope.campaignId);
+        else if (scenario === "old-epoch") await connection.execute(querySql`UPDATE calculation_epochs SET current=false WHERE id=${scope.epochId}::uuid`);
+        else if (scenario === "new-owner") await connection.execute(querySql`UPDATE progressive_cfd_units SET state='leased',lease_token=gen_random_uuid(),
+          lease_owner='competing owner',lease_until=clock_timestamp()+interval '1 hour' WHERE id=${scope.units[0].id}::uuid`);
+        else await connection.execute(querySql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,started_at,outcome)
+          VALUES(gen_random_uuid(),${scope.units[0].id}::uuid,'newer owner',clock_timestamp()+interval '1 hour',clock_timestamp(),'running')`);
+        const cursor: RetainedProgressiveClassificationCursor = {};
+        expect(await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId], cursor, limit: 1 })).toBe(0);
+        expect(cursor.afterJobId).toBe(jobId);
+        expect(await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId], cursor, limit: 1 })).toBe(0);
+        expect(cursor.afterJobId).toBeUndefined();
+        expect(await connection.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId, fixture.resultAttemptId))).toHaveLength(0);
+        expect(await discoverMissingResultMediaRepairs(connection, { resultId: fixture.resultId })).toBe(0);
+      });
+    });
+
+  it.each(["missing-media", "wrong-media", "exclude", "defer", "old-plan", "old-epoch", "newer-raw", "newer-attempt",
+    "new-owner", "competing-promise", "live-ingestion", "wrong-condition", "wrong-target", "wrong-recipe", "changed-signed-request",
+    "revoked-sender", "unsigned-source", "wrong-receipt", "missing-stop", "changed-stop", "wrong-archive-generation", "missing-archive-member",
+    "changed-hold", "stale-classification", "public-disqualification"] as const)(
+    "refuses exact steady recovery after guarded proof changes and retains evidence (%s)", async scenario => {
+      await withUnclassifiedSteadyRecovery(`refusal-${scenario}`, async (connection, { fixtures: [fixture], jobId, scope }) => {
+        await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId] });
+        expect(await discoverMissingResultMediaRepairs(connection, { resultId: fixture.resultId })).toBe(1);
+        const claim = await claimNextResultMediaRepair(connection, { resultId: fixture.resultId });
+        expect(claim?.claimToken).toBeTruthy();
+        await repairDefaultMediaForStoredResult({ db: connection, engine: engineWith(), resultId: fixture.resultId,
+          resultAttemptId: fixture.resultAttemptId, heartbeat: async () => undefined, repairFence: {
+            repairId: claim!.id, resultAttemptId: fixture.resultAttemptId, claimToken: claim!.claimToken!, evidenceSignature: claim!.evidenceSignature } });
+        expect(await completeSatisfiedResultMediaRepair(connection, claim!.id, fixture.resultAttemptId, claim!.evidenceSignature)).toBe(true);
+        const unit = scope.units[0];
+        if (scenario === "missing-media") await connection.delete(resultMedia).where(eq(resultMedia.resultAttemptId, fixture.resultAttemptId));
+        else if (scenario === "wrong-media") await connection.update(resultMedia).set({ evidenceSha256: "f".repeat(64) }).where(eq(resultMedia.resultAttemptId, fixture.resultAttemptId));
+        else if (scenario === "exclude" || scenario === "defer") await connection.insert(resultReviewVerdicts).values({ resultId: fixture.resultId, verdict: scenario, reviewer: "fixture" });
+        else if (scenario === "old-plan") await obsoleteSteadyRecoveryPlan(connection, scope.campaignId);
+        else if (scenario === "old-epoch") await connection.execute(querySql`UPDATE calculation_epochs SET current=false WHERE id=${scope.epochId}::uuid`);
+        else if (scenario === "newer-raw") {
+          const [raw] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, fixture.resultAttemptId));
+          await connection.insert(resultAttempts).values({ ...raw, id: randomUUID(), engineJobId: randomUUID(), createdAt: new Date(Date.now() + 60_000) });
+        } else if (scenario === "newer-attempt") await connection.execute(querySql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,started_at,outcome)
+          VALUES(gen_random_uuid(),${unit.id}::uuid,'later completed owner',clock_timestamp(),clock_timestamp(),'failed')`);
+        else if (scenario === "new-owner") await connection.execute(querySql`UPDATE progressive_cfd_units SET state='leased',lease_token=gen_random_uuid(),
+          lease_owner='competing owner',lease_until=clock_timestamp()+interval '1 hour' WHERE id=${unit.id}::uuid`);
+        else if (scenario === "competing-promise") await connection.execute(querySql`UPDATE sync_sweep_promises SET status='active',"expiresAt"=clock_timestamp()+interval '1 hour'
+          WHERE id=(SELECT promise_id FROM progressive_remote_dispatches WHERE sim_job_id=${jobId}::uuid)`);
+        else if (scenario === "live-ingestion") await connection.update(simJobs).set({ ingestLeaseToken: "different owner", ingestLeaseExpiresAt: null }).where(eq(simJobs.id, jobId));
+        else if (scenario === "wrong-condition") await connection.execute(querySql`UPDATE simulation_preset_revisions SET snapshot=jsonb_set(snapshot,'{flowState,speedMps}','26')
+          WHERE id=(SELECT simulation_preset_revision_id FROM result_attempts WHERE id=${fixture.resultAttemptId}::uuid)`);
+        else if (scenario === "wrong-target") {
+          const [original] = await connection.execute(querySql`SELECT target.physical,target.airfoil_id FROM polar_analysis_targets target
+            JOIN progressive_work work ON work.target_id=target.id WHERE work.id=${unit.workId}::uuid`);
+          const physical = { ...original.physical as object, changedTarget: true };
+          const targetId = analysisContentHash(physical);
+          await connection.execute(querySql`INSERT INTO polar_analysis_targets(id,airfoil_id,physical)
+            VALUES(${targetId},${original.airfoil_id}::uuid,${JSON.stringify(physical)}::jsonb)`);
+          await connection.execute(querySql`UPDATE progressive_work SET target_id=${targetId} WHERE id=${unit.workId}::uuid`);
+        }
+        else if (scenario === "wrong-recipe") await connection.execute(querySql`UPDATE progressive_cfd_units SET recipe=recipe||'{"changed":true}'::jsonb WHERE id=${unit.id}::uuid`);
+        else if (scenario === "changed-signed-request") await connection.execute(querySql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
+          '{engineRequest,solver,force_transient}','true') WHERE id=${jobId}::uuid`);
+        else if (scenario === "revoked-sender") await connection.execute(querySql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()
+          WHERE id=(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=${jobId}::uuid)`);
+        else if (scenario === "unsigned-source") await connection.execute(querySql`DELETE FROM progressive_remote_dispatches WHERE sim_job_id=${jobId}::uuid`);
+        else if (scenario === "wrong-receipt") {
+          const [original] = await connection.execute(querySql`DELETE FROM progressive_remote_evidence_receipts
+            WHERE result_attempt_id=${fixture.resultAttemptId}::uuid RETURNING *`);
+          await connection.execute(querySql`INSERT INTO progressive_remote_evidence_receipts SELECT * FROM jsonb_populate_record(
+            NULL::progressive_remote_evidence_receipts,${JSON.stringify({ ...original, remote_result_attempt_id: randomUUID() })}::jsonb)`);
+        }
+        else if (scenario === "missing-stop") await connection.execute(querySql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${jobId}::uuid`);
+        else if (scenario === "changed-stop") {
+          const [original] = await connection.execute(querySql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${jobId}::uuid RETURNING *`);
+          await connection.execute(querySql`INSERT INTO progressive_cfd_execution_stops SELECT * FROM jsonb_populate_record(
+            NULL::progressive_cfd_execution_stops,${JSON.stringify({ ...original, proof_signature: "0".repeat(64) })}::jsonb)`);
+        }
+        else if (scenario === "wrong-archive-generation") {
+          const [original] = await connection.execute(querySql`DELETE FROM sync_brokered_evidence_uploads
+            WHERE canonical_result_attempt_id=${fixture.resultAttemptId}::uuid RETURNING *`);
+          await connection.execute(querySql`INSERT INTO sync_brokered_evidence_uploads SELECT * FROM jsonb_populate_record(
+            NULL::sync_brokered_evidence_uploads,${JSON.stringify({ ...original, generation: `${original.generation}1` })}::jsonb)`);
+        }
+        else if (scenario === "missing-archive-member") await connection.execute(querySql`DELETE FROM solver_evidence_artifact_members
+          WHERE archive_id IN (SELECT id FROM solver_evidence_archives WHERE result_attempt_id=${fixture.resultAttemptId}::uuid) AND member_path='evidence_manifest.json'`);
+        else if (scenario === "changed-hold") await connection.execute(querySql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{rans_hold_certificate,certified}','false')
+          WHERE id=${fixture.resultAttemptId}::uuid`);
+        else if (scenario === "stale-classification") await connection.update(resultClassifications).set({ state: "needs_urans", reasons: ["missing-rans-hold-certificate"] })
+          .where(eq(resultClassifications.resultAttemptId, fixture.resultAttemptId));
+        else if (scenario === "public-disqualification") {
+          // A lone job-scoped point passes. The assembled stored polar has a
+          // peak at six degrees, followed by this candidate at eight degrees:
+          // the normal public post-stall classifier must downgrade it.
+          const [raw] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, fixture.resultAttemptId));
+          const [cell] = await connection.select().from(results).where(eq(results.id, fixture.resultId));
+          const siblingIds: string[] = [];
+          for (const alpha of [0, 1, 2, 3, 4, 5, 6]) {
+            const resultId = randomUUID(), attemptId = randomUUID(), engineJobId = randomUUID();
+            const cl = alpha === 6 ? 1.4 : 0.2 + alpha * 0.1;
+            await connection.insert(results).values({ ...cell, id: resultId, aoaDeg: alpha, status: "done", source: "solved",
+              currentResultAttemptId: null, simJobId: null, engineJobId, engineCaseSlug: `stored-${alpha}`, cl, clCd: cl / 0.041 });
+            await connection.insert(resultAttempts).values({ ...raw, id: attemptId, resultId, simJobId: null, engineJobId,
+              engineCaseSlug: `stored-${alpha}`, aoaDeg: alpha, cl, clCd: cl / 0.041,
+              evidencePayload: { ...raw.evidencePayload as object, aoa_deg: alpha, cl, rans_hold_certificate: steadyRecoveryHold(cl) } });
+            await connection.update(results).set({ currentResultAttemptId: attemptId }).where(eq(results.id, resultId));
+            siblingIds.push(resultId);
+          }
+          await refreshPolarCacheForRevision(connection, fixture.airfoilId, raw.simulationPresetRevisionId!);
+          expect(await connection.select().from(resultClassifications).where(and(
+            inArray(resultClassifications.resultId, siblingIds), eq(resultClassifications.state, "accepted")))).toHaveLength(7);
+          expect((await connection.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId, fixture.resultAttemptId)))[0].state).toBe("accepted");
+        }
+        const before = await steadyRecoverySnapshot(connection, jobId, scope.generationId);
+        const publication = await publishRepairedResultAttempt({ db: connection, repairId: claim!.id, resultId: fixture.resultId,
+          resultAttemptId: fixture.resultAttemptId, evidenceSignature: claim!.evidenceSignature });
+        expect(publication, scenario).not.toBe("published");
+        expect((await connection.select().from(results).where(eq(results.id, fixture.resultId)))[0].currentResultAttemptId).toBeNull();
+        expect(await connection.execute(querySql`SELECT successor_unit_id FROM progressive_cfd_evidence_reuses WHERE successor_unit_id=${unit.id}::uuid`)).toHaveLength(0);
+        expect(await steadyRecoverySnapshot(connection, jobId, scope.generationId)).toEqual(before);
+        const app = await steadyRecoveryPublicApi(connection);
+        try {
+          const [airfoil] = await connection.select({ slug: airfoils.slug }).from(airfoils).where(eq(airfoils.id, fixture.airfoilId));
+          const response = await app.inject({ method: "GET", url: `/api/airfoils/${airfoil.slug}/sim?resultId=${fixture.resultId}` });
+          expect(response.statusCode, response.body).toBe(404);
+        } finally { await app.close(); }
+      }, [steadyRecoveryHold()], scenario === "public-disqualification" ? 8 : 1);
+    });
+
   it.each(["direct", "needs_urans", "hard_solver", "completion_retry"] as const)("publishes exact repaired pending precise results and closes only gaps or unclaimed completion retries without rewriting failed history (%s)", async (recoveryReason) => {
     const firstAirfoil = await createAirfoil(`precise-media-first-${recoveryReason}`);
     const secondAirfoil = await createAirfoil(`precise-media-second-${recoveryReason}`);

@@ -152,10 +152,13 @@ def test_ordinary_restore_replay_retains_exact_existing_archive_and_never_fetche
 def test_ordinary_restore_rejects_corrupted_or_incomplete_archive_without_publication(tmp_path,naca0012_selig_text,fault):
     f = fixture(tmp_path,naca0012_selig_text)
     damaged = f.body[:-1] if fault == 'truncated' else f.body + b'extra' if fault == 'extra' else f.body[:-1]+bytes([f.body[-1]^1])
+    calls = []
     def exchange(op,value):
+        calls.append(op)
         return iter((damaged,)) if op == 'download' else f.exchange(op,value)
     with pytest.raises((ValueError,RuntimeError,OSError)):
         invoke(f,exchange=exchange)
+    assert calls == ['download']  # Integrity refusal precedes late authority/publication.
     assert not f.archive.exists()
     unchanged(f)
 
@@ -180,6 +183,7 @@ def test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_s
         return f.exchange(op,value)
     with pytest.raises((ValueError,RuntimeError,OSError)):
         invoke(f,exchange=exchange)
+    assert f.calls == ['download','guard']  # The real archive/restart reader passed first.
     if fault == 'competing-archive':
         assert f.archive.read_bytes() == b'preserve this competing original'
     else:
@@ -199,9 +203,11 @@ def test_nonce_bound_local_proof_holds_native_owner_until_explicit_release(tmp_p
     f = fixture(tmp_path,naca0012_selig_text)
     invoke(f)
     f.calls.clear()
+    proofs = []
     def exchange(op,value):
         if op != 'proof':
             return f.exchange(op,value)
+        proofs.append(value)
         assert value['nonce'] == f.request['nonce'] and value['verification']['ranCfd'] is False
         with (f.root / '.execute.lock').open('rb') as lock:
             with pytest.raises(BlockingIOError):
@@ -213,6 +219,8 @@ def test_nonce_bound_local_proof_holds_native_owner_until_explicit_release(tmp_p
             invoke(f,'prove-local',exchange)
     else:
         assert invoke(f,'prove-local',exchange)['state'] == 'already-present'
+    assert len(proofs) == 1 and f.calls == ['guard']
+    assert proofs[0]['verification']['checkpointReader'] == 'stage_continuation_case'
     assert 'download' not in f.calls and f.archive.read_bytes() == f.body
     unchanged(f)
 

@@ -72,7 +72,9 @@ import {
   type RenderedDefaultMedia,
   type UransFidelity,
 } from "@aerodb/engine-client";
-import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, is, isNull, lt, or, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
+import { progressiveRetentionReader, withPreparedProgressiveRemoteRetention } from "@aerodb/db/progressive-remote-retention";
 import { constants, createReadStream } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -5944,7 +5946,7 @@ export async function publishRepairedResultAttempt(opts: {
     opts.resultAttemptId,
   ]);
 
-  return withRepairedProgressiveCfdEvidence(
+  const publish = () => withRepairedProgressiveCfdEvidence(
     opts.db,
     opts,
     async (connection, progressive) => {
@@ -6190,6 +6192,12 @@ export async function publishRepairedResultAttempt(opts: {
       return outcome;
     },
   );
+  const [source] = await opts.db.select({ simJobId: resultAttempts.simJobId, regime: resultAttempts.regime })
+    .from(resultAttempts).where(and(eq(resultAttempts.id, opts.resultAttemptId), eq(resultAttempts.resultId, opts.resultId)));
+  const reader = progressiveRetentionReader();
+  if (source?.regime === "rans" && source.simJobId && reader && !is(opts.db, PgTransaction))
+    return withPreparedProgressiveRemoteRetention(opts.db, source.simJobId, reader, publish, [opts.resultAttemptId]);
+  return publish();
 }
 
 /** Ingest a completed JobResult through immutable attempt staging followed by

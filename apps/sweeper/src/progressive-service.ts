@@ -46,7 +46,33 @@ function configuredProgressiveFitConcurrency(
   return Number.isSafeInteger(value) && value > 0 ? Math.min(value, 16) : 1;
 }
 
-async function classifyRetainedProgressiveEvidence(db: DB): Promise<number> {
+export interface RetainedProgressiveClassificationCursor {
+  afterJobId?: string;
+}
+
+/** Rotate over job keys before inspecting evidence. A blocked or unrelated
+ * prefix must not starve already-ingested, unselected precise RANS evidence. */
+export async function classifyRetainedProgressiveEvidence(
+  db: DB,
+  opts: { cursor?: RetainedProgressiveClassificationCursor; jobIds?: readonly string[]; limit?: number } = {},
+): Promise<number> {
+  const limit = opts.limit ?? 32;
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32 ||
+      (opts.cursor?.afterJobId && !uuid.test(opts.cursor.afterJobId)) ||
+      (opts.jobIds && (!opts.jobIds.length || opts.jobIds.length > 32 || opts.jobIds.some(id => !uuid.test(id)))))
+    throw new Error("Retained classification requires a bounded job scope");
+  const page = await db.execute(sql`
+    SELECT dispatch.sim_job_id AS id FROM progressive_remote_dispatches dispatch
+    WHERE true
+      ${opts.cursor?.afterJobId ? sql`AND dispatch.sim_job_id > ${opts.cursor.afterJobId}::uuid` : sql``}
+      ${opts.jobIds ? sql`AND dispatch.sim_job_id IN (${sql.join(opts.jobIds.map(id => sql`${id}::uuid`), sql`, `)})` : sql``}
+    ORDER BY dispatch.sim_job_id LIMIT ${limit}
+  `);
+  if (!page.length) {
+    if (opts.cursor) delete opts.cursor.afterJobId;
+    return 0;
+  }
   const candidates = await db.execute(sql`
     SELECT job.id, job.airfoil_id, job.simulation_preset_revision_id
     FROM sim_jobs job
@@ -61,10 +87,39 @@ async function classifyRetainedProgressiveEvidence(db: DB): Promise<number> {
       ON receipt.sim_job_id = job.id AND NOT receipt.storage_only
     JOIN result_attempts attempt ON attempt.id = receipt.result_attempt_id
     WHERE generation.status = 'active'
+      AND job.id IN (${sql.join(page.map(row => sql`${row.id}::uuid`), sql`, `)})
       AND generation.plan_revision_id = campaign.current_plan_revision_id
       AND campaign.status IN ('active', 'attention', 'paused')
       AND job.status IN ('ingesting', 'done', 'failed', 'cancelled')
-      AND job."ingestedAt" IS NULL
+      AND (job."ingestedAt" IS NULL OR (
+        job.status IN ('done', 'failed', 'cancelled')
+        AND attempt.regime = 'rans'
+        AND (job.ingest_lease_expires_at <= clock_timestamp()
+          OR (job.ingest_lease_token IS NULL AND job.ingest_lease_expires_at IS NULL))
+        AND EXISTS (
+          SELECT FROM progressive_cfd_evidence evidence
+          JOIN progressive_cfd_attempts original ON original.token = evidence.attempt_token
+            AND original.sim_job_id = job.id AND original.outcome IN ('complete', 'failed', 'cancelled')
+          JOIN progressive_cfd_units unit ON unit.id = original.unit_id
+          JOIN progressive_work work ON work.id = unit.work_id AND work.generation_id = generation.id
+          JOIN progressive_generation_targets scope ON scope.generation_id = generation.id AND scope.target_id = work.target_id
+          JOIN polar_analysis_targets target ON target.id = work.target_id
+          JOIN progressive_cfd_execution_recipes recipe ON recipe.id = original.execution_recipe_id
+            AND recipe.source_revision_id = scope.revision_id AND recipe.execution_revision_id = attempt.simulation_preset_revision_id
+          JOIN results cell ON cell.id = attempt.result_id
+            AND cell.airfoil_id = attempt.airfoil_id AND cell.aoa_deg = attempt.aoa_deg
+            AND cell.simulation_preset_revision_id = attempt.simulation_preset_revision_id
+          WHERE evidence.result_attempt_id = attempt.id AND work.stage = 3
+            AND NOT generation.benchmark_only AND work.state IN ('pending', 'gap')
+            AND unit.state IN ('pending', 'gap') AND unit.lease_token IS NULL
+            AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
+            AND attempt.airfoil_id = target.airfoil_id AND attempt.aoa_deg = unit.aoa_deg
+            AND attempt.aoa_deg = ANY(scope.angles)
+            AND cell.status = 'pending' AND cell.current_result_attempt_id IS NULL AND cell.sim_job_id IS NULL
+            AND NOT EXISTS (SELECT FROM progressive_cfd_attempts newer WHERE newer.unit_id = unit.id
+              AND (newer.started_at, newer.token) > (original.started_at, original.token))
+        )
+      ))
       AND attempt.status = 'done'
       AND attempt.valid_for_polar
       AND NOT EXISTS (
@@ -84,6 +139,10 @@ async function classifyRetainedProgressiveEvidence(db: DB): Promise<number> {
       String(candidate.id),
     );
     classified += rows.length;
+  }
+  if (opts.cursor) {
+    if (page.length < limit) delete opts.cursor.afterJobId;
+    else opts.cursor.afterJobId = String(page[page.length - 1].id);
   }
   return classified;
 }
@@ -108,6 +167,7 @@ export async function runProgressiveBaselineService(
   let maintenanceDue = true;
   let contentionDelay = 2_000;
   let afterMaterialCampaign: string | undefined;
+  const classificationCursor: RetainedProgressiveClassificationCursor = {};
   const notify = () => {
     pending = true;
     wake?.();
@@ -230,7 +290,7 @@ export async function runProgressiveBaselineService(
           });
         }
         const retainedClassifications = runMaintenance
-          ? await classifyRetainedProgressiveEvidence(db)
+          ? await classifyRetainedProgressiveEvidence(db, { cursor: classificationCursor })
           : 0;
         if (retainedClassifications) {
           pending = true;

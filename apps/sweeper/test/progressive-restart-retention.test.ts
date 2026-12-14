@@ -454,9 +454,13 @@ it("requires a file reader and uses one deadline for every metadata request", as
   expect(
     await reclaimProgressiveRestartState(state.db, state.engine),
   ).toMatchObject({ stripped: 1 });
-  expect(deadline).toHaveBeenCalledOnce();
-  expect(deadline).toHaveBeenCalledWith(10000);
-  const signal = deadline.mock.results[0].value;
+  // The owner check runs before stripping. The directory reads start a
+  // separate, shared deadline after the strip completes.
+  expect(deadline.mock.calls).toEqual([[10000], [10000]]);
+  const ownerSignal = deadline.mock.results[0].value;
+  const signal = deadline.mock.results[1].value;
+  expect(state.released).toHaveBeenCalledWith(state.db, executionId, ownerSignal);
+  expect(signal).not.toBe(ownerSignal);
   expect(state.fetcher).toHaveBeenCalledTimes(3);
   for (const call of state.fetcher.mock.calls)
     expect(call[1]).toEqual({ signal, redirect: "error" });

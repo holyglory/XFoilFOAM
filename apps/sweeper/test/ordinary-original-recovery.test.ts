@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import Fastify from 'fastify';
+import { createRequire } from 'node:module';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
   syncApiPermissions } from '@aerodb/db';
 import { withArchiveFixture } from './progressive-report-archive-fixture';
 import { register } from 'tsx/cjs/api';
+// The API owns Fastify. Resolve it from that workspace in a clean pnpm install.
+const requireApi = createRequire(new URL('../../api/package.json', import.meta.url));
+const Fastify: () => Awaited<ReturnType<typeof import('../../api/src/server').buildServer>> = requireApi('fastify');
 const unregister = register();
 const { ordinaryAuthority, withOrdinarySource } = await import('../../../scripts/deploy/hz-ordinary-original-authority.mjs');
 
@@ -54,7 +57,14 @@ it('authenticates ordinary restore through the real registered API and PG custod
     try {
       engine.post('/internal/evidence-uploads/download',async(req,reply) => {
         expect(req.headers.authorization).toBe('Bearer '+control);
-        expect(req.body).toMatchObject({generation,storedSha256:sha});
+        expect(req.body).toMatchObject({brokeredUploadId:upload,promiseId:f.promiseId,
+          solverId:String(envelope.solverId),sourceInstanceId:String(settings.instance_id),
+          remoteResultId:String(a.result_id),remoteResultAttemptId:String(a.id),
+          engineJobId:f.executionId,engineCaseSlug:String(a.engine_case_slug),
+          bucket:remote.bucket,objectKey:remote.objectKey,generation,crc32c:remote.crc32c,
+          storedSha256:sha,storedSize:body.length,tarSha256:remote.tarSha256,tarSize:remote.tarByteSize,
+          manifestSha256:remote.manifestSha256,manifestSize:remote.manifestByteSize,
+          zstdLevel:remote.zstdLevel,bundledFileCount:remote.bundledFileCount});
         engineReads++;
         return reply.type('application/zstd').header('content-length',body.length).header('x-content-sha256',sha)
           .header('x-gcs-generation',wrongGeneration?'1793123873666598':generation).send(body);
@@ -85,13 +95,15 @@ it('authenticates ordinary restore through the real registered API and PG custod
           ${JSON.stringify({resultId:receipt.canonical.resultId,resultAttemptId:receipt.canonical.resultAttemptId})}::jsonb)`);
       await db.execute(sql`INSERT INTO progressive_worker_archive_receipts(sim_job_id,point_content_signature,brokered_upload_id,receipt)
         VALUES(${f.executionId}::uuid,${point},${upload}::uuid,${JSON.stringify(signed)}::jsonb)`);
-      await db.execute(sql`INSERT INTO progressive_worker_archive_reclaims(sim_job_id,point_content_signature,completed_at)
-        VALUES(${f.executionId}::uuid,${point},clock_timestamp())`);
+      // This wire fixture has no local archive files to reclaim. Completion
+      // still requires its measured byte count under the migrated constraint.
+      await db.execute(sql`INSERT INTO progressive_worker_archive_reclaims(sim_job_id,point_content_signature,completed_at,reclaimed_bytes)
+        VALUES(${f.executionId}::uuid,${point},clock_timestamp(),0)`);
       await db.execute(sql`INSERT INTO solver_evidence_artifacts(result_id,result_attempt_id,engine_job_id,engine_case_slug,airfoil_id,kind,storage_key,mime_type,sha256,byte_size)
         VALUES(${String(a.result_id)}::uuid,${String(a.id)}::uuid,${f.executionId},${String(a.engine_case_slug)},${String(a.airfoil_id)}::uuid,
           'manifest',${'jobs/'+f.executionId+'/cases/'+a.engine_case_slug+'/a0/evidence/evidence_manifest.json'},'application/json',${remote.manifestSha256},${remote.manifestByteSize})`);
       await db.insert(syncBrokeredEvidenceUploads).values({id:upload,idempotencyKey:randomUUID(),promiseId:f.promiseId,promisePointId:randomUUID(),
-        solverId:String(envelope.solverId),sourceInstanceId:randomUUID(),remoteResultId:String(a.result_id),remoteResultAttemptId:String(a.id),
+        solverId:String(envelope.solverId),sourceInstanceId:String(settings.instance_id),remoteResultId:String(a.result_id),remoteResultAttemptId:String(a.id),
         aoaDeg:Number(a.aoa_deg),engineJobId:f.executionId,engineCaseSlug:String(a.engine_case_slug),...remote,
         state:'bound',verifiedAt:new Date(),boundAt:new Date(),canonicalResultId:receipt.canonical.resultId,
         canonicalResultAttemptId:receipt.canonical.resultAttemptId,canonicalArtifactId:receipt.canonical.artifactId});
@@ -106,7 +118,7 @@ it('authenticates ordinary restore through the real registered API and PG custod
         engineCaseSlug:String(a.engine_case_slug),evidenceBase:'a0/evidence',...remote,memberSetSha256:'4'.repeat(64),
         sourceResultId:String(a.result_id),sourceInstanceId:String(settings.instance_id),
         canonicalResultId:receipt.canonical.resultId,canonicalResultAttemptId:receipt.canonical.resultAttemptId};
-      const request = {version:1,nonce:randomUUID(),ordinaryArchive:pin};
+      const request = {version:1 as const,nonce:randomUUID(),ordinaryArchive:pin};
       const url = base+'/evidence-uploads/'+upload+'/download';
       expect((await fetch(url)).status).toBe(401);
       expect((await fetch(url,{headers:{'x-xfoilfoam-sync-secret':'operator-assertion'}})).status).toBe(401);

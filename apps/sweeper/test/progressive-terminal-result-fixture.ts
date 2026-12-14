@@ -71,8 +71,10 @@ export async function verifyCompletedResultMirror(
       ${count},${count} FROM sim_jobs WHERE id=${fixture.executionId}::uuid`);
   await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
     VALUES(${id}::uuid,gen_random_uuid(),${envelope.contentSignature},jsonb_build_object('kind','authorized','executionId',${id}::text,'contentSignature',${envelope.contentSignature}::text))`);
-  const sourcePoint = progressiveReportedPointSources(original.result!)[0]!
-    .point;
+  // Successful points omit the failed attempt's optional disposition. An
+  // explicit undefined is not part of the signed JSON report format.
+  const { failure_disposition: _disposition, ...sourcePoint } =
+    progressiveReportedPointSources(original.result!)[0]!.point;
   const points = alphas.map((alpha, i) => ({
     ...sourcePoint,
     aoa_deg: alpha,
@@ -81,7 +83,6 @@ export async function verifyCompletedResultMirror(
     cm: -0.02,
     converged: true,
     error: null,
-    failure_disposition: undefined,
     solver_active_seconds: 48,
     fidelity: "rans" as const,
     evidence_artifacts: [

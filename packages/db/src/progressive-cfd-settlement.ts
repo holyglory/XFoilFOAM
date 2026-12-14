@@ -2,15 +2,22 @@ import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-ev
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
-import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
+import { classifyPolarEvidence, PROGRESSIVE_COMPUTE_POLICY, type PolarEvidencePoint } from "@aerodb/core";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import type { EngineExecutionStopProof } from "../../engine-client/src/types";
-import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
+import { analysisContentHash, canonicalAnalysisJson, createAnalysisTarget, type AnalysisPhysical } from "./analysis-target";
 import type { DB } from "./client";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { progressiveUnsteadyRecipe } from "./progressive-cfd-numerical-recovery";
 import { unclaimedPreciseCompletionRetrySql } from "./progressive-completion-retry";
 import { assertProgressiveRemoteEvidenceAttempt } from "./progressive-remote-evidence-receipts";
+import { readSelectedPrecisePointSource } from "./progressive-remote-retention";
+import { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
+import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
+import { assertProgressiveRemotePhysicalCase, precisePointMatchesSignedSolver } from "./progressive-remote-point-projection";
+import type { SimulationSetupSnapshot } from "./simulation-setup";
+import { precalcCellLockKey } from "./precalc-cell-lock";
+import { POLAR_COMPATIBILITY_VERSION, resolveRevisionMethodCompatibilityHash } from "./polar-compatibility-cache";
 import { SOURCE_GEOMETRY_POLICY_VERSION } from "./progressive-evidence-geometry";
 import {
   progressiveCfdNeverStartedAttemptCountSql,
@@ -124,12 +131,16 @@ export async function withRepairedProgressiveCfdEvidence(
           unit.id AS unit_id, unit.aoa_deg, unit.state AS unit_state, unit.recipe, unit.lease_token,
           unit.lease_owner, unit.lease_until, attempt.token, attempt.outcome,
           ${unclaimedPreciseCompletionRetrySql()} AS unclaimed_completion_retry,
-          attempt.sim_job_id, attempt.execution_recipe_id,
+          attempt.sim_job_id, attempt.execution_recipe_id, attempt.finished_at,
           recipe.source_revision_id, recipe.execution_revision_id, recipe.recipe AS execution_recipe,
           generation_scope.revision_id AS scope_revision_id,
           raw.airfoil_id, raw.engine_job_id, raw.engine_case_slug, ${attemptDigestColumns(sql`raw`)},
           evidence.evidence_signature AS payload_signature,
           raw.status AS raw_status, raw.source AS raw_source, raw.valid_for_polar,
+          raw.converged, raw.stalled, raw.unsteady, raw.cl, raw.cd, raw.cm,
+          classification.state AS classification_state,
+          raw.error AS raw_error, raw.first_order_fallback, raw.final_residual, raw.iterations,
+          revision.snapshot, airfoil.points,
           raw.regime, raw.evidence_payload->>'fidelity' AS fidelity,
           raw.airfoil_id = target.airfoil_id AND raw.aoa_deg = unit.aoa_deg AND raw.aoa_deg = ANY(generation_scope.angles)
             AND raw.simulation_preset_revision_id = recipe.execution_revision_id AS exact_cell,
@@ -164,7 +175,18 @@ export async function withRepairedProgressiveCfdEvidence(
             WHERE recovery.unit_id = unit.id AND recovery.parent_attempt_token = attempt.token) AS final_recipe,
           NOT EXISTS (SELECT 1 FROM result_review_verdicts review
             WHERE review.result_id = raw.result_id AND review."revokedAt" IS NULL
-              AND review.verdict IN ('exclude', 'defer')) AS review_allowed
+              AND review.verdict IN ('exclude', 'defer')) AS review_allowed,
+          EXISTS (SELECT FROM results cell WHERE cell.id = raw.result_id
+            AND cell.airfoil_id = raw.airfoil_id AND cell.aoa_deg = raw.aoa_deg
+            AND cell.simulation_preset_revision_id = raw.simulation_preset_revision_id) AS steady_cell,
+          NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = unit.id)
+          AND NOT EXISTS (SELECT FROM progressive_cfd_attempts live
+            JOIN progressive_cfd_units owned ON owned.id = live.unit_id
+            JOIN progressive_work owned_work ON owned_work.id = owned.work_id
+            WHERE owned_work.target_id = work.target_id AND owned.aoa_deg = unit.aoa_deg AND live.outcome = 'running')
+          AND NOT EXISTS (SELECT FROM sim_precalc_obligations obligation
+            WHERE obligation.airfoil_id = raw.airfoil_id AND obligation.revision_id = raw.simulation_preset_revision_id
+              AND obligation.aoa_deg = raw.aoa_deg AND obligation.state IN ('pending', 'running', 'blocked')) AS steady_unreserved
         FROM progressive_cfd_evidence evidence
         JOIN result_attempts raw ON raw.id = evidence.result_attempt_id
         JOIN progressive_cfd_attempts attempt ON attempt.token = evidence.attempt_token
@@ -177,10 +199,14 @@ export async function withRepairedProgressiveCfdEvidence(
           ON generation_scope.generation_id = generation.id AND generation_scope.target_id = work.target_id
         JOIN polar_analysis_targets target ON target.id = work.target_id
         JOIN progressive_cfd_execution_recipes recipe ON recipe.id = attempt.execution_recipe_id
+        JOIN simulation_preset_revisions revision ON revision.id = recipe.execution_revision_id
+        JOIN airfoils airfoil ON airfoil.id = raw.airfoil_id
+        LEFT JOIN result_classifications classification ON classification.result_attempt_id = raw.id
         WHERE raw.id = ${input.resultAttemptId}::uuid AND raw.result_id = ${input.resultId}::uuid
         FOR UPDATE OF generation, work, unit, attempt SKIP LOCKED
       `);
       if (!scope) return "waiting";
+      const steady = scope.fidelity === "rans" && scope.regime === "rans";
       const [reuse] = await connection.execute(sql`
         SELECT source_attempt_token, source_result_attempt_id, source_evidence_signature,
           source_generation_id, source_execution_recipe_id
@@ -204,8 +230,10 @@ export async function withRepairedProgressiveCfdEvidence(
         scope.raw_status !== "done" ||
         scope.raw_source !== "solved" ||
         !scope.valid_for_polar ||
-        scope.fidelity !== "urans_full" ||
-        scope.regime !== "urans" ||
+        (!steady && (scope.fidelity !== "urans_full" || scope.regime !== "urans")) ||
+        (steady && (scope.classification_state !== "accepted" || !scope.converged || scope.stalled === true || scope.unsteady === true ||
+          !scope.finished_at || !scope.steady_cell || !scope.steady_unreserved ||
+          analysisContentHash(scope.execution_recipe) !== analysisContentHash(scope.recipe))) ||
         scope.outcome !== "failed" ||
         scope.lease_token != null ||
         scope.lease_owner != null ||
@@ -393,11 +421,37 @@ export async function withRepairedProgressiveCfdEvidence(
         return "waiting";
       if ((stop.proof as EngineExecutionStopProof).ownership_basis === "never_started_cancellation_fence")
         return "waiting";
+      if (steady) {
+        const method = await resolveRevisionMethodCompatibilityHash(connection, String(scope.execution_revision_id));
+        if (!method) return "waiting";
+        // Match normal cell/cache/evidence ownership. Try-locking every key
+        // prevents this repair from waiting behind an inverse publication order.
+        for (const key of [precalcCellLockKey({ airfoilId: String(scope.airfoil_id),
+          revisionId: String(scope.execution_revision_id), aoaDeg: Number(scope.aoa_deg) }),
+          `polar-compatibility:${POLAR_COMPATIBILITY_VERSION}:${scope.airfoil_id}:${method}`,
+          `polar-revision:${scope.airfoil_id}:${scope.execution_revision_id}`,
+          `result-evidence:${input.resultId}`, `result-review-verdict:${input.resultId}`]) {
+          const [lock] = await connection.execute(sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${key},0)) AS acquired`);
+          if (lock?.acquired !== true) return "waiting";
+        }
+        const [reservation] = await connection.execute(sql`SELECT
+          EXISTS (SELECT FROM sync_sweep_promise_points point JOIN sync_sweep_promises promise ON promise.id=point.promise_id
+            WHERE point.airfoil_id=${scope.airfoil_id}::uuid AND point.simulation_preset_revision_id=${scope.execution_revision_id}::uuid
+              AND point.aoa_deg=${scope.aoa_deg} AND point.status='active' AND promise.status='active'
+              AND promise."expiresAt">clock_timestamp()) OR
+          EXISTS (SELECT FROM sim_precalc_obligations obligation WHERE obligation.airfoil_id=${scope.airfoil_id}::uuid
+            AND obligation.revision_id=${scope.execution_revision_id}::uuid AND obligation.aoa_deg=${scope.aoa_deg}
+            AND obligation.state IN ('pending','running','blocked')) AS present`);
+        if (reservation?.present !== false) return "waiting";
+        await connection.execute(sql`SELECT id FROM result_attempts WHERE id=${input.resultAttemptId}::uuid FOR SHARE`);
+        const [geometry] = await connection.execute(sql`SELECT points FROM airfoils WHERE id=${scope.airfoil_id}::uuid FOR SHARE`);
+        if (!geometry || canonicalAnalysisJson(geometry.points) !== canonicalAnalysisJson(scope.points)) return "waiting";
+      }
       // A remote original remains authoritative through its registered signed
       // point receipt, including historical FULL URANS dispatched from an older
       // steady recipe. Never rewrite that recipe or infer a new steady solve.
       const [remote] = await connection.execute(sql`
-        SELECT dispatch.solver_id, dispatch.promise_id, dispatch.envelope, receipt.remote_result_id,
+        SELECT dispatch.solver_id, dispatch.promise_id, dispatch.envelope, dispatch.content_signature, receipt.remote_result_id,
           receipt.remote_result_attempt_id, receipt.sequence, receipt.point_content_signature,
           report.content_signature, sender.revoked_at, promise.status AS promise_status,
           promise.registered_solver_id AS promise_solver_id
@@ -410,6 +464,9 @@ export async function withRepairedProgressiveCfdEvidence(
         WHERE dispatch.sim_job_id = ${job.id}::uuid
         FOR SHARE OF dispatch, sender, promise
       `);
+      // Steady recovery is admitted only through the original authenticated
+      // remote source. Local or legacy guesses must retain the existing gap.
+      if (steady && !remote) return "waiting";
       if (remote || source.remote_source || (job.request_payload as { remoteProgressiveExecution?: unknown }).remoteProgressiveExecution) {
         if (!remote?.remote_result_attempt_id || !remote.content_signature || remote.revoked_at != null ||
             remote.promise_status === "active" || remote.promise_solver_id !== remote.solver_id) return "waiting";
@@ -420,8 +477,8 @@ export async function withRepairedProgressiveCfdEvidence(
         if (canonicalAnalysisJson(request.progressive) !== canonicalAnalysisJson(envelope.scope) ||
             canonicalAnalysisJson(request.engineRequest) !== canonicalAnalysisJson(envelope.request)) return "waiting";
         const actual = envelope.request.solver;
-        if (actual?.force_transient !== true || actual.urans_fidelity !== "full" ||
-            !["pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"].includes(actual.flow_solver_family ?? "")) return "waiting";
+        if (!steady && (actual?.force_transient !== true || actual.urans_fidelity !== "full" ||
+            !["pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"].includes(actual.flow_solver_family ?? ""))) return "waiting";
         try { await assertProgressiveRemoteEvidenceAttempt(connection, {
           solverId: String(remote.solver_id), promiseId: String(remote.promise_id), engineJobId: String(job.id),
           resultAttemptId: input.resultAttemptId, remoteResultId: String(remote.remote_result_id),
@@ -435,6 +492,62 @@ export async function withRepairedProgressiveCfdEvidence(
               !failure.code && !failure.cause?.code) return "waiting";
           throw error;
         }
+        if (steady) {
+          try {
+            const signed = verifyProgressiveRemoteExecution(remote.envelope, {
+              executionId: String(job.id), solverId: String(remote.solver_id),
+              promiseId: String(remote.promise_id), contentSignature: String(remote.content_signature),
+            });
+            const snapshot = scope.snapshot as SimulationSetupSnapshot;
+            const physical = scope.physical as AnalysisPhysical;
+            if (!snapshot.material || !precisePointMatchesSignedSolver("rans", snapshot, scope.execution_recipe, signed.request) ||
+                !signed.scope.units.some(unit => unit.unitId === scope.unit_id && unit.token === scope.token && unit.alpha === scope.aoa_deg) ||
+                createAnalysisTarget({ airfoilId: String(scope.airfoil_id), points: scope.points as Array<{ x: number; y: number }>,
+                  snapshot, material: { ...snapshot.material, speedOfSound: snapshot.material.speedOfSound ?? null },
+                  transition: physical.transition, branch: physical.branch }).signature !== scope.target_id ||
+                canonicalAnalysisJson(signed.request.airfoil.points) !== canonicalAnalysisJson(physical.geometry)) return "waiting";
+            // This reader authenticates final-report membership, the exact
+            // generation-pinned archive and custody. Cold sources must have
+            // been prepared outside these publication locks by the caller.
+            const point = await readSelectedPrecisePointSource(connection, String(job.id), input.resultAttemptId);
+            const finalStop = point?.report.stopProof;
+            if (!point || !finalStop || point.report.assignmentSignature !== signed.contentSignature ||
+                finalStop.job_id !== job.engine_job_id || finalStop.ownership_basis === "never_started_cancellation_fence" ||
+                analysisContentHash(finalStop) !== stop.proof_signature) return "waiting";
+            const reported = await resolveProgressiveRemoteEvidence(connection, point.source.delivery);
+            if (!reported) return "waiting";
+            assertProgressiveRemotePhysicalCase(reported, snapshot);
+            const verified = await assertProgressiveRemoteEvidenceAttempt(connection, {
+              ...point.source.delivery, resultAttemptId: input.resultAttemptId,
+            }, true);
+            const payload = verified.payload as Record<string, unknown>;
+            const hold = payload.rans_hold_certificate ?? payload.ransHoldCertificate ?? null;
+            const classification = classifyPolarEvidence([{
+              a: Number(scope.aoa_deg), cl: scope.cl as number | null, cd: scope.cd as number | null, cm: scope.cm as number | null,
+              status: "done", source: "solved", regime: "rans", fidelity: "rans", validForPolar: true,
+              converged: true, stalled: false, unsteady: false, error: scope.raw_error as string | null,
+              firstOrderFallback: scope.first_order_fallback as boolean | null,
+              finalResidual: scope.final_residual as number | null, iterations: scope.iterations as number | null,
+              ransHoldCertificate: hold as PolarEvidencePoint["ransHoldCertificate"],
+            }]).classifications[0];
+            if (classification?.state !== "accepted") return "waiting";
+          } catch (error) {
+            const failure = error as { code?: unknown; cause?: { code?: unknown } };
+            if (error instanceof Error && ["Error", "ProgressiveRemoteEvidenceConflict"].includes(error.name) &&
+                !failure.code && !failure.cause?.code) return "waiting";
+            throw error;
+          }
+        }
+      }
+      if (steady) {
+        // A review mutation uses this same advisory. Refuse contention rather
+        // than hold an inverse cache/review lock order or publish past a veto.
+        const [reviewLock] = await connection.execute(sql`SELECT pg_try_advisory_xact_lock(
+          hashtextextended(${`result-review-verdict:${input.resultId}`}, 0)) AS acquired`);
+        if (reviewLock?.acquired !== true) return "waiting";
+        const [veto] = await connection.execute(sql`SELECT id FROM result_review_verdicts
+          WHERE result_id = ${input.resultId}::uuid AND "revokedAt" IS NULL AND verdict IN ('exclude', 'defer') LIMIT 1`);
+        if (veto) return "waiting";
       }
       const publication = await publish(connection, true);
       if (publication !== "published") return publication;
@@ -448,6 +561,8 @@ export async function withRepairedProgressiveCfdEvidence(
           AND repair.result_id = cell.id AND repair.result_attempt_id = raw.id
           AND repair.state = 'done' AND repair.evidence_signature = ${input.evidenceSignature}
         WHERE raw.id = ${input.resultAttemptId}::uuid AND raw.result_id = ${input.resultId}::uuid
+          AND (${!steady} OR EXISTS (SELECT FROM result_classifications public_classification
+            WHERE public_classification.result_id = cell.id AND public_classification.state = 'accepted'))
       `);
       if (!accepted) throw lost;
       await connection.execute(sql`

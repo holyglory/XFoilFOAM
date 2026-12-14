@@ -75,6 +75,47 @@ def test_intentionally_unselected_unrelated_tests_may_be_skipped(tmp_path):
     assert result.returncode == 0
 
 
+def steady_media_report() -> ET.Element:
+    suite = ET.Element("testsuite", name="Vitest steady recovery fixture")
+    names = ["recovers unclassified ingested precise steady evidence through first archive media repair and regular stable-ID public reads",
+             "retries precise steady publication after real review-lock contention without rerendering or changing solver allowances"]
+    names += [f"requires authenticated archived signed steady sources prepared before publication ({scenario})"
+              for scenario in ("prepared", "missing-reader", "corrupt-bytes")]
+    names += [f"keeps unproved steady precise evidence distinct and grants no URANS allowance ({scenario})"
+              for scenario in ("missing", "malformed", "coefficient-mismatch", "legacy-absent")]
+    names += [f"bounds ingested steady classification to current unowned scope ({scenario})"
+              for scenario in ("old-plan", "old-epoch", "new-owner", "newer-attempt")]
+    names += [f"refuses exact steady recovery after guarded proof changes and retains evidence ({scenario})"
+              for scenario in ("missing-media", "wrong-media", "exclude", "defer", "old-plan", "old-epoch", "newer-raw", "newer-attempt",
+                               "new-owner", "competing-promise", "live-ingestion", "wrong-condition", "wrong-target", "wrong-recipe", "changed-signed-request",
+                               "revoked-sender", "unsigned-source", "wrong-receipt", "missing-stop", "changed-stop", "wrong-archive-generation",
+                               "missing-archive-member", "changed-hold", "stale-classification", "public-disqualification")]
+    for name in names:
+        ET.SubElement(suite, "testcase", classname="test/media-repair.test.ts", name=name)
+    ET.SubElement(suite, "testcase", classname="test/media-repair-worker-policy.test.ts", name="worker policy")
+    return suite
+
+
+def test_media_gate_requires_the_complete_steady_public_and_negative_journeys(tmp_path):
+    result, coverage = verify(tmp_path, steady_media_report(), "media")
+    assert result.returncode == 0, result.stderr
+    assert coverage.get("failures") == "0"
+
+
+@pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 5, 9, -2])
+def test_media_gate_refuses_missing_steady_positive_proof_scope_or_public_downgrade(tmp_path, missing_kind, index):
+    suite = steady_media_report()
+    case = suite[index]
+    if missing_kind == "absent":
+        suite.remove(case)
+    else:
+        ET.SubElement(case, missing_kind)
+    result, coverage = verify(tmp_path, suite, "media")
+    assert result.returncode == 1
+    assert int(coverage.get("failures")) > 0
+
+
 def test_pytest_module_classnames_supply_file_identity(tmp_path):
     suite = ET.Element("testsuite", name="pytest-format fixture")
     ET.SubElement(suite, "testcase", classname="tests.test_retention", name="test_retained_originals")

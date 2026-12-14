@@ -54,7 +54,8 @@ it("requires the exact assignment and sends only the registered server credentia
 
 it.each([{}, { legacyAssignment: true }])("defers on a hub checkpoint hold in assignment mode %j", async options => {
   const f = fixture();
-  f.execute.mockResolvedValue([{ ...f.row, token: "fixture-token", base: f.base }] as typeof f.row[]);
+  const legacyOwner = { ...f.row, token: f.row.auth_token, base: f.base };
+  f.execute.mockResolvedValue([legacyOwner]);
   f.fetcher.mockImplementation(async () => Response.json({ code: "progressive_checkpoint_retained" }, {
     status: 409, headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY },
   }));
