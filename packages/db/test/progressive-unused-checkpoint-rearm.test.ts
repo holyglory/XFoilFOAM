@@ -420,7 +420,7 @@ it.each(legacyScenarios)("authenticated legacy destination recovery: %s", async 
 describe("exact stopped-source precise extension", () => {
   const history = { t: [0, 0.1, 0.2, 0.3], cl: [0.1, 0.11, 0.1, 0.11],
     cd: [0.02, 0.021, 0.02, 0.021], cm: [0, 0, 0, 0] };
-  const payload = { ...evidence, force_history: history };
+  const payload = { ...evidence, case_slug: "c1_u90", aoa_deg: 0, force_history: history };
   const signature = analysisContentHash(payload);
   const selected: PreciseSourceRecoverySelection = { campaignId: id.campaign, generationId: id.generation,
     planRevisionId: id.plan, epochId: id.epoch, sourceJobId: id.sourceJob, sourceSolverId: null,
@@ -448,7 +448,7 @@ describe("exact stopped-source precise extension", () => {
     const original = (existingJob.request_payload as { engineRequest: PolarRequest }).engineRequest;
     const originalScope = (existingJob.request_payload as { progressive: ReturnType<typeof scope> }).progressive;
     const alpha = originalScope.units.length;
-    const nextPayload = { ...payload, continuation_transient_subdir: `transient_a${5 + alpha}` };
+    const nextPayload = { ...payload, aoa_deg: alpha, continuation_transient_subdir: `transient_a${5 + alpha}` };
     const nextSignature = analysisContentHash(nextPayload);
     const copy = async (table: string, key: string, value: string, patch: Record<string, unknown>) => {
       const [row] = await client.db.execute(sql`SELECT * FROM ${sql.identifier(table)} WHERE ${sql.identifier(key)}=${value}`);
@@ -729,6 +729,8 @@ describe("exact stopped-source precise extension", () => {
     ["changed plan", sql`UPDATE sim_campaigns SET current_plan_revision_id=${randomUUID()}::uuid`],
     ["inactive generation", sql`UPDATE progressive_generations SET status='complete'`],
     ["different angle", sql`UPDATE progressive_cfd_units SET aoa_deg=2`],
+    ["point case identity differs from raw columns", sql`UPDATE result_attempts SET engine_case_slug='c_other_u90'`],
+    ["point angle identity differs from raw columns", sql`UPDATE result_attempts SET aoa_deg=2`],
     ["leased unit", sql`UPDATE progressive_cfd_units SET lease_owner='competing owner'`],
     ["changed true charge", sql`UPDATE progressive_cfd_units SET active_seconds=40003`],
     ["zero-work source", sql`UPDATE progressive_cfd_attempts SET active_seconds=0 WHERE token=${id.source}::uuid`],

@@ -231,6 +231,8 @@ export async function recoverProgressivePreciseSource(
         raw.sim_job_id === job.id && raw.engine_job_id === job.id && raw.airfoil_id === job.airfoil_id && raw.aoa_deg === unit.aoa_deg &&
         raw.engine_case_slug === row.engine_case_slug && raw.status === "failed" && raw.regime === "urans" && raw.valid_for_polar === false &&
         raw.evidence_payload?.fidelity === "urans_full" && raw.solver_active_seconds === source.active_seconds &&
+        (!Object.hasOwn(raw.evidence_payload, "case_slug") || raw.evidence_payload.case_slug === raw.engine_case_slug) &&
+        (!Object.hasOwn(raw.evidence_payload, "aoa_deg") || raw.evidence_payload.aoa_deg === unit.aoa_deg) &&
         retainedHistory(raw.evidence_payload.force_history), "Retained source history, original digest or measured evidence changed");
       const transient = raw.evidence_payload.continuation_transient_subdir;
       requireSource(typeof transient === "string" && /^transient[A-Za-z0-9_-]*$/.test(transient) &&
