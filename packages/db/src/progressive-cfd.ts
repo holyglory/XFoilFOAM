@@ -90,6 +90,19 @@ export const MAX_PRECISE_CFD_BATCH_UNITS = 8;
 
 // A query-cost bound only; a prefix miss always runs the unrestricted selector.
 export const PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE = 64;
+export const PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT = 64;
+export const PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT = 3;
+// Only the bounded completion probe uses this ceiling; ordinary claims retain
+// their full fallback for larger grids.
+const COMPLETION_GRID_LIMIT = 512;
+interface PreciseCompletionCursor {
+  version: 1;
+  epochId: string;
+  planRevisionId: string;
+  lastCompletion: boolean;
+  generationId: string | null;
+  targetId: string | null;
+}
 export class ProgressiveCfdAdmissionBusy extends Error {}
 const emptyRegisteredBatch = Symbol("empty registered campaign claim");
 
@@ -244,6 +257,8 @@ export async function claimProgressiveCfdUnit(
     campaignLockMode?: "skip" | "wait";
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;
+    /** Actual first-batch capacity; a standalone unit claim has capacity one. */
+    maximumUnits?: number;
     sameTarget?: {
       generationId: string;
       targetId: string;
@@ -273,6 +288,9 @@ export async function claimProgressiveCfdUnit(
     )
   )
     throw new Error("Unknown progressive solver capability");
+  if (input.maximumUnits !== undefined &&
+      (!Number.isInteger(input.maximumUnits) || input.maximumUnits < 1 || input.maximumUnits > 512))
+    throw new Error("Invalid bounded CFD batch size");
   if (input.allowedSolverFamilies?.length === 0) return null;
   if (
     input.remoteSolverId !== undefined &&
@@ -435,7 +453,7 @@ export async function claimProgressiveCfdUnit(
     const alternateLowStages = firstLowClaim && !campaign.all_stage3;
     const alternateLowPrecise = firstLowClaim && !input.preferredWorkId;
     const [turn] = alternateLowStages || alternateLowPrecise ? await connection.execute(sql`
-      SELECT last_stage, last_precise_measured FROM progressive_cfd_claim_turns
+      SELECT last_stage, last_precise_measured, precise_completion_cursor FROM progressive_cfd_claim_turns
       WHERE campaign_id=${campaign.id}::uuid AND epoch_id=${epoch.id}::uuid
         AND plan_revision_id=${campaign.current_plan_revision_id}::uuid
     `) : [];
@@ -492,6 +510,24 @@ export async function claimProgressiveCfdUnit(
       : progressiveCfdMaterialDomainRecoveryAvailableSql("unit");
     const extensionPriority = globalRank ? sql`unit.id IN (SELECT extension.unit_id FROM progressive_cfd_budget_extensions extension
       WHERE extension.state='pending')` : pendingBudgetExtension;
+    const candidateFrom = sql`FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
+    JOIN progressive_generations generation ON generation.id = work.generation_id
+    JOIN polar_analysis_targets target ON target.id = work.target_id`;
+    const candidateGuard = sql`generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
+      ${preferredWork}
+      AND (work.stage = 3 OR ${cohortInitialized})
+      AND ${targetFilter}
+      AND ${familyFilter}
+      AND ${recoveryOwner}
+      AND ${previousExecutionStopped}
+      AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
+      AND generation.status = 'active' AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
+      AND (generation.benchmark_only = false OR work.stage = 2)
+      AND (work.stage <> 3 OR ${preciseTargetReady})
+      AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
+      AND unit.state = 'pending' AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
+      AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
+      AND (unit.purpose <> 'adaptive' OR ${initialCoverageComplete})`;
     if (campaign.all_stage3) {
       const selectStage3Candidate = async (
         machPredicate: SQL,
@@ -545,24 +581,6 @@ export async function claimProgressiveCfdUnit(
         SELECT ${selectedId}::uuid AS id
       )`;
     } else {
-      const candidateFrom = sql`FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
-      JOIN progressive_generations generation ON generation.id = work.generation_id
-      JOIN polar_analysis_targets target ON target.id = work.target_id`;
-      const candidateGuard = sql`generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
-        ${preferredWork}
-        AND (work.stage = 3 OR ${cohortInitialized})
-        AND ${targetFilter}
-        AND ${familyFilter}
-        AND ${recoveryOwner}
-        AND ${previousExecutionStopped}
-        AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
-        AND generation.status = 'active' AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
-        AND (generation.benchmark_only = false OR work.stage = 2)
-        AND (work.stage <> 3 OR ${preciseTargetReady})
-        AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
-        AND unit.state = 'pending' AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
-        AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
-        AND (unit.purpose <> 'adaptive' OR ${initialCoverageComplete})`;
       const candidateOrder = sql`CASE WHEN ${materialPriority} THEN 0 ELSE 1 END,
         CASE WHEN target.mach < 1.0 THEN 0 WHEN target.mach >= 1.0 THEN 1 ELSE 2 END,
         CASE WHEN target.mach >= 1.0 THEN target.mach END ASC NULLS LAST,
@@ -621,8 +639,8 @@ export async function claimProgressiveCfdUnit(
         // join can be reordered behind the expensive unrestricted scan.
       }
     }
-    const readSelectedUnit = (selection: SQL, heads?: SQL) => connection.execute(sql`
-      WITH ${progressiveAdmissionFrontierSql(String(epoch.id))}${cohortReadiness}${heads ? sql`, ${heads}` : sql``}, ${selection}
+    const readSelectedUnit = (selection: SQL, heads?: SQL, includeAdmission = true) => connection.execute(sql`
+      WITH ${includeAdmission ? sql`${progressiveAdmissionFrontierSql(String(epoch.id))}${cohortReadiness}, ` : sql``}${heads ? sql`${heads}, ` : sql``}${selection}
       SELECT unit.id, unit.work_id, work.generation_id, work.target_id, scope.revision_id,
         work.stage, unit.purpose, unit.attempts, unit.aoa_deg, ${effectiveRecipe} AS recipe, target.physical,
         ${alternateLowPrecise ? sql`CASE WHEN ${lowPrecise} AND NOT ${pendingBudgetExtension}
@@ -660,7 +678,7 @@ export async function claimProgressiveCfdUnit(
       ? await readSelectedUnit(candidatePrefix.selected, candidatePrefix.heads)
       : [];
     if (!candidates.length) candidates = await readSelectedUnit(selected);
-    const [unit] = candidates as unknown as Array<{
+    let [unit] = candidates as unknown as Array<{
       id: string;
       work_id: string;
       generation_id: string;
@@ -685,6 +703,134 @@ export async function claimProgressiveCfdUnit(
       budget_extension_seconds: number | null;
     }>;
     if (!unit) return null;
+    // Resolve ALL policy keys through the unchanged ordinary selector first.
+    // Only its ordinary low-precise partition may exchange ordinal order for
+    // a completion opportunity. Checkpoint/material and measured turns never
+    // consume this cursor, nor do pinned claims or same-target batch fills.
+    const completionTurn = alternateLowPrecise && unit.precise_turn_measured === false;
+    let nextCompletionCursor: PreciseCompletionCursor | null = null;
+    if (completionTurn) {
+      const saved = turn?.precise_completion_cursor as Partial<PreciseCompletionCursor> | undefined;
+      // Independent scope tags matter during rolling upgrades: older apps
+      // update the stage/class row's plan/epoch without knowing this column.
+      const current = saved?.version === 1 && saved.epochId === String(epoch.id)
+        && saved.planRevisionId === String(campaign.current_plan_revision_id) ? saved : undefined;
+      const completionOpportunity = current?.lastCompletion !== true;
+      nextCompletionCursor = {
+        version: 1, epochId: String(epoch.id), planRevisionId: String(campaign.current_plan_revision_id),
+        lastCompletion: completionOpportunity,
+        generationId: current?.generationId ?? null, targetId: current?.targetId ?? null,
+      };
+      if (completionOpportunity) {
+        const winner = unit;
+        const capacity = Math.min(input.maximumUnits ?? 1, MAX_PRECISE_CFD_BATCH_UNITS);
+        const cursor = current?.generationId === winner.generation_id ? current.targetId : null;
+        // Two disjoint index ranges implement wrap, with at most 64 work
+        // scopes in total. Expensive unit/attempt predicates run only AFTER
+        // this bounded discovery, never in the traversal or a campaign sort.
+        const scopes = async (after: boolean, limit: number) => connection.execute(sql`
+          SELECT work.id, work.target_id FROM progressive_work work
+          WHERE work.generation_id=${winner.generation_id}::uuid AND work.stage=3 AND work.state='pending'
+            ${cursor ? (after ? sql`AND work.target_id > ${cursor}` : sql`AND work.target_id <= ${cursor}`) : sql``}
+          ORDER BY work.target_id, work.id LIMIT ${limit}
+        `);
+        const heads = [...await scopes(true, PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT)];
+        if (cursor && heads.length < PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT)
+          heads.push(...await scopes(false, PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT - heads.length));
+        nextCompletionCursor.generationId = winner.generation_id;
+        nextCompletionCursor.targetId = cursor ?? null;
+        if (heads.length) {
+          const summaries = await connection.execute(sql`
+            /* bounded precise completion summaries: indexed per-work counts */
+            SELECT work.id, work.target_id, cardinality(scope.angles) AS total,
+              (SELECT count(*)::int FROM (SELECT 1 FROM progressive_cfd_units done
+                WHERE done.work_id=work.id AND done.state='complete' LIMIT ${COMPLETION_GRID_LIMIT + 1}) completed) AS completed,
+              (SELECT count(*)::int FROM (SELECT 1 FROM progressive_cfd_units pending
+                WHERE pending.work_id=work.id AND pending.state='pending' LIMIT ${COMPLETION_GRID_LIMIT + 1}) remaining) AS remaining
+            FROM unnest(ARRAY[${sql.join(heads.map(head => sql`${head.id}::uuid`), sql`, `)}]) head(id)
+            JOIN progressive_work work ON work.id=head.id
+            JOIN progressive_generation_targets scope ON scope.generation_id=work.generation_id AND scope.target_id=work.target_id
+            JOIN polar_analysis_targets target ON target.id=work.target_id
+            WHERE cardinality(scope.angles) BETWEEN 2 AND ${COMPLETION_GRID_LIMIT}
+              AND target.mach >= 0 AND target.mach < 1
+          `);
+          const ranked = summaries.filter(row => Number(row.completed) > 0 && Number(row.remaining) > 0
+            && Number(row.completed) + Number(row.remaining) === Number(row.total));
+          ranked.sort((a, b) => Number(Number(b.remaining) <= capacity) - Number(Number(a.remaining) <= capacity)
+            || (Number(a.remaining) <= capacity ? Number(a.remaining) - Number(b.remaining)
+              : Number(b.completed) / Number(b.total) - Number(a.completed) / Number(a.total))
+            || String(a.target_id).localeCompare(String(b.target_id)));
+          const potential = new Set(ranked.map(row => String(row.id)));
+          const oldest = heads.find(head => potential.has(String(head.id)));
+          // Spend one exact probe on the oldest undispatched candidate, then
+          // at most two on the best completion alternatives. Ranking alone can
+          // repeatedly rediscover the same unclaimable leaders. Advancing only
+          // the examined/cheaply rejected contiguous prefix guarantees progress
+          // through them without hiding a later target behind that prefix.
+          const alternatives = oldest ? [ranked.find(row => row.id === oldest.id)!,
+            ...ranked.filter(row => row.id !== oldest.id).slice(0, PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT - 1)] : [];
+          const examined = new Set<string>();
+          const qualified = new Map<string, string>();
+          const unavailable = new Error("completion remainder no longer homogeneous and claimable");
+          for (const scope of alternatives) {
+            examined.add(String(scope.id));
+            try {
+              const id = await connection.transaction(async tx => {
+                // Exact guards and row locks for EVERY remaining angle. A
+                // nonlocal checkpoint, foreign owner, future retry, exhausted
+                // allocation, leased/locked angle, class or purpose mismatch
+                // rejects the entire opportunity and releases its probe locks.
+                const remainder = await tx.execute(sql`
+                  /* bounded precise completion exact alternative */
+                  WITH ${progressiveAdmissionFrontierSql(String(epoch.id))}${cohortReadiness}
+                  SELECT unit.id, unit.ordinal, unit.aoa_deg, scope.angles, ${effectiveRecipe} AS recipe,
+                    ${effectiveBudget} - unit.active_seconds AS remaining_active_seconds,
+                    unit.active_budget_seconds - unit.active_seconds AS ordinary_fill_seconds,
+                    ${recoveryParent} AS recovery_parent_job_id
+                  ${candidateFrom}
+                  JOIN progressive_generation_targets scope ON scope.generation_id=work.generation_id AND scope.target_id=work.target_id
+                  WHERE work.id=${scope.id}::uuid AND ${candidateGuard}
+                    AND work.generation_id=${winner.generation_id}::uuid AND work.stage=3
+                    AND target.mach >= 0 AND target.mach < 1 AND unit.purpose='precise'
+                    AND NOT ${pendingBudgetExtension} AND NOT ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit")}
+                    AND NOT ${measuredSteady}
+                    AND unit.retry_after IS NOT DISTINCT FROM
+                      (SELECT retry_after FROM progressive_cfd_units WHERE id=${winner.id}::uuid)
+                  ORDER BY unit.ordinal LIMIT ${COMPLETION_GRID_LIMIT + 1}
+                  FOR UPDATE OF generation, work, unit SKIP LOCKED
+                `);
+                const first = remainder[0];
+                if (!first || remainder.length !== Number(scope.remaining)
+                    || remainder.some(row => row.aoa_deg !== (row.angles as number[])[Number(row.ordinal)]))
+                  throw unavailable;
+                const compatible = remainder.filter(row => canonicalAnalysisJson(row.recipe) === canonicalAnalysisJson(first.recipe)
+                  && row.recovery_parent_job_id === first.recovery_parent_job_id
+                  && (input.solverBudgetVersion === 2 || row.ordinary_fill_seconds === first.remaining_active_seconds));
+                if (compatible.length < Math.min(capacity, remainder.length)) throw unavailable;
+                return String(first.id);
+              });
+              qualified.set(String(scope.id), id);
+            } catch (error) {
+              if (error !== unavailable) throw error;
+            }
+          }
+          for (const head of heads) {
+            if (potential.has(String(head.id)) && !examined.has(String(head.id))) break;
+            nextCompletionCursor.targetId = String(head.target_id);
+          }
+          const chosen = ranked.find(row => qualified.has(String(row.id)));
+          if (chosen) {
+            // Qualifying probes hold locks on this same backend, including
+            // any original ordinary head. SKIP LOCKED skips other backends'
+            // locks, so these locks neither remove nor reorder normal fills.
+            // Only the chosen target is leased by the unchanged batch filler.
+            const [replacement] = await readSelectedUnit(sql`selected AS MATERIALIZED (
+              SELECT ${qualified.get(String(chosen.id))!}::uuid AS id)`, undefined, false);
+            if (replacement) unit = replacement as typeof winner;
+          }
+        }
+      }
+    }
     const token = randomUUID();
     const enabledGuard = input.requireSweeperEnabled
       ? sql`AND EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)`
@@ -732,15 +878,19 @@ export async function claimProgressiveCfdUnit(
         || (unit.stage === 3 && unit.purpose === "precise"));
     if (stageTurn || unit.precise_turn_measured !== null)
       await connection.execute(sql`
-        INSERT INTO progressive_cfd_claim_turns(campaign_id,epoch_id,plan_revision_id,last_stage,last_precise_measured)
+        INSERT INTO progressive_cfd_claim_turns(campaign_id,epoch_id,plan_revision_id,last_stage,last_precise_measured,precise_completion_cursor)
         VALUES(${campaign.id}::uuid,${epoch.id}::uuid,${campaign.current_plan_revision_id}::uuid,
-          ${stageTurn ? unit.stage : turn?.last_stage ?? 3}, ${unit.precise_turn_measured ?? lastMeasured})
+          ${stageTurn ? unit.stage : turn?.last_stage ?? 3}, ${unit.precise_turn_measured ?? lastMeasured},
+          ${JSON.stringify(nextCompletionCursor ?? {})}::jsonb)
         ON CONFLICT(campaign_id) DO UPDATE SET epoch_id=excluded.epoch_id,
           plan_revision_id=excluded.plan_revision_id,last_stage=excluded.last_stage,
-          last_precise_measured=excluded.last_precise_measured
+          last_precise_measured=excluded.last_precise_measured,
+          precise_completion_cursor=CASE WHEN ${nextCompletionCursor !== null}
+            THEN excluded.precise_completion_cursor ELSE progressive_cfd_claim_turns.precise_completion_cursor END
         WHERE (progressive_cfd_claim_turns.epoch_id, progressive_cfd_claim_turns.plan_revision_id,
           progressive_cfd_claim_turns.last_stage, progressive_cfd_claim_turns.last_precise_measured) IS DISTINCT FROM
           (excluded.epoch_id, excluded.plan_revision_id, excluded.last_stage, excluded.last_precise_measured)
+          OR (${nextCompletionCursor !== null} AND progressive_cfd_claim_turns.precise_completion_cursor IS DISTINCT FROM excluded.precise_completion_cursor)
       `);
     return {
       id: unit.id,
@@ -794,7 +944,9 @@ export async function claimProgressiveCfdBatch(
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
     if (!input.acquireAdmissionAfterCampaign && !(await tryProgressiveAdmissionLock(connection))) return [];
-    const first = await claimProgressiveCfdUnit(connection, input);
+    const first = await claimProgressiveCfdUnit(connection, {
+      ...input, maximumUnits: input.maximumUnits ?? MAX_PRECISE_CFD_BATCH_UNITS,
+    });
     if (!first) {
       // Release any campaign/advisory locks from the empty first pass before
       // its caller retries using the normal waiting campaign selector.

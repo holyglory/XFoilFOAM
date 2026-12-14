@@ -7761,9 +7761,13 @@ export const progressiveCfdClaimTurns = pgTable(
       .references(() => simCampaignPlanRevisions.id, { onDelete: "cascade" }),
     lastStage: smallint("last_stage").notNull(),
     lastPreciseMeasured: boolean("last_precise_measured").notNull().default(false),
+    // Scheduling cursor carries independent epoch/plan tags for old-app writes.
+    preciseCompletionCursor: jsonb("precise_completion_cursor").notNull().default(sql`'{}'::jsonb`),
   },
   (table) => ({
     stageCheck: check("progressive_cfd_claim_turns_last_stage_check", sql`${table.lastStage} IN (2, 3)`),
+    completionCursorCheck: check("progressive_cfd_claim_turns_completion_cursor_check",
+      sql`jsonb_typeof(${table.preciseCompletionCursor}) = 'object'`),
   }),
 );
 

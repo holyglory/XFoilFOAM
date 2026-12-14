@@ -10,6 +10,17 @@ import xml.etree.ElementTree as ET
 
 REQUIRED = {
     "campaign": [
+        ("precise-completion-local-fairness-rollback", r"completion-aware precise closes the exact two-angle grid", 1),
+        ("precise-completion-ordinary-guards", r"completion-aware precise refuses incomplete, incompatible and guarded remainders", 1),
+        ("precise-completion-bounded-cursor", r"completion-aware precise bounds indexed discovery", 1),
+        ("precise-completion-registered-refusals", r"completion-aware precise registered dispatch preserves budgets", 1),
+        ("precise-completion-measured-turn", r"alternates measured operator-requeued steady repairs", 1),
+        ("precise-completion-fast-turn", r"gives required low initial FAST retries", 1),
+        ("precise-completion-batch-turn", r"keeps a reserved low initial FAST retry batch", 1),
+        ("precise-completion-untouched-fast", r"prioritizes untouched initial fast anchors", 1),
+        ("precise-completion-enrollment-barrier", r"inherits priority on new-profile enrollment", 1),
+        ("precise-completion-ordinal-fallback", r"claims multiple precise units in order", 2),
+        ("precise-completion-full-prefix-fallback", r"preserves candidate-prefix eligibility", 1),
         ("nul-rans", r"ingests native NUL failure diagnostics.*\(stage 2\)", 1),
         ("nul-urans", r"ingests native NUL failure diagnostics.*\(stage 3\)", 1),
         ("aged-polls", r"polls long-unpolled and incremental jobs", 1),

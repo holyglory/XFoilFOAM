@@ -75,6 +75,69 @@ def test_intentionally_unselected_unrelated_tests_may_be_skipped(tmp_path):
     assert result.returncode == 0
 
 
+def completion_campaign_report() -> ET.Element:
+    suite = ET.Element("testsuite", name="Vitest campaign completion fixture")
+    # Independent journey names: deleting a requirement from the verifier must
+    # fail its must-catch test, rather than silently deleting the test's input.
+    names = [
+        "completion-aware precise closes the exact two-angle grid",
+        "completion-aware precise refuses incomplete, incompatible and guarded remainders",
+        "completion-aware precise bounds indexed discovery",
+        "completion-aware precise registered dispatch preserves budgets",
+        "alternates measured operator-requeued steady repairs",
+        "gives required low initial FAST retries",
+        "keeps a reserved low initial FAST retry batch",
+        "prioritizes untouched initial fast anchors",
+        "inherits priority on new-profile enrollment",
+        "claims multiple precise units in order (ordinary)",
+        "claims multiple precise units in order (retry)",
+        "preserves candidate-prefix eligibility",
+        "ingests native NUL failure diagnostics (stage 2)",
+        "ingests native NUL failure diagnostics (stage 3)",
+        "polls long-unpolled and incremental jobs",
+        "keeps exact checkpoint ownership remote source=false",
+        "keeps exact checkpoint ownership remote source=true",
+        "uses the effective stage for remote low precise",
+        "uses the effective stage for remote existing high",
+        "admits one exact saved-case FAST continuation",
+        "continues one bounded precise full-URANS case",
+        "reconciles budget stops without releasing work",
+        "reopens only settled FAST budget gaps",
+        "refuses FAST budget extension with three ordinary attempts",
+        "progressive remote dispatch composes only after authenticated capabilities",
+        "prefers one complete registered short-work group",
+        "keeps campaign coverage tied to stored predictions and each current target scope",
+        "opens the precise grid only after bounded fast work closes",
+        "waits for a refreshed fit without starving a different ready campaign",
+        "closes settled fast anchors without a NeuralFoil prior (local)",
+        "closes settled fast anchors without a NeuralFoil prior (remote)",
+        "progressive remote dispatch pins one exact request",
+    ]
+    for name in names:
+        ET.SubElement(suite, "testcase", classname="test/campaign-profile-enrollment.test.ts", name=name)
+    return suite
+
+
+def test_campaign_gate_requires_executed_completion_and_existing_priority_journeys(tmp_path):
+    result, coverage = verify(tmp_path, completion_campaign_report(), "campaign")
+    assert result.returncode == 0, result.stderr
+    assert coverage.get("failures") == "0"
+
+
+@pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
+@pytest.mark.parametrize("index", range(12))
+def test_campaign_gate_refuses_missing_completion_or_policy_evidence(tmp_path, missing_kind, index):
+    suite = completion_campaign_report()
+    case = suite[index]
+    if missing_kind == "absent":
+        suite.remove(case)
+    else:
+        ET.SubElement(case, missing_kind)
+    result, coverage = verify(tmp_path, suite, "campaign")
+    assert result.returncode == 1
+    assert int(coverage.get("failures")) > 0
+
+
 def steady_media_report() -> ET.Element:
     suite = ET.Element("testsuite", name="Vitest steady recovery fixture")
     names = ["recovers unclassified ingested precise steady evidence through first archive media repair and regular stable-ID public reads",
