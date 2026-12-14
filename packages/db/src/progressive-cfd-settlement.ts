@@ -9,6 +9,7 @@ import { analysisContentHash, canonicalAnalysisJson, createAnalysisTarget, type 
 import type { DB } from "./client";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { progressiveUnsteadyRecipe } from "./progressive-cfd-numerical-recovery";
+import { verifyRepairedOriginalSweepFull } from "./progressive-repaired-full-verification";
 import { unclaimedPreciseCompletionRetrySql } from "./progressive-completion-retry";
 import { assertProgressiveRemoteEvidenceAttempt } from "./progressive-remote-evidence-receipts";
 import { readSelectedPrecisePointSource } from "./progressive-remote-retention";
@@ -134,7 +135,7 @@ export async function withRepairedProgressiveCfdEvidence(
           attempt.sim_job_id, attempt.execution_recipe_id, attempt.finished_at,
           recipe.source_revision_id, recipe.execution_revision_id, recipe.recipe AS execution_recipe,
           generation_scope.revision_id AS scope_revision_id,
-          raw.airfoil_id, raw.engine_job_id, raw.engine_case_slug, ${attemptDigestColumns(sql`raw`)},
+          raw.id AS result_attempt_id, raw.result_id, raw.airfoil_id, raw.engine_job_id, raw.engine_case_slug, ${attemptDigestColumns(sql`raw`)},
           evidence.evidence_signature AS payload_signature,
           raw.status AS raw_status, raw.source AS raw_source, raw.valid_for_polar,
           raw.converged, raw.stalled, raw.unsteady, raw.cl, raw.cd, raw.cm,
@@ -265,10 +266,21 @@ export async function withRepairedProgressiveCfdEvidence(
         !matchesOriginalAttemptDigest(scope, scope.payload_signature)
       )
         return "waiting";
-      if (
-        analysisContentHash(scope.execution_recipe) !==
-        analysisContentHash(scope.recipe)
-      ) {
+      let originalSweepVerification = false;
+      const changedRecipe = analysisContentHash(scope.execution_recipe) !== analysisContentHash(scope.recipe);
+      if (changedRecipe) {
+        const [claimedPlan] = await connection.execute(sql`
+          SELECT plan.ordinal FROM progressive_cfd_recovery_claims claim
+          JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id
+          WHERE claim.attempt_token=${scope.token}::uuid FOR SHARE OF claim,plan
+        `);
+        if (claimedPlan?.ordinal === 2) {
+          if (!(await verifyRepairedOriginalSweepFull(connection, scope, String(campaign.id), String(epoch.id))))
+            return "waiting";
+          originalSweepVerification = true;
+        }
+      }
+      if (changedRecipe && !originalSweepVerification) {
         const [recovery] = await connection.execute(sql`
           SELECT plan.reason, plan.recipe, plan.diagnostic_signature,
             parent.token, parent.execution_recipe_id,
@@ -495,7 +507,7 @@ export async function withRepairedProgressiveCfdEvidence(
               !failure.code && !failure.cause?.code) return "waiting";
           throw error;
         }
-        if (steady) {
+        if (steady || originalSweepVerification) {
           try {
             const signed = verifyProgressiveRemoteExecution(remote.envelope, {
               executionId: String(job.id), solverId: String(remote.solver_id),
@@ -503,7 +515,7 @@ export async function withRepairedProgressiveCfdEvidence(
             });
             const snapshot = scope.snapshot as SimulationSetupSnapshot;
             const physical = scope.physical as AnalysisPhysical;
-            if (!snapshot.material || !precisePointMatchesSignedSolver("rans", snapshot, scope.execution_recipe, signed.request) ||
+            if (!snapshot.material || !precisePointMatchesSignedSolver(steady ? "rans" : "urans", snapshot, scope.execution_recipe, signed.request) ||
                 !signed.scope.units.some(unit => unit.unitId === scope.unit_id && unit.token === scope.token && unit.alpha === scope.aoa_deg) ||
                 createAnalysisTarget({ airfoilId: String(scope.airfoil_id), points: scope.points as Array<{ x: number; y: number }>,
                   snapshot, material: { ...snapshot.material, speedOfSound: snapshot.material.speedOfSound ?? null },
@@ -523,17 +535,33 @@ export async function withRepairedProgressiveCfdEvidence(
             const verified = await assertProgressiveRemoteEvidenceAttempt(connection, {
               ...point.source.delivery, resultAttemptId: input.resultAttemptId,
             }, true);
-            const payload = verified.payload as Record<string, unknown>;
-            const hold = payload.rans_hold_certificate ?? payload.ransHoldCertificate ?? null;
-            const classification = classifyPolarEvidence([{
-              a: Number(scope.aoa_deg), cl: scope.cl as number | null, cd: scope.cd as number | null, cm: scope.cm as number | null,
-              status: "done", source: "solved", regime: "rans", fidelity: "rans", validForPolar: true,
-              converged: true, stalled: false, unsteady: false, error: scope.raw_error as string | null,
-              firstOrderFallback: scope.first_order_fallback as boolean | null,
-              finalResidual: scope.final_residual as number | null, iterations: scope.iterations as number | null,
-              ransHoldCertificate: hold as PolarEvidencePoint["ransHoldCertificate"],
-            }]).classifications[0];
-            if (classification?.state !== "accepted") return "waiting";
+            if (steady) {
+              const payload = verified.payload as Record<string, unknown>;
+              const hold =
+                payload.rans_hold_certificate ?? payload.ransHoldCertificate ?? null;
+              const classification = classifyPolarEvidence([
+                {
+                  a: Number(scope.aoa_deg),
+                  cl: scope.cl as number | null,
+                  cd: scope.cd as number | null,
+                  cm: scope.cm as number | null,
+                  status: "done",
+                  source: "solved",
+                  regime: "rans",
+                  fidelity: "rans",
+                  validForPolar: true,
+                  converged: true,
+                  stalled: false,
+                  unsteady: false,
+                  error: scope.raw_error as string | null,
+                  firstOrderFallback: scope.first_order_fallback as boolean | null,
+                  finalResidual: scope.final_residual as number | null,
+                  iterations: scope.iterations as number | null,
+                  ransHoldCertificate: hold as PolarEvidencePoint["ransHoldCertificate"],
+                },
+              ]).classifications[0];
+              if (classification?.state !== "accepted") return "waiting";
+            }
           } catch (error) {
             const failure = error as { code?: unknown; cause?: { code?: unknown } };
             if (error instanceof Error && ["Error", "ProgressiveRemoteEvidenceConflict"].includes(error.name) &&

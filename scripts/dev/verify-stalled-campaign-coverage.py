@@ -141,6 +141,10 @@ REQUIRED = {
     "media": [
         ("persistent-media-repair", r"media-repair\.test", 1),
         ("media-worker-policy", r"media-repair-worker-policy", 1),
+        *[(f"full-repaired-precalc-{origin}", rf"publishes only the exact repaired original-sweep FULL, with independently accepted PRECALC \(remote PRECALC={origin}\)$", 1)
+          for origin in ("false", "true")],
+        *[(f"full-repaired-proof-{group}", rf"refuses original-sweep FULL publication after exact {group} proof changes$", 1)
+          for group in ("lineage", "evidence", "ownership")],
         ("steady-first-repair-public-journey", r"recovers unclassified ingested precise steady evidence through first archive media repair and regular stable-ID public reads$", 1),
         ("steady-review-contention-replay", r"retries precise steady publication after real review-lock contention without rerendering or changing solver allowances$", 1),
         *[(f"steady-archived-source-{scenario}", rf"requires authenticated archived signed steady sources prepared before publication \({re.escape(scenario)}\)$", 1)

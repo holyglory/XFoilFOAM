@@ -6192,10 +6192,15 @@ export async function publishRepairedResultAttempt(opts: {
       return outcome;
     },
   );
-  const [source] = await opts.db.select({ simJobId: resultAttempts.simJobId, regime: resultAttempts.regime })
+  const [source] = await opts.db.select({ simJobId: resultAttempts.simJobId, regime: resultAttempts.regime,
+    originalSweepVerification: sql<boolean>`EXISTS (SELECT FROM progressive_cfd_evidence evidence
+      JOIN progressive_cfd_recovery_claims claim ON claim.attempt_token=evidence.attempt_token
+      JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id
+      WHERE evidence.result_attempt_id=${resultAttempts.id} AND plan.ordinal=2
+        AND plan.reason='accepted_precalc' AND plan.scope='original_sweep')` })
     .from(resultAttempts).where(and(eq(resultAttempts.id, opts.resultAttemptId), eq(resultAttempts.resultId, opts.resultId)));
   const reader = progressiveRetentionReader();
-  if (source?.regime === "rans" && source.simJobId && reader && !is(opts.db, PgTransaction))
+  if ((source?.regime === "rans" || source?.originalSweepVerification) && source.simJobId && reader && !is(opts.db, PgTransaction))
     return withPreparedProgressiveRemoteRetention(opts.db, source.simJobId, reader, publish, [opts.resultAttemptId]);
   return publish();
 }

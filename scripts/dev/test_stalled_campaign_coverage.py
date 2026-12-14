@@ -160,6 +160,10 @@ def steady_media_report() -> ET.Element:
                                "new-owner", "competing-promise", "live-ingestion", "wrong-condition", "wrong-target", "wrong-recipe", "changed-signed-request",
                                "revoked-sender", "unsigned-source", "wrong-receipt", "missing-stop", "changed-stop", "wrong-archive-generation",
                                "missing-archive-member", "changed-hold", "stale-classification", "public-disqualification")]
+    names += [f"publishes only the exact repaired original-sweep FULL, with independently accepted PRECALC (remote PRECALC={origin})"
+              for origin in ("false", "true")]
+    names += [f"refuses original-sweep FULL publication after exact {group} proof changes"
+              for group in ("lineage", "evidence", "ownership")]
     for name in names:
         ET.SubElement(suite, "testcase", classname="test/media-repair.test.ts", name=name)
     ET.SubElement(suite, "testcase", classname="test/media-repair-worker-policy.test.ts", name="worker policy")
@@ -173,8 +177,8 @@ def test_media_gate_requires_the_complete_steady_public_and_negative_journeys(tm
 
 
 @pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
-@pytest.mark.parametrize("index", [0, 1, 2, 3, 5, 9, -2])
-def test_media_gate_refuses_missing_steady_positive_proof_scope_or_public_downgrade(tmp_path, missing_kind, index):
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 5, 9, -7, -6, -5, -4, -3, -2])
+def test_media_gate_refuses_missing_steady_or_full_proof_or_public_downgrade(tmp_path, missing_kind, index):
     suite = steady_media_report()
     case = suite[index]
     if missing_kind == "absent":
