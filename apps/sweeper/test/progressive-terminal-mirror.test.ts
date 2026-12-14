@@ -737,6 +737,9 @@ describe("registered terminal progressive mirror reconciliation", () => {
         vi.unstubAllEnvs();
       }
     },
-    30000,
+    // The full transaction includes both normalized and diagnostic replays.
+    // Give it the integration suite's budget so its role teardown finishes
+    // before the next fixture takes ownership of the process environment.
+    120_000,
   );
 });
