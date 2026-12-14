@@ -849,6 +849,9 @@ it.each(["success", "lost-custody", "bad-bytes"] as const)(
         await connection.transaction(async tx => {
           const db = tx as unknown as DB;
           await replayProgressiveWorkerOutbox(db, input, { apply: true });
+          // Exercise the real SQL/Node credential hash comparison with UTF-8
+          // bytes while nullable registration/link fields remain in the binding.
+          await db.execute(sql`UPDATE sync_api_settings SET remote_solver_auth_token=${"fixture-credential-é"}`);
           const point = input.points[0]!;
           const archived = await archiveReportFixture(db, "worker", input.executionId, point.sequence);
           const read = vi.fn(async () => kind === "bad-bytes" ? archived.text + " " : archived.text);
@@ -1010,6 +1013,10 @@ it.each([
   [
     "missing credential",
     sql`UPDATE sync_api_settings SET remote_solver_auth_token=''`,
+  ],
+  [
+    "null credential",
+    sql`UPDATE sync_api_settings SET remote_solver_auth_token=NULL`,
   ],
   [
     "wrong failure sequence",

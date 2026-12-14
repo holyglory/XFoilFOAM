@@ -198,14 +198,14 @@ async function workerDeliveryOwner(db: DB, identity: Omit<ProgressiveReportArchi
   // exact local hub binding. Recheck these before every prepared/in-flight hit.
   const native = identity.archiveFormat === "shared-result-v1" || (identity.archiveFormat === "jsonl" &&
     identity.objectKey.endsWith(`/remote/${identity.executionId}/${identity.storedSha256}.jsonl.gz`));
-  const [binding] = await db.execute(sql`SELECT encode(digest(jsonb_build_array(
+  const [binding] = await db.execute(sql`SELECT encode(sha256(convert_to(jsonb_build_array(
       settings.instance_id,settings.remote_solver_registered_id,settings.upstream_base_url,
       settings.remote_solver_auth_token,registration.id,registration.instance_id,registration.revoked_at,
       job.request_payload->'remoteProgressiveExecution',job.request_payload->'upstreamBaseUrl',
       promise.id,promise.registered_solver_id,promise.source_base_url,
       link.hub_bundle_id,link.read_identity,link.worker_instance,link.registered_solver_id,link.promise_id,
       link.assignment_signature,link.upstream_base_url,link.inventory_signature,
-      to_jsonb(link.*)->'shared_result_object',to_jsonb(link.*)->'point_anchors')::text,'sha256'),'hex') AS worker_read_binding,
+      to_jsonb(link.*)->'shared_result_object',to_jsonb(link.*)->'point_anchors')::text,'UTF8')),'hex') AS worker_read_binding,
       (registration.id=${owner.solverId}::uuid AND registration.instance_id=settings.instance_id::text
        AND registration.revoked_at IS NULL AND link.worker_instance=settings.instance_id
        AND link.registered_solver_id=${owner.solverId}::uuid AND link.promise_id=${owner.promiseId}::uuid
@@ -247,7 +247,7 @@ async function workerDeliveryOwner(db: DB, identity: Omit<ProgressiveReportArchi
       AND link.sim_job_id=report.sim_job_id AND link.sequence=report.sequence
     WHERE settings.id=1 AND settings.instance_id=${owned.workerInstance}::uuid
       AND settings.remote_solver_registered_id=${owner.solverId}::uuid
-      AND encode(digest(settings.remote_solver_auth_token,'sha256'),'hex')=${createHash("sha256").update(owned.authToken).digest("hex")}`);
+      AND encode(sha256(convert_to(settings.remote_solver_auth_token,'UTF8')),'hex')=${createHash("sha256").update(owned.authToken).digest("hex")}`);
   signal.throwIfAborted();
   if (!SHA256.test(String(binding?.worker_read_binding)) || (native && binding.native_binding_valid !== true))
     throw new Error("Archived worker report lacks its current exact delivery owner binding");
