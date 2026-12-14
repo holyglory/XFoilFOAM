@@ -97,8 +97,8 @@ case "$campaign_profile" in
       --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml" || campaign_status=$?
     ;;
   *)
-    # Each invocation is a Coordinator case with postgres="default". Never
-    # inherit an absent DATABASE_URL by falling back to the shared dev database.
+    # The registered round uses the run's disposable PostgreSQL container.
+    # Other profiles each use an isolated case clone of the same version.
     : "${DATABASE_URL:?Isolated case PostgreSQL required}"
     : "${PGHOST:?Coordinator PostgreSQL host required}"
     : "${PGPORT:?Coordinator PostgreSQL port required}"
@@ -120,9 +120,14 @@ if (connection.scheme not in {"postgres", "postgresql"}
 PY
     export PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB=1
     if [[ "$campaign_profile" == campaign ]]; then
-      # This suite checks ownership and emptiness, then migrates the assigned
-      # case database itself. It must not create another database on the host.
-      export CAMPAIGN_ENROLLMENT_CASE_DB=1
+      # The real dispatch test clones an enrollment DB into separate hub
+      # and worker databases. Only the run fixture owns its disposable server.
+      [[ "$PGHOST" == 127.0.0.1 && "$PGDATABASE" == aerodb && "$PGPORT" =~ ^[0-9]+$ \
+         && "$PGPORT" != 5432 && "$PGPORT" != 5544 ]] || {
+        echo 'Registered dispatch requires the Coordinator run PostgreSQL fixture' >&2
+        exit 2
+      }
+      unset CAMPAIGN_ENROLLMENT_CASE_DB
     else
       /usr/bin/corepack pnpm --filter @aerodb/db migrate
       /usr/bin/corepack pnpm --filter @aerodb/db seed
