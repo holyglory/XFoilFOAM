@@ -102,15 +102,15 @@ export function progressiveCohortReadinessSql(
   generationFilter: SQL = sql`TRUE`,
   includeInitialized = true,
   requestedWorkId?: string,
+  initialCoverageMode: "default" | "split_cohort" = "default",
 ) {
-  const fullInitialCoverage = sql`NOT EXISTS (
+  const fullInitialCoverage = initialCoverageMode === "split_cohort"
+    ? progressiveStageInitialCoverageSql()
+    : sql`NOT EXISTS (
         SELECT 1 FROM progressive_work sibling
         LEFT JOIN progressive_generation_cohort_targets member ON member.generation_id = sibling.generation_id AND member.target_id = sibling.target_id
         WHERE sibling.generation_id = generation.id AND sibling.stage = 2
-          AND (active.cohort IS NULL OR member.cohort = active.cohort) AND sibling.state NOT IN ('complete', 'gap')
-          AND (NOT EXISTS (SELECT 1 FROM progressive_cfd_units initial WHERE initial.work_id = sibling.id AND initial.purpose = 'initial')
-            OR EXISTS (SELECT 1 FROM progressive_cfd_units initial WHERE initial.work_id = sibling.id
-              AND initial.purpose = 'initial' AND initial.state NOT IN ('complete', 'gap')))
+          AND (active.cohort IS NULL OR member.cohort = active.cohort) AND ${initialCoverageGapSql()}
       )`;
   // A work-scoped candidate consumes initial coverage only for a pending
   // adaptive unit. When it does, evaluate the same whole-cohort condition.
@@ -153,6 +153,32 @@ export function progressiveCohortReadinessSql(
           : sql``
       }
   )`;
+}
+
+/** Shared by the default and split-cohort query shapes. */
+function initialCoverageGapSql() {
+  return sql`sibling.state NOT IN ('complete', 'gap')
+          AND (NOT EXISTS (SELECT 1 FROM progressive_cfd_units initial WHERE initial.work_id = sibling.id AND initial.purpose = 'initial')
+            OR EXISTS (SELECT 1 FROM progressive_cfd_units initial WHERE initial.work_id = sibling.id
+              AND initial.purpose = 'initial' AND initial.state NOT IN ('complete', 'gap')))`;
+}
+
+/** Keep full-generation fallback distinct from exact cohort membership. */
+function progressiveStageInitialCoverageSql() {
+  return sql`NOT EXISTS (
+        SELECT 1 FROM progressive_work sibling
+        WHERE active.cohort IS NULL
+          AND sibling.generation_id = generation.id AND sibling.stage = 2
+          AND ${initialCoverageGapSql()}
+        UNION ALL
+        SELECT 1
+        FROM progressive_generation_cohort_targets member
+        JOIN progressive_work sibling
+          ON sibling.generation_id = member.generation_id AND sibling.target_id = member.target_id
+        WHERE active.cohort IS NOT NULL
+          AND member.generation_id = generation.id AND member.cohort = active.cohort
+          AND sibling.stage = 2 AND ${initialCoverageGapSql()}
+      )`;
 }
 
 export function progressiveLowPreciseOutstandingSql(generation = "generation") {

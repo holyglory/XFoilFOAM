@@ -193,12 +193,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await db.execute(
           sql`INSERT INTO progressive_cfd_units(id,work_id,state,purpose) VALUES (${initial}::uuid,${workId}::uuid,'pending','initial')`,
         );
-        const accepted = async (pinned: boolean) => {
+        const accepted = async (pinned: boolean, stageCoverage = false) => {
           const readiness = progressiveCohortReadinessSql(
             epoch,
             sql`generation.campaign_id=${campaignId}::uuid`,
             true,
             pinned ? workId : undefined,
+            stageCoverage ? "split_cohort" : "default",
           );
           return db.execute(sql`WITH ${readiness} SELECT unit.purpose,${progressiveCohortInitializedSql()} AS initialized,
             (unit.purpose<>'adaptive' OR ${progressiveInitialCoverageCompleteSql()}) AS coverage,
@@ -211,7 +212,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
           adaptiveCovered?: boolean,
         ) => {
           const full = await accepted(false),
-            scoped = await accepted(true);
+            scoped = await accepted(true),
+            stageFull = await accepted(false, true),
+            stageScoped = await accepted(true, true);
+          expect(stageFull).toEqual(full);
+          expect(stageScoped).toEqual(scoped);
           const consumed = (rows: typeof full) =>
             rows.map((r) => [r.purpose, r.initialized, r.coverage]);
           expect(consumed(scoped)).toEqual(consumed(full));
@@ -237,6 +242,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
           sql`INSERT INTO progressive_generation_cohort_targets VALUES (${generation}::uuid,${w.target_id},'low'),(${generation}::uuid,${high},'high')`,
         );
         await parity(true); // the uninitialized high sibling belongs to another cohort
+        // Readiness uses the presence of a policy row, even if its value is
+        // unrecognized by effective-stage admission. Preserve that distinction.
+        await db.execute(sql`UPDATE campaign_progressive_execution_policies SET policy='fixture-unknown-policy' WHERE campaign_id=${campaignId}::uuid`);
+        await parity(true);
+        await db.execute(sql`UPDATE campaign_progressive_execution_policies SET policy='subsonic-through-precise-v1' WHERE campaign_id=${campaignId}::uuid`);
         await db.execute(
           sql`INSERT INTO progressive_cfd_units(id,work_id,state,purpose) VALUES (${adaptive}::uuid,${workId}::uuid,'pending','adaptive')`,
         );
@@ -254,6 +264,22 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await db.execute(
           sql`INSERT INTO progressive_cfd_units(id,work_id,state,purpose) VALUES (${randomUUID()}::uuid,${lowWork}::uuid,'gap','initial')`,
         );
+        await parity(true, true);
+        const unassigned = "d".repeat(64);
+        const unassignedWork = await addSibling(unassigned, 0.33);
+        // Missing membership is outside named cohorts, but remains part of
+        // whole-generation fallback when there is no policy row.
+        await parity(true, true);
+        await db.execute(sql`DELETE FROM campaign_progressive_execution_policies WHERE campaign_id=${campaignId}::uuid`);
+        await parity(false, false);
+        await db.execute(sql`INSERT INTO campaign_progressive_execution_policies(campaign_id,policy)
+          VALUES (${campaignId}::uuid,'subsonic-through-precise-v1')`);
+        await parity(true, true);
+        await db.execute(sql`INSERT INTO progressive_generation_cohort_targets
+          VALUES (${generation}::uuid,${unassigned},'low')`);
+        await parity(false, false);
+        await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,state,purpose)
+          VALUES (${randomUUID()}::uuid,${unassignedWork}::uuid,'gap','initial')`);
         await parity(true, true);
       });
     });
@@ -540,7 +566,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       }, grid);
     });
 
-    it("keeps campaign preselection independent of a large evidence catalog while preserving linked-fit priority", async () => {
+    it.each(["fresh", "missing-generation-stats"] as const)("keeps campaign preselection independent of a large evidence catalog while preserving linked-fit priority (%s)", async (statistics) => {
       const started = performance.now();
       const report = (phase: string) => console.info("stage-selection catalog", {
         phase, elapsedMs: Math.round(performance.now() - started),
@@ -605,7 +631,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
         // Autovacuum cannot analyze temp tables; retain the full catalog and
         // give its selector the statistics available in production.
         await db.execute(sql`ANALYZE calculation_epochs,sim_campaigns,
-          campaign_progressive_execution_policies,progressive_generations,
+          campaign_progressive_execution_policies,
+          ${statistics === "fresh" ? sql`progressive_generations,` : sql``}
           progressive_generation_targets,progressive_work,progressive_generation_cohorts,
           progressive_generation_cohort_targets,progressive_cfd_units,progressive_cfd_attempts,
           progressive_cfd_execution_stops,progressive_cfd_evidence,progressive_cfd_evidence_reuses,
@@ -617,6 +644,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
           (SELECT count(*)::int FROM progressive_cfd_attempts) AS attempts,
           (SELECT count(*)::int FROM progressive_cfd_evidence) AS evidence`))
           .toEqual([{ targets: 20000, attempts: 20002, evidence: 20002 }]);
+        const [generationStats] = await db.execute(sql`SELECT reltuples < 0 AS missing
+          FROM pg_class WHERE oid='pg_temp.progressive_generations'::regclass`);
+        expect(generationStats.missing).toBe(statistics === "missing-generation-stats");
         report("catalog analyzed");
 
         const retained = () => db.execute(sql`SELECT
@@ -627,7 +657,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
           (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY id)) FROM sim_jobs item) AS jobs,
           (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY id)) FROM sim_campaigns item) AS campaigns`);
         const before = await retained();
-        type Plan = { "Subplan Name"?: string; "CTE Name"?: string; Plans?: Plan[] };
+        type Plan = { "Subplan Name"?: string; "CTE Name"?: string; "Relation Name"?: string; "Alias"?: string;
+          "Index Cond"?: string; Plans?: Plan[] };
         const plans: Plan[] = [];
         const dialect = new PgDialect();
         const observed = new Proxy(db, {
@@ -640,7 +671,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
                   if (key !== "execute") return Reflect.get(transaction, key, nestedReceiver);
                   return async (statement: Parameters<DB["execute"]>[0]) => {
                     const query = typeof statement === "string" ? sql.raw(statement) : statement.getSQL();
-                    if (dialect.sqlToQuery(query).sql.includes("candidate_campaigns AS MATERIALIZED")) {
+                    const rendered = dialect.sqlToQuery(query).sql;
+                    if (rendered.includes("candidate_campaigns AS MATERIALIZED") ||
+                        rendered.includes("SELECT work.id, work.generation_id")) {
                       const [explained] = await transaction.execute(sql`EXPLAIN (FORMAT JSON) ${query}`);
                       plans.push((explained["QUERY PLAN"] as Array<{ Plan: Plan }>)[0].Plan);
                     }
@@ -653,12 +686,27 @@ describe.skipIf(!process.env.DATABASE_URL)(
         });
         expect(await advanceProgressiveCfdStages(observed)).toMatchObject({ admitted: 0, closed: 1 });
         report("lower-priority scope closed while linked fit waits");
-        expect(plans).toHaveLength(1);
+        expect(plans).toHaveLength(2);
         const flatten = (plan: Plan): Plan[] => [plan, ...(plan.Plans ?? []).flatMap(flatten)];
         const candidate = flatten(plans[0]).find(plan => plan["Subplan Name"] === "CTE candidate_campaigns");
         expect(candidate).toBeDefined();
         expect(flatten(candidate!).filter(plan => plan["CTE Name"] === "progressive_stage_evidence_targets")).toEqual([]);
-        expect(flatten(plans[0]).some(plan => plan["CTE Name"] === "progressive_stage_evidence_targets")).toBe(true);
+        // A tiny dev database may prefer sequential scans. Verify the shared
+        // stop producer and work-ID consumers, without fixing a physical scan type.
+        for (const plan of plans) {
+          const nodes = flatten(plan);
+          expect(nodes.filter(node => node["CTE Name"] === "progressive_stage_evidence_targets")).toEqual([]);
+          const stopUnits = nodes.find(node => node["Subplan Name"] === "CTE progressive_stage_unsettled_units");
+          const stopWork = nodes.find(node => node["Subplan Name"] === "CTE progressive_stage_unsettled_work");
+          expect(stopUnits).toBeDefined();
+          expect(stopWork).toBeDefined();
+          expect(nodes.filter(node => node["Subplan Name"] === "CTE progressive_stage_unsettled_units")).toHaveLength(1);
+          const stopReads = nodes.filter(node => node["Relation Name"] === "progressive_cfd_attempts" &&
+            !/^source_attempt(?:_\d+)?$/.test(node["Alias"] ?? ""));
+          expect(stopReads.length).toBeGreaterThan(0);
+          expect(stopReads.every(read => flatten(stopUnits!).includes(read))).toBe(true);
+          expect(nodes.some(node => node["CTE Name"] === "progressive_stage_unsettled_work")).toBe(true);
+        }
         expect(await db.execute(sql`SELECT work_id FROM progressive_cfd_stage_decisions`)).toEqual([{ work_id: low.id }]);
         expect(await db.execute(sql`SELECT state FROM progressive_work WHERE id=${high.id}::uuid`)).toEqual([{ state: "pending" }]);
         expect(await retained()).toEqual(before);
@@ -674,6 +722,146 @@ describe.skipIf(!process.env.DATABASE_URL)(
           .toEqual([{ pending: 20000 }]);
         expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${preciseCampaignId}::uuid`)).toEqual([{ priority: 5 }]);
         expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${campaignId}::uuid`)).toEqual([{ priority: 4 }]);
+      });
+    });
+
+    it.each([
+      { label: "direct history from another plan", kind: "direct", currentEpoch: true, cancelled: false, sameTarget: true, blocksFit: true },
+      { label: "direct history from a cancelled generation", kind: "direct", currentEpoch: true, cancelled: true, sameTarget: true, blocksFit: true },
+      { label: "direct history from another epoch", kind: "direct", currentEpoch: false, cancelled: false, sameTarget: true, blocksFit: false },
+      { label: "direct history for another target", kind: "direct", currentEpoch: true, cancelled: false, sameTarget: false, blocksFit: false },
+      { label: "reused history in the current epoch", kind: "reuse", currentEpoch: true, cancelled: false, sameTarget: true, blocksFit: true },
+      { label: "reuse by a cancelled successor", kind: "reuse", currentEpoch: true, cancelled: true, sameTarget: true, blocksFit: false },
+      { label: "reuse by an old-epoch successor", kind: "reuse", currentEpoch: false, cancelled: false, sameTarget: true, blocksFit: false },
+      { label: "reuse for another target", kind: "reuse", currentEpoch: true, cancelled: false, sameTarget: false, blocksFit: false },
+    ])("preserves pending-fit readiness for $label", async (scenario) => {
+      await withCohortFixture(async ({ db, campaignId, generations, preciseCampaignId, preciseGenerationId }) => {
+        await installStageTables(db);
+        const generationId = generations[0];
+        await db.execute(sql`UPDATE progressive_generations SET status='cancelled'
+          WHERE id IN (${generations[1]}::uuid,${preciseGenerationId}::uuid)`);
+        await db.execute(sql`UPDATE progressive_generations SET benchmark_only=false,stage=2
+          WHERE id=${generationId}::uuid`);
+        await db.execute(sql`UPDATE progressive_work SET state='complete'
+          WHERE generation_id=${generationId}::uuid AND stage=1`);
+        const [work] = await db.execute(sql`SELECT id,target_id FROM progressive_work
+          WHERE generation_id=${generationId}::uuid AND stage=2`);
+        await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+          VALUES (${randomUUID()}::uuid,${generationId}::uuid,${work.target_id},3,'pending')`);
+        await db.execute(sql`INSERT INTO progressive_cfd_units
+          (work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,state)
+          SELECT ${work.id}::uuid,angle,ordinal-1,'initial',scope.recipes->'fast','retained gap','test',900,'gap'
+          FROM progressive_generation_targets scope CROSS JOIN unnest(ARRAY[-4,7]) WITH ORDINALITY a(angle,ordinal)
+          WHERE scope.generation_id=${generationId}::uuid`);
+        await adoptProgressiveSubsonicPriority(db, campaignId);
+
+        const prediction = randomUUID().replace(/-/g, "").repeat(2);
+        const [epoch] = await db.execute(sql`SELECT id FROM calculation_epochs WHERE current`);
+        const oldEpoch = randomUUID();
+        await db.execute(sql`INSERT INTO calculation_epochs VALUES (${oldEpoch}::uuid,false)`);
+        await db.execute(sql`INSERT INTO neuralfoil_predictions(id,epoch_id,target_id,payload)
+          VALUES (${prediction},${epoch.id}::uuid,${work.target_id},
+            '{"kind":"prediction","method":"neuralfoil","cfd_evidence":false}'::jsonb)`);
+        await db.execute(sql`INSERT INTO progressive_prediction_links SELECT id,${prediction}
+          FROM progressive_work WHERE generation_id=${generationId}::uuid AND stage=1`);
+        await db.execute(sql`INSERT INTO progressive_polar_fit_work(prediction_id,state) VALUES (${prediction},'pending')`);
+
+        // These are retained rows outside the selected current generation and plan.
+        // Direct evidence includes cancelled sources; reuse excludes cancelled successors.
+        const addSource = async (epochId: string, targetId: string, cancelled: boolean, withEvidence: boolean) => {
+          const sourceGeneration = randomUUID();
+          const sourceWork = randomUUID();
+          const sourceUnit = randomUUID();
+          const token = randomUUID();
+          const result = randomUUID();
+          await db.execute(sql`INSERT INTO progressive_generations
+            (id,campaign_id,epoch_id,plan_revision_id,benchmark_only,stage,status,scope_signature)
+            VALUES (${sourceGeneration}::uuid,${preciseCampaignId}::uuid,${epochId}::uuid,${randomUUID()}::uuid,
+              false,3,${cancelled ? "cancelled" : "active"},'retained-target-evidence')`);
+          await db.execute(sql`INSERT INTO progressive_generation_targets
+            SELECT ${sourceGeneration}::uuid,${targetId},revision_id,angles,recipes
+            FROM progressive_generation_targets WHERE generation_id=${generationId}::uuid`);
+          await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+            VALUES (${sourceWork}::uuid,${sourceGeneration}::uuid,${targetId},3,'complete')`);
+          await db.execute(sql`INSERT INTO progressive_cfd_units
+            (id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,state)
+            SELECT ${sourceUnit}::uuid,${sourceWork}::uuid,-4,0,'precise',recipes->'precise','retained source','test',43200,'complete'
+            FROM progressive_generation_targets WHERE generation_id=${generationId}::uuid`);
+          if (withEvidence) {
+            await db.execute(sql`INSERT INTO progressive_cfd_attempts
+              (token,unit_id,owner,lease_until,outcome,active_seconds,finished_at)
+              VALUES (${token}::uuid,${sourceUnit}::uuid,'retained-target-evidence',now(),'complete',20,now())`);
+            await db.execute(sql`INSERT INTO progressive_cfd_evidence
+              (attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
+              VALUES (${token}::uuid,${result}::uuid,encode(sha256(uuid_send(${token}::uuid)),'hex'),20)`);
+          }
+          return { sourceGeneration, sourceUnit, token, result };
+        };
+        const targetId = scenario.sameTarget ? String(work.target_id) : randomUUID();
+        const source = await addSource(scenario.currentEpoch ? String(epoch.id) : oldEpoch,
+          targetId, scenario.cancelled, scenario.kind === "direct");
+        if (scenario.kind === "reuse") {
+          // Only the successor is in the candidate epoch/target; the raw source is elsewhere.
+          const raw = await addSource(oldEpoch, randomUUID(), true, true);
+          await db.execute(sql`INSERT INTO progressive_cfd_evidence_reuses
+            (successor_unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,
+              source_generation_id,source_execution_recipe_id)
+            VALUES (${source.sourceUnit}::uuid,${raw.token}::uuid,${raw.result}::uuid,
+              encode(sha256(uuid_send(${raw.token}::uuid)),'hex'),${raw.sourceGeneration}::uuid,${"f".repeat(64)})`);
+        }
+        if (scenario.label === "direct history from another plan") {
+          // Exercise the normal (non-benchmark) selector with fit readiness open.
+          // Even a terminal unit cannot close while any attempt is unsettled.
+          await db.execute(sql`SAVEPOINT normal_stop_gate`);
+          await db.execute(sql`UPDATE progressive_polar_fit_work SET state='gap' WHERE prediction_id=${prediction}`);
+          const token = randomUUID();
+          const job = randomUUID();
+          await db.execute(sql`INSERT INTO sim_jobs VALUES (${job}::uuid,${campaignId}::uuid,'running','{}'::jsonb)`);
+          await db.execute(sql`INSERT INTO progressive_cfd_attempts
+            (token,unit_id,owner,lease_until,outcome,active_seconds,sim_job_id)
+            SELECT ${token}::uuid,id,'normal-stop-gate',now(),'running',20,${job}::uuid
+            FROM progressive_cfd_units WHERE work_id=${work.id}::uuid AND ordinal=0`);
+          expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: 0 });
+          await db.execute(sql`INSERT INTO progressive_cfd_execution_stops
+            (sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+            VALUES (${job}::uuid,${job},${epoch.id}::uuid,'{"execution_stopped":true}'::jsonb,
+              encode(sha256(uuid_send(${job}::uuid)),'hex'),now())`);
+          // A stop row does not override an attempt which is still running.
+          expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: 0 });
+          await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=now()
+            WHERE token=${token}::uuid`);
+          // An older bound terminal attempt also holds the scope, regardless of
+          // the newer stopped attempt on the same unit.
+          const older = randomUUID();
+          await db.execute(sql`INSERT INTO progressive_cfd_attempts
+            (token,unit_id,owner,lease_until,outcome,active_seconds,started_at,finished_at,sim_job_id)
+            SELECT ${older}::uuid,unit_id,'older-unsettled-attempt',now(),'failed',1,
+              started_at-interval '2 minutes',started_at-interval '1 minute',gen_random_uuid()
+            FROM progressive_cfd_attempts WHERE token=${token}::uuid`);
+          expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: 0 });
+          await db.execute(sql`UPDATE progressive_cfd_attempts SET sim_job_id=NULL WHERE token=${older}::uuid`);
+          // Terminal unbound history needs no invented stop proof. The other
+          // terminal attempt has its exact stored proof, so closure can proceed.
+          expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: 1 });
+          await db.execute(sql`ROLLBACK TO SAVEPOINT normal_stop_gate`);
+          await db.execute(sql`RELEASE SAVEPOINT normal_stop_gate`);
+        }
+        const retained = () => db.execute(sql`SELECT
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY token)) FROM progressive_cfd_attempts item) AS attempts,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY attempt_token,result_attempt_id)) FROM progressive_cfd_evidence item) AS evidence,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY successor_unit_id)) FROM progressive_cfd_evidence_reuses item) AS reuses,
+          (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY id)) FROM progressive_cfd_units item) AS units`);
+        const before = await retained();
+        const sealed = await sealedState(db);
+        expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: scenario.blocksFit ? 0 : 1 });
+        expect(await db.execute(sql`SELECT state FROM progressive_work WHERE id=${work.id}::uuid`))
+          .toEqual([{ state: scenario.blocksFit ? "pending" : "gap" }]);
+        if (scenario.blocksFit) {
+          await db.execute(sql`UPDATE progressive_polar_fit_work SET state='gap' WHERE prediction_id=${prediction}`);
+          expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: 1 });
+        }
+        expect(await retained()).toEqual(before);
+        expect(await sealedState(db)).toEqual(sealed);
       });
     });
 

@@ -47,52 +47,60 @@ async function finishCampaigns(db: DB, epochId: string, campaignId?: string): Pr
   return completed.length;
 }
 
-/** Restrict the large-backlog benchmark pass to its work and targets. Evidence
- * from the same target retains its ordinary epoch and reuse checks. */
-function stageReadinessInputs(epochId: string, benchmarkCampaigns?: SQL) {
-  return sql`${benchmarkCampaigns ? sql`benchmark_stage_work AS MATERIALIZED (
+/** Keep the large-backlog benchmark pass on its existing work scope.
+ * The trailing comma allows ordinary selection to omit this optional CTE. */
+function benchmarkStageInputs(epochId: string, benchmarkCampaigns?: SQL) {
+  return benchmarkCampaigns ? sql`benchmark_stage_work AS MATERIALIZED (
         SELECT work.id, work.target_id FROM progressive_generations generation
         JOIN progressive_work work ON work.generation_id=generation.id
         JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
         WHERE generation.benchmark_only AND generation.epoch_id=${epochId}::uuid AND generation.status='active'
           AND generation.plan_revision_id=campaign.current_plan_revision_id AND generation.campaign_id IN (${benchmarkCampaigns})
           AND work.stage=2 AND work.state='pending'
-      ),` : sql``} progressive_stage_unsettled_units AS MATERIALIZED (
-        SELECT DISTINCT attempt.unit_id
-        FROM progressive_cfd_attempts attempt
-        ${benchmarkCampaigns ? sql`JOIN progressive_cfd_units selected_unit ON selected_unit.id=attempt.unit_id
-          JOIN benchmark_stage_work selected ON selected.id=selected_unit.work_id` : sql``}
-        LEFT JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = attempt.sim_job_id
-        WHERE attempt.outcome = 'running'
-          OR (attempt.sim_job_id IS NOT NULL AND stopped.sim_job_id IS NULL)
-      ), progressive_stage_evidence_targets AS MATERIALIZED (
-        SELECT DISTINCT source_work.target_id
-        FROM progressive_cfd_evidence evidence
-        JOIN progressive_cfd_attempts source_attempt ON source_attempt.token = evidence.attempt_token
-        JOIN progressive_cfd_units source_unit ON source_unit.id = source_attempt.unit_id
-        JOIN progressive_work source_work ON source_work.id = source_unit.work_id
-        JOIN progressive_generations source_generation ON source_generation.id = source_work.generation_id
-        WHERE source_generation.epoch_id = ${epochId}
-        ${benchmarkCampaigns ? sql`AND source_work.target_id IN (SELECT target_id FROM benchmark_stage_work)` : sql``}
-        UNION
-        SELECT DISTINCT successor_work.target_id
-        FROM progressive_cfd_evidence_reuses reuse
-        JOIN progressive_cfd_units successor_unit ON successor_unit.id = reuse.successor_unit_id
-        JOIN progressive_work successor_work ON successor_work.id = successor_unit.work_id
-        JOIN progressive_generations successor_generation ON successor_generation.id = successor_work.generation_id
-        WHERE successor_generation.epoch_id = ${epochId}
-          AND successor_generation.status <> 'cancelled'
-          ${benchmarkCampaigns ? sql`AND successor_work.target_id IN (SELECT target_id FROM benchmark_stage_work)` : sql``}
+      ),` : sql``;
+}
+
+/** Map the exact unsettled-attempt predicate to work IDs once per statement. */
+function stageUnsettledWorkInputs(benchmarkCampaigns?: SQL) {
+  return sql`progressive_stage_unsettled_units AS MATERIALIZED (
+        SELECT DISTINCT stop_attempt.unit_id
+        FROM progressive_cfd_attempts stop_attempt
+        ${benchmarkCampaigns ? sql`JOIN progressive_cfd_units selected_unit ON selected_unit.id = stop_attempt.unit_id
+        JOIN benchmark_stage_work selected_work ON selected_work.id = selected_unit.work_id` : sql``}
+        LEFT JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = stop_attempt.sim_job_id
+        WHERE stop_attempt.outcome = 'running'
+          OR (stop_attempt.sim_job_id IS NOT NULL AND stopped.sim_job_id IS NULL)
+      ), progressive_stage_unsettled_work AS MATERIALIZED (
+        SELECT DISTINCT stop_unit.work_id
+        FROM progressive_stage_unsettled_units unsettled
+        JOIN progressive_cfd_units stop_unit ON stop_unit.id = unsettled.unit_id
       )`;
 }
 
 export async function advanceProgressiveCfdStages(db: DB) {
-  const hasEvidence = sql`evidence_target.target_id IS NOT NULL`;
+  // Preserve epoch-wide target evidence across plans and campaigns. Direct
+  // evidence includes cancelled sources; reuse excludes cancelled successors.
+  const hasEvidence = sql`(EXISTS (
+    SELECT 1 FROM progressive_generations source_generation
+    JOIN progressive_work source_work ON source_work.generation_id = source_generation.id
+    JOIN progressive_cfd_units source_unit ON source_unit.work_id = source_work.id
+    JOIN progressive_cfd_attempts source_attempt ON source_attempt.unit_id = source_unit.id
+    JOIN progressive_cfd_evidence evidence ON evidence.attempt_token = source_attempt.token
+    WHERE source_generation.epoch_id = generation.epoch_id
+      AND source_work.target_id = work.target_id
+  ) OR EXISTS (
+    SELECT 1 FROM progressive_generations successor_generation
+    JOIN progressive_work successor_work ON successor_work.generation_id = successor_generation.id
+    JOIN progressive_cfd_units successor_unit ON successor_unit.work_id = successor_work.id
+    JOIN progressive_cfd_evidence_reuses reuse ON reuse.successor_unit_id = successor_unit.id
+    WHERE successor_generation.epoch_id = generation.epoch_id
+      AND successor_generation.status <> 'cancelled'
+      AND successor_work.target_id = work.target_id
+  ))`;
   const ready = sql`
       NOT EXISTS (
-      SELECT 1 FROM progressive_cfd_units unit
-      JOIN progressive_stage_unsettled_units unsettled ON unsettled.unit_id = unit.id
-      WHERE unit.work_id = work.id
+        SELECT 1 FROM progressive_stage_unsettled_work unsettled
+        WHERE unsettled.work_id = work.id
       ) AND (work.stage = 3 OR (
       (
         ${progressiveInitialCoverageCompleteSql()} OR
@@ -213,7 +221,7 @@ export async function advanceProgressiveCfdStages(db: DB) {
     }
     const withinBenchmark = benchmarkCampaigns ? sql`AND work.id IN (SELECT id FROM benchmark_stage_work)` : sql``;
     const [campaign] = await connection.execute(sql`
-      WITH ${stageReadinessInputs(String(epoch.id), benchmarkCampaigns)}, candidate_campaigns AS MATERIALIZED (
+      WITH ${benchmarkStageInputs(String(epoch.id), benchmarkCampaigns)} ${stageUnsettledWorkInputs(benchmarkCampaigns)}, candidate_campaigns AS MATERIALIZED (
         SELECT campaign.id, campaign.priority, campaign."createdAt"
         FROM sim_campaigns campaign
         WHERE campaign.status IN ('active', 'attention', 'paused')
@@ -236,9 +244,8 @@ export async function advanceProgressiveCfdStages(db: DB) {
               WHERE unit.work_id = work.id AND unit.state NOT IN ('complete', 'gap')
             )
             AND NOT EXISTS (
-              SELECT 1 FROM progressive_cfd_units unit
-              JOIN progressive_stage_unsettled_units unsettled ON unsettled.unit_id = unit.id
-              WHERE unit.work_id = work.id
+              SELECT 1 FROM progressive_stage_unsettled_work unsettled
+              WHERE unsettled.work_id = work.id
             )
         )
         ORDER BY campaign.priority DESC, campaign."createdAt", campaign.id
@@ -250,12 +257,13 @@ export async function advanceProgressiveCfdStages(db: DB) {
           WHERE candidate.id = generation.campaign_id
         )`,
         false,
+        undefined,
+        "split_cohort",
       )}
       SELECT campaign.id FROM sim_campaigns campaign
       JOIN candidate_campaigns candidate ON candidate.id = campaign.id
       WHERE campaign.status IN ('active', 'attention', 'paused') AND EXISTS (
         SELECT 1 FROM progressive_generations generation JOIN progressive_work work ON work.generation_id = generation.id
-        LEFT JOIN progressive_stage_evidence_targets evidence_target ON evidence_target.target_id = work.target_id
         WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
           AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
           AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending' ${withinBenchmark}
@@ -273,10 +281,12 @@ export async function advanceProgressiveCfdStages(db: DB) {
       return receipt;
     }
     const scopes = await connection.execute(sql`
-      WITH ${stageReadinessInputs(String(epoch.id), benchmarkCampaigns && sql`${campaign.id}::uuid`)}, ${progressiveCohortReadinessSql(
+      WITH ${benchmarkStageInputs(String(epoch.id), benchmarkCampaigns && sql`${campaign.id}::uuid`)} ${stageUnsettledWorkInputs(benchmarkCampaigns)}, ${progressiveCohortReadinessSql(
         String(epoch.id),
         sql`generation.campaign_id = ${campaign.id}`,
         false,
+        undefined,
+        "split_cohort",
       )}
       SELECT work.id, work.generation_id, work.target_id, work.stage, work.error AS work_error, generation.benchmark_only,
         EXISTS (
@@ -305,7 +315,6 @@ export async function advanceProgressiveCfdStages(db: DB) {
       LEFT JOIN progressive_polar_geometry_verifications verification ON verification.model_id = fit.model_id
         AND verification.policy_version = ${SOURCE_GEOMETRY_POLICY_VERSION} AND verification.source_geometry_compatible
       LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND fit.state = 'ready'
-      LEFT JOIN progressive_stage_evidence_targets evidence_target ON evidence_target.target_id = work.target_id
       WHERE generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
         AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
         AND generation.status = 'active' AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending' ${withinBenchmark}
