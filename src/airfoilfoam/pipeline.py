@@ -838,6 +838,17 @@ def _record_outcome_failure(outcome: CaseOutcome, exc: BaseException) -> None:
 
 def _record_unexceptional_rans_rejection(outcome: CaseOutcome) -> None:
     """Classify data-backed RANS rejection that did not throw an exception."""
+    # A successful URANS point may be unsteady without being rejected. Use the
+    # finalized provenance: a RANS request can also finish via URANS fallback.
+    # Keep the existing rejection and typed-failure handling for all other cases.
+    if (
+        outcome.converged
+        and outcome.method_key == "openfoam.urans"
+        and outcome.fidelity in ("urans_precalc", "urans_full")
+        and outcome.cl is not None and math.isfinite(outcome.cl)
+        and outcome.cd is not None and math.isfinite(outcome.cd) and outcome.cd > 0
+    ):
+        return
     if (
         outcome.failure_disposition == FailureDisposition.none
         and outcome.error is None
