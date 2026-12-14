@@ -167,8 +167,8 @@ interface BlockedPrecalcFixture extends Fixture {
   obligationId: string;
 }
 
-async function createAirfoil(label: string): Promise<string> {
-  const [category] = await db
+async function createAirfoil(label: string, connection: DB = db): Promise<string> {
+  const [category] = await connection
     .insert(categories)
     .values({
       slug: `${PREFIX}-${label}-cat`,
@@ -177,8 +177,8 @@ async function createAirfoil(label: string): Promise<string> {
       depth: 0,
     })
     .returning();
-  categoryIds.push(category.id);
-  const [airfoil] = await db
+  if (connection === db) categoryIds.push(category.id);
+  const [airfoil] = await connection
     .insert(airfoils)
     .values({
       slug: `${PREFIX}-${label}`,
@@ -194,7 +194,7 @@ async function createAirfoil(label: string): Promise<string> {
       isSymmetric: false,
     })
     .returning();
-  airfoilIds.push(airfoil.id);
+  if (connection === db) airfoilIds.push(airfoil.id);
   return airfoil.id;
 }
 
@@ -219,7 +219,7 @@ async function createSolvedResult(
 ): Promise<Fixture> {
   const connection = opts.connection ?? db;
   const fixtureRevisionId = opts.revisionId ?? revisionId;
-  const airfoilId = opts.airfoilId ?? (await createAirfoil(label));
+  const airfoilId = opts.airfoilId ?? (await createAirfoil(label, connection));
   const aoa = opts.aoa ?? 6;
   const unsteady = opts.unsteady ?? true;
   const fidelity = opts.fidelity ?? "urans_precalc";
@@ -924,11 +924,18 @@ async function withOriginalSweepFullMedia(
     },
   ) => Promise<void>,
 ) {
-  const airfoilId = await createAirfoil(`original-sweep-${remotePrecalc}`);
+  const jobs = [randomUUID(), randomUUID(), randomUUID()];
+  const previousPublicConnection = publicConnection.db;
   const restore = new Error("Restore exact original-sweep FULL media fixture");
   try {
     await db.transaction(async (transaction) => {
       const connection = transaction as unknown as DB;
+      // Repeated refusal groups use the same label. Keep catalog rows inside
+      // the same rollback boundary, including when setup or an assertion fails.
+      const airfoilId = await createAirfoil(
+        `original-sweep-${remotePrecalc}`,
+        connection,
+      );
       const [source] = await connection
         .select()
         .from(simulationPresetRevisions)
@@ -1060,11 +1067,6 @@ async function withOriginalSweepFullMedia(
         VALUES(${unit.id}::uuid,${workId}::uuid,${unit.alpha},${ordinal},'precise',${JSON.stringify(baseRecipe)}::jsonb,
           'original precise calculation',${PROGRESSIVE_COMPUTE_POLICY.version},32400,1200,'gap',${unit.tokens.length},
           'precise evidence remains unresolved')`);
-      const jobs = [randomUUID(), randomUUID(), randomUUID()];
-      const requests: Array<{
-        request: PolarRequest;
-        metadata: ReturnType<typeof sealProgressiveRemoteExecution>["scope"];
-      }> = [];
       for (let index = 0; index < 3; index++) {
         const recipeId = analysisContentHash({
           sourceRevisionId: revisionId,
@@ -1122,7 +1124,6 @@ async function withOriginalSweepFullMedia(
             activeBudgetSeconds: allocation(unit.alpha),
           })),
         };
-        requests.push({ request, metadata });
         await connection.insert(simJobs).values({
           id: jobs[index],
           airfoilId,
@@ -1247,13 +1248,32 @@ async function withOriginalSweepFullMedia(
         const solverId = randomUUID(),
           promiseId = randomUUID(),
           sourceInstanceId = randomUUID();
-        const { request, metadata } = requests[index];
+        // Production dispatch seals the persisted JSON request. The builder's
+        // optional undefined fields have no JSON representation and must not
+        // be passed directly to the strict analysis identity encoder.
+        const [storedJob] = await connection
+          .select({ requestPayload: simJobs.requestPayload })
+          .from(simJobs)
+          .where(eq(simJobs.id, jobs[index]));
+        const { engineRequest: request, progressive: metadata } =
+          storedJob.requestPayload as {
+            engineRequest: PolarRequest;
+            progressive: ReturnType<typeof sealProgressiveRemoteExecution>["scope"];
+          };
         const envelope = sealProgressiveRemoteExecution({
           solverId,
           promiseId,
           request,
           scope: metadata,
         });
+        expect(
+          verifyProgressiveRemoteExecution(envelope, {
+            solverId,
+            promiseId,
+            executionId: jobs[index],
+            contentSignature: envelope.contentSignature,
+          }),
+        ).toEqual(envelope);
         await connection.execute(querySql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash)
           VALUES(${solverId}::uuid,${sourceInstanceId},'Original signed source',1,1,1,${analysisContentHash(sourceInstanceId)})`);
         await connection.execute(querySql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
@@ -1547,6 +1567,10 @@ async function withOriginalSweepFullMedia(
     });
   } catch (error) {
     if (error !== restore) throw error;
+  } finally {
+    publicConnection.db = previousPublicConnection;
+    for (const jobId of jobs)
+      rmSync(resolve(MEDIA_ROOT, "jobs", jobId), { recursive: true, force: true });
   }
 }
 
@@ -2048,6 +2072,7 @@ describe("durable result media repair", () => {
                   "invalid-full",
                   "foreign-full-custody",
                   "revoked-full-sender",
+                  "changed-full-signed-request",
                   "missing-full-stop",
                 ]
               : [
@@ -2233,6 +2258,9 @@ describe("durable result media repair", () => {
               } else if (scenario === "revoked-full-sender")
                 await target.execute(querySql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()
                       WHERE id=(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=${context.fullJobId}::uuid)`);
+              else if (scenario === "changed-full-signed-request")
+                await target.execute(querySql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
+                      '{engineRequest,solver,write_images}','["pressure"]') WHERE id=${context.fullJobId}::uuid`);
               else if (scenario === "new-owner")
                 await target.execute(querySql`UPDATE progressive_cfd_units SET state='leased',lease_token=gen_random_uuid(),lease_owner='new owner',
                       lease_until=clock_timestamp()+interval '1 hour' WHERE id=${unitId}::uuid`);
@@ -2356,7 +2384,7 @@ describe("durable result media repair", () => {
                 repairId: repair.id,
                 evidenceSignature: repair.evidenceSignature,
               });
-              expect(publication, scenario).not.toBe("published");
+              expect(publication, scenario).toBe("waiting");
               expect(
                 (
                   await target
@@ -2395,6 +2423,23 @@ describe("durable result media repair", () => {
               if (error !== restore) throw error;
             });
         }
+        // A refusal is meaningful only if the unchanged signed execution can
+        // still publish after all fault savepoints have rolled back.
+        expect(
+          await publishRepairedResultAttempt({
+            db: connection,
+            resultId: full.resultId,
+            resultAttemptId: full.resultAttemptId,
+            repairId: repair.id,
+            evidenceSignature: repair.evidenceSignature,
+          }),
+          `Restored ${group} proofs`,
+        ).toBe("published");
+        const [published] = await connection
+          .select({ currentResultAttemptId: results.currentResultAttemptId })
+          .from(results)
+          .where(eq(results.id, full.resultId));
+        expect(published.currentResultAttemptId).toBe(full.resultAttemptId);
       });
     },
     30_000,
