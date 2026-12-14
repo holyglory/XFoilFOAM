@@ -186,7 +186,8 @@ async function closeCapturedBodies(bodies: ReadStream[]) {
   }));
 }
 
-it("closes a live file before querying upload status after an early HTTP response", async () => {
+it.each(["completed", "resume"] as const)(
+  "closes a live file before querying upload status after an early HTTP response (%s)", async (recovery) => {
   // Only substitute the destination. Use the actual Node HTTP writer with
   // an 8 MiB request and a peer that replies without draining its socket.
   const nativeFetch = globalThis.fetch;
@@ -194,16 +195,36 @@ it("closes a live file before querying upload status after an early HTTP respons
   writeFileSync(join(mediaDir, "early-http.tar.zst"), Buffer.alloc(bytes, 0x5a));
   const ranges: Array<string | undefined> = [];
   const sources: ReadStream[] = [];
+  const uploadSignals: Array<AbortSignal | null | undefined> = [];
+  const committedBytes = 256 * 1024;
+  const resumedRange = `bytes ${committedBytes}-${bytes - 1}/${bytes}`;
+  const resumedChunks: Buffer[] = [];
   let closedAtQuery = false;
+  let stoppedAtQuery = false;
+  let queryStartedActive = false;
   let receivedBeforeReply: number | undefined;
   const server = createServer((request, response) => {
     const range = request.headers["content-range"];
     ranges.push(range);
     if (range === "bytes */" + bytes) {
       closedAtQuery = sources.length === 1 && fileClosed(sources[0]!);
+      stoppedAtQuery = uploadSignals.length === 1 && uploadSignals[0]?.aborted === true;
+      if (recovery === "resume") {
+        response.writeHead(308, {
+          "content-length": 0, range: `bytes=0-${committedBytes - 1}`,
+        }).end();
+        return;
+      }
       response.writeHead(200, {
         "content-length": 0, "x-goog-generation": "9007199254740993123",
       }).end();
+    } else if (recovery === "resume" && range === resumedRange) {
+      request.on("data", (chunk: Buffer) => resumedChunks.push(chunk));
+      request.once("end", () => {
+        response.writeHead(200, {
+          "content-length": 0, "x-goog-generation": "9007199254740993123",
+        }).end();
+      });
     } else {
       request.pause();
       receivedBeforeReply = request.socket.bytesRead;
@@ -217,17 +238,35 @@ it("closes a live file before querying upload status after an early HTTP respons
     if (!address || typeof address === "string") throw new Error("Missing test listener");
     const url = "http://127.0.0.1:" + address.port + "/upload";
     vi.stubGlobal("fetch", (_input: string, init: RequestInit) => {
-      if (init.body) sources.push(init.body as unknown as ReadStream);
+      if (init.body) {
+        sources.push(init.body as unknown as ReadStream);
+        uploadSignals.push(init.signal);
+      } else {
+        queryStartedActive = init.signal?.aborted === false;
+      }
       return nativeFetch(url, init);
     });
     await expect(uploadBrokeredEvidenceFile(
       validCapability, expectedCapability, "early-http.tar.zst", bytes,
       async () => undefined, AbortSignal.timeout(15_000),
     )).resolves.toBe("9007199254740993123");
-    expect(ranges).toEqual(["bytes 0-" + (bytes - 1) + "/" + bytes, "bytes */" + bytes]);
+    expect(ranges).toEqual([
+      "bytes 0-" + (bytes - 1) + "/" + bytes,
+      "bytes */" + bytes,
+      ...(recovery === "resume" ? [resumedRange] : []),
+    ]);
     expect(receivedBeforeReply).toBeLessThan(bytes);
     expect(closedAtQuery).toBe(true);
+    expect(stoppedAtQuery).toBe(true);
+    expect(queryStartedActive).toBe(true);
+    expect(sources).toHaveLength(recovery === "resume" ? 2 : 1);
     expect(sources.every(fileClosed)).toBe(true);
+    expect(uploadSignals.every((signal) => signal?.aborted)).toBe(true);
+    if (recovery === "resume") {
+      const resumedBody = Buffer.concat(resumedChunks);
+      expect(resumedBody.length).toBe(bytes - committedBytes);
+      expect(resumedBody.every((byte) => byte === 0x5a)).toBe(true);
+    }
   } finally {
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
     server.closeAllConnections();

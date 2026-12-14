@@ -3335,6 +3335,7 @@ export async function uploadBrokeredEvidenceFile(
         start: offset,
         end,
       }));
+      const requestAbort = new AbortController();
       try {
         const response = await fetch(uploadUrl, {
           method: "PUT",
@@ -3344,6 +3345,7 @@ export async function uploadBrokeredEvidenceFile(
           // observable and reject every non-protocol 3xx below.
           redirect: "manual",
           signal: AbortSignal.any([
+            requestAbort.signal,
             absolute,
             AbortSignal.timeout(REMOTE_PUSH_STALL_TIMEOUT_MS),
             ...(transferSignal ? [transferSignal] : []),
@@ -3382,6 +3384,10 @@ export async function uploadBrokeredEvidenceFile(
           );
         return generation;
       } finally {
+        // An early response can leave the HTTP writer consuming this range.
+        // Stop that transport before closing its source so recovery cannot
+        // reuse a connection with an unfinished request body.
+        requestAbort.abort();
         // Finish closing this range before any status query, retry or return.
         await requestBody.close();
       }
