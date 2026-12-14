@@ -199,6 +199,22 @@ it.each(["completed", "resume"] as const)(
   const committedBytes = 256 * 1024;
   const resumedRange = `bytes ${committedBytes}-${bytes - 1}/${bytes}`;
   const resumedChunks: Buffer[] = [];
+  // Retain only bounded protocol metadata. Never capture the request URL,
+  // arbitrary headers, error messages, or a token-bearing error cause.
+  const safeRange = (value: string | null | undefined) =>
+    value && /^bytes (?:\*|[0-9]+-[0-9]+)\/[0-9]+$/.test(value) && value.length <= 100
+      ? value : null;
+  const safeLength = (value: string | null | undefined) =>
+    value && /^[0-9]{1,20}$/.test(value) ? value : null;
+  const sentRequests: Array<{
+    method: string | null; range: string | null; length: string | null;
+    body: boolean; signalAborted: boolean | undefined; status?: number;
+    failure?: string;
+  }> = [];
+  const receivedRequests: Array<{
+    method: string | null; range: string | null; length: string | null;
+    authorization: boolean; chunked: boolean; status?: number;
+  }> = [];
   let closedAtQuery = false;
   let stoppedAtQuery = false;
   let queryStartedActive = false;
@@ -206,6 +222,18 @@ it.each(["completed", "resume"] as const)(
   const server = createServer((request, response) => {
     const range = request.headers["content-range"];
     ranges.push(range);
+    if (receivedRequests.length < 16) {
+      const received = {
+        method: request.method === "PUT" ? "PUT" : null,
+        range: safeRange(range),
+        length: safeLength(request.headers["content-length"]),
+        authorization: request.headers.authorization !== undefined,
+        chunked: request.headers["transfer-encoding"] === "chunked",
+        status: undefined as number | undefined,
+      };
+      receivedRequests.push(received);
+      response.once("finish", () => { received.status = response.statusCode; });
+    }
     if (range === "bytes */" + bytes) {
       closedAtQuery = sources.length === 1 && fileClosed(sources[0]!);
       stoppedAtQuery = uploadSignals.length === 1 && uploadSignals[0]?.aborted === true;
@@ -238,13 +266,35 @@ it.each(["completed", "resume"] as const)(
     if (!address || typeof address === "string") throw new Error("Missing test listener");
     const url = "http://127.0.0.1:" + address.port + "/upload";
     vi.stubGlobal("fetch", (_input: string, init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      const sent: (typeof sentRequests)[number] = {
+        method: init.method === "PUT" ? "PUT" : null,
+        range: safeRange(headers.get("content-range")),
+        length: safeLength(headers.get("content-length")),
+        body: init.body != null,
+        signalAborted: init.signal?.aborted,
+      };
+      if (sentRequests.length < 16) sentRequests.push(sent);
       if (init.body) {
         sources.push(init.body as unknown as ReadStream);
         uploadSignals.push(init.signal);
       } else {
         queryStartedActive = init.signal?.aborted === false;
       }
-      return nativeFetch(url, init);
+      return nativeFetch(url, init).then((response) => {
+        sent.status = response.status;
+        return response;
+      }, (error: unknown) => {
+        const cause = error && typeof error === "object"
+          ? (error as { cause?: { code?: unknown } }).cause : undefined;
+        const code = cause?.code;
+        sent.failure = typeof code === "string" && [
+          "UND_ERR_SOCKET", "UND_ERR_REQ_CONTENT_LENGTH_MISMATCH",
+          "UND_ERR_INVALID_ARG", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+          "ECONNRESET", "ECONNREFUSED", "EPIPE", "ABORT_ERR",
+        ].includes(code) ? code : "transport-error";
+        throw error;
+      });
     });
     await expect(uploadBrokeredEvidenceFile(
       validCapability, expectedCapability, "early-http.tar.zst", bytes,
@@ -254,6 +304,15 @@ it.each(["completed", "resume"] as const)(
       "bytes 0-" + (bytes - 1) + "/" + bytes,
       "bytes */" + bytes,
       ...(recovery === "resume" ? [resumedRange] : []),
+    ]);
+    expect(receivedRequests.map(({ method, range, length, authorization, chunked }) => ({
+      method, range, length, authorization, chunked,
+    }))).toEqual([
+      { method: "PUT", range: `bytes 0-${bytes - 1}/${bytes}`, length: String(bytes), authorization: false, chunked: false },
+      { method: "PUT", range: `bytes */${bytes}`, length: "0", authorization: false, chunked: false },
+      ...(recovery === "resume" ? [{
+        method: "PUT", range: resumedRange, length: String(bytes - committedBytes), authorization: false, chunked: false,
+      }] : []),
     ]);
     expect(receivedBeforeReply).toBeLessThan(bytes);
     expect(closedAtQuery).toBe(true);
@@ -267,6 +326,17 @@ it.each(["completed", "resume"] as const)(
       expect(resumedBody.length).toBe(bytes - committedBytes);
       expect(resumedBody.every((byte) => byte === 0x5a)).toBe(true);
     }
+  } catch (error) {
+    console.error("Live resumable upload diagnostics", JSON.stringify({
+      recovery, totalBytes: bytes, committedBytes, sentRequests, receivedRequests,
+      closedAtQuery, stoppedAtQuery, queryStartedActive, receivedBeforeReply,
+      sourceCount: sources.length,
+      sources: sources.slice(0, 8).map((source) => ({
+        closed: fileClosed(source), bytesRead: source.bytesRead,
+      })),
+      uploadSignalsAborted: uploadSignals.slice(0, 8).map((signal) => signal?.aborted),
+    }));
+    throw error;
   } finally {
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
     server.closeAllConnections();

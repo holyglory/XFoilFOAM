@@ -3327,8 +3327,29 @@ export async function uploadBrokeredEvidenceFile(
   const absolute = AbortSignal.timeout(REMOTE_PUSH_ABSOLUTE_TIMEOUT_MS);
   let offset = 0;
   let transientFailures = 0;
+  // A repeated range failure must not hide why its status query failed. Keep
+  // only protocol state and known transport codes; errors can contain the
+  // opaque capability URL, so never copy their messages or causes here.
+  let lastQueryOutcome = "not-attempted";
+  const transportFailure = (error: unknown): string => {
+    const codes = new Set([
+      "UND_ERR_SOCKET", "UND_ERR_REQ_CONTENT_LENGTH_MISMATCH",
+      "UND_ERR_INVALID_ARG", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+      "ECONNRESET", "ECONNREFUSED", "EPIPE", "ABORT_ERR",
+    ]);
+    let current = error;
+    for (let depth = 0; depth < 3 && current && typeof current === "object"; depth++) {
+      const { code, cause } = current as { code?: unknown; cause?: unknown };
+      if (typeof code === "string" && codes.has(code)) return code;
+      current = cause;
+    }
+    if (error instanceof Error && ["AbortError", "TimeoutError", "TypeError"].includes(error.name))
+      return error.name;
+    return "transport-error";
+  };
   while (offset < totalBytes) {
     const end = Math.min(totalBytes - 1, offset + chunkBytes - 1);
+    let uploadStatus: number | undefined;
     try {
       await onProgress();
       const requestBody = ownReadable(createReadStream(path, {
@@ -3358,6 +3379,7 @@ export async function uploadBrokeredEvidenceFile(
           body: requestBody.stream as unknown as RequestInit["body"],
           duplex: "half",
         } as RequestInit & { duplex: "half" });
+        uploadStatus = response.status;
         await onProgress();
         rejectUploadRedirect(response);
         if (response.status === 308) {
@@ -3401,7 +3423,12 @@ export async function uploadBrokeredEvidenceFile(
         rejectedRedirect(error)
       )
         throw error;
-      if (++transientFailures > 5) throw error;
+      if (++transientFailures > 5)
+        throw new Error(
+          `GCS resumable evidence upload failed after ${transientFailures} attempts ` +
+          `(offset=${offset}, totalBytes=${totalBytes}, ` +
+          `upload=${uploadStatus ?? transportFailure(error)}, statusQuery=${lastQueryOutcome})`,
+        );
       let query: Response;
       try {
         query = await fetch(uploadUrl, {
@@ -3417,6 +3444,7 @@ export async function uploadBrokeredEvidenceFile(
             "content-range": `bytes */${totalBytes}`,
           },
         });
+        lastQueryOutcome = `http-${query.status}`;
         rejectUploadRedirect(query);
       } catch (queryError) {
         if (
@@ -3424,6 +3452,7 @@ export async function uploadBrokeredEvidenceFile(
           rejectedRedirect(queryError)
         )
           throw queryError;
+        lastQueryOutcome = transportFailure(queryError);
         await new Promise((resolve) =>
           setTimeout(resolve, Math.min(4_000, 250 * 2 ** transientFailures)),
         );
