@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { prepareReportPayloadReferenceIndexes } from "../src/report-payload-reference-indexes";
+import { prepareProgressiveArchiveSelectionIndexes } from "../src/online-partial-indexes";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { sql as drizzleSql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
@@ -793,6 +794,105 @@ describe("0067 solver evidence object storage migration", () => {
     ).rejects.toThrow(/linked solver evidence artifacts are immutable/);
   });
 });
+
+it("prepares 0244 online without losing failed manifests and repairs only its own interrupted covering index", async () => {
+  const name = dbName + "_archives", url = new URL(targetUrl);
+  url.pathname = "/" + name;
+  await admin!.unsafe(`CREATE DATABASE "${name}"`);
+  const db = postgres(url.toString(), {max:5,connection:{application_name:"archive-index-fixture"}});
+  const manifestIndex = "result_attempts_archive_manifest_idx";
+  const receiptIndex = "progressive_worker_hub_archive_candidates_idx";
+  const migration = readFileSync(join(migrations,"0244_progressive_archive_selection_indexes.sql"),"utf8");
+  try {
+    await db`CREATE TABLE result_attempts (id uuid PRIMARY KEY,sim_job_id uuid NOT NULL,status text,regime text,evidence_payload jsonb)`;
+    await db`CREATE TABLE progressive_worker_hub_receipts (sim_job_id uuid,point_content_signature text,
+      result_attempt_id uuid,delivered_at timestamptz,receipt jsonb)`;
+    await db`INSERT INTO result_attempts SELECT md5(variant)::uuid,md5(variant)::uuid,
+      CASE WHEN variant='failed' THEN 'failed' ELSE 'done' END,'rans',payload FROM (VALUES
+      ('complete','{"evidence_artifacts":[{"kind":"manifest","byte_size":42}]}'::jsonb),
+      ('failed','{"evidence_artifacts":[{"kind":"manifest"}]}'::jsonb),
+      ('incomplete','{"evidence_artifacts":[null,{"kind":"manifest","byte_size":"broken"}]}'::jsonb),
+      ('object','{"evidence_artifacts":{"kind":"manifest"}}'::jsonb),
+      ('nested','{"evidence_artifacts":[[{"kind":"manifest"}]]}'::jsonb),
+      ('no-manifest','{"evidence_artifacts":[{"kind":"log"}]}'::jsonb)) fixture(variant,payload)`;
+    await db`INSERT INTO progressive_worker_hub_receipts
+      SELECT sim_job_id,md5(id::text),id,timestamptz '2026-01-01','{"unchanged":true}'::jsonb FROM result_attempts`;
+    const snapshot = () => db`SELECT to_jsonb(attempt) value FROM result_attempts attempt ORDER BY id`;
+    const before = await snapshot();
+    const receipts = () => db`SELECT to_jsonb(receipt) value FROM progressive_worker_hub_receipts receipt ORDER BY sim_job_id`;
+    const beforeReceipts = await receipts();
+    const eligible = () => db`SELECT id FROM result_attempts WHERE EXISTS (
+      SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(evidence_payload->'evidence_artifacts')='array'
+        THEN evidence_payload->'evidence_artifacts' ELSE '[]'::jsonb END) artifact WHERE artifact->>'kind'='manifest') ORDER BY id`;
+    const expected = await eligible();
+    expect(expected).toHaveLength(3);
+    expect((await prepareProgressiveArchiveSelectionIndexes(db)).indexes).toEqual([
+      {name:manifestIndex,action:"created"},{name:receiptIndex,action:"created"},
+    ]);
+    expect((await prepareProgressiveArchiveSelectionIndexes(db)).indexes).toEqual([
+      {name:manifestIndex,action:"existing"},{name:receiptIndex,action:"existing"},
+    ]);
+    const prepared = await promisify(execFile)(process.execPath,
+      ["--import","tsx",resolve(here,"../src/migrate.ts"),"--prepare-worker-archive-indexes"],
+      {cwd:resolve(here,"../../.."),env:{...process.env,DATABASE_URL:url.toString()},timeout:30_000});
+    expect(JSON.parse(prepared.stdout).indexes).toEqual([
+      {name:manifestIndex,action:"existing"},{name:receiptIndex,action:"existing"},
+    ]);
+    expect((await db`SELECT to_regclass('drizzle.__drizzle_migrations') journal`)[0].journal).toBeNull();
+    // A name collision must not cause the preparer to replace a different
+    // predicate, even if its key columns look correct.
+    await db.unsafe("DROP INDEX " + manifestIndex);
+    await db.unsafe(`CREATE INDEX ${manifestIndex} ON result_attempts(sim_job_id,id) WHERE status='done'`);
+    await expect(prepareProgressiveArchiveSelectionIndexes(db)).rejects.toThrow(/differs/);
+    expect((await db`SELECT pg_get_indexdef(to_regclass(${manifestIndex})) definition`)[0].definition).toContain("status = 'done'");
+    await db.unsafe("DROP INDEX " + manifestIndex);
+    expect((await prepareProgressiveArchiveSelectionIndexes(db)).indexes).toEqual([
+      {name:manifestIndex,action:"created"},{name:receiptIndex,action:"existing"},
+    ]);
+
+    await db.unsafe("DROP INDEX " + receiptIndex);
+    const writer = await db.reserve();
+    let building: Promise<unknown> | undefined;
+    try {
+      await writer.unsafe("BEGIN");
+      await writer.unsafe("LOCK TABLE progressive_worker_hub_receipts IN ROW EXCLUSIVE MODE");
+      building = db.unsafe(migration.split("--> statement-breakpoint")[1]
+        .replace("CREATE INDEX IF NOT EXISTS","CREATE INDEX CONCURRENTLY")).execute().catch(error => error);
+      let pid: number | undefined;
+      for (let i=0;i<250 && pid===undefined;i++) {
+        const [progress] = await db`SELECT p.pid FROM pg_stat_progress_create_index p JOIN pg_index i ON i.indexrelid=p.index_relid
+          WHERE p.datid=(SELECT oid FROM pg_database WHERE datname=current_database())
+            AND p.index_relid=to_regclass(${"public."+receiptIndex}) AND NOT i.indisvalid`;
+        pid = progress?.pid;
+        if (pid===undefined) await delay(20);
+      }
+      expect(pid).toBeDefined();
+      await expect(prepareProgressiveArchiveSelectionIndexes(db)).rejects.toThrow(/still active/);
+      expect((await db`SELECT pg_cancel_backend(${pid!}) cancelled`)[0].cancelled).toBe(true);
+    } finally {
+      await writer.unsafe("ROLLBACK");
+      writer.release();
+      await building;
+    }
+    expect(await building).toMatchObject({code:"57014"});
+    expect((await db`SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(${receiptIndex})`)[0].indisvalid).toBe(false);
+    expect((await prepareProgressiveArchiveSelectionIndexes(db)).indexes).toEqual([
+      {name:manifestIndex,action:"existing"},{name:receiptIndex,action:"rebuilt"},
+    ]);
+    await db.unsafe(migration);
+    expect(await eligible()).toEqual(expected);
+    expect(await db`SELECT id FROM result_attempts
+      WHERE evidence_payload @> '{"evidence_artifacts":[{"kind":"manifest"}]}'::jsonb
+        AND EXISTS (SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(evidence_payload->'evidence_artifacts')='array'
+          THEN evidence_payload->'evidence_artifacts' ELSE '[]'::jsonb END) artifact WHERE artifact->>'kind'='manifest') ORDER BY id`).toEqual(expected);
+    expect(await snapshot()).toEqual(before);
+    expect(await receipts()).toEqual(beforeReceipts);
+    expect((await prepareProgressiveArchiveSelectionIndexes(db)).indexes.map(index => index.action)).toEqual(["existing","existing"]);
+  } finally {
+    await db.end();
+    await admin!.unsafe(`DROP DATABASE "${name}"`);
+  }
+},120_000);
 
 it("normal migrate prepares 0223 online, recovers an interrupted build and preserves real FK protection", async () => {
   const name = dbName + "_payloads",

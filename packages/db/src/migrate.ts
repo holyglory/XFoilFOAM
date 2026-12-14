@@ -6,7 +6,10 @@ import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { createClient } from "./client";
 import { prepareMigrationSession } from "./migration-session";
 import { prepareSolverEvidenceOwnerIndexes } from "./solver-evidence-owner-indexes";
-import { preparePreciseCandidateIndex } from "./online-partial-indexes";
+import {
+  preparePreciseCandidateIndex,
+  prepareProgressiveArchiveSelectionIndexes,
+} from "./online-partial-indexes";
 import { prepareReportPayloadReferenceIndexes } from "./report-payload-reference-indexes";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -19,6 +22,10 @@ try {
   } else if (process.argv.includes("--prepare-report-payload-indexes")) {
     console.log(
       JSON.stringify(await prepareReportPayloadReferenceIndexes(sql)),
+    );
+  } else if (process.argv.includes("--prepare-worker-archive-indexes")) {
+    console.log(
+      JSON.stringify(await prepareProgressiveArchiveSelectionIndexes(sql)),
     );
   } else {
     // A pre-0198 installation may already have populated reports. Commit
@@ -37,6 +44,7 @@ try {
     await prepareSolverEvidenceOwnerIndexes(sql);
     await prepareReportPayloadReferenceIndexes(sql);
     await preparePreciseCandidateIndex(sql);
+    await prepareProgressiveArchiveSelectionIndexes(sql);
     await prepareMigrationSession(sql);
     await migrate(db, config);
     console.log("✓ migrations applied");

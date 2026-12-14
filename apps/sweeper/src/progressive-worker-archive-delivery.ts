@@ -3,23 +3,48 @@ import type { DB } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 
 function archiveCandidates(waiting: boolean) {
-  return sql`SELECT retained.sim_job_id, retained.point_content_signature, retained.result_attempt_id,
+  // Keep receipt bodies and classifications behind both filters. The first
+  // stage needs only receipt headers; the second can use the manifest partial
+  // index without detoasting failed attempts that have no archive to transfer.
+  return sql`WITH pending_receipts AS MATERIALIZED (
+    SELECT retained.sim_job_id, retained.point_content_signature, retained.result_attempt_id,
       retained.delivered_at, delivery.claim_expires_at, delivery.retry_after,
       CASE WHEN delivery.attempt_count > 0 OR delivery.claim_token IS NOT NULL THEN 0 ELSE 1 END AS transfer_priority,
       coalesce(delivery.retry_after, retained.delivered_at) AS due_at
     FROM progressive_worker_hub_receipts retained
-    LEFT JOIN progressive_worker_archive_receipts custody ON custody.sim_job_id = retained.sim_job_id
-      AND custody.point_content_signature = retained.point_content_signature
     LEFT JOIN progressive_worker_archive_deliveries delivery ON delivery.sim_job_id = retained.sim_job_id
       AND delivery.point_content_signature = retained.point_content_signature
-    WHERE custody.sim_job_id IS NULL
+    WHERE NOT EXISTS (SELECT 1 FROM progressive_worker_archive_receipts custody
+      WHERE custody.sim_job_id = retained.sim_job_id
+        AND custody.point_content_signature = retained.point_content_signature)
       AND ${
         waiting
           ? sql`(delivery.claim_expires_at > clock_timestamp() OR delivery.retry_after > clock_timestamp())`
           : sql`(delivery.claim_expires_at IS NULL OR delivery.claim_expires_at <= clock_timestamp())
           AND (delivery.retry_after IS NULL OR delivery.retry_after <= clock_timestamp())`
       }
-      AND (
+  ), manifest_candidates AS MATERIALIZED (
+    SELECT pending.* FROM pending_receipts pending
+    JOIN result_attempts attempt ON attempt.sim_job_id = pending.sim_job_id
+      AND attempt.id = pending.result_attempt_id
+    WHERE attempt.evidence_payload @> '{"evidence_artifacts":[{"kind":"manifest"}]}'::jsonb
+  )
+    SELECT candidate.* FROM manifest_candidates candidate
+    JOIN LATERAL (
+      SELECT retained.receipt FROM progressive_worker_hub_receipts retained
+      WHERE retained.sim_job_id = candidate.sim_job_id
+        AND retained.point_content_signature = candidate.point_content_signature
+        AND retained.result_attempt_id = candidate.result_attempt_id OFFSET 0
+    ) retained ON true
+    -- Bound the current-selection check to each surviving attempt instead of
+    -- allowing either EXISTS branch to build a global classification hash.
+    LEFT JOIN LATERAL (
+      SELECT true AS accepted_current FROM result_classifications classification
+      JOIN results selected ON selected.current_result_attempt_id = classification.result_attempt_id
+      WHERE classification.result_attempt_id = candidate.result_attempt_id
+        AND classification.state = 'accepted' LIMIT 1
+    ) selected ON true
+    WHERE (
         (
           retained.receipt->>'kind' = 'retained-progressive-attempt'
           AND retained.receipt->>'storageOnly' = 'true'
@@ -27,16 +52,11 @@ function archiveCandidates(waiting: boolean) {
         OR (
           retained.receipt->>'kind' = 'retained-progressive-attempt'
           AND retained.receipt->>'storageOnly' = 'false'
-          AND EXISTS (SELECT 1 FROM result_classifications classification
-            JOIN results selected ON selected.current_result_attempt_id = classification.result_attempt_id
-            WHERE classification.result_attempt_id = retained.result_attempt_id
-              AND classification.state = 'accepted')
+          AND selected.accepted_current
         )
-        OR NOT EXISTS (SELECT 1 FROM result_classifications classification
-          JOIN results selected ON selected.current_result_attempt_id = classification.result_attempt_id
-          WHERE classification.result_attempt_id = retained.result_attempt_id AND classification.state = 'accepted')
+        OR selected.accepted_current IS NULL
       )
-    ORDER BY transfer_priority, due_at, retained.delivered_at, retained.sim_job_id, retained.point_content_signature OFFSET 0`;
+    ORDER BY candidate.transfer_priority, candidate.due_at, candidate.delivered_at, candidate.sim_job_id, candidate.point_content_signature OFFSET 0`;
 }
 
 const archiveCandidateScope = sql`
@@ -74,14 +94,18 @@ export function progressiveArchiveSelectionSql() {
     LIMIT 1`;
 }
 
-export async function nextProgressiveArchiveWakeAt(
-  db: DB,
-): Promise<Date | null> {
-  const [pending] = await db.execute(sql`
+export function progressiveArchiveWakeSql() {
+  return sql`
     SELECT min(greatest(candidate.claim_expires_at, candidate.retry_after)) AS wake_at
     FROM (${archiveCandidates(true)}) candidate
     JOIN LATERAL (SELECT retained.sim_job_id ${archiveCandidateScope} OFFSET 0) eligible ON true
-  `);
+  `;
+}
+
+export async function nextProgressiveArchiveWakeAt(
+  db: DB,
+): Promise<Date | null> {
+  const [pending] = await db.execute(progressiveArchiveWakeSql());
   return pending?.wake_at == null
     ? null
     : pending.wake_at instanceof Date

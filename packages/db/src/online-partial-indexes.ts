@@ -31,7 +31,8 @@ type PartialIndex = {
   table: string;
   name: string;
   columns: readonly string[];
-  predicate: string;
+  include?: readonly string[];
+  predicate?: string;
 };
 
 export function prepareNonNullIndexes(
@@ -61,6 +62,23 @@ export function preparePreciseCandidateIndex(sql: Sql) {
   ]);
 }
 
+export function prepareProgressiveArchiveSelectionIndexes(sql: Sql) {
+  return preparePartialIndexes(sql, 244, [
+    {
+      table: "result_attempts",
+      name: "result_attempts_archive_manifest_idx",
+      columns: ["sim_job_id", "id"],
+      predicate: `(evidence_payload @> '{"evidence_artifacts": [{"kind": "manifest"}]}'::jsonb)`,
+    },
+    {
+      table: "progressive_worker_hub_receipts",
+      name: "progressive_worker_hub_archive_candidates_idx",
+      columns: ["sim_job_id", "point_content_signature"],
+      include: ["result_attempt_id", "delivered_at"],
+    },
+  ]);
+}
+
 /** Use one autocommit backend, including the family lock. Only repair an
  * invalid index whose complete catalog definition belongs to this family. */
 async function preparePartialIndexes(
@@ -75,15 +93,22 @@ async function preparePartialIndexes(
   try {
     await session`SELECT pg_advisory_lock(${migration}::int,1)`;
     locked = true;
-    for (const { table, columns, name, predicate } of specs) {
-      if (![table, ...columns, name].every((s) => /^[a-z][a-z0-9_]{0,62}$/.test(s)))
+    for (const { table, columns, name, predicate, include = [] } of specs) {
+      if (
+        ![table, ...columns, ...include, name].every((s) =>
+          /^[a-z][a-z0-9_]{0,62}$/.test(s),
+        )
+      )
         throw new Error("Invalid migration index identifier");
       const target = "public." + table;
       const [catalog] =
         await session`SELECT to_regclass(${target}) IS NOT NULL AS present`;
       if (!catalog.present) continue;
       tablePresent = true;
-      const suffix = ` ON ${target} USING btree (${columns.join(", ")}) WHERE ${predicate}`;
+      const suffix =
+        ` ON ${target} USING btree (${columns.join(", ")})` +
+        (include.length ? ` INCLUDE (${include.join(", ")})` : "") +
+        (predicate === undefined ? "" : ` WHERE ${predicate}`);
       const expected = "CREATE INDEX " + name + suffix;
       const index = await inspect(session, name, expected);
       if (index?.usable) {

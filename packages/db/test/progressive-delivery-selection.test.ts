@@ -6,6 +6,7 @@ import { sql } from "drizzle-orm";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { fileURLToPath } from "node:url";
 import { createClient } from "../src/client";
+import { prepareProgressiveArchiveSelectionIndexes } from "../src/online-partial-indexes";
 import { deliveryIndexMigration, installDeliveryIndexFixture } from "../test-support/progressive-worker-delivery-index";
 import { previousProgressiveSettlementJobsSql } from "../test-support/progressive-progress-selection-baseline";
 import { selectProgressiveRemoteProgressJobs } from "../../../apps/sweeper/src/progressive-remote-progress";
@@ -19,6 +20,7 @@ import { progressiveReportBackpressureIsActive } from "../../../apps/sweeper/src
 import {
   nextProgressiveArchiveWakeAt,
   progressiveArchiveSelectionSql,
+  progressiveArchiveWakeSql,
 } from "../../../apps/sweeper/src/progressive-worker-archive-delivery";
 import type { DB } from "../src/client";
 import { reconcileCompletedProgressiveArchiveReclaims } from "../../../apps/sweeper/src/progressive-archive-reclaim";
@@ -57,6 +59,16 @@ async function analyzeSelectionFixture(connection: Pick<DB, "execute">) {
     WHERE relnamespace=pg_my_temp_schema() AND relkind='r'`);
   for (const table of tables)
     await connection.execute(sql`ANALYZE ${sql.identifier("pg_temp")}.${sql.identifier(String(table.relname))}`);
+}
+
+async function installArchiveSelectionFixtureIndexes(connection: Pick<DB, "execute">) {
+  const migration = readFileSync(
+    new URL("../migrations/0244_progressive_archive_selection_indexes.sql", import.meta.url),
+    "utf8",
+  );
+  await connection.execute(sql.raw(migration
+    .replaceAll("public.result_attempts", "pg_temp.result_attempts")
+    .replaceAll("public.progressive_worker_hub_receipts", "pg_temp.progressive_worker_hub_receipts")));
 }
 
 it("recognizes exact completed canonical cleanup without deleting again or double-counting bytes", async () => {
@@ -1368,7 +1380,10 @@ it("resumes due archive retries and expired claims before untouched work while p
       SELECT md5(variant)::uuid id,variant,ordinal FROM unnest(ARRAY['ordinary','due-retry','expired-claim',
         'unselected-accepted','selected-accepted','storage-only-accepted-current','reconcilable-accepted-current','storage-only-wrong-kind','already-retained','future-retry','live-claim',
         'wrong-solver','wrong-upstream','wrong-job-upstream','not-remote','not-progressive',
-        'wrong-attempt-job','wrong-engine','missing-result','missing-manifest','malformed-manifest'])
+        'wrong-attempt-job','wrong-engine','missing-result','missing-manifest','malformed-manifest',
+        'failed-manifest','failed-no-manifest','incomplete-manifest','extra-manifest-fields','legacy-receipt',
+        'null-manifest','scalar-manifest','nested-manifest','array-kind-manifest','missing-artifacts',
+        'null-evidence','held-with-retry','future-retry-no-manifest'])
         WITH ORDINALITY AS variants(variant,ordinal)`);
     await transaction.execute(sql`CREATE TEMP TABLE sync_api_settings ON COMMIT DROP AS
       SELECT 1 id,false remote_solver_transfer_paused,'fixture-token'::text remote_solver_auth_token,
@@ -1388,61 +1403,89 @@ it("resumes due archive retries and expired claims before untouched work while p
         CASE WHEN variant='wrong-attempt-job' THEN md5('foreign')::uuid ELSE id END sim_job_id,
         CASE WHEN variant='wrong-engine' THEN 'foreign' ELSE id::text END engine_job_id,
         CASE WHEN variant='missing-result' THEN NULL ELSE md5('result'||variant)::uuid END result_id,
-        CASE WHEN variant='missing-manifest' THEN '{"evidence_artifacts":[{"kind":"log"}]}'::jsonb
+        CASE WHEN variant IN ('failed-manifest','failed-no-manifest') THEN 'failed' ELSE 'done' END status,
+        'rans'::text regime,
+        CASE WHEN variant IN ('missing-manifest','failed-no-manifest','future-retry-no-manifest') THEN '{"evidence_artifacts":[{"kind":"log"}]}'::jsonb
           WHEN variant='malformed-manifest' THEN '{"evidence_artifacts":{"kind":"manifest"}}'::jsonb
+          WHEN variant='incomplete-manifest' THEN '{"evidence_artifacts":[null,{"kind":"manifest","byte_size":"broken","storage_key":null}]}'::jsonb
+          WHEN variant='extra-manifest-fields' THEN '{"evidence_artifacts":[{"kind":"log"},{"kind":"manifest","extra":true}]}'::jsonb
+          WHEN variant='null-manifest' THEN '{"evidence_artifacts":null}'::jsonb
+          WHEN variant='scalar-manifest' THEN '{"evidence_artifacts":"manifest"}'::jsonb
+          WHEN variant='nested-manifest' THEN '{"evidence_artifacts":[[{"kind":"manifest"}]]}'::jsonb
+          WHEN variant='array-kind-manifest' THEN '{"evidence_artifacts":[{"kind":["manifest"]}]}'::jsonb
+          WHEN variant='missing-artifacts' THEN '{}'::jsonb
+          WHEN variant='null-evidence' THEN 'null'::jsonb
           ELSE '{"evidence_artifacts":[{"kind":"manifest"}]}'::jsonb END evidence_payload
       FROM fixture_archives`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_hub_receipts ON COMMIT DROP AS
       SELECT id sim_job_id,md5(variant)::text point_content_signature,md5('attempt'||variant)::uuid result_attempt_id,
         CASE WHEN variant='storage-only-wrong-kind' THEN '{"kind":"other","storageOnly":true}'::jsonb
+          WHEN variant='legacy-receipt' THEN '{}'::jsonb
           ELSE jsonb_build_object('kind','retained-progressive-attempt','storageOnly',variant='storage-only-accepted-current') END receipt,
         timestamptz '2026-01-01' + ordinal * interval '1 second' delivered_at FROM fixture_archives`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_archive_receipts ON COMMIT DROP AS
       SELECT id sim_job_id,md5(variant)::text point_content_signature FROM fixture_archives WHERE variant='already-retained'`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_archive_deliveries ON COMMIT DROP AS
       SELECT id sim_job_id,md5(variant)::text point_content_signature,
-        CASE WHEN variant IN ('live-claim','expired-claim') THEN md5(variant||'claim')::uuid END claim_token,
-        CASE WHEN variant IN ('future-retry','due-retry') THEN 1 ELSE 0 END attempt_count,
+        CASE WHEN variant IN ('live-claim','expired-claim','held-with-retry') THEN md5(variant||'claim')::uuid END claim_token,
+        CASE WHEN variant IN ('future-retry','due-retry','held-with-retry','future-retry-no-manifest') THEN 1 ELSE 0 END attempt_count,
         CASE WHEN variant='live-claim' THEN clock_timestamp()+interval '2 days'
+          WHEN variant='held-with-retry' THEN clock_timestamp()+interval '30 minutes'
           WHEN variant='expired-claim' THEN clock_timestamp()-interval '1 day' END claim_expires_at,
         CASE WHEN variant='future-retry' THEN clock_timestamp()+interval '1 day'
+          WHEN variant='held-with-retry' THEN clock_timestamp()+interval '3 days'
+          WHEN variant='future-retry-no-manifest' THEN clock_timestamp()+interval '1 minute'
           WHEN variant='due-retry' THEN clock_timestamp()-interval '1 minute' END retry_after
-      FROM fixture_archives WHERE variant IN ('future-retry','due-retry','live-claim','expired-claim')`);
+      FROM fixture_archives WHERE variant IN ('future-retry','due-retry','live-claim','expired-claim','held-with-retry','future-retry-no-manifest')`);
     await transaction.execute(sql`CREATE TEMP TABLE result_classifications ON COMMIT DROP AS
-      SELECT md5('attempt'||variant)::uuid result_attempt_id,'accepted'::text state
-      FROM fixture_archives WHERE variant IN ('selected-accepted','unselected-accepted','storage-only-accepted-current','reconcilable-accepted-current','storage-only-wrong-kind')`);
+      SELECT md5('attempt'||variant)::uuid result_attempt_id,
+        CASE WHEN variant='failed-manifest' THEN 'rejected' ELSE 'accepted' END::text state
+      FROM fixture_archives WHERE variant IN ('selected-accepted','unselected-accepted','storage-only-accepted-current','reconcilable-accepted-current','storage-only-wrong-kind','failed-manifest')`);
     await transaction.execute(sql`CREATE TEMP TABLE results ON COMMIT DROP AS
       SELECT md5('attempt'||variant)::uuid current_result_attempt_id FROM fixture_archives
-      WHERE variant IN ('selected-accepted','storage-only-accepted-current','reconcilable-accepted-current','storage-only-wrong-kind')`);
-    const connection = transaction as unknown as DB;
-    for (const variant of [
-      "expired-claim",
-      "due-retry",
-      "ordinary",
-      "unselected-accepted",
-      "selected-accepted",
-      "storage-only-accepted-current",
-      "reconcilable-accepted-current",
-    ]) {
-      const selected = await transaction.execute(
-        progressiveArchiveSelectionSql(),
-      );
-      const expected =
-        await transaction.execute(sql`SELECT id sim_job_id,md5(variant)::text point_content_signature,
-        md5('attempt'||variant)::uuid result_attempt_id FROM fixture_archives WHERE variant=${variant}`);
-      expect(selected).toEqual(expected);
-      await transaction.execute(sql`INSERT INTO progressive_worker_archive_receipts VALUES
-        (${selected[0].sim_job_id}::uuid,${selected[0].point_content_signature})`);
+      WHERE variant IN ('selected-accepted','storage-only-accepted-current','reconcilable-accepted-current','storage-only-wrong-kind','failed-manifest')`);
+    // The containment predicate is only a prefilter: even incomplete manifests
+    // admitted by the old kind-only gate must survive it. The exact gate still
+    // rejects malformed arrays and kinds before locking a retained receipt.
+    expect(await transaction.execute(sql`SELECT fixture.variant FROM fixture_archives fixture
+      JOIN result_attempts attempt ON attempt.id=md5('attempt'||fixture.variant)::uuid
+      WHERE EXISTS (SELECT FROM jsonb_array_elements(CASE
+        WHEN jsonb_typeof(attempt.evidence_payload->'evidence_artifacts')='array'
+          THEN attempt.evidence_payload->'evidence_artifacts' ELSE '[]'::jsonb END) artifact
+        WHERE artifact->>'kind'='manifest')
+        AND (attempt.evidence_payload @> '{"evidence_artifacts":[{"kind":"manifest"}]}'::jsonb) IS DISTINCT FROM true`)).toEqual([]);
+    for (const indexed of [false,true]) {
+      if (indexed) await installArchiveSelectionFixtureIndexes(transaction);
+      const rollback = new Error("Restore archive eligibility fixture custody");
+      await expect(transaction.transaction(async (nested) => {
+        for (const variant of [
+          "expired-claim",
+          "due-retry",
+          "ordinary",
+          "unselected-accepted",
+          "selected-accepted",
+          "storage-only-accepted-current",
+          "reconcilable-accepted-current",
+          "failed-manifest",
+          "incomplete-manifest",
+          "extra-manifest-fields",
+          "legacy-receipt",
+        ]) {
+          const selected = await nested.execute(progressiveArchiveSelectionSql());
+          const expected = await nested.execute(sql`SELECT id sim_job_id,md5(variant)::text point_content_signature,
+            md5('attempt'||variant)::uuid result_attempt_id FROM fixture_archives WHERE variant=${variant}`);
+          expect(selected).toEqual(expected);
+          await nested.execute(sql`INSERT INTO progressive_worker_archive_receipts VALUES
+            (${selected[0].sim_job_id}::uuid,${selected[0].point_content_signature})`);
+        }
+        expect(await nested.execute(progressiveArchiveSelectionSql())).toEqual([]);
+        const [deadline] = await nested.execute(sql`SELECT retry_after FROM progressive_worker_archive_deliveries
+          WHERE sim_job_id=(SELECT id FROM fixture_archives WHERE variant='future-retry')`);
+        expect((await nextProgressiveArchiveWakeAt(nested as unknown as DB))?.toISOString())
+          .toBe(new Date(String(deadline.retry_after)).toISOString());
+        throw rollback;
+      })).rejects.toBe(rollback);
     }
-    expect(await transaction.execute(progressiveArchiveSelectionSql())).toEqual(
-      [],
-    );
-    const [deadline] =
-      await transaction.execute(sql`SELECT retry_after FROM progressive_worker_archive_deliveries
-      WHERE sim_job_id=(SELECT id FROM fixture_archives WHERE variant='future-retry')`);
-    expect(
-      (await nextProgressiveArchiveWakeAt(connection))?.toISOString(),
-    ).toBe(new Date(String(deadline.retry_after)).toISOString());
     for (const statement of [
       sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true`,
       sql`UPDATE sync_api_settings SET remote_solver_auth_token=''`,
@@ -1466,6 +1509,141 @@ it("resumes due archive retries and expired claims before untouched work while p
   });
 });
 
+it("prefilters archived and manifest-free attempts before archive receipt bodies and classifications at HZ scale", async () => {
+  await client.db.transaction(async (transaction) => {
+    await transaction.execute(sql`SET LOCAL statement_timeout='30s'`);
+    // Match the reported idle population: 62,676 archived, 23,827 failed RANS
+    // attempts without manifests, and one transferable attempt.
+    await transaction.execute(sql`CREATE TEMP TABLE fixture_archive_population ON COMMIT DROP AS
+      SELECT ordinal,md5('archive-job-'||ordinal)::uuid sim_job_id,
+        md5('archive-attempt-'||ordinal)::uuid result_attempt_id,
+        md5('archive-point-'||ordinal)::text point_content_signature
+      FROM generate_series(1,86504) ordinal`);
+    await transaction.execute(sql`CREATE TEMP TABLE sync_api_settings ON COMMIT DROP AS
+      SELECT 1 id,false remote_solver_transfer_paused,'fixture-token'::text remote_solver_auth_token,
+        'https://fixture.invalid'::text upstream_base_url,md5('solver')::uuid remote_solver_registered_id`);
+    await transaction.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
+      SELECT sim_job_id id,jsonb_build_object('syncPromiseId',sim_job_id::text,'remoteSolver',true,
+        'remoteProgressiveExecution','{}'::jsonb,'upstreamBaseUrl','https://fixture.invalid') request_payload
+      FROM fixture_archive_population`);
+    await transaction.execute(sql`CREATE TEMP TABLE sync_sweep_promises ON COMMIT DROP AS
+      SELECT sim_job_id id,md5('solver')::uuid registered_solver_id,
+        'https://fixture.invalid'::text source_base_url FROM fixture_archive_population`);
+    await transaction.execute(sql`CREATE TEMP TABLE result_attempts ON COMMIT DROP AS
+      SELECT result_attempt_id id,sim_job_id,sim_job_id::text engine_job_id,result_attempt_id result_id,
+        CASE WHEN ordinal BETWEEN 62677 AND 86503 THEN 'failed' ELSE 'done' END::text status,'rans'::text regime,
+        CASE WHEN ordinal BETWEEN 62677 AND 86503
+          THEN '{"evidence_artifacts":[{"kind":"log"}],"failure_disposition":"hard_solver"}'::jsonb
+          WHEN ordinal<=62676 THEN '{"archived":true}'::jsonb
+          ELSE '{"evidence_artifacts":[{"kind":"manifest"}]}'::jsonb END evidence_payload
+      FROM fixture_archive_population`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_hub_receipts ON COMMIT DROP AS
+      SELECT sim_job_id,point_content_signature,result_attempt_id,
+        '{"kind":"retained-progressive-attempt","storageOnly":false}'::jsonb receipt,
+        timestamptz '2026-01-01' + ordinal * interval '1 second' delivered_at FROM fixture_archive_population`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_archive_receipts ON COMMIT DROP AS
+      SELECT sim_job_id,point_content_signature FROM fixture_archive_population WHERE ordinal<=62676`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_archive_deliveries (
+      sim_job_id uuid,point_content_signature text,claim_token uuid,claim_expires_at timestamptz,
+      attempt_count integer,retry_after timestamptz,last_error text
+    ) ON COMMIT DROP`);
+    await transaction.execute(sql`CREATE TEMP TABLE result_classifications ON COMMIT DROP AS
+      SELECT result_attempt_id,CASE WHEN ordinal BETWEEN 62677 AND 86503 THEN 'rejected' ELSE 'accepted' END::text state
+      FROM fixture_archive_population`);
+    await transaction.execute(sql`CREATE TEMP TABLE results ON COMMIT DROP AS
+      SELECT result_attempt_id current_result_attempt_id FROM fixture_archive_population`);
+    await transaction.execute(sql`ALTER TABLE sim_jobs ADD PRIMARY KEY(id)`);
+    await transaction.execute(sql`ALTER TABLE result_attempts ADD PRIMARY KEY(id)`);
+    await transaction.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD PRIMARY KEY(sim_job_id,point_content_signature)`);
+    await transaction.execute(sql`ALTER TABLE progressive_worker_archive_receipts ADD PRIMARY KEY(sim_job_id,point_content_signature)`);
+    await transaction.execute(sql`ALTER TABLE progressive_worker_archive_deliveries ADD PRIMARY KEY(sim_job_id,point_content_signature)`);
+    await transaction.execute(sql`CREATE INDEX fixture_archive_promise_idx ON sync_sweep_promises((id::text))`);
+    await transaction.execute(sql`CREATE INDEX fixture_archive_classification_idx ON result_classifications(result_attempt_id,state)`);
+    await transaction.execute(sql`CREATE INDEX fixture_archive_current_attempt_idx ON results(current_result_attempt_id)`);
+    // Apply the real migration to shadow tables; the eligibility fixture above
+    // also exercises the query without its indexes.
+    await installArchiveSelectionFixtureIndexes(transaction);
+    await analyzeSelectionFixture(transaction);
+
+    const explain = async (waiting: boolean, candidates: number, useManifestIndex: boolean) => {
+      const [explained] = await transaction.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON)
+        ${waiting ? progressiveArchiveWakeSql() : progressiveArchiveSelectionSql()}`);
+      const plan = (explained["QUERY PLAN"] as Array<Record<string, unknown>>)[0];
+      const nodes: Array<Record<string, unknown>> = [];
+      const visit = (node: Record<string, unknown>) => {
+        nodes.push(node);
+        for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) visit(child);
+      };
+      visit(plan.Plan as Record<string, unknown>);
+      const examined = (relation: string) => nodes
+        .filter((node) => node["Relation Name"]===relation)
+        .reduce((count,node) => count + Number(node["Actual Loops"]) *
+          (Number(node["Actual Rows"]) + Number(node["Rows Removed by Filter"] ?? 0)),0);
+      const classified = examined("result_classifications");
+      const currentResults = examined("results");
+      expect(classified).toBeLessThanOrEqual(candidates);
+      expect(currentResults).toBeLessThanOrEqual(candidates);
+      expect(examined("sim_jobs")).toBeLessThanOrEqual(candidates);
+      const locks = nodes.filter((node) => node["Node Type"]==="LockRows")
+        .reduce((count,node) => count + Number(node["Actual Loops"]) * Number(node["Actual Rows"]),0);
+      expect(locks).toBe(waiting ? 0 : candidates);
+      if (useManifestIndex) expect(nodes.some((node) =>
+        node["Index Name"]==="result_attempts_archive_manifest_idx" && Number(node["Actual Loops"])>0)).toBe(true);
+      console.info(JSON.stringify({ component:"archive-selection",waiting,candidates,classified,currentResults,
+        manifestIndexUsed:nodes.some((node) => node["Index Name"]==="result_attempts_archive_manifest_idx" && Number(node["Actual Loops"])>0),
+        executionMs:plan["Execution Time"] }));
+    };
+    const [source] = await transaction.execute(sql`SELECT sim_job_id,point_content_signature,result_attempt_id
+      FROM fixture_archive_population WHERE ordinal=86504`);
+    expect(await transaction.execute(progressiveArchiveSelectionSql())).toEqual([source]);
+    await explain(false,1,true);
+    expect(await nextProgressiveArchiveWakeAt(transaction as unknown as DB)).toBeNull();
+    await explain(true,0,false);
+
+    await transaction.execute(sql`INSERT INTO progressive_worker_archive_receipts
+      SELECT sim_job_id,point_content_signature FROM fixture_archive_population WHERE ordinal=86504`);
+    await analyzeSelectionFixture(transaction);
+    expect(await transaction.execute(progressiveArchiveSelectionSql())).toEqual([]);
+    await explain(false,0,true);
+    expect(await nextProgressiveArchiveWakeAt(transaction as unknown as DB)).toBeNull();
+    await explain(true,0,false);
+
+    await transaction.execute(sql`DELETE FROM progressive_worker_archive_receipts WHERE sim_job_id=${source.sim_job_id}::uuid`);
+    await transaction.execute(sql`INSERT INTO progressive_worker_archive_deliveries
+      SELECT sim_job_id,point_content_signature,CASE WHEN ordinal=86504 THEN md5('claim')::uuid END,
+        CASE WHEN ordinal=86504 THEN clock_timestamp()+interval '1 day' END,1,
+        clock_timestamp()+CASE WHEN ordinal=86504 THEN interval '2 days' ELSE interval '1 minute' END,
+        'retained failure diagnostic'::text FROM fixture_archive_population WHERE ordinal>62676`);
+    await analyzeSelectionFixture(transaction);
+    const before = await transaction.execute(sql`SELECT to_jsonb(delivery) value
+      FROM progressive_worker_archive_deliveries delivery WHERE sim_job_id=${source.sim_job_id}::uuid`);
+    expect(await transaction.execute(progressiveArchiveSelectionSql())).toEqual([]);
+    await explain(false,0,false);
+    const [deadline] = await transaction.execute(sql`SELECT greatest(claim_expires_at,retry_after) wake_at
+      FROM progressive_worker_archive_deliveries WHERE sim_job_id=${source.sim_job_id}::uuid`);
+    expect((await nextProgressiveArchiveWakeAt(transaction as unknown as DB))?.toISOString())
+      .toBe(new Date(String(deadline.wake_at)).toISOString());
+    await explain(true,1,true);
+    expect(await transaction.execute(sql`SELECT to_jsonb(delivery) value
+      FROM progressive_worker_archive_deliveries delivery WHERE sim_job_id=${source.sim_job_id}::uuid`)).toEqual(before);
+    expect(await transaction.execute(sql`SELECT count(*)::int count FROM progressive_worker_archive_deliveries
+      WHERE last_error='retained failure diagnostic'`)).toEqual([{count:23828}]);
+
+    // Archived attempts can also retain their manifest metadata. The anti-join
+    // must still keep their receipt bodies and classifications out of both
+    // queries, regardless of the planner's choice for this denser index.
+    await transaction.execute(sql`UPDATE result_attempts attempt
+      SET evidence_payload='{"evidence_artifacts":[{"kind":"manifest"}]}'::jsonb
+      FROM fixture_archive_population fixture WHERE fixture.result_attempt_id=attempt.id AND fixture.ordinal<=62676`);
+    await analyzeSelectionFixture(transaction);
+    expect(await transaction.execute(progressiveArchiveSelectionSql())).toEqual([]);
+    await explain(false,0,false);
+    expect((await nextProgressiveArchiveWakeAt(transaction as unknown as DB))?.toISOString())
+      .toBe(new Date(String(deadline.wake_at)).toISOString());
+    await explain(true,1,false);
+  });
+});
+
 it("installs the full ordered journal and the real pending-delivery projection on the fresh database", async () => {
   const expected = readMigrationFiles({
     migrationsFolder: fileURLToPath(new URL("../migrations/", import.meta.url)),
@@ -1473,6 +1651,26 @@ it("installs the full ordered journal and the real pending-delivery projection o
   const rows =
     await client.sql`SELECT hash,created_at::text AS boundary FROM drizzle.__drizzle_migrations ORDER BY id`;
   expect(Array.from(rows)).toEqual(expected);
+  expect(Array.from(await client.sql`SELECT c.relname AS name,
+    i.indisvalid AND i.indisready AND i.indislive AS usable,pg_get_indexdef(c.oid) AS definition
+    FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    WHERE c.oid IN (to_regclass('public.result_attempts_archive_manifest_idx'),
+      to_regclass('public.progressive_worker_hub_archive_candidates_idx')) ORDER BY c.relname`)).toEqual([
+    {
+      name:"progressive_worker_hub_archive_candidates_idx",usable:true,
+      definition:"CREATE INDEX progressive_worker_hub_archive_candidates_idx ON public.progressive_worker_hub_receipts USING btree (sim_job_id, point_content_signature) INCLUDE (result_attempt_id, delivered_at)",
+    },
+    {
+      name:"result_attempts_archive_manifest_idx",usable:true,
+      definition:`CREATE INDEX result_attempts_archive_manifest_idx ON public.result_attempts USING btree (sim_job_id, id) WHERE (evidence_payload @> '{"evidence_artifacts": [{"kind": "manifest"}]}'::jsonb)`,
+    },
+  ]);
+  expect(await prepareProgressiveArchiveSelectionIndexes(client.sql)).toEqual({
+    tablePresent:true,indexes:[
+      {name:"result_attempts_archive_manifest_idx",action:"existing"},
+      {name:"progressive_worker_hub_archive_candidates_idx",action:"existing"},
+    ],
+  });
   expect(rows.slice(229, 231).map((r) => r.boundary)).toEqual([
     "1795363913060",
     "1795363913061",
