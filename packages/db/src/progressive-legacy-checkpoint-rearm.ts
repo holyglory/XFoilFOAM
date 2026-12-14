@@ -22,6 +22,30 @@ function requireLegacy(value: unknown, detail: string): asserts value {
 const json = (v: unknown) => JSON.parse(JSON.stringify(v));
 const same = (a: unknown, b: unknown) => canonicalAnalysisJson(json(a)) === canonicalAnalysisJson(json(b));
 
+/** These exact-identity checks do not benefit from compiling their expanded
+ * custody expressions or searching permutations of every joined relation.
+ * Keep the limits local to this operation, including when it is a savepoint:
+ * RELEASE SAVEPOINT alone does not restore successful SET LOCAL changes. */
+export async function checkpointRearmTransaction<T>(db: DB, run: (tx: DB) => Promise<T>): Promise<T> {
+  return db.transaction(async rawTx => {
+    const tx = rawTx as unknown as DB;
+    const settings = await tx.execute<{ name: string; setting: string; value: string }>(sql`
+      SELECT name,setting,current_setting(name) AS value FROM pg_settings
+      WHERE name IN ('statement_timeout','lock_timeout','jit','join_collapse_limit','from_collapse_limit')`);
+    const milliseconds = (name: string, maximum: number) =>
+      `${Math.min(Number(settings.find(s => s.name === name)!.setting) || maximum, maximum)}ms`;
+    await tx.execute(sql`SELECT
+      set_config('statement_timeout',${milliseconds("statement_timeout", 15_000)},true),
+      set_config('lock_timeout',${milliseconds("lock_timeout", 2_000)},true),
+      set_config('jit','off',true),set_config('join_collapse_limit','1',true),set_config('from_collapse_limit','1',true)`);
+    const result = await run(tx);
+    // On failure the transaction/savepoint rollback restores all settings. Do
+    // not issue restoration SQL against an aborted transaction and mask it.
+    await tx.execute(sql`SELECT ${sql.join(settings.map(s => sql`set_config(${s.name},${s.value},true)`), sql`,`)}`);
+    return result;
+  });
+}
+
 export interface CanonicalCheckpointDeployment {
   sourceRevision: string;
   sourceIdentitySha256: string;
@@ -89,6 +113,11 @@ export interface PreparedLegacyCheckpointRearm {
 export async function prepareLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpointSelection,
   cached?: PreparedLegacyCheckpointRearm): Promise<PreparedLegacyCheckpointRearm> {
   assertCheckpointDeployment(chosen.expectedDeployment);
+  return checkpointRearmTransaction(db, tx => prepareLegacyCheckpointRearmState(tx, chosen, cached));
+}
+
+async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpointSelection,
+  cached?: PreparedLegacyCheckpointRearm): Promise<PreparedLegacyCheckpointRearm> {
   const [available] = await db.execute<Row>(sql`SELECT u.id FROM progressive_cfd_units u
     JOIN progressive_work w ON w.id=u.work_id JOIN progressive_generations g ON g.id=w.generation_id
     JOIN sim_campaigns c ON c.id=g.campaign_id JOIN calculation_epochs e ON e.id=g.epoch_id AND e.current
@@ -210,6 +239,8 @@ export async function prepareLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpo
     diagnostic.report.result!.polars[0].points.length + (diagnostic.report.result!.polars[0].attempts?.length ?? 0) === 1 &&
     (diagnostic.report.status.solver_budget_progress?.cases ?? []).every(c => c.solver_active_seconds === 0 && !c.solver_running),
   "child is not the exact zero-runtime legacy destination failure");
+  // Follow the exact attempt -> current archive -> artifact -> bound upload
+  // indexes in production, rather than starting with the whole upload catalog.
   const archives = await db.execute<Row>(sql`SELECT u.id AS "uploadId",u.solver_id AS "sourceSolverId",
     u.source_instance_id AS "sourceInstanceId",u.engine_job_id AS "sourceJobId",u.remote_result_attempt_id AS "sourceResultAttemptId",u.remote_result_id AS "sourceResultId",
     u.canonical_result_attempt_id AS "canonicalResultAttemptId",u.canonical_result_id AS "canonicalResultId",
@@ -218,18 +249,19 @@ export async function prepareLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpo
     u.tar_sha256 AS "tarSha256",u.tar_byte_size::float8 AS "tarByteSize",u.crc32c,
     u.manifest_sha256 AS "manifestSha256",u.manifest_byte_size::float8 AS "manifestByteSize",
     u.bundled_file_count AS "bundledFileCount"
-    FROM sync_brokered_evidence_uploads u JOIN solver_evidence_artifacts a ON a.id=u.canonical_artifact_id
-      AND a.result_attempt_id=u.canonical_result_attempt_id AND a.sim_job_id=${source.job.id}::uuid
-      AND a.engine_job_id=u.engine_job_id AND a.engine_case_slug=u.engine_case_slug
-    JOIN result_attempts source_raw ON source_raw.id=u.canonical_result_attempt_id AND source_raw.result_id=a.result_id
-      AND source_raw.sim_job_id=a.sim_job_id AND source_raw.engine_job_id=a.engine_job_id
-    JOIN solver_evidence_archives ar ON ar.source_artifact_id=a.id AND ar.result_attempt_id=a.result_attempt_id
-      AND ar.result_id=a.result_id AND ar.state='current'
+    FROM result_attempts source_raw
+    JOIN solver_evidence_archives ar ON ar.result_attempt_id=source_raw.id AND ar.result_id=source_raw.result_id AND ar.state='current'
+    JOIN solver_evidence_artifacts a ON a.id=ar.source_artifact_id AND a.result_attempt_id=ar.result_attempt_id
+      AND a.result_id=ar.result_id AND a.sim_job_id=${source.job.id}::uuid
+      AND a.sim_job_id=source_raw.sim_job_id AND a.engine_job_id=source_raw.engine_job_id
+    JOIN sync_brokered_evidence_uploads u ON u.canonical_artifact_id=a.id AND u.canonical_result_attempt_id=source_raw.id
+      AND u.canonical_result_attempt_id=a.result_attempt_id AND u.engine_job_id=a.engine_job_id AND u.engine_case_slug=a.engine_case_slug
     JOIN solver_evidence_blobs b ON b.id=ar.blob_id AND b.backend='gcs' AND b.bucket=u.bucket AND b.object_key=u.object_key
       AND b.generation=u.generation AND b.sha256=u.stored_sha256 AND b.byte_size=u.stored_byte_size
       AND b.uncompressed_tar_sha256=u.tar_sha256 AND b.uncompressed_tar_byte_size=u.tar_byte_size AND b.crc32c=u.crc32c
       AND b."verifiedAt" IS NOT NULL AND b.compression='zstd' AND b.mime_type='application/zstd'
-    WHERE u.canonical_result_id=source_raw.result_id AND u.state='bound' AND u.revoked_at IS NULL AND u.verified_at IS NOT NULL AND u.bound_at IS NOT NULL
+    WHERE source_raw.id=${chosen.sourceResultAttemptId}::uuid
+      AND u.canonical_result_id=source_raw.result_id AND u.state='bound' AND u.revoked_at IS NULL AND u.verified_at IS NOT NULL AND u.bound_at IS NOT NULL
       AND u.solver_id=${source.solver_id}::uuid AND u.source_instance_id=${source.instance_id}
       AND u.promise_id=${source.promise_id}::uuid AND u.engine_case_slug=${checkpoint.raw.engine_case_slug}
       AND a.kind='engine_bundle' AND a.mime_type='application/zstd'

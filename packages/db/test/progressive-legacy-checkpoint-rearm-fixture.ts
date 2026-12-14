@@ -21,8 +21,14 @@ export const legacyScenarios = ["positive", "rollback", "replayed-live-proof", "
   "corrupt-member", "replayed-archive-aad", "changed-generation", "source-owner-changed", "accepted-history",
   "newer-claim", "diagnostic-has-work", "different-destination", "extra-diagnostic", "archive-row-only", "lost-live-lease", "wrong-canonical-result", "changed-member-set", "active-sibling", "unrestored-proof", "changed-stop-epoch", "changed-terminal-counter",
   "single-terminal", "sparse-terminal-only", "newer-progress", "extra-child-report", "terminal-drift", "wrong-canonical-setup",
-  "changed-setup-values", "missing-setup-proof", "bad-worker-setup-id", "setup-catalog-drift"] as const;
+  "changed-setup-values", "missing-setup-proof", "bad-worker-setup-id", "setup-catalog-drift",
+  "wrong-archive-attempt", "wrong-archive-result", "wrong-archive-artifact"] as const;
 export type LegacyScenario = typeof legacyScenarios[number];
+
+export function readCheckpointRearmSettings(db: DB) {
+  return db.execute<{ name: string; setting: string }>(sql`SELECT name,setting FROM pg_settings
+    WHERE name IN ('statement_timeout','lock_timeout','jit','join_collapse_limit','from_collapse_limit') ORDER BY name`);
+}
 
 /** Called inside an outer rollback transaction by the existing rearm suite.
  * Uses real immutable public report catalogs, actual gzip/CRC/member readers,
@@ -30,6 +36,17 @@ export type LegacyScenario = typeof legacyScenarios[number];
  * native lock lease are isolated test adapters; their identities are unique. */
 export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario: LegacyScenario) {
   const { id, chosen, request, scope, stop, confirmation, recipe: oldRecipe } = ctx;
+  const callerSettings = await readCheckpointRearmSettings(db);
+  const recoverySettings = callerSettings.map(s => ({ ...s, setting: s.name === "statement_timeout"
+    ? String(Math.min(Number(s.setting) || 15_000, 15_000)) : s.name === "lock_timeout"
+    ? String(Math.min(Number(s.setting) || 2_000, 2_000)) : s.name === "jit" ? "off" : "1" }));
+  type Settings = Awaited<ReturnType<typeof readCheckpointRearmSettings>>;
+  const restoredSettings: Promise<Settings>[] = [], guardedSettings: Promise<Settings>[] = [];
+  const observeSettings = (observations: Promise<Settings>[]) => {
+    const observed = Promise.resolve(readCheckpointRearmSettings(db));
+    observations.push(observed);
+    return observed;
+  };
   const instanceId=randomUUID();
   await db.execute(sql`UPDATE registered_remote_solvers SET instance_id=${instanceId} WHERE id=${id.solver}::uuid`);
   const insert = (table: string, value: Row) => ctx.insert(table,value,db);
@@ -179,6 +196,8 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     sourceEvidenceSignature:allocation.source_evidence_signature,readerBuildId:runtime.build_id};
   let released: string[]=[];
   const verifier=vi.fn(async (q: LegacyCheckpointLiveRequest) => {
+    // Live proof runs after preparation and before the mutation transaction.
+    await observeSettings(restoredSettings);
     const response={version:1,kind:"ordinary-archive-local-usability",state:"already-present",nonce:q.nonce,checkedAt:new Date().toISOString(),deployment:q.expectedDeployment,
       source:{solverId:id.solver,jobId:id.sourceJob,resultAttemptId:q.ordinaryArchive.sourceResultAttemptId,canonicalResultAttemptId:id.raw,sourceInstanceId:instanceId,setupRevisionId:workerRevision,
         canonicalSetup:q.canonicalSetup,setupSnapshotSha256:analysisContentHash(workerSnapshot),assignmentSignature:"",caseSlug:sourceCase,evidenceBase:"a0/evidence",transientSubdir:transient,
@@ -200,7 +219,7 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     if(scenario==="wrong-canonical-setup")response.source.canonicalSetup={...q.canonicalSetup,revisionId:randomUUID()};
     if(scenario==="changed-setup-values")response.source.canonicalSetup={...q.canonicalSetup,snapshotSha256:"0".repeat(64)};
     if(scenario==="missing-setup-proof")delete (response.source as Row).canonicalSetup;
-    if(scenario==="bad-worker-setup-id")response.source.setupRevisionId="not-a-revision";
+    if(scenario==="bad-worker-setup-id")(response.source as Row).setupRevisionId="not-a-revision";
     if(scenario==="unrestored-proof")response.state="verified-only";
     if(scenario==="wrong-canonical-result")response.source.canonicalResultAttemptId=randomUUID();
     if(scenario==="changed-member-set")response.verification.memberSetSha256="0".repeat(64);
@@ -209,6 +228,9 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     return {proof:response,assertActive:()=>{if(scenario==="lost-live-lease")throw new Error("isolated lost native lease");},release:async(outcome:"committed"|"refused")=>{released.push(outcome);}};
   });
   const read=vi.fn(async (identity: Parameters<typeof readProgressiveReportArchiveText>[1]) => {
+    // The real multiway custody queries and canonical archive reads must share
+    // bounded planning/timeout settings, even before the admission lock.
+    await observeSettings(guardedSettings);
     const bytes=objects.get(identity.objectKey)!;
     const body=scenario==="corrupt-member"?Buffer.from(bytes.subarray(0,bytes.length-1)):bytes;
     return readProgressiveReportArchiveText(Readable.from([body]),scenario==="replayed-archive-aad"
@@ -219,6 +241,9 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     if(scenario==="changed-stop-epoch")await db.execute(sql`UPDATE progressive_cfd_execution_stops SET epoch_id=${randomUUID()}::uuid WHERE sim_job_id=${firstJob}::uuid`);
     if(scenario==="changed-terminal-counter")await db.execute(sql`UPDATE sim_jobs SET completed_cases=2 WHERE id=${id.failedJob}::uuid`);
     if(scenario==="changed-generation")await db.execute(sql`UPDATE sync_brokered_evidence_uploads SET generation='9'`);
+    if(scenario==="wrong-archive-attempt")await db.execute(sql`UPDATE solver_evidence_archives SET result_attempt_id=${randomUUID()}::uuid`);
+    if(scenario==="wrong-archive-result")await db.execute(sql`UPDATE solver_evidence_archives SET result_id=${randomUUID()}::uuid`);
+    if(scenario==="wrong-archive-artifact")await db.execute(sql`UPDATE solver_evidence_archives SET source_artifact_id=${randomUUID()}::uuid`);
     if(scenario==="source-owner-changed")await db.execute(sql`UPDATE progressive_remote_dispatches SET solver_id=${randomUUID()}::uuid WHERE sim_job_id=${id.sourceJob}::uuid`);
     if(scenario==="accepted-history")await db.execute(sql`UPDATE result_classifications SET state='accepted'`);
     if(scenario==="newer-claim")await db.execute(sql`UPDATE progressive_cfd_units SET attempts=4`);
@@ -227,10 +252,14 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     if(scenario==="extra-diagnostic")await insert("result_attempts",{id:randomUUID(),sim_job_id:id.failedJob});
     if(scenario==="archive-row-only")installProgressiveReportArchiveReader(null);
     if(scenario==="active-sibling")await insert("progressive_cfd_units",{id:randomUUID(),work_id:id.work,aoa_deg:0,state:"leased",lease_token:randomUUID()});
-    const preview=()=>rearmUnusedProgressiveCheckpoint(db,selection);
-    const refusing=["corrupt-member","replayed-archive-aad","changed-generation","source-owner-changed","accepted-history","newer-claim","diagnostic-has-work","different-destination","extra-diagnostic","archive-row-only","active-sibling","changed-stop-epoch","changed-terminal-counter","newer-progress","extra-child-report"].includes(scenario);
+    const preview=async()=>{
+      try { return await rearmUnusedProgressiveCheckpoint(db,selection); }
+      finally { await observeSettings(restoredSettings); }
+    };
+    const refusing=["corrupt-member","replayed-archive-aad","changed-generation","source-owner-changed","accepted-history","newer-claim","diagnostic-has-work","different-destination","extra-diagnostic","archive-row-only","active-sibling","changed-stop-epoch","changed-terminal-counter","newer-progress","extra-child-report",
+      "wrong-archive-attempt","wrong-archive-result","wrong-archive-artifact"].includes(scenario);
     if(refusing){
-      await expect(preview()).rejects.toThrow();
+      await expect(preview()).rejects.toThrow(scenario.startsWith("wrong-archive-") ? /exact ordinary bound GCS custody/ : undefined);
       expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{state:"exhausted"}]);
       return;
     }
@@ -242,8 +271,11 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     const result=await preview();
     expect(result).toMatchObject({outcome:"eligible",remainingActiveSeconds:43200,checkpointUsabilityVerified:false});
     expect(read).toHaveBeenCalled();
-    const apply=()=>rearmUnusedProgressiveCheckpoint(db,selection,{apply:true,manifest:result.manifest,checkpoint:manual,
-      ...(scenario==="missing-live-proof"?{}:{verifyLegacyCheckpoint:verifier})});
+    const apply=async()=>{
+      try { return await rearmUnusedProgressiveCheckpoint(db,selection,{apply:true,manifest:result.manifest,checkpoint:manual,
+        ...(scenario==="missing-live-proof"?{}:{verifyLegacyCheckpoint:verifier})}); }
+      finally { await observeSettings(restoredSettings); }
+    };
     if(["replayed-live-proof","changed-deployment","missing-live-proof","lost-live-lease", "wrong-canonical-result", "changed-member-set", "active-sibling", "unrestored-proof", "terminal-drift", "wrong-canonical-setup", "changed-setup-values",
       "missing-setup-proof", "bad-worker-setup-id", "setup-catalog-drift"].includes(scenario)){
       await expect(apply()).rejects.toThrow();
@@ -282,5 +314,11 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     expect([id.older,id.source,id.failed]).not.toContain(lease!.token);
     expect(await db.execute(sql`SELECT state FROM result_classifications WHERE result_attempt_id=${firstRaw}::uuid`)).toEqual([{state:"needs_urans"}]);
     await expect(apply()).rejects.toThrow();
-  } finally {installProgressiveReportArchiveReader(null);}
+  } finally {
+    installProgressiveReportArchiveReader(null);
+    // Keep these assertions outside expected product refusals so a settings
+    // failure cannot satisfy a deliberately broad rejects.toThrow assertion.
+    for (const observed of restoredSettings) expect(await observed).toEqual(callerSettings);
+    for (const observed of guardedSettings) expect(await observed).toEqual(recoverySettings);
+  }
 }

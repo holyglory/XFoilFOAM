@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { verifyLegacyCheckpointRecovery, legacyScenarios } from "./progressive-legacy-checkpoint-rearm-fixture";
+import { verifyLegacyCheckpointRecovery, legacyScenarios, readCheckpointRearmSettings } from "./progressive-legacy-checkpoint-rearm-fixture";
 import { sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { OPENCFD_2606_ENGINE } from "../../engine-client/src/engine-identity";
@@ -183,7 +183,11 @@ describe("explicit unused cross-host checkpoint recovery", () => {
     const before = await snapshot();
     const preview = await client.db.transaction(async raw => {
       await raw.execute(sql`SET LOCAL transaction_read_only=on`);
-      return rearmUnusedProgressiveCheckpoint(raw as unknown as DB, chosen);
+      const db = raw as unknown as DB;
+      const settings = await readCheckpointRearmSettings(db);
+      const result = await rearmUnusedProgressiveCheckpoint(db, chosen);
+      expect(await readCheckpointRearmSettings(db)).toEqual(settings);
+      return result;
     });
     expect(preview).toMatchObject({ outcome: "eligible", checkpointUsabilityVerified: false,
       sourceSolverId: null, remainingActiveSeconds: 43198 });
@@ -203,6 +207,47 @@ describe("explicit unused cross-host checkpoint recovery", () => {
       .toEqual([{ state: "pending", claim_attempt_token: null, claimed_at: null, consumed_at: null }]);
     expect((await rearmUnusedProgressiveCheckpoint(client.db, chosen,
       { apply: true, manifest: preview.manifest, checkpoint: confirmation })).outcome).toBe("already_rearmed");
+  });
+
+  it("keeps stricter caller limits during recovery and restores settings after preview, refusal, apply and replay", async () => {
+    const poolSettings = await readCheckpointRearmSettings(admin.db);
+    const rollback = new Error("rollback recovery settings fixture");
+    await expect(admin.db.transaction(async raw => {
+      const db = raw as unknown as DB;
+      await db.execute(sql`SET LOCAL search_path=${sql.raw(`${schema},pg_catalog`)}`);
+      await db.execute(sql`SET LOCAL statement_timeout='12s'`);
+      await db.execute(sql`SET LOCAL lock_timeout='1750ms'`);
+      await db.execute(sql`SET LOCAL jit=on`);
+      await db.execute(sql`SET LOCAL join_collapse_limit=7`);
+      await db.execute(sql`SET LOCAL from_collapse_limit=6`);
+      const callerSettings = await readCheckpointRearmSettings(db);
+      await db.execute(sql`CREATE FUNCTION assert_rearm_settings() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF current_setting('statement_timeout') <> '12s' OR current_setting('lock_timeout') <> '1750ms'
+            OR current_setting('jit') <> 'off' OR current_setting('join_collapse_limit') <> '1'
+            OR current_setting('from_collapse_limit') <> '1' THEN
+            RAISE EXCEPTION 'checkpoint recovery changed its bounded settings';
+          END IF;
+          RETURN NEW;
+        END $$`);
+      await db.execute(sql`CREATE TRIGGER assert_rearm_settings BEFORE UPDATE ON progressive_cfd_budget_extensions
+        FOR EACH ROW EXECUTE FUNCTION assert_rearm_settings()`);
+      const preview = await rearmUnusedProgressiveCheckpoint(db, chosen);
+      expect(preview.outcome).toBe("eligible");
+      expect(await readCheckpointRearmSettings(db)).toEqual(callerSettings);
+      await expect(rearmUnusedProgressiveCheckpoint(db, chosen, { apply: true, manifest: preview.manifest,
+        checkpoint: { ...confirmation, sourceEvidenceSignature: "0".repeat(64) } })).rejects.toThrow(/separately prove/);
+      expect(await readCheckpointRearmSettings(db)).toEqual(callerSettings);
+      const apply = () => rearmUnusedProgressiveCheckpoint(db, chosen,
+        { apply: true, manifest: preview.manifest, checkpoint: confirmation });
+      expect((await apply()).outcome).toBe("rearmed");
+      expect(await readCheckpointRearmSettings(db)).toEqual(callerSettings);
+      expect((await apply()).outcome).toBe("already_rearmed");
+      expect(await readCheckpointRearmSettings(db)).toEqual(callerSettings);
+      throw rollback;
+    })).rejects.toBe(rollback);
+    expect(await readCheckpointRearmSettings(admin.db)).toEqual(poolSettings);
+    expect(await client.db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{ state: "exhausted" }]);
   });
 
   it("serializes concurrent explicit uses into one rearm and one exact replay", async () => {

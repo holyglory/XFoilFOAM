@@ -16,7 +16,7 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 import { validateProgressiveRemoteReport } from "./progressive-remote-report";
 import type { DB } from "./client";
 import { LEGACY_CHECKPOINT_REARM, assertCheckpointDeployment, prepareLegacyCheckpointRearm,
-  recheckLegacyCheckpointRearm, proveLegacyCheckpointUsable,
+  recheckLegacyCheckpointRearm, proveLegacyCheckpointUsable, checkpointRearmTransaction,
   type CanonicalCheckpointDeployment, type LegacyCheckpointLiveVerifier } from "./progressive-legacy-checkpoint-rearm";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -141,10 +141,7 @@ export async function rearmUnusedProgressiveCheckpoint(
     ? await proveLegacyCheckpointUsable(chosen, preparedLegacy, options.verifyLegacyCheckpoint, options.checkpoint) : null;
   let committed = false;
   try {
-  const result = await db.transaction(async rawTx => {
-    const tx = rawTx as unknown as DB;
-    await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
-    await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
+  const result = await checkpointRearmTransaction(db, async tx => {
     const [epoch] = await tx.execute<StoredRow>(sql`SELECT id FROM calculation_epochs WHERE current ${options.apply ? sql`FOR SHARE` : sql``}`);
     requireProof(epoch, "Current calculation epoch is missing");
     if (options.apply) await acquireProgressiveAdmissionLock(tx);
