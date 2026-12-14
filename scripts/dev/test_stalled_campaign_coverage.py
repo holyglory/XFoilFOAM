@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import lru_cache
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -117,7 +120,30 @@ def diagnostic_report() -> ET.Element:
     return suite
 
 
+@lru_cache(maxsize=1)
+def coverage_checker():
+    # The high-cardinality matrix below exercises the checker with a fresh
+    # report root per case. Import its implementation once, while the smoke
+    # tests below continue to exercise the real CLI subprocess.
+    spec = importlib.util.spec_from_file_location("stalled_campaign_coverage_checker", CHECKER)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {CHECKER}")
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    return checker
+
+
 def verify(tmp_path: Path, suite: ET.Element, profile="diagnostics", *, evidence_dir=None):
+    checker = coverage_checker()
+    coverage, summary, status = checker.evaluate_coverage(
+        profile, suite, evidence_supplied=evidence_dir is not None)
+    result = subprocess.CompletedProcess(
+        [sys.executable, str(CHECKER), profile, "<in-process-report>"],
+        status, stdout=json.dumps(summary), stderr="")
+    return result, coverage
+
+
+def verify_cli(tmp_path: Path, suite: ET.Element, profile="diagnostics", *, evidence_dir=None):
     report = tmp_path / "report.xml"
     ET.ElementTree(suite).write(report, encoding="utf-8")
     environment = dict(os.environ)
@@ -130,7 +156,7 @@ def verify(tmp_path: Path, suite: ET.Element, profile="diagnostics", *, evidence
 
 
 def test_realistic_vitest_names_satisfy_required_coverage(tmp_path):
-    result, coverage = verify(tmp_path, diagnostic_report())
+    result, coverage = verify_cli(tmp_path, diagnostic_report())
     assert result.returncode == 0, result.stderr
     assert coverage.get("failures") == "0"
 
@@ -734,7 +760,7 @@ def test_archive_gate_requires_all_portable_checks(tmp_path, name, count, guard)
 
 
 def test_supplied_evidence_requires_a_pass_from_the_actual_private_replay(tmp_path):
-    result, coverage = verify(tmp_path, engine_report(), "engine", evidence_dir=tmp_path / "private evidence")
+    result, coverage = verify_cli(tmp_path, engine_report(), "engine", evidence_dir=tmp_path / "private evidence")
     assert result.returncode == 0, result.stderr
     assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is None
     assert coverage.find("testcase[@name='full-observation-private-replay']") is not None
@@ -754,10 +780,10 @@ def test_private_replay_cannot_be_missing_or_unexecuted_when_supplied(tmp_path, 
 @pytest.mark.parametrize("replacement", ["wrong-module", "name-prefix"])
 def test_private_replay_requires_its_exact_module_and_test_name(tmp_path, replacement):
     suite = engine_report()
-    case = suite[-1]
+    case = next(case for case in suite if case.get("name") == PRIVATE_REPLAY)
     case.set("classname" if replacement == "wrong-module" else "name",
              "tests.test_other" if replacement == "wrong-module" else PRIVATE_REPLAY + "_unrelated")
-    result, coverage = verify(tmp_path, suite, "engine", evidence_dir=tmp_path)
+    result, coverage = verify_cli(tmp_path, suite, "engine", evidence_dir=tmp_path)
     assert result.returncode == 1
     assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is not None
 

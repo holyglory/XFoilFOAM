@@ -343,33 +343,40 @@ REQUIRED["campaign"].append((
 ))
 
 
-def main() -> int:
-    profile, report_name = sys.argv[1:]
+def required_cases(profile: str, *, evidence_supplied: bool | None = None):
     required = list(REQUIRED[profile])
     # The engine runner resolves the optional home directory before pytest and
     # exports it to both consumers. Supplied evidence requires an actual pass.
-    if profile == "engine" and os.environ.get("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR"):
+    if evidence_supplied is None:
+        evidence_supplied = bool(os.environ.get("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR"))
+    if profile == "engine" and evidence_supplied:
         required.append(("full-observation-private-replay",
                          r"\btests\.test_no_shedding_urans test_full_observation_retained_real_prefix$", 1))
         # Distinguish each real angle from repeats, substitutes and skips.
         for angle in (-2, -1, 0, 1):
             required.append((f"steady-replay-private-{angle}",
                              rf"\btests\.test_archive_reduction test_full_observation_retained_s3025_archives\[{angle}\]$", 1))
-    report = Path(report_name)
+    return required
+
+
+def evaluate_coverage(profile: str, root: ET.Element | None, *,
+                      evidence_supplied: bool | None = None, parse_error: str | None = None):
+    """Evaluate a parsed JUnit root without starting another Python process.
+
+    The returned tuple is ``(coverage_xml_root, summary, return_code)``. The
+    CLI still owns report parsing and writing; the driver contract uses this
+    function for its high-cardinality fixture matrix so each case keeps an
+    isolated fresh root without paying process-startup cost.
+    """
+    required = required_cases(profile, evidence_supplied=evidence_supplied)
     passed = set()
     skipped = []
-    parse_error = None
-    try:
-        if report.stat().st_size > 16 * 1024 * 1024:
-            raise ValueError("JUnit report exceeds coverage-reader bound")
-        root = ET.parse(report).getroot()
+    if root is not None:
         for case in root.iter("testcase"):
             if case.find("skipped") is not None:
                 skipped.append(" ".join((case.get("classname", ""), case.get("name", ""))))
             if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
                 passed.add(" ".join((case.get("classname", ""), case.get("name", ""))))
-    except (OSError, ValueError, ET.ParseError) as error:
-        parse_error = str(error)
     rows = [(name, minimum, sorted(case for case in passed if re.search(pattern, case)))
             for name, pattern, minimum in required]
     if profile == "settlement":
@@ -383,10 +390,26 @@ def main() -> int:
             failure = ET.SubElement(case, "failure", message=f"Required {minimum} executed passes; found {len(matches)}")
             failure.text = parse_error or "Required regression was absent, skipped, or failed. Inspect report.xml."
         ET.SubElement(case, "system-out").text = json.dumps({"matched_passes": len(matches), "examples": matches[:4]})
+    summary = {"profile": profile, "required_coverage_passed": not missing,
+               "missing": missing, "observed_passed_tests": len(passed)}
+    return suite, summary, (1 if missing else 0)
+
+
+def main() -> int:
+    profile, report_name = sys.argv[1:]
+    report = Path(report_name)
+    root = None
+    parse_error = None
+    try:
+        if report.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError("JUnit report exceeds coverage-reader bound")
+        root = ET.parse(report).getroot()
+    except (OSError, ValueError, ET.ParseError) as error:
+        parse_error = str(error)
+    suite, summary, status = evaluate_coverage(profile, root, parse_error=parse_error)
     ET.ElementTree(suite).write(report.with_name("coverage.xml"), encoding="utf-8", xml_declaration=True)
-    print(json.dumps({"profile": profile, "required_coverage_passed": not missing,
-                      "missing": missing, "observed_passed_tests": len(passed)}))
-    return 1 if missing else 0
+    print(json.dumps(summary))
+    return status
 
 
 if __name__ == "__main__":
