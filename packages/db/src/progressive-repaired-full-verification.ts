@@ -510,16 +510,44 @@ export async function verifyRepairedOriginalSweepFull(
         canonicalAnalysisJson(geometry.points) ===
           canonicalAnalysisJson(scope.points),
     );
+    // Initial publication requires the selected, accepted PRECALC. Supersession
+    // retires that pointer, so replay instead proves this exact selected FULL
+    // and the existing receipt written atomically with its unit completion.
     const [accepted] =
       await db.execute(sql`SELECT raw.id FROM result_attempts raw
       JOIN result_attempts full_raw ON full_raw.id=${scope.result_attempt_id}::uuid AND full_raw.result_id=${scope.result_id}::uuid
-      JOIN results cell ON cell.id=raw.result_id AND cell.current_result_attempt_id=raw.id
+      JOIN results cell ON cell.id=raw.result_id
         AND cell.sim_job_id=raw.sim_job_id AND cell.status='done'
-      JOIN result_classifications quality ON quality.result_attempt_id=raw.id AND (quality.state='accepted'
-        OR (quality.state='superseded_by_urans' AND quality.superseded_by_result_id=${scope.result_id}::uuid
-          AND EXISTS(SELECT FROM result_classifications full_quality
-            WHERE full_quality.result_attempt_id=${scope.result_attempt_id}::uuid AND full_quality.state='accepted')))
+      JOIN result_classifications quality ON quality.result_attempt_id=raw.id
       WHERE raw.id=${chain.diagnostic_id}::uuid
+        AND ((cell.current_result_attempt_id=raw.id AND quality.state='accepted')
+          OR (${scope.unit_state === "complete"} AND cell.current_result_attempt_id IS NULL
+            AND quality.state='superseded_by_urans' AND quality.superseded_by_result_id=full_raw.result_id
+            AND EXISTS(SELECT FROM results full_cell
+              JOIN result_classifications full_quality ON full_quality.result_attempt_id=full_raw.id
+                AND full_quality.airfoil_id=full_raw.airfoil_id
+                AND full_quality.simulation_preset_revision_id=full_raw.simulation_preset_revision_id
+                AND full_quality.aoa_deg=full_raw.aoa_deg AND full_quality.regime=full_raw.regime
+                AND full_quality.state='accepted'
+              JOIN progressive_cfd_evidence_reuses reuse ON reuse.successor_unit_id=${scope.unit_id}::uuid
+                AND reuse.source_attempt_token=${scope.token}::uuid AND reuse.source_result_attempt_id=full_raw.id
+                AND reuse.source_evidence_signature=${scope.payload_signature}
+                AND reuse.source_generation_id=${scope.generation_id}::uuid
+                AND reuse.source_execution_recipe_id=${scope.execution_recipe_id}
+              WHERE full_cell.id=full_raw.result_id AND full_cell.current_result_attempt_id=full_raw.id
+                AND full_cell.airfoil_id=full_raw.airfoil_id
+                AND full_cell.simulation_preset_revision_id=full_raw.simulation_preset_revision_id
+                AND full_cell.aoa_deg=full_raw.aoa_deg AND full_cell.sim_job_id=full_raw.sim_job_id
+                AND full_cell.engine_job_id=full_raw.engine_job_id
+                AND full_cell.engine_case_slug IS NOT DISTINCT FROM full_raw.engine_case_slug
+                AND full_cell.status='done' AND full_cell.source='solved'
+                AND full_cell.regime='urans' AND full_cell.fidelity='urans_full'
+                AND full_raw.airfoil_id=raw.airfoil_id AND full_raw.aoa_deg=raw.aoa_deg
+                AND full_raw.simulation_preset_revision_id=${scope.execution_revision_id}::uuid
+                AND full_raw.sim_job_id=${scope.sim_job_id}::uuid AND full_raw.engine_job_id=${scope.engine_job_id}
+                AND full_raw.status='done' AND full_raw.source='solved' AND full_raw.valid_for_polar
+                AND full_raw.regime='urans' AND full_raw.evidence_payload->>'fidelity'='urans_full'
+              FOR SHARE OF full_cell,full_quality,reuse SKIP LOCKED)))
         AND ${exactValidSolverManifestSql(sql`raw.result_id`, sql`raw.id`)}
         AND EXISTS(SELECT FROM solver_evidence_archives archive
           JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id AND blob."verifiedAt" IS NOT NULL

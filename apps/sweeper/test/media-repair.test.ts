@@ -368,6 +368,81 @@ async function createSolvedResult(
   };
 }
 
+async function selectAlternateAcceptedMediaAttempt(connection: DB, fixture: Fixture) {
+  const [raw] = await connection
+    .select()
+    .from(resultAttempts)
+    .where(eq(resultAttempts.id, fixture.resultAttemptId));
+  const id = randomUUID();
+  const oldJobId = randomUUID();
+  const [originalJob] = await connection
+    .select()
+    .from(simJobs)
+    .where(eq(simJobs.id, raw.simJobId!));
+  await connection.insert(simJobs).values({
+    ...originalJob,
+    id: oldJobId,
+    engineJobId: oldJobId,
+    requestPayload: {},
+    parentJobId: null,
+  });
+  await connection.insert(resultAttempts).values({
+    ...raw,
+    id,
+    engineJobId: oldJobId,
+    simJobId: oldJobId,
+    createdAt: new Date(raw.createdAt.getTime() - 60_000),
+  });
+  const [manifest] = await connection
+    .select()
+    .from(solverEvidenceArtifacts)
+    .where(and(
+      eq(solverEvidenceArtifacts.resultAttemptId, fixture.resultAttemptId),
+      eq(solverEvidenceArtifacts.kind, "manifest"),
+    ));
+  await connection.insert(solverEvidenceArtifacts).values({
+    ...manifest,
+    id: randomUUID(),
+    resultAttemptId: id,
+    simJobId: oldJobId,
+    engineJobId: oldJobId,
+  });
+  const media = await connection
+    .select()
+    .from(resultMedia)
+    .where(eq(resultMedia.resultAttemptId, fixture.resultAttemptId));
+  expect(media.length).toBeGreaterThan(0);
+  for (const row of media) {
+    // Media paths are globally unique even for byte-identical generations.
+    // Copy actual bytes under the original job's fixture cleanup root.
+    const storageKey = `${row.storageKey}.alternate-${id}`;
+    const bytes = readFileSync(resolve(MEDIA_ROOT, row.storageKey));
+    expect(bytes.byteLength).toBe(row.byteSize);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(row.sha256);
+    writeFileSync(resolve(MEDIA_ROOT, storageKey), bytes);
+    await connection.insert(resultMedia).values({
+      ...row,
+      id: randomUUID(),
+      resultAttemptId: id,
+      storageKey,
+    });
+  }
+  await connection.update(results).set({
+    status: "done",
+    source: "solved",
+    currentResultAttemptId: id,
+    simJobId: oldJobId,
+    engineJobId: oldJobId,
+    engineCaseSlug: raw.engineCaseSlug,
+  }).where(eq(results.id, fixture.resultId));
+  await refreshPolarCacheForRevision(connection, fixture.airfoilId, raw.simulationPresetRevisionId!);
+  expect((await connection.select().from(resultClassifications)
+    .where(eq(resultClassifications.resultAttemptId, id)))[0].state).toBe("accepted");
+  expect((await connection.select().from(results)
+    .where(eq(results.id, fixture.resultId)))[0].currentResultAttemptId).toBe(id);
+  return id;
+}
+
 async function createImportedManifestArchive(
   fixture: Fixture,
   scenario = "valid",
@@ -1793,6 +1868,25 @@ describe("durable result media repair", () => {
         remotePrecalc,
         async (connection, context) => {
           const { full, precalc, unitId } = context;
+          const [precalcBefore] = await connection
+            .select()
+            .from(results)
+            .where(eq(results.id, precalc.resultId));
+          expect(precalcBefore).toMatchObject({
+            status: "done",
+            simJobId: context.precalcJobId,
+            currentResultAttemptId: precalc.resultAttemptId,
+          });
+          expect(
+            (
+              await connection
+                .select()
+                .from(resultClassifications)
+                .where(
+                  eq(resultClassifications.resultAttemptId, precalc.resultAttemptId),
+                )
+            )[0].state,
+          ).toBe("accepted");
           await connection.execute(
             querySql`UPDATE progressive_cfd_units SET active_seconds=active_seconds+1e-10 WHERE id=${unitId}::uuid`,
           );
@@ -1915,7 +2009,13 @@ describe("durable result media repair", () => {
             .select()
             .from(results)
             .where(eq(results.id, precalc.resultId));
-          expect(parent.currentResultAttemptId).toBe(precalc.resultAttemptId);
+          // Supersession retires the public pointer; the exact PRECALC attempt
+          // stays immutable history and must still authorize this FULL's replay.
+          expect(parent).toEqual({
+            ...precalcBefore,
+            currentResultAttemptId: null,
+            updatedAt: expect.any(Date),
+          });
           const [prior] = await connection
             .select()
             .from(resultClassifications)
@@ -1948,6 +2048,47 @@ describe("durable result media repair", () => {
                 .where(eq(resultMediaRepairs.id, repair.id))
             )[0].downstreamFinalizedAt,
           ).not.toBeNull();
+          const replayState = (target: DB) => target.execute(querySql`SELECT
+            (SELECT jsonb_agg(to_jsonb(cell) ORDER BY cell.id) FROM results cell
+              WHERE cell.airfoil_id=${full.airfoilId}::uuid) AS cells,
+            (SELECT jsonb_agg(to_jsonb(raw) ORDER BY raw.id) FROM result_attempts raw
+              WHERE raw.airfoil_id=${full.airfoilId}::uuid) AS attempts,
+            (SELECT jsonb_agg(to_jsonb(quality) ORDER BY quality.id) FROM result_classifications quality
+              WHERE quality.airfoil_id=${full.airfoilId}::uuid) AS classifications,
+            (SELECT jsonb_agg(to_jsonb(media) ORDER BY media.id) FROM result_media media
+              WHERE media.result_id IN (${full.resultId}::uuid,${precalc.resultId}::uuid)) AS media,
+            (SELECT to_jsonb(reuse) FROM progressive_cfd_evidence_reuses reuse
+              WHERE reuse.successor_unit_id=${unitId}::uuid) AS reuse,
+            (SELECT to_jsonb(unit) FROM progressive_cfd_units unit
+              WHERE unit.id=${unitId}::uuid) AS unit,
+            (SELECT to_jsonb(work) FROM progressive_work work JOIN progressive_cfd_units unit ON unit.work_id=work.id
+              WHERE unit.id=${unitId}::uuid) AS work,
+            (SELECT to_jsonb(repair) FROM result_media_repairs repair WHERE repair.id=${repair.id}::uuid) AS repair`);
+          for (const scenario of ["foreign-precalc-supersession", "alternate-selected-full"]) {
+            const restoredBefore = await replayState(connection);
+            const restore = new Error(`Restore published FULL replay ${scenario}`);
+            await connection.transaction(async (nested) => {
+              const target = nested as unknown as DB;
+              if (scenario === "foreign-precalc-supersession") {
+                const changed = await target.update(resultClassifications)
+                  .set({ supersededByResultId: context.trigger.resultId })
+                  .where(eq(resultClassifications.resultAttemptId, precalc.resultAttemptId))
+                  .returning({ id: resultClassifications.resultAttemptId });
+                expect(changed).toEqual([{ id: precalc.resultAttemptId }]);
+              } else {
+                await selectAlternateAcceptedMediaAttempt(target, full);
+              }
+              const beforeRefusal = await replayState(target);
+              expect(await publish(target), `Published FULL replay: ${scenario}`).toBe("waiting");
+              expect(await replayState(target), scenario).toEqual(beforeRefusal);
+              expect(await steadyRecoverySnapshot(target, context.fullJobId, context.generationId), scenario).toEqual(before);
+              throw restore;
+            }).catch(error => {
+              if (error !== restore) throw error;
+            });
+            expect(await replayState(connection), `Rolled back ${scenario}`).toEqual(restoredBefore);
+            expect(await publish(), `Restored published FULL replay: ${scenario}`).toBe("published");
+          }
           expect(
             await connection.execute(querySql`SELECT unit.state,reuse.source_attempt_token,reuse.source_result_attempt_id,
                   reuse.source_generation_id,reuse.source_execution_recipe_id,reuse.source_evidence_signature FROM progressive_cfd_units unit
@@ -2121,11 +2262,21 @@ describe("durable result media repair", () => {
                 await replacePlan(context.firstPlanId, (plan) => {
                   plan.scope = "targeted";
                 });
-              else if (scenario === "point-only-first-trigger")
-                await replacePlan(context.firstPlanId, (plan) => {
-                  plan.diagnostic_attempt_id = null;
-                  plan.diagnostic_point_content_signature = "0".repeat(64);
-                });
+              else if (scenario === "point-only-first-trigger") {
+                // A point-only plan requires a real diagnostic receipt FK.
+                // Fault only the reader projection; keep canonical lineage valid.
+                const canonicalPlans = () => target.execute(querySql`SELECT to_jsonb(plan) AS plan
+                  FROM public.progressive_cfd_recovery_plans plan WHERE parent_job_id IN
+                    (${context.baseJobId}::uuid,${context.precalcJobId}::uuid) ORDER BY plan.id`);
+                const plansBefore = await canonicalPlans();
+                await target.execute(querySql`CREATE TEMP TABLE progressive_cfd_recovery_plans ON COMMIT DROP AS
+                  SELECT * FROM public.progressive_cfd_recovery_plans WHERE parent_job_id IN
+                    (${context.baseJobId}::uuid,${context.precalcJobId}::uuid)`);
+                expect(await target.execute(querySql`UPDATE progressive_cfd_recovery_plans SET diagnostic_attempt_id=NULL,
+                  diagnostic_point_content_signature=${"0".repeat(64)} WHERE id=${context.firstPlanId}::uuid RETURNING id`))
+                  .toEqual([{ id: context.firstPlanId }]);
+                expect(await canonicalPlans()).toEqual(plansBefore);
+              }
               else if (scenario === "targeted-full-plan")
                 await replacePlan(context.fullPlanId, (plan) => {
                   plan.scope = "targeted";
@@ -2243,18 +2394,37 @@ describe("durable result media repair", () => {
                   .set({ validForPolar: false })
                   .where(eq(resultAttempts.id, full.resultAttemptId));
               else if (scenario === "foreign-full-custody") {
+                const custody = () => target.execute(querySql`SELECT to_jsonb(upload) AS upload,
+                  to_jsonb(promise) AS promise,to_jsonb(point) AS point
+                  FROM public.sync_brokered_evidence_uploads upload
+                  JOIN sync_sweep_promises promise ON promise.id=upload.promise_id
+                  JOIN sync_sweep_promise_points point ON point.id=upload.promise_point_id
+                  WHERE upload.engine_job_id=${context.fullJobId} ORDER BY upload.id`);
+                const custodyBefore = await custody();
+                expect(custodyBefore).toHaveLength(1);
                 await expect(
                   target.transaction((tx) =>
                     tx.execute(querySql`UPDATE sync_brokered_evidence_uploads SET remote_result_attempt_id=${randomUUID()}::uuid
                         WHERE engine_job_id=${context.fullJobId}`),
                   ),
-                ).rejects.toThrow("immutable");
+                ).rejects.toThrow("brokered evidence binding requires the exact active promise lease");
+                // With a live lease the independent immutable-identity guard
+                // must still refuse the same retargeting. Both probes roll back.
+                await expect(target.transaction(async (tx) => {
+                  await tx.execute(querySql`UPDATE sync_sweep_promises SET status='active',"expiresAt"=clock_timestamp()+interval '1 hour'
+                    WHERE id=(SELECT promise_id FROM progressive_remote_dispatches WHERE sim_job_id=${context.fullJobId}::uuid)`);
+                  await tx.execute(querySql`UPDATE sync_sweep_promise_points SET status='active'
+                    WHERE id=(SELECT promise_point_id FROM sync_brokered_evidence_uploads WHERE engine_job_id=${context.fullJobId})`);
+                  await tx.execute(querySql`UPDATE sync_brokered_evidence_uploads SET remote_result_attempt_id=${randomUUID()}::uuid
+                    WHERE engine_job_id=${context.fullJobId}`);
+                })).rejects.toThrow("brokered evidence upload immutable identity cannot change");
+                expect(await custody()).toEqual(custodyBefore);
                 // Preserve the bound public audit row and fault only this reader's isolated view.
                 await target.execute(querySql`CREATE TEMP TABLE sync_brokered_evidence_uploads ON COMMIT DROP AS
                         SELECT * FROM public.sync_brokered_evidence_uploads WHERE engine_job_id=${context.fullJobId}`);
-                await target.execute(
-                  querySql`UPDATE sync_brokered_evidence_uploads SET remote_result_attempt_id=${randomUUID()}::uuid`,
-                );
+                expect(await target.execute(querySql`UPDATE sync_brokered_evidence_uploads SET remote_result_attempt_id=${randomUUID()}::uuid
+                  WHERE engine_job_id=${context.fullJobId} RETURNING id`)).toHaveLength(1);
+                expect(await custody()).toEqual(custodyBefore);
               } else if (scenario === "revoked-full-sender")
                 await target.execute(querySql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()
                       WHERE id=(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=${context.fullJobId}::uuid)`);
@@ -2273,83 +2443,7 @@ describe("durable result media repair", () => {
               ) {
                 const fixture =
                   scenario === "alternate-selected-full" ? full : precalc;
-                const [raw] = await target
-                  .select()
-                  .from(resultAttempts)
-                  .where(eq(resultAttempts.id, fixture.resultAttemptId));
-                const id = randomUUID();
-                const oldJobId = randomUUID();
-                const [originalJob] = await target
-                  .select()
-                  .from(simJobs)
-                  .where(eq(simJobs.id, raw.simJobId!));
-                await target.insert(simJobs).values({
-                  ...originalJob,
-                  id: oldJobId,
-                  engineJobId: oldJobId,
-                  requestPayload: {},
-                  parentJobId: null,
-                });
-                await target.insert(resultAttempts).values({
-                  ...raw,
-                  id,
-                  engineJobId: oldJobId,
-                  simJobId: oldJobId,
-                  createdAt: new Date(raw.createdAt.getTime() - 60_000),
-                });
-                const [manifest] = await target
-                  .select()
-                  .from(solverEvidenceArtifacts)
-                  .where(
-                    and(
-                      eq(
-                        solverEvidenceArtifacts.resultAttemptId,
-                        fixture.resultAttemptId,
-                      ),
-                      eq(solverEvidenceArtifacts.kind, "manifest"),
-                    ),
-                  );
-                await target.insert(solverEvidenceArtifacts).values({
-                  ...manifest,
-                  id: randomUUID(),
-                  resultAttemptId: id,
-                  simJobId: oldJobId,
-                  engineJobId: oldJobId,
-                });
-                const media = await target
-                  .select()
-                  .from(resultMedia)
-                  .where(
-                    eq(resultMedia.resultAttemptId, fixture.resultAttemptId),
-                  );
-                for (const row of media)
-                  await target
-                    .insert(resultMedia)
-                    .values({ ...row, id: randomUUID(), resultAttemptId: id });
-                await target
-                  .update(results)
-                  .set({
-                    status: "done",
-                    source: "solved",
-                    currentResultAttemptId: id,
-                    simJobId: oldJobId,
-                    engineJobId: oldJobId,
-                    engineCaseSlug: raw.engineCaseSlug,
-                  })
-                  .where(eq(results.id, fixture.resultId));
-                await refreshPolarCacheForRevision(
-                  target,
-                  fixture.airfoilId,
-                  raw.simulationPresetRevisionId!,
-                );
-                expect(
-                  (
-                    await target
-                      .select()
-                      .from(resultClassifications)
-                      .where(eq(resultClassifications.resultAttemptId, id))
-                  )[0].state,
-                ).toBe("accepted");
+                await selectAlternateAcceptedMediaAttempt(target, fixture);
               } else if (
                 scenario === "exclude-full" ||
                 scenario === "defer-precalc"
@@ -2377,6 +2471,12 @@ describe("durable result media repair", () => {
                 .select()
                 .from(results)
                 .where(eq(results.id, full.resultId));
+              const attempts = () => target
+                .select()
+                .from(resultAttempts)
+                .where(inArray(resultAttempts.resultId, [full.resultId, precalc.resultId, context.trigger.resultId]))
+                .orderBy(resultAttempts.id);
+              const attemptsBefore = await attempts();
               const publication = await publishRepairedResultAttempt({
                 db: target,
                 resultId: full.resultId,
@@ -2385,6 +2485,7 @@ describe("durable result media repair", () => {
                 evidenceSignature: repair.evidenceSignature,
               });
               expect(publication, scenario).toBe("waiting");
+              expect(await attempts(), scenario).toEqual(attemptsBefore);
               expect(
                 (
                   await target
