@@ -1,4 +1,5 @@
 import type { DB } from "@aerodb/db/client";
+import type { LegacyReportMember } from "@aerodb/db/legacy-report-storage";
 import {
   legacyMemberTextProof,
   readLegacyPageMembers,
@@ -197,7 +198,17 @@ async function readPageWithProof(db: DB, value: LegacyWorkerProductReadRequest, 
     volumeObjectReads: 1, decoderPasses: 1, storedBytesRead: size, memberCount: members.length,
     members, memberProofSha256: hash(JSON.stringify(members)), ...installed, checkedAt,
   };
-  return { proof, storedBytes };
+  return { proof, storedBytes, decoded };
+}
+
+/** Internal scheduling consumer of the same authenticated complete-page read.
+ * Raw members never enter the public proof, CLI or custody response. Returning
+ * these already verified texts avoids a second decompression of the page. */
+export async function readLegacyWorkerProductPageMembers(
+  db: DB, request: LegacyWorkerProductReadRequest, signal?: AbortSignal,
+): Promise<{ proof: LegacyWorkerProductPageProof; members: readonly Readonly<LegacyReportMember>[] }> {
+  const { proof, decoded } = await readPageWithProof(db, request, signal);
+  return { proof, members: Object.freeze(decoded.map((member) => Object.freeze(member))) };
 }
 
 export async function readLegacyWorkerProductPage(db: DB, request: LegacyWorkerProductReadRequest, signal?: AbortSignal): Promise<LegacyWorkerProductPageProof> {

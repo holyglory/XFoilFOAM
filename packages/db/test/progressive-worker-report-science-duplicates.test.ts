@@ -1,9 +1,10 @@
 import { sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { gzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { createClient, type DB } from "../src/client";
@@ -14,6 +15,12 @@ import {
   reportTextIdentity,
 } from "../src/progressive-report-archive";
 import { encodeLegacyPage } from "../src/legacy-report-storage-codec";
+import * as legacyPageCodec from "../src/legacy-report-storage-codec";
+import * as productPageReads from "../../../apps/sweeper/src/legacy-worker-report-product-read";
+import {
+  prepareHistoricalWorkerStagingCopies,
+  coverPreparedHistoricalWorkerStagingCopies,
+} from "../../../apps/sweeper/src/progressive-worker-cold-staging-copies";
 import {
   verifyLegacyReportCustodyPage,
   applyLegacyReportCustodyPage,
@@ -52,6 +59,7 @@ afterAll(() => client.sql.end());
 afterEach(() => {
   installProgressiveReportArchiveReader(null);
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 const hash = (value: string | Buffer) =>
   createHash("sha256").update(value).digest("hex");
@@ -67,7 +75,15 @@ const noEngine = new Proxy(
 ) as EngineClient;
 type Fixture = Awaited<ReturnType<typeof prepare>>;
 
-async function prepare(base: ArchiveFixture, inline = false) {
+interface DuplicateFixtureOptions {
+  minimalReports?: boolean;
+  scientific?: (report: ProgressiveRemoteReport) => void;
+}
+async function prepare(
+  base: ArchiveFixture,
+  inline = false,
+  options: DuplicateFixtureOptions = {},
+) {
   const db = base.db,
     executionId = base.executionId,
     sourceSequence = 3487;
@@ -120,6 +136,7 @@ async function prepare(base: ArchiveFixture, inline = false) {
     result,
     stopProof: null,
   };
+  options.scientific?.(scientific);
   const [terminal] =
     await db.execute(sql`SELECT report->'stopProof' AS proof FROM progressive_worker_reports
     WHERE sim_job_id=${executionId}::uuid ORDER BY sequence DESC LIMIT 1`);
@@ -151,6 +168,15 @@ async function prepare(base: ArchiveFixture, inline = false) {
           },
         ],
       };
+    if (inline)
+      Object.assign(report.status.solver_budget_progress!.cases[0], {
+        numeric_guard: 1.23,
+      });
+    if (inline)
+      Object.assign(report.status, {
+        scheduling: { lane: "retained" },
+        numericScale: 1.23,
+      });
     if (input.nullResult) {
       report.result = null;
       report.status.completed_cases = 0;
@@ -172,7 +198,9 @@ async function prepare(base: ArchiveFixture, inline = false) {
     await db.execute(
       sql`UPDATE progressive_report_storage_policy SET normalization_enabled=false WHERE id=1`,
     );
-  for (let sequence = 3465; sequence <= 3509; sequence++)
+  for (const sequence of options.minimalReports
+    ? [3473, sourceSequence, 3509]
+    : Array.from({ length: 45 }, (_, i) => 3465 + i))
     await append(sequence, {
       nullResult: sequence < 3473,
       headerState: sequence === 3509 ? "cancelled" : "running",
@@ -214,12 +242,13 @@ async function fixture(
   run: (f: Fixture) => Promise<void>,
   inline = false,
   angles = [0],
+  options: DuplicateFixtureOptions = {},
 ) {
   await withArchiveFixture(
     client,
     "worker",
     async (base) => {
-      const f = await prepare(base, inline);
+      const f = await prepare(base, inline, options);
       try {
         await run(f);
       } finally {
@@ -328,7 +357,7 @@ async function pageFor(f: Fixture, sequences: number[]) {
         },
       },
     });
-  return { proof: await verify(), page, verify };
+  return { proof: await verify(), page, verify, object, packed };
 }
 const apply = (f: Fixture, page: Awaited<ReturnType<typeof pageFor>>) =>
   applyLegacyReportCustodyPage(f.db, page.proof, {
@@ -387,6 +416,584 @@ const coveredRows = (f: Fixture) =>
   f.db
     .execute(sql`SELECT sequence::int,source_sequence::int,result_sha256,result_byte_size::int,point_signatures
   FROM progressive_worker_staging_copies WHERE sim_job_id=${f.executionId}::uuid ORDER BY sequence`);
+
+async function retainedArchiveState(f: Fixture) {
+  const state: Record<string, unknown> = {};
+  for (const table of [
+    "results",
+    "result_attempts",
+    "progressive_worker_reports",
+    "progressive_worker_report_conflicts",
+    "progressive_worker_evidence_receipts",
+    "progressive_worker_evidence_attempts",
+    "progressive_worker_hub_receipts",
+    "progressive_worker_evidence_delivery_claims",
+    "progressive_worker_report_science_proofs",
+    "progressive_report_archive_bundles",
+    "progressive_report_archive_members",
+  ]) {
+    state[table] = await f.db
+      .execute(sql`SELECT encode(sha256(convert_to(to_jsonb(t.*)::text,'UTF8')),'hex') AS identity
+      FROM ${sql.identifier(table)} t WHERE t.sim_job_id=${f.executionId}::uuid ORDER BY identity`);
+  }
+  state.job = await f.db.execute(
+    sql`SELECT to_jsonb(j.*)::text AS identity FROM sim_jobs j WHERE j.id=${f.executionId}::uuid`,
+  );
+  state.promise = await f.db.execute(
+    sql`SELECT to_jsonb(p.*)::text AS identity FROM sync_sweep_promises p WHERE p.id=${f.promiseId}::uuid`,
+  );
+  state.histories = await f.db
+    .execute(sql`SELECT encode(sha256(convert_to(to_jsonb(h.*)::text,'UTF8')),'hex') AS identity
+    FROM force_history h JOIN result_attempts a ON a.id=h.result_attempt_id WHERE a.sim_job_id=${f.executionId}::uuid ORDER BY identity`);
+  return state;
+}
+const commitPrepared = (
+  f: Fixture,
+  token: NonNullable<
+    Awaited<ReturnType<typeof prepareHistoricalWorkerStagingCopies>>
+  >,
+) =>
+  // Match the background boundary: a rejected pin or SQL refusal rolls back
+  // the complete optional page and leaves ordinary ingestion available.
+  f.db
+    .transaction((tx) =>
+      coverPreparedHistoricalWorkerStagingCopies(tx as unknown as DB, token),
+    )
+    .catch(() => 0);
+const volumePath = (f: Fixture, p: Awaited<ReturnType<typeof pageFor>>) =>
+  join(f.volume, p.object.sha256.slice(0, 2), p.object.sha256 + ".jsonl.gz");
+
+it.each([true, false])(
+  "covers a complete original archived page with one decode and no new science or leases (inline=%s)",
+  async (inline) => {
+    await fixture(async (f) => {
+      await prepareBackground(f);
+      const p = await pageFor(f, range(3473, 3509));
+      await apply(f, p);
+      const expected = range(3473, 3508).filter((s) => s !== f.sourceSequence);
+      expect(
+        await f.db.execute(sql`SELECT sequence FROM progressive_worker_reports
+      WHERE sim_job_id=${f.executionId}::uuid AND sequence BETWEEN 3473 AND 3509 AND archived_at IS NULL`),
+      ).toEqual([]);
+      if (inline) {
+        expect(p.page.members[0].reportText).toContain(
+          '"solver_budget_progress"',
+        );
+        expect(p.page.members[0].reportText).toContain('"scheduling"');
+        const [marker] = await f.db
+          .execute(sql`SELECT report->'status' AS status FROM progressive_worker_reports
+        WHERE sim_job_id=${f.executionId}::uuid AND sequence=3473`);
+        expect(marker.status).not.toHaveProperty("solver_budget_progress");
+        expect(marker.status).not.toHaveProperty("scheduling");
+      }
+      const before = await retainedArchiveState(f),
+        bytes = await readFile(volumePath(f, p));
+      const pageRead = vi.spyOn(
+        productPageReads,
+        "readLegacyWorkerProductPageMembers",
+      );
+      const decode = vi.spyOn(legacyPageCodec, "readLegacyPageMembers");
+      const network = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValue(
+          new Error("No network in complete local-page coverage"),
+        );
+      const claimed = vi.fn();
+      expect(
+        await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+          afterEvidenceClaimed: claimed,
+        }),
+      ).toBe(true);
+      expect(claimed).not.toHaveBeenCalled();
+      expect(pageRead).toHaveBeenCalledTimes(1);
+      expect(decode).toHaveBeenCalledTimes(1);
+      expect(network).not.toHaveBeenCalled();
+      expect((await coveredRows(f)).map((r) => r.sequence)).toEqual(expected);
+      expect(await f.db.execute(progressiveStagingSelectionSql(false))).toEqual(
+        [],
+      );
+      expect(await retainedArchiveState(f)).toEqual(before);
+      expect(await readFile(volumePath(f, p))).toEqual(bytes);
+      // Coverage never invents target evidence; explicit recovery still stages
+      // this original and retains the very same rejected/accepted attempt IDs.
+      const attempts = before.result_attempts;
+      expect(
+        await stageProgressiveWorkerEvidence(f.db, noEngine, f.executionId, {
+          reportSequence: 3473,
+        }),
+      ).toMatchObject({ kind: "staged", sequence: 3473 });
+      expect((await retainedArchiveState(f)).result_attempts).toEqual(attempts);
+    }, inline);
+  },
+  120000,
+);
+
+it.each([
+  "non-clock-budget",
+  "budget-numeric-type",
+  "numeric-object",
+  "scheduling",
+  "unknown-status",
+  "numeric-token",
+  "invalid-elapsed",
+] as const)(
+  "keeps an archived original with changed %s on the ordinary path",
+  async (reason) => {
+    await fixture(async (f) => {
+      await prepareBackground(f);
+      await stageNextProgressiveWorkerEvidence(f.db, noEngine);
+      await stageNextProgressiveWorkerEvidence(f.db, noEngine);
+      const earlierCopies = await coveredRows(f);
+      await apply(f, await pageFor(f, [f.sourceSequence]));
+      await f.append(3510, {
+        mutate(r) {
+          if (reason === "non-clock-budget")
+            Object.assign(r.status.solver_budget_progress!.cases[0], {
+              unknown_budget_limit: 17,
+            });
+          if (reason === "budget-numeric-type")
+            Object.assign(r.status.solver_budget_progress!.cases[0], {
+              numeric_guard: { text: "1.23" },
+            });
+          if (reason === "numeric-object")
+            Object.assign(r.status, { numericScale: { text: "1.23" } });
+          if (reason === "scheduling")
+            Object.assign(r.status, { scheduling: { lane: "different" } });
+          if (reason === "unknown-status")
+            Object.assign(r.status, { unknown_diagnostic: { remaining: 1 } });
+          if (reason === "invalid-elapsed")
+            r.status.solver_budget_progress!.cases[0].solver_active_seconds =
+              -1;
+        },
+        ...(reason === "numeric-token"
+          ? {
+              sourceText: (r: ProgressiveRemoteReport) =>
+                JSON.stringify(r).replace(
+                  '"numericScale":1.23',
+                  '"numericScale":1.2300',
+                ),
+            }
+          : {}),
+      });
+      await f.append(3511, { headerState: "cancelled" });
+      const p = await pageFor(f, [3510]);
+      await apply(f, p);
+      const [target] = await f.db.execute(
+        sql`SELECT archived_at FROM progressive_worker_reports WHERE sim_job_id=${f.executionId}::uuid AND sequence=3510`,
+      );
+      expect(target.archived_at).not.toBeNull();
+      const before = await retainedArchiveState(f);
+      expect(
+        await prepareHistoricalWorkerStagingCopies(f.db, f.executionId, 3510),
+      ).toBeNull();
+      expect(await coveredRows(f)).toEqual(earlierCopies);
+      expect(await retainedArchiveState(f)).toEqual(before);
+      expect(
+        (await f.db.execute(progressiveStagingSelectionSql(false))).length,
+      ).toBeGreaterThan(0);
+      // Isolate this original so the public background boundary also proves
+      // refusal reaches a real ordinary claim, never a manufactured receipt.
+      await stageProgressiveWorkerEvidence(f.db, noEngine, f.executionId, {
+        reportSequence: 3511,
+      });
+      const claim = vi.fn(async () => {
+        throw new Error("ordinary archived boundary observed");
+      });
+      await expect(
+        stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+          afterEvidenceClaimed: claim,
+        }),
+      ).rejects.toThrow("ordinary archived boundary observed");
+      expect(claim).toHaveBeenCalledOnce();
+      expect((await coveredRows(f)).some((r) => r.sequence === 3510)).toBe(
+        false,
+      );
+    }, true);
+  },
+  120000,
+);
+
+it.each([
+  "lease",
+  "expired-lease-generation",
+  "promise",
+  "settings",
+  "attempt-payload",
+  "coefficient",
+  "source-association",
+  "hub-receipt",
+  "competing-attempt",
+] as const)(
+  "refuses a prepared archived page after %s changes before the owner transaction",
+  async (reason) => {
+    await fixture(async (f) => {
+      await prepareBackground(f);
+      await apply(f, await pageFor(f, range(3473, 3509)));
+      const prepared = await prepareHistoricalWorkerStagingCopies(
+        f.db,
+        f.executionId,
+        3473,
+      );
+      expect(prepared).not.toBeNull();
+      if (!prepared)
+        throw new Error("Expected a real authenticated historical preparation");
+      if (reason === "lease" || reason === "expired-lease-generation")
+        await f.db
+          .execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
+        ingest_lease_expires_at=clock_timestamp()+${reason === "lease" ? "1 hour" : "-1 second"}::interval WHERE id=${f.executionId}::uuid`);
+      if (reason === "promise")
+        await f.db.execute(
+          sql`UPDATE sync_sweep_promises SET status='active',"expiresAt"=clock_timestamp()+interval '1 hour' WHERE id=${f.promiseId}::uuid`,
+        );
+      if (reason === "settings")
+        await f.db.execute(
+          sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true WHERE id=1`,
+        );
+      if (reason === "attempt-payload")
+        await f.db
+          .execute(sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{original_error}','"changed forensic diagnostic"'::jsonb,true)
+        WHERE id IN (SELECT result_attempt_id FROM progressive_worker_evidence_attempts WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence})`);
+      if (reason === "coefficient")
+        await f.db
+          .execute(sql`UPDATE result_attempts SET cl=coalesce(cl,0)+0.01 WHERE id IN
+        (SELECT result_attempt_id FROM progressive_worker_evidence_attempts WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence})`);
+      if (reason === "source-association")
+        await f.db.execute(
+          sql`DELETE FROM progressive_worker_evidence_attempts WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence}`,
+        );
+      if (reason === "hub-receipt")
+        await f.db.execute(
+          sql`DELETE FROM progressive_worker_hub_receipts WHERE sim_job_id=${f.executionId}::uuid`,
+        );
+      if (reason === "competing-attempt")
+        await f.db
+          .execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+        SELECT sim_job_id,3509,${f.attemptId}::uuid,point_content_signature FROM progressive_worker_evidence_attempts WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence}`);
+      const before = await retainedArchiveState(f);
+      const read = vi.spyOn(
+        productPageReads,
+        "readLegacyWorkerProductPageMembers",
+      );
+      const decode = vi.spyOn(legacyPageCodec, "readLegacyPageMembers");
+      const network = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValue(
+          new Error("No object reads in coverage transaction"),
+        );
+      expect(await commitPrepared(f, prepared)).toBe(0);
+      expect(read).not.toHaveBeenCalled();
+      expect(decode).not.toHaveBeenCalled();
+      expect(network).not.toHaveBeenCalled();
+      expect(await coveredRows(f)).toEqual([]);
+      expect(await retainedArchiveState(f)).toEqual(before);
+      expect(await commitPrepared(f, prepared)).toBe(0); // A refusal consumes the pin.
+    }, true);
+  },
+  120000,
+);
+
+it("retains every original and ordinary eligibility when the compressed archived page is corrupt", async () => {
+  await fixture(async (f) => {
+    await prepareBackground(f);
+    const p = await pageFor(f, range(3473, 3509));
+    await apply(f, p);
+    const before = await retainedArchiveState(f),
+      path = volumePath(f, p),
+      original = await readFile(path),
+      changed = Buffer.from(original);
+    changed[Math.floor(changed.length / 2)] ^= 1;
+    await writeFile(path, changed);
+    try {
+      await expect(
+        prepareHistoricalWorkerStagingCopies(f.db, f.executionId, 3473),
+      ).rejects.toThrow();
+      expect(await coveredRows(f)).toEqual([]);
+      expect(await retainedArchiveState(f)).toEqual(before);
+      expect(
+        await f.db.execute(progressiveStagingSelectionSql(false)),
+      ).toHaveLength(1);
+    } finally {
+      await writeFile(path, original);
+    }
+    const prepared = await prepareHistoricalWorkerStagingCopies(
+      f.db,
+      f.executionId,
+      3473,
+    );
+    expect(prepared).not.toBeNull();
+  }, true);
+});
+
+it.each([
+  "missing",
+  "duplicate",
+  "body-digest",
+  "row-digest",
+  "signature",
+  "scope",
+  "crc",
+  "eof",
+] as const)(
+  "refuses a %s page boundary without partial scheduling coverage",
+  async (reason) => {
+    await fixture(async (f) => {
+      await prepareBackground(f);
+      const p = await pageFor(f, [3473, f.sourceSequence]);
+      await apply(f, p);
+      const request: productPageReads.LegacyWorkerProductReadRequest = {
+        version: 1,
+        sourceInstance: f.instanceId,
+        solverId: f.solverId,
+        scopeSha256: p.page.scopeSha256,
+        object: { ...p.object },
+        members: p.page.members.map((m) => ({
+          executionId: m.executionId,
+          sequence: m.sequence,
+          kind: m.kind,
+          contentSignature: m.contentSignature,
+          reportSha256: m.reportSha256,
+          reportByteSize: m.reportByteSize,
+          rowSha256: m.rowSha256,
+          rowByteSize: Buffer.byteLength(m.rowText),
+        })),
+      };
+      if (reason === "missing") request.members.pop();
+      if (reason === "duplicate")
+        request.members[1] = { ...request.members[0] };
+      if (reason === "body-digest")
+        request.members[1].reportSha256 = "a".repeat(64);
+      if (reason === "row-digest")
+        request.members[1].rowSha256 = "a".repeat(64);
+      if (reason === "signature")
+        request.members[1].contentSignature = "a".repeat(64);
+      if (reason === "scope") request.scopeSha256 = "a".repeat(64);
+      if (reason === "crc")
+        request.object.crc32c =
+          request.object.crc32c === "AAAAAA==" ? "AQAAAA==" : "AAAAAA==";
+      const bytes = await readFile(volumePath(f, p)),
+        before = await retainedArchiveState(f);
+      if (reason === "eof")
+        await writeFile(volumePath(f, p), bytes.subarray(0, bytes.length - 1));
+      try {
+        await expect(
+          productPageReads.readLegacyWorkerProductPageMembers(f.db, request),
+        ).rejects.toThrow();
+        expect(await coveredRows(f)).toEqual([]);
+        expect(await retainedArchiveState(f)).toEqual(before);
+      } finally {
+        if (reason === "eof") await writeFile(volumePath(f, p), bytes);
+      }
+    });
+  },
+  120000,
+);
+
+it("charges every repeated logical occurrence before returning authenticated page members", async () => {
+  await fixture(async (f) => {
+    const p = await pageFor(f, [f.sourceSequence]),
+      first = p.page.members[0];
+    const chunk = Buffer.alloc(64 * 1024, "a"),
+      chunkHash = hash(chunk),
+      repeats = 33;
+    const body = Buffer.concat(Array<Buffer>(repeats).fill(chunk)),
+      row = first.rowText;
+    const members = Array.from({ length: 128 }, (_, i) => ({
+      ...first,
+      sequence: i + 1,
+      reportSha256: hash(body),
+      reportByteSize: body.length,
+      contentSignature: hash("bounded-logical-fixture-" + i),
+    }));
+    const packed = gzipSync(
+      [
+        {
+          type: "header",
+          version: 1,
+          sourceInstance: f.instanceId,
+          solverId: f.solverId,
+          scopeSha256: p.page.scopeSha256,
+          start: { execution: 0, kind: "report", after: 0, copied: 0 },
+          next: { execution: 1, kind: "report", after: 128, copied: 128 },
+          encoding: "sha256-chunks-v1",
+        },
+        { type: "chunk", sha256: chunkHash, base64: chunk.toString("base64") },
+        {
+          type: "chunk",
+          sha256: hash(row),
+          base64: Buffer.from(row).toString("base64"),
+        },
+        ...members.map(({ rowText: _row, reportText: _body, ...m }) => ({
+          ...m,
+          type: "member",
+          rowChunks: [hash(row)],
+          reportChunks: Array<string>(repeats).fill(chunkHash),
+        })),
+        { type: "end", memberCount: members.length },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n") + "\n",
+    );
+    const crc = new CRC32C();
+    crc.update(packed);
+    const sha = hash(packed),
+      request: productPageReads.LegacyWorkerProductReadRequest = {
+        version: 1,
+        sourceInstance: f.instanceId,
+        solverId: f.solverId,
+        scopeSha256: p.page.scopeSha256,
+        object: {
+          bucket: p.object.bucket,
+          objectKey: `legacy-worker-reports/v1/${f.instanceId}/${f.solverId}/${p.page.scopeSha256}/${sha}.jsonl.gz`,
+          generation: p.object.generation,
+          sha256: sha,
+          byteSize: packed.length,
+          crc32c: crc.toString(),
+        },
+        members: members.map((m) => ({
+          executionId: m.executionId,
+          sequence: m.sequence,
+          kind: m.kind,
+          contentSignature: m.contentSignature,
+          reportSha256: m.reportSha256,
+          reportByteSize: m.reportByteSize,
+          rowSha256: m.rowSha256,
+          rowByteSize: Buffer.byteLength(row),
+        })),
+      };
+    expect(packed.length).toBeLessThan(1024 * 1024);
+    expect(
+      members.reduce(
+        (n, m) => n + m.reportByteSize + Buffer.byteLength(row),
+        0,
+      ),
+    ).toBeGreaterThan(256 * 1024 ** 2);
+    await storeWorkerReportVolume(Readable.from([packed]), {
+      storedSha256: sha,
+      storedByteSize: packed.length,
+    });
+    await expect(
+      productPageReads.readLegacyWorkerProductPageMembers(f.db, request),
+    ).rejects.toMatchObject({ code: "member_invalid" });
+    expect(await coveredRows(f)).toEqual([]);
+  });
+});
+
+it("refuses an expired historical preparation without reopening its original", async () => {
+  await fixture(async (f) => {
+    await prepareBackground(f);
+    await apply(f, await pageFor(f, range(3473, 3509)));
+    const prepared = await prepareHistoricalWorkerStagingCopies(
+      f.db,
+      f.executionId,
+      3473,
+    );
+    if (!prepared) throw new Error("Expected a real bounded preparation");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+    const read = vi.spyOn(
+      productPageReads,
+      "readLegacyWorkerProductPageMembers",
+    );
+    expect(await commitPrepared(f, prepared)).toBe(0);
+    clock.mockRestore();
+    expect(await commitPrepared(f, prepared)).toBe(0);
+    expect(read).not.toHaveBeenCalled();
+    expect(await coveredRows(f)).toEqual([]);
+  }, true);
+});
+
+it.each([250_000, 500_000])(
+  "covers archived results with %i repeated history samples under the real logical page limits",
+  async (samples) => {
+    await fixture(
+      async (f) => {
+        await prepareBackground(f);
+        const p = await pageFor(f, [3473, f.sourceSequence]);
+        await apply(f, p);
+        expect(p.page.members[0].reportByteSize).toBeGreaterThan(
+          (samples === 250_000 ? 8 : 16) * 1024 ** 2,
+        );
+        const before = await retainedArchiveState(f),
+          claimed = vi.fn();
+        const read = vi.spyOn(
+          productPageReads,
+          "readLegacyWorkerProductPageMembers",
+        );
+        const decode = vi.spyOn(legacyPageCodec, "readLegacyPageMembers");
+        expect(
+          await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+            afterEvidenceClaimed: claimed,
+          }),
+        ).toBe(true);
+        expect(claimed).not.toHaveBeenCalled();
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(decode).toHaveBeenCalledTimes(1);
+        expect((await coveredRows(f)).map((r) => r.sequence)).toEqual([3473]);
+        expect(await retainedArchiveState(f)).toEqual(before);
+        expect(hash(await readFile(volumePath(f, p)))).toBe(p.object.sha256);
+      },
+      false,
+      [0],
+      {
+        minimalReports: true,
+        scientific(r) {
+          Object.assign(r.result!.polars[0].attempts![0], {
+            force_history: {
+              t: Array.from({ length: samples }, (_, i) => i / 10000),
+              cl: Array<number>(samples).fill(0.4200000000000001),
+              cd: Array<number>(samples).fill(0.0300000000000001),
+            },
+          });
+        },
+      },
+    );
+  },
+  120000,
+);
+
+it("refuses an authenticated archived history after one stored evidence sample changes", async () => {
+  await fixture(
+    async (f) => {
+      await prepareBackground(f);
+      await apply(f, await pageFor(f, [3473, f.sourceSequence]));
+      const prepared = await prepareHistoricalWorkerStagingCopies(
+        f.db,
+        f.executionId,
+        3473,
+      );
+      expect(prepared).not.toBeNull();
+      await f.db
+        .execute(sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{force_history,cl,399}','0.420001'::jsonb,false)
+      WHERE id IN (SELECT result_attempt_id FROM progressive_worker_evidence_attempts WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence})`);
+      const [changed] = await f.db
+        .execute(sql`SELECT evidence_payload#>>'{force_history,cl,399}' AS sample FROM result_attempts WHERE id IN
+      (SELECT result_attempt_id FROM progressive_worker_evidence_attempts WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence})`);
+      expect(changed.sample).toBe("0.420001");
+      if (!prepared) throw new Error("Expected a real history preparation");
+      expect(await commitPrepared(f, prepared)).toBe(0);
+      expect(
+        await prepareHistoricalWorkerStagingCopies(f.db, f.executionId, 3473),
+      ).toBeNull();
+      expect(await coveredRows(f)).toEqual([]);
+      expect(
+        await f.db.execute(progressiveStagingSelectionSql(false)),
+      ).toHaveLength(1);
+    },
+    false,
+    [0],
+    {
+      minimalReports: true,
+      scientific(r) {
+        Object.assign(r.result!.polars[0].attempts![0], {
+          force_history: {
+            t: Array.from({ length: 400 }, (_, i) => i / 40),
+            cl: Array<number>(400).fill(0.42),
+            cd: Array<number>(400).fill(0.03),
+          },
+        });
+      },
+    },
+  );
+});
 
 it.each([true, false])(
   "the ordinary backlog drain covers only exact terminal snapshots without acquiring evidence leases (inline=%s)",
@@ -504,18 +1111,26 @@ it("replaces per-sequence terminal staging with one indexed proof page on the sa
     // This is the full selector with real covered copies. A single-key plan
     // above cannot catch an uncorrelated materialization in the outer query.
     for (const preferActive of [false, true]) {
-      const [measured] = await f.db.execute(sql`EXPLAIN (ANALYZE,VERBOSE,BUFFERS,FORMAT JSON)
+      const [measured] = await f.db
+        .execute(sql`EXPLAIN (ANALYZE,VERBOSE,BUFFERS,FORMAT JSON)
         ${progressiveStagingSelectionSql(preferActive)}`);
-      const nodes = [(measured["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0].Plan];
+      const nodes = [
+        (measured["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0].Plan,
+      ];
       const proofScans = [];
       for (const node of nodes) {
         nodes.push(...((node.Plans ?? []) as Record<string, unknown>[]));
-        if (node["Relation Name"] === "progressive_worker_staging_copies" && Number(node["Actual Loops"]) > 0)
+        if (
+          node["Relation Name"] === "progressive_worker_staging_copies" &&
+          Number(node["Actual Loops"]) > 0
+        )
           proofScans.push(node);
       }
       expect(proofScans.length).toBeGreaterThan(0);
       for (const scan of proofScans) {
-        expect(scan["Index Name"]).toBe("progressive_worker_staging_copies_pkey");
+        expect(scan["Index Name"]).toBe(
+          "progressive_worker_staging_copies_pkey",
+        );
         expect(String(scan["Index Cond"])).toMatch(/sim_job_id.*sequence/);
       }
     }
@@ -540,7 +1155,17 @@ it("uses an authenticated cold 0209 staged original and keeps a reopened promise
     await prepareBackground(f);
     const p = await pageFor(f, [f.sourceSequence]);
     await apply(f, p);
-    expect(await stageNextProgressiveWorkerEvidence(f.db, noEngine)).toBe(true);
+    const targets = range(3473, 3508).filter((s) => s !== f.sourceSequence);
+    await apply(f, await pageFor(f, targets));
+    const claimed = vi.fn(),
+      read = vi.spyOn(productPageReads, "readLegacyWorkerProductPageMembers");
+    expect(
+      await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+        afterEvidenceClaimed: claimed,
+      }),
+    ).toBe(true);
+    expect(claimed).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(2); // One complete target page and one complete source page.
     expect((await coveredRows(f)).length).toBeGreaterThan(0);
     await stageNextProgressiveWorkerEvidence(f.db, noEngine);
     expect(
@@ -660,19 +1285,33 @@ it("checks every staged envelope against its own warm status before reusing shar
       },
     });
     await f.append(second + 1, { headerState: "cancelled" });
-    expect(await stageProgressiveWorkerEvidence(f.db, noEngine, f.executionId, {
-      reportSequence: second,
-    })).toMatchObject({ kind: "staged", sequence: second });
+    expect(
+      await stageProgressiveWorkerEvidence(f.db, noEngine, f.executionId, {
+        reportSequence: second,
+      }),
+    ).toMatchObject({ kind: "staged", sequence: second });
     const before = await protectedState(f);
     const sources = await pageFor(f, [f.sourceSequence, second]);
-    const [decoded] = await f.db.execute(sql`SELECT ${boundPageLiteral(sources.proof)} AS page`);
+    const [decoded] = await f.db.execute(
+      sql`SELECT ${boundPageLiteral(sources.proof)} AS page`,
+    );
     const claimed = decoded.page as {
-      scientificResults: { resultText: string; reports: { sequence: number; envelopeText: string }[] }[];
-      members: { sequence: number; reportSha256: string; reportByteSize: number }[];
+      scientificResults: {
+        resultText: string;
+        reports: { sequence: number; envelopeText: string }[];
+      }[];
+      members: {
+        sequence: number;
+        reportSha256: string;
+        reportByteSize: number;
+      }[];
     };
     expect(claimed.scientificResults).toHaveLength(1);
     const [group] = claimed.scientificResults;
-    expect(group.reports.map((r) => r.sequence)).toEqual([f.sourceSequence, second]);
+    expect(group.reports.map((r) => r.sequence)).toEqual([
+      f.sourceSequence,
+      second,
+    ]);
 
     // The altered status and its claimed full-body digest agree. Only a comparison
     // with the second warm source distinguishes the forged envelope from its original.
@@ -686,19 +1325,32 @@ it("checks every staged envelope against its own warm status before reusing shar
     expect(alteredHash).not.toBe(member.reportSha256);
     member.reportSha256 = alteredHash;
     member.reportByteSize = Buffer.byteLength(String(text.body));
-    await expect(f.db.transaction((tx) => tx.execute(sql`
-      SELECT * FROM verified_worker_report_science_sources(${f.executionId}::uuid,${JSON.stringify(claimed)}::jsonb)`)))
-      .rejects.toThrow("Warm scientific source differs from staged body");
+    await expect(
+      f.db.transaction((tx) =>
+        tx.execute(sql`
+      SELECT * FROM verified_worker_report_science_sources(${f.executionId}::uuid,${JSON.stringify(claimed)}::jsonb)`),
+      ),
+    ).rejects.toThrow("Warm scientific source differs from staged body");
 
     expect(await apply(f, sources)).toMatchObject({
       receipt: { compactedReports: 2, registeredMembers: 2, skipped: [] },
     });
-    const witness = await f.db.execute(sql`SELECT sequence::integer AS sequence, report_sha256 AS digest
+    const witness = await f.db
+      .execute(sql`SELECT sequence::integer AS sequence, report_sha256 AS digest
       FROM progressive_worker_report_science_proofs WHERE sim_job_id=${f.executionId}::uuid ORDER BY sequence`);
-    expect(witness).toEqual(sources.page.members.map((row) => ({ sequence: row.sequence, digest: row.reportSha256 })));
+    expect(witness).toEqual(
+      sources.page.members.map((row) => ({
+        sequence: row.sequence,
+        digest: row.reportSha256,
+      })),
+    );
     const cold = await pageFor(f, [f.sourceSequence, second]);
-    expect(cold.page.members.map((row) => row.reportText)).toEqual(sources.page.members.map((row) => row.reportText));
-    expect(await apply(f, cold)).toMatchObject({receipt: { compactedReports: 0, replayedMembers: 2 }});
+    expect(cold.page.members.map((row) => row.reportText)).toEqual(
+      sources.page.members.map((row) => row.reportText),
+    );
+    expect(await apply(f, cold)).toMatchObject({
+      receipt: { compactedReports: 0, replayedMembers: 2 },
+    });
     expect(await protectedState(f)).toEqual(before);
   });
 });
@@ -733,7 +1385,9 @@ it("checks each signed envelope and preserves a one-sample history change on rep
       }[];
     };
     async function scientificSql(proof: typeof whole.proof): Promise<Group[]> {
-      const [decoded] = await f.db.execute(sql`SELECT ${boundPageLiteral(proof)} AS page`);
+      const [decoded] = await f.db.execute(
+        sql`SELECT ${boundPageLiteral(proof)} AS page`,
+      );
       return (decoded.page as { scientificResults: Group[] }).scientificResults;
     }
     const joined = await scientificSql(whole.proof);

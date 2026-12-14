@@ -19,6 +19,10 @@ import {
 } from "./progressive-staging-selection";
 import { ingestResult } from "./ingest";
 import { coverHistoricalWorkerStagingCopies } from "./progressive-worker-staging-copies";
+import {
+  prepareHistoricalWorkerStagingCopies,
+  coverPreparedHistoricalWorkerStagingCopies,
+} from "./progressive-worker-cold-staging-copies";
 import { reusableProgressiveReportAttempts } from "./progressive-evidence-reuse";
 import {
   DEFAULT_INGEST_LEASE_MS,
@@ -323,24 +327,43 @@ export async function stageNextProgressiveWorkerEvidence(
   let pending: { sim_job_id: string; sequence: number } | undefined;
   try {
     const preferActive = hooks.preferActive === true;
-    const claimed = await withStagingSelection(db, preferActive, () =>
-      db.transaction(async (transaction) => {
-        const connection = transaction as unknown as DB;
-        if (!(await hasRegisteredWorkerJob(connection))) return undefined;
-        const [selected] = await connection.execute(sql`
-        SELECT pick.*, EXISTS(SELECT 1 FROM public.sim_jobs j WHERE j.id=pick.sim_job_id
-          AND j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL) AS closed_history
-        FROM (${progressiveStagingSelectionSql(preferActive)}) pick`);
-        if (!selected) return undefined;
-        pending = {
-          sim_job_id: String(selected.sim_job_id),
-          sequence: Number(selected.sequence),
-        };
-        if (selected.closed_history === true) {
-          const { sim_job_id, sequence } = pending;
-          // An unavailable optional proof must not create a staging-failure
-          // receipt for a usable report. Roll its entire proof page back first.
-          const covered = await connection
+    const claimed = await withStagingSelection(db, preferActive, async () => {
+      if (!(await hasRegisteredWorkerJob(db))) return undefined;
+      const [selected] = await db.execute(sql`
+        SELECT pick.*,j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL AS closed_history,
+          r.archived_at IS NOT NULL AS cold_history
+        FROM (${progressiveStagingSelectionSql(preferActive)}) pick
+        JOIN public.sim_jobs j ON j.id=pick.sim_job_id
+        JOIN public.progressive_worker_reports r ON r.sim_job_id=pick.sim_job_id AND r.sequence=pick.sequence`);
+      if (!selected) return undefined;
+      pending = {
+        sim_job_id: String(selected.sim_job_id),
+        sequence: Number(selected.sequence),
+      };
+      if (selected.closed_history === true) {
+        const { sim_job_id, sequence } = pending;
+        // Cold originals, codecs and attempt read-through are prepared before
+        // entering the owner transaction. Optional failures leave ordinary
+        // staging available and never create failure/scientific receipts.
+        if (selected.cold_history === true) {
+          const prepared = await prepareHistoricalWorkerStagingCopies(
+            db,
+            sim_job_id,
+            sequence,
+          ).catch(() => null);
+          if (prepared) {
+            const covered = await db
+              .transaction((tx) =>
+                coverPreparedHistoricalWorkerStagingCopies(
+                  tx as unknown as DB,
+                  prepared,
+                ),
+              )
+              .catch(() => 0);
+            if (covered > 0) return { covered };
+          }
+        } else {
+          const covered = await db
             .transaction((tx) =>
               coverHistoricalWorkerStagingCopies(
                 tx as unknown as DB,
@@ -351,13 +374,13 @@ export async function stageNextProgressiveWorkerEvidence(
             .catch(() => 0);
           if (covered > 0) return { covered };
         }
-        return claimProgressiveWorkerEvidence(
-          connection,
-          pending.sim_job_id,
-          pending.sequence,
-        );
-      }),
-    );
+      }
+      return claimProgressiveWorkerEvidence(
+        db,
+        pending.sim_job_id,
+        pending.sequence,
+      );
+    });
     if (!claimed) return false;
     if ("covered" in claimed) return true;
     return (

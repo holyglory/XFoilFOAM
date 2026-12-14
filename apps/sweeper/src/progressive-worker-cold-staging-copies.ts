@@ -1,0 +1,678 @@
+import { sql } from "drizzle-orm";
+import type { DB } from "@aerodb/db/client";
+import {
+  parseReportJson,
+  reportJsonObject,
+  reportTextIdentity,
+  reportValidationValue,
+  canonicalReportJson,
+  type ReportJson,
+} from "@aerodb/db/progressive-report-archive";
+import { LegacyOriginSigner } from "@aerodb/db/legacy-report-signature";
+import {
+  progressiveReportedPointSources,
+  validateProgressiveRemoteReport,
+  type ProgressiveRemoteReport,
+  type ProgressiveRemoteExecutionEnvelope,
+} from "@aerodb/db";
+import {
+  readLegacyWorkerProductPageMembers,
+  validateLegacyWorkerProductReadRequest,
+  type LegacyWorkerProductReadRequest,
+} from "./legacy-worker-report-product-read";
+import {
+  budgetIdentity,
+  reportTokenIdentity,
+  historicalWorkerStagingOwner,
+} from "./progressive-worker-staging-copies";
+import { prepareHistoricalProgressiveReportAttempts } from "./progressive-evidence-reuse";
+
+const MAX_MEMBERS = 128;
+const MAX_HEADERS = 2 * 1024 ** 2;
+const MAX_LOGICAL = 256 * 1024 ** 2;
+const PREPARATION_MS = 30_000;
+type Row = Record<string, unknown>;
+
+// One target page, plus at most one different source page. Both complete pages
+// keep the existing codec's per-page logical/member/compressed bounds. These
+// additional totals also bound retained preparation across the two pages.
+interface ReadBudget {
+  pages: number;
+  logical: number;
+  stored: number;
+  headers: number;
+}
+interface Catalog {
+  request: LegacyWorkerProductReadRequest;
+  rows: Row[];
+  pins: string;
+}
+const digest = (value: ReturnType<typeof sql>) =>
+  sql`encode(sha256(convert_to(${value}::text,'UTF8')),'hex')`;
+
+/** Inventory the entire immutable object, including other jobs and conflicts.
+ * A job-specific bundle is only one part of a legacy page's catalog. */
+async function coldPageCatalog(
+  db: DB,
+  job: string,
+  sequence: number,
+  lock = false,
+): Promise<Catalog | null> {
+  const rows = await db.execute(sql`WITH anchor AS MATERIALIZED (
+    SELECT b.bucket,b.object_key,b.generation FROM public.progressive_worker_reports r
+    JOIN public.progressive_report_archive_bundles b ON b.id=r.archive_bundle_id AND b.sim_job_id=r.sim_job_id
+      AND b.source_kind='worker' AND b.archive_format='legacy-jsonl'
+    WHERE r.sim_job_id=${job}::uuid AND r.sequence=${sequence} AND r.archived_at IS NOT NULL
+      AND r.report->>'archivedReport'='true' AND r.acknowledged_at IS NOT NULL)
+    SELECT to_jsonb(b.*) AS bundle,m.sim_job_id::text AS job,m.sequence::float8 AS seq,m.member_kind AS kind,
+      m.source_kind AS member_source,m.content_signature AS sig,m.report_sha256 AS sha,m.report_byte_size::float8 AS bytes,
+      m.legacy_row_sha256 AS row_sha,m.legacy_row_byte_size::float8 AS row_bytes,
+      ${digest(sql`jsonb_build_array(to_jsonb(b.*),to_jsonb(m.*))`)} AS identity
+    FROM anchor JOIN public.progressive_report_archive_bundles b USING(bucket,object_key,generation)
+    JOIN public.progressive_report_archive_members m ON m.bundle_id=b.id
+    ORDER BY m.sim_job_id,m.member_kind,m.sequence LIMIT ${MAX_MEMBERS + 1}
+    ${lock ? sql`FOR SHARE OF b,m SKIP LOCKED` : sql``}`);
+  if (!rows.length || rows.length > MAX_MEMBERS) return null;
+  const bundle = rows[0].bundle as Row;
+  const objectFields = [
+    "bucket",
+    "object_key",
+    "generation",
+    "source_kind",
+    "mime_type",
+    "compression",
+    "archive_format",
+    "stored_sha256",
+    "stored_byte_size",
+    "crc32c",
+    "legacy_instance_id",
+    "legacy_solver_id",
+    "legacy_scope_sha256",
+    "legacy_page_member_count",
+    "legacy_read_mode",
+    "legacy_local_storage_key",
+  ];
+  const bundles = new Map<string, Row[]>();
+  for (const row of rows) {
+    const b = row.bundle as Row;
+    if (
+      objectFields.some((key) => b[key] !== bundle[key]) ||
+      b.source_kind !== "worker" ||
+      b.archive_format !== "legacy-jsonl" ||
+      b.mime_type !== "application/gzip" ||
+      b.compression !== "gzip" ||
+      b.legacy_read_mode !== "hub-local-reader" ||
+      !b.verified_at ||
+      !b.legacy_local_verified_at ||
+      Number(b.legacy_page_member_count) !== rows.length ||
+      b.sim_job_id !== row.job ||
+      row.member_source !== "worker" ||
+      !row.row_sha ||
+      !Number.isSafeInteger(row.row_bytes) ||
+      Number(row.row_bytes) < 1
+    )
+      return null;
+    const siblings = bundles.get(String(b.id)) ?? [];
+    siblings.push(row);
+    bundles.set(String(b.id), siblings);
+  }
+  for (const siblings of bundles.values()) {
+    const b = siblings[0].bundle as Row;
+    if (
+      Number(b.member_count) !== siblings.length ||
+      Number(b.first_sequence) !==
+        Math.min(...siblings.map((r) => Number(r.seq))) ||
+      Number(b.last_sequence) !==
+        Math.max(...siblings.map((r) => Number(r.seq)))
+    )
+      return null;
+  }
+  const request = validateLegacyWorkerProductReadRequest({
+    version: 1,
+    sourceInstance: bundle.legacy_instance_id,
+    solverId: bundle.legacy_solver_id,
+    scopeSha256: bundle.legacy_scope_sha256,
+    object: {
+      bucket: bundle.bucket,
+      objectKey: bundle.object_key,
+      generation: bundle.generation,
+      sha256: bundle.stored_sha256,
+      byteSize: Number(bundle.stored_byte_size),
+      crc32c: bundle.crc32c,
+    },
+    members: rows.map((r) => ({
+      executionId: r.job,
+      sequence: Number(r.seq),
+      kind: r.kind,
+      contentSignature: r.sig,
+      reportSha256: r.sha,
+      reportByteSize: Number(r.bytes),
+      rowSha256: r.row_sha,
+      rowByteSize: Number(r.row_bytes),
+    })),
+  });
+  if (
+    !request.members.some(
+      (m) =>
+        m.kind === "report" && m.executionId === job && m.sequence === sequence,
+    )
+  )
+    return null;
+  const logical = request.members.reduce(
+    (n, m) => n + m.reportByteSize + m.rowByteSize!,
+    0,
+  );
+  if (logical > MAX_LOGICAL) return null; // Charge every repeated logical occurrence.
+  return { request, rows, pins: JSON.stringify(rows.map((r) => r.identity)) };
+}
+
+function headerIdentity(envelope: ReportJson): string | undefined {
+  const {
+    sequence: _sequence,
+    result: _result,
+    status,
+    ...rest
+  } = reportJsonObject(envelope);
+  const {
+    updated_at: clock,
+    solver_budget_progress: _budget,
+    ...fixed
+  } = reportJsonObject(status!);
+  if (
+    clock !== undefined &&
+    (typeof clock !== "string" || !Number.isFinite(Date.parse(clock)))
+  )
+    return;
+  const budget = budgetIdentity(envelope);
+  if (budget === undefined) return;
+  return reportTokenIdentity({ ...rest, status: fixed }) + ":" + budget;
+}
+interface Original {
+  sequence: number;
+  signature: string;
+  header: ReportJson;
+  stable?: string;
+  bundle?: string;
+  resultText: string | null;
+  resultSha?: string;
+  resultBytes?: number;
+}
+
+/** Every sibling passes its independent row/member/body/signature checks before
+ * any page can be prepared. Only the exact original headers can join a group;
+ * compact archived headers omit scheduling and budget fields. */
+async function authenticatedPage(
+  db: DB,
+  catalog: Catalog,
+  budget: ReadBudget,
+  signal: AbortSignal,
+): Promise<Map<string, Original>> {
+  signal.throwIfAborted();
+  const logical = catalog.request.members.reduce(
+    (n, m) => n + m.reportByteSize + m.rowByteSize!,
+    0,
+  );
+  if (
+    ++budget.pages > 2 ||
+    (budget.logical += logical) > 2 * MAX_LOGICAL ||
+    (budget.stored += catalog.request.object.byteSize) > 512 * 1024 ** 2
+  )
+    throw new Error("Historical preparation exceeds complete-page bounds");
+  const { proof, members } = await readLegacyWorkerProductPageMembers(
+    db,
+    catalog.request,
+    signal,
+  );
+  if (
+    catalog.rows.some(
+      (r) => (r.bundle as Row).legacy_local_storage_key !== proof.storageKey,
+    )
+  )
+    throw new Error("Historical page differs from its registered local copy");
+  const originals = new Map<string, Original>(),
+    signer = new LegacyOriginSigner();
+  let prior: { text: string; sha: string; bytes: number } | undefined;
+  for (const member of members) {
+    signal.throwIfAborted();
+    const prefix = '{"report": ';
+    const inline =
+      member.rowText.startsWith(prefix) &&
+      member.rowText.startsWith(member.reportText, prefix.length);
+    const row = reportJsonObject(
+      parseReportJson(
+        inline
+          ? prefix +
+              "null" +
+              member.rowText.slice(prefix.length + member.reportText.length)
+          : member.rowText,
+      ),
+    );
+    if (
+      row.sim_job_id !== member.executionId ||
+      canonicalReportJson(row.sequence!) !== String(member.sequence) ||
+      row.content_signature !== member.contentSignature
+    )
+      throw new Error(
+        "Historical member has a different original row identity",
+      );
+    const signed = signer.matches(
+      member.reportText,
+      member.executionId,
+      catalog.request.solverId,
+      member.sequence,
+      member.contentSignature,
+      (envelope, resultText, _repeated, cut) => {
+        const header = { ...envelope, result: null };
+        budget.headers +=
+          Buffer.byteLength(cut.prefix) + Buffer.byteLength(cut.suffix);
+        if (budget.headers > MAX_HEADERS)
+          throw new Error("Historical preparation exceeds header budget");
+        const original: Original = {
+          sequence: member.sequence,
+          signature: member.contentSignature,
+          header,
+          resultText,
+          bundle: String(
+            (
+              catalog.rows.find(
+                (r) =>
+                  r.job === member.executionId &&
+                  r.kind === member.kind &&
+                  Number(r.seq) === member.sequence,
+              )!.bundle as Row
+            ).id,
+          ),
+        };
+        if (resultText !== null) {
+          if (!prior || resultText !== prior.text)
+            prior = {
+              text: resultText,
+              ...(() => {
+                const identity = reportTextIdentity(resultText);
+                return { sha: identity.sha256, bytes: identity.byteSize };
+              })(),
+            };
+          original.resultSha = prior.sha;
+          original.resultBytes = prior.bytes;
+          if (
+            row.result_payload_hash != null &&
+            row.result_payload_hash !== prior.sha
+          )
+            throw new Error(
+              "Historical original result differs from its original row payload identity",
+            );
+        }
+        if (member.kind === "report") {
+          original.stable = headerIdentity(header);
+          originals.set(`${member.executionId}:${member.sequence}`, original);
+        }
+      },
+    );
+    if (!signed)
+      throw new Error(
+        "Historical original has a different signed content identity",
+      );
+  }
+  signal.throwIfAborted();
+  return originals;
+}
+
+function validateOriginal(
+  original: Original,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+): ProgressiveRemoteReport | null {
+  if (!original.resultText?.startsWith("{") || original.stable === undefined)
+    return null;
+  // Decode/validate once for the scientific group. Every other original still
+  // has its own token-preserving signature, original-body and header proof.
+  const value = reportValidationValue({
+    ...reportJsonObject(original.header),
+    result: parseReportJson(original.resultText),
+  });
+  const validated = validateProgressiveRemoteReport(value, envelope);
+  if (validated.contentSignature !== original.signature) return null;
+  return validated.report;
+}
+
+async function targetRows(
+  db: DB,
+  job: string,
+  sequences: number[],
+  lock = false,
+) {
+  return db.execute(sql`SELECT r.sequence::float8 AS seq,r.content_signature AS sig,r.archive_bundle_id::text AS bundle,
+    ${digest(sql`to_jsonb(r.*)`)} AS identity
+    FROM public.progressive_worker_reports r WHERE r.sim_job_id=${job}::uuid
+      AND r.sequence IN (${sql.join(
+        sequences.map((s) => sql`${s}`),
+        sql`,`,
+      )})
+      AND r.archived_at IS NOT NULL AND r.archive_bundle_id IS NOT NULL AND r.report->>'archivedReport'='true'
+      AND r.acknowledged_at IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_evidence_receipts e WHERE e.sim_job_id=r.sim_job_id AND e.sequence=r.sequence)
+      AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_report_conflicts c WHERE c.sim_job_id=r.sim_job_id AND c.sequence=r.sequence)
+      AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_staging_failures f WHERE f.sim_job_id=r.sim_job_id AND f.sequence=r.sequence)
+      AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_closed_staging_copies c WHERE c.sim_job_id=r.sim_job_id AND c.sequence=r.sequence)
+    ORDER BY r.sequence ${lock ? sql`FOR SHARE OF r SKIP LOCKED` : sql``}`);
+}
+
+// A real same-sequence receipt is required. Favor an authenticated original on
+// the target page, then bounded real neighbors and the indexed 0209 result key.
+async function sourceRows(
+  db: DB,
+  job: string,
+  sequence: number,
+  original: Original,
+  points: string[],
+  page: number[],
+) {
+  return db.execute(sql`WITH ids AS (
+    (SELECT sequence FROM public.progressive_worker_report_science_proofs WHERE sim_job_id=${job}::uuid
+      AND result_sha256=${original.resultSha} AND result_byte_size=${original.resultBytes} AND sequence IN
+      (${sql.join(
+        page.map((s) => sql`${s}`),
+        sql`,`,
+      )}) ORDER BY sequence LIMIT 1)
+    UNION (SELECT sequence FROM public.progressive_worker_evidence_receipts WHERE sim_job_id=${job}::uuid AND sequence<${sequence} ORDER BY sequence DESC LIMIT 1)
+    UNION (SELECT sequence FROM public.progressive_worker_evidence_receipts WHERE sim_job_id=${job}::uuid AND sequence>${sequence} ORDER BY sequence LIMIT 1)
+    UNION (SELECT sequence FROM public.progressive_worker_report_science_proofs WHERE sim_job_id=${job}::uuid
+      AND result_sha256=${original.resultSha} AND result_byte_size=${original.resultBytes} AND sequence<>${sequence} ORDER BY sequence LIMIT 1))
+    SELECT r.sequence::float8 AS seq,r.content_signature AS sig,r.archived_at IS NOT NULL AS cold,r.archive_bundle_id::text AS bundle,
+      ${digest(sql`to_jsonb(r.*)`)} AS identity
+    FROM ids JOIN public.progressive_worker_evidence_receipts e ON e.sim_job_id=${job}::uuid AND e.sequence=ids.sequence
+    JOIN public.progressive_worker_reports r ON r.sim_job_id=e.sim_job_id AND r.sequence=e.sequence AND r.content_signature=e.content_signature
+    WHERE r.sequence<>${sequence} AND r.acknowledged_at IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_report_conflicts c WHERE c.sim_job_id=r.sim_job_id AND c.sequence=r.sequence)
+      AND CASE WHEN r.archived_at IS NOT NULL THEN EXISTS (
+        SELECT 1 FROM public.progressive_worker_report_science_proofs p JOIN public.progressive_report_archive_members m
+          ON m.bundle_id=r.archive_bundle_id AND m.source_kind='worker' AND m.member_kind='report' AND m.sim_job_id=r.sim_job_id
+          AND m.sequence=r.sequence AND m.content_signature=r.content_signature AND m.report_sha256=p.report_sha256 AND m.report_byte_size=p.report_byte_size
+        WHERE p.sim_job_id=r.sim_job_id AND p.sequence=r.sequence AND p.report_content_signature=r.content_signature
+          AND p.result_sha256=${original.resultSha} AND p.result_byte_size=${original.resultBytes} AND p.point_signatures=${JSON.stringify(points)}::jsonb)
+      ELSE r.archive_bundle_id IS NULL AND r.report->>'archivedReport' IS DISTINCT FROM 'true'
+        AND pg_column_size(r.report)<=${MAX_LOGICAL} AND (r.result_payload_hash IS NULL OR EXISTS (
+          SELECT 1 FROM public.progressive_report_result_payloads p WHERE p.content_hash=r.result_payload_hash AND p.byte_size<=${MAX_LOGICAL})) END
+      AND public.worker_report_science_evidence_matches(r.sim_job_id,r.sequence,${JSON.stringify(points)}::jsonb)
+    ORDER BY (r.sequence IN (${sql.join(
+      page.map((s) => sql`${s}`),
+      sql`,`,
+    )})) DESC,abs(r.sequence-${sequence}) LIMIT 4`);
+}
+
+interface PreparedGroup {
+  original: Original;
+  source: Original;
+  sourceIdentity: string;
+  targets: { seq: number; sig: string; identity: string }[];
+  points: string[];
+  reuse: NonNullable<
+    Awaited<ReturnType<typeof prepareHistoricalProgressiveReportAttempts>>
+  >;
+}
+interface PreparedPage {
+  job: string;
+  sequence: number;
+  owner: string;
+  groups: PreparedGroup[];
+  catalogs: { job: string; sequence: number; catalog: Catalog }[];
+  signal: AbortSignal;
+  expires: number;
+}
+export interface HistoricalWorkerStagingPreparation {
+  readonly job: string;
+  readonly sequence: number;
+}
+const preparations = new WeakMap<
+  HistoricalWorkerStagingPreparation,
+  PreparedPage
+>();
+
+/** Optional bounded preparation only. No lease, science, receipt or archive
+ * writes. Missing/unverifiable/non-equivalent originals retain ordinary work. */
+export async function prepareHistoricalWorkerStagingCopies(
+  db: DB,
+  job: string,
+  sequence: number,
+): Promise<HistoricalWorkerStagingPreparation | null> {
+  const started = Date.now(),
+    signal = AbortSignal.timeout(PREPARATION_MS);
+  const owner = await historicalWorkerStagingOwner(
+    db,
+    job,
+    sequence,
+    false,
+    true,
+  );
+  if (!owner) return null;
+  const catalog = await coldPageCatalog(db, job, sequence);
+  if (!catalog) return null;
+  const budget: ReadBudget = { pages: 0, logical: 0, stored: 0, headers: 0 };
+  const originals = await authenticatedPage(db, catalog, budget, signal);
+  const page = catalog.request.members
+    .filter((m) => m.kind === "report" && m.executionId === job)
+    .map((m) => m.sequence);
+  const targets = await targetRows(db, job, page);
+  if (!targets.some((r) => Number(r.seq) === sequence)) return null;
+  const groups = new Map<
+    string,
+    { original: Original; targets: PreparedGroup["targets"] }
+  >();
+  for (const row of targets) {
+    const original = originals.get(`${job}:${row.seq}`);
+    if (
+      !original ||
+      original.signature !== row.sig ||
+      original.bundle !== row.bundle ||
+      !original.resultText?.startsWith("{") ||
+      original.stable === undefined
+    )
+      continue;
+    const key = JSON.stringify([
+      original.resultSha,
+      original.resultBytes,
+      original.stable,
+    ]);
+    const group = groups.get(key) ?? { original, targets: [] };
+    if (group.original.resultText !== original.resultText)
+      throw new Error("Historical result identity differs");
+    group.targets.push({
+      seq: Number(row.seq),
+      sig: String(row.sig),
+      identity: String(row.identity),
+    });
+    groups.set(key, group);
+  }
+  const catalogs = [{ job, sequence, catalog }],
+    prepared: PreparedGroup[] = [];
+  const env = owner.envelope as ProgressiveRemoteExecutionEnvelope;
+  for (const group of groups.values()) {
+    signal.throwIfAborted();
+    let report: ProgressiveRemoteReport | null;
+    try {
+      report = validateOriginal(group.original, env);
+    } catch {
+      continue;
+    }
+    if (!report?.result) continue;
+    const points = progressiveReportedPointSources(report.result)
+      .map((p) => p.contentSignature)
+      .sort();
+    if (!points.length || points.length > 512) continue;
+    const sources = await sourceRows(
+      db,
+      job,
+      group.original.sequence,
+      group.original,
+      points,
+      page,
+    );
+    for (const row of sources) {
+      signal.throwIfAborted();
+      const srcSeq = Number(row.seq);
+      let source =
+        row.cold === true ? originals.get(`${job}:${srcSeq}`) : undefined;
+      if (!source && row.cold === true) {
+        if (budget.pages >= 2) continue;
+        const sourceCatalog = await coldPageCatalog(db, job, srcSeq);
+        if (!sourceCatalog) continue;
+        const members = await authenticatedPage(
+          db,
+          sourceCatalog,
+          budget,
+          signal,
+        );
+        catalogs.push({ job, sequence: srcSeq, catalog: sourceCatalog });
+        for (const [key, value] of members) originals.set(key, value);
+        source = originals.get(`${job}:${srcSeq}`);
+      } else if (!source && row.cold === false) {
+        const [warm] = await db.execute(sql`WITH original AS MATERIALIZED (
+          SELECT public.resolve_progressive_report(r.report,r.result_payload_hash)::text AS body FROM public.progressive_worker_reports r
+          WHERE r.sim_job_id=${job}::uuid AND r.sequence=${srcSeq} AND r.content_signature=${row.sig}
+            AND r.archived_at IS NULL AND r.archive_bundle_id IS NULL)
+          SELECT body FROM original WHERE octet_length(body)<=${Math.min(MAX_LOGICAL, 2 * MAX_LOGICAL - budget.logical)}`);
+        if (typeof warm?.body !== "string") continue;
+        budget.logical += Buffer.byteLength(warm.body);
+        const fields = new Map<string, string>(),
+          parsed = parseReportJson(warm.body, fields),
+          raw = fields.get("result");
+        if (
+          reportTextIdentity(canonicalReportJson(parsed)).sha256 !== row.sig ||
+          !raw?.startsWith("{")
+        )
+          continue;
+        const result = reportTextIdentity(raw);
+        budget.headers += Buffer.byteLength(warm.body) - result.byteSize;
+        if (budget.headers > MAX_HEADERS)
+          throw new Error("Historical preparation exceeds header budget");
+        source = {
+          sequence: srcSeq,
+          signature: String(row.sig),
+          header: { ...reportJsonObject(parsed), result: null },
+          stable: headerIdentity(parsed),
+          resultText: raw,
+          resultSha: result.sha256,
+          resultBytes: result.byteSize,
+        };
+      }
+      if (
+        !source ||
+        source.signature !== row.sig ||
+        (row.cold === true && source.bundle !== row.bundle) ||
+        source.stable !== group.original.stable ||
+        source.resultSha !== group.original.resultSha ||
+        source.resultBytes !== group.original.resultBytes ||
+        source.resultText !== group.original.resultText
+      )
+        continue;
+      let original: ProgressiveRemoteReport | null;
+      try {
+        original = validateOriginal(source, env);
+      } catch {
+        continue;
+      }
+      if (!original) continue;
+      const reuse = await prepareHistoricalProgressiveReportAttempts(
+        db,
+        report,
+        env,
+        original,
+        signal,
+      );
+      if (!reuse) continue;
+      prepared.push({
+        original: group.original,
+        source,
+        sourceIdentity: String(row.identity),
+        targets: group.targets,
+        points,
+        reuse,
+      });
+      break;
+    }
+  }
+  signal.throwIfAborted();
+  if (Date.now() >= started + PREPARATION_MS) return null;
+  if (!prepared.some((g) => g.targets.some((t) => t.seq === sequence)))
+    return null;
+  const token = Object.freeze({ job, sequence });
+  preparations.set(token, {
+    job,
+    sequence,
+    owner: String(owner.identity),
+    groups: prepared,
+    catalogs,
+    signal,
+    expires: started + PREPARATION_MS,
+  });
+  return token;
+}
+
+/** Caller owns a short transaction. Recheck all groups before inserting any
+ * scheduling copies; never reopen/decode an original inside this transaction. */
+export async function coverPreparedHistoricalWorkerStagingCopies(
+  db: DB,
+  token: HistoricalWorkerStagingPreparation,
+): Promise<number> {
+  const page = preparations.get(token);
+  if (!page) return 0;
+  preparations.delete(token);
+  if (Date.now() >= page.expires || page.signal.aborted) return 0;
+  // Single-use, including a refused commit.
+  const { job, sequence } = page;
+  const owner = await historicalWorkerStagingOwner(
+    db,
+    job,
+    sequence,
+    true,
+    true,
+  );
+  if (!owner || owner.identity !== page.owner) return 0;
+  for (const item of page.catalogs) {
+    const current = await coldPageCatalog(db, item.job, item.sequence, true);
+    if (!current || current.pins !== item.catalog.pins) return 0;
+  }
+  for (const group of page.groups) {
+    const current = await targetRows(
+      db,
+      job,
+      group.targets.map((t) => t.seq),
+      true,
+    );
+    if (
+      JSON.stringify(
+        current.map((r) => ({
+          seq: Number(r.seq),
+          sig: String(r.sig),
+          identity: String(r.identity),
+        })),
+      ) !== JSON.stringify(group.targets)
+    )
+      return 0;
+    const [source] =
+      await db.execute(sql`SELECT 1 FROM public.progressive_worker_reports r
+      JOIN public.progressive_worker_evidence_receipts e ON e.sim_job_id=r.sim_job_id AND e.sequence=r.sequence AND e.content_signature=r.content_signature
+      WHERE r.sim_job_id=${job}::uuid AND r.sequence=${group.source.sequence} AND r.content_signature=${group.source.signature}
+        AND r.acknowledged_at IS NOT NULL AND ${digest(sql`to_jsonb(r.*)`)}=${group.sourceIdentity}
+        AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_report_conflicts c WHERE c.sim_job_id=r.sim_job_id AND c.sequence=r.sequence)
+        AND public.worker_report_science_evidence_matches(r.sim_job_id,r.sequence,${JSON.stringify(group.points)}::jsonb)
+      FOR SHARE OF r,e SKIP LOCKED`);
+    if (!source || !(await group.reuse.recheck(db))) return 0;
+  }
+  if (Date.now() >= page.expires) return 0;
+  page.signal.throwIfAborted();
+  let count = 0;
+  for (const group of page.groups) {
+    const inserted =
+      await db.execute(sql`INSERT INTO public.progressive_worker_staging_copies
+      (sim_job_id,sequence,source_sequence,report_signature,source_signature,result_sha256,result_byte_size,point_signatures,promise_id,solver_id)
+      SELECT ${job}::uuid,m.seq,${group.source.sequence},m.sig,${group.source.signature},${group.original.resultSha},${group.original.resultBytes},
+        ${JSON.stringify(group.points)}::jsonb,${owner.promise}::uuid,${owner.solver}::uuid
+      FROM jsonb_to_recordset(${JSON.stringify(group.targets)}::jsonb) m(seq bigint,sig text)
+      ON CONFLICT(sim_job_id,sequence) DO NOTHING RETURNING sequence`);
+    count += inserted.length;
+    page.signal.throwIfAborted();
+    if (Date.now() >= page.expires)
+      throw new Error("Historical preparation expired before coverage commit");
+  }
+  return count;
+}

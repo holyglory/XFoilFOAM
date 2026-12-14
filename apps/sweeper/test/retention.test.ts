@@ -50,6 +50,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   auditResultMediaStorageSourcePass,
   bindResultMediaObject,
+  discoverResultMediaStorageUploads,
   enqueueResultMediaStorageUpload,
   ensureResultMediaObject,
   processResultMediaStorageUploads,
@@ -825,6 +826,299 @@ describe("retention schema", () => {
     await db.delete(results).where(eq(results.id, result.id));
     await db.delete(simJobs).where(eq(simJobs.id, job.id));
     rmSync(mediaRoot, { recursive: true, force: true });
+  });
+});
+
+describe("media upload discovery", () => {
+  const sha256 = createHash("sha256").update("discovery-media").digest("hex");
+  const mediaId = (index: number) =>
+    `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`;
+
+  function mediaRow(
+    index: number,
+    overrides: Partial<
+      Pick<typeof resultMedia.$inferInsert, "sha256" | "byteSize" | "storageKey" | "createdAt">
+    > = {},
+  ) {
+    return {
+      id: mediaId(index),
+      resultId: mediaId(999_999),
+      kind: "image" as const,
+      field: "pressure",
+      role: "instantaneous" as const,
+      storageKey: `jobs/${PREFIX}/discovery/${index}.png`,
+      mimeType: "image/png",
+      sha256,
+      byteSize: 16,
+      createdAt: OLD,
+      ...overrides,
+    };
+  }
+
+  async function withDiscoveryTables(check: (connection: DB) => Promise<void>) {
+    await db.transaction(async (transaction) => {
+      const connection = transaction as unknown as DB;
+      // Execute the real discovery SQL against production column types,
+      // defaults, checks and unique indexes, without enqueueing shared rows.
+      // LIKE intentionally omits foreign keys to the unrelated result graph.
+      await connection.execute(dsql`SET LOCAL search_path = pg_temp, public`);
+      for (const table of [
+        "result_media",
+        "result_media_blobs",
+        "result_media_storage_bindings",
+        "result_media_storage_uploads",
+      ]) {
+        await connection.execute(dsql`
+          CREATE TEMP TABLE ${dsql.identifier(table)}
+          (LIKE public.${dsql.identifier(table)} INCLUDING ALL) ON COMMIT DROP
+        `);
+      }
+      await check(connection);
+    });
+  }
+
+  it("matches legacy eligibility for mixed identities and preserves every existing storage row", async () => {
+    await withDiscoveryTables(async (connection) => {
+      const hashes = [
+        { value: sha256, eligible: true },
+        { value: "0123456789abcdef".repeat(4), eligible: true },
+        { value: "A".repeat(64), eligible: false },
+        { value: "aB".repeat(32), eligible: false },
+        { value: "a".repeat(63), eligible: false },
+        { value: "a".repeat(65), eligible: false },
+        { value: "g".repeat(64), eligible: false },
+        { value: "", eligible: false },
+        { value: null, eligible: false },
+      ];
+      const paths = [
+        { prefix: "jobs/", eligible: true },
+        { prefix: "sync-imports/", eligible: true },
+        // Discovery retains its existing prefix predicate; safe local-path
+        // validation still belongs to the upload path, not this selector.
+        { prefix: "jobs/../", eligible: true },
+        { prefix: "job/", eligible: false },
+        { prefix: "jobs-other/", eligible: false },
+        { prefix: "sync-imports-other/", eligible: false },
+        { prefix: "/jobs/", eligible: false },
+        { prefix: "other/jobs/", eligible: false },
+        { prefix: "JOBS/", eligible: false },
+        { prefix: "", eligible: false },
+      ];
+      const mediaRows: ReturnType<typeof mediaRow>[] = [];
+      const eligibleRows: ReturnType<typeof mediaRow>[] = [];
+      for (const hash of hashes) {
+        for (const path of paths) {
+          for (const byteSize of [null, -1, 0, 1, 4096]) {
+            const index = mediaRows.length + 1;
+            const row = mediaRow(index, {
+              sha256: hash.value,
+              storageKey: `${path.prefix}${PREFIX}/${index}.png`,
+              byteSize,
+              createdAt: new Date(OLD.getTime() + (index % 3) * 1000),
+            });
+            mediaRows.push(row);
+            if (hash.eligible && path.eligible && byteSize != null && byteSize > 0) {
+              eligibleRows.push(row);
+            }
+          }
+        }
+      }
+      await connection.insert(resultMedia).values(mediaRows);
+
+      const uploadStates = ["pending", "retry_wait", "running", "bound"] as const;
+      for (const [index, state] of uploadStates.entries()) {
+        const media = mediaRow(5001 + index);
+        await connection.insert(resultMedia).values(media);
+        await connection.insert(resultMediaStorageUploads).values({
+          resultMediaId: media.id,
+          state,
+          attemptCount: 11,
+          nextAttemptAt: state === "retry_wait" ? NOW : null,
+          claimToken: state === "running" ? mediaId(6000) : null,
+          claimExpiresAt: state === "running" ? NOW : null,
+          boundAt: state === "bound" ? NOW : null,
+          error: "preserve existing upload state",
+        });
+      }
+      const [blob] = await connection.insert(resultMediaBlobs).values({
+        bucket: "discovery-test-bucket",
+        objectKey: `solver-media/v1/sha256/${sha256}`,
+        generation: "123456789",
+        mimeType: "image/png",
+        sha256,
+        byteSize: 16,
+        crc32c: "AAAAAA==",
+        verifiedAt: NOW,
+      }).returning();
+      const bindingStates = ["pending", "retry_wait", "running", "reclaimed"] as const;
+      for (const [index, state] of bindingStates.entries()) {
+        const media = mediaRow(5010 + index);
+        await connection.insert(resultMedia).values(media);
+        // Each binding deliberately has no upload row: a binding alone must
+        // exclude its media, regardless of local reclaim state.
+        await connection.insert(resultMediaStorageBindings).values({
+          resultMediaId: media.id,
+          blobId: blob.id,
+          localStorageKey: media.storageKey,
+          state,
+          attemptCount: 13,
+          nextAttemptAt: state === "retry_wait" ? NOW : null,
+          claimToken: state === "running" ? mediaId(6001) : null,
+          claimExpiresAt: state === "running" ? NOW : null,
+          reclaimedAt: state === "reclaimed" ? NOW : null,
+          error: "preserve existing binding state",
+        });
+      }
+      // Also cover a media row with both an upload and a binding.
+      await connection.insert(resultMediaStorageBindings).values({
+        resultMediaId: mediaId(5004),
+        blobId: blob.id,
+        localStorageKey: mediaRow(5004).storageKey,
+      });
+      const before = {
+        media: await connection.select().from(resultMedia).orderBy(resultMedia.id),
+        uploads: await connection.select().from(resultMediaStorageUploads)
+          .orderBy(resultMediaStorageUploads.resultMediaId),
+        bindings: await connection.select().from(resultMediaStorageBindings)
+          .orderBy(resultMediaStorageBindings.resultMediaId),
+        blobs: await connection.select().from(resultMediaBlobs).orderBy(resultMediaBlobs.id),
+      };
+      const expected = eligibleRows.sort((a, b) =>
+        a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id),
+      ).map((row) => row.id);
+      const legacy = await connection.execute(dsql`
+        SELECT media.id FROM result_media media
+        LEFT JOIN result_media_storage_bindings binding ON binding.result_media_id = media.id
+        LEFT JOIN result_media_storage_uploads upload ON upload.result_media_id = media.id
+        WHERE binding.result_media_id IS NULL AND upload.result_media_id IS NULL
+          AND media.sha256 ~ '^[0-9a-f]{64}$' AND media.byte_size > 0
+          AND media.storage_key ~ '^(jobs|sync-imports)/'
+        ORDER BY media."createdAt" ASC, media.id ASC
+        LIMIT ${mediaRows.length}
+      `);
+      expect(legacy.map((row) => row.id)).toEqual(expected);
+      let discoveryQuery: Parameters<DB["execute"]>[0] | undefined;
+      const observedConnection = {
+        execute: (query: Parameters<DB["execute"]>[0]) => {
+          discoveryQuery = query;
+          return connection.execute(query);
+        },
+      } as unknown as DB;
+      await expect(discoverResultMediaStorageUploads(observedConnection, mediaRows.length))
+        .resolves.toBe(expected.length);
+      expect(discoveryQuery).toBeDefined();
+      // EXPLAIN does not execute the insert. Pin the materialized boundary,
+      // without requiring a hardware-dependent join plan or timing threshold.
+      const plan = await connection.execute(dsql`EXPLAIN (FORMAT JSON) ${discoveryQuery!}`);
+      expect(JSON.stringify(plan)).toContain('"CTE Name":"unseen"');
+      const uploads = await connection.select().from(resultMediaStorageUploads)
+        .orderBy(resultMediaStorageUploads.resultMediaId);
+      const existingIds = new Set(before.uploads.map((row) => row.resultMediaId));
+      expect(uploads.filter((row) => existingIds.has(row.resultMediaId))).toEqual(before.uploads);
+      const added = uploads.filter((row) => !existingIds.has(row.resultMediaId));
+      expect(added.map((row) => row.resultMediaId)).toEqual([...expected].sort());
+      for (const upload of added) {
+        expect(upload).toMatchObject({
+          state: "pending", attemptCount: 0, nextAttemptAt: null,
+          claimToken: null, claimExpiresAt: null, boundAt: null, error: null,
+        });
+      }
+      await expect(discoverResultMediaStorageUploads(connection, mediaRows.length))
+        .resolves.toBe(0);
+      expect(await connection.select().from(resultMedia).orderBy(resultMedia.id)).toEqual(before.media);
+      expect(await connection.select().from(resultMediaStorageBindings)
+        .orderBy(resultMediaStorageBindings.resultMediaId)).toEqual(before.bindings);
+      expect(await connection.select().from(resultMediaBlobs).orderBy(resultMediaBlobs.id))
+        .toEqual(before.blobs);
+    });
+  });
+
+  it("keeps stable oldest-first limits, duplicate-content identities and late old arrivals without skips", async () => {
+    await withDiscoveryTables(async (connection) => {
+      // All 70 rows share the same bytes, but each exact media ID needs work.
+      // Reverse insertion order so neither heap order nor UUID order alone is enough.
+      const media = Array.from({ length: 70 }, (_, index) =>
+        mediaRow(index + 1, { createdAt: index < 35 ? NOW : OLD }),
+      );
+      const invalid = Array.from({ length: 4 }, (_, index) =>
+        mediaRow(100 + index, {
+          sha256: null,
+          createdAt: new Date(OLD.getTime() - 60_000),
+        }),
+      );
+      await connection.insert(resultMedia).values([...invalid, ...media].reverse());
+      const expected = [...media.slice(35), ...media.slice(0, 35)].map((row) => row.id);
+      const uploadedIds = async () => (await connection.select({
+        id: resultMediaStorageUploads.resultMediaId,
+      }).from(resultMediaStorageUploads).orderBy(resultMediaStorageUploads.resultMediaId))
+        .map((row) => row.id);
+
+      await expect(discoverResultMediaStorageUploads(connection, -5)).resolves.toBe(0);
+      await expect(discoverResultMediaStorageUploads(connection, 0)).resolves.toBe(0);
+      expect(await uploadedIds()).toEqual([]);
+      await expect(discoverResultMediaStorageUploads(connection, 2.9)).resolves.toBe(2);
+      expect(await uploadedIds()).toEqual(expected.slice(0, 2));
+
+      const late = mediaRow(999, { createdAt: new Date(OLD.getTime() - 3_600_000) });
+      await connection.insert(resultMedia).values(late);
+      await expect(discoverResultMediaStorageUploads(connection, 1)).resolves.toBe(1);
+      expect(await uploadedIds()).toEqual([...expected.slice(0, 2), late.id].sort());
+      await expect(discoverResultMediaStorageUploads(connection)).resolves.toBe(64);
+      expect(await uploadedIds()).toEqual([...expected.slice(0, 66), late.id].sort());
+      await expect(discoverResultMediaStorageUploads(connection, 64)).resolves.toBe(4);
+      expect(await uploadedIds()).toEqual([...expected, late.id].sort());
+      await expect(discoverResultMediaStorageUploads(connection, 64)).resolves.toBe(0);
+
+      // An old, previously ineligible row can become eligible after a pass too.
+      await connection.update(resultMedia).set({ sha256 }).where(eq(resultMedia.id, invalid[0].id));
+      await expect(discoverResultMediaStorageUploads(connection, 1)).resolves.toBe(1);
+      expect(await uploadedIds()).toEqual([...expected, late.id, invalid[0].id].sort());
+      await expect(discoverResultMediaStorageUploads(connection, 1)).resolves.toBe(0);
+    });
+  });
+
+  it("ignores an insert conflict without resetting the competing upload or skipping the next candidate", async () => {
+    await withDiscoveryTables(async (connection) => {
+      const first = mediaRow(1);
+      const second = mediaRow(2);
+      await connection.insert(resultMedia).values([second, first]);
+      // Insert a duplicate after selection, before insertion. This exercises the
+      // overlapping enqueue conflict in real PostgreSQL without timing sleeps
+      // or competing writes to another suite's shared fixtures.
+      await connection.execute(dsql`
+        CREATE OR REPLACE FUNCTION pg_temp.insert_competing_media_upload()
+        RETURNS trigger LANGUAGE plpgsql AS $body$
+        BEGIN
+          IF pg_trigger_depth() = 1
+            AND NEW.result_media_id = '00000000-0000-4000-8000-000000000001'::uuid THEN
+            INSERT INTO pg_temp.result_media_storage_uploads
+              (result_media_id, state, attempt_count, next_attempt_at, error)
+            VALUES (NEW.result_media_id, 'retry_wait', 7,
+              '2035-01-01T00:00:00Z'::timestamptz, 'competing upload');
+          END IF;
+          RETURN NEW;
+        END;
+        $body$
+      `);
+      await connection.execute(dsql`
+        CREATE TRIGGER insert_competing_media_upload BEFORE INSERT
+        ON result_media_storage_uploads FOR EACH ROW
+        EXECUTE FUNCTION pg_temp.insert_competing_media_upload()
+      `);
+      await expect(discoverResultMediaStorageUploads(connection, 1)).resolves.toBe(0);
+      const [competing] = await connection.select().from(resultMediaStorageUploads);
+      expect(competing).toMatchObject({
+        resultMediaId: first.id, state: "retry_wait", attemptCount: 7,
+        nextAttemptAt: new Date("2035-01-01T00:00:00Z"), error: "competing upload",
+      });
+      await expect(discoverResultMediaStorageUploads(connection, 1)).resolves.toBe(1);
+      await expect(discoverResultMediaStorageUploads(connection, 1)).resolves.toBe(0);
+      const uploads = await connection.select().from(resultMediaStorageUploads)
+        .orderBy(resultMediaStorageUploads.resultMediaId);
+      expect(uploads).toHaveLength(2);
+      expect(uploads[0]).toEqual(competing);
+      expect(uploads[1]).toMatchObject({ resultMediaId: second.id, state: "pending", attemptCount: 0 });
+    });
   });
 });
 

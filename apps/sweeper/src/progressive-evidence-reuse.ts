@@ -10,7 +10,16 @@ import {
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
 import { sql } from "drizzle-orm";
-import { readSweeperAttemptEvidence } from "./attempt-evidence-consumer-reader";
+import {
+  readSweeperAttemptEvidence,
+  sweeperAttemptArchiveReader,
+} from "./attempt-evidence-consumer-reader";
+import {
+  assertAttemptSourcePins,
+  loadAttemptSourcePins,
+  prepareAttemptSources,
+  type PreparedAttemptSource,
+} from "@aerodb/db/attempt-receipt-source";
 import { workerEvidenceStorageColumns } from "./progressive-delivery-selection";
 
 const fields = [
@@ -41,32 +50,47 @@ const fields = [
   "engineCaseSlug",
 ] as const;
 
-export async function existingProgressiveReportAttempts(
-  db: DB,
-  report: ProgressiveRemoteReport,
-  envelope: ProgressiveRemoteExecutionEnvelope,
-): Promise<string[] | null> {
-  const reuse = await reusableProgressiveReportAttempts(db, report, envelope);
-  return reuse?.complete ? [...reuse.bySignature.values()] : null;
-}
+// Pin every mutable SQL input used by the ordinary projection/payload checks.
+// Cold catalogs/projections are immutable, but include them as well so deletion
+// or a changed storage generation cannot reuse a prepared success.
+const reuseRowIdentity = sql`encode(sha256(convert_to(jsonb_build_array(
+  to_jsonb(original.*),to_jsonb(attempt.*),
+  (SELECT to_jsonb(e.*) FROM progressive_worker_evidence_receipts e
+    WHERE e.sim_job_id=chosen.sim_job_id AND e.sequence=chosen.sequence),
+  (SELECT jsonb_agg(to_jsonb(h.*) ORDER BY h.sequence,h.result_attempt_id) FROM progressive_worker_hub_receipts h
+    WHERE h.sim_job_id=chosen.sim_job_id AND h.result_attempt_id=chosen.result_attempt_id AND h.point_content_signature=chosen.point_content_signature),
+  (SELECT to_jsonb(p.*) FROM progressive_worker_report_science_proofs p
+    WHERE p.sim_job_id=chosen.sim_job_id AND p.sequence=chosen.sequence),
+  (SELECT to_jsonb(ar.*) FROM attempt_evidence_archives ar WHERE ar.id=attempt.evidence_archive_id),
+  (SELECT to_jsonb(ev.*) FROM attempt_evidence_storage_events ev WHERE ev.id=attempt.evidence_storage_event_id),
+  (SELECT to_jsonb(pr.*) FROM attempt_evidence_history_projections pr
+    WHERE pr.result_attempt_id=attempt.id AND pr.archive_id=attempt.evidence_archive_id),
+  (SELECT to_jsonb(cf.*) FROM progressive_cfd_evidence cf WHERE cf.result_attempt_id=attempt.id)
+)::text,'UTF8')),'hex')`;
 
-export async function reusableProgressiveReportAttempts(
+async function progressiveReportReuseRows(
   db: DB,
   report: ProgressiveRemoteReport,
-  envelope: ProgressiveRemoteExecutionEnvelope,
-): Promise<{ complete: boolean; bySignature: Map<string, string> } | null> {
-  if (
-    !report.result ||
-    !Number.isSafeInteger(report.sequence) ||
-    report.sequence < 1
-  )
-    return null;
-  const sources = progressiveReportedPointSources(report.result);
-  if (!sources.length || sources.length > 512) return null;
+  sourceSequence?: number,
+  metadataOnly = false,
+  pointSignatures?: readonly string[],
+) {
+  const signatures =
+    pointSignatures ??
+    progressiveReportedPointSources(report.result!).map(
+      (s) => s.contentSignature,
+    );
   const columns = await workerEvidenceStorageColumns(db);
+  const bounded =
+    sourceSequence === undefined
+      ? sql``
+      : sql`AND (
+    SELECT coalesce(sum(octet_length(to_jsonb(bounded_attempt.*)::text)),0)
+    FROM chosen bounded_source JOIN result_attempts bounded_attempt ON bounded_attempt.id=bounded_source.result_attempt_id
+  ) <= ${256 * 1024 ** 2}`;
   // Bound distinct evidence identities, not the number of heartbeat reports
   // repeating them. Different attempts for one point must remain distinguishable.
-  const rows = await db.execute(sql`WITH candidates AS MATERIALIZED (
+  return db.execute(sql`WITH candidates AS MATERIALIZED (
     SELECT DISTINCT ON (association.point_content_signature, association.result_attempt_id)
       association.sim_job_id,association.sequence,association.point_content_signature,association.result_attempt_id,
       original.content_signature
@@ -78,10 +102,11 @@ export async function reusableProgressiveReportAttempts(
       AND attempt.engine_job_id=association.sim_job_id::text
     WHERE association.sim_job_id=${report.executionId}::uuid AND association.sequence<>${report.sequence}
       AND association.point_content_signature IN (${sql.join(
-        sources.map((source) => sql`${source.contentSignature}`),
+        signatures.map((signature) => sql`${signature}`),
         sql`, `,
       )})
-    ORDER BY association.point_content_signature, association.result_attempt_id, association.sequence DESC LIMIT 2049
+    ORDER BY association.point_content_signature, association.result_attempt_id,
+      ${sourceSequence === undefined ? sql`` : sql`(association.sequence=${sourceSequence}) DESC,`} association.sequence DESC LIMIT 2049
     ), chosen AS MATERIALIZED (
       SELECT DISTINCT ON (candidate.point_content_signature) candidate.*
       FROM candidates candidate
@@ -91,33 +116,228 @@ export async function reusableProgressiveReportAttempts(
             AND other.result_attempt_id<>candidate.result_attempt_id)
       ORDER BY candidate.point_content_signature,candidate.sequence DESC
     )
-    SELECT chosen.point_content_signature,chosen.result_attempt_id,
-      resolve_progressive_report(to_jsonb(original.*)) AS report,chosen.content_signature,
+    SELECT chosen.point_content_signature,chosen.result_attempt_id,chosen.sequence::float8 AS source_sequence,
+      ${sourceSequence === undefined ? sql`resolve_progressive_report(to_jsonb(original.*))` : sql`NULL::jsonb`} AS report,chosen.content_signature,
+      ${sourceSequence === undefined ? sql`NULL::text` : reuseRowIdentity} AS identity
+      ${
+        metadataOnly
+          ? sql``
+          : sql`,
       attempt.result_id,attempt.sim_job_id,
       ${columns.attempts ? sql`attempt.evidence_archive_id,attempt.evidence_storage_event_id` : sql`NULL::uuid AS evidence_archive_id,NULL::uuid AS evidence_storage_event_id`},
       attempt.evidence_payload,attempt.quality_warnings,
-      ${sql.join(fields.map((field) => sql`attempt.${sql.identifier(field.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase()))}`), sql`, `)}
+      ${sql.join(
+        fields.map(
+          (field) =>
+            sql`attempt.${sql.identifier(field.replace(/[A-Z]/g, (letter) => "_" + letter.toLowerCase()))}`,
+        ),
+        sql`, `,
+      )}
+      `
+      }
     FROM chosen
     JOIN progressive_worker_reports original ON original.sim_job_id=chosen.sim_job_id
       AND original.sequence=chosen.sequence AND original.content_signature=chosen.content_signature
       AND original.acknowledged_at IS NOT NULL
     JOIN result_attempts attempt ON attempt.id=chosen.result_attempt_id AND attempt.sim_job_id=chosen.sim_job_id
-      AND attempt.engine_job_id=chosen.sim_job_id::text`);
+      AND attempt.engine_job_id=chosen.sim_job_id::text
+    ${bounded}`);
+}
+
+interface HistoricalReuseContext {
+  sourceSequence: number;
+  original: ProgressiveRemoteReport;
+  signal: AbortSignal;
+  rows?: {
+    point: string;
+    attempt: string;
+    sequence: number;
+    signature: string;
+    identity: string;
+  }[];
+  evidence?: ReadonlyMap<string, PreparedAttemptSource>;
+}
+const rowPins = (
+  rows: Awaited<ReturnType<typeof progressiveReportReuseRows>>,
+) =>
+  rows
+    .map((r) => ({
+      point: String(r.point_content_signature),
+      attempt: String(r.result_attempt_id),
+      sequence: Number(r.source_sequence),
+      signature: String(r.content_signature),
+      identity: String(r.identity),
+    }))
+    .sort((a, b) => a.point.localeCompare(b.point));
+
+/** Full ordinary attempt/projection/rejected-point verification, outside owner
+ * locks. The preferred source is still subject to the all-history ambiguity
+ * check; selecting a source never hides a second attempt for the same point. */
+export async function prepareHistoricalProgressiveReportAttempts(
+  db: DB,
+  report: ProgressiveRemoteReport,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  original: ProgressiveRemoteReport,
+  signal: AbortSignal,
+) {
+  const context: HistoricalReuseContext = {
+    sourceSequence: original.sequence,
+    original,
+    signal,
+  };
+  const ids = await existingProgressiveReportAttempts(
+    db,
+    report,
+    envelope,
+    context,
+  );
+  if (!ids || !context.rows || !context.evidence) return null;
+  const rows = context.rows,
+    evidence = context.evidence;
+  return {
+    ids,
+    async recheck(connection: DB): Promise<boolean> {
+      signal.throwIfAborted();
+      // Match the existing owner -> source receipt -> association/attempt order.
+      const held =
+        await connection.execute(sql`SELECT a.point_content_signature AS point,a.result_attempt_id::text AS id
+        FROM progressive_worker_evidence_receipts e JOIN progressive_worker_reports r
+          ON r.sim_job_id=e.sim_job_id AND r.sequence=e.sequence AND r.content_signature=e.content_signature
+        JOIN progressive_worker_evidence_attempts a ON a.sim_job_id=e.sim_job_id AND a.sequence=e.sequence
+        JOIN result_attempts t ON t.id=a.result_attempt_id
+        JOIN progressive_worker_hub_receipts h ON h.sim_job_id=a.sim_job_id AND h.result_attempt_id=a.result_attempt_id
+          AND h.point_content_signature=a.point_content_signature
+        WHERE e.sim_job_id=${report.executionId}::uuid AND e.sequence=${original.sequence}
+        ORDER BY a.point_content_signature COLLATE "C" FOR SHARE OF e,r,a,t,h SKIP LOCKED`);
+      if (
+        held.length !== rows.length ||
+        held.some(
+          (r) => !rows.some((p) => p.point === r.point && p.attempt === r.id),
+        )
+      )
+        return false;
+      const pins = [...evidence.values()].map((s) => s.pin);
+      const cold = pins.filter((p) => p.archiveId !== null);
+      if (cold.length) {
+        const locked =
+          await connection.execute(sql`SELECT a.id FROM result_attempts a
+          JOIN attempt_evidence_archives ar ON ar.id=a.evidence_archive_id AND ar.result_attempt_id=a.id
+          JOIN attempt_evidence_storage_events ev ON ev.id=a.evidence_storage_event_id AND ev.archive_id=ar.id AND ev.result_attempt_id=a.id
+          JOIN attempt_evidence_history_projections pr ON pr.result_attempt_id=a.id AND pr.archive_id=ar.id
+          WHERE a.id IN (${sql.join(
+            cold.map((p) => sql`${p.attemptId}::uuid`),
+            sql`,`,
+          )})
+          ORDER BY a.id FOR SHARE OF ar,ev,pr NOWAIT`);
+        if (locked.length !== cold.length) return false;
+      }
+      await assertAttemptSourcePins(connection, pins);
+      const current = rowPins(
+        await progressiveReportReuseRows(
+          connection,
+          report,
+          original.sequence,
+          true,
+          rows.map((r) => r.point),
+        ),
+      );
+      // Exact locked identities revalidate every earlier payload/projection
+      // comparison. This path performs SQL only, with no codec or object read.
+      return JSON.stringify(current) === JSON.stringify(rows);
+    },
+  };
+}
+
+export async function existingProgressiveReportAttempts(
+  db: DB,
+  report: ProgressiveRemoteReport,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  preparation?: HistoricalReuseContext,
+): Promise<string[] | null> {
+  const reuse = await reusableProgressiveReportAttempts(
+    db,
+    report,
+    envelope,
+    preparation,
+  );
+  return reuse?.complete ? [...reuse.bySignature.values()] : null;
+}
+
+export async function reusableProgressiveReportAttempts(
+  db: DB,
+  report: ProgressiveRemoteReport,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  preparation?: HistoricalReuseContext,
+): Promise<{ complete: boolean; bySignature: Map<string, string> } | null> {
+  if (
+    !report.result ||
+    !Number.isSafeInteger(report.sequence) ||
+    report.sequence < 1
+  )
+    return null;
+  const sources = progressiveReportedPointSources(report.result);
+  if (!sources.length || sources.length > 512) return null;
+  const rows = await progressiveReportReuseRows(
+    db,
+    report,
+    preparation?.sourceSequence,
+    false,
+    sources.map((s) => s.contentSignature),
+  );
   if (rows.length > 2048) return null;
+  if (preparation) {
+    const originalSignature = analysisContentHash(preparation.original);
+    if (
+      !rows.length ||
+      rows.some(
+        (r) =>
+          Number(r.source_sequence) !== preparation.sourceSequence ||
+          r.content_signature !== originalSignature,
+      )
+    )
+      return null;
+    preparation.rows = rowPins(rows);
+    const pins = await loadAttemptSourcePins(db, [
+      ...new Set(rows.map((r) => String(r.result_attempt_id))),
+    ]);
+    if (
+      [...pins.values()].reduce((n, p) => n + (p.sourceByteSize ?? 0), 0) >
+      256 * 1024 ** 2
+    )
+      return null;
+    preparation.evidence = await prepareAttemptSources(
+      db,
+      sweeperAttemptArchiveReader(),
+      [...pins.values()],
+      { signal: preparation.signal },
+    );
+    preparation.signal.throwIfAborted();
+  }
   const bySignature = new Map<string, string>();
-  const originals = new Map<string, ReturnType<typeof validateProgressiveRemoteReport>>();
+  const originals = new Map<
+    string,
+    ReturnType<typeof validateProgressiveRemoteReport>
+  >();
   for (const source of sources) {
     const candidates = rows.filter(
       (row) => row.point_content_signature === source.contentSignature,
     );
     if (!candidates.length) continue;
-    if (new Set(candidates.map((row) => row.result_attempt_id)).size !== 1) return null;
+    if (new Set(candidates.map((row) => row.result_attempt_id)).size !== 1)
+      return null;
     const candidate = candidates[0];
     const signature = String(candidate.content_signature);
     let previous = originals.get(signature);
     if (!previous) {
       previous = validateProgressiveRemoteReport(
-        await resolveStoredProgressiveReport(db, "worker", candidate, report.executionId), envelope,
+        preparation?.original ??
+          (await resolveStoredProgressiveReport(
+            db,
+            "worker",
+            candidate,
+            report.executionId,
+          )),
+        envelope,
       );
       if (previous.contentSignature !== signature) return null;
       originals.set(signature, previous);
@@ -168,14 +388,29 @@ export async function reusableProgressiveReportAttempts(
     )
       return null;
     if (!attempt.result_id) return null;
-    const hydrated = await readSweeperAttemptEvidence(db, { id: String(attempt.result_attempt_id),
-      resultId: String(attempt.result_id), simJobId: String(attempt.sim_job_id),
-      evidenceArchiveId: attempt.evidence_archive_id == null ? null : String(attempt.evidence_archive_id),
-      evidenceStorageEventId: attempt.evidence_storage_event_id == null ? null : String(attempt.evidence_storage_event_id),
-      evidencePayload: attempt.evidence_payload });
+    const hydrated = preparation
+      ? {
+          evidencePayload: preparation.evidence!.get(
+            String(attempt.result_attempt_id),
+          )?.payload,
+        }
+      : await readSweeperAttemptEvidence(db, {
+          id: String(attempt.result_attempt_id),
+          resultId: String(attempt.result_id),
+          simJobId: String(attempt.sim_job_id),
+          evidenceArchiveId:
+            attempt.evidence_archive_id == null
+              ? null
+              : String(attempt.evidence_archive_id),
+          evidenceStorageEventId:
+            attempt.evidence_storage_event_id == null
+              ? null
+              : String(attempt.evidence_storage_event_id),
+          evidencePayload: attempt.evidence_payload,
+        });
     if (
       analysisContentHash(hydrated.evidencePayload) !==
-        analysisContentHash(projection.evidencePayload)
+      analysisContentHash(projection.evidencePayload)
     )
       return null;
     for (const field of fields) {
@@ -189,7 +424,10 @@ export async function reusableProgressiveReportAttempts(
       )
         return null;
     }
-    bySignature.set(source.contentSignature, String(candidate.result_attempt_id));
+    bySignature.set(
+      source.contentSignature,
+      String(candidate.result_attempt_id),
+    );
   }
   if (new Set(bySignature.values()).size !== bySignature.size) return null;
   return { complete: bySignature.size === sources.length, bySignature };
