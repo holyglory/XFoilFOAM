@@ -511,3 +511,125 @@ export async function verifyRegisteredShortWork(
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = oldRole;
   }
 }
+
+/** Ordinary registered admission, with no short-work window or pinned work. */
+export async function verifyRegisteredPreciseCompletion(db: DB, fixture: {
+  campaignId: string; generationId: string;
+  near: Record<string, unknown>; ordinary: Record<string, unknown>;
+  sources: Array<{ composed: { jobId: string }; execution: { snapshot: SimulationSetupSnapshot } }>;
+  remaining: () => Promise<Array<Record<string, unknown>>>;
+}) {
+  const solverId = randomUUID();
+  const remaining = await fixture.remaining();
+  const source = fixture.sources[1]!;
+  const oldRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+  process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+  try {
+    await rollback(db, async connection => {
+      const [pool] = await connection.execute(sql`SELECT id,routing_key FROM solver_execution_pools
+        WHERE solver_implementation_id=(SELECT solver_implementation_id FROM simulation_preset_revisions
+          WHERE id=(SELECT revision_id FROM progressive_generation_targets WHERE generation_id=${fixture.generationId}::uuid LIMIT 1))
+        ORDER BY id LIMIT 1`);
+      const capability = { version: 1, meshRecoveryVersion: 1, solverBudgetVersion: 2, uransRecoveryVersion: 14,
+        localTimeStepVersion: 1, executionPools: [String(pool!.routing_key)], engine: engineIdentityForSetup(source.execution.snapshot) };
+      const metadata = (value: object = capability) => ({ progressiveExecution: value, progressiveExecutionObservedAt: new Date().toISOString() });
+      await connection.execute(sql`UPDATE solver_execution_pools SET enabled=true WHERE id=${pool!.id}::uuid`);
+      await connection.execute(sql`UPDATE sweeper_state SET enabled=true,admission_fence_active=false,disk_admission_blocked=false WHERE id=1`);
+      await connection.execute(sql`UPDATE sync_api_settings SET enabled=true,remote_solver_enabled=false WHERE id=1`);
+      await connection.execute(sql`INSERT INTO sync_api_permissions(data_type,can_fetch) VALUES('sweeps',true)
+        ON CONFLICT(data_type) DO UPDATE SET can_fetch=true`);
+      await connection.execute(sql`INSERT INTO registered_remote_solvers
+        (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash,credential_version,last_heartbeat_at,metadata)
+        VALUES(${solverId}::uuid,${solverId},'completion journey worker',96,96,96,${"c".repeat(64)},1,clock_timestamp(),${JSON.stringify(metadata())}::jsonb)`);
+      const cursor = (c: DB) => c.execute(sql`SELECT precise_completion_cursor FROM progressive_cfd_claim_turns WHERE campaign_id=${fixture.campaignId}::uuid`);
+      const counters = async (c: DB) => ({
+        cursor: await cursor(c),
+        rows: await c.execute(sql`SELECT
+          (SELECT count(*)::int FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+            JOIN progressive_work work ON work.id=unit.work_id WHERE work.generation_id=${fixture.generationId}::uuid) AS attempts,
+          (SELECT count(*)::int FROM sim_jobs WHERE campaign_id=${fixture.campaignId}::uuid) AS jobs,
+          (SELECT count(*)::int FROM progressive_remote_dispatches WHERE solver_id=${solverId}::uuid) AS dispatches,
+          (SELECT count(*)::int FROM sync_sweep_promises WHERE registered_solver_id=${solverId}::uuid) AS promises`),
+      });
+      const refusals: Array<[string, (c: DB) => Promise<unknown>]> = [
+        ["paused", c => c.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`)],
+        ["fence", c => c.execute(sql`UPDATE sweeper_state SET admission_fence_active=true WHERE id=1`)],
+        ["disk", c => c.execute(sql`UPDATE sweeper_state SET disk_admission_blocked=true WHERE id=1`)],
+        ["permission", c => c.execute(sql`UPDATE sync_api_permissions SET can_fetch=false WHERE data_type='sweeps'`)],
+        ["revoked", c => c.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${solverId}::uuid`)],
+        ["unauthenticated", c => c.execute(sql`UPDATE registered_remote_solvers SET auth_token_hash=NULL WHERE id=${solverId}::uuid`)],
+        ["heartbeat", c => c.execute(sql`UPDATE registered_remote_solvers SET last_heartbeat_at=clock_timestamp()-interval '3 minutes' WHERE id=${solverId}::uuid`)],
+        ["missing capability", c => c.execute(sql`UPDATE registered_remote_solvers SET metadata='{}'::jsonb WHERE id=${solverId}::uuid`)],
+        ["stale capability", c => c.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,'{progressiveExecutionObservedAt}',
+          to_jsonb((clock_timestamp()-interval '2 minutes')::text)) WHERE id=${solverId}::uuid`)],
+        ["budget contract", c => c.execute(sql`UPDATE registered_remote_solvers SET metadata=${JSON.stringify(metadata({ ...capability, solverBudgetVersion: 1 }))}::jsonb WHERE id=${solverId}::uuid`)],
+        ["CPU capacity", c => c.execute(sql`UPDATE registered_remote_solvers SET cpu_capacity=0,cpu_budget=0 WHERE id=${solverId}::uuid`)],
+        ["promise capacity", c => c.execute(sql`UPDATE registered_remote_solvers SET max_active_polar_promises=0 WHERE id=${solverId}::uuid`)],
+        // These refusals happen after the preferred batch was actually claimed
+        // and composed, and must roll back its cursor, attempts and result cells.
+        ["engine", c => c.execute(sql`UPDATE registered_remote_solvers SET metadata=${JSON.stringify(metadata({ ...capability,
+          engine: { ...capability.engine, version: "incompatible-fixture-engine" } }))}::jsonb WHERE id=${solverId}::uuid`)],
+        ["pool", c => c.execute(sql`UPDATE registered_remote_solvers SET metadata=${JSON.stringify(metadata({ ...capability, executionPools: ["incompatible-fixture-pool"] }))}::jsonb WHERE id=${solverId}::uuid`)],
+      ];
+      for (const [label, change] of refusals) await rollback(connection, async c => {
+        await change(c);
+        const before = await counters(c);
+        expect((await prepareProgressiveRemoteDispatch(c, solverId)).kind, label).toBe("waiting");
+        expect(await counters(c), label).toEqual(before);
+      });
+      await rollback(connection, async c => {
+        await c.execute(sql`CREATE FUNCTION pg_temp.refuse_completion_bind() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'isolated completion bind refusal'; END $$`);
+        await c.execute(sql`CREATE TRIGGER refuse_completion_bind AFTER INSERT ON progressive_remote_dispatches
+          FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse_completion_bind()`);
+        const before = await counters(c);
+        await expect(prepareProgressiveRemoteDispatch(c, solverId)).rejects.toThrow("isolated completion bind refusal");
+        expect(await counters(c)).toEqual(before);
+      });
+      // The exact source is local. A registered solver must not claim its
+      // checkpoint or treat that grid as an ordinary closing opportunity.
+      await rollback(connection, async c => {
+        await c.execute(sql`INSERT INTO progressive_cfd_budget_extensions
+          (unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,source_engine_job_id,
+           source_engine_case_slug,extension_seconds,policy_version)
+          SELECT attempt.unit_id,attempt.token,receipt.result_attempt_id,receipt.evidence_signature,raw.engine_job_id,
+            raw.engine_case_slug,43200,'progressive-precise-budget-extension-v1'
+          FROM progressive_cfd_attempts attempt JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=attempt.token
+          JOIN result_attempts raw ON raw.id=receipt.result_attempt_id
+          WHERE attempt.sim_job_id=${source.composed.jobId}::uuid AND attempt.unit_id=${remaining[0]!.id}::uuid`);
+        const beforeCheckpoint = await cursor(c);
+        await rollback(c, async local => {
+          const checkpoint = await claimProgressiveCfdBatch(local, { owner: "completion-local-checkpoint-guard",
+            leaseSeconds: 120, solverBudgetVersion: 2, localTimeStepVersion: 1 });
+          expect(checkpoint).toHaveLength(1);
+          expect(checkpoint[0]).toMatchObject({ id: remaining[0]!.id, budgetExtension: { extensionSeconds: 43200 } });
+          expect(await cursor(local)).toEqual(beforeCheckpoint);
+        });
+        const ordinary = await prepareProgressiveRemoteDispatch(c, solverId);
+        expect(ordinary.kind).toBe("prepared");
+        if (ordinary.kind === "prepared") expect(ordinary.envelope.scope.targetId).not.toBe(fixture.near.target_id);
+        expect(await c.execute(sql`SELECT state,claim_attempt_token FROM progressive_cfd_budget_extensions WHERE unit_id=${remaining[0]!.id}::uuid`))
+          .toEqual([{ state: "pending", claim_attempt_token: null }]);
+      });
+      const prepared = await prepareProgressiveRemoteDispatch(connection, solverId);
+      if (prepared.kind !== "prepared") throw new Error(prepared.reason);
+      expect(prepared.envelope.scope.targetId).toBe(fixture.near.target_id);
+      expect(prepared.envelope.scope.units.map(unit => unit.unitId)).toEqual(remaining.map(row => row.id));
+      expect(prepared.envelope.request.aoa?.angles).toEqual([12, 13]);
+      expect(prepared.envelope.request.solver).toMatchObject({ warm_start: true, force_transient: true, urans_fidelity: "full" });
+      expect(prepared.envelope.request.resources).toMatchObject({ case_concurrency: 1,
+        case_solver_allocations: remaining.map(row => expect.objectContaining({ aoa_deg: Number(row.aoa_deg), limit_seconds: Number(row.remaining) })) });
+      expect(await counters(connection)).toMatchObject({ rows: [expect.objectContaining({ dispatches: 1, promises: 1 })] });
+      const next = await prepareProgressiveRemoteDispatch(connection, solverId);
+      if (next.kind !== "prepared") throw new Error(next.reason);
+      expect(next.envelope.scope.targetId).not.toBe(fixture.near.target_id);
+      expect((await cursor(connection))[0]!.precise_completion_cursor).toMatchObject({ lastCompletion: false });
+      expect(await connection.execute(sql`SELECT unit.id FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+        JOIN polar_analysis_targets target ON target.id=work.target_id WHERE work.generation_id=${fixture.generationId}::uuid
+        AND target.mach>=1 AND unit.attempts>0`)).toEqual([]);
+    });
+  } finally {
+    if (oldRole === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+    else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = oldRole;
+  }
+}

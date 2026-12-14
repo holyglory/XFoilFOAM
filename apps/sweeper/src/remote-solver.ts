@@ -7632,10 +7632,30 @@ function remoteAdmissionHoldMessage(
   }
 }
 
+const pendingRemoteAdmissions = new WeakMap<DB, Promise<boolean>>();
+
 /** Attempt only the NEW-engine-work part of remote solving. Reconciliation is
  * deliberately absent: callers run it once, early, then call this boundary
  * only after the local FAST lane and capability gate have been evaluated. */
 export async function admitRemoteSolverTick(
+  db: DB,
+  engine: EngineClient,
+  decision: RemoteEngineAdmissionDecision,
+): Promise<boolean> {
+  if (decision.kind === "hold")
+    return admitRemoteSolverTickRun(db, engine, decision);
+  const pending = pendingRemoteAdmissions.get(db);
+  if (pending) return pending;
+  const run = admitRemoteSolverTickRun(db, engine, decision);
+  pendingRemoteAdmissions.set(db, run);
+  try {
+    return await run;
+  } finally {
+    pendingRemoteAdmissions.delete(db);
+  }
+}
+
+async function admitRemoteSolverTickRun(
   db: DB,
   engine: EngineClient,
   decision: RemoteEngineAdmissionDecision,
@@ -7696,7 +7716,9 @@ export async function admitRemoteSolverTick(
       attempt < MAX_ASSIGNMENT_INSPECTIONS_PER_TICK;
       attempt++
     ) {
-      if ((await remoteReservedCpuSlots(db, settings)) >= remoteCap) break;
+      let availableSlots =
+        remoteCap - (await remoteReservedCpuSlots(db, settings));
+      if (availableSlots <= 0) break;
       if (submittedCount >= maxAdmissionsPerTick) break;
       if (engineBackoffActive()) {
         await setStatus(
@@ -7726,9 +7748,10 @@ export async function admitRemoteSolverTick(
         MAX_PROGRESSIVE_START_CONCURRENCY,
         maxAdmissionsPerTick - submittedCount,
         MAX_ASSIGNMENT_INSPECTIONS_PER_TICK - attempt,
+        availableSlots,
       );
       const assigned = await db.execute(sql`
-        SELECT job.id FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
+        SELECT job.id, job.admission_cpu_slots FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
         WHERE job.status = 'pending' AND job.engine_state IS NULL AND job.engine_job_id IS NULL
           AND job.request_payload->>'remoteSolver' = 'true' AND job.request_payload ? 'remoteProgressiveExecution'
           AND promise.registered_solver_id = ${settings.remoteSolverRegisteredId}::uuid
@@ -7748,7 +7771,21 @@ export async function admitRemoteSolverTick(
       if (assigned.length) {
         assignedCount += assigned.length;
         for (const job of assigned) attemptedAssignments.add(String(job.id));
-        await runWithConcurrency(assigned, concurrency, async (job) => {
+        // Shape the whole parallel batch before any authorization request.
+        // Oversized/invalid rows consume only this bounded inspection; later
+        // affordable siblings can still fill the exact remaining headroom.
+        const affordable = assigned.filter((job) => {
+          const slots = Number(job.admission_cpu_slots);
+          if (
+            !Number.isSafeInteger(slots) ||
+            slots < 1 ||
+            slots > availableSlots
+          )
+            return false;
+          availableSlots -= slots;
+          return true;
+        });
+        await runWithConcurrency(affordable, concurrency, async (job) => {
           const jobId = String(job.id);
           try {
             const submitted = await submitProgressiveRemoteJob(

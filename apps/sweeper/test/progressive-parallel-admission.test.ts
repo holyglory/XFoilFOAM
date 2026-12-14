@@ -40,7 +40,12 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-function fixture(reserved = 0, cpuBudget = 4, jobCount = 4) {
+function fixture(
+  reserved = 0,
+  cpuBudget = 4,
+  jobCount = 4,
+  weights?: readonly number[],
+) {
   const settings = {
     id: 1,
     remoteSolverEnabled: true,
@@ -49,8 +54,16 @@ function fixture(reserved = 0, cpuBudget = 4, jobCount = 4) {
     remoteSolverAuthToken: "fixture",
     remoteSolverCpuBudget: cpuBudget,
   };
-  const jobs = Array.from({ length: jobCount }, () => ({ id: randomUUID() }));
+  const jobs = Array.from({ length: weights?.length ?? jobCount }, (_, index) => ({
+    id: randomUUID(),
+    admission_cpu_slots: weights?.[index] ?? 1,
+  }));
   const expectedIds = jobs.map((job) => job.id);
+  const slotsById = new Map(jobs.map((job) => [job.id, job.admission_cpu_slots]));
+  const reservedSlots = () => reserved + hooks.submit.mock.calls.reduce(
+    (sum, call) => sum + slotsById.get(call[2])!,
+    0,
+  );
   const updates: Record<string, unknown>[] = [];
   const assignmentLimits: number[] = [];
   const reservedSnapshots: number[] = [];
@@ -70,17 +83,17 @@ function fixture(reserved = 0, cpuBudget = 4, jobCount = 4) {
         statement as Parameters<PgDialect["sqlToQuery"]>[0],
       );
       if (query.sql.includes("SUM(GREATEST(job.admission_cpu_slots")) {
-        const slots = Math.max(reserved, hooks.submit.mock.calls.length);
+        const slots = reservedSlots();
         reservedSnapshots.push(slots);
         return [{ slots }];
       }
-      if (query.sql.includes("SELECT job.id FROM sim_jobs job")) {
+      if (query.sql.includes("SELECT job.id, job.admission_cpu_slots FROM sim_jobs job")) {
         const limit = Number(query.params.at(-1));
         expect(limit).toBeGreaterThan(0);
         expect(limit).toBeLessThanOrEqual(4);
         assignmentLimits.push(limit);
         expect(limit).toBeLessThanOrEqual(
-          cpuBudget - Math.max(reserved, hooks.submit.mock.calls.length),
+          cpuBudget - reservedSlots(),
         );
         return jobs.splice(0, limit);
       }
@@ -182,6 +195,82 @@ it("does not exceed remote capacity while filling assignment batches", async () 
     scope.expectedIds.slice(0, 8),
   );
   expect(Math.max(...scope.reservedSnapshots)).toBeLessThanOrEqual(8);
+});
+
+it("shapes parallel one-slot and four-slot starts to exact headroom at the 96-slot cap", async () => {
+  const scope = fixture(91, 96, 0, [4, 4, 1, 1]);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  hooks.submit.mockImplementation(async () => {
+    await gate;
+    return { kind: "submitted" };
+  });
+  const running = admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1,
+  });
+  try {
+    await vi.waitFor(() => expect(hooks.submit).toHaveBeenCalledTimes(2));
+    expect(hooks.submit.mock.calls.map((call) => call[2])).toEqual([
+      scope.expectedIds[0], scope.expectedIds[2],
+    ]);
+  } finally {
+    release();
+    await running;
+  }
+  expect(scope.assignmentLimits).toEqual([4]);
+  expect(scope.reservedSnapshots).toEqual([91, 96]);
+});
+
+it("passes unaffordable assignment prefixes without authorizing or resizing them", async () => {
+  const scope = fixture(93, 96, 0, [4, 4, 4, 1, 1, 1]);
+  hooks.submit.mockResolvedValue({ kind: "submitted" });
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1,
+  })).toBe(true);
+  expect(hooks.submit.mock.calls.map((call) => call[2])).toEqual(
+    scope.expectedIds.slice(3),
+  );
+  expect(scope.assignmentLimits).toEqual([3, 3]);
+  expect(scope.reservedSnapshots).toEqual([93, 93, 96]);
+  expect(scope.updates.some((update) => "admissionCpuSlots" in update || "requestPayload" in update)).toBe(false);
+});
+
+it("withholds authorization for invalid slot weights while affordable siblings progress", async () => {
+  const scope = fixture(95, 96, 0, [0, -1, 1.5, NaN, 1]);
+  hooks.submit.mockResolvedValue({ kind: "submitted" });
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1,
+  })).toBe(true);
+  expect(hooks.submit.mock.calls.map((call) => call[2])).toEqual(scope.expectedIds.slice(4));
+  expect(scope.reservedSnapshots).toEqual([95, 95, 95, 95, 95, 96]);
+});
+
+it("shares overlapping intake passes while their exact weighted starts await authorization", async () => {
+  const scope = fixture(91, 96, 0, [4, 1, 4, 1]);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  hooks.submit.mockImplementation(async () => {
+    await gate;
+    return { kind: "submitted" };
+  });
+  const decision = { kind: "allow" as const, meshRecoveryVersion: 1 };
+  const first = admitRemoteSolverTick(scope.db, scope.engine, decision);
+  const second = admitRemoteSolverTick(scope.db, scope.engine, decision);
+  try {
+    await vi.waitFor(() => expect(hooks.submit).toHaveBeenCalledTimes(2));
+    expect(hooks.submit.mock.calls.map((call) => call[2])).toEqual(scope.expectedIds.slice(0, 2));
+    expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+      kind: "hold", reason: "safety_stop",
+    })).toBe(false);
+    expect(hooks.submit).toHaveBeenCalledTimes(2);
+  } finally {
+    release();
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+  }
+  expect(scope.assignmentLimits).toEqual([4]);
+  expect(scope.reservedSnapshots).toEqual([91, 96]);
+  // The completed owner must not suppress a later refill opportunity.
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, decision)).toBe(false);
 });
 
 it("queues rejected starts without waiting for a blocked stop endpoint or claiming stop proof", async () => {

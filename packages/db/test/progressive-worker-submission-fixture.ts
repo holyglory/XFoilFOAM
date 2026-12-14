@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { performance } from "node:perf_hooks";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { expect, vi } from "vitest";
+import { EngineError } from "../../engine-client/src";
 import type {
   EngineClient,
   EngineExecutionStopProof,
@@ -18,6 +21,171 @@ import {
 import { submitProgressiveRemoteJob } from "../../../apps/sweeper/src/progressive-remote-submission";
 import { PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS } from "../src/progressive-remote-start";
 import { admitRemoteSolverTick, reconcileRemoteSolverTick } from "../../../apps/sweeper/src/remote-solver";
+import { reconcileProgressiveRemoteWorker } from "../../../apps/sweeper/src/progressive-remote-reconciliation";
+
+async function verifyReadinessDeadlines(
+  db: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  authorization: typeof fetch,
+  stopProof: (executionId: string) => EngineExecutionStopProof,
+  remoteCpuBudget: number,
+) {
+  const executionId = envelope.scope.executionId;
+  const dialect = new PgDialect();
+  const grantMs = 34_435;
+  const caseBudgets = sql`
+    SELECT id, state, attempts, active_seconds, active_budget_seconds
+    FROM progressive_cfd_units WHERE id IN (${sql.join(
+      envelope.scope.units.map((unit) => sql`${unit.unitId}::uuid`), sql`, `,
+    )}) ORDER BY id
+  `;
+  const originalBudgets = await db.execute(caseBudgets);
+  for (const { readiness, elapsed } of [
+    { readiness: 2, elapsed: grantMs + 1 },
+    { readiness: 3, elapsed: grantMs },
+    { readiness: 3, elapsed: grantMs - 1 },
+  ]) {
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const rollback = new Error(`Restore readiness ${readiness} at ${elapsed}ms`);
+    try {
+      await expect(db.transaction(async (transaction) => {
+        const connection = transaction as unknown as DB;
+        let reads = 0;
+        let reached!: () => void;
+        let release!: () => void;
+        const blocked = new Promise<void>((resolve) => { reached = resolve; });
+        const barrier = new Promise<void>((resolve) => { release = resolve; });
+        const delayReadiness = (database: DB): DB => new Proxy(database, {
+          get(target, key) {
+            if (key === "transaction")
+              return (run: (tx: DB) => Promise<unknown>) => target.transaction(
+                (tx) => run(delayReadiness(tx as unknown as DB)),
+              );
+            if (key === "execute") return async (query: SQL) => {
+              const rows = await target.execute(query);
+              if (
+                dialect.sqlToQuery(query).sql.includes("SELECT job.request_payload FROM sim_jobs job") &&
+                ++reads === readiness
+              ) {
+                reached();
+                await barrier;
+              }
+              return rows;
+            };
+            return Reflect.get(target, key);
+          },
+        });
+        const delayed = delayReadiness(connection);
+        const shortAuthorization = vi.fn<typeof fetch>(async (url, options) => {
+          const response = await authorization(url, options);
+          const body = await response.json();
+          body.decision.expiresAt = new Date(
+            Date.parse(body.decision.authorizedAt) + grantMs,
+          ).toISOString();
+          return Response.json(body);
+        });
+        const submitPolar = vi.fn(async () => ({
+          job_id: executionId,
+          state: "pending" as const,
+          total_cases: envelope.scope.units.length,
+          completed_cases: 0,
+          engine: {
+            ...envelope.request.expected_engine!,
+            build_id: "isolated-readiness-deadline",
+            application_source_sha256: analysisContentHash({ fixture: executionId }),
+          },
+        }));
+        const submissionEngine = { submitPolar } as unknown as EngineClient;
+        const submit = () => submitProgressiveRemoteJob(
+          delayed, submissionEngine, executionId, shortAuthorization,
+        );
+        const pending = submit();
+        try {
+          await Promise.race([
+            blocked,
+            pending.then(() => { throw new Error("Submission did not reach the readiness barrier"); }),
+          ]);
+          expect(submitPolar).not.toHaveBeenCalled();
+          now = elapsed;
+          release();
+          const outcome = await pending;
+          const expired = elapsed >= grantMs;
+          expect(outcome.kind).toBe(
+            expired ? (readiness === 2 ? "observe" : "stop_required") : "submitted",
+          );
+          expect(submitPolar).toHaveBeenCalledTimes(expired ? 0 : 1);
+          const intents = await connection.execute(sql`
+            SELECT assignment_signature, "authorization" FROM progressive_worker_submission_intents
+            WHERE sim_job_id = ${executionId}::uuid
+          `);
+          expect(intents).toHaveLength(readiness === 2 ? 0 : 1);
+          if (readiness === 3) {
+            expect(intents[0].assignment_signature).toBe(envelope.contentSignature);
+            const grant = intents[0].authorization as {
+              authorizedAt: string; expiresAt: string;
+            };
+            expect(Date.parse(grant.expiresAt) - Date.parse(grant.authorizedAt)).toBe(grantMs);
+            expect(await solverQueuePressure(connection, { jobIds: [executionId] })).toBe(remoteCpuBudget);
+            // Restart/replay observes the committed intent, even after expiry.
+            expect(await submit()).toMatchObject({ kind: "observe" });
+            expect(shortAuthorization).toHaveBeenCalledTimes(1);
+          }
+          if (expired && readiness === 3) {
+            // This is the admission caller's existing cancellation transition.
+            // It must bypass the submission grace period, but cannot free CPU.
+            await connection.execute(sql`UPDATE sim_jobs SET status = 'cancelled', engine_state = 'cancel_pending' WHERE id = ${executionId}::uuid`);
+            expect(await solverQueuePressure(connection, { jobIds: [executionId] })).toBe(remoteCpuBudget);
+            const proof = {
+              ...stopProof(executionId),
+              ownership_basis: "never_started_cancellation_fence" as const,
+              fence: "cancel_marker" as const,
+            };
+            const cancellation = {
+              getExecutionStopProof: vi.fn(async () => proof).mockRejectedValueOnce(
+                new EngineError("not registered", 404),
+              ),
+              cancelJob: vi.fn(async () => ({ job_id: executionId, cancelled: true })),
+              getJob: vi.fn(async () => ({
+                job_id: executionId, state: "cancelled" as const,
+                total_cases: 0, completed_cases: 0,
+              })),
+              getResult: vi.fn(async () => { throw new Error("A no-call cancellation has no result"); }),
+            };
+            const noContinuation = vi.fn<typeof fetch>(async () => {
+              throw new Error("No new authorization or continuation is needed to stop");
+            });
+            expect(await reconcileProgressiveRemoteWorker(
+              connection, cancellation as unknown as EngineClient,
+              { jobIds: [executionId], fetcher: noContinuation },
+            )).toMatchObject({ inspected: 1, stopped: 1, errors: [] });
+            expect(cancellation.cancelJob).toHaveBeenCalledWith(executionId, expect.objectContaining({
+              expectedEngine: envelope.request.expected_engine,
+              expectedExecutionPool: envelope.request.expected_execution_pool,
+            }));
+            expect(noContinuation).not.toHaveBeenCalled();
+            expect(cancellation.getResult).not.toHaveBeenCalled();
+            expect(await solverQueuePressure(connection, { jobIds: [executionId] })).toBe(0);
+          }
+          const [unchanged] = await connection.execute(sql`
+            SELECT request_payload, admission_cpu_slots FROM sim_jobs WHERE id = ${executionId}::uuid
+          `);
+          const payload = unchanged.request_payload as Record<string, unknown>;
+          expect(payload.engineRequest).toEqual(envelope.request);
+          expect(payload.remoteProgressiveExecution).toEqual(envelope);
+          expect(unchanged.admission_cpu_slots).toBe(remoteCpuBudget);
+          expect(await connection.execute(caseBudgets)).toEqual(originalBudgets);
+        } finally {
+          release();
+          await pending.catch(() => {});
+        }
+        throw rollback;
+      })).rejects.toBe(rollback);
+    } finally {
+      clock.mockRestore();
+    }
+  }
+}
 
 export async function verifyProgressiveWorkerSubmission(
   db: DB,
@@ -36,6 +204,10 @@ export async function verifyProgressiveWorkerSubmission(
     sql`SELECT id, status FROM sync_sweep_promise_points WHERE promise_id = ${sourcePromiseId}::uuid`,
   );
   const engineSubmit = vi.fn(async (request: PolarRequest) => {
+    const [intent] = await db.execute(sql`
+      SELECT assignment_signature FROM progressive_worker_submission_intents WHERE sim_job_id = ${executionId}::uuid
+    `);
+    expect(intent?.assignment_signature).toBe(envelope.contentSignature);
     if (mode === "timeout")
       throw new Error("isolated ambiguous engine timeout");
     return {
@@ -53,7 +225,7 @@ export async function verifyProgressiveWorkerSubmission(
     };
   });
   const engine = { submitPolar: engineSubmit } as unknown as EngineClient;
-  const authorization: typeof fetch = async (url, options) => {
+  const authorization = vi.fn<typeof fetch>(async (url, options) => {
     expect(String(url)).toContain(
       `/progressive-executions/${executionId}/start`,
     );
@@ -73,7 +245,7 @@ export async function verifyProgressiveWorkerSubmission(
         ).toISOString(),
       },
     });
-  };
+  });
   try {
     const queued = await db.execute(
       sql`SELECT id FROM sim_jobs WHERE id=${executionId}::uuid AND ${queuedDiskJobScope()}`,
@@ -95,6 +267,7 @@ export async function verifyProgressiveWorkerSubmission(
       await submitProgressiveRemoteJob(db, engine, executionId, authorization),
     ).toMatchObject({ kind: "waiting" });
     expect(engineSubmit).not.toHaveBeenCalled();
+    expect(authorization).not.toHaveBeenCalled();
     const [unreserved] = await db.execute(
       sql`SELECT count(*)::integer AS count FROM progressive_worker_submission_intents WHERE sim_job_id = ${executionId}::uuid`,
     );
@@ -102,6 +275,25 @@ export async function verifyProgressiveWorkerSubmission(
     await db.execute(
       sql`UPDATE sync_api_settings SET remote_solver_cpu_budget = ${remoteCpuBudget} WHERE id = 1`,
     );
+    // The old promise's point holds were cleared above. That cannot revive a
+    // replacement whose own lease has already expired or spend its attempts.
+    const expiredReplacement = new Error("Restore expired replacement lease");
+    await expect(db.transaction(async (transaction) => {
+      const connection = transaction as unknown as DB;
+      const budgets = sql`
+        SELECT id, state, attempts, active_seconds, active_budget_seconds
+        FROM progressive_cfd_units WHERE id IN (${sql.join(
+          envelope.scope.units.map((unit) => sql`${unit.unitId}::uuid`), sql`, `,
+        )}) ORDER BY id
+      `;
+      const before = await connection.execute(budgets);
+      await connection.execute(sql`UPDATE sync_sweep_promises SET "expiresAt" = clock_timestamp() - interval '1 second' WHERE id = ${envelope.promiseId}::uuid`);
+      expect(await submitProgressiveRemoteJob(connection, engine, executionId, authorization)).toMatchObject({ kind: "waiting" });
+      expect(authorization).not.toHaveBeenCalled();
+      expect(engineSubmit).not.toHaveBeenCalled();
+      expect(await connection.execute(budgets)).toEqual(before);
+      throw expiredReplacement;
+    })).rejects.toBe(expiredReplacement);
     const expiredAuthorization: typeof fetch = async (url, options) => {
       const response = await authorization(url, options);
       const body = await response.json();
@@ -142,6 +334,7 @@ export async function verifyProgressiveWorkerSubmission(
       sql`SELECT count(*)::integer AS count FROM progressive_worker_submission_intents WHERE sim_job_id = ${executionId}::uuid`,
     );
     expect(stillUnreserved.count).toBe(0);
+    await verifyReadinessDeadlines(db, envelope, authorization, stopProof, remoteCpuBudget);
     if (mode === "success") {
       const previousToken = process.env.ENGINE_CONTROL_PLANE_TOKEN;
       const busyPromise = randomUUID();

@@ -106,11 +106,33 @@ export async function submitProgressiveRemoteJob(
       reason:
         "The durable submission intent requires exact engine reconciliation",
     };
-  if (!(await localSubmissionReady(db, envelope)))
+  // Wait for the existing serialized capacity/safety check before spending
+  // any of the hub's fixed start window. The signed request cannot be fitted.
+  const ready = await withGlobalAdmissionPermit(
+    db,
+    executionId,
+    "remote",
+    envelope.request,
+    (connection) => localSubmissionReady(connection, envelope),
+  );
+  if (ready.kind === "operation_error") throw ready.error;
+  if (ready.kind !== "accepted")
+    return { kind: "waiting", reason: ready.error };
+  if (!ready.value) {
+    const [intent] = await db.execute(sql`
+      SELECT sim_job_id FROM progressive_worker_submission_intents
+      WHERE sim_job_id = ${executionId}::uuid AND assignment_signature = ${envelope.contentSignature}
+    `);
+    if (intent)
+      return {
+        kind: "observe",
+        reason: "Another caller committed the exact submission intent",
+      };
     return {
       kind: "waiting",
       reason: "The local worker or promise does not admit this exact execution",
     };
+  }
   const requestedAt = performance.now();
   const response = await fetchProgressiveRemote(
     fetcher,
@@ -192,7 +214,8 @@ export async function submitProgressiveRemoteJob(
       );
       if (
         performance.now() >= deadline ||
-        !(await localSubmissionReady(connection, envelope))
+        !(await localSubmissionReady(connection, envelope)) ||
+        performance.now() >= deadline
       )
         return false;
       const [intent] = await connection.execute(sql`
@@ -213,6 +236,7 @@ export async function submitProgressiveRemoteJob(
       kind: "observe",
       reason: "Submission reservation did not commit for this caller",
     };
+  let engineCalled = false;
   const submitted = await withGlobalAdmissionPermit(
     db,
     executionId,
@@ -221,11 +245,13 @@ export async function submitProgressiveRemoteJob(
     async (connection) => {
       if (
         performance.now() >= deadline ||
-        !(await localSubmissionReady(connection, envelope, token))
+        !(await localSubmissionReady(connection, envelope, token)) ||
+        performance.now() >= deadline
       )
         throw new Error(
           "The exact worker submission was withdrawn before the engine call",
         );
+      engineCalled = true;
       return engine.submitPolar(envelope.request);
     },
   );
@@ -239,6 +265,10 @@ export async function submitProgressiveRemoteJob(
     await db.execute(
       sql`UPDATE sim_jobs SET error = ${message} WHERE id = ${executionId}::uuid`,
     );
+    // Only this caller owns the committed intent token. No other caller can
+    // submit it, so a failure before invocation can enter normal cancellation
+    // immediately. The evidence controller still owns proof and CPU release.
+    if (!engineCalled) return { kind: "stop_required", reason: message };
     return {
       kind: "observe",
       reason:
