@@ -1680,6 +1680,44 @@ def run_history_recovery(fixture, monkeypatch, *, opt_in=True):
     return json.loads((run_dir / "operator.json").read_text())
 
 
+@pytest.mark.parametrize("fault", [None, "before-start", "after-exit", "changed-peer", "unchanged-peer"])
+def test_recover_after_inventory_failed_before_first_receipt(failed_history_pair, monkeypatch, fault):
+    state, live, _, _, run_dir, actions, _ = failed_history_pair
+    owners = state["checkpointedOwners"]
+    for owner in owners.values():
+        del owner["advancedReceipt"]
+    watcher, backup = ops.HISTORY_PAIR
+    peer = next(name for name in owners if name not in ops.HISTORY_PAIR)
+    mtime = Path(owners[watcher]["receipt"]).stat().st_mtime_ns
+    # The fixture clock reads 10,000s. Both terminated services were alive at
+    # 8,500s. The other three services are still on their original invocation.
+    elapsed = {"before-start": 10_000, "after-exit": 500}.get(fault, 1_500)
+    monkeypatch.setattr(ops.time, "time_ns", lambda: mtime + elapsed * 1_000_000_000)
+    if fault == "changed-peer":
+        live[peer]["InvocationID"] = "unrelated"
+    if fault == "unchanged-peer":
+        owners[peer]["stoppedReceipt"] = ops.file_witness(owners[peer]["receipt"])
+    if fault:
+        with pytest.raises(RuntimeError, match="Unproven delayed checkpoint receipt"):
+            run_history_recovery(failed_history_pair, monkeypatch)
+        assert not actions
+        assert "failedHistoryPairRecoveries" not in json.loads((run_dir / "operator.json").read_text())
+        return
+    original = json.loads(json.dumps(owners))
+    saved = run_history_recovery(failed_history_pair, monkeypatch)
+    assert actions == [("start", backup)]
+    prior = saved["failedHistoryPairRecoveries"][0]["priorOwners"]
+    assert set(saved["delayedHistoryReceipts"]) == set(original)
+    for name, old in original.items():
+        delayed = saved["delayedHistoryReceipts"][name]
+        assert delayed["invocation"] == old["restoredInvocation"]
+        assert prior[name] == dict(old, advancedReceipt=delayed["receipt"])
+        assert ops.fresh_history_receipt(delayed["receipt"], old["stoppedReceipt"])
+    state.update(saved)
+    assert run_history_recovery(failed_history_pair, monkeypatch)["delayedHistoryReceipts"] == saved["delayedHistoryReceipts"]
+    assert actions == [("start", backup)]
+
+
 def test_recovery_explicitly_restarts_only_the_proven_delayed_history_pair(failed_history_pair, monkeypatch):
     state, live, _, _, run_dir, actions, _ = failed_history_pair
     captured = json.loads(json.dumps(state))

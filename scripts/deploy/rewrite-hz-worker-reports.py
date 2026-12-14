@@ -874,6 +874,40 @@ def history_pair_snapshot(state, discover):
     return current, rows, checkpoints, receipts
 
 
+def delayed_history_receipts(state, rows, receipts):
+    """Prove a restore interrupted before the first receipt was recorded.
+
+    The inventory check precedes verify_restarted_checkpoints. A timer race
+    there can leave every original invocation recorded but no receipt sampled.
+    Never replace partial, stale or subsequently lost recorded evidence.
+    """
+    owners = state["checkpointedOwners"]
+    if state.get("failedHistoryPairRecoveries") or any("advancedReceipt" in o for o in owners.values()):
+        return {}
+    found = {}
+    for name, owner in owners.items():
+        row = rows[name] if name in rows else activation(name)
+        stamp = receipts[name] if name in receipts else file_witness(owner["receipt"])
+        # Bound wall-clock file times by systemd's monotonic invocation times.
+        # Sample on both sides so a witness straddling a boundary is refused.
+        before = time.monotonic_ns()
+        wall = time.time_ns()
+        after = time.monotonic_ns()
+        start = int(row.get("ExecMainStartTimestampMonotonic") or 0) * 1000
+        end = int(row.get("ExecMainExitTimestampMonotonic") or 0) * 1000 if name in rows else before
+        if (
+            row.get("InvocationID") != owner.get("restoredInvocation")
+            or not fresh_history_receipt(stamp, owner.get("stoppedReceipt"))
+            or not 0 < start < end <= after
+            or not start < stamp["mtimeNs"] - wall + before
+            or not stamp["mtimeNs"] - wall + after < end
+        ):
+            raise RuntimeError("Unproven delayed checkpoint receipt: " + name)
+        found[name] = dict(receipt=stamp, invocation=row["InvocationID"], startNs=start,
+                           endBoundNs=end, wallNs=wall, beforeNs=before, afterNs=after)
+    return found
+
+
 def check_history_context(state, current, recovered):
     """Apply the ordinary guard to every other unit; grant no stored exception."""
     if set(current) != set(state["units"]):
@@ -944,7 +978,17 @@ def recover_failed_history_pair(state, save, recovered, discover=None, control=N
         second = history_pair_snapshot(state, discover)
         if first != second:
             raise RuntimeError(refusal + "pair or checkpoints changed during capture")
-        proof = check_history_context(state, second[0], recovered)
+        late = delayed_history_receipts(state, second[1], second[3])
+        if late:
+            owners = {name: dict(owner, advancedReceipt=late[name]["receipt"])
+                      for name, owner in state["checkpointedOwners"].items()}
+            proof = check_history_context(dict(state, checkpointedOwners=owners), second[0], recovered)
+            # Nothing is persisted until the terminal and dependency proofs
+            # below also pass, before the one allowed start.
+            state["delayedHistoryReceipts"] = late
+            state["checkpointedOwners"] = owners
+        else:
+            proof = check_history_context(state, second[0], recovered)
         return (*second, proof)
 
     history = state.get("failedHistoryPairRecoveries", [])
