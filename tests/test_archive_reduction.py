@@ -1,22 +1,43 @@
 """Raw-archive clean-cycle reduction contract tests.
 
-These tests intentionally provide only archived coefficient members and saved
-time-directory names.  They never pass a transport `force_history` payload to
-the reducer, which would hide the exact bug this migration is meant to avoid.
+Legacy fixtures isolate raw numerical behavior; producer-shaped archives and
+the optional sealed private replay exercise the official authenticated reader.
+Transported summaries constrain revalidation but never replace raw evidence.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import replace
+import base64
+import hashlib
+import io
 import json
 import math
+import os
 from pathlib import Path
+import re
+import shutil
+import tarfile
+
+import google_crc32c
+import zstandard
 
 import pytest
 
 import airfoilfoam.archive_reduction as archive_reduction
-from airfoilfoam.archive_reduction import reduce_remote_archive_clean_cycles
-from airfoilfoam.evidence_store import RemoteEvidencePointer
+from airfoilfoam.archive_reduction import (
+    ArchiveReductionError,
+    SteadyEquivalentArchiveRevalidation,
+    reduce_remote_archive_clean_cycles,
+)
+from airfoilfoam.evidence_store import (
+    ARCHIVE_MIME_TYPE,
+    POINTER_SCHEMA_VERSION,
+    EvidenceObjectStore,
+    RemoteEvidencePointer,
+)
 from airfoilfoam.postprocess.unsteady import (
     CleanCycleAudit,
     CycleAudit,
@@ -840,3 +861,844 @@ def test_archive_no_shedding_rejects_a_noisy_moment_channel(
 
     assert reduction.state != "accepted"
     assert reduction.point.get("no_shedding_certificate") is None
+
+
+class _LocalPinnedArchiveTransport:
+    """Local bytes replace GCS transport only; the official store does all proof.
+
+    The original pointer remains the transport's immutable identity. No ADC,
+    network, prior extraction, cached verification receipt or fake member
+    verification is used, including by the private four-archive replay.
+    """
+
+    def __init__(self, archive: Path, pointer: RemoteEvidencePointer):
+        self.archive = archive
+        self.pointer = pointer
+        self.downloads = 0
+        self.generation = pointer.generation
+        self.crc32c = pointer.crc32c
+        self.content_type = ARCHIVE_MIME_TYPE
+        self.metadata = {
+            "airfoilfoam-schema-version": str(POINTER_SCHEMA_VERSION),
+            "format": pointer.format,
+            "stored-sha256": pointer.stored_sha256,
+            "stored-size": str(pointer.stored_size),
+            "tar-sha256": pointer.tar_sha256,
+            "tar-size": str(pointer.tar_size),
+            "zstd-level": str(pointer.zstd_level),
+        }
+
+    def bucket(self, name):
+        if name != self.pointer.bucket:
+            raise RuntimeError("local replay bucket identity differs")
+        return self
+
+    def blob(self, name):
+        if name != self.pointer.object_key:
+            raise RuntimeError("local replay object identity differs")
+        return self
+
+    def reload(self, *, timeout):
+        assert timeout > 0
+        self.size = self.archive.stat().st_size
+
+    def download_to_filename(self, filename, *, if_generation_match, checksum, timeout):
+        if if_generation_match != self.pointer.generation:
+            raise RuntimeError("local replay generation differs")
+        assert checksum == "crc32c" and timeout > 0
+        shutil.copyfile(self.archive, filename)
+        self.downloads += 1
+
+
+def _manifest_bytes(manifest):
+    return json.dumps(manifest, sort_keys=True).encode("utf-8")
+
+
+def _seal_fixture_members(manifest, members):
+    for entry in manifest["files"]:
+        data = members[entry["path"]]
+        entry.update(byteSize=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
+def _local_producer_archive(tmp_path, manifest, members):
+    """Small synthetic archive with actual checksums and the producer layout."""
+    manifest_bytes = _manifest_bytes(manifest)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, data in {"evidence_manifest.json": manifest_bytes, **members}.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    raw = stream.getvalue()
+    compressed = zstandard.ZstdCompressor(level=7).compress(raw)
+    digest = hashlib.sha256(compressed).hexdigest()
+    pointer = replace(
+        _pointer(),
+        bucket="test-evidence-bucket",
+        object_key=f"solver-evidence/v1/sha256/{digest[:2]}/{digest}.tar.zst",
+        stored_sha256=digest, stored_size=len(compressed),
+        tar_sha256=hashlib.sha256(raw).hexdigest(), tar_size=len(raw),
+        crc32c=base64.b64encode(google_crc32c.Checksum(compressed).digest()).decode(),
+        zstd_level=7,
+    )
+    archive = tmp_path / "producer.tar.zst"
+    archive.write_bytes(compressed)
+    transport = _LocalPinnedArchiveTransport(archive, pointer)
+    store = EvidenceObjectStore(pointer.bucket, tmp_path / "cache", client=transport)
+    return store, pointer, transport
+
+
+def _producer_no_shedding_source(tmp_path):
+    """Version-14 FULL producer shape, including real producer certification.
+
+    This is generated test data, not a purported retained CFD calculation.
+    The steady initialization has iteration labels 1..10; only the transient
+    trajectory starts at physical time 10.0000008 and owns the terminal mean.
+    """
+    from airfoilfoam.pipeline import (
+        CaseSpec,
+        UransQuality,
+        _no_shedding_observation_certificate,
+    )
+
+    coefficient = tmp_path / "postProcessing/forceCoeffs1/10/coefficient.dat"
+    coefficient.parent.mkdir(parents=True)
+    _write_flat_coefficient_history(coefficient, samples=4001, corrupt_prefix=True)
+    shifted = []
+    for line in coefficient.read_text().splitlines():
+        if line.startswith("#"):
+            shifted.append(line)
+        else:
+            values = line.split()
+            values[0] = format(10.0000008 + float(values[0]), ".17g")
+            shifted.append(" ".join(values))
+    coefficient.write_text("\n".join(shifted) + "\n")
+    end = float(shifted[-1].split()[0])
+    start = end - archive_reduction.no_shedding_min_observation_s(30.0, 0.1)
+    history = archive_reduction.force_history(
+        [coefficient], speed=30.0, chord=0.1, discard_fraction=0.0,
+        observation_start_time=start, preserve_observation_window=True,
+        alpha_deg=12.0,
+    )
+    certificate, reason = _no_shedding_observation_certificate(
+        history,
+        UransQuality(
+            ok=True, no_shedding=True, can_refine=False,
+            reason="synthetic producer-shape test",
+            retained_start_time=start, retained_end_time=end,
+        ),
+        CaseSpec(chord=0.1, speed=30.0, aoa_deg=12.0),
+        raw_coefficient_paths=[coefficient],
+    )
+    assert certificate is not None, reason
+    engine = {
+        "family": "openfoam", "distribution": "opencfd", "version": "2606",
+        "numerics_revision": "2", "adapter_contract_version": 1,
+        "build_id": "synthetic-producer-fixture", "binary_sha256": "f" * 64,
+    }
+    point = {
+        "aoa_deg": 12.0, "method_key": "openfoam.urans", "fidelity": "urans_full",
+        "engine": deepcopy(engine), "unsteady": False, "converged": True,
+        "case_slug": "c0p1_u30", "continuation_transient_subdir": "transient_a0",
+        "error": None, "urans_cycle_certificate": None,
+        "aperiodic_mean_certificate": None, "frame_track": None,
+        "no_shedding_certificate": certificate.model_dump(mode="json"),
+        # The registered stored producer point retains this history metadata;
+        # fresh raw reduction reconstructs its bounded arrays independently.
+        "force_history": {
+            key: value for key, value in archive_reduction._force_history_transport(history).items()
+            if key not in {"t", "cl", "cd", "cm"}
+        },
+        "images": {
+            "pressure": "/jobs/synthetic-job/files/cases/c0p1_u30/a0/images/pressure.png",
+            "velocity_magnitude": "/jobs/synthetic-job/files/cases/c0p1_u30/a0/images/velocity_magnitude.png",
+        },
+        "mean_images": {}, "video": {},
+    }
+    for channel in ("cl", "cd", "cm"):
+        point[channel] = getattr(certificate, f"{channel}_mean")
+        point[f"{channel}_std"] = getattr(certificate, f"{channel}_rms")
+
+    coefficient_member = "openfoam/postProcessing/forceCoeffs1/10/coefficient.dat"
+    initialization = (
+        "openfoam/transient/steady_initialization/"
+        "postProcessing/forceCoeffs1/0/coefficient.dat"
+    )
+    members = {
+        coefficient_member: coefficient.read_bytes(),
+        initialization: (
+            "# Time Cd Cl CmPitch\n" +
+            "".join(f"{i} 0.035 0.7 -0.08\n" for i in range(1, 11))
+        ).encode(),
+        "openfoam/transient/transient_start.json": b'{"transient_start": 10.0}\n',
+        "openfoam/transient/system/controlDict": (
+            b"FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }\n"
+            b"application pimpleFoam;\n"
+            b"lRef 0.1;\nmagUInf 30;\n"
+            + (
+                f"dragDir ({math.cos(math.radians(12.0))} {math.sin(math.radians(12.0))} 0);\n"
+                f"liftDir ({-math.sin(math.radians(12.0))} {math.cos(math.radians(12.0))} 0);\n"
+            ).encode()
+        ),
+    }
+    roles = {
+        coefficient_member: "force_coefficients", initialization: "force_coefficients",
+        "openfoam/transient/transient_start.json": "continuation_state",
+        "openfoam/transient/system/controlDict": "dictionary",
+    }
+    for index in range(21):
+        timestamp = start + (end - start) * (index + 0.5) / 21
+        for field in ("U", "p"):
+            name = f"time_directories/{timestamp:.17g}/{field}"
+            members[name] = (
+                f"FoamFile {{ version 2.0; format ascii; object {field}; }}\n"
+                "internalField uniform " + ("(30 0 0)" if field == "U" else "0") + ";\n"
+            ).encode()
+            roles[name] = "time_directory"
+    manifest = {
+        "schemaVersion": 2, "methodKey": "openfoam.urans",
+        "uransRecoveryVersion": 14, "engine": engine,
+        "engineNamespace": "openfoam:opencfd:2606:numerics-2",
+        "casePath": "/data/airfoilfoam/jobs/synthetic-job/cases/c0p1_u30",
+        "postPath": "/data/airfoilfoam/jobs/synthetic-job/cases/c0p1_u30/transient_a0",
+        "aoaDeg": 12.0, "chordM": 0.1, "speedMps": 30.0, "unsteady": False,
+        "windowStart": start, "windowEnd": end, "bundleExcludes": ["frames"],
+        "media": {
+            "requestedFields": list(point["images"]), "expectedRoles": ["instantaneous"],
+            "instantaneous": {
+                field: f"a0/images/{field}.png" for field in point["images"]
+            },
+            "mean": {}, "video": {}, "unavailable": {},
+        },
+        "files": [{"path": name, "role": role} for name, role in roles.items()],
+    }
+    _seal_fixture_members(manifest, members)
+    return manifest, members, point
+
+
+def _producer_revalidation(manifest, point):
+    return SteadyEquivalentArchiveRevalidation(
+        manifest_sha256=hashlib.sha256(_manifest_bytes(manifest)).hexdigest(),
+        chord_m=0.1, speed_mps=30.0, aoa_deg=12.0, urans_recovery_version=14,
+        point=point,
+    )
+
+
+def test_archive_real_producer_shape_requires_explicit_full_revalidation(tmp_path):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    store, pointer, transport = _local_producer_archive(tmp_path, manifest, members)
+    before = hashlib.sha256(transport.archive.read_bytes()).hexdigest()
+    with pytest.raises(ArchiveReductionError, match="not marked as URANS"):
+        reduce_remote_archive_clean_cycles(store, pointer, fidelity="urans_full")
+    revalidation = _producer_revalidation(manifest, point)
+    result = reduce_remote_archive_clean_cycles(
+        store, pointer, fidelity="urans_full",
+        steady_equivalent_revalidation=revalidation,
+    )
+    assert result.state == "accepted"
+    assert result.point["no_shedding_certificate"] == point["no_shedding_certificate"]
+    assert result.point["unsteady"] is False
+    assert result.point["urans_cycle_certificate"] is None
+    assert result.point["frame_track"] is None
+    assert result.diagnostics["regime"] == "steady_equivalent"
+    assert result.diagnostics["unsteadyEvidence"] is True
+    assert result.diagnostics["authenticatedTransientStart"] == 10.0
+    assert result.diagnostics["savedFieldFrameCount"] == 21
+    assert result.input_evidence_signature == archive_reduction._manifest_signature(
+        pointer, _manifest_bytes(manifest),
+        archive_reduction._coefficient_members(manifest["files"]),
+        archive_reduction._frame_times(manifest["files"]),
+    )
+    assert result.diagnostics["rawManifestSha256"] == revalidation.manifest_sha256
+    assert transport.downloads >= 2  # independent full-reader fresh verification
+    assert hashlib.sha256(transport.archive.read_bytes()).hexdigest() == before
+
+
+@pytest.mark.parametrize("method_key", [None, "openfoam.urans"])
+def test_archive_true_urans_marker_preserves_the_independent_path(tmp_path, method_key):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    manifest.update(unsteady=True, methodKey=method_key)
+    store, pointer, _ = _local_producer_archive(tmp_path, manifest, members)
+    result = reduce_remote_archive_clean_cycles(store, pointer, fidelity="urans_full")
+    assert result.state == "accepted"
+    assert result.point["no_shedding_certificate"] == point["no_shedding_certificate"]
+    assert "steadyEquivalentRevalidation" not in result.diagnostics
+
+
+@pytest.mark.parametrize(
+    ("target", "key", "value"),
+    [
+        ("manifest", "methodKey", "openfoam.rans"),
+        ("manifest", "methodKey", None),
+        ("manifest", "unsteady", True),
+        ("manifest", "unsteady", 0),
+        ("manifest", "uransRecoveryVersion", 13),
+        ("manifest", "uransRecoveryVersion", 15),
+        ("manifest", "uransRecoveryVersion", "14"),
+        ("manifest", "uransRecoveryVersion", True),
+        ("manifest", "uransRecoveryVersion", None),
+        ("manifest", "schemaVersion", 1),
+        ("manifest", "schemaVersion", 2.0),
+        ("manifest", "aoaDeg", 13.0),
+        ("manifest", "chordM", 0.2),
+        ("manifest", "speedMps", 31.0),
+        ("manifest", "engineNamespace", "openfoam:opencfd:2606:numerics-1"),
+        ("manifest", "engine", None),
+        ("manifest", "casePath", "/data/airfoilfoam/jobs/other-job/cases/c0p1_u30"),
+        ("manifest", "postPath", "/data/airfoilfoam/jobs/synthetic-job/cases/c0p1_u30/transient_a1"),
+        ("manifest", "bundleExcludes", ["frames", "openfoam"]),
+        ("point", "method_key", "openfoam.rans"),
+        ("point", "method_key", None),
+        ("point", "fidelity", "urans_precalc"),
+        ("point", "unsteady", True),
+        ("point", "converged", False),
+        ("point", "error", "solver failed"),
+        ("point", "aoa_deg", 11.0),
+        ("point", "engine", None),
+        ("point", "case_slug", "other-case"),
+        ("point", "continuation_transient_subdir", "transient_a1"),
+        ("point", "images", {"pressure": "/jobs/other-job/files/cases/c0p1_u30/a0/images/pressure.png"}),
+        ("point", "no_shedding_certificate", None),
+        ("point", "no_shedding_certificate", {"certified": True}),
+        ("point", "force_history", None),
+        ("point", "urans_cycle_certificate", {"certified": True}),
+        ("point", "aperiodic_mean_certificate", {"certified": True}),
+        ("point", "frame_track", {"period": 1.0}),
+        ("point", "cl", 0.8),
+        ("certificate", "certified", False),
+        ("certificate", "certified", 1),
+        ("certificate", "reducer_version", "no-shedding-v0"),
+        ("certificate", "relative_tolerance", 0.1),
+        ("certificate", "absolute_floor", 0.1),
+        ("certificate", "observation_end_time", math.inf),
+        ("history", "samples", True),
+        ("history", "period_s", 0.01),
+        ("history", "retained_cycles", 5),
+        ("history", "shedding_freq_hz", 60.0),
+        ("history", "source_start_time", None),
+        ("history", "source_start_time", 9.0),
+        ("history", "source_start_time", 10.1),
+        ("media", "expectedRoles", ["instantaneous", "mean", "video"]),
+        ("media", "video", {"pressure": "a0/pressure.mp4"}),
+        ("media", "instantaneous", {}),
+        ("media", "requestedFields", ["pressure"]),
+        ("media", "unavailable", {"instantaneous": ["pressure"]}),
+    ],
+)
+def test_archive_steady_equivalent_refuses_incompatible_declarations(
+    tmp_path, target, key, value,
+):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    targets = {
+        "manifest": manifest, "point": point,
+        "certificate": point["no_shedding_certificate"],
+        "history": point["force_history"], "media": manifest["media"],
+    }
+    targets[target][key] = value
+    store, pointer, _ = _local_producer_archive(tmp_path, manifest, members)
+    with pytest.raises(ArchiveReductionError):
+        reduce_remote_archive_clean_cycles(
+            store, pointer, fidelity="urans_full",
+            steady_equivalent_revalidation=_producer_revalidation(manifest, point),
+        )
+
+
+@pytest.mark.parametrize("changes", [
+    {"chord_m": 0.2}, {"speed_mps": 31.0}, {"aoa_deg": 11.0},
+    {"urans_recovery_version": 13}, {"urans_recovery_version": True}, {"point": None},
+])
+def test_archive_steady_equivalent_requires_the_exact_owner_context(tmp_path, changes):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    store, pointer, _ = _local_producer_archive(tmp_path, manifest, members)
+    context = replace(_producer_revalidation(manifest, point), **changes)
+    with pytest.raises(ArchiveReductionError):
+        reduce_remote_archive_clean_cycles(
+            store, pointer, fidelity="urans_full", steady_equivalent_revalidation=context,
+        )
+
+
+@pytest.mark.parametrize("fidelity", ["urans_precalc", "rans"])
+def test_archive_steady_equivalent_does_not_expand_to_other_tiers(tmp_path, fidelity):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    store, pointer, _ = _local_producer_archive(tmp_path, manifest, members)
+    with pytest.raises(ArchiveReductionError):
+        reduce_remote_archive_clean_cycles(
+            store, pointer, fidelity=fidelity,
+            steady_equivalent_revalidation=_producer_revalidation(manifest, point),
+        )
+
+
+@pytest.mark.parametrize("case", [
+    "missing-method", "missing-version", "missing-marker", "marker-role",
+    "marker-malformed", "marker-nonfinite", "marker-string", "marker-late",
+    "missing-control", "steady-application", "commented-application",
+    "included-application", "no-fields", "missing-pressure", "field-role",
+    "empty-field", "outside-field", "mixed-fields", "mixed-coefficients",
+    "no-transient-coefficients", "initialization-overlap", "incomplete-engine", "future-adapter",
+    "wrong-force-chord", "wrong-force-speed", "wrong-force-direction",
+    "aliased-field", "aliased-coefficient",
+])
+def test_archive_steady_equivalent_requires_raw_same_case_proof(tmp_path, case):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    marker = "openfoam/transient/transient_start.json"
+    control = "openfoam/transient/system/controlDict"
+
+    def remove_matching(predicate):
+        removed = [entry for entry in manifest["files"] if predicate(entry)]
+        manifest["files"] = [entry for entry in manifest["files"] if not predicate(entry)]
+        for entry in removed:
+            del members[entry["path"]]
+
+    if case == "missing-method":
+        del manifest["methodKey"]
+    elif case == "missing-version":
+        del manifest["uransRecoveryVersion"]
+    elif case in {"missing-marker", "missing-control"}:
+        remove_matching(lambda entry: entry["path"] == (marker if case == "missing-marker" else control))
+    elif case == "marker-role":
+        next(entry for entry in manifest["files"] if entry["path"] == marker)["role"] = "dictionary"
+    elif case.startswith("marker-"):
+        members[marker] = {
+            "marker-malformed": b"not JSON", "marker-nonfinite": b'{"transient_start": NaN}',
+            "marker-string": b'{"transient_start": "10"}',
+            "marker-late": json.dumps({"transient_start": manifest["windowStart"] + 0.01}).encode(),
+        }[case]
+    elif case.endswith("application"):
+        members[control] = {
+            "steady-application": b"application simpleFoam;\n",
+            "commented-application": b"// application pimpleFoam;\napplication simpleFoam;\n",
+            "included-application": b'application pimpleFoam;\n#include "other"\n',
+        }[case]
+    elif case == "no-fields":
+        remove_matching(lambda entry: entry["role"] == "time_directory")
+    elif case == "missing-pressure":
+        remove_matching(lambda entry: entry["path"].endswith("/p"))
+    elif case in {"field-role", "empty-field", "outside-field", "mixed-fields"}:
+        entry = next(entry for entry in manifest["files"] if entry["path"].endswith("/p"))
+        if case == "field-role":
+            entry["role"] = "field_data"
+        elif case == "empty-field":
+            members[entry["path"]] = b""
+        else:
+            data = members.pop(entry["path"])
+            entry["path"] = (
+                "time_directories/999/p" if case == "outside-field"
+                else "unrelated/time_directories/10.3/p"
+            )
+            members[entry["path"]] = data
+    elif case == "mixed-coefficients":
+        entry = next(entry for entry in manifest["files"] if entry["path"].startswith("openfoam/postProcessing/"))
+        data = members.pop(entry["path"])
+        entry["path"] = "other_case/postProcessing/forceCoeffs1/10/coefficient.dat"
+        members[entry["path"]] = data
+    elif case == "no-transient-coefficients":
+        remove_matching(lambda entry: entry["path"].startswith("openfoam/postProcessing/"))
+    elif case.startswith("wrong-force-"):
+        old, new = {
+            "wrong-force-chord": (b"lRef 0.1;", b"lRef 0.2;"),
+            "wrong-force-speed": (b"magUInf 30;", b"magUInf 31;"),
+            "wrong-force-direction": (b"dragDir (", b"dragDir (1 "),
+        }[case]
+        members[control] = members[control].replace(old, new)
+    elif case == "aliased-field":
+        entry = next(entry for entry in manifest["files"] if entry["path"].endswith("/p"))
+        data = members.pop(entry["path"])
+        parts = entry["path"].split("/")
+        parts[1] = "0" + parts[1]
+        entry["path"] = "/".join(parts)
+        members[entry["path"]] = data
+    elif case == "aliased-coefficient":
+        entry = next(entry for entry in manifest["files"] if entry["path"].startswith("openfoam/postProcessing/"))
+        alias = deepcopy(entry)
+        alias["path"] = alias["path"].replace("/10/", "/010/")
+        manifest["files"].append(alias)
+        members[alias["path"]] = members[entry["path"]]
+    elif case == "incomplete-engine":
+        del manifest["engine"]["family"]
+        del point["engine"]["family"]
+    elif case == "future-adapter":
+        manifest["engine"]["adapter_contract_version"] = 2
+        point["engine"]["adapter_contract_version"] = 2
+    elif case == "initialization-overlap":
+        name = next(name for name in members if "steady_initialization" in name)
+        members[name] += b"10.3 0.035 0.7 -0.08\n"
+    else:
+        raise AssertionError("unhandled negative fixture")
+    _seal_fixture_members(manifest, members)
+    store, pointer, _ = _local_producer_archive(tmp_path, manifest, members)
+    with pytest.raises(ArchiveReductionError):
+        reduce_remote_archive_clean_cycles(
+            store, pointer, fidelity="urans_full",
+            steady_equivalent_revalidation=_producer_revalidation(manifest, point),
+        )
+
+
+@pytest.mark.parametrize("case", [
+    "periodic", "noisy-moment", "negative-drag", "nonfinite", "truncated-row",
+    "truncated-history", "sparse", "certificate-count", "certificate-transport",
+    "history-window", "interior-window",
+])
+def test_archive_steady_equivalent_metadata_never_replaces_raw_science(tmp_path, case):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    name = next(name for name in members if name.startswith("openfoam/postProcessing/"))
+    rows = members[name].decode().splitlines()
+    if case in {"periodic", "noisy-moment", "negative-drag"}:
+        for index in range(1, len(rows)):
+            values = rows[index].split()
+            timestamp = float(values[0])
+            if case == "periodic":
+                values[4] = str(0.7 + 0.075 * math.sin(2 * math.pi * 60 * timestamp))
+                values[1] = str(0.035 + 0.004 * math.sin(2 * math.pi * 60 * timestamp))
+                values[7] = str(-0.08 + 0.012 * math.sin(2 * math.pi * 60 * timestamp))
+            elif case == "noisy-moment":
+                values[7] = str(-0.08 + 0.02 * math.sin(2 * math.pi * 60 * timestamp))
+            else:
+                values[1] = "-0.035"
+            rows[index] = " ".join(values)
+    elif case == "nonfinite":
+        values = rows[-1].split()
+        values[4] = "nan"
+        rows[-1] = " ".join(values)
+    elif case == "truncated-row":
+        rows[-1] = rows[-1].split()[0] + " 0.035"
+    elif case == "truncated-history":
+        rows = rows[:-20]
+    elif case == "sparse":
+        rows = [rows[0], rows[1], rows[-1]]
+    elif case == "certificate-count":
+        point["no_shedding_certificate"]["source_sample_count"] += 1
+    elif case == "certificate-transport":
+        point["no_shedding_certificate"]["transport_cl_mean"] += 1e-5
+    elif case == "history-window":
+        point["force_history"]["window_end"] -= 0.01
+    elif case == "interior-window":
+        # A mutually consistent old certificate/manifest/summary is still
+        # invalid if it leaves later authenticated raw observations unused.
+        certificate = point["no_shedding_certificate"]
+        for key in ("observation_start_time", "observation_end_time"):
+            certificate[key] -= 0.01
+        for key in ("window_start", "window_end"):
+            point["force_history"][key] -= 0.01
+        manifest["windowStart"] -= 0.01
+        manifest["windowEnd"] -= 0.01
+        retained = []
+        for entry in manifest["files"]:
+            if entry["role"] == "time_directory" and not (
+                manifest["windowStart"] <= float(entry["path"].split("/")[1])
+                <= manifest["windowEnd"]
+            ):
+                del members[entry["path"]]
+            else:
+                retained.append(entry)
+        manifest["files"] = retained
+    members[name] = ("\n".join(rows) + "\n").encode()
+    _seal_fixture_members(manifest, members)
+    store, pointer, _ = _local_producer_archive(tmp_path, manifest, members)
+    try:
+        result = reduce_remote_archive_clean_cycles(
+            store, pointer, fidelity="urans_full",
+            steady_equivalent_revalidation=_producer_revalidation(manifest, point),
+        )
+    except ArchiveReductionError:
+        return
+    assert result.state != "accepted"
+    assert result.point["no_shedding_certificate"] is None
+    assert result.point["urans_cycle_certificate"] is None
+
+
+@pytest.mark.parametrize("case", ["digest", "generation", "missing-member", "member-hash", "member-size", "compressed-bytes"])
+def test_archive_steady_equivalent_never_bypasses_official_authentication(tmp_path, case):
+    manifest, members, point = _producer_no_shedding_source(tmp_path)
+    revalidation = _producer_revalidation(manifest, point)
+    name = next(name for name in members if name.endswith("/p"))
+    if case == "missing-member":
+        del members[name]
+    elif case == "member-hash":
+        members[name] += b"altered\n"
+    elif case == "member-size":
+        next(entry for entry in manifest["files"] if entry["path"] == name)["byteSize"] += 1
+        revalidation = _producer_revalidation(manifest, point)
+    store, pointer, transport = _local_producer_archive(tmp_path, manifest, members)
+    if case == "digest":
+        revalidation = replace(revalidation, manifest_sha256="0" * 64)
+    elif case == "generation":
+        pointer = replace(pointer, generation=pointer.generation - 1)
+    elif case == "compressed-bytes":
+        data = transport.archive.read_bytes()
+        transport.archive.write_bytes(data[:-8])
+    with pytest.raises(ArchiveReductionError):
+        reduce_remote_archive_clean_cycles(
+            store, pointer, fidelity="urans_full",
+            steady_equivalent_revalidation=revalidation,
+        )
+
+
+def test_archive_explicit_rans_method_cannot_claim_unsteady_urans(tmp_path):
+    manifest, members, _point = _producer_no_shedding_source(tmp_path)
+    manifest.update(unsteady=True, methodKey="openfoam.rans")
+    store, pointer, _ = _local_producer_archive(tmp_path, manifest, members)
+    with pytest.raises(ArchiveReductionError, match="incompatible numerical method"):
+        reduce_remote_archive_clean_cycles(store, pointer, fidelity="urans_full")
+
+
+# Content seals only: no retained coordinates, source identifiers, cloud paths,
+# raw coefficients or media are embedded in this repository.
+_S3025_REPLAY_SEALS = {
+    -2: {
+        "pointer.json": (558, "a7c30090017b6f56ec91ab8834d768aa4b3e925d57eec687de0a13fb7554df81"),
+        "retained/evidence_manifest.json": (271375, "f2370afc00361903f3ab7bf6967050d108135ba6f620f2ca5b5fdc0bfc8c3bdc"),
+        "archive.tar.zst": (63399093, "a97d4efd451fe12fd966a284d555dcfff348390ded60f567abb23c939087b277"),
+    },
+    -1: {
+        "pointer.json": (558, "7e19668adcb7f3409556057f436f28fd25bcac850ed74fea44654393fb0b1665"),
+        "retained/evidence_manifest.json": (391233, "4fdf44b771f7b7f8f92dd2615e986bc0a1dc6e8a57da0afba7301bf7ed5bf9df"),
+        "archive.tar.zst": (72818865, "61dd07f43215b79c740035c0fad943dcdbeed7641ac22eee80aba4a98db4f30d"),
+    },
+    0: {
+        "pointer.json": (558, "efb0c2271b622615fffa5e770aedd4c6931f2a8e602e66a0036e3cf47058770d"),
+        "retained/evidence_manifest.json": (399531, "d9adc015ba1468bd19cd4417d3274a51a1ff8bad33b22ddbd53f65ee563c2452"),
+        "archive.tar.zst": (82721551, "a298653de3575d0450b6586920021c885e9552b1f6844cf90b1bf066da507e59"),
+    },
+    1: {
+        "pointer.json": (558, "04ed60d493321d82a2568381a642d32fcd977d603602b5c43826a682b1a408a6"),
+        "retained/evidence_manifest.json": (377866, "5c88efdc05aa7c55c9aeb0c8e929df50c023b455127f8e699065573607e010b0"),
+        "archive.tar.zst": (77174739, "e6b1401927ccae5a47ac44c0d99625723c4714504748ca797cba112e7575271c"),
+    },
+}
+_S3025_CONTEXT_SEALS = {
+    "metadata-initial.json": (5782414, "18304c8737265ced47767542d620bbf26dfcd0461a4cbbc296083449b569a0c5"),
+    "identity-checks.json": (16124, "17291ac74ff96a8bdfd6d51256eaab8259fb7d24c9f83656a51eec5228cd3076"),
+}
+
+
+def _assert_private_evidence_seal(path, seal):
+    """Fail closed for supplied but incomplete, writable or substituted inputs."""
+    assert not path.is_symlink() and path.is_file(), "private replay file is missing or linked"
+    mode = path.stat().st_mode
+    assert mode & 0o277 == 0, "private replay files must be read-only and private (0400)"
+    assert path.stat().st_size == seal[0], "private replay byte size differs"
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    assert digest.hexdigest() == seal[1], "private replay content seal differs"
+
+
+def _assert_s3025_scientific_identity(store, pointer, manifest, row, identity):
+    """Recheck geometry/mesh/force identities from freshly authenticated members.
+
+    Recorded diagnosis booleans alone are not new proof. The all-member reader
+    authenticates the large mesh/field bytes; these checks reconstruct their
+    scientific identities and compare the actual dictionaries and geometry.
+    """
+    import numpy as np
+    from airfoilfoam.airfoil import Airfoil
+    from airfoilfoam.meshing.cartesian2d import Cartesian2DExternalMesh
+    from airfoilfoam.models import MeshParams
+
+    entries = {entry["path"]: entry for entry in manifest["files"]}
+
+    def member_bytes(name):
+        assert name in entries, "scientific identity member is undeclared"
+        with store.member_source(pointer, name) as path:
+            data = Path(path).read_bytes()
+        spec = entries[name]
+        assert len(data) == spec["byteSize"], "scientific identity member size differs"
+        assert hashlib.sha256(data).hexdigest() == spec["sha256"], "scientific identity member digest differs"
+        return data
+
+    physical, request = row["physical"], row["engine_request"]
+    assert bool(physical["geometry"] == request["airfoil"]["points"]), "sealed/requested geometry differs"
+    assert manifest["chordM"] == physical["reference"]["referenceLengthM"] == request["chord_lengths"][0]
+    assert manifest["speedMps"] == physical["flow"]["speedMps"] == request["speeds"][0]
+    assert manifest["aoaDeg"] == row["alpha"] == row["stored_payload"]["aoa_deg"]
+    assert request["solver"]["force_transient"] is True
+    assert request["solver"]["flow_solver_family"] == "pimpleFoam"
+    assert request["solver"]["urans_fidelity"] == "full"
+    assert request["expected_urans_recovery_version"] == manifest["uransRecoveryVersion"] == 14
+    assert bool(manifest["engine"] == row["stored_payload"]["engine"]), "producing engine differs"
+    for key, value in request["expected_engine"].items():
+        assert bool(manifest["engine"][key] == value), "requested engine identity differs"
+    assert manifest["engineNamespace"] == identity["engine_namespace"]
+    for sealed_key, runtime_key in (
+        ("family", "family"), ("distribution", "distribution"),
+        ("releaseVersion", "version"), ("numericsRevision", "numerics_revision"),
+        ("adapterContractVersion", "adapter_contract_version"),
+    ):
+        assert bool(
+            row["recipe"]["engine"][sealed_key] == manifest["engine"][runtime_key]
+        ), "sealed recipe engine differs"
+
+    mesh = json.loads(member_bytes("openfoam/mesh_evidence/manifest.json"))
+    actual, resolved = mesh["actualMesh"], mesh["resolvedMeshIdentity"]
+    assert mesh["meshRecoveryVersion"] == row["stored_payload"]["mesh_recovery_version"]
+    assert mesh["qaVerdict"]["failedChecks"] == 0
+    assert mesh["qaVerdict"]["negativeVolume"] is False
+    assert member_bytes("openfoam/mesh_evidence/manifest.sha256").decode().split()[0] == hashlib.sha256(
+        member_bytes("openfoam/mesh_evidence/manifest.json")
+    ).hexdigest()
+    records = []
+    prefix = "openfoam/constant/polyMesh/"
+    for name in sorted(name for name in entries if name.startswith(prefix)):
+        entry = entries[name]
+        relative = name[len(prefix):]
+        records.append({
+            "path": relative, "logicalByteSize": entry["byteSize"], "sha256": entry["sha256"],
+        })
+        transient = entries["openfoam/transient/constant/polyMesh/" + relative]
+        assert bool(
+            (entry["byteSize"], entry["sha256"]) ==
+            (transient["byteSize"], transient["sha256"])
+        ), "transient and shared meshes differ"
+    assert records, "retained mesh is unavailable"
+    content = archive_reduction._stable_json_sha256({"schemaVersion": 1, "files": records})
+    recipe = archive_reduction._stable_json_sha256({
+        "schemaVersion": 1, "chordM": float(actual["chordM"]),
+        "params": MeshParams(**actual["params"]).model_dump(mode="json"),
+        "mesher": actual["mesher"],
+    })
+    assert content == resolved["contentSha256"] == identity["mesh_content_sha256"]
+    assert recipe == resolved["recipeSha256"] == identity["mesh_recipe_sha256"]
+    assert len(records) == resolved["fileCount"]
+    assert sum(entry["logicalByteSize"] for entry in records) == resolved["logicalByteSize"]
+    airfoil = Airfoil.from_contour(
+        request["airfoil"]["name"], np.asarray(request["airfoil"]["points"], dtype=float)
+    )
+    surface = Cartesian2DExternalMesh().build_fms(
+        airfoil, MeshParams(**actual["params"]), manifest["chordM"]
+    ).encode()
+    assert bool(surface == member_bytes("openfoam/mesh_evidence/geometry/airfoil-external.fms")), "actual source geometry differs"
+    assert hashlib.sha256(surface).hexdigest() == identity["archived_fms_sha256"]
+
+    control = member_bytes("openfoam/transient/system/controlDict").decode()
+
+    def control_value(key):
+        values = re.findall(r"(?m)^\s*" + re.escape(key) + r"\s+([^;]+);", control)
+        assert len(values) == 1, "ambiguous force dictionary"
+        return values[0].strip()
+
+    assert control_value("application") == "pimpleFoam"
+    assert float(control_value("lRef")) == manifest["chordM"]
+    assert float(control_value("magUInf")) == manifest["speedMps"]
+    assert float(control_value("rhoInf")) == physical["flow"]["density"]
+    assert float(control_value("Aref")) == actual["chordM"] ** 2 * actual["spanChords"]
+    angle = math.radians(manifest["aoaDeg"])
+    for key, expected in (
+        ("dragDir", [math.cos(angle), math.sin(angle), 0.0]),
+        ("liftDir", [-math.sin(angle), math.cos(angle), 0.0]),
+    ):
+        values = [float(value) for value in control_value(key).strip("()").split()]
+        assert values == pytest.approx(expected, abs=1e-14)
+    transport = member_bytes("openfoam/transient/constant/transportProperties").decode()
+    viscosity = float(re.search(r"\bnu\s+\[[^]]+\]\s+([^;]+);", transport)[1])
+    assert viscosity == identity["kinematic_viscosity_in_dictionary"]
+    # Only dictionary decimal-format roundoff; this is not a science threshold.
+    assert viscosity == pytest.approx(physical["flow"]["kinematicViscosity"], rel=1e-8, abs=0)
+    turbulence = member_bytes("openfoam/transient/constant/turbulenceProperties").decode()
+    schemes = member_bytes("openfoam/transient/system/fvSchemes").decode()
+    assert re.search(r"\bRASModel\s+kOmegaSST\s*;", turbulence)
+    assert re.search(r"ddtSchemes\s*\{\s*default\s+Euler\s*;", schemes)
+    assert re.search(r"div\(phi,U\)\s+Gauss\s+linearUpwind\s+grad\(U\)\s*;", schemes)
+
+
+@pytest.mark.parametrize("alpha", [-2, -1, 0, 1])
+def test_full_observation_retained_s3025_archives(tmp_path, alpha):
+    """Governed real replay; the release caller must require all four cells.
+
+    Stage exact read-only private copies under
+    $XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR/s3025/:
+      metadata-initial.json, identity-checks.json,
+      angle-{alpha}/archive.tar.zst, pointer.json,
+      angle-{alpha}/retained/evidence_manifest.json.
+    No source credentials, cloud transport, production mutation, media fetch,
+    re-render, archive normalization or synthetic replacement is permitted.
+    An unset variable skips ordinary developer runs; a governed release must
+    supply it and reject skipped replay cells. Supplied bad evidence fails.
+    """
+    evidence_root = os.environ.get("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR")
+    if not evidence_root:
+        pytest.skip("private retained evidence was not supplied by the governed caller")
+    root = Path(evidence_root) / "s3025"
+    assert root.is_dir() and not root.is_symlink(), "private s3025 evidence is not staged"
+    for name, seal in _S3025_CONTEXT_SEALS.items():
+        _assert_private_evidence_seal(root / name, seal)
+    rows = json.loads((root / "metadata-initial.json").read_bytes())
+    identities = json.loads((root / "identity-checks.json").read_bytes())
+    assert len(rows) == 4 and {row["alpha"] for row in rows} == {-2, -1, 0, 1}
+    row, = [item for item in rows if item["alpha"] == alpha]
+    identity, = [item for item in identities if item["alpha"] == alpha]
+    assert row["epoch_current"] is True
+    assert bool(row["current_result_attempt_id"] == row["raw_id"]), "retained owner differs"
+    assert bool(row["plan_revision_id"] == row["current_plan_revision_id"]), "retained plan differs"
+    assert row["review_blocks"] == 0 and row["fidelity"] == "urans_full"
+    assert row["source_receipts"] and all(
+        receipt["solver_unrevoked"] and receipt["inventory_bound"] and not receipt["storage_only"]
+        for receipt in row["source_receipts"]
+    ), "original registered custody evidence is incomplete"
+    directory = root / f"angle-{alpha}"
+    assert not directory.is_symlink() and not (directory / "retained").is_symlink()
+    for name, seal in _S3025_REPLAY_SEALS[alpha].items():
+        _assert_private_evidence_seal(directory / name, seal)
+
+    pointer = RemoteEvidencePointer.from_dict(json.loads((directory / "pointer.json").read_bytes()))
+    assert bool(
+        (pointer.bucket, pointer.object_key, str(pointer.generation),
+         pointer.stored_sha256, pointer.stored_size, pointer.tar_sha256,
+         pointer.tar_size, pointer.crc32c) ==
+        (row["bucket"], row["object_key"], str(row["generation"]),
+         row["stored_sha256"], row["stored_size"], row["tar_sha256"],
+         row["tar_size"], row["crc32c"])
+    ), "original generation-pinned pointer differs"
+    manifest_bytes = (directory / "retained/evidence_manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
+    registered_manifest, = row["manifests"]
+    assert len(manifest_bytes) == registered_manifest["bytes"]
+    assert hashlib.sha256(manifest_bytes).hexdigest() == registered_manifest["sha256"]
+
+    transport = _LocalPinnedArchiveTransport(directory / "archive.tar.zst", pointer)
+    # A new production reader and empty cache for each exact real archive.
+    store = EvidenceObjectStore(pointer.bucket, tmp_path / "fresh-cache", client=transport)
+    context = SteadyEquivalentArchiveRevalidation(
+        manifest_sha256=registered_manifest["sha256"],
+        chord_m=row["physical"]["reference"]["referenceLengthM"],
+        speed_mps=row["physical"]["flow"]["speedMps"],
+        aoa_deg=row["alpha"],
+        urans_recovery_version=row["engine_request"]["expected_urans_recovery_version"],
+        point=row["stored_payload"],
+    )
+    result = reduce_remote_archive_clean_cycles(
+        store, pointer, fidelity="urans_full", steady_equivalent_revalidation=context,
+    )
+    assert result.state == "accepted"
+    assert result.diagnostics["regime"] == "steady_equivalent"
+    assert result.diagnostics["unsteadyEvidence"] is True
+    assert result.diagnostics["steadyEquivalentRevalidation"] is True
+    assert result.diagnostics["rawManifestSha256"] == registered_manifest["sha256"]
+    assert result.diagnostics["verifiedMemberCount"] == sum(
+        not entry["path"].startswith("frames/") for entry in manifest["files"]
+    )
+    assert transport.downloads >= 2, "fresh all-member verification was bypassed"
+    assert bool(
+        result.point["no_shedding_certificate"] ==
+        row["stored_payload"]["no_shedding_certificate"]
+    ), "fresh raw certificate differs from the original in at least one field"
+    assert result.point["urans_cycle_certificate"] is None
+    assert result.point["frame_track"] is None and result.point["unsteady"] is False
+    certificate, history = result.point["no_shedding_certificate"], result.point["force_history"]
+    assert history["t"][0] == manifest["windowStart"] == certificate["observation_start_time"]
+    assert history["t"][-1] == manifest["windowEnd"] == certificate["observation_end_time"]
+    assert history["source_start_time"] == row["stored_payload"]["force_history"]["source_start_time"]
+    assert len(history["t"]) == certificate["transport_sample_count"]
+    with store.member_source(pointer, "openfoam/transient/transient_start.json") as source:
+        origin = json.loads(Path(source).read_bytes())["transient_start"]
+    assert result.diagnostics["authenticatedTransientStart"] == origin
+    assert origin <= history["source_start_time"] <= history["t"][0]
+    assert result.input_evidence_signature == archive_reduction._manifest_signature(
+        pointer, manifest_bytes, archive_reduction._coefficient_members(manifest["files"]),
+        archive_reduction._frame_times(manifest["files"]),
+    )
+    _assert_s3025_scientific_identity(store, pointer, manifest, row, identity)
+    for name, seal in _S3025_REPLAY_SEALS[alpha].items():
+        _assert_private_evidence_seal(directory / name, seal)
+    for name, seal in _S3025_CONTEXT_SEALS.items():
+        _assert_private_evidence_seal(root / name, seal)

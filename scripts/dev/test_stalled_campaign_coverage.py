@@ -234,6 +234,18 @@ CONTINUATION_CASES = [
     ("test_archived_continuation_preserves_exact_transient_start_marker", 1, "archived-observation-state"),
 ]
 PRIVATE_REPLAY = "test_full_observation_retained_real_prefix"
+S3025_REPLAY = "test_full_observation_retained_s3025_archives"
+STEADY_REPLAY_CASES = [
+    ("test_archive_real_producer_shape_requires_explicit_full_revalidation", 1, "steady-replay-opt-in"),
+    ("test_archive_true_urans_marker_preserves_the_independent_path", 2, "steady-replay-existing-urans"),
+    ("test_archive_steady_equivalent_refuses_incompatible_declarations", 55, "steady-replay-declaration"),
+    ("test_archive_steady_equivalent_requires_the_exact_owner_context", 6, "steady-replay-ownership"),
+    ("test_archive_steady_equivalent_does_not_expand_to_other_tiers", 2, "steady-replay-tier"),
+    ("test_archive_steady_equivalent_requires_raw_same_case_proof", 28, "steady-replay-raw-proof"),
+    ("test_archive_steady_equivalent_metadata_never_replaces_raw_science", 11, "steady-replay-science"),
+    ("test_archive_steady_equivalent_never_bypasses_official_authentication", 6, "steady-replay-authentication"),
+    ("test_archive_explicit_rans_method_cannot_claim_unsteady_urans", 1, "steady-replay-method"),
+]
 SIDECAR_CASES = [
     ("test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_source", 6, "ordinary-late-owner"),
     ("test_ordinary_restore_rejects_malformed_sidecars", 66, "ordinary-malformed-sidecars"),
@@ -295,7 +307,11 @@ def engine_report() -> ET.Element:
         ("test_march_guard", "test_pipeline_march_marker_uses_remaining_physical_case_budget", 6),
         ("test_march_guard", "test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpoint", 16),
         *[("test_no_shedding_urans", name, count) for name, count, _ in OBSERVATION_CASES],
+        *[("test_archive_reduction", name, count) for name, count, _ in STEADY_REPLAY_CASES],
     ])
+    for angle in (-2, -1, 0, 1):
+        ET.SubElement(suite, "testcase", classname="tests.test_archive_reduction",
+                      name=f"{S3025_REPLAY}[{angle}]")
     for timeout in (7200, 21600):
         ET.SubElement(suite, "testcase", classname="tests.test_frame_track",
                       name=f"test_continuation_budget_stop_grades_retained_periods_honestly[{timeout}]")
@@ -417,11 +433,40 @@ def test_private_replay_may_skip_only_without_supplied_evidence(tmp_path):
     assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is not None
 
 
+@pytest.mark.parametrize("angle", [-2, -1, 0, 1])
+@pytest.mark.parametrize("change", ["absent", "skipped", "failure", "error", "other-angle", "other-module"])
+def test_private_archive_gate_requires_each_exact_angle(tmp_path, angle, change):
+    suite = engine_report()
+    case = next(row for row in suite if row.get("name") == f"{S3025_REPLAY}[{angle}]")
+    if change == "absent":
+        suite.remove(case)
+    elif change == "other-angle":
+        case.set("name", f"{S3025_REPLAY}[{angle + 4}]")
+    elif change == "other-module":
+        case.set("classname", "tests.test_other")
+    else:
+        ET.SubElement(case, change)
+    result, coverage = verify(tmp_path, suite, "engine", evidence_dir=tmp_path)
+    assert result.returncode == 1
+    assert coverage.find(f"testcase[@name='steady-replay-private-{angle}']/failure") is not None
+
+
+@pytest.mark.parametrize("name,count,guard", STEADY_REPLAY_CASES)
+def test_archive_gate_requires_all_portable_checks(tmp_path, name, count, guard):
+    suite = engine_report()
+    unexecute(suite, name, "skipped")
+    result, coverage = verify(tmp_path, suite, "engine")
+    assert result.returncode == 1
+    assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
+
+
 def test_supplied_evidence_requires_a_pass_from_the_actual_private_replay(tmp_path):
     result, coverage = verify(tmp_path, engine_report(), "engine", evidence_dir=tmp_path / "private evidence")
     assert result.returncode == 0, result.stderr
     assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is None
     assert coverage.find("testcase[@name='full-observation-private-replay']") is not None
+    for angle in (-2, -1, 0, 1):
+        assert coverage.find(f"testcase[@name='steady-replay-private-{angle}']") is not None
 
 
 @pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
@@ -473,7 +518,7 @@ def test_engine_profile_discovers_private_evidence_without_losing_portable_tests
     assert selected == expected
     assert tests == ["tests/test_continuation.py", "tests/test_compressible_case.py", "tests/test_compressible_execution.py",
                      "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py",
-                     "tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly"]
+                     "tests/test_archive_reduction.py", "tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly"]
 
 
 def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite(tmp_path):

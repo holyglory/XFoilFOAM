@@ -164,6 +164,15 @@ REQUIRED = {
         ("media-storage-path", r"^test/media-object-store\.test\.ts result media object storage > never resolves a local reclaim key outside managed media roots$", 1),
     ],
     "engine": [
+        ("steady-replay-opt-in", r"\btests\.test_archive_reduction test_archive_real_producer_shape_requires_explicit_full_revalidation$", 1),
+        ("steady-replay-existing-urans", r"\btests\.test_archive_reduction test_archive_true_urans_marker_preserves_the_independent_path\[.*\]$", 2),
+        ("steady-replay-declaration", r"\btests\.test_archive_reduction test_archive_steady_equivalent_refuses_incompatible_declarations\[.*\]$", 55),
+        ("steady-replay-ownership", r"\btests\.test_archive_reduction test_archive_steady_equivalent_requires_the_exact_owner_context\[.*\]$", 6),
+        ("steady-replay-tier", r"\btests\.test_archive_reduction test_archive_steady_equivalent_does_not_expand_to_other_tiers\[.*\]$", 2),
+        ("steady-replay-raw-proof", r"\btests\.test_archive_reduction test_archive_steady_equivalent_requires_raw_same_case_proof\[.*\]$", 28),
+        ("steady-replay-science", r"\btests\.test_archive_reduction test_archive_steady_equivalent_metadata_never_replaces_raw_science\[.*\]$", 11),
+        ("steady-replay-authentication", r"\btests\.test_archive_reduction test_archive_steady_equivalent_never_bypasses_official_authentication\[.*\]$", 6),
+        ("steady-replay-method", r"\btests\.test_archive_reduction test_archive_explicit_rans_method_cannot_claim_unsteady_urans$", 1),
         ("combined-continuation-budget", r"\btests\.test_frame_track test_continuation_budget_stop_grades_retained_periods_honestly\[(?:7200|21600)\]$", 2),
         ("live-observation-state", r"\btests\.test_continuation test_stage_continuation_copies_state_and_locates_restart$", 1),
         ("archived-observation-state", r"\btests\.test_continuation test_archived_continuation_preserves_exact_transient_start_marker$", 1),
@@ -211,6 +220,10 @@ def main() -> int:
     if profile == "engine" and os.environ.get("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR"):
         required.append(("full-observation-private-replay",
                          r"\btests\.test_no_shedding_urans test_full_observation_retained_real_prefix$", 1))
+        # Distinguish each real angle from repeats, substitutes and skips.
+        for angle in (-2, -1, 0, 1):
+            required.append((f"steady-replay-private-{angle}",
+                             rf"\btests\.test_archive_reduction test_full_observation_retained_s3025_archives\[{angle}\]$", 1))
     report = Path(report_name)
     passed = set()
     skipped = []

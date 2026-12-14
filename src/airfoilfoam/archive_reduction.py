@@ -17,11 +17,13 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 from typing import Any, Iterable, Mapping, Protocol
 
 from .evidence_store import EvidenceObjectStore, RemoteEvidencePointer
 from .models import (
+    EngineRuntimeIdentity,
     NoSheddingCertificate,
     UransCycleCertificate,
     UransCycleCertificateCycle,
@@ -73,6 +75,24 @@ class ArchiveReductionError(RuntimeError):
 
 
 _TRANSIENT_START_ARCHIVE_MEMBER = "openfoam/transient/transient_start.json"
+
+
+@dataclass(frozen=True)
+class SteadyEquivalentArchiveRevalidation:
+    """Explicit, private revalidation of an original FULL URANS producer point.
+
+    The caller supplies the registered manifest digest, resolved physical
+    identity and verbatim original point from that archive's owner. These are
+    constraints, never replacement scientific evidence or permission to select
+    a public result. Only the version-14 producer contract is supported here.
+    """
+
+    manifest_sha256: str
+    chord_m: float
+    speed_mps: float
+    aoa_deg: float
+    urans_recovery_version: int
+    point: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -224,6 +244,287 @@ def _authenticated_transient_start(
         return None
     start = float(value)
     return start if math.isfinite(start) and start >= 0.0 else None
+
+
+def _steady_equivalent_declaration(
+    manifest: dict[str, Any],
+    manifest_bytes: bytes,
+    entries: list[dict[str, Any]],
+    *,
+    fidelity: str,
+    revalidation: SteadyEquivalentArchiveRevalidation,
+) -> NoSheddingCertificate:
+    """Constrain the exception to the authenticated real producer shape."""
+    if not isinstance(revalidation, SteadyEquivalentArchiveRevalidation):
+        raise ArchiveReductionError("steady-equivalent revalidation context is invalid")
+    if (
+        fidelity != "urans_full"
+        or manifest.get("unsteady") is not False
+        or type(manifest.get("schemaVersion")) is not int
+        or manifest["schemaVersion"] != 2
+        or manifest.get("methodKey") != "openfoam.urans"
+        or type(manifest.get("uransRecoveryVersion")) is not int
+        or manifest["uransRecoveryVersion"] != 14
+        or type(revalidation.urans_recovery_version) is not int
+        or revalidation.urans_recovery_version != 14
+    ):
+        raise ArchiveReductionError("unsupported steady-equivalent URANS declaration")
+    if hashlib.sha256(manifest_bytes).hexdigest() != revalidation.manifest_sha256:
+        raise ArchiveReductionError("steady-equivalent registered manifest identity differs")
+    for key, expected in (
+        ("chordM", revalidation.chord_m),
+        ("speedMps", revalidation.speed_mps),
+        ("aoaDeg", revalidation.aoa_deg),
+    ):
+        if _finite(manifest.get(key), key) != _finite(expected, f"expected {key}"):
+            raise ArchiveReductionError("steady-equivalent physical identity differs")
+
+    point = _require_object(revalidation.point, "original steady-equivalent point")
+    if (
+        point.get("method_key") != "openfoam.urans"
+        or point.get("fidelity") != "urans_full"
+        or point.get("unsteady") is not False
+        or point.get("converged") is not True
+        or point.get("error") is not None
+        or point.get("urans_cycle_certificate") is not None
+        or point.get("aperiodic_mean_certificate") is not None
+        or point.get("frame_track") is not None
+        or _finite(point.get("aoa_deg"), "original AoA") != revalidation.aoa_deg
+    ):
+        raise ArchiveReductionError("incompatible original steady-equivalent point")
+    engine = _require_object(manifest.get("engine"), "steady-equivalent engine")
+    if not {
+        "family", "distribution", "version", "numerics_revision", "adapter_contract_version"
+    }.issubset(engine):
+        raise ArchiveReductionError("incomplete steady-equivalent engine identity")
+    try:
+        runtime = EngineRuntimeIdentity.model_validate(engine, strict=True)
+    except ValueError as exc:
+        raise ArchiveReductionError("invalid steady-equivalent engine identity") from exc
+    if (
+        engine != point.get("engine")
+        or runtime.compatibility_key != "openfoam:opencfd:2606:numerics-2"
+        or runtime.adapter_contract_version != 1
+        or manifest.get("engineNamespace") != runtime.compatibility_key
+    ):
+        raise ArchiveReductionError("steady-equivalent producing engine identity differs")
+
+    raw_certificate = _require_object(
+        point.get("no_shedding_certificate"), "original no-shedding certificate"
+    )
+    try:
+        if (
+            raw_certificate.get("certified") is not True
+            or set(raw_certificate) != set(NoSheddingCertificate.model_fields)
+        ):
+            raise ValueError("certificate is not the complete certified contract")
+        certificate = NoSheddingCertificate.model_validate(raw_certificate, strict=True)
+    except ValueError as exc:
+        raise ArchiveReductionError("invalid original no-shedding certificate") from exc
+    if (
+        certificate.relative_tolerance != NO_SHEDDING_REL_TOL
+        or certificate.absolute_floor != NO_SHEDDING_ABS_FLOOR
+        or certificate.required_observation_s != no_shedding_min_observation_s(
+            speed=revalidation.speed_mps, chord=revalidation.chord_m
+        )
+        or certificate.observation_start_time
+        != _finite(manifest.get("windowStart"), "steady-equivalent windowStart")
+        or certificate.observation_end_time
+        != _finite(manifest.get("windowEnd"), "steady-equivalent windowEnd")
+    ):
+        raise ArchiveReductionError("steady-equivalent certificate window or policy differs")
+    for channel in ("cl", "cd", "cm"):
+        if (
+            _finite(point.get(channel), f"original {channel}")
+            != getattr(certificate, f"{channel}_mean")
+            or _finite(point.get(f"{channel}_std"), f"original {channel} RMS")
+            != getattr(certificate, f"{channel}_rms")
+        ):
+            raise ArchiveReductionError("original point differs from its no-shedding certificate")
+
+    history = _require_object(point.get("force_history"), "original force history")
+    if (
+        type(history.get("samples")) is not int
+        or history["samples"] < certificate.source_sample_count
+        or history.get("period_s") is not None
+        or history.get("retained_cycles") is not None
+        or _finite(history.get("shedding_freq_hz"), "original shedding frequency") != 0
+        or _finite(history.get("window_start"), "original history start")
+        != certificate.observation_start_time
+        or _finite(history.get("window_end"), "original history end")
+        != certificate.observation_end_time
+    ):
+        raise ArchiveReductionError("incompatible original no-shedding force history")
+
+    case_value, post_value = manifest.get("casePath"), manifest.get("postPath")
+    if not isinstance(case_value, str) or not isinstance(post_value, str):
+        raise ArchiveReductionError("steady-equivalent case ownership is missing")
+    case, post = PurePosixPath(case_value), PurePosixPath(post_value)
+    if (
+        not case.is_absolute()
+        or len(case.parts) < 5
+        or case.parts[-4] != "jobs"
+        or case.parts[-2] != "cases"
+        or ".." in case.parts
+        or post.parent != case
+        or re.fullmatch(r"transient_a[0-9]+", post.name) is None
+        or point.get("case_slug") != case.name
+        or point.get("continuation_transient_subdir") != post.name
+    ):
+        raise ArchiveReductionError("steady-equivalent case ownership differs")
+
+    media = _require_object(manifest.get("media"), "steady-equivalent media")
+    requested = media.get("requestedFields")
+    images = _require_object(media.get("instantaneous"), "instantaneous media")
+    if (
+        media.get("expectedRoles") != ["instantaneous"]
+        or media.get("mean") != {}
+        or media.get("video") != {}
+        or media.get("unavailable") != {}
+        or not isinstance(point.get("images"), dict)
+        or set(point["images"]) != set(images)
+        or point.get("mean_images") != {}
+        or point.get("video") != {}
+        or not isinstance(requested, list)
+        or not requested
+        or any(not isinstance(field, str) or not field for field in requested)
+        or len(set(requested)) != len(requested)
+        or set(requested) != set(images)
+        or any(not isinstance(path, str) or not path for path in images.values())
+        or manifest.get("bundleExcludes") != ["frames"]
+    ):
+        raise ArchiveReductionError("incompatible steady-equivalent field/media roles")
+
+    # Stored engine points carry job-file URL paths; the immutable manifest
+    # retains paths relative to this exact case and angle window. Never compare
+    # suffixes alone or infer media from another point/job.
+    image_window = post.name[len("transient_"):]
+    for field, relative in images.items():
+        relative = _safe_member_path(relative, "steady-equivalent image path")
+        if (
+            relative != f"{image_window}/images/{field}.png"
+            or point["images"][field]
+            != f"/jobs/{case.parts[-3]}/files/cases/{case.name}/{relative}"
+        ):
+            raise ArchiveReductionError("steady-equivalent media ownership differs")
+
+    roles = {entry["path"]: entry.get("role") for entry in entries}
+    if (
+        roles.get(_TRANSIENT_START_ARCHIVE_MEMBER) != "continuation_state"
+        or roles.get("openfoam/transient/system/controlDict") != "dictionary"
+    ):
+        raise ArchiveReductionError("steady-equivalent transient proof is not declared")
+    fields: dict[float, set[str]] = {}
+    field_labels: dict[float, str] = {}
+    coefficient_starts: set[float] = set()
+    for entry in entries:
+        path = entry["path"]
+        if entry.get("role") == "force_coefficients":
+            parts = path.split("/")
+            if path == (
+                "openfoam/transient/steady_initialization/"
+                "postProcessing/forceCoeffs1/0/coefficient.dat"
+            ):
+                continue
+            if (
+                len(parts) != 5
+                or parts[:3] != ["openfoam", "postProcessing", "forceCoeffs1"]
+                or parts[-1] != "coefficient.dat"
+            ):
+                raise ArchiveReductionError("mixed steady-equivalent coefficient sources")
+            try:
+                segment_start = float(parts[3])
+            except ValueError as exc:
+                raise ArchiveReductionError("invalid transient coefficient segment") from exc
+            if not math.isfinite(segment_start) or segment_start < 0:
+                raise ArchiveReductionError("invalid transient coefficient segment")
+            if segment_start in coefficient_starts:
+                raise ArchiveReductionError("ambiguous transient coefficient segments")
+            coefficient_starts.add(segment_start)
+        elif entry.get("role") == "time_directory":
+            parts = path.split("/")
+            if len(parts) < 3 or parts[0] != "time_directories":
+                raise ArchiveReductionError("mixed steady-equivalent field sources")
+            try:
+                timestamp = float(parts[1])
+            except ValueError as exc:
+                raise ArchiveReductionError("invalid steady-equivalent field time") from exc
+            if not (
+                certificate.observation_start_time <= timestamp
+                <= certificate.observation_end_time
+            ):
+                raise ArchiveReductionError("steady-equivalent field time is outside observation")
+            if timestamp in field_labels and field_labels[timestamp] != parts[1]:
+                raise ArchiveReductionError("ambiguous steady-equivalent field times")
+            field_labels[timestamp] = parts[1]
+            field_set = fields.setdefault(timestamp, set())
+            if len(parts) == 3 and parts[2] in {"U", "p"}:
+                if type(entry.get("byteSize")) is not int or entry["byteSize"] <= 0:
+                    raise ArchiveReductionError("steady-equivalent field member is empty")
+                field_set.add(parts[2])
+    if not fields or any(not {"U", "p"}.issubset(names) for names in fields.values()):
+        raise ArchiveReductionError("steady-equivalent observation has no complete U/p fields")
+    return certificate
+
+
+def _steady_equivalent_transient_proof(
+    store: ArchiveMemberStore | EvidenceObjectStore,
+    pointer: RemoteEvidencePointer,
+    *,
+    transient_start: float | None,
+    revalidation: SteadyEquivalentArchiveRevalidation,
+    certificate: NoSheddingCertificate,
+) -> None:
+    """Read only after full generation-pinned all-member authentication."""
+    history = revalidation.point["force_history"]
+    source_start = _finite(history.get("source_start_time"), "original transient source start")
+    if transient_start is None or not (
+        transient_start <= source_start <= certificate.observation_start_time
+    ):
+        raise ArchiveReductionError("steady-equivalent transient origin is unproved")
+    try:
+        with store.member_source(pointer, "openfoam/transient/system/controlDict") as source:
+            control = Path(source).read_text()
+    except Exception as exc:  # noqa: BLE001
+        raise ArchiveReductionError("steady-equivalent transient dictionary is unreadable") from exc
+    control = re.sub(r"/\*.*?\*/|//[^\n]*", "", control, flags=re.DOTALL)
+    # This narrow producer contract has no dictionary includes/substitutions.
+    # Do not interpret arbitrary OpenFOAM code or guess which application won.
+    if (
+        "#" in control
+        or "$" in control
+        or re.findall(r"\bapplication\s+([^;{}]+);", control) != ["pimpleFoam"]
+    ):
+        raise ArchiveReductionError("steady-equivalent archive does not prove pimpleFoam")
+
+
+    def declaration(key: str) -> str:
+        values = re.findall(r"\b" + re.escape(key) + r"\s+([^;{}]+);", control)
+        if len(values) != 1:
+            raise ArchiveReductionError("ambiguous steady-equivalent force reference")
+        return values[0].strip()
+
+    try:
+        if (
+            _finite(float(declaration("lRef")), "archived force chord") != revalidation.chord_m
+            or _finite(float(declaration("magUInf")), "archived force speed") != revalidation.speed_mps
+        ):
+            raise ArchiveReductionError("steady-equivalent force reference identity differs")
+        angle = math.radians(revalidation.aoa_deg)
+        for key, expected in (
+            ("dragDir", (math.cos(angle), math.sin(angle), 0.0)),
+            ("liftDir", (-math.sin(angle), math.cos(angle), 0.0)),
+        ):
+            value = declaration(key)
+            if not value.startswith("(") or not value.endswith(")"):
+                raise ArchiveReductionError("malformed steady-equivalent force direction")
+            vector = tuple(float(part) for part in value[1:-1].split())
+            # Exact producing-dictionary identity, not a new aerodynamic
+            # tolerance or a replacement for raw coefficient certification.
+            if vector != expected:
+                raise ArchiveReductionError("steady-equivalent force direction identity differs")
+    except ValueError as exc:
+        raise ArchiveReductionError("unreadable steady-equivalent force reference") from exc
 
 
 def _recovery_progress_diagnostics(
@@ -491,6 +792,7 @@ def reduce_remote_archive_clean_cycles(
     pointer: RemoteEvidencePointer,
     *,
     fidelity: str,
+    steady_equivalent_revalidation: SteadyEquivalentArchiveRevalidation | None = None,
 ) -> ArchiveCleanCycleReduction:
     """Reduce one exact GCS archive from raw coefficient/field evidence.
 
@@ -499,6 +801,11 @@ def reduce_remote_archive_clean_cycles(
     field member is present.  This makes the response fit for an immutable
     interpretation ledger and prevents a backfill from treating a rendered,
     downsampled payload as a substitute for the raw simulation.
+
+    The default still requires the independent unsteady-evidence marker.
+    An explicit original-owner revalidation context enables only the supported
+    FULL no-shedding producer shape; it cannot enable periodic acceptance or
+    mutate/select a stored result.
     """
 
     if fidelity not in {"urans_precalc", "urans_full"}:
@@ -511,7 +818,17 @@ def reduce_remote_archive_clean_cycles(
             f"raw archive manifest cannot be materialized: {exc}"
         ) from exc
     manifest, entries = _manifest_from_bytes(manifest_bytes)
-    if manifest.get("unsteady") is not True:
+    # A legacy true marker remains an independent proof path. A positive
+    # declaration of another method can never borrow that marker.
+    if manifest.get("methodKey") is not None and manifest["methodKey"] != "openfoam.urans":
+        raise ArchiveReductionError("raw archive declares an incompatible numerical method")
+    original_no_shedding_certificate = None
+    if steady_equivalent_revalidation is not None:
+        original_no_shedding_certificate = _steady_equivalent_declaration(
+            manifest, manifest_bytes, entries,
+            fidelity=fidelity, revalidation=steady_equivalent_revalidation,
+        )
+    elif manifest.get("unsteady") is not True:
         raise ArchiveReductionError("raw archive is not marked as URANS evidence")
     chord = _positive(manifest.get("chordM"), "raw archive chordM")
     speed = _positive(manifest.get("speedMps"), "raw archive speedMps")
@@ -535,14 +852,19 @@ def reduce_remote_archive_clean_cycles(
         ) from exc
 
     transient_start = _authenticated_transient_start(store, pointer, entries)
+    if steady_equivalent_revalidation is not None:
+        assert original_no_shedding_certificate is not None
+        _steady_equivalent_transient_proof(
+            store, pointer, transient_start=transient_start,
+            revalidation=steady_equivalent_revalidation,
+            certificate=original_no_shedding_certificate,
+        )
 
     base_diagnostics: dict[str, Any] = {
         "source": "archive_backfill",
-        # The manifest's explicit URANS marker is part of the archive proof.
-        # A no-shedding result has ``unsteady=false`` at the point level, so
-        # preserving this provenance lets the control plane distinguish an
-        # actual flat URANS observation from an ordinary RANS row that merely
-        # resembles one.
+        # Numerical URANS provenance is separate from the physical wake.
+        # The marker or opt-in authenticated producer proof distinguishes
+        # an actual flat URANS observation from an ordinary RANS calculation.
         "unsteadyEvidence": True,
         "rawManifestSha256": hashlib.sha256(manifest_bytes).hexdigest(),
         "verifiedMemberCount": verified_member_count,
@@ -551,6 +873,9 @@ def reduce_remote_archive_clean_cycles(
         "fidelity": fidelity,
         "authenticatedTransientStart": transient_start,
     }
+    if steady_equivalent_revalidation is not None:
+        base_diagnostics["steadyEquivalentRevalidation"] = True
+        base_diagnostics["producerUransRecoveryVersion"] = manifest["uransRecoveryVersion"]
     if not coefficient_paths:
         return ArchiveCleanCycleReduction(
             state="missing_evidence",
@@ -568,9 +893,35 @@ def reduce_remote_archive_clean_cycles(
                 Path(stack.enter_context(store.member_source(pointer, member)))
                 for member in coefficient_paths
             ]
-            times, cl, cd, cm = coefficient_series(raw_coefficient_paths)
+            reduction_paths = raw_coefficient_paths
+            if steady_equivalent_revalidation is not None:
+                # A warm-start iteration label must never become transient
+                # elapsed time, overlap this observation or supply its rows.
+                transient_paths = []
+                for member, source in zip(coefficient_paths, raw_coefficient_paths):
+                    if member.startswith("openfoam/postProcessing/"):
+                        boundary = float(member.split("/")[3])
+                        if transient_start is None or not (
+                            transient_start <= boundary <= manifest["windowEnd"]
+                        ):
+                            raise ArchiveReductionError("transient coefficient ownership differs")
+                        transient_paths.append(source)
+                    else:
+                        initial_times, *_ = coefficient_series(source)
+                        if transient_start is None or float(initial_times[-1]) > transient_start:
+                            raise ArchiveReductionError("steady initialization overlaps transient data")
+                if not transient_paths:
+                    raise ArchiveReductionError("no raw transient coefficient history")
+                transient_times, *_ = coefficient_series(transient_paths)
+                if float(transient_times[0]) != _finite(
+                    steady_equivalent_revalidation.point["force_history"].get("source_start_time"),
+                    "original transient source start",
+                ):
+                    raise ArchiveReductionError("raw transient history identity differs")
+                reduction_paths = transient_paths
+            times, cl, cd, cm = coefficient_series(reduction_paths)
             invalid_coefficient_times = coefficient_invalid_value_times(
-                raw_coefficient_paths
+                reduction_paths
             )
             if times.size == 0:
                 raise ArchiveReductionError(
@@ -598,7 +949,7 @@ def reduce_remote_archive_clean_cycles(
             # between actual samples, so this duration cannot be shortened by
             # an adaptive time step.
             no_shedding_history = force_history(
-                raw_coefficient_paths,
+                reduction_paths,
                 speed=speed,
                 chord=chord,
                 discard_fraction=0.0,
@@ -654,6 +1005,14 @@ def reduce_remote_archive_clean_cycles(
             for timestamp in times
         )
     )
+    if steady_equivalent_revalidation is not None and (
+        manifest["windowStart"] != terminal_no_shedding_start
+        or manifest["windowEnd"] != raw_latest_time
+        or no_shedding_start != manifest["windowStart"]
+        or no_shedding_end != manifest["windowEnd"]
+    ):
+        raise ArchiveReductionError("steady-equivalent raw observation window differs")
+
     if is_no_shedding(no_shedding_history):
         certificate = _no_shedding_certificate(
             no_shedding_history,
@@ -665,6 +1024,15 @@ def reduce_remote_archive_clean_cycles(
             or not terminal_window_matches_raw
             or certificate is None
             or certificate.cd_mean <= 0
+            or (
+                original_no_shedding_certificate is not None
+                and (
+                    certificate.model_dump(mode="json")
+                    != original_no_shedding_certificate.model_dump(mode="json")
+                    or no_shedding_history.samples
+                    != steady_equivalent_revalidation.point["force_history"]["samples"]
+                )
+            )
         ):
             reason = (
                 "terminal no-shedding observation contains a non-finite coefficient sample"
@@ -673,6 +1041,8 @@ def reduce_remote_archive_clean_cycles(
                 if not terminal_window_matches_raw
                 else "terminal no-shedding observation has non-positive drag"
                 if certificate is not None and certificate.cd_mean <= 0
+                else "terminal no-shedding observation differs from the original certified source"
+                if certificate is not None and original_no_shedding_certificate is not None
                 else "terminal no-shedding observation cannot produce a typed physical certificate"
             )
             return ArchiveCleanCycleReduction(
@@ -714,6 +1084,17 @@ def reduce_remote_archive_clean_cycles(
                 **base_diagnostics,
                 "regime": "steady_equivalent",
                 "noSheddingCertificate": certificate.model_dump(mode="json"),
+            },
+        )
+
+    if steady_equivalent_revalidation is not None:
+        return ArchiveCleanCycleReduction(
+            state="rerun_required",
+            input_evidence_signature=signature,
+            point=_base_point(aoa_deg=aoa_deg, certificate=None),
+            diagnostics={
+                **base_diagnostics,
+                "reason": "declared steady-equivalent source fails current raw no-shedding gates",
             },
         )
 
