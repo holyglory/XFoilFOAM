@@ -184,7 +184,7 @@ import {
 import { solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "../src/schema";
 import { recordProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
 import { progressiveRemotePointProjection } from "../src/progressive-remote-point-projection";
-import { resolveProgressiveReportedPoint } from "../src/progressive-remote-report";
+import { resolveProgressiveReportedPoint, validateProgressiveRemoteReport } from "../src/progressive-remote-report";
 import {
   materializeProgressiveCampaignScope,
   reconcileProgressiveGenerationRequest,
@@ -19361,7 +19361,10 @@ describe("exact ambiguous RANS maintenance", () => {
       request: { ...(recorded.engine_request as PolarRequest), execution_id: executionId } });
     const [settings] = await db.execute(sql`SELECT instance_id,remote_solver_registered_id,upstream_base_url
       FROM sync_api_settings WHERE id=1`);
-    const [cell] = await db.select().from(results).where(eq(results.simJobId, source.composed.jobId));
+    const alpha = source.leases[0].alpha;
+    const [cell] = await db.select().from(results).where(and(
+      eq(results.simJobId, source.composed.jobId), eq(results.aoaDeg, alpha),
+    ));
     const canonical = () => db.execute(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(attempt) AS attempt,to_jsonb(job) AS job
       FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
       JOIN sim_jobs job ON job.id=attempt.sim_job_id WHERE attempt.token=${source.leases[0].token}::uuid`);
@@ -19384,20 +19387,33 @@ describe("exact ambiguous RANS maintenance", () => {
         SELECT ${executionId}::uuid,${executionId},airfoil_id,bc_ids,simulation_preset_revision_id,
           reference_chord_m,'done','completed',${JSON.stringify(requestPayload)}::jsonb,clock_timestamp()
         FROM sim_jobs WHERE id=${source.composed.jobId}::uuid`);
-      await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,authorization)
+      await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
         VALUES(${executionId}::uuid,${randomUUID()}::uuid,${envelope.contentSignature},
           ${JSON.stringify({ kind: "authorized", executionId, contentSignature: envelope.contentSignature })}::jsonb)`);
-      const payload = { aoa_deg: 0, solver_active_seconds: 45, fidelity: "rans", unsteady: false,
+      const reportedResult = progressiveRemoteEvidenceResult(envelope);
+      reportedResult.state = "completed";
+      const polar = reportedResult.polars[0];
+      polar.reynolds = source.execution.snapshot.derived.reynolds;
+      polar.mach = source.execution.snapshot.derived.mach;
+      const forceBytes = Buffer.from("# Time Cm Cd Cl\n0 -0.02 0.03 0.4\n");
+      const forceSha256 = createHash("sha256").update(forceBytes).digest("hex");
+      const payload = { ...polar.attempts![0], aoa_deg: alpha, solver_active_seconds: 45, fidelity: "rans" as const, unsteady: false,
         evidence_artifacts: ["coefficient.dat", "coefficient_0.dat"].map(name => ({ kind: "force_coefficients",
-          path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}` })) };
+          path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}`, mime_type: "text/plain",
+          sha256: forceSha256, byte_size: forceBytes.byteLength })) };
+      polar.attempts = [payload];
       const [attempt] = await db.insert(resultAttempts).values({ resultId: cell.id, airfoilId: cell.airfoilId,
         bcId: cell.bcId, simulationPresetRevisionId: cell.simulationPresetRevisionId, simJobId: executionId,
-        engineJobId: executionId, aoaDeg: 0, regime: "rans", status: "done", source: "solved",
+        engineJobId: executionId, engineCaseSlug: payload.case_slug, aoaDeg: alpha, regime: "rans", status: "done", source: "solved",
         validForPolar: false, unsteady: false, evidencePayload: payload }).returning();
-      const report = { version: 1, executionId, sequence: 1, solverId, promiseId, assignmentSignature: envelope.contentSignature,
-        stopProof: executionStopProof(executionId), status: { job_id: executionId, state: "completed", total_cases: 1, completed_cases: 1 },
-        result: { job_id: executionId, state: "completed", polars: [] } };
-      const reportSignature = analysisContentHash(report), pointSignature = analysisContentHash(payload);
+      const report: ProgressiveRemoteReport = { version: 1, executionId, sequence: 1, solverId, promiseId, assignmentSignature: envelope.contentSignature,
+        stopProof: executionStopProof(executionId), status: { job_id: executionId, state: "completed",
+          total_cases: envelope.scope.units.length, completed_cases: 1, engine: reportedResult.engine },
+        result: reportedResult };
+      const { contentSignature: reportSignature } = validateProgressiveRemoteReport(report, envelope);
+      const { contentSignature: pointSignature } = resolveProgressiveReportedPoint(reportedResult, {
+        alpha, speed: polar.speed, chord: polar.chord, caseSlug: payload.case_slug!,
+      });
       await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
         VALUES(${executionId}::uuid,1,${reportSignature},${JSON.stringify(report)}::jsonb,clock_timestamp())`);
       await db.execute(sql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
@@ -19408,12 +19424,12 @@ describe("exact ambiguous RANS maintenance", () => {
       if (!selected) {
         const [newer] = await db.insert(resultAttempts).values({ resultId: cell.id, airfoilId: cell.airfoilId,
           bcId: cell.bcId, simulationPresetRevisionId: cell.simulationPresetRevisionId, simJobId: executionId,
-          engineJobId: executionId, aoaDeg: 0, regime: "urans", status: "done", source: "solved",
-          validForPolar: true, unsteady: true, evidencePayload: periodicPoint(0, 60, true) }).returning();
+          engineJobId: executionId, aoaDeg: alpha, regime: "urans", status: "done", source: "solved",
+          validForPolar: true, unsteady: true, evidencePayload: periodicPoint(alpha, 60, true) }).returning();
         pointer = newer.id;
         await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,simulation_preset_revision_id,
           aoa_deg,regime,classifier_version,state,reasons) VALUES(${newer.id}::uuid,${cell.airfoilId}::uuid,
-          ${cell.simulationPresetRevisionId}::uuid,0,'urans','newer-mirror-generation','accepted','{}')`);
+          ${cell.simulationPresetRevisionId}::uuid,${alpha},'urans','newer-mirror-generation','accepted','{}')`);
       }
       await db.update(results).set({ simJobId: executionId, engineJobId: executionId, status: "done", source: "solved",
         currentResultAttemptId: pointer }).where(eq(results.id, cell.id));
@@ -19425,7 +19441,8 @@ describe("exact ambiguous RANS maintenance", () => {
         WHERE a.id=${attempt.id}::uuid`);
       const before = await retained();
       const preview = await recover(db, selection);
-      expect(preview.manifest.plan[0]).toMatchObject({ clearCurrentPointer: selected, gapUnitId: null, progressiveFits: [] });
+      expect(preview.manifest.plan[0]).toMatchObject({ classificationBefore: null, rejectAttempt: true,
+        currentResultAttemptId: pointer, clearCurrentPointer: selected, gapUnitId: null, progressiveFits: [] });
       expect(await retained()).toEqual(before);
       await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=NULL WHERE id=1`);
       await expect(recover(db, selection, { apply: true, manifest: preview.manifest })).rejects.toThrow("registered");
