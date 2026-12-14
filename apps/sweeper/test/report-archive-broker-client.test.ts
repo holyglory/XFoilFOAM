@@ -584,3 +584,21 @@ it.each(["prefix", "suffix"] as const)(
     await expect(readLastOrFirst(true)).rejects.toThrow(/content verification/);
   },
 );
+
+
+it.each([200, 503])("closes its pinned FileHandle when the hub answers before consuming the page (%i)", async (status) => {
+  const f = await fixture();
+  let source: Readable | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+    source = init.body as unknown as Readable;
+    // Do not drain the source; a returned HTTP response is not EOF proof.
+    return new Response(status === 200 ? JSON.stringify(f.archive) : "unavailable", { status });
+  }));
+  const upload = putWorkerReportBundle(f.db, f.path,
+    { sha256: f.sha256, byteSize: f.bytes.length }, f.executionId,
+  );
+  if (status === 200) await expect(upload).resolves.toEqual(f.archive);
+  else await expect(upload).rejects.toThrow(/upload failed \(503\)/);
+  expect(source).toBeDefined();
+  expect(source!.closed).toBe(true);
+});

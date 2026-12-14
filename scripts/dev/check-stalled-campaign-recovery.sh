@@ -64,6 +64,10 @@ case "$campaign_profile" in
   media)
     set -- @aerodb/sweeper test/media-repair.test.ts test/media-repair-worker-policy.test.ts
     ;;
+  transfer-close)
+    set -- @aerodb/sweeper test/remote-evidence-upload.test.ts test/owned-readable.test.ts test/report-archive-broker-client.test.ts test/remote-solver-validation.test.ts \
+      -t 'uploads exact tar.zst|resumes at the exact committed byte|rejects redirects and never follows|closes a live file|closes an early completed request|closes every early 308|closes the failed range|closes an unconsumed terminal|joins a pending open|keeps a source read error|closes the inner file|closes its pinned FileHandle|persists a failed point delivery and retries only undelivered results'
+    ;;
   media-uploads)
     set -- @aerodb/sweeper test/retention.test.ts test/media-object-store.test.ts -t 'media upload discovery|result media object storage'
     ;;

@@ -6510,6 +6510,7 @@ cases = [
   { id = "restart-retention", args = ["restart-retention"], postgres = "default" },
   { id = "media", args = ["media"], postgres = "default" },
   { id = "media-uploads", args = ["media-uploads"], postgres = "default" },
+  { id = "transfer-close", args = ["transfer-close"], postgres = "default" },
 ]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
 

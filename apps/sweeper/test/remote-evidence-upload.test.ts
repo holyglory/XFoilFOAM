@@ -1,4 +1,6 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdirSync, rmSync, writeFileSync, type ReadStream } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -155,3 +157,198 @@ it("rejects redirects and never follows the capability to another host", async (
     fetchMock.mock.calls.every(([url]) => String(url) === validCapability),
   ).toBe(true);
 });
+
+function fileClosed(source: ReadStream) {
+  // Node's type declarations omit the runtime fd property of fs.ReadStream.
+  return source.closed && Reflect.get(source, "fd") === null;
+}
+
+async function unconsumedRequest(init: RequestInit, bodies: ReadStream[], partial: boolean) {
+  const source = init.body as unknown as ReadStream;
+  bodies.push(source);
+  if (source.pending) await once(source, "open");
+  if (partial) {
+    if (source.readableLength === 0) await once(source, "readable");
+    source.read(1); // Leave the transport deliberately short of EOF.
+  }
+  return source;
+}
+
+async function closeCapturedBodies(bodies: ReadStream[]) {
+  await Promise.all(bodies.map(async (source) => {
+    if (source.closed) return;
+    const closed = new Promise<void>((resolve) => source.once("close", resolve));
+    const ignore = () => undefined;
+    source.on("error", ignore);
+    source.destroy();
+    await closed;
+    source.off("error", ignore);
+  }));
+}
+
+it("closes a live file before querying upload status after an early HTTP response", async () => {
+  // Only substitute the destination. Use the actual Node HTTP writer with
+  // an 8 MiB request and a peer that replies without draining its socket.
+  const nativeFetch = globalThis.fetch;
+  const bytes = 8 * 1024 * 1024;
+  writeFileSync(join(mediaDir, "early-http.tar.zst"), Buffer.alloc(bytes, 0x5a));
+  const ranges: Array<string | undefined> = [];
+  const sources: ReadStream[] = [];
+  let closedAtQuery = false;
+  let receivedBeforeReply: number | undefined;
+  const server = createServer((request, response) => {
+    const range = request.headers["content-range"];
+    ranges.push(range);
+    if (range === "bytes */" + bytes) {
+      closedAtQuery = sources.length === 1 && fileClosed(sources[0]!);
+      response.writeHead(200, {
+        "content-length": 0, "x-goog-generation": "9007199254740993123",
+      }).end();
+    } else {
+      request.pause();
+      receivedBeforeReply = request.socket.bytesRead;
+      response.writeHead(503, { "content-length": 0 }).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test listener");
+    const url = "http://127.0.0.1:" + address.port + "/upload";
+    vi.stubGlobal("fetch", (_input: string, init: RequestInit) => {
+      if (init.body) sources.push(init.body as unknown as ReadStream);
+      return nativeFetch(url, init);
+    });
+    await expect(uploadBrokeredEvidenceFile(
+      validCapability, expectedCapability, "early-http.tar.zst", bytes,
+      async () => undefined, AbortSignal.timeout(15_000),
+    )).resolves.toBe("9007199254740993123");
+    expect(ranges).toEqual(["bytes 0-" + (bytes - 1) + "/" + bytes, "bytes */" + bytes]);
+    expect(receivedBeforeReply).toBeLessThan(bytes);
+    expect(closedAtQuery).toBe(true);
+    expect(sources.every(fileClosed)).toBe(true);
+  } finally {
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeAllConnections();
+    await Promise.all([closed, closeCapturedBodies(sources)]);
+  }
+}, 25_000);
+
+it.each([false, true])(
+  "closes an early completed request before returning (partial=%s)",
+  async (partial) => {
+    const bytes = Buffer.alloc(512 * 1024, 0x5a);
+    writeFileSync(join(mediaDir, "early-completed.tar.zst"), bytes);
+    const bodies: ReadStream[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      await unconsumedRequest(init, bodies, partial);
+      return new Response(null, { status: 200, headers: { "x-goog-generation": "9007199254740993123" } });
+    }));
+    try {
+      await expect(uploadBrokeredEvidenceFile(validCapability, expectedCapability,
+        "early-completed.tar.zst", bytes.length, async () => undefined,
+      )).resolves.toBe("9007199254740993123");
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]!.closed).toBe(true);
+      expect(bodies[0]!).toHaveProperty("fd", null);
+    } finally {
+      // Safe even against the old implementation: failed assertions do not
+      // leave synthetic descriptors behind.
+      await closeCapturedBodies(bodies);
+    }
+  },
+);
+
+it("closes every early 308 range before opening the next exact range", async () => {
+  const chunkSize = 8 * 1024 * 1024;
+  const bytes = Buffer.alloc(chunkSize + 17, 0x5a);
+  writeFileSync(join(mediaDir, "early-resume.tar.zst"), bytes);
+  const bodies: ReadStream[] = [];
+  const ranges: string[] = [];
+  const closedBeforeNextRequest: boolean[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+    closedBeforeNextRequest.push(bodies.every(fileClosed));
+    ranges.push(new Headers(init.headers).get("content-range")!);
+    await unconsumedRequest(init, bodies, false);
+    return bodies.length === 1
+      ? new Response(null, { status: 308, headers: { range: "bytes=0-" + (chunkSize - 1) } })
+      : new Response(null, { status: 200, headers: { "x-goog-generation": "9007199254740993123" } });
+  }));
+  try {
+    await expect(uploadBrokeredEvidenceFile(validCapability, expectedCapability,
+      "early-resume.tar.zst", bytes.length, async () => undefined,
+    )).resolves.toBe("9007199254740993123");
+    expect(closedBeforeNextRequest).toEqual([true, true]);
+    expect(ranges).toEqual([
+      "bytes 0-" + (chunkSize - 1) + "/" + bytes.length,
+      "bytes " + chunkSize + "-" + (bytes.length - 1) + "/" + bytes.length,
+    ]);
+    expect(bodies.every(fileClosed)).toBe(true);
+  } finally { await closeCapturedBodies(bodies); }
+});
+
+it.each(["early-503", "throw-before-open"] as const)(
+  "closes the failed range before a status query can certify completion: %s",
+  async (failure) => {
+    const bytes = Buffer.alloc(512 * 1024, 0x5a);
+    writeFileSync(join(mediaDir, "early-retry.tar.zst"), bytes);
+    const bodies: ReadStream[] = [];
+    let calls = 0;
+    let closedBeforeStatusQuery = false;
+    let queryHeaders: Headers | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      calls++;
+      if (calls === 1) {
+        if (failure === "throw-before-open") {
+          bodies.push(init.body as unknown as ReadStream);
+          throw new Error("synthetic transport failed before source open");
+        }
+        await unconsumedRequest(init, bodies, false);
+        return new Response("unavailable", { status: 503 });
+      }
+      queryHeaders = new Headers(init.headers);
+      closedBeforeStatusQuery = bodies.every(fileClosed);
+      return new Response(null, { status: 200, headers: { "x-goog-generation": "9007199254740993123" } });
+    }));
+    try {
+      await expect(uploadBrokeredEvidenceFile(validCapability, expectedCapability,
+        "early-retry.tar.zst", bytes.length, async () => undefined,
+      )).resolves.toBe("9007199254740993123");
+      expect(calls).toBe(2);
+      expect(queryHeaders!.get("content-range")).toBe("bytes */" + bytes.length);
+      expect(queryHeaders!.get("content-length")).toBe("0");
+      expect(closedBeforeStatusQuery).toBe(true);
+      expect(bodies.every(fileClosed)).toBe(true);
+    } finally { await closeCapturedBodies(bodies); }
+  },
+);
+
+it.each(["redirect", "lease-abort"] as const)(
+  "closes an unconsumed terminal request without relaxing authority: %s",
+  async (failure) => {
+    const bytes = Buffer.alloc(512 * 1024, 0x5a);
+    writeFileSync(join(mediaDir, "early-terminal.tar.zst"), bytes);
+    const bodies: ReadStream[] = [];
+    const controller = new AbortController();
+    const reason = new Error("synthetic transfer lease ended");
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      await unconsumedRequest(init, bodies, false);
+      if (failure === "lease-abort") {
+        controller.abort(reason);
+        throw reason;
+      }
+      return new Response(null, { status: 302, headers: { location: "https://foreign.invalid/" } });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const upload = uploadBrokeredEvidenceFile(validCapability, expectedCapability,
+        "early-terminal.tar.zst", bytes.length, async () => undefined, controller.signal,
+      );
+      if (failure === "lease-abort") await expect(upload).rejects.toBe(reason);
+      else await expect(upload).rejects.toThrow(/redirect/);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(bodies.every(fileClosed)).toBe(true);
+    } finally { await closeCapturedBodies(bodies); }
+  },
+);

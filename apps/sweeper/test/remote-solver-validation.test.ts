@@ -5070,6 +5070,12 @@ describe("remote solver push validation regressions", () => {
     expect(requests(failed.fetchMock, "/polars").length).toBeGreaterThanOrEqual(
       2,
     );
+    // The failed transport answers before parsedRequestBody consumes it.
+    // Retry/settlement is not descriptor-closure evidence on its own.
+    const postedBodies = failed.fetchMock.mock.calls
+      .filter(([url]) => String(url).endsWith("/polars"))
+      .map(([, init]) => init!.body as unknown as import("node:stream").Readable);
+    expect(postedBodies.every((body) => body.closed)).toBe(true);
     expect(
       requests(
         failed.fetchMock,

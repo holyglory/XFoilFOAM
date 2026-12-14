@@ -101,6 +101,7 @@ import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
+import { ownReadable } from "./owned-readable";
 
 import {
   admissionCpuSlotsForRequest,
@@ -3179,7 +3180,12 @@ async function preflightMultipartUploads(
       );
     }
     const hash = createHash("sha256");
-    for await (const chunk of createReadStream(sourcePath)) hash.update(chunk);
+    const checksumInput = ownReadable(createReadStream(sourcePath));
+    try {
+      for await (const chunk of checksumInput.stream) hash.update(chunk);
+    } finally {
+      await checksumInput.close();
+    }
     const actualSha256 = hash.digest("hex");
     if (actualSha256 !== upload.sha256.toLowerCase()) {
       throw new RemoteMultipartSourceError(
@@ -3325,52 +3331,60 @@ export async function uploadBrokeredEvidenceFile(
     const end = Math.min(totalBytes - 1, offset + chunkBytes - 1);
     try {
       await onProgress();
-      const response = await fetch(uploadUrl, {
-        method: "PUT",
-        // GCS uses 308 as the resumable protocol's normal "committed so far"
-        // response. Native fetch classifies 308 as an HTTP redirect before the
-        // caller can inspect it when redirect="error". Keep the response
-        // observable and reject every non-protocol 3xx below.
-        redirect: "manual",
-        signal: AbortSignal.any([
-          absolute,
-          AbortSignal.timeout(REMOTE_PUSH_STALL_TIMEOUT_MS),
-          ...(transferSignal ? [transferSignal] : []),
-        ]),
-        headers: {
-          "content-type": "application/zstd",
-          "content-length": String(end - offset + 1),
-          "content-range": `bytes ${offset}-${end}/${totalBytes}`,
-        },
-        body: createReadStream(path, {
-          start: offset,
-          end,
-        }) as unknown as RequestInit["body"],
-        duplex: "half",
-      } as RequestInit & { duplex: "half" });
-      await onProgress();
-      rejectUploadRedirect(response);
-      if (response.status === 308) {
-        const next = resumableOffset(response);
-        if (next <= offset || next > totalBytes)
+      const requestBody = ownReadable(createReadStream(path, {
+        start: offset,
+        end,
+      }));
+      try {
+        const response = await fetch(uploadUrl, {
+          method: "PUT",
+          // GCS uses 308 as the resumable protocol's normal "committed so far"
+          // response. Native fetch classifies 308 as an HTTP redirect before the
+          // caller can inspect it when redirect="error". Keep the response
+          // observable and reject every non-protocol 3xx below.
+          redirect: "manual",
+          signal: AbortSignal.any([
+            absolute,
+            AbortSignal.timeout(REMOTE_PUSH_STALL_TIMEOUT_MS),
+            ...(transferSignal ? [transferSignal] : []),
+          ]),
+          headers: {
+            "content-type": "application/zstd",
+            "content-length": String(end - offset + 1),
+            "content-range": `bytes ${offset}-${end}/${totalBytes}`,
+          },
+          body: requestBody.stream as unknown as RequestInit["body"],
+          duplex: "half",
+        } as RequestInit & { duplex: "half" });
+        await onProgress();
+        rejectUploadRedirect(response);
+        if (response.status === 308) {
+          requestBody.throwIfFailed();
+          const next = resumableOffset(response);
+          if (next <= offset || next > totalBytes)
+            throw new Error(
+              "GCS resumable upload returned an invalid committed range",
+            );
+          offset = next;
+          transientFailures = 0;
+          continue;
+        }
+        const payload = await response.json().catch(() => null);
+        if (!response.ok)
           throw new Error(
-            "GCS resumable upload returned an invalid committed range",
+            `GCS resumable evidence upload failed (${response.status})`,
           );
-        offset = next;
-        transientFailures = 0;
-        continue;
+        requestBody.throwIfFailed();
+        const generation = completedUploadGeneration(response, payload);
+        if (!generation)
+          throw new Error(
+            "GCS resumable upload response omitted the exact generation",
+          );
+        return generation;
+      } finally {
+        // Finish closing this range before any status query, retry or return.
+        await requestBody.close();
       }
-      const payload = await response.json().catch(() => null);
-      if (!response.ok)
-        throw new Error(
-          `GCS resumable evidence upload failed (${response.status})`,
-        );
-      const generation = completedUploadGeneration(response, payload);
-      if (!generation)
-        throw new Error(
-          "GCS resumable upload response omitted the exact generation",
-        );
-      return generation;
     } catch (error) {
       if (transferSignal?.aborted)
         throw transferSignal.reason instanceof Error
@@ -3441,12 +3455,19 @@ async function* multipartPolarBody(
   for (const upload of uploads) {
     await onProgress();
     yield multipartUploadHeader(boundary, upload);
-    for await (const chunk of createReadStream(
+    const source = ownReadable(createReadStream(
       localMultipartSourcePath(upload.storageKey),
-    )) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      await onProgress();
-      yield buffer;
+    ));
+    try {
+      for await (const chunk of source.stream) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        await onProgress();
+        yield buffer;
+      }
+    } finally {
+      // Readable.from(generator).close can precede this file's close unless
+      // the generator joins its own source cleanup.
+      await source.close();
     }
     await onProgress();
     yield Buffer.from("\r\n");
@@ -5116,6 +5137,12 @@ export async function deliverNextProgressiveWorkerArchive(
       conflictIds?: unknown[];
       progressiveArchiveReceipts?: unknown[];
     } | null;
+    const requestBody = ownReadable(Readable.from(
+      multipartPolarBody(boundary, manifestJson, uploads, async () => {
+        uploadAbort.progress();
+        transferLease!.throwIfFailed();
+      }),
+    ));
     try {
       const response = await fetch(`${syncBase(settings)}/polars`, {
         method: "POST",
@@ -5128,20 +5155,20 @@ export async function deliverNextProgressiveWorkerArchive(
             multipartPolarContentLength(boundary, manifestJson, uploads),
           ),
         },
-        body: Readable.from(
-          multipartPolarBody(boundary, manifestJson, uploads, async () => {
-            uploadAbort.progress();
-            transferLease!.throwIfFailed();
-          }),
-        ) as unknown as RequestInit["body"],
+        body: requestBody.stream as unknown as RequestInit["body"],
       } as RequestInit & { duplex: "half" });
       body = (await response.json().catch(() => null)) as typeof body;
       if (!response.ok)
         throw new Error(
           `Progressive archive import failed (${response.status})`,
         );
+      requestBody.throwIfFailed();
     } finally {
-      uploadAbort.dispose();
+      try {
+        await requestBody.close();
+      } finally {
+        uploadAbort.dispose();
+      }
     }
     let custodyReceipt =
       body?.progressiveArchiveReceipts?.length === 1
@@ -5710,6 +5737,9 @@ async function pushOneRemoteResult(
         lastSweeperHeartbeat = now;
       }
     };
+    const requestBody = ownReadable(Readable.from(
+      multipartPolarBody(boundary, manifestJson, uploads, onProgress),
+    ));
     const init: RequestInit & { duplex: "half" } = {
       method: "POST",
       signal: AbortSignal.any([uploadAbort.signal, transferLease.signal]),
@@ -5718,9 +5748,7 @@ async function pushOneRemoteResult(
         "content-type": `multipart/form-data; boundary=${boundary}`,
         "content-length": String(contentLength),
       },
-      body: Readable.from(
-        multipartPolarBody(boundary, manifestJson, uploads, onProgress),
-      ) as unknown as RequestInit["body"],
+      body: requestBody.stream as unknown as RequestInit["body"],
       duplex: "half",
     };
     let response: Response;
@@ -5739,8 +5767,13 @@ async function pushOneRemoteResult(
       responsePayload = (await response
         .json()
         .catch(() => null)) as typeof responsePayload;
+      if (response.ok) requestBody.throwIfFailed();
     } finally {
-      uploadAbort.dispose();
+      try {
+        await requestBody.close();
+      } finally {
+        uploadAbort.dispose();
+      }
     }
     const transferFailure = await transferLease.stop();
     transferLease = null;

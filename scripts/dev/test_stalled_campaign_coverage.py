@@ -361,6 +361,47 @@ def authority_report() -> ET.Element:
     return suite
 
 
+TRANSFER_CASES = [
+    ("transfer-original-identity", "test/remote-evidence-upload.test.ts", "uploads exact tar.zst bytes through an opaque capability without credentials"),
+    ("transfer-resume-range", "test/remote-evidence-upload.test.ts", "resumes at the exact committed byte and rejects local size drift"),
+    ("transfer-redirect-refusal", "test/remote-evidence-upload.test.ts", "rejects redirects and never follows the capability to another host"),
+    ("transfer-early-http", "test/remote-evidence-upload.test.ts", "closes a live file before querying upload status after an early HTTP response"),
+    ("transfer-early-completed-false", "test/remote-evidence-upload.test.ts", "closes an early completed request before returning (partial=false)"),
+    ("transfer-early-completed-true", "test/remote-evidence-upload.test.ts", "closes an early completed request before returning (partial=true)"),
+    ("transfer-range-boundary", "test/remote-evidence-upload.test.ts", "closes every early 308 range before opening the next exact range"),
+    ("transfer-failed-range-early-503", "test/remote-evidence-upload.test.ts", "closes the failed range before a status query can certify completion: early-503"),
+    ("transfer-failed-range-throw-before-open", "test/remote-evidence-upload.test.ts", "closes the failed range before a status query can certify completion: throw-before-open"),
+    ("transfer-terminal-redirect", "test/remote-evidence-upload.test.ts", "closes an unconsumed terminal request without relaxing authority: redirect"),
+    ("transfer-terminal-lease-abort", "test/remote-evidence-upload.test.ts", "closes an unconsumed terminal request without relaxing authority: lease-abort"),
+    ("transfer-pending-open", "test/owned-readable.test.ts", "joins a pending open and makes cleanup idempotent"),
+    ("transfer-read-error", "test/owned-readable.test.ts", "keeps a source read error observable while cleanup closes the descriptor"),
+    ("transfer-multipart-false", "test/owned-readable.test.ts", "closes the inner file before its multipart wrapper completes (failure=false)"),
+    ("transfer-multipart-true", "test/owned-readable.test.ts", "closes the inner file before its multipart wrapper completes (failure=true)"),
+    ("transfer-pinned-200", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (200)"),
+    ("transfer-pinned-503", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (503)"),
+    ("transfer-multipart-retry", "test/remote-solver-validation.test.ts", "remote solver push validation regressions > persists a failed point delivery and retries only undelivered results"),
+]
+
+
+def transfer_report() -> ET.Element:
+    suite = ET.Element("testsuite", name="Vitest transfer lifecycle fixture")
+    for _, module, name in TRANSFER_CASES:
+        ET.SubElement(suite, "testcase", classname=module, name=name)
+    return suite
+
+
+@pytest.mark.parametrize("guard,module,name", TRANSFER_CASES)
+def test_transfer_gate_refuses_a_skipped_or_duplicated_variant(tmp_path, guard, module, name):
+    suite = transfer_report()
+    skipped = next(case for case in suite if case.get("name") == name)
+    ET.SubElement(skipped, "skipped")
+    suite.append(deepcopy(next(case for case in suite if case is not skipped)))
+    result, coverage = verify(tmp_path, suite, "transfer-close")
+    assert result.returncode == 1
+    assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
+    assert int(coverage.get("failures")) == 1
+
+
 MEDIA_UPLOAD_CASES = [
     ("upload-discovery-eligibility", "test/retention.test.ts", "media upload discovery > matches legacy eligibility for mixed identities and preserves every existing storage row"),
     ("upload-discovery-ordering", "test/retention.test.ts", "media upload discovery > keeps stable oldest-first limits, duplicate-content identities and late old arrivals without skips"),
@@ -386,7 +427,7 @@ def unexecute(suite, name, missing_kind):
         ET.SubElement(case, missing_kind)
 
 
-@pytest.mark.parametrize("profile,report", [("engine", engine_report), ("recovery-operations", recovery_operations_report), ("authority", authority_report), ("media-uploads", media_upload_report)])
+@pytest.mark.parametrize("profile,report", [("engine", engine_report), ("recovery-operations", recovery_operations_report), ("authority", authority_report), ("transfer-close", transfer_report), ("media-uploads", media_upload_report)])
 def test_r5_reports_include_all_existing_and_new_required_passes(tmp_path, profile, report):
     result, coverage = verify(tmp_path, report(), profile)
     assert result.returncode == 0, result.stderr
@@ -552,6 +593,12 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     _, *authority = profile_setup(tmp_path, "authority", dict(os.environ))
     assert authority == ["@aerodb/sweeper", "test/progressive-cfd-jobs.test.ts", "test/progressive-remote-admission.test.ts",
                          "test/admission-predicate-transitions.test.ts", "test/closed-progressive-retention.test.ts", "test/progressive-parallel-admission.test.ts"]
+    transfers = [case for case in checks["backend-integration"]["cases"] if case["id"] == "transfer-close"]
+    assert transfers == [{"id": "transfer-close", "args": ["transfer-close"], "postgres": "default"}]
+    _, *selected = profile_setup(tmp_path, "transfer-close", dict(os.environ))
+    assert selected[:-2] == ["@aerodb/sweeper", *dict.fromkeys(module for _, module, _ in TRANSFER_CASES)]
+    assert selected[-2] == "-t"
+    assert all(re.search(selected[-1], name) for _, _, name in TRANSFER_CASES)
     uploads = [case for case in checks["backend-integration"]["cases"] if case["id"] == "media-uploads"]
     assert uploads == [{"id": "media-uploads", "args": ["media-uploads"], "postgres": "default"}]
     _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
