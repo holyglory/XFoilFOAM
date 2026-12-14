@@ -245,6 +245,8 @@ async function prepare(
   };
 }
 
+// Each integration case includes database setup, archive I/O and rollback.
+// Its 120-second timeout is separate from the production timing assertions.
 async function fixture(
   run: (f: Fixture) => Promise<void>,
   inline = false,
@@ -940,7 +942,7 @@ it("retains every original and ordinary eligibility when the compressed archived
     );
     expect(prepared).not.toBeNull();
   }, true);
-});
+}, 120000);
 
 it.each([
   "missing",
@@ -1124,6 +1126,7 @@ it.each([
       expect(await coveredRows(f)).toEqual([]);
     });
   },
+  120000,
 );
 
 it("cancels real cold authentication without blocking the front thread or retaining a worker", async () => {
@@ -1193,7 +1196,7 @@ it("refuses an expired historical preparation without reopening its original", a
     expect(read).not.toHaveBeenCalled();
     expect(await coveredRows(f)).toEqual([]);
   }, true);
-});
+}, 120000);
 
 it.each([
   { members: 2, resultBytes: 18_000_000, points: 1, inline: false },
@@ -1353,7 +1356,7 @@ it("refuses an authenticated archived history after one stored evidence sample c
       },
     },
   );
-});
+}, 120000);
 
 it.each([true, false])(
   "the ordinary backlog drain covers only exact terminal snapshots without acquiring evidence leases (inline=%s)",
@@ -1403,6 +1406,7 @@ it.each([true, false])(
       ).toMatchObject({ kind: "staged", sequence: 3473 });
     }, inline);
   },
+  120000,
 );
 
 it("restores ordinary staging eligibility when the genuine source point or its hub acknowledgement disappears", async () => {
@@ -1432,7 +1436,7 @@ it("restores ordinary staging eligibility when the genuine source point or its h
     );
     expect(await coveredRows(f)).toHaveLength(0);
   }, true);
-});
+}, 120000);
 
 it("replaces per-sequence terminal staging with one indexed proof page on the same original reports", async () => {
   await fixture(async (f) => {
@@ -1562,7 +1566,7 @@ it("uses an authenticated cold 0209 staged original and keeps a reopened promise
     ).toBe(true);
     expect(claim).toHaveBeenCalledOnce();
   });
-});
+}, 120000);
 it("invalidates existing coverage when a competing attempt appears on another staged sequence", async () => {
   await fixture(async (f) => {
     await prepareBackground(f);
@@ -1577,7 +1581,7 @@ it("invalidates existing coverage when a competing attempt appears on another st
       await f.db.execute(progressiveStagingSelectionSql(false)),
     ).toHaveLength(1);
   });
-});
+}, 120000);
 it("routes new AoA progress, changed coefficients and new failed evidence through the normal lease", async () => {
   await fixture(
     async (f) => {
@@ -1648,7 +1652,7 @@ it("routes new AoA progress, changed coefficients and new failed evidence throug
     true,
     [0, 1],
   );
-});
+}, 120000);
 
 it("checks every staged envelope against its own warm status before reusing shared result text", async () => {
   await fixture(async (f) => {
@@ -1729,7 +1733,7 @@ it("checks every staged envelope against its own warm status before reusing shar
     });
     expect(await protectedState(f)).toEqual(before);
   });
-});
+}, 120000);
 
 it("checks each signed envelope and preserves a one-sample history change on repeated normalized results", async () => {
   await fixture(async (f) => {
@@ -1823,7 +1827,7 @@ it("checks each signed envelope and preserves a one-sample history change on rep
     });
     await expect(whole.verify()).rejects.toThrow("canonical signature");
   });
-});
+}, 120000);
 
 it("authenticates each reconstructed result across consecutive and changing payloads, then replays exact originals", async () => {
   await fixture(async (f) => {
@@ -1979,7 +1983,7 @@ it("authenticates each reconstructed result across consecutive and changing payl
     );
     expect(await protectedState(f)).toEqual(before);
   });
-});
+}, 120000);
 
 it("reclaims all 36 original-page duplicates using an already-cold genuinely staged source, preserving scientific identities", async () => {
   await fixture(async (f) => {
@@ -2100,7 +2104,7 @@ it("reclaims all 36 original-page duplicates using an already-cold genuinely sta
       },
     });
   });
-});
+}, 120000);
 
 it("revisits earlier pages safely once a later page authenticates the genuine staged source", async () => {
   await fixture(async (f) => {
@@ -2125,7 +2129,7 @@ it("revisits earlier pages safely once a later page authenticates the genuine st
     });
     expect(await protectedState(f)).toEqual(before);
   });
-});
+}, 120000);
 
 it("keeps a payload across pages and deletes only its known last reference; unrelated unreferenced science stays intact", async () => {
   await fixture(async (f) => {
@@ -2180,7 +2184,7 @@ it("keeps a payload across pages and deletes only its known last reference; unre
       ),
     ).toEqual(scienceBefore);
   });
-});
+}, 120000);
 
 it.each([
   "changed-point",
@@ -2241,6 +2245,7 @@ it.each([
       expect(await protectedState(f)).toEqual(before);
     });
   },
+  120000,
 );
 
 it("recognizes an inline duplicate through its exact result text", async () => {
@@ -2263,7 +2268,7 @@ it("recognizes an inline duplicate through its exact result text", async () => {
       },
     });
   });
-});
+}, 120000);
 
 it("honors hub report references and does not prune an unrelated or replay-only unreferenced payload", async () => {
   await fixture(async (f) => {
@@ -2309,4 +2314,4 @@ it("honors hub report references and does not prune an unrelated or replay-only 
       },
     });
   });
-});
+}, 120000);
