@@ -1749,6 +1749,46 @@ def test_recovery_explicitly_restarts_only_the_proven_delayed_history_pair(faile
     assert (run_dir / "operator.json").is_file()
 
 
+def test_recovery_accepts_the_exact_current_watcher_wants_edge(failed_history_pair, monkeypatch):
+    state, live, _, _, run_dir, actions, _ = failed_history_pair
+    watcher, backup = ops.HISTORY_PAIR
+    # This mirrors the real transition: the saved prior unit omitted Wants,
+    # while the current terminal row has only its paired backup as a Wants edge.
+    state["units"][watcher].pop("Wants", None)
+    live[watcher]["Wants"] = backup
+
+    saved = run_history_recovery(failed_history_pair, monkeypatch)
+
+    assert actions == [("start", backup)]
+    assert saved["failedHistoryPairRecoveries"][-1]["completedAt"]
+    assert not (ops.CONTROL / "active-rewrite.json").exists()
+    assert (run_dir / "operator.json").is_file()
+
+
+@pytest.mark.parametrize("edge", [
+    ("Wants", "unrelated.service"),
+    ("Requires", ops.HISTORY_PAIR[1]),
+    ("BindsTo", ops.HISTORY_PAIR[1]),
+    ("Upholds", ops.HISTORY_PAIR[1]),
+])
+def test_recovery_refuses_unproven_watcher_service_edges(failed_history_pair, monkeypatch, edge):
+    state, live, _, _, run_dir, actions, _ = failed_history_pair
+    watcher, _backup = ops.HISTORY_PAIR
+    # Keep the older definition free of these optional fields so the check
+    # exercises the current dependency allowlist rather than a stale mismatch.
+    for key in ("Requires", "Wants", "BindsTo", "Upholds"):
+        state["units"][watcher].pop(key, None)
+    key, target = edge
+    live[watcher][key] = target
+
+    with pytest.raises(RuntimeError, match="start would activate another service"):
+        run_history_recovery(failed_history_pair, monkeypatch)
+
+    saved = json.loads((run_dir / "operator.json").read_text())
+    assert actions == [] and "failedHistoryPairRecoveries" not in saved
+    assert (ops.CONTROL / "active-rewrite.json").exists()
+
+
 @pytest.mark.parametrize("fault", [
     "unsubmitted", "touched", "whole-rewrite", "host-running", "no-snapshot", "uncommitted",
     "cancelled-rewrite", "failed-readiness", "failed-recovery", "failed-later-recovery",

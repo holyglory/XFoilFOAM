@@ -1053,11 +1053,20 @@ def recover_failed_history_pair(state, save, recovered, discover=None, control=N
         ):
             raise RuntimeError(refusal + "missing exact parent dependency proof")
         for name in HISTORY_PAIR:
-            service_edges = {
-                target for key in ("Requires", "Wants", "BindsTo", "Upholds")
-                for target in rows[name].get(key, "").split() if target.endswith(".service")
-            }
-            if service_edges - ({watcher} if name == backup else set()):
+            service_edges = [
+                (key, target)
+                for key in ("Requires", "Wants", "BindsTo", "Upholds")
+                for target in rows[name].get(key, "").split()
+                if target.endswith(".service")
+            ]
+            if name == watcher:
+                # The dependency proof above establishes backup -> watcher.
+                # A current systemd watcher may also expose the exact
+                # reciprocal Wants edge; older captures may have omitted it.
+                if service_edges not in ([], [("Wants", backup)]):
+                    raise RuntimeError(refusal + "start would activate another service")
+                continue
+            if {target for _key, target in service_edges} - {watcher}:
                 raise RuntimeError(refusal + "start would activate another service")
         try:
             times = {}
