@@ -3440,7 +3440,8 @@ export async function uploadBrokeredEvidenceFile(
             ...(transferSignal ? [transferSignal] : []),
           ]),
           headers: {
-            "content-length": "0",
+            // Native fetch supplies Content-Length: 0 for a bodyless PUT;
+            // setting it here duplicates the header in Undici.
             "content-range": `bytes */${totalBytes}`,
           },
         });

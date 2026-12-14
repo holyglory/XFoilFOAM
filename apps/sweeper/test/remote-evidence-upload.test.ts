@@ -199,21 +199,10 @@ it.each(["completed", "resume"] as const)(
   const committedBytes = 256 * 1024;
   const resumedRange = `bytes ${committedBytes}-${bytes - 1}/${bytes}`;
   const resumedChunks: Buffer[] = [];
-  // Retain only bounded protocol metadata. Never capture the request URL,
-  // arbitrary headers, error messages, or a token-bearing error cause.
-  const safeRange = (value: string | null | undefined) =>
-    value && /^bytes (?:\*|[0-9]+-[0-9]+)\/[0-9]+$/.test(value) && value.length <= 100
-      ? value : null;
-  const safeLength = (value: string | null | undefined) =>
-    value && /^[0-9]{1,20}$/.test(value) ? value : null;
-  const sentRequests: Array<{
-    method: string | null; range: string | null; length: string | null;
-    body: boolean; signalAborted: boolean | undefined; status?: number;
-    failure?: string;
-  }> = [];
+  const statuses: number[] = [];
   const receivedRequests: Array<{
-    method: string | null; range: string | null; length: string | null;
-    authorization: boolean; chunked: boolean; status?: number;
+    method: string | undefined; range: string | undefined; lengths: string[];
+    authorization: boolean; chunked: boolean;
   }> = [];
   let closedAtQuery = false;
   let stoppedAtQuery = false;
@@ -223,16 +212,17 @@ it.each(["completed", "resume"] as const)(
     const range = request.headers["content-range"];
     ranges.push(range);
     if (receivedRequests.length < 16) {
-      const received = {
-        method: request.method === "PUT" ? "PUT" : null,
-        range: safeRange(range),
-        length: safeLength(request.headers["content-length"]),
+      receivedRequests.push({
+        method: request.method,
+        range,
+        // Inspect raw headers: the normalized view can hide duplicates.
+        lengths: request.rawHeaders.filter((_header, index) =>
+          index % 2 === 1 &&
+          request.rawHeaders[index - 1]!.toLowerCase() === "content-length",
+        ),
         authorization: request.headers.authorization !== undefined,
         chunked: request.headers["transfer-encoding"] === "chunked",
-        status: undefined as number | undefined,
-      };
-      receivedRequests.push(received);
-      response.once("finish", () => { received.status = response.statusCode; });
+      });
     }
     if (range === "bytes */" + bytes) {
       closedAtQuery = sources.length === 1 && fileClosed(sources[0]!);
@@ -265,36 +255,20 @@ it.each(["completed", "resume"] as const)(
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Missing test listener");
     const url = "http://127.0.0.1:" + address.port + "/upload";
-    vi.stubGlobal("fetch", (_input: string, init: RequestInit) => {
-      const headers = new Headers(init.headers);
-      const sent: (typeof sentRequests)[number] = {
-        method: init.method === "PUT" ? "PUT" : null,
-        range: safeRange(headers.get("content-range")),
-        length: safeLength(headers.get("content-length")),
-        body: init.body != null,
-        signalAborted: init.signal?.aborted,
-      };
-      if (sentRequests.length < 16) sentRequests.push(sent);
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      expect(input).toBe(validCapability);
+      expect(init.redirect).toBe("manual");
       if (init.body) {
         sources.push(init.body as unknown as ReadStream);
         uploadSignals.push(init.signal);
       } else {
+        expect(init.body).toBeUndefined();
+        expect(new Headers(init.headers).get("content-length")).toBeNull();
         queryStartedActive = init.signal?.aborted === false;
       }
-      return nativeFetch(url, init).then((response) => {
-        sent.status = response.status;
-        return response;
-      }, (error: unknown) => {
-        const cause = error && typeof error === "object"
-          ? (error as { cause?: { code?: unknown } }).cause : undefined;
-        const code = cause?.code;
-        sent.failure = typeof code === "string" && [
-          "UND_ERR_SOCKET", "UND_ERR_REQ_CONTENT_LENGTH_MISMATCH",
-          "UND_ERR_INVALID_ARG", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
-          "ECONNRESET", "ECONNREFUSED", "EPIPE", "ABORT_ERR",
-        ].includes(code) ? code : "transport-error";
-        throw error;
-      });
+      const response = await nativeFetch(url, init);
+      statuses.push(response.status);
+      return response;
     });
     await expect(uploadBrokeredEvidenceFile(
       validCapability, expectedCapability, "early-http.tar.zst", bytes,
@@ -305,13 +279,12 @@ it.each(["completed", "resume"] as const)(
       "bytes */" + bytes,
       ...(recovery === "resume" ? [resumedRange] : []),
     ]);
-    expect(receivedRequests.map(({ method, range, length, authorization, chunked }) => ({
-      method, range, length, authorization, chunked,
-    }))).toEqual([
-      { method: "PUT", range: `bytes 0-${bytes - 1}/${bytes}`, length: String(bytes), authorization: false, chunked: false },
-      { method: "PUT", range: `bytes */${bytes}`, length: "0", authorization: false, chunked: false },
+    expect(statuses).toEqual(recovery === "resume" ? [503, 308, 200] : [503, 200]);
+    expect(receivedRequests).toEqual([
+      { method: "PUT", range: `bytes 0-${bytes - 1}/${bytes}`, lengths: [String(bytes)], authorization: false, chunked: false },
+      { method: "PUT", range: `bytes */${bytes}`, lengths: ["0"], authorization: false, chunked: false },
       ...(recovery === "resume" ? [{
-        method: "PUT", range: resumedRange, length: String(bytes - committedBytes), authorization: false, chunked: false,
+        method: "PUT", range: resumedRange, lengths: [String(bytes - committedBytes)], authorization: false, chunked: false,
       }] : []),
     ]);
     expect(receivedBeforeReply).toBeLessThan(bytes);
@@ -326,17 +299,6 @@ it.each(["completed", "resume"] as const)(
       expect(resumedBody.length).toBe(bytes - committedBytes);
       expect(resumedBody.every((byte) => byte === 0x5a)).toBe(true);
     }
-  } catch (error) {
-    console.error("Live resumable upload diagnostics", JSON.stringify({
-      recovery, totalBytes: bytes, committedBytes, sentRequests, receivedRequests,
-      closedAtQuery, stoppedAtQuery, queryStartedActive, receivedBeforeReply,
-      sourceCount: sources.length,
-      sources: sources.slice(0, 8).map((source) => ({
-        closed: fileClosed(source), bytesRead: source.bytesRead,
-      })),
-      uploadSignalsAborted: uploadSignals.slice(0, 8).map((signal) => signal?.aborted),
-    }));
-    throw error;
   } finally {
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
     server.closeAllConnections();
@@ -408,6 +370,9 @@ it.each(["early-503", "throw-before-open"] as const)(
     let queryHeaders: Headers | undefined;
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
       calls++;
+      expect(init.method).toBe("PUT");
+      expect(init.redirect).toBe("manual");
+      expect(new Headers(init.headers).get("authorization")).toBeNull();
       if (calls === 1) {
         if (failure === "throw-before-open") {
           bodies.push(init.body as unknown as ReadStream);
@@ -416,6 +381,7 @@ it.each(["early-503", "throw-before-open"] as const)(
         await unconsumedRequest(init, bodies, false);
         return new Response("unavailable", { status: 503 });
       }
+      expect(init.body).toBeUndefined();
       queryHeaders = new Headers(init.headers);
       closedBeforeStatusQuery = bodies.every(fileClosed);
       return new Response(null, { status: 200, headers: { "x-goog-generation": "9007199254740993123" } });
@@ -426,7 +392,7 @@ it.each(["early-503", "throw-before-open"] as const)(
       )).resolves.toBe("9007199254740993123");
       expect(calls).toBe(2);
       expect(queryHeaders!.get("content-range")).toBe("bytes */" + bytes.length);
-      expect(queryHeaders!.get("content-length")).toBe("0");
+      expect(queryHeaders!.get("content-length")).toBeNull();
       expect(closedBeforeStatusQuery).toBe(true);
       expect(bodies.every(fileClosed)).toBe(true);
     } finally { await closeCapturedBodies(bodies); }
