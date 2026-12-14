@@ -13,6 +13,8 @@ import { OPENCFD_2606_ENGINE } from "@aerodb/engine-client";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { fstatSync, type ReadStream } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -586,19 +588,100 @@ it.each(["prefix", "suffix"] as const)(
 );
 
 
-it.each([200, 503])("closes its pinned FileHandle when the hub answers before consuming the page (%i)", async (status) => {
-  const f = await fixture();
-  let source: Readable | undefined;
-  vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
-    source = init.body as unknown as Readable;
-    // Do not drain the source; a returned HTTP response is not EOF proof.
-    return new Response(status === 200 ? JSON.stringify(f.archive) : "unavailable", { status });
-  }));
-  const upload = putWorkerReportBundle(f.db, f.path,
-    { sha256: f.sha256, byteSize: f.bytes.length }, f.executionId,
-  );
-  if (status === 200) await expect(upload).resolves.toEqual(f.archive);
-  else await expect(upload).rejects.toThrow(/upload failed \(503\)/);
+async function closeCapturedUpload(source: ReadStream | undefined) {
+  if (!source || source.closed) return;
+  const closed = new Promise<void>((resolve) => source.once("close", resolve));
+  const ignore = () => undefined;
+  source.on("error", ignore);
+  source.destroy();
+  await closed;
+  source.off("error", ignore);
+}
+
+function expectPinnedUploadClosed(source: ReadStream | undefined, fd: number | undefined) {
   expect(source).toBeDefined();
   expect(source!.closed).toBe(true);
-});
+  expect(source).toHaveProperty("fd", null);
+  expect(fd).toBeTypeOf("number");
+  expect(() => fstatSync(fd!)).toThrow(/EBADF/);
+}
+
+it.each([
+  [200, false],
+  [503, false],
+  [200, true],
+  [503, true],
+] as const)(
+  "closes its pinned FileHandle when the hub answers before consuming the page (%i, partial=%s)",
+  async (status, partial) => {
+    const f = await fixture();
+    let source: ReadStream | undefined;
+    let fd: number | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      source = init.body as unknown as ReadStream;
+      fd = Reflect.get(source, "fd");
+      expect(fstatSync(fd!).isFile()).toBe(true);
+      if (partial) {
+        if (source.readableLength === 0) await once(source, "readable");
+        expect(source.read(1)).toHaveLength(1);
+      }
+      // Do not drain the source; a returned HTTP response is not EOF proof.
+      expect(source.readableEnded).toBe(false);
+      return new Response(status === 200 ? JSON.stringify(f.archive) : "unavailable", { status });
+    }));
+    try {
+      const upload = putWorkerReportBundle(f.db, f.path,
+        { sha256: f.sha256, byteSize: f.bytes.length }, f.executionId,
+      );
+      if (status === 200) await expect(upload).resolves.toEqual(f.archive);
+      else await expect(upload).rejects.toThrow(/upload failed \(503\)/);
+      // Assert immediately at settlement; cleanup below must not make this pass.
+      expectPinnedUploadClosed(source, fd);
+    } finally {
+      await closeCapturedUpload(source);
+    }
+  },
+);
+
+it.each(["transport", "abort", "source", "pending-source", "receipt"] as const)(
+  "closes its pinned FileHandle and preserves a %s error without an unhandled stream error",
+  async (failure) => {
+    const f = await fixture();
+    const reason = new Error(`synthetic ${failure} failure`);
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    let source: ReadStream | undefined;
+    let fd: number | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      source = init.body as unknown as ReadStream;
+      fd = Reflect.get(source, "fd");
+      if (failure === "transport") throw reason;
+      if (failure === "abort") {
+        controller.abort(reason);
+        source.destroy(reason);
+        init.signal!.throwIfAborted();
+      }
+      if (failure === "source" || failure === "pending-source") {
+        const closed = new Promise<void>((resolve) => source!.once("close", resolve));
+        source.destroy(reason);
+        // No test error listener: the uploader must own the source error.
+        if (failure === "source") await closed;
+      }
+      if (failure === "receipt") {
+        return new Response(new ReadableStream({
+          start(output) { output.error(reason); },
+        }));
+      }
+      return new Response(JSON.stringify(f.archive));
+    }));
+    try {
+      await expect(putWorkerReportBundle(f.db, f.path,
+        { sha256: f.sha256, byteSize: f.bytes.length }, f.executionId,
+      )).rejects.toBe(reason);
+      expectPinnedUploadClosed(source, fd);
+    } finally {
+      timeout.mockRestore();
+      await closeCapturedUpload(source);
+    }
+  },
+);

@@ -16,6 +16,7 @@ import { registeredSharedKey } from "./registered-shared-report";
 import { currentClosedWorkerPageRead } from "./closed-worker-page-read";
 import { open } from "node:fs/promises";
 import { Readable } from "node:stream";
+import { ownReadable } from "./owned-readable";
 import type {
   ProgressiveReportArchiveIdentity,
   ProgressiveReportArchiveMember,
@@ -115,7 +116,7 @@ export async function putWorkerReportBundle<F extends "jsonl" | typeof WORKER_RE
   assertLocalIdentity(executionId, identity);
   const owned = await registeredWorkerArchiveOwner(db, executionId);
   const file = await open(path, "r");
-  let body: Readable | undefined;
+  let body: ReturnType<typeof ownReadable> | undefined;
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.size !== identity.byteSize)
@@ -139,11 +140,11 @@ export async function putWorkerReportBundle<F extends "jsonl" | typeof WORKER_RE
       throw new Error(
         "Worker report archive failed local SHA-256 verification",
       );
-    body = file.createReadStream({
+    body = ownReadable(file.createReadStream({
       start: 0,
       end: identity.byteSize - 1,
       autoClose: false,
-    });
+    }));
     const response = await fetch(
       `${archiveUrl(owned.baseUrl, executionId, identity.sha256)}?byteSize=${identity.byteSize}${format === "jsonl" ? "" : "&format=" + format}`,
       {
@@ -155,7 +156,7 @@ export async function putWorkerReportBundle<F extends "jsonl" | typeof WORKER_RE
           "content-length": String(identity.byteSize),
           "x-xfoilfoam-solver-token": owned.authToken,
         },
-        body: body as unknown as RequestInit["body"],
+        body: body.stream as unknown as RequestInit["body"],
         duplex: "half",
       } as RequestInit & { duplex: "half" },
     );
@@ -190,10 +191,17 @@ export async function putWorkerReportBundle<F extends "jsonl" | typeof WORKER_RE
       throw new Error(
         "Worker report archive receipt changed the uploaded bytes",
       );
+    body.throwIfFailed();
+    // destroy(error) records the error before its deferred event is emitted.
+    if (body.stream.errored) throw body.stream.errored;
     return archive;
   } finally {
-    body?.destroy();
-    await file.close();
+    try {
+      // An early HTTP response is not EOF: join the stream's close event too.
+      await body?.close();
+    } finally {
+      await file.close();
+    }
   }
 }
 
