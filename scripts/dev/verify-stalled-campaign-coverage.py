@@ -164,6 +164,7 @@ REQUIRED = {
         ("media-storage-path", r"^test/media-object-store\.test\.ts result media object storage > never resolves a local reclaim key outside managed media roots$", 1),
     ],
     "engine": [
+        ("combined-continuation-budget", r"\btests\.test_frame_track test_continuation_budget_stop_grades_retained_periods_honestly\[(?:7200|21600)\]$", 2),
         ("live-observation-state", r"\btests\.test_continuation test_stage_continuation_copies_state_and_locates_restart$", 1),
         ("archived-observation-state", r"\btests\.test_continuation test_archived_continuation_preserves_exact_transient_start_marker$", 1),
         ("full-observation-measured-cost", r"\btests\.test_no_shedding_urans test_full_tentative_period_observes_steady_horizon_with_measured_cost\[.*\]$", 12),

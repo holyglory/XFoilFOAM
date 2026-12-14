@@ -296,6 +296,9 @@ def engine_report() -> ET.Element:
         ("test_march_guard", "test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpoint", 16),
         *[("test_no_shedding_urans", name, count) for name, count, _ in OBSERVATION_CASES],
     ])
+    for timeout in (7200, 21600):
+        ET.SubElement(suite, "testcase", classname="tests.test_frame_track",
+                      name=f"test_continuation_budget_stop_grades_retained_periods_honestly[{timeout}]")
     ET.SubElement(suite, "testcase", classname="tests.test_no_shedding_urans", name=PRIVATE_REPLAY)
     return suite
 
@@ -469,7 +472,8 @@ def test_engine_profile_discovers_private_evidence_without_losing_portable_tests
     expected = "" if supply == "absent" else str(explicit if supply.startswith("explicit") else default)
     assert selected == expected
     assert tests == ["tests/test_continuation.py", "tests/test_compressible_case.py", "tests/test_compressible_execution.py",
-                     "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py"]
+                     "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py",
+                     "tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly"]
 
 
 def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite(tmp_path):

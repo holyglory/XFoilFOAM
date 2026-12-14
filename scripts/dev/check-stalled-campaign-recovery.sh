@@ -76,7 +76,8 @@ case "$campaign_profile" in
         export XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR="$campaign_observation_dir"
       fi
     fi
-    set -- tests/test_continuation.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_march_guard.py tests/test_solver_budget.py tests/test_rans_hold_continuation.py tests/test_no_shedding_urans.py
+    set -- tests/test_continuation.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_march_guard.py tests/test_solver_budget.py tests/test_rans_hold_continuation.py tests/test_no_shedding_urans.py \
+      tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly
     ;;
   engine-evidence)
     set -- tests/test_retention.py tests/test_evidence_archive_verify_api.py
