@@ -298,6 +298,15 @@ export async function verifyHzAttemptTransition(
         expect(row).toEqual({pointer:null,payload:original});
       };
       const settledArgs = ["--include-settled-receipts",...config];
+      const bound=await relay.worker({operation:"bound"});
+      const candidates: {id:string;archive:string|null;limiter:string|null}[]=await relay.worker({operation:"page",retained:true,settled:true,
+        after:"00000000-0000-0000-0000-000000000000",high:bound.high,limit:64});
+      const candidateIds=candidates.map(row=>row.id),ownerIndex=candidateIds.indexOf(id);
+      expect(candidateIds).toEqual((await db.execute(sql`SELECT id::text id FROM result_attempts ORDER BY id`)).map(row=>row.id));
+      expect(candidates.filter(row=>row.archive!==null)).toEqual([]);
+      expect(candidates.filter(row=>row.limiter===null).map(row=>row.id)).toEqual([id]);
+      const completeCheckpoint={after:candidateIds.at(-1),complete:true,scanned:candidates.length,excluded:candidates.length-1,
+        eligible:1,verified:1,limited:0,ownerRetry:null};
       // Both races occur after the real report, API and object proofs. The
       // failed native transaction must leave no event or projection behind.
       for (const reason of ["live_ingestion_lease","live_delivery_claim"] as const) {
@@ -306,7 +315,10 @@ export async function verifyHzAttemptTransition(
         let commits=0,prepares=0,science=0,forced=0,normal=0,hubReads=0;
         const proofs: unknown[]=[];
         const racing: AttemptRelay = {...relay,async worker(request,write) {
-          if (request.operation === "prepare") prepares++;
+          if (request.operation === "prepare" && ++prepares === 2) {
+            expect(request.ownerRetryProtocol).toBe(1);
+            expect(request.retryOwnerProof).toEqual(proofs[0]);
+          }
           if (request.operation === "science") science++;
           if (request.operation === "commit") {
             proofs.push(request.proof);
@@ -345,26 +357,47 @@ export async function verifyHzAttemptTransition(
           return relay.api(request);
         }};
         const finish=new AbortController();
-        await hzAttemptStorage(["watch",...settledArgs,"--directory",join(root,reason)],{...io,relay:racing,signal:finish.signal,report(value) {
-          reports.push(value as Record<string,any>);
-          if ((value as {complete?:boolean}).complete) finish.abort();
+        const directory=join(root,reason),messages: Record<string,any>[]=[];
+        await hzAttemptStorage(["watch",...settledArgs,"--directory",directory],{...io,relay:racing,signal:finish.signal,report(value) {
+          const message=value as Record<string,any>;
+          messages.push(message);
+          // A completed scan is reported before the summary and custody audit.
+          if (message.complete && message.checkpoint) finish.abort();
         }});
         expect({commits,prepares,science,forced,normal,hubReads}).toEqual({commits:2,prepares:2,science:2,forced:2,normal:1,hubReads:4});
         expect(proofs[1]).not.toBe(proofs[0]);
-        expect(reports.at(-1)).toMatchObject({complete:true,checkpoint:{verified:1,limited:0,ownerRetry:null}});
+        expect(messages.at(-1)).toMatchObject({complete:true,checkpoint:completeCheckpoint,
+          activeCustody:{pending:0}});
+        const saved=JSON.parse(await readFile(join(directory,"attempt-watch-settled-receipts.json"),"utf8"));
+        expect(saved).toEqual(messages.at(-1)!.checkpoint);
+        expect(messages.at(-2)).toEqual(saved);
         expect(await readStoredAttemptEvidenceText(db,id)).toBe(original);
         await hzAttemptStorage(["restore",...config,"--id",id],io);
         await unchanged();
       }
       let heldCommits=0,heldPrepares=0;
+      // The in-process hub returns Dates; RPCs and checkpoints retain JSON.
+      const proofJson=(proof: unknown): AttemptEvidenceFreshVerification => JSON.parse(JSON.stringify(proof));
+      let heldProof: AttemptEvidenceFreshVerification | undefined;
       const held: AttemptRelay = {...relay,async worker(request,write) {
-        if (request.operation === "prepare") heldPrepares++;
-        if (request.operation === "commit" && ++heldCommits === 1) await claim();
+        if (request.operation === "prepare") {
+          heldPrepares++;
+          if (request.retryOwnerProof) {
+            expect(request.ownerRetryProtocol).toBe(1);
+            expect(proofJson(request.retryOwnerProof)).toEqual(heldProof);
+          }
+        }
+        if (request.operation === "commit" && ++heldCommits === 1) {
+          heldProof=proofJson(request.proof);
+          await claim();
+        }
         return relay.worker(request,write);
       }};
       await expect(hzAttemptStorage(["migrate",...settledArgs,"--id",id],{...io,relay:held}))
         .rejects.toMatchObject({operation:"attempt_owner_retry_exhausted",category:"database_busy",retryable:false});
       expect({heldCommits,heldPrepares}).toEqual({heldCommits:1,heldPrepares:3});
+      expect(reports.at(-1)).toEqual({ownerRetryDeferred:id,reason:"live_ingestion_lease",maxAttempts:3});
+      await unchanged();
       await release();
       heldCommits=0;heldPrepares=0;
       const directory=join(root,"owner-held-watch"),stop=new AbortController();
@@ -377,25 +410,31 @@ export async function verifyHzAttemptTransition(
       await unchanged();
       const checkpoint=join(directory,"attempt-watch-settled-receipts.json");
       const waiting=JSON.parse(await readFile(checkpoint,"utf8"));
-      expect(waiting).toMatchObject({after:"00000000-0000-0000-0000-000000000000",verified:0,scanned:0,complete:false,
-        ownerRetry:{row:{id},retry:{reason:"live_ingestion_lease"}}});
+      expect(waiting).toMatchObject({after:candidateIds[ownerIndex-1]??"00000000-0000-0000-0000-000000000000",
+        verified:0,scanned:ownerIndex,excluded:ownerIndex,eligible:0,limited:0,complete:false,
+        ownerRetry:{row:{id,archive:null,limiter:null},retry:{reason:"live_ingestion_lease",proof:heldProof}}});
       await release();
       const finish=new AbortController();
       let resumed=false;
       await hzAttemptStorage(["watch",...settledArgs,"--directory",directory],{...io,signal:finish.signal,relay:{...relay,worker(request,write) {
         if (!resumed && request.operation === "page") throw Error("Held owner was skipped on restart");
         if (request.operation === "prepare") {
-          expect(request.retryOwnerProof).toBeDefined();
+          expect(request.ownerRetryProtocol).toBe(1);
+          expect(request.retryOwnerProof).toEqual(waiting.ownerRetry.retry.proof);
           resumed=true;
         }
         return relay.worker(request,write);
       }},report(value) {
-        reports.push(value as Record<string,any>);
-        if ((value as {complete?:boolean}).complete) finish.abort();
+        const message=value as Record<string,any>;
+        reports.push(message);
+        if (message.complete && message.checkpoint) finish.abort();
       }});
       expect(resumed).toBe(true);
-      expect(JSON.parse(await readFile(checkpoint,"utf8"))).toMatchObject({ownerRetry:null,verified:1});
+      expect(reports.at(-1)).toMatchObject({complete:true,checkpoint:completeCheckpoint,
+        activeCustody:{pending:0}});
+      expect(JSON.parse(await readFile(checkpoint,"utf8"))).toEqual(reports.at(-1)!.checkpoint);
       await hzAttemptStorage(["restore",...config,"--id",id],io);
+      await unchanged();
       const pin={attempt:id,result:fresh.identity.resultId,job:fresh.identity.simJobId,archive:staged.id,
         generation:fresh.identity.generation,source_sha256:fresh.identity.sourceSha256,source_byte_size:fresh.identity.sourceByteSize,
         stored_sha256:fresh.identity.storedSha256,stored_byte_size:fresh.identity.storedByteSize};
@@ -413,27 +452,37 @@ export async function verifyHzAttemptTransition(
         }
         return held.worker(request,write);
       }};
+      const readRosterCheckpoint=async () => {
+        const state=JSON.parse(await readFile(join(rosterDirectory,"attempt-watch-settled-receipts.json"),"utf8"));
+        return JSON.parse(await readFile(join(rosterDirectory,`registered-${checksum}-${state.binding}`,"checkpoint.json"),"utf8"));
+      };
       for (let restart=0;restart<2;restart++) {
         const stop=new AbortController();
         await hzAttemptStorage(rosterArgs,{...io,relay:disconnected,signal:stop.signal,report(value) {
           const message=value as Record<string,any>;
-          if (message.registeredRoster?.ownerRetryDeferred) {
-            expect(message.registeredRoster).toMatchObject({after:0,ownerRetryDeferred:id});
-            stop.abort();
-          }
+          reports.push(message);
+          if (message.registeredRoster?.ownerRetryDeferred) stop.abort();
         }});
+        expect(reports.at(-1)).toEqual({registeredRoster:{after:0,total:1,ownerRetryDeferred:id,reason:"live_ingestion_lease"}});
+        expect(await readRosterCheckpoint()).toMatchObject({sha256:checksum,total:1,after:0,
+          ownerRetry:{attempt:id,retry:{reason:"live_ingestion_lease",proof:heldProof}}});
+        await unchanged();
       }
       expect({heldCommits,heldPrepares,loseRetryReply}).toEqual({heldCommits:1,heldPrepares:5,loseRetryReply:false});
       await release();
       const rosterFinish=new AbortController();
       await hzAttemptStorage(rosterArgs,{...io,signal:rosterFinish.signal,report(value) {
         const message=value as Record<string,any>;
-        if (message.registeredRoster) {
-          expect(message.registeredRoster).toMatchObject({after:1,confirmed:1,held:0});
-          rosterFinish.abort();
-        }
+        reports.push(message);
+        if (message.registeredRoster) rosterFinish.abort();
       }});
+      expect(reports.at(-1)).toEqual({registeredRoster:{after:1,total:1,confirmed:1,held:0}});
+      const rosterComplete=await readRosterCheckpoint();
+      expect(rosterComplete).toMatchObject({sha256:checksum,total:1,after:1});
+      expect(rosterComplete).not.toHaveProperty("ownerRetry");
+      expect(await readStoredAttemptEvidenceText(db,id)).toBe(original);
       await hzAttemptStorage(["restore",...config,"--id",id],io);
+      await unchanged();
       // A matching SQL error without an unchanged, acknowledged owner is still
       // integrity. Even a simultaneous live lease cannot hide real source loss.
       const [logicalPolicy] = await db.execute(sql`SELECT min_logical_bytes FROM attempt_evidence_storage_policy WHERE id=1`);
