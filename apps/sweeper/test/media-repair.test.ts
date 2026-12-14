@@ -88,6 +88,7 @@ import { createRequire } from "node:module";
 import { Readable } from "node:stream";
 import { Storage } from "@google-cloud/storage";
 import { withPreparedProgressiveRemoteRetention } from "@aerodb/db/progressive-remote-retention";
+import { verifyProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-execution";
 import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 import { readProgressiveReportArchiveText, verifyProgressiveReportArchive } from "@aerodb/db/progressive-report-archive";
 import { archiveProgressiveReportBatch } from "../src/progressive-report-archive-service";
@@ -766,6 +767,17 @@ async function withUnclassifiedSteadyRecovery(
   await withRepairedPreciseMediaFixture(db, fixtures.map(f => f.resultAttemptId), async (connection, scope) => {
     const [raw] = await connection.select({ revisionId: resultAttempts.simulationPresetRevisionId })
       .from(resultAttempts).where(eq(resultAttempts.id, fixtures[0].resultAttemptId));
+    const [signed] = await connection.execute(querySql`SELECT dispatch.solver_id,dispatch.promise_id,dispatch.envelope,
+      dispatch.content_signature AS assignment_signature,report.content_signature AS report_signature,job.request_payload
+      FROM progressive_remote_dispatches dispatch JOIN sim_jobs job ON job.id=dispatch.sim_job_id
+      JOIN progressive_remote_reports report ON report.sim_job_id=job.id AND report.sequence=1
+      WHERE job.id=${jobId}::uuid`);
+    expect(signed.report_signature, "The report and its assignment have independent identities").not.toBe(signed.assignment_signature);
+    const envelope = verifyProgressiveRemoteExecution(signed.envelope, { executionId: jobId,
+      solverId: String(signed.solver_id), promiseId: String(signed.promise_id), contentSignature: String(signed.assignment_signature) });
+    const request = signed.request_payload as { progressive: unknown; engineRequest: unknown };
+    expect(request.progressive).toEqual(envelope.scope);
+    expect(request.engineRequest).toEqual(envelope.request);
     await verify(connection, { fixtures, jobId, revisionId: raw.revisionId!, scope });
   }, {
     steady: true,
@@ -827,6 +839,23 @@ async function steadyRecoveryPublicApi(connection: DB) {
   await registerRoutes(app);
   await app.ready();
   return app;
+}
+
+async function expectSteadyRecoveryPublicResult(connection: DB, fixture: Fixture) {
+  const [cell] = await connection.select().from(results).where(eq(results.id, fixture.resultId));
+  expect(cell).toMatchObject({ status: "done", source: "solved", currentResultAttemptId: fixture.resultAttemptId,
+    simJobId: fixture.engineJobId, regime: "rans", fidelity: "rans" });
+  const [airfoil] = await connection.select({ slug: airfoils.slug }).from(airfoils).where(eq(airfoils.id, fixture.airfoilId));
+  const app = await steadyRecoveryPublicApi(connection);
+  try {
+    const response = await app.inject({ method: "GET", url: `/api/airfoils/${airfoil.slug}/sim?resultId=${fixture.resultId}` });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ resultId: fixture.resultId, status: "solved", fidelity: "rans" });
+    expect(response.json().availableFields).toContain("pressure");
+    const [manifest] = await connection.select({ id: solverEvidenceArtifacts.id }).from(solverEvidenceArtifacts)
+      .where(and(eq(solverEvidenceArtifacts.resultAttemptId, fixture.resultAttemptId), eq(solverEvidenceArtifacts.kind, "manifest")));
+    expect(response.json().evidenceArtifacts.some((artifact: { id: string }) => artifact.id === manifest.id)).toBe(true);
+  } finally { await app.close(); }
 }
 
 async function steadyRecoverySnapshot(connection: DB, jobId: string, generationId: string) {
@@ -1146,7 +1175,7 @@ describe("durable result media repair", () => {
         expect(await connection.execute(querySql`SELECT source_result_attempt_id FROM progressive_cfd_evidence_reuses
           WHERE successor_unit_id IN (${querySql.join(scope.units.map(unit => querySql`${unit.id}::uuid`), querySql`, `)})`)).toHaveLength(2);
         for (const table of ["progressive_cfd_budget_extensions", "progressive_cfd_recovery_plans", "progressive_publication_recoveries"])
-          expect(await connection.execute(querySql`SELECT id FROM ${querySql.identifier(table)}
+          expect(await connection.execute(querySql`SELECT unit_id FROM ${querySql.identifier(table)}
             WHERE unit_id IN (${querySql.join(scope.units.map(unit => querySql`${unit.id}::uuid`), querySql`, `)})`)).toHaveLength(0);
       } finally { await app.close(); }
     }, [steadyRecoveryHold(), steadyRecoveryHold(0.93), null]);
@@ -1177,6 +1206,7 @@ describe("durable result media repair", () => {
       } finally { release(); await blocker; }
       const renders = render.mock.calls.length;
       expect((await resultMediaRepairTick(connection, engine, { resultId: fixture.resultId }))).toMatchObject({ claimed: false, finalized: 1 });
+      await expectSteadyRecoveryPublicResult(connection, fixture);
       expect(render).toHaveBeenCalledTimes(renders);
       expect(await steadyRecoverySnapshot(connection, jobId, scope.generationId)).toEqual(before);
       expect(await finalizeSatisfiedResultMediaRepairs(connection, { resultId: fixture.resultId })).toMatchObject({ finalized: 0 });
@@ -1235,6 +1265,7 @@ describe("durable result media repair", () => {
             expect(await publish()).toBe("published");
             expect(reads).toBeGreaterThan(0);
             expect((await connection.select().from(results).where(eq(results.id, fixture.resultId)))[0].currentResultAttemptId).toBe(fixture.resultAttemptId);
+            await expectSteadyRecoveryPublicResult(connection, fixture);
           } else {
             await expect(publish()).rejects.toThrow();
             expect((await connection.select().from(results).where(eq(results.id, fixture.resultId)))[0].currentResultAttemptId).toBeNull();
@@ -1269,7 +1300,7 @@ describe("durable result media repair", () => {
         expect(await connection.execute(querySql`SELECT state,attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units
           WHERE id=${scope.units[0].id}::uuid`)).toEqual([{ state: "gap", attempts: 1, active_seconds: 25200, active_budget_seconds: 32400 }]);
         expect(await connection.execute(querySql`SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=${scope.units[0].id}::uuid`)).toHaveLength(0);
-        expect(await connection.execute(querySql`SELECT id FROM progressive_cfd_budget_extensions WHERE unit_id=${scope.units[0].id}::uuid`)).toHaveLength(0);
+        expect(await connection.execute(querySql`SELECT unit_id FROM progressive_cfd_budget_extensions WHERE unit_id=${scope.units[0].id}::uuid`)).toHaveLength(0);
       }, [hold]);
     });
 
@@ -1331,9 +1362,28 @@ describe("durable result media repair", () => {
           const targetId = analysisContentHash(physical);
           await connection.execute(querySql`INSERT INTO polar_analysis_targets(id,airfoil_id,physical)
             VALUES(${targetId},${original.airfoil_id}::uuid,${JSON.stringify(physical)}::jsonb)`);
-          await connection.execute(querySql`UPDATE progressive_work SET target_id=${targetId} WHERE id=${unit.workId}::uuid`);
+          // Register the alternate target before assigning it. The altered job
+          // remains a real member of the plan, but no longer matches the signature.
+          await connection.execute(querySql`INSERT INTO progressive_generation_targets(generation_id,target_id,revision_id,angles,recipes)
+            SELECT original.generation_id,${targetId},original.revision_id,original.angles,original.recipes
+            FROM progressive_generation_targets original JOIN progressive_work work
+              ON (work.generation_id,work.target_id)=(original.generation_id,original.target_id)
+            WHERE work.id=${unit.workId}::uuid`);
+          expect(await connection.execute(querySql`UPDATE progressive_work SET target_id=${targetId}
+            WHERE id=${unit.workId}::uuid RETURNING target_id`)).toEqual([{ target_id: targetId }]);
         }
-        else if (scenario === "wrong-recipe") await connection.execute(querySql`UPDATE progressive_cfd_units SET recipe=recipe||'{"changed":true}'::jsonb WHERE id=${unit.id}::uuid`);
+        else if (scenario === "wrong-recipe") {
+          // A real immutable unit cannot be changed in place. First prove this
+          // and then exercise the read-side check on a mismatched local copy.
+          await expect(connection.transaction(tx => tx.execute(querySql`UPDATE progressive_cfd_units
+            SET recipe=recipe||'{"changed":true}'::jsonb WHERE id=${unit.id}::uuid`)))
+            .rejects.toThrow("numerical recipe are immutable");
+          await connection.execute(querySql`CREATE TEMP TABLE progressive_cfd_units ON COMMIT DROP AS
+            SELECT unit.* FROM public.progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+            WHERE work.generation_id=${scope.generationId}::uuid`);
+          expect(await connection.execute(querySql`UPDATE progressive_cfd_units SET recipe=recipe||'{"changed":true}'::jsonb
+            WHERE id=${unit.id}::uuid RETURNING id`)).toEqual([{ id: unit.id }]);
+        }
         else if (scenario === "changed-signed-request") await connection.execute(querySql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
           '{engineRequest,solver,force_transient}','true') WHERE id=${jobId}::uuid`);
         else if (scenario === "revoked-sender") await connection.execute(querySql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()
@@ -1352,10 +1402,15 @@ describe("durable result media repair", () => {
             NULL::progressive_cfd_execution_stops,${JSON.stringify({ ...original, proof_signature: "0".repeat(64) })}::jsonb)`);
         }
         else if (scenario === "wrong-archive-generation") {
-          const [original] = await connection.execute(querySql`DELETE FROM sync_brokered_evidence_uploads
-            WHERE canonical_result_attempt_id=${fixture.resultAttemptId}::uuid RETURNING *`);
-          await connection.execute(querySql`INSERT INTO sync_brokered_evidence_uploads SELECT * FROM jsonb_populate_record(
-            NULL::sync_brokered_evidence_uploads,${JSON.stringify({ ...original, generation: `${original.generation}1` })}::jsonb)`);
+          await expect(connection.transaction(tx => tx.execute(querySql`DELETE FROM sync_brokered_evidence_uploads
+            WHERE canonical_result_attempt_id=${fixture.resultAttemptId}::uuid`)))
+            .rejects.toThrow("bound brokered evidence upload audit ownership is immutable");
+          // Preserve the real audit record. Test the consumer with an isolated
+          // view of the same job whose generation differs from its stored blob.
+          await connection.execute(querySql`CREATE TEMP TABLE sync_brokered_evidence_uploads ON COMMIT DROP AS
+            SELECT * FROM public.sync_brokered_evidence_uploads WHERE engine_job_id=${jobId}`);
+          expect(await connection.execute(querySql`UPDATE sync_brokered_evidence_uploads SET generation=generation||'1'
+            WHERE canonical_result_attempt_id=${fixture.resultAttemptId}::uuid RETURNING id`)).toHaveLength(1);
         }
         else if (scenario === "missing-archive-member") await connection.execute(querySql`DELETE FROM solver_evidence_artifact_members
           WHERE archive_id IN (SELECT id FROM solver_evidence_archives WHERE result_attempt_id=${fixture.resultAttemptId}::uuid) AND member_path='evidence_manifest.json'`);
@@ -1374,10 +1429,22 @@ describe("durable result media repair", () => {
             const resultId = randomUUID(), attemptId = randomUUID(), engineJobId = randomUUID();
             const cl = alpha === 6 ? 1.4 : 0.2 + alpha * 0.1;
             await connection.insert(results).values({ ...cell, id: resultId, aoaDeg: alpha, status: "done", source: "solved",
-              currentResultAttemptId: null, simJobId: null, engineJobId, engineCaseSlug: `stored-${alpha}`, cl, clCd: cl / 0.041 });
+              currentResultAttemptId: null, simJobId: null, engineJobId, engineCaseSlug: `stored-${alpha}`,
+              chord: 0.15, speed: 25, cl, clCd: cl / 0.041 });
             await connection.insert(resultAttempts).values({ ...raw, id: attemptId, resultId, simJobId: null, engineJobId,
               engineCaseSlug: `stored-${alpha}`, aoaDeg: alpha, cl, clCd: cl / 0.041,
               evidencePayload: { ...raw.evidencePayload as object, aoa_deg: alpha, cl, rans_hold_certificate: steadyRecoveryHold(cl) } });
+            // A selected result requires a manifest with this exact attempt's
+            // engine identity. Cache refresh retires orphaned selections.
+            const manifest = JSON.stringify({ engineJobId, aoa: alpha, cl });
+            await connection.insert(solverEvidenceArtifacts).values({
+              resultId, resultAttemptId: attemptId, airfoilId: fixture.airfoilId, simJobId: null,
+              engineJobId, engineCaseSlug: `stored-${alpha}`, methodKey: raw.methodKey,
+              solverImplementationId: raw.solverImplementationId, aoaDeg: alpha, kind: "manifest",
+              storageKey: `${PREFIX}/${engineJobId}/manifest.json`, mimeType: "application/json",
+              sha256: createHash("sha256").update(manifest).digest("hex"), byteSize: Buffer.byteLength(manifest),
+              metadata: { evidenceBase: `evidence/${engineJobId}` },
+            });
             await connection.update(results).set({ currentResultAttemptId: attemptId }).where(eq(results.id, resultId));
             siblingIds.push(resultId);
           }

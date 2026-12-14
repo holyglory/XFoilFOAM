@@ -450,10 +450,13 @@ export async function withRepairedProgressiveCfdEvidence(
       // A remote original remains authoritative through its registered signed
       // point receipt, including historical FULL URANS dispatched from an older
       // steady recipe. Never rewrite that recipe or infer a new steady solve.
+      // Assignment and report hashes identify different signed documents; keep
+      // separate SQL names so the driver cannot overwrite one with the other.
       const [remote] = await connection.execute(sql`
-        SELECT dispatch.solver_id, dispatch.promise_id, dispatch.envelope, dispatch.content_signature, receipt.remote_result_id,
+        SELECT dispatch.solver_id, dispatch.promise_id, dispatch.envelope,
+          dispatch.content_signature AS assignment_signature, receipt.remote_result_id,
           receipt.remote_result_attempt_id, receipt.sequence, receipt.point_content_signature,
-          report.content_signature, sender.revoked_at, promise.status AS promise_status,
+          report.content_signature AS report_signature, sender.revoked_at, promise.status AS promise_status,
           promise.registered_solver_id AS promise_solver_id
         FROM progressive_remote_dispatches dispatch
         JOIN registered_remote_solvers sender ON sender.id = dispatch.solver_id
@@ -468,7 +471,7 @@ export async function withRepairedProgressiveCfdEvidence(
       // remote source. Local or legacy guesses must retain the existing gap.
       if (steady && !remote) return "waiting";
       if (remote || source.remote_source || (job.request_payload as { remoteProgressiveExecution?: unknown }).remoteProgressiveExecution) {
-        if (!remote?.remote_result_attempt_id || !remote.content_signature || remote.revoked_at != null ||
+        if (!remote?.remote_result_attempt_id || !remote.assignment_signature || !remote.report_signature || remote.revoked_at != null ||
             remote.promise_status === "active" || remote.promise_solver_id !== remote.solver_id) return "waiting";
         const envelope = remote.envelope as { scope: unknown; request: { solver?: {
           flow_solver_family?: string; force_transient?: boolean; urans_fidelity?: string;
@@ -484,7 +487,7 @@ export async function withRepairedProgressiveCfdEvidence(
           resultAttemptId: input.resultAttemptId, remoteResultId: String(remote.remote_result_id),
           remoteResultAttemptId: String(remote.remote_result_attempt_id), aoaDeg: Number(scope.aoa_deg),
           engineCaseSlug: scope.engine_case_slug == null ? null : String(scope.engine_case_slug),
-          progressiveEvidence: { sequence: Number(remote.sequence), reportContentSignature: String(remote.content_signature),
+          progressiveEvidence: { sequence: Number(remote.sequence), reportContentSignature: String(remote.report_signature),
             pointContentSignature: String(remote.point_content_signature) },
         }); } catch (error) {
           const failure = error as { code?: unknown; cause?: { code?: unknown } };
@@ -496,7 +499,7 @@ export async function withRepairedProgressiveCfdEvidence(
           try {
             const signed = verifyProgressiveRemoteExecution(remote.envelope, {
               executionId: String(job.id), solverId: String(remote.solver_id),
-              promiseId: String(remote.promise_id), contentSignature: String(remote.content_signature),
+              promiseId: String(remote.promise_id), contentSignature: String(remote.assignment_signature),
             });
             const snapshot = scope.snapshot as SimulationSetupSnapshot;
             const physical = scope.physical as AnalysisPhysical;
