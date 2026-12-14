@@ -9012,7 +9012,7 @@ describe("progressive execution stop and settlement", () => {
     const evidence = await fixture.save(60);
     const iterations = Array.from({ length: 200 }, (_, index) => 801 + index);
     const steadyHistory = {
-      iterations, window: { start_iter: 801 },
+      iterations, window: { start_iter: 801, end_iter: 1000 },
       cl: iterations.map(() => 0.7), cd: iterations.map(() => 0.025), cm: iterations.map(() => -0.03),
     };
     const payload = {
@@ -19351,11 +19351,14 @@ describe("exact ambiguous RANS maintenance", () => {
       undefined, { chordM: selected ? 0.763921 : 0.763923 }, 1, true);
     const executionId = randomUUID(), solverId = randomUUID(), instanceId = randomUUID(), promiseId = randomUUID();
     const upstream = "https://ambiguous-rans-mirror-fixture.invalid/api/sync/v1";
-    const [recorded] = await db.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs
+    const [recorded] = await db.execute(sql`SELECT request_payload->'progressive' AS scope,
+      request_payload->'engineRequest' AS engine_request FROM sim_jobs
       WHERE id=${source.composed.jobId}::uuid`);
+    // Sign the persisted JSON request, as real remote dispatch does.
+    expect(recorded.engine_request).toEqual(JSON.parse(JSON.stringify(source.composed.request)));
     const envelope = sealProgressiveRemoteExecution({ solverId, promiseId,
       scope: { ...(recorded.scope as Record<string, unknown>), executionId },
-      request: { ...source.composed.request, execution_id: executionId } });
+      request: { ...(recorded.engine_request as PolarRequest), execution_id: executionId } });
     const [settings] = await db.execute(sql`SELECT instance_id,remote_solver_registered_id,upstream_base_url
       FROM sync_api_settings WHERE id=1`);
     const [cell] = await db.select().from(results).where(eq(results.simJobId, source.composed.jobId));
