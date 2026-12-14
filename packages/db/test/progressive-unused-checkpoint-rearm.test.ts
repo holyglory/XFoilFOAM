@@ -1,10 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { verifyLegacyCheckpointRecovery, legacyScenarios, readCheckpointRearmSettings } from "./progressive-legacy-checkpoint-rearm-fixture";
 import { sql, type SQL } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { OPENCFD_2606_ENGINE } from "../../engine-client/src/engine-identity";
 import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash } from "../src/analysis-target";
+import type { AttemptEvidenceArchiveIdentity } from "../src/attempt-evidence-catalog";
+import { projectAttemptEvidenceForConsumers } from "../src/attempt-evidence-consumers";
+import type { AttemptEvidenceProjection } from "../src/attempt-evidence-projection";
+import type { AttemptEvidenceArchiveReader } from "../src/attempt-evidence-reader";
+import { MAX_ATTEMPT_EVIDENCE_BYTES, prepareAttemptEvidenceCopy, type AttemptEvidenceCopySource } from "../src/attempt-evidence-storage";
+import { canonicalReportJson, parseReportJson, reportTextIdentity } from "../src/progressive-report-archive";
 import { createClient, type DB } from "../src/client";
 import { progressiveCheckpointOwnerSql, progressiveCheckpointRetentionHoldSql } from "../src/progressive-checkpoint-authority";
 import { progressiveCfdEffectiveBudgetSql, recoverProgressivePreciseBudgetExtensions } from "../src/progressive-cfd-budget-extension";
@@ -525,6 +531,86 @@ describe("exact stopped-source precise extension", () => {
     return { ...selected, sourceSolverId: id.solver };
   }
 
+  // Extend this real DB preview/apply fixture with the same original-text,
+  // catalog, scientific receipt and compact projection boundary as production.
+  // Only the object transport is in memory; the normal reader authenticates it.
+  async function archivedSources(input = selected, options: { metadataBytes?: number;
+    changeOriginal?: (point: Record<string, any>) => void } = {}) {
+    const sources = new Map<string, AttemptEvidenceCopySource>();
+    const catalog = new Map<string, { archiveId: string; generation: string; sha256: string }>();
+    const units: PreciseSourceRecoverySelection["units"] = [];
+    const checkpoints: SavedCheckpointConfirmation[] = [];
+    for (const unit of input.units) {
+      const [row] = await client.db.execute(sql`SELECT * FROM result_attempts WHERE id=${unit.sourceResultAttemptId}::uuid`);
+      const point = row.evidence_payload as Record<string, any>;
+      point.force_history = { samples: 400,
+        t: Array.from({ length: 400 }, (_, i) => i / 10),
+        cl: Array.from({ length: 400 }, (_, i) => 0.1 + (i % 2) / 100),
+        cd: Array.from({ length: 400 }, (_, i) => 0.02 + (i % 2) / 1000),
+        cm: Array.from({ length: 400 }, () => 0) };
+      if (options.metadataBytes) point.originalDetail = "x".repeat(options.metadataBytes);
+      options.changeOriginal?.(point);
+      const digest = analysisContentHash(point);
+      await client.db.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(point)}::jsonb WHERE id=${row.id}::uuid`);
+      const [original] = await client.db.execute(sql`SELECT evidence_payload::text AS text FROM result_attempts WHERE id=${row.id}::uuid`);
+      const source: AttemptEvidenceCopySource = { attemptId: String(row.id), resultId: row.result_id as string | null,
+        simJobId: row.sim_job_id as string, payloadText: String(original.text) };
+      const plan = prepareAttemptEvidenceCopy(source);
+      const compact = projectAttemptEvidenceForConsumers(source.payloadText).projectionText;
+      const archiveId = randomUUID(), eventId = randomUUID(), generation = "18446744073709551615";
+      const removedBytes = plan.historySeries.reduce((sum, entry) => sum + entry.byteSize, 0);
+      const projection: AttemptEvidenceProjection = { version: 1, attemptId: source.attemptId, archiveId,
+        sourceSha256: plan.sourceSha256, sourceByteSize: plan.sourceByteSize,
+        sourceSemanticSha256: reportTextIdentity(canonicalReportJson(parseReportJson(source.payloadText))).sha256,
+        compactSha256: reportTextIdentity(compact).sha256,
+        compactSemanticSha256: reportTextIdentity(canonicalReportJson(parseReportJson(compact))).sha256,
+        removedPaths: plan.historySeries.map(entry => entry.path), removedLogicalBytes: removedBytes, values: {} };
+      await insert("attempt_evidence_archives", { id: archiveId, source_instance: "isolated-precise-source",
+        result_attempt_id: source.attemptId, result_id: source.resultId, sim_job_id: source.simJobId,
+        source_sha256: plan.sourceSha256, source_byte_size: plan.sourceByteSize,
+        history_series: plan.historySeries, history_byte_size: removedBytes,
+        envelope_sha256: "d".repeat(64), envelope_byte_size: plan.sourceByteSize + 1024,
+        stored_sha256: "e".repeat(64), stored_byte_size: plan.sourceByteSize,
+        crc32c: "AAAAAA==", bucket: "fixture-evidence",
+        object_key: `attempt-evidence/v1/isolated-precise-source/${source.attemptId}/${plan.sourceSha256}.json.gz`,
+        generation, verified_at: new Date().toISOString() });
+      await insert("attempt_evidence_storage_events", { id: eventId, result_attempt_id: source.attemptId,
+        archive_id: archiveId, completed: true, action: "shorten", verification: { dependencies: {
+          verifier: "server-consumers/receipt-bearing-urans-v1", sourceSha256: plan.sourceSha256, applicationSha256: digest,
+          progressiveScope: { scientific: { attemptToken: unit.sourceAttemptToken, applicationSha256: digest } } } } });
+      await insert("attempt_evidence_history_projections", { result_attempt_id: source.attemptId, archive_id: archiveId, projection });
+      await client.db.execute(sql`UPDATE result_attempts SET evidence_payload=${compact}::jsonb,
+        evidence_archive_id=${archiveId}::uuid,evidence_storage_event_id=${eventId}::uuid WHERE id=${source.attemptId}::uuid`);
+      // The reader fingerprints PostgreSQL text, whose whitespace is canonical
+      // for jsonb and may differ from the pure projection's encoding.
+      await client.db.execute(sql`UPDATE attempt_evidence_history_projections SET projection=jsonb_set(projection,'{compactSha256}',
+        to_jsonb(encode(sha256(convert_to(raw.evidence_payload::text,'UTF8')),'hex')))
+        FROM result_attempts raw WHERE raw.id=${source.attemptId}::uuid AND result_attempt_id=raw.id`);
+      await client.db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${digest} WHERE result_attempt_id=${source.attemptId}::uuid`);
+      sources.set(source.attemptId, source);
+      catalog.set(source.attemptId, { archiveId, generation, sha256: plan.sourceSha256 });
+      units.push({ ...unit, sourceEvidenceSignature: digest });
+      checkpoints.push({ ...inspected(), sourceResultAttemptId: source.attemptId, sourceEvidenceSignature: digest,
+        sourceSolverId: input.sourceSolverId, engineCaseSlug: String(row.engine_case_slug),
+        transientSubdir: String(point.continuation_transient_subdir) });
+    }
+    const read = vi.fn(async (identity: AttemptEvidenceArchiveIdentity, signal?: AbortSignal) => {
+      signal?.throwIfAborted();
+      const pin = catalog.get(identity.attemptId);
+      expect(identity).toMatchObject({ generation: pin?.generation, sourceSha256: pin?.sha256 });
+      const source = sources.get(identity.attemptId);
+      if (!source) throw new Error("Missing exact fixture archive");
+      return { ...source };
+    });
+    return { selection: { ...input, units }, checkpoints, sources, catalog, reader: { read }, read };
+  }
+
+  async function completedRegisteredSource() {
+    const remote = await registeredSource();
+    await client.db.execute(sql`UPDATE sim_jobs SET status='done',engine_state='completed' WHERE id=${id.sourceJob}::uuid`);
+    return archivedSources(remote);
+  }
+
   it("previews read-only and reopens only the reviewed origin with unchanged charges, source evidence and the existing allowance", async () => {
     const sibling = await secondAngle();
     const otherJob = randomUUID();
@@ -566,11 +652,16 @@ describe("exact stopped-source precise extension", () => {
       { apply: true, manifest: preview.manifest, checkpoints: [inspected()] })).rejects.toThrow();
   });
 
-  it.each([false, true])("uses the real claim and continuation recipe on only the original owner (registered=%s)", async remote => {
-    const selection = remote ? await registeredSource() : selected;
-    const checkpoint = { ...inspected(), sourceSolverId: selection.sourceSolverId };
-    const { manifest } = await recoverProgressivePreciseSource(client.db, selection);
-    await recoverProgressivePreciseSource(client.db, selection, { apply: true, manifest, checkpoints: [checkpoint] });
+  it.each([{ remote: false, archived: false }, { remote: true, archived: false },
+    { remote: false, archived: true }, { remote: true, archived: true }])(
+    "uses the real claim and continuation recipe on only the original owner (registered=$remote archived=$archived)", async ({ remote, archived }) => {
+    const original = remote ? await registeredSource() : selected;
+    const cold = archived ? await archivedSources(original) : undefined;
+    const selection = cold?.selection ?? original;
+    const checkpoints = cold?.checkpoints ?? [{ ...inspected(), sourceSolverId: selection.sourceSolverId }];
+    const options = { archiveReader: cold?.reader };
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selection, options);
+    await recoverProgressivePreciseSource(client.db, selection, { ...options, apply: true, manifest, checkpoints });
     await client.db.execute(sql`UPDATE sim_campaigns SET status='active'`);
     const fastWork = randomUUID();
     await insert("progressive_work", { id: fastWork, generation_id: id.generation, target_id: target, stage: 2, state: "complete" });
@@ -642,9 +733,13 @@ describe("exact stopped-source precise extension", () => {
     expect(await client.db.execute(sql`SELECT recipe FROM progressive_cfd_units`)).toEqual([{ recipe: legacyRecipe }]);
   });
 
-  it("rolls back every selected angle when a later insert fails", async () => {
+  it.each(["inline", "archived"] as const)("rolls back every selected angle when a later insert fails (%s)", async storage => {
     const fixture = await secondAngle();
-    const { manifest } = await recoverProgressivePreciseSource(client.db, fixture.selection);
+    const cold = storage === "archived" ? await archivedSources(fixture.selection) : undefined;
+    const selection = cold?.selection ?? fixture.selection;
+    const checkpoints = cold?.checkpoints ?? fixture.checkpoints;
+    const options = { archiveReader: cold?.reader };
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selection, options);
     const last = fixture.selection.units.map(u => u.unitId).sort().at(-1)!;
     // The UUID is generated by this fixture; function bodies cannot bind SQL parameters.
     await client.db.execute(sql.raw(`CREATE FUNCTION refuse_precise_source() RETURNS trigger LANGUAGE plpgsql AS
@@ -653,8 +748,8 @@ describe("exact stopped-source precise extension", () => {
       FOR EACH ROW EXECUTE FUNCTION refuse_precise_source()`);
     const before = await snapshot();
     try {
-      await expect(recoverProgressivePreciseSource(client.db, fixture.selection,
-        { apply: true, manifest, checkpoints: fixture.checkpoints })).rejects.toThrow(/isolated source insert refusal/);
+      await expect(recoverProgressivePreciseSource(client.db, selection,
+        { ...options, apply: true, manifest, checkpoints })).rejects.toThrow(/isolated source insert refusal/);
       expect(await snapshot()).toEqual(before);
       expect(await client.db.execute(sql`SELECT state,attempts,active_seconds FROM progressive_cfd_units ORDER BY aoa_deg`))
         .toEqual([{ state: "gap", attempts: 2, active_seconds: 40002 }, { state: "gap", attempts: 2, active_seconds: 40002 }]);
@@ -700,32 +795,193 @@ describe("exact stopped-source precise extension", () => {
       { apply: true, manifest, checkpoints: [inspected()] })).rejects.toThrow(/runtime is still running, stale/);
   });
 
-  it("retains archived original identity and refuses a fenced representation without changing charges", async () => {
-    const archiveId = randomUUID(), eventId = randomUUID(), storedSha = "e".repeat(64);
-    const originalSignature = analysisContentHash({ ...payload, originalDetail: "separately archived immutable detail" });
-    await insert("attempt_evidence_archives", { id: archiveId, result_attempt_id: id.raw,
-      sim_job_id: id.sourceJob, source_sha256: storedSha, source_byte_size: 123 });
-    await insert("attempt_evidence_storage_events", { id: eventId, result_attempt_id: id.raw,
-      archive_id: archiveId, completed: true, action: "shorten", verification: { dependencies: {
-        verifier: "server-consumers/receipt-bearing-urans-v1", sourceSha256: storedSha, applicationSha256: originalSignature } } });
-    await insert("attempt_evidence_history_projections", { result_attempt_id: id.raw, archive_id: archiveId,
-      projection: { sourceSha256: storedSha, sourceByteSize: 123 } });
-    await client.db.execute(sql`UPDATE result_attempts SET evidence_archive_id=${archiveId}::uuid,evidence_storage_event_id=${eventId}::uuid`);
-    await client.db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${originalSignature}`);
-    const selection = { ...selected, units: [{ ...selected.units[0], sourceEvidenceSignature: originalSignature }] };
-    const checkpoint = { ...inspected(), sourceEvidenceSignature: originalSignature };
-    const first = await recoverProgressivePreciseSource(client.db, selection);
+  it.each([0, 3 * 1024 ** 2])("reads original 400-sample archived history before locks, preserving compact metadata and charges (%i metadata bytes)", async metadataBytes => {
+    const fixture = await archivedSources(selected, { metadataBytes });
+    const { selection, checkpoints } = fixture;
+    await expect(recoverProgressivePreciseSource(client.db, selection)).rejects.toThrow(/canonical sweeper archive reader/);
+    const [compact] = await client.db.execute(sql`SELECT evidence_payload,octet_length(evidence_payload::text) AS bytes FROM result_attempts`);
+    expect(compact.evidence_payload).toMatchObject({ force_history: { samples: 400 } });
+    for (const key of ["t", "cl", "cd", "cm"]) expect((compact.evidence_payload as typeof payload).force_history[key as keyof typeof history]).toBeUndefined();
+    if (metadataBytes) expect(compact.bytes).toBeGreaterThan(2 * 1024 ** 2);
+    const archiveReader: AttemptEvidenceArchiveReader = { read: async (identity, signal) => {
+      // A separate connection must still acquire the actual admission and row
+      // locks during every read, including apply. No cloud call may hold them.
+      await client.db.transaction(async tx => {
+        const [lock] = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtextextended('progressive-cfd-admission',0)) AS held`);
+        expect(lock.held).toBe(true);
+        await tx.execute(sql`SELECT id FROM result_attempts WHERE id=${identity.attemptId}::uuid FOR UPDATE NOWAIT`);
+        await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${id.campaign}::uuid FOR UPDATE NOWAIT`);
+        await tx.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${id.unit}::uuid FOR UPDATE NOWAIT`);
+      });
+      return fixture.reader.read(identity, signal);
+    } };
+    const before = await snapshot();
+    const first = await recoverProgressivePreciseSource(client.db, selection, { archiveReader });
+    expect(first).toMatchObject({ outcome: "eligible", checkpointUsabilityVerified: false,
+      candidates: [{ activeSeconds: 40002, remainingActiveSeconds: 43200 }] });
+    expect(await snapshot()).toEqual(before);
     await client.db.execute(sql`UPDATE attempt_evidence_storage_events SET completed=false`);
     await expect(recoverProgressivePreciseSource(client.db, selection,
-      { apply: true, manifest: first.manifest, checkpoints: [checkpoint] })).rejects.toThrow(/original digest/);
+      { archiveReader, apply: true, manifest: first.manifest, checkpoints })).rejects.toThrow(/original digest/);
     expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
     await client.db.execute(sql`UPDATE attempt_evidence_storage_events SET completed=true`);
-    const { manifest } = await recoverProgressivePreciseSource(client.db, selection);
-    const before = await snapshot();
-    await recoverProgressivePreciseSource(client.db, selection, { apply: true, manifest, checkpoints: [checkpoint] });
+    const applied = await recoverProgressivePreciseSource(client.db, selection,
+      { archiveReader, apply: true, manifest: first.manifest, checkpoints });
+    expect(applied.outcome).toBe("reopened");
+    expect(fixture.read).toHaveBeenCalledTimes(2);
     expect(await snapshot()).toEqual(before);
     expect(await client.db.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units`))
       .toEqual([{ attempts: 2, active_seconds: 40002, active_budget_seconds: 43200 }]);
+    expect(await client.db.execute(sql`SELECT state,source_evidence_signature FROM progressive_cfd_budget_extensions`))
+      .toEqual([{ state: "pending", source_evidence_signature: selection.units[0].sourceEvidenceSignature }]);
+  });
+
+  it("recovers a terminal done/completed registered execution with archived budget-stopped URANS evidence", async () => {
+    const fixture = await completedRegisteredSource();
+    const before = await snapshot();
+    const preview = await recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader: fixture.reader });
+    expect(preview).toMatchObject({ outcome: "eligible", sourceIdentity: { sourceSolverId: id.solver },
+      checkpointUsabilityVerified: false, candidates: [{ sourceResultAttemptId: id.raw, activeSeconds: 40002 }] });
+    expect(await snapshot()).toEqual(before);
+    const applied = await recoverProgressivePreciseSource(client.db, fixture.selection,
+      { archiveReader: fixture.reader, apply: true, manifest: preview.manifest, checkpoints: fixture.checkpoints });
+    expect(applied.outcome).toBe("reopened");
+    expect(fixture.read).toHaveBeenCalledTimes(2);
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT state,attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units`))
+      .toEqual([{ state: "pending", attempts: 2, active_seconds: 40002, active_budget_seconds: 43200 }]);
+    expect(await client.db.execute(sql`SELECT status,regime,valid_for_polar FROM result_attempts`))
+      .toEqual([{ status: "failed", regime: "urans", valid_for_polar: false }]);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 1 }]);
+  });
+
+  it.each([
+    ["missing ingestion", sql`UPDATE sim_jobs SET "ingestedAt"=NULL`],
+    ["ingest token", sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid`],
+    ["unexpired ingest lease", sql`UPDATE sim_jobs SET ingest_lease_expires_at=clock_timestamp()+interval '1 hour'`],
+    ["missing exact stop", sql`DELETE FROM progressive_cfd_execution_stops`],
+    ["changed stop signature", sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${"f".repeat(64)}`],
+  ] as const)("keeps terminal completed-source ingestion, lease and stop guards (%s)", async (_name, mutation) => {
+    const fixture = await completedRegisteredSource();
+    const { manifest } = await recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader: fixture.reader });
+    await client.db.execute(mutation);
+    const before = await snapshot();
+    await expect(recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader: fixture.reader })).rejects.toThrow();
+    await expect(recoverProgressivePreciseSource(client.db, fixture.selection,
+      { archiveReader: fixture.reader, apply: true, manifest, checkpoints: fixture.checkpoints })).rejects.toThrow();
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it.each(["missing", "corrupt", "wrong owner"] as const)("refuses an unavailable or unauthenticated original archive (%s)", async fault => {
+    const fixture = await archivedSources();
+    const { manifest } = await recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader: fixture.reader });
+    const archiveReader: AttemptEvidenceArchiveReader = { read: async () => {
+      if (fault === "missing") throw new Error("fixture archive unavailable");
+      const source = fixture.sources.get(id.raw)!;
+      return fault === "corrupt" ? { ...source, payloadText: `${source.payloadText} ` }
+        : { ...source, simJobId: randomUUID() };
+    } };
+    const before = await snapshot();
+    await expect(recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader })).rejects.toThrow();
+    await expect(recoverProgressivePreciseSource(client.db, fixture.selection,
+      { archiveReader, apply: true, manifest, checkpoints: fixture.checkpoints })).rejects.toThrow();
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it("fails closed when the archive transport ignores cancellation", async () => {
+    const fixture = await archivedSources();
+    const { manifest } = await recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader: fixture.reader });
+    const controller = new AbortController();
+    const archiveReader: AttemptEvidenceArchiveReader = { read: () => {
+      controller.abort();
+      return new Promise<AttemptEvidenceCopySource>(() => {});
+    } };
+    const before = await snapshot();
+    await expect(recoverProgressivePreciseSource(client.db, fixture.selection,
+      { archiveReader, signal: controller.signal, apply: true, manifest, checkpoints: fixture.checkpoints })).rejects.toThrow(/timed out or was cancelled/);
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it("refuses archived reads within a caller transaction while preserving DB-only transaction callers", async () => {
+    const fixture = await archivedSources();
+    await expect(client.db.transaction(tx => recoverProgressivePreciseSource(tx as unknown as DB,
+      fixture.selection, { archiveReader: fixture.reader }))).rejects.toThrow(/outside a caller transaction/);
+    expect(fixture.read).not.toHaveBeenCalled();
+  });
+
+  const archiveDrifts: Array<[string, SQL]> = [
+    ["archive pointer", sql`UPDATE result_attempts SET evidence_archive_id=${randomUUID()}::uuid`],
+    ["storage event pointer", sql`UPDATE result_attempts SET evidence_storage_event_id=${randomUUID()}::uuid`],
+    ["original generation", sql`UPDATE attempt_evidence_archives SET generation='2'`],
+    ["original digest", sql`UPDATE attempt_evidence_archives SET source_sha256=${"f".repeat(64)}`],
+    ["stored digest", sql`UPDATE attempt_evidence_archives SET stored_sha256=${"f".repeat(64)}`],
+    ["archive owner", sql`UPDATE attempt_evidence_archives SET sim_job_id=${randomUUID()}::uuid`],
+    ["scientific receipt", sql`UPDATE progressive_cfd_evidence SET evidence_signature=${"f".repeat(64)}`],
+    ["storage proof", sql`UPDATE attempt_evidence_storage_events SET verification=verification || '{"changed":true}'::jsonb`],
+    ["projection", sql`UPDATE attempt_evidence_history_projections SET projection=jsonb_set(projection,'{compactSha256}',${JSON.stringify("f".repeat(64))}::jsonb)`],
+    ["compact metadata", sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{force_history,samples}','401'::jsonb)`],
+  ];
+  it.each(archiveDrifts)("rechecks %s inside admission after original preparation", async (_name, mutation) => {
+    const fixture = await archivedSources();
+    const { manifest } = await recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader: fixture.reader });
+    let before: Awaited<ReturnType<typeof snapshot>> | undefined;
+    // Introduce drift only after hydration has returned, at the exact write
+    // transaction boundary. A reader-only recheck would miss these changes.
+    const driftDb = { execute: client.db.execute.bind(client.db), transaction: async (callback: Parameters<DB["transaction"]>[0]) => {
+      await client.db.execute(mutation);
+      before = await snapshot();
+      return client.db.transaction(callback);
+    } } as unknown as DB;
+    await expect(recoverProgressivePreciseSource(driftDb, fixture.selection,
+      { archiveReader: fixture.reader, apply: true, manifest, checkpoints: fixture.checkpoints })).rejects.toThrow();
+    expect(before).toBeDefined();
+    expect(fixture.read).toHaveBeenCalledTimes(2);
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it.each(["scalar only", "missing channel", "mismatched lengths", "unordered time", "nonfinite coefficient"])(
+    "requires strictly valid full archived history even with matching original digests (%s)", async fault => {
+      const fixture = await archivedSources(selected, { changeOriginal: point => {
+        if (fault === "scalar only") point.force_history = { samples: 400 };
+        if (fault === "missing channel") delete point.force_history.cm;
+        if (fault === "mismatched lengths") point.force_history.cd.pop();
+        if (fault === "unordered time") point.force_history.t[2] = point.force_history.t[1];
+        if (fault === "nonfinite coefficient") point.force_history.cl[2] = null;
+      } });
+      const before = await snapshot();
+      await expect(recoverProgressivePreciseSource(client.db, fixture.selection,
+        { archiveReader: fixture.reader })).rejects.toThrow(fault === "scalar only" ? /history inventory/ : /Retained source history/);
+      expect(await snapshot()).toEqual(before);
+      expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+    });
+
+  it("keeps the finite 2 MiB inline guard even when the inline history and receipt are valid", async () => {
+    const original = { ...payload, originalDetail: "x".repeat(2 * 1024 ** 2) };
+    const digest = analysisContentHash(original);
+    await client.db.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(original)}::jsonb`);
+    await client.db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${digest}`);
+    const before = await snapshot();
+    await expect(recoverProgressivePreciseSource(client.db, { ...selected,
+      units: [{ ...selected.units[0], sourceEvidenceSignature: digest }] })).rejects.toThrow(/Retained source history/);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("checks per-original and total archive byte limits before any object read", async () => {
+    const units = [...selected.units];
+    for (let i = 0; i < 2; i++) units.push((await secondAngle()).selection.units[1]);
+    const fixture = await archivedSources({ ...selected, units });
+    for (const [bytes, reason] of [[MAX_ATTEMPT_EVIDENCE_BYTES + 1, /bounded byte size/],
+      [24 * 1024 ** 2, /64 MiB total byte limit/]] as const) {
+      await client.db.execute(sql`UPDATE attempt_evidence_archives SET source_byte_size=${bytes}`);
+      await client.db.execute(sql`UPDATE attempt_evidence_history_projections SET projection=jsonb_set(projection,'{sourceByteSize}',${JSON.stringify(bytes)}::jsonb)`);
+      await expect(recoverProgressivePreciseSource(client.db, fixture.selection, { archiveReader: fixture.reader })).rejects.toThrow(reason);
+      expect(fixture.read).not.toHaveBeenCalled();
+    }
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
   });
 
   it("rejects a reservation racing after the reviewed preview under the normal admission lock", async () => {

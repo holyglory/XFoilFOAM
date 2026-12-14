@@ -4,6 +4,9 @@ import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import { acquireProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
+import { hydrateAttemptEvidenceBatch, type AttemptEvidenceArchiveReader } from "./attempt-evidence-reader";
+import { MAX_ATTEMPT_EVIDENCE_BYTES } from "./attempt-evidence-storage";
+import { assertAttemptSourcePins, loadAttemptSourcePins } from "./attempt-receipt-source";
 import { progressiveCfdNoAcceptedHistoryAndSettledSql } from "./progressive-attempt-budget";
 import { progressiveCfdUnitRecipeSql } from "./progressive-cfd";
 import { progressiveContinuationSourceRecipe } from "./progressive-cfd-continuation-recipe";
@@ -22,6 +25,9 @@ const SHA = /^[a-f0-9]{64}$/;
 const KIND = "precise-source-budget-extension-v1";
 const POLICY = "progressive-precise-budget-legacy-recovery-v1";
 const INSPECTION_MAX_AGE_MS = 15 * 60 * 1000;
+const MAX_INLINE_BYTES = 2 * 1024 ** 2;
+const MAX_PREPARED_BYTES = 64 * 1024 ** 2;
+const PREPARATION_TIMEOUT_MS = 30_000;
 type Row = Record<string, any>;
 const json = (value: unknown) => JSON.parse(JSON.stringify(value));
 const same = (left: unknown, right: unknown) => canonicalAnalysisJson(json(left)) === canonicalAnalysisJson(json(right));
@@ -79,6 +85,87 @@ function retainedHistory(value: unknown) {
     t.every((value, index) => index === 0 || Number(value) > Number(t[index - 1]));
 }
 
+/** Hash the complete representation/custody records, including compact metadata.
+ * Source pins separately check the scientific digest and original owner. No
+ * archive I/O is permitted at this locked recheck boundary. */
+async function archiveBindings(db: DB, ids: string[], lock: boolean) {
+  if (!ids.length) return [];
+  return db.execute<Row>(sql`SELECT raw.id,
+    octet_length(raw.evidence_payload::text) AS metadata_bytes,
+    encode(sha256(convert_to(raw.evidence_payload::text,'UTF8')),'hex') AS metadata_sha256,
+    encode(sha256(convert_to(to_jsonb(archive)::text,'UTF8')),'hex') AS archive_sha256,
+    encode(sha256(convert_to(to_jsonb(event)::text,'UTF8')),'hex') AS event_sha256,
+    encode(sha256(convert_to(to_jsonb(projection)::text,'UTF8')),'hex') AS projection_sha256
+    FROM result_attempts raw
+    JOIN attempt_evidence_archives archive ON archive.id=raw.evidence_archive_id
+      AND archive.result_attempt_id=raw.id AND archive.result_id IS NOT DISTINCT FROM raw.result_id
+      AND archive.sim_job_id=raw.sim_job_id
+    JOIN attempt_evidence_storage_events event ON event.id=raw.evidence_storage_event_id
+      AND event.result_attempt_id=raw.id AND event.archive_id=archive.id AND event.completed AND event.action='shorten'
+    JOIN attempt_evidence_history_projections projection ON projection.result_attempt_id=raw.id AND projection.archive_id=archive.id
+    WHERE raw.id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`,`)})
+      AND octet_length(raw.evidence_payload::text) BETWEEN 1 AND ${MAX_ATTEMPT_EVIDENCE_BYTES}
+    ORDER BY raw.id ${lock ? sql`FOR SHARE OF raw,archive,event,projection` : sql``}`);
+}
+
+/** Only this function prepares originals; callers can inject the canonical
+ * archive transport, never a payload or a caller-authored prepared descriptor.
+ * Exact IDs, per-original/aggregate byte limits and one deadline precede I/O. */
+async function prepareSourceArchives(db: DB, chosen: PreciseSourceRecoverySelection,
+  reader: AttemptEvidenceArchiveReader | undefined, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const pins = await loadAttemptSourcePins(db, chosen.units.map(unit => unit.sourceResultAttemptId));
+  signal.throwIfAborted();
+  const archived = [...pins.values()].filter(pin => pin.archiveId !== null);
+  if (archived.length) {
+    requireSource(typeof (db as DB & { rollback?: unknown }).rollback !== "function",
+      "Archived recovery must prepare originals outside a caller transaction");
+    requireSource(reader, "Archived source history requires the canonical sweeper archive reader; compact metadata is insufficient");
+  }
+  let bytes = 0;
+  for (const pin of archived) {
+    const expected = chosen.units.find(unit => unit.sourceResultAttemptId === pin.attemptId)!;
+    requireSource(pin.simJobId === chosen.sourceJobId && pin.originalSimJobId === chosen.sourceJobId &&
+      pin.cfdAttemptToken === expected.sourceAttemptToken && pin.cfdEvidenceSignature === expected.sourceEvidenceSignature &&
+      pin.applicationSha256 === expected.sourceEvidenceSignature && Number.isSafeInteger(pin.sourceByteSize) &&
+      pin.sourceByteSize! > 0 && pin.sourceByteSize! <= MAX_ATTEMPT_EVIDENCE_BYTES,
+    "Archived original digest, source owner or bounded byte size changed");
+    bytes += pin.sourceByteSize!;
+  }
+  requireSource(bytes <= MAX_PREPARED_BYTES, "Original archive preparation exceeds the 64 MiB total byte limit");
+  const bindings = await archiveBindings(db, archived.map(pin => pin.attemptId), false);
+  signal.throwIfAborted();
+  requireSource(bindings.length === archived.length && bindings.every(row => {
+    const pin = pins.get(row.id);
+    return pin && row.metadata_bytes <= pin.sourceByteSize!;
+  }), "Archived custody or bounded compact metadata changed");
+  const originals = archived.length ? await hydrateAttemptEvidenceBatch(db, reader!, archived.map(pin => ({
+    id: pin.attemptId, resultId: pin.resultId, simJobId: pin.simJobId,
+    evidenceArchiveId: pin.archiveId, evidenceStorageEventId: pin.storageEventId, evidencePayload: null as unknown,
+  })), { signal, requireArchiveRead: true }) : [];
+  signal.throwIfAborted();
+  return { pins: archived, bindings, originals: new Map(originals.map(row => [row.id, row.evidencePayload])) };
+}
+
+async function prepareWithDeadline(db: DB, chosen: PreciseSourceRecoverySelection,
+  reader: AttemptEvidenceArchiveReader | undefined, callerSignal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(PREPARATION_TIMEOUT_MS);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline;
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(new PreciseSourceRecoveryRefused("Original archive preparation timed out or was cancelled; nothing reopened"));
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    // Fail closed even if an unavailable transport ignores AbortSignal. The
+    // outstanding preparation is read-only and can never enter admission.
+    return await Promise.race([prepareSourceArchives(db, chosen, reader, signal), cancelled]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 /** Explicit admission of the EXISTING one-time precise allowance. This is not
  * a campaign scan, charge reset, continuation claim or new scheduling policy.
  * Preview is read-only; apply locks the normal admission boundary and rechecks
@@ -87,7 +174,7 @@ export async function recoverProgressivePreciseSource(
   db: DB,
   input: PreciseSourceRecoverySelection,
   options: { apply?: boolean; manifest?: PreciseSourceRecoveryManifest;
-    checkpoints?: SavedCheckpointConfirmation[] } = {},
+    checkpoints?: SavedCheckpointConfirmation[]; archiveReader?: AttemptEvidenceArchiveReader; signal?: AbortSignal } = {},
 ) {
   const chosen = selection(input);
   if (options.apply) requireSource(options.manifest && Array.isArray(options.checkpoints) &&
@@ -101,6 +188,7 @@ export async function recoverProgressivePreciseSource(
         policyVersion: POLICY, stateSignature: m.stateSignature }) === m.signature,
     "Reviewed source recovery manifest changed");
   }
+  const archives = await prepareWithDeadline(db, chosen, options.archiveReader, options.signal);
   return db.transaction(async rawTx => {
     const tx = rawTx as unknown as DB;
     // Apply is one fresh serializable transaction. A serialization refusal is
@@ -120,7 +208,7 @@ export async function recoverProgressivePreciseSource(
       status,engine_state,"ingestedAt",ingest_lease_token,ingest_lease_expires_at,request_payload,stripped_at,strip_report
       FROM sim_jobs WHERE id=${chosen.sourceJobId}::uuid ${options.apply ? sql`FOR UPDATE` : sql``}`);
     requireSource(job && job.engine_job_id === chosen.sourceJobId && job.campaign_id === chosen.campaignId &&
-      ["done", "failed", "cancelled"].includes(job.status) && ["done", "failed", "cancelled"].includes(job.engine_state) &&
+      ["done", "failed", "cancelled"].includes(job.status) && ["done", "completed", "failed", "cancelled"].includes(job.engine_state) &&
       job.ingestedAt !== null && job.ingest_lease_token === null &&
       (job.ingest_lease_expires_at === null || new Date(job.ingest_lease_expires_at).getTime() <= Date.now()),
     "Source must be the exact terminal ingested execution without an ingest reservation");
@@ -191,6 +279,10 @@ export async function recoverProgressivePreciseSource(
       sourceEvidenceSignature: row.evidence_signature })), chosen.units),
     "Reviewed source eligible set changed or exceeds sixteen angles; nothing reopened");
 
+    if (archives.pins.length) await assertAttemptSourcePins(tx, archives.pins, { lock: options.apply === true });
+    const currentArchives = await archiveBindings(tx, archives.pins.map(pin => pin.attemptId), options.apply === true);
+    requireSource(same(currentArchives, archives.bindings), "Original archive custody, pointer or compact metadata drifted; nothing reopened");
+
     const pins: unknown[] = [];
     const candidates: Array<{ unitId: string; workId: string; resultId: string; token: string;
       signature: string; caseSlug: string; transient: string; activeSeconds: number; remainingActiveSeconds: number }> = [];
@@ -226,15 +318,19 @@ export async function recoverProgressivePreciseSource(
       const [raw] = await tx.execute<Row>(sql`SELECT raw.*,${attemptDigestColumns(sql`raw`, true)},receipt.evidence_signature,
         receipt.solver_active_seconds FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
         WHERE raw.id=${expected.sourceResultAttemptId}::uuid AND receipt.attempt_token=${source.token}::uuid
-          AND octet_length(raw.evidence_payload::text)<=2097152 ${options.apply ? sql`FOR UPDATE OF raw,receipt` : sql``}`);
+          AND octet_length(raw.evidence_payload::text) BETWEEN 1 AND
+            CASE WHEN raw.evidence_archive_id IS NULL THEN ${MAX_INLINE_BYTES} ELSE ${MAX_ATTEMPT_EVIDENCE_BYTES} END
+          ${options.apply ? sql`FOR UPDATE OF raw,receipt` : sql``}`);
+      const payload = (raw?.evidence_archive_id === null ? raw.evidence_payload : archives.originals.get(raw?.id)) as Row | undefined;
       requireSource(raw && matchesOriginalAttemptDigest(raw, expected.sourceEvidenceSignature) && raw.evidence_signature === expected.sourceEvidenceSignature &&
         raw.sim_job_id === job.id && raw.engine_job_id === job.id && raw.airfoil_id === job.airfoil_id && raw.aoa_deg === unit.aoa_deg &&
         raw.engine_case_slug === row.engine_case_slug && raw.status === "failed" && raw.regime === "urans" && raw.valid_for_polar === false &&
-        raw.evidence_payload?.fidelity === "urans_full" && raw.solver_active_seconds === source.active_seconds &&
-        (!Object.hasOwn(raw.evidence_payload, "case_slug") || raw.evidence_payload.case_slug === raw.engine_case_slug) &&
-        (!Object.hasOwn(raw.evidence_payload, "aoa_deg") || raw.evidence_payload.aoa_deg === unit.aoa_deg) &&
-        retainedHistory(raw.evidence_payload.force_history), "Retained source history, original digest or measured evidence changed");
-      const transient = raw.evidence_payload.continuation_transient_subdir;
+        payload?.fidelity === "urans_full" && analysisContentHash(payload) === expected.sourceEvidenceSignature &&
+        raw.solver_active_seconds === source.active_seconds &&
+        (!Object.hasOwn(payload, "case_slug") || payload.case_slug === raw.engine_case_slug) &&
+        (!Object.hasOwn(payload, "aoa_deg") || payload.aoa_deg === unit.aoa_deg) &&
+        retainedHistory(payload.force_history), "Retained source history, original digest or measured evidence changed");
+      const transient = payload.continuation_transient_subdir;
       requireSource(typeof transient === "string" && /^transient[A-Za-z0-9_-]*$/.test(transient) &&
         typeof raw.engine_case_slug === "string" && /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(raw.engine_case_slug),
       "Source lacks exact safe continuation metadata");
@@ -292,7 +388,7 @@ export async function recoverProgressivePreciseSource(
         "Operator must separately inspect this exact saved source and deployed reader within 15 minutes of apply");
       }
     }
-    const stateSignature = analysisContentHash(json({ epoch, campaign, job, stop, owner, inventory, pins }));
+    const stateSignature = analysisContentHash(json({ epoch, campaign, job, stop, owner, inventory, pins, archives: currentArchives }));
     const unsigned = { kind: KIND as typeof KIND, selection: chosen,
       extensionSeconds: PROGRESSIVE_PRECISE_BUDGET_EXTENSION_SECONDS, policyVersion: POLICY as typeof POLICY, stateSignature };
     const manifest: PreciseSourceRecoveryManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
