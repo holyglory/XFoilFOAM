@@ -1420,8 +1420,14 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
             return;
           }
           if (kind === "owner lease") {
+            // Keep the large original that exercises the source-limit owner
+            // race; it must enter custody through the original-copy path.
+            expect(Buffer.byteLength(source)).toBeGreaterThan(262144);
+            expect(JSON.parse(source).force_history.t).toHaveLength(60 * 80);
+            expect(JSON.parse(source).frame_track.frames).toHaveLength(60 * 24);
             await storeWorkerReportVolume(Readable.from([bytes]),{storedSha256:sha,storedByteSize:bytes.length},root);
             await verifyHzAttemptTransition(db,id,input,source,root,full,true,undefined,false,undefined,undefined,true);
+            expect(network).not.toHaveBeenCalled();
             return;
           }
           const read = () =>

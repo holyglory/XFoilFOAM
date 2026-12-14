@@ -256,10 +256,34 @@ export async function verifyHzAttemptTransition(
     if (ownerRace) {
       const { packHzAttemptSource } = await import("../src/hz-attempt-custody");
       const { loadSettledAttemptEvidenceCopy } = await import("@aerodb/db/attempt-evidence-storage");
+      const { originalBinding, inspectOriginals, prepareOriginals, originalHubObjects } = await import("../src/hz-attempt-originals");
       expect(Buffer.byteLength(original)).toBeGreaterThan(262144);
       const packed = await packHzAttemptSource(await loadSettledAttemptEvidenceCopy(db,id));
-      const binding = await relay.worker({operation:"bound"});
-      const fresh = await relay.hub({operation:"put",instance,solver:binding.solver,...packed});
+      const binding = await originalBinding(db);
+      // This source exceeds the normal put limit. Production first copies the
+      // bounded original, then reads that pinned generation for shortening.
+      await expect(relay.hub({operation:"put",instance,solver:binding.solver,...packed}))
+        .rejects.toThrow("Invalid worker attempt transfer");
+      expect(objects.size).toBe(0);
+      const [sourcePin] = await inspectOriginals(db,binding,{ids:[id]});
+      expect(sourcePin).toMatchObject({id,owned:true,settled:true,archive:null,
+        bytes:Buffer.byteLength(original),sha:packed.proof.sourceSha256});
+      const budget = sourcePin!.bytes;
+      // The regular read/stage RPC retains its own existing-generation bounds.
+      expect(budget).toBeLessThanOrEqual(8 * 1024 * 1024);
+      await expect(prepareOriginals(db,binding,[sourcePin!],budget-1)).rejects.toThrow("budget");
+      const prepared = await prepareOriginals(db,binding,[sourcePin!],budget);
+      expect(prepared.deferred).toEqual([]);
+      expect(prepared.items).toHaveLength(1);
+      const originalStore = new HzAttemptHubStore("attempt-fixture",account,request,true);
+      await expect(originalHubObjects(originalStore,binding,prepared.items,budget-1)).rejects.toThrow("budget");
+      expect(objects.size).toBe(0);
+      const [uploaded] = await originalHubObjects(originalStore,binding,prepared.items,budget);
+      expect(uploaded!.identity).toMatchObject({attemptId:id,sourceInstance:instance,
+        sourceSha256:sourcePin!.sha,sourceByteSize:budget});
+      const fresh = await relay.hub({operation:"read",identity:uploaded!.identity});
+      expect(fresh.packed).toBe(uploaded!.packed);
+      expect(objects.size).toBe(1);
       const staged = await relay.worker({operation:"stage",...fresh,enable:true,retained:true,settled:true,
         requireTransfers:true,owner:{instance,solver:binding.solver}},true);
       const [baseline] = await db.execute(sql`SELECT status FROM sim_jobs WHERE id=${input.executionId}::uuid`);
