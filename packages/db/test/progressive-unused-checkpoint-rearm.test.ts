@@ -7,8 +7,10 @@ import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash } from "../src/analysis-target";
 import { createClient, type DB } from "../src/client";
 import { progressiveCheckpointOwnerSql, progressiveCheckpointRetentionHoldSql } from "../src/progressive-checkpoint-authority";
-import { progressiveCfdEffectiveBudgetSql } from "../src/progressive-cfd-budget-extension";
+import { progressiveCfdEffectiveBudgetSql, recoverProgressivePreciseBudgetExtensions } from "../src/progressive-cfd-budget-extension";
 import { claimProgressiveCfdUnit } from "../src/progressive-cfd";
+import { progressiveContinuationExecutionRecipe } from "../src/progressive-cfd-continuation-recipe";
+import { recoverProgressivePreciseSource, type PreciseSourceRecoverySelection } from "../src/progressive-precise-source-recovery";
 import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execution";
 import {
   rearmUnusedProgressiveCheckpoint,
@@ -37,6 +39,8 @@ const tables = [
   "progressive_scope_requests", "progressive_cfd_claim_turns", "polar_analysis_targets",
   "sync_brokered_evidence_uploads", "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs", "force_history",
   "simulation_preset_revisions",
+  "solver_evidence_incomplete_quarantines", "solver_evidence_orphan_quarantines",
+  "progressive_worker_report_conflicts", "progressive_report_archive_members",
 ] as const;
 const id = Object.fromEntries(["campaign", "plan", "epoch", "generation", "work", "unit", "revision",
   "executionRevision", "airfoil", "older", "source", "failed", "sourceJob", "failedJob", "raw", "solver", "otherSolver", "promise"]
@@ -411,4 +415,365 @@ it.each(legacyScenarios)("authenticated legacy destination recovery: %s", async 
       { id, chosen, confirmation, recipe, target, request, scope, stop, insert }, scenario);
     throw rollback;
   })).rejects.toBe(rollback);
+});
+
+describe("exact stopped-source precise extension", () => {
+  const history = { t: [0, 0.1, 0.2, 0.3], cl: [0.1, 0.11, 0.1, 0.11],
+    cd: [0.02, 0.021, 0.02, 0.021], cm: [0, 0, 0, 0] };
+  const payload = { ...evidence, force_history: history };
+  const signature = analysisContentHash(payload);
+  const selected: PreciseSourceRecoverySelection = { campaignId: id.campaign, generationId: id.generation,
+    planRevisionId: id.plan, epochId: id.epoch, sourceJobId: id.sourceJob, sourceSolverId: null,
+    units: [{ unitId: id.unit, alpha: 0, sourceAttemptToken: id.source,
+      sourceResultAttemptId: id.raw, sourceEvidenceSignature: signature }] };
+  const inspected = (): SavedCheckpointConfirmation => ({ ...confirmation, sourceEvidenceSignature: signature,
+    checkedAt: new Date().toISOString() });
+
+  beforeEach(async () => {
+    await client.db.execute(sql`DELETE FROM progressive_remote_reports`);
+    await client.db.execute(sql`DELETE FROM progressive_remote_dispatches`);
+    await client.db.execute(sql`DELETE FROM progressive_cfd_budget_extensions`);
+    await client.db.execute(sql`DELETE FROM progressive_cfd_attempts WHERE token=${id.failed}::uuid`);
+    await client.db.execute(sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${id.failedJob}::uuid`);
+    await client.db.execute(sql`DELETE FROM sim_jobs WHERE id=${id.failedJob}::uuid`);
+    await client.db.execute(sql`UPDATE progressive_cfd_units SET attempts=2,active_seconds=40002,error='precise evidence remains unresolved'`);
+    await client.db.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=40000 WHERE token=${id.source}::uuid`);
+    await client.db.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(payload)}::jsonb`);
+    await client.db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${signature},solver_active_seconds=40000`);
+  });
+
+  async function secondAngle() {
+    const next = { unit: randomUUID(), older: randomUUID(), source: randomUUID(), raw: randomUUID() };
+    const [existingJob] = await client.db.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${id.sourceJob}::uuid`);
+    const original = (existingJob.request_payload as { engineRequest: PolarRequest }).engineRequest;
+    const originalScope = (existingJob.request_payload as { progressive: ReturnType<typeof scope> }).progressive;
+    const alpha = originalScope.units.length;
+    const nextPayload = { ...payload, continuation_transient_subdir: `transient_a${5 + alpha}` };
+    const nextSignature = analysisContentHash(nextPayload);
+    const copy = async (table: string, key: string, value: string, patch: Record<string, unknown>) => {
+      const [row] = await client.db.execute(sql`SELECT * FROM ${sql.identifier(table)} WHERE ${sql.identifier(key)}=${value}`);
+      await insert(table, { ...row, ...patch });
+    };
+    await copy("progressive_cfd_units", "id", id.unit, { id: next.unit, aoa_deg: alpha });
+    await copy("progressive_cfd_attempts", "token", id.older, { token: next.older, unit_id: next.unit });
+    await copy("progressive_cfd_attempts", "token", id.source, { token: next.source, unit_id: next.unit });
+    await copy("result_attempts", "id", id.raw, { id: next.raw, aoa_deg: alpha, evidence_payload: nextPayload });
+    await copy("progressive_cfd_evidence", "attempt_token", id.source,
+      { attempt_token: next.source, result_attempt_id: next.raw, evidence_signature: nextSignature });
+    const expandedRequest = { ...original, aoa: { angles: [...originalScope.units.map(u => u.alpha), alpha] }, resources: { ...original.resources,
+      case_solver_allocations: [...original.resources!.case_solver_allocations!, { chord: 1, speed: 90, aoa_deg: alpha, limit_seconds: 43200 }] } };
+    const expandedScope = { ...originalScope, tokens: [...originalScope.tokens, next.source],
+      units: [...originalScope.units, { unitId: next.unit, alpha, token: next.source, activeBudgetSeconds: 43200 }] };
+    await client.db.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify({ engineRequest: expandedRequest,
+      progressive: expandedScope })}::jsonb WHERE id=${id.sourceJob}::uuid`);
+    return { next, selection: { ...selected, units: [...selected.units, { unitId: next.unit, alpha,
+      sourceAttemptToken: next.source, sourceResultAttemptId: next.raw, sourceEvidenceSignature: nextSignature }] },
+      checkpoints: [inspected(), { ...inspected(), sourceResultAttemptId: next.raw,
+        sourceEvidenceSignature: nextSignature, transientSubdir: nextPayload.continuation_transient_subdir }] };
+  }
+
+  async function registeredSource() {
+    const envelope = sealProgressiveRemoteExecution({ solverId: id.solver, promiseId: id.promise,
+      request: request(id.sourceJob, 43200), scope: scope(id.sourceJob, id.source, 43200) });
+    await insert("progressive_remote_dispatches", { sim_job_id: id.sourceJob, solver_id: id.solver,
+      promise_id: id.promise, envelope, content_signature: envelope.contentSignature });
+    return { ...selected, sourceSolverId: id.solver };
+  }
+
+  it("previews read-only and reopens only the reviewed origin with unchanged charges, source evidence and the existing allowance", async () => {
+    const sibling = await secondAngle();
+    const otherJob = randomUUID();
+    const [originalJob] = await client.db.execute(sql`SELECT * FROM sim_jobs WHERE id=${id.sourceJob}::uuid`);
+    const otherRequest = { ...request(otherJob, 43200), aoa: { angles: [1] }, resources: {
+      ...request(otherJob, 43200).resources, case_solver_allocations: [{ chord: 1, speed: 90, aoa_deg: 1, limit_seconds: 43200 }] } };
+    const otherScope = { ...scope(otherJob, sibling.next.source, 43200), tokens: [sibling.next.source],
+      units: [{ unitId: sibling.next.unit, alpha: 1, token: sibling.next.source, activeBudgetSeconds: 43200 }] };
+    await insert("sim_jobs", { ...originalJob, id: otherJob, engine_job_id: otherJob,
+      request_payload: { engineRequest: otherRequest, progressive: otherScope } });
+    const proof = stop(otherJob);
+    await insert("progressive_cfd_execution_stops", { sim_job_id: otherJob, engine_job_id: otherJob,
+      epoch_id: id.epoch, proof, proof_signature: analysisContentHash(proof) });
+    await client.db.execute(sql`UPDATE progressive_cfd_attempts SET sim_job_id=${otherJob}::uuid WHERE token=${sibling.next.source}::uuid`);
+    await client.db.execute(sql`UPDATE result_attempts SET sim_job_id=${otherJob}::uuid,engine_job_id=${otherJob} WHERE id=${sibling.next.raw}::uuid`);
+    await client.db.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify({ engineRequest: request(id.sourceJob,43200),
+      progressive: scope(id.sourceJob,id.source,43200) })}::jsonb WHERE id=${id.sourceJob}::uuid`);
+    const before = await snapshot();
+    const preview = await client.db.transaction(async tx => {
+      await tx.execute(sql`SET LOCAL transaction_read_only=on`);
+      return recoverProgressivePreciseSource(tx as unknown as DB, selected);
+    });
+    expect(preview).toMatchObject({ outcome: "eligible", checkpointUsabilityVerified: false,
+      candidates: [{ unitId: id.unit, activeSeconds: 40002, remainingActiveSeconds: 43200 }] });
+    expect(await snapshot()).toEqual(before);
+    const applied = await recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest: preview.manifest, checkpoints: [inspected()] });
+    expect(applied.outcome).toBe("reopened");
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT id,state,attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units ORDER BY aoa_deg`))
+      .toEqual([{ id: id.unit, state: "pending", attempts: 2, active_seconds: 40002, active_budget_seconds: 43200 },
+        { id: sibling.next.unit, state: "gap", attempts: 2, active_seconds: 40002, active_budget_seconds: 43200 }]);
+    expect(await client.db.execute(sql`SELECT unit_id,source_attempt_token,source_result_attempt_id,extension_seconds,policy_version,state
+      FROM progressive_cfd_budget_extensions`)).toEqual([{ unit_id: id.unit, source_attempt_token: id.source,
+      source_result_attempt_id: id.raw, extension_seconds: 43200, policy_version: "progressive-precise-budget-legacy-recovery-v1", state: "pending" }]);
+    const [hold] = await client.db.execute(sql`SELECT ${progressiveCheckpointRetentionHoldSql(sql`${id.sourceJob}`, sql`${id.sourceJob}`)} AS held`);
+    expect(hold.held).toBe(true);
+    await expect(recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest: preview.manifest, checkpoints: [inspected()] })).rejects.toThrow();
+  });
+
+  it.each([false, true])("uses the real claim and continuation recipe on only the original owner (registered=%s)", async remote => {
+    const selection = remote ? await registeredSource() : selected;
+    const checkpoint = { ...inspected(), sourceSolverId: selection.sourceSolverId };
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selection);
+    await recoverProgressivePreciseSource(client.db, selection, { apply: true, manifest, checkpoints: [checkpoint] });
+    await client.db.execute(sql`UPDATE sim_campaigns SET status='active'`);
+    const fastWork = randomUUID();
+    await insert("progressive_work", { id: fastWork, generation_id: id.generation, target_id: target, stage: 2, state: "complete" });
+    await insert("progressive_cfd_units", { id: randomUUID(), work_id: fastWork, purpose: "initial", aoa_deg: 0,
+      attempts: 0, active_seconds: 0, active_budget_seconds: 900, state: "complete", recipe });
+    const claim = { owner: "isolated-source-recovery", leaseSeconds: 120, solverBudgetVersion: 2, localTimeStepVersion: 1 };
+    expect(await claimProgressiveCfdUnit(client.db, { ...claim, ...(remote ? {} : { remoteSolverId: id.solver }) })).toBeNull();
+    const lease = await claimProgressiveCfdUnit(client.db, { ...claim, ...(remote ? { remoteSolverId: id.solver } : {}) });
+    expect(lease).toMatchObject({ id: id.unit, stage: 3, remainingActiveSeconds: 43200,
+      budgetExtension: { sourceResultAttemptId: id.raw, engineJobId: id.sourceJob, engineCaseSlug: "c1_u90", extensionSeconds: 43200 } });
+    const execution = await progressiveContinuationExecutionRecipe(client.db, lease!);
+    expect(execution.recipe).toEqual(recipe);
+    expect(execution.continuationRequest).toEqual(request(id.sourceJob, 43200));
+    expect(await client.db.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units WHERE id=${id.unit}::uuid`))
+      .toEqual([{ attempts: 3, active_seconds: 40002, active_budget_seconds: 43200 }]);
+    expect(await client.db.execute(sql`SELECT state,claim_attempt_token FROM progressive_cfd_budget_extensions`))
+      .toEqual([{ state: "claimed", claim_attempt_token: lease!.token }]);
+  });
+
+  it("serializes concurrent explicit uses into one extension without a duplicate or lost charge", async () => {
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selected);
+    const results = await Promise.allSettled([1, 2].map(() => recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest, checkpoints: [inspected()] })));
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 1 }]);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count,sum(active_seconds)::float8 AS active FROM progressive_cfd_attempts`))
+      .toEqual([{ count: 2, active: 40002 }]);
+  });
+
+  it("admits at most sixteen explicitly reviewed angles from one stopped source", async () => {
+    const units = [...selected.units];
+    const checkpoints = [inspected()];
+    for (let index = 1; index < 16; index++) {
+      const fixture = await secondAngle();
+      units.push(fixture.selection.units[1]);
+      checkpoints.push(fixture.checkpoints[1]);
+    }
+    const selection = { ...selected, units };
+    const preview = await recoverProgressivePreciseSource(client.db, selection);
+    expect(preview.candidates).toHaveLength(16);
+    await recoverProgressivePreciseSource(client.db, selection, { apply: true, manifest: preview.manifest, checkpoints });
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 16 }]);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_units WHERE state='pending' AND attempts=2 AND active_seconds=40002`))
+      .toEqual([{ count: 16 }]);
+  });
+
+  it("refuses a source with seventeen eligible angles even when only sixteen are listed", async () => {
+    const units = [...selected.units];
+    for (let index = 1; index < 17; index++) {
+      const fixture = await secondAngle();
+      if (index < 16) units.push(fixture.selection.units[1]);
+    }
+    await expect(recoverProgressivePreciseSource(client.db, { ...selected, units })).rejects.toThrow(/exceeds sixteen/);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it("uses the existing source-only legacy solver compatibility without rewriting a stored recipe", async () => {
+    const legacyRecipe = { ...recipe, selection: { ...recipe.selection, solver: "rhoSimpleFoam" } };
+    const legacyRecipeId = analysisContentHash({ sourceRevisionId: id.revision, recipe: legacyRecipe });
+    await client.db.execute(sql`UPDATE progressive_cfd_units SET recipe=${JSON.stringify(legacyRecipe)}::jsonb`);
+    await client.db.execute(sql`UPDATE progressive_cfd_execution_recipes SET id=${legacyRecipeId},recipe=${JSON.stringify(legacyRecipe)}::jsonb`);
+    await client.db.execute(sql`UPDATE progressive_cfd_attempts SET execution_recipe_id=${legacyRecipeId}`);
+    await client.db.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,recipeId}',${JSON.stringify(legacyRecipeId)}::jsonb)`);
+    const before = await snapshot();
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selected);
+    await recoverProgressivePreciseSource(client.db, selected, { apply: true, manifest, checkpoints: [inspected()] });
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT recipe FROM progressive_cfd_units`)).toEqual([{ recipe: legacyRecipe }]);
+  });
+
+  it("rolls back every selected angle when a later insert fails", async () => {
+    const fixture = await secondAngle();
+    const { manifest } = await recoverProgressivePreciseSource(client.db, fixture.selection);
+    const last = fixture.selection.units.map(u => u.unitId).sort().at(-1)!;
+    // The UUID is generated by this fixture; function bodies cannot bind SQL parameters.
+    await client.db.execute(sql.raw(`CREATE FUNCTION refuse_precise_source() RETURNS trigger LANGUAGE plpgsql AS
+      $$ BEGIN IF NEW.unit_id='${last}'::uuid THEN RAISE EXCEPTION 'isolated source insert refusal'; END IF; RETURN NEW; END $$`));
+    await client.db.execute(sql`CREATE TRIGGER refuse_precise_source BEFORE INSERT ON progressive_cfd_budget_extensions
+      FOR EACH ROW EXECUTE FUNCTION refuse_precise_source()`);
+    const before = await snapshot();
+    try {
+      await expect(recoverProgressivePreciseSource(client.db, fixture.selection,
+        { apply: true, manifest, checkpoints: fixture.checkpoints })).rejects.toThrow(/isolated source insert refusal/);
+      expect(await snapshot()).toEqual(before);
+      expect(await client.db.execute(sql`SELECT state,attempts,active_seconds FROM progressive_cfd_units ORDER BY aoa_deg`))
+        .toEqual([{ state: "gap", attempts: 2, active_seconds: 40002 }, { state: "gap", attempts: 2, active_seconds: 40002 }]);
+      expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+    } finally {
+      await client.db.execute(sql`DROP TRIGGER refuse_precise_source ON progressive_cfd_budget_extensions`);
+      await client.db.execute(sql`DROP FUNCTION refuse_precise_source()`);
+    }
+  });
+
+  it("keeps the original campaign-wide 512 ceiling and rejects empty, duplicate, mixed and over-16 source selections", async () => {
+    await expect(recoverProgressivePreciseBudgetExtensions(client.db, { campaignId: id.campaign, expectedCount: 513 })).rejects.toThrow(/bounded expected count/);
+    for (const units of [[], [selected.units[0], selected.units[0]], Array.from({ length: 17 }, (_, alpha) => ({
+      ...selected.units[0], alpha, unitId: randomUUID(), sourceAttemptToken: randomUUID(), sourceResultAttemptId: randomUUID() }))])
+      await expect(recoverProgressivePreciseSource(client.db, { ...selected, units })).rejects.toThrow();
+    const mixed = await secondAngle();
+    await client.db.execute(sql`UPDATE progressive_cfd_attempts SET sim_job_id=${id.failedJob}::uuid WHERE token=${mixed.next.source}::uuid`);
+    await expect(recoverProgressivePreciseSource(client.db, mixed.selection)).rejects.toThrow();
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it("requires fresh exact source inspection without manufacturing on-host usability", async () => {
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selected);
+    await expect(recoverProgressivePreciseSource(client.db, selected, { apply: true, manifest })).rejects.toThrow(/separate saved-source/);
+    for (const checkpoint of [
+      { ...inspected(), sourceSolverId: id.solver }, { ...inspected(), sourceResultAttemptId: randomUUID() },
+      { ...inspected(), transientSubdir: "transient_other" }, { ...inspected(), kind: "archive-only" },
+      { ...inspected(), evidenceSha256: "" }, { ...inspected(), checkedAt: new Date(Date.now() - 16 * 60 * 1000).toISOString() },
+    ]) await expect(recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest, checkpoints: [checkpoint as SavedCheckpointConfirmation] })).rejects.toThrow(/separately inspect/);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it("refuses changed current runtime proof even when old force evidence is retained", async () => {
+    const observation = { job_id: id.sourceJob, observed_at: "2026-01-04T00:00:00.000Z",
+      case: { aoa_deg: 0, solver_active_seconds: 40000, limit_seconds: 43200, solver_running: false } };
+    await insert("progressive_cfd_runtime_progress", { attempt_token: id.source, engine_job_id: id.sourceJob,
+      observed_at: observation.observed_at, active_seconds: 40000, limit_seconds: 43200, solver_running: false,
+      observation, observation_signature: analysisContentHash(observation) });
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selected);
+    await client.db.execute(sql`UPDATE progressive_cfd_runtime_progress SET observation_signature=${"c".repeat(64)}`);
+    await expect(recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest, checkpoints: [inspected()] })).rejects.toThrow(/runtime is still running, stale/);
+  });
+
+  it("retains archived original identity and refuses a fenced representation without changing charges", async () => {
+    const archiveId = randomUUID(), eventId = randomUUID(), storedSha = "e".repeat(64);
+    const originalSignature = analysisContentHash({ ...payload, originalDetail: "separately archived immutable detail" });
+    await insert("attempt_evidence_archives", { id: archiveId, result_attempt_id: id.raw,
+      sim_job_id: id.sourceJob, source_sha256: storedSha, source_byte_size: 123 });
+    await insert("attempt_evidence_storage_events", { id: eventId, result_attempt_id: id.raw,
+      archive_id: archiveId, completed: true, action: "shorten", verification: { dependencies: {
+        verifier: "server-consumers/receipt-bearing-urans-v1", sourceSha256: storedSha, applicationSha256: originalSignature } } });
+    await insert("attempt_evidence_history_projections", { result_attempt_id: id.raw, archive_id: archiveId,
+      projection: { sourceSha256: storedSha, sourceByteSize: 123 } });
+    await client.db.execute(sql`UPDATE result_attempts SET evidence_archive_id=${archiveId}::uuid,evidence_storage_event_id=${eventId}::uuid`);
+    await client.db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${originalSignature}`);
+    const selection = { ...selected, units: [{ ...selected.units[0], sourceEvidenceSignature: originalSignature }] };
+    const checkpoint = { ...inspected(), sourceEvidenceSignature: originalSignature };
+    const first = await recoverProgressivePreciseSource(client.db, selection);
+    await client.db.execute(sql`UPDATE attempt_evidence_storage_events SET completed=false`);
+    await expect(recoverProgressivePreciseSource(client.db, selection,
+      { apply: true, manifest: first.manifest, checkpoints: [checkpoint] })).rejects.toThrow(/original digest/);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+    await client.db.execute(sql`UPDATE attempt_evidence_storage_events SET completed=true`);
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selection);
+    const before = await snapshot();
+    await recoverProgressivePreciseSource(client.db, selection, { apply: true, manifest, checkpoints: [checkpoint] });
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units`))
+      .toEqual([{ attempts: 2, active_seconds: 40002, active_budget_seconds: 43200 }]);
+  });
+
+  it("rejects a reservation racing after the reviewed preview under the normal admission lock", async () => {
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selected);
+    let release!: () => void, entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const reservation = client.db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('progressive-cfd-admission',0))`);
+      await tx.execute(sql`UPDATE progressive_cfd_units SET lease_owner='racing normal claimant' WHERE id=${id.unit}::uuid`);
+      entered();
+      await held;
+    });
+    await ready;
+    const apply = recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest, checkpoints: [inspected()] });
+    release();
+    await reservation;
+    await expect(apply).rejects.toThrow();
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+    expect(await client.db.execute(sql`SELECT attempts,active_seconds FROM progressive_cfd_units`)).toEqual([{ attempts: 2, active_seconds: 40002 }]);
+  });
+
+  it("refuses preview drift and a later zero-work reservation before applying any allowance", async () => {
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selected);
+    await client.db.execute(sql`UPDATE progressive_work SET error='changed after source inspection'`);
+    await expect(recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest, checkpoints: [inspected()] })).rejects.toThrow(/preview drifted/);
+    await insert("progressive_cfd_attempts", { token: randomUUID(), unit_id: id.unit,
+      active_seconds: 0, outcome: "running", started_at: new Date() });
+    await client.db.execute(sql`UPDATE progressive_cfd_units SET attempts=3`);
+    await expect(recoverProgressivePreciseSource(client.db, selected)).rejects.toThrow(/latest settled|eligible set changed/);
+  });
+
+  it("refuses an omitted eligible angle and a source set that changed after preview", async () => {
+    const { manifest } = await recoverProgressivePreciseSource(client.db, selected);
+    await secondAngle();
+    await expect(recoverProgressivePreciseSource(client.db, selected)).rejects.toThrow(/eligible set changed/);
+    await expect(recoverProgressivePreciseSource(client.db, selected,
+      { apply: true, manifest, checkpoints: [inspected()] })).rejects.toThrow(/eligible set changed/);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  const refusals: Array<[string, SQL]> = [
+    ["stale epoch", sql`UPDATE calculation_epochs SET current=false`],
+    ["changed plan", sql`UPDATE sim_campaigns SET current_plan_revision_id=${randomUUID()}::uuid`],
+    ["inactive generation", sql`UPDATE progressive_generations SET status='complete'`],
+    ["different angle", sql`UPDATE progressive_cfd_units SET aoa_deg=2`],
+    ["leased unit", sql`UPDATE progressive_cfd_units SET lease_owner='competing owner'`],
+    ["changed true charge", sql`UPDATE progressive_cfd_units SET active_seconds=40003`],
+    ["zero-work source", sql`UPDATE progressive_cfd_attempts SET active_seconds=0 WHERE token=${id.source}::uuid`],
+    ["unsettled source", sql`UPDATE sim_jobs SET "ingestedAt"=NULL`],
+    ["source ingest reservation", sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid`],
+    ["missing source stop", sql`DELETE FROM progressive_cfd_execution_stops`],
+    ["tampered stop", sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${"c".repeat(64)}`],
+    ["changed executed recipe", sql`UPDATE progressive_cfd_execution_recipes SET recipe='{}'::jsonb`],
+    ["changed target revision", sql`UPDATE progressive_generation_targets SET revision_id=${randomUUID()}::uuid`],
+    ["stale evidence receipt", sql`UPDATE progressive_cfd_evidence SET evidence_signature=${"c".repeat(64)}`],
+    ["archived evidence without original custody", sql`UPDATE result_attempts SET evidence_archive_id=${randomUUID()}::uuid`],
+    ["fenced archive event", sql`UPDATE result_attempts SET evidence_storage_event_id=${randomUUID()}::uuid,evidence_archive_id=${randomUUID()}::uuid`],
+    ["conflicting acceptance", sql`UPDATE result_attempts SET valid_for_polar=true`],
+    ["incomplete quarantine", sql`INSERT INTO solver_evidence_incomplete_quarantines(engine_job_id) VALUES (${id.sourceJob})`],
+    ["orphan quarantine", sql`INSERT INTO solver_evidence_orphan_quarantines(engine_job_id) VALUES (${id.sourceJob})`],
+    ["quarantined worker report", sql`INSERT INTO progressive_worker_report_conflicts(sim_job_id) VALUES (${id.sourceJob}::uuid)`],
+    ["archived quarantined report", sql`INSERT INTO progressive_report_archive_members(sim_job_id,member_kind) VALUES (${id.sourceJob}::uuid,'conflict')`],
+    ["ambiguous local owner", sql`UPDATE sim_jobs SET request_payload=request_payload || '{"remoteProgressiveExecution":{}}'::jsonb`],
+  ];
+  it.each(refusals)("refuses %s without reopening or changing original evidence", async (_name, mutation) => {
+    await client.db.execute(mutation);
+    const before = await snapshot();
+    await expect(recoverProgressivePreciseSource(client.db, selected)).rejects.toThrow();
+    expect(await snapshot()).toEqual(before);
+    expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
+  });
+
+  it("refuses empty or fabricated history even when its receipt digest matches", async () => {
+    const empty = { ...payload, force_history: {} };
+    await client.db.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(empty)}::jsonb`);
+    await client.db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${analysisContentHash(empty)}`);
+    await expect(recoverProgressivePreciseSource(client.db, { ...selected,
+      units: [{ ...selected.units[0], sourceEvidenceSignature: analysisContentHash(empty) }] })).rejects.toThrow(/Retained source history/);
+  });
+
+  it("refuses active, revoked, wrong and tampered registered source ownership", async () => {
+    const remote = await registeredSource();
+    await expect(recoverProgressivePreciseSource(client.db, selected)).rejects.toThrow(/reviewed owner/);
+    await client.db.execute(sql`UPDATE sync_sweep_promises SET status='active'`);
+    await expect(recoverProgressivePreciseSource(client.db, remote)).rejects.toThrow(/remains reserved/);
+    await client.db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled'`);
+    await client.db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()`);
+    await expect(recoverProgressivePreciseSource(client.db, remote)).rejects.toThrow(/revoked/);
+    await client.db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=NULL`);
+    await client.db.execute(sql`UPDATE progressive_remote_dispatches SET content_signature=${"c".repeat(64)}`);
+    await expect(recoverProgressivePreciseSource(client.db, remote)).rejects.toThrow();
+  });
 });

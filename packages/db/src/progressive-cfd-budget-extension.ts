@@ -253,32 +253,10 @@ export async function recoverProgressiveFastBudgetExtensions(
   });
 }
 
-export async function recoverProgressivePreciseBudgetExtensions(
-  db: DB,
-  input: { campaignId: string; expectedCount: number },
-) {
-  if (
-    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.campaignId) ||
-    !Number.isSafeInteger(input.expectedCount) ||
-    input.expectedCount < 1 ||
-    input.expectedCount > 512
-  )
-    throw new Error(
-      "Precise budget recovery requires an exact campaign UUID and bounded expected count",
-    );
-
-  return db.transaction(async (transaction) => {
-    const connection = transaction as unknown as DB;
-    const candidates = await connection.execute(sql`
-      SELECT unit.id, work.id AS work_id, source.attempt_token,
-        source.result_attempt_id, source.evidence_signature,
-        source.engine_job_id, source.engine_case_slug
-      FROM progressive_cfd_units unit
-      JOIN progressive_work work ON work.id = unit.work_id
-      JOIN progressive_generations generation ON generation.id = work.generation_id
-      JOIN calculation_epochs epoch ON epoch.id = generation.epoch_id
-      JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
-      JOIN LATERAL (
+/** Existing campaign-wide eligibility, shared with the stricter operator source mode.
+ * Keep the original source selection and campaign ceiling unchanged. */
+export function progressivePreciseBudgetRecoverySourceSql() {
+  return sql`
         SELECT source_attempt.token AS attempt_token,
           receipt.result_attempt_id, receipt.evidence_signature,
           raw.engine_job_id, raw.engine_case_slug,
@@ -314,6 +292,36 @@ export async function recoverProgressivePreciseBudgetExtensions(
           )
         ORDER BY source_attempt.started_at DESC, source_attempt.token DESC
         LIMIT 1
+  `;
+}
+
+export async function recoverProgressivePreciseBudgetExtensions(
+  db: DB,
+  input: { campaignId: string; expectedCount: number },
+) {
+  if (
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.campaignId) ||
+    !Number.isSafeInteger(input.expectedCount) ||
+    input.expectedCount < 1 ||
+    input.expectedCount > 512
+  )
+    throw new Error(
+      "Precise budget recovery requires an exact campaign UUID and bounded expected count",
+    );
+
+  return db.transaction(async (transaction) => {
+    const connection = transaction as unknown as DB;
+    const candidates = await connection.execute(sql`
+      SELECT unit.id, work.id AS work_id, source.attempt_token,
+        source.result_attempt_id, source.evidence_signature,
+        source.engine_job_id, source.engine_case_slug
+      FROM progressive_cfd_units unit
+      JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_generations generation ON generation.id = work.generation_id
+      JOIN calculation_epochs epoch ON epoch.id = generation.epoch_id
+      JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
+      JOIN LATERAL (
+        ${progressivePreciseBudgetRecoverySourceSql()}
       ) source ON true
       WHERE campaign.id = ${input.campaignId}::uuid
         AND epoch.current AND generation.status = 'active'

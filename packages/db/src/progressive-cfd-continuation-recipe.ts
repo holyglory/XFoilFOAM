@@ -54,6 +54,15 @@ export async function progressiveContinuationExecutionRecipe(db: DB, lease: Prog
       scope.epochId !== lease.epochId || scope.targetId !== lease.targetId || scope.stage !== lease.stage ||
       !scope.units.some(unit => unit.unitId === lease.id && unit.alpha === lease.alpha && unit.token === source.token))
     throw new Error("Progressive continuation source changed its immutable unit scope");
+  return { recipe: progressiveContinuationSourceRecipe(request, lease), continuationRequest: request };
+}
+
+/** The existing source-only solver compatibility rule, also used by explicit
+ * recovery preflight. It grants no allocation and changes no stored recipe. */
+export function progressiveContinuationSourceRecipe(
+  request: PolarRequest,
+  lease: Pick<ProgressiveCfdLease, "stage" | "recipe">,
+): ProgressiveCfdLease["recipe"] {
   const family = request.solver?.flow_solver_family;
   const selection = lease.recipe.selection as { solver: ProgressiveSolverFamily };
   if (!family || !["pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"].includes(family) ||
@@ -63,7 +72,7 @@ export async function progressiveContinuationExecutionRecipe(db: DB, lease: Prog
       !progressiveSolverIsTransient(family))
     throw new Error("Progressive continuation requires an original physical-time URANS request");
   if (family === selection.solver)
-    return { recipe: lease.recipe, continuationRequest: request };
+    return lease.recipe;
   // 7f04bf99 dispatched these stage-3 recipes as URANS after materializing a
   // steady revision. Preserve the checkpoint without sharing that incorrect
   // numerical identity with ordinary steady requests or rewriting history.
@@ -72,8 +81,5 @@ export async function progressiveContinuationExecutionRecipe(db: DB, lease: Prog
         (selection.solver === "rhoSimpleFoam" && family === "rhoPimpleFoam")) ||
       lease.recipe.timeCoordinate !== undefined)
     throw new Error("Progressive continuation solver differs from its source recipe");
-  return {
-    recipe: { ...lease.recipe, selection: { ...selection, solver: family }, timeCoordinate: "physical_time_seconds" },
-    continuationRequest: request,
-  };
+  return { ...lease.recipe, selection: { ...selection, solver: family }, timeCoordinate: "physical_time_seconds" };
 }
