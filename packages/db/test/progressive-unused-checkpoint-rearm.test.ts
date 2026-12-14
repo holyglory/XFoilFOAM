@@ -710,7 +710,7 @@ describe("exact stopped-source precise extension", () => {
     await expect(recoverProgressivePreciseSource(client.db, selected,
       { apply: true, manifest, checkpoints: [inspected()] })).rejects.toThrow(/preview drifted/);
     await insert("progressive_cfd_attempts", { token: randomUUID(), unit_id: id.unit,
-      active_seconds: 0, outcome: "running", started_at: new Date() });
+      active_seconds: 0, outcome: "running", started_at: new Date().toISOString() });
     await client.db.execute(sql`UPDATE progressive_cfd_units SET attempts=3`);
     await expect(recoverProgressivePreciseSource(client.db, selected)).rejects.toThrow(/latest settled|eligible set changed/);
   });

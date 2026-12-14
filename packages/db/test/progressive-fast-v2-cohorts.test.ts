@@ -36,7 +36,9 @@ async function withCohortFixture(
         "calculation_epochs (id uuid PRIMARY KEY, current boolean NOT NULL)",
         "sim_campaigns (id uuid PRIMARY KEY, status text NOT NULL, priority integer NOT NULL, current_plan_revision_id uuid NOT NULL)",
         "campaign_progressive_execution_policies (campaign_id uuid PRIMARY KEY, policy text NOT NULL, adopted_at timestamptz NOT NULL DEFAULT clock_timestamp())",
-        "progressive_generations (id uuid PRIMARY KEY, campaign_id uuid NOT NULL, epoch_id uuid NOT NULL, plan_revision_id uuid NOT NULL, benchmark_only boolean NOT NULL, stage smallint NOT NULL, status text NOT NULL, scope_signature text NOT NULL, completed_at timestamptz)",
+        // Adding a volatile default after population rewrites the table and
+        // rebuilds its primary-key index, setting reltuples without ANALYZE.
+        "progressive_generations (id uuid PRIMARY KEY, campaign_id uuid NOT NULL, epoch_id uuid NOT NULL, plan_revision_id uuid NOT NULL, benchmark_only boolean NOT NULL, stage smallint NOT NULL, status text NOT NULL, scope_signature text NOT NULL, completed_at timestamptz, created_at timestamptz NOT NULL DEFAULT clock_timestamp())",
         "polar_analysis_targets (id text PRIMARY KEY, physical jsonb NOT NULL)",
         "progressive_generation_targets (generation_id uuid NOT NULL, target_id text NOT NULL, revision_id uuid NOT NULL, angles double precision[] NOT NULL, recipes jsonb NOT NULL, PRIMARY KEY (generation_id, target_id))",
         "progressive_work (id uuid PRIMARY KEY, generation_id uuid NOT NULL, target_id text NOT NULL, stage smallint NOT NULL, state text NOT NULL, UNIQUE (generation_id, target_id, stage))",
@@ -102,8 +104,6 @@ async function installStageTables(db: DB) {
     ADD COLUMN "createdAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
     ADD COLUMN "updatedAt" timestamptz,
     ADD COLUMN "completedAt" timestamptz`);
-  await db.execute(sql`ALTER TABLE progressive_generations
-    ADD COLUMN created_at timestamptz NOT NULL DEFAULT clock_timestamp()`);
   await db.execute(sql`ALTER TABLE progressive_work
     ADD COLUMN error text, ADD COLUMN completed_at timestamptz`);
   await db.execute(sql`ALTER TABLE progressive_generation_cohorts
@@ -644,9 +644,15 @@ describe.skipIf(!process.env.DATABASE_URL)(
           (SELECT count(*)::int FROM progressive_cfd_attempts) AS attempts,
           (SELECT count(*)::int FROM progressive_cfd_evidence) AS evidence`))
           .toEqual([{ targets: 20000, attempts: 20002, evidence: 20002 }]);
-        const [generationStats] = await db.execute(sql`SELECT reltuples < 0 AS missing
-          FROM pg_class WHERE oid='pg_temp.progressive_generations'::regclass`);
+        const [generationStats] = await db.execute(sql`SELECT relation.reltuples < 0 AS missing,
+          NOT EXISTS (
+            SELECT 1 FROM pg_stats stats
+            WHERE stats.schemaname=namespace.nspname AND stats.tablename=relation.relname
+          ) AS column_stats_missing
+          FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid=relation.relnamespace
+          WHERE relation.oid='pg_temp.progressive_generations'::regclass`);
         expect(generationStats.missing).toBe(statistics === "missing-generation-stats");
+        expect(generationStats.column_stats_missing).toBe(statistics === "missing-generation-stats");
         report("catalog analyzed");
 
         const retained = () => db.execute(sql`SELECT

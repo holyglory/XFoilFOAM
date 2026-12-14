@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { canonicalAnalysisJson, createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
   syncApiPermissions } from '@aerodb/db';
+import { progressiveRemoteReportInventory } from '@aerodb/db/progressive-remote-inventory';
 import { withArchiveFixture } from './progressive-report-archive-fixture';
 import { register } from 'tsx/cjs/api';
 // The API owns Fastify. Resolve it from that workspace in a clean pnpm install.
@@ -12,8 +13,8 @@ const Fastify: () => Awaited<ReturnType<typeof import('../../api/src/server').bu
 const unregister = register();
 const { ordinaryAuthority, ordinarySetupMapping, withOrdinarySource } = await import('../../../scripts/deploy/hz-ordinary-original-authority.mjs');
 
-// Keep the real API routes/authentication and all real PG queries on the fixture's
-// rollback connection. Only the object-store engine is a controlled HTTP peer.
+// The API and authority share the worker transaction, including its temporary
+// custody tables. Coordinator disposes of the committed case clone afterwards.
 const connection = vi.hoisted(() => ({db:null as unknown}));
 vi.mock('../../api/src/db', async original => ({
   ...await original<typeof import('../../api/src/db')>(),
@@ -27,8 +28,41 @@ beforeAll(() => {
 afterAll(async () => { await client.sql.end(); unregister(); });
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
+it('refuses unpinned, mismatched and shared databases before committing ordinary worker fixtures', async () => {
+  const unexpected = vi.fn(async () => { throw new Error('Entered an unguarded fixture'); });
+  const options = {serviceAcceptance:'ordinary-original'} as const;
+  for (const [name,value] of [
+    ['ORDINARY_ORIGINAL_CASE',undefined], ['PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB','0'],
+    ['DEVCOORDINATOR_RUN_ID','t20000101T000000Z-000000'], ['DEVCOORDINATOR_CHECK_NAME','registered-campaign'],
+    ['PGDATABASE','aerodb'], ['PGDATABASE','postgres'], ['PGDATABASE','shared_report_service'],
+    ['PGDATABASE','dc2_case_' + '0'.repeat(32)], ['PGHOST','example.invalid'],
+    ['PGPORT','5432'], ['PGPORT','5544'], ['PGUSER','postgres'], ['PGPASSWORD','mismatched'],
+    ['DATABASE_URL',undefined],
+  ] as const) {
+    vi.stubEnv(name,value);
+    try {
+      await expect(withArchiveFixture(client,'worker',unexpected,options))
+        .rejects.toThrow('Ordinary restore requires its own Coordinator PostgreSQL case clone');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
+  await expect(withArchiveFixture(client,'remote',unexpected,options)).rejects.toThrow('requires a worker source');
+  for (const mode of ['ordinary','pending'] as const) {
+    await expect(withArchiveFixture(client,'worker',unexpected,{serviceAcceptance:mode}))
+      .rejects.toThrow('Committed shared-report service fixtures require their isolated PG16 database');
+    await expect(withArchiveFixture(client,'remote',unexpected,{serviceAcceptance:mode}))
+      .rejects.toThrow('Committed shared-report service fixtures require their isolated PG16 database');
+  }
+  expect(unexpected).not.toHaveBeenCalled();
+});
+
 it('authenticates ordinary restore through the real registered API and PG custody, refuses changed owners and exact generation drift', async () => {
+  let executionId = '';
   await withArchiveFixture(client,'worker',async f => {
+    executionId = f.executionId;
+    expect(f.source).toBe('worker');
+    expect(f.attemptId).toBeDefined();
     const db = f.db;
     connection.db = db;
     vi.stubEnv('AIRFOILFOAM_DEPLOYMENT_ROLE','remote-solver');
@@ -43,7 +77,10 @@ it('authenticates ordinary restore through the real registered API and PG custod
     const envelope = (j.request_payload as {remoteProgressiveExecution:Record<string,any>}).remoteProgressiveExecution;
     const [a] = await db.execute(sql`SELECT id,result_id,aoa_deg,engine_case_slug,airfoil_id FROM result_attempts WHERE id=${f.attemptId}::uuid`);
     const report = f.reports[1]!;
-    const point = '1'.repeat(64), upload = randomUUID(), generation = '1793123873666597';
+    const inventory = progressiveRemoteReportInventory(JSON.parse(report.text));
+    expect(inventory.reportContentSignature).toBe(report.contentSignature);
+    expect(inventory.sources).toMatchObject([{aoa_deg:Number(a.aoa_deg),case_slug:a.engine_case_slug}]);
+    const point = inventory.sources[0]!.point_content_signature, upload = randomUUID(), generation = '1793123873666597';
     const remote = {bucket:'isolated-ordinary',objectKey:`solver-evidence/v1/sha256/${sha.slice(0,2)}/${sha}.tar.zst`,
       generation,storedSha256:sha,storedByteSize:body.length,tarSha256:'2'.repeat(64),tarByteSize:8192,
       manifestSha256:'3'.repeat(64),manifestByteSize:512,zstdLevel:10,bundledFileCount:2,crc32c:'AAAAAA=='};
@@ -86,7 +123,7 @@ it('authenticates ordinary restore through the real registered API and PG custod
       await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload||jsonb_build_object('upstreamBaseUrl',${base}::text)
         WHERE id=${f.executionId}::uuid`);
       // Reuse migrated constraints/defaults/indexes; temp copies keep the wire
-      // fixture isolated from unrelated data and restore automatically on rollback.
+      // fixture isolated from unrelated data and drop automatically on commit.
       for (const name of ['progressive_worker_hub_receipts','progressive_worker_archive_receipts',
         'progressive_worker_archive_reclaims','solver_evidence_artifacts','sync_brokered_evidence_uploads'])
         await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE public.${sql.identifier(name)} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES) ON COMMIT DROP`);
@@ -204,5 +241,20 @@ it('authenticates ordinary restore through the real registered API and PG custod
       env.engineUrl=prior.engineUrl; env.engineControlPlaneToken=prior.engineControlPlaneToken;
       await app.close(); await engine.close();
     }
-  },{normalized:false,reportCount:3,serviceAcceptance:"ordinary"});
+  },{normalized:false,reportCount:3,serviceAcceptance:'ordinary-original'});
+  // An independent session must see the real committed worker, failed attempt
+  // and acknowledged physical stop after the transaction-local tables are gone.
+  const reader = createClient({max:1});
+  try {
+    const [persisted] = await reader.sql`SELECT current_database() AS database,
+      count(*)::int AS reports, count(r.acknowledged_at)::int AS acknowledged,
+      count(*) FILTER (WHERE r.stopped_engine_job_id = j.id::text AND r.sequence = 3)::int AS stops
+      FROM sim_jobs j JOIN progressive_worker_reports r ON r.sim_job_id = j.id
+      JOIN result_attempts a ON a.sim_job_id = j.id AND a.simulation_preset_revision_id = j.simulation_preset_revision_id
+      WHERE j.id = ${executionId}::uuid AND j.request_payload->>'remoteSolver' = 'true'
+        AND a.status = 'failed' AND NOT a.valid_for_polar`;
+    expect(persisted).toMatchObject({database:process.env.PGDATABASE,reports:3,acknowledged:3,stops:1});
+  } finally {
+    await reader.sql.end();
+  }
 },120_000);

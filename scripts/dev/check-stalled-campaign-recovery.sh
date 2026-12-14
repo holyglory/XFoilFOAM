@@ -37,6 +37,30 @@ case "$campaign_profile" in
     set -- @aerodb/db test/campaign-profile-enrollment.test.ts -t "$campaign_pattern"
     ;;
   ordinary-original)
+    # This worker fixture commits. Pin the exact Coordinator case clone before
+    # migration/seed, even if a different case also supplied a valid PG URL.
+    "$campaign_python" - <<'PY'
+import hashlib
+import os
+import re
+
+env = os.environ
+run = env["DEVCOORDINATOR_RUN_ID"]
+check = b"backend-integration"
+# Coordinator case_environment_key, followed by DatabasePool::prepare.
+key = hashlib.sha256(len(check).to_bytes(8, "big") + check + b"ordinary-original").hexdigest()[:32]
+database = "dc2_case_" + hashlib.sha256(f"{run}:case-{key}".encode()).hexdigest()[:32]
+port = env.get("PGPORT", "")
+if (not re.fullmatch(r"t[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}", run)
+        or env.get("DEVCOORDINATOR_CHECK_NAME") != check.decode()
+        or env.get("NODE_ENV") != "test" or env.get("PGHOST") != "127.0.0.1"
+        or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535
+        or port in {"5432", "5544"} or env.get("PGUSER") != "aerodb"
+        or env.get("PGDATABASE") != database or not env.get("PGPASSWORD")
+        or env.get("DATABASE_URL") != f"postgresql://aerodb:{env['PGPASSWORD']}@127.0.0.1:{port}/{database}"):
+    raise SystemExit("Ordinary restore requires its own Coordinator PostgreSQL case clone")
+PY
+    export ORDINARY_ORIGINAL_CASE="${DEVCOORDINATOR_RUN_ID}:${PGPORT}:${PGDATABASE}"
     set -- @aerodb/sweeper test/ordinary-original-recovery.test.ts
     ;;
   stage-selection)

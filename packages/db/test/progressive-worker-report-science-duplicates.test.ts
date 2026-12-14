@@ -794,11 +794,17 @@ it.each([
       expect(
         (await f.db.execute(progressiveStagingSelectionSql(false))).length,
       ).toBeGreaterThan(0);
-      // Isolate this original so the public background boundary also proves
-      // refusal reaches a real ordinary claim, never a manufactured receipt.
+      // Isolate this original. Ordinary staging validates the stored budget
+      // before granting a lease, even when the archive is authentic.
       await stageProgressiveWorkerEvidence(f.db, noEngine, f.executionId, {
         reportSequence: 3511,
       });
+      const beforeClaim =
+        reason === "invalid-elapsed" ? await retainedArchiveState(f) : null;
+      const expectedError =
+        reason === "invalid-elapsed"
+          ? "Remote report changes an owned physical case or measured budget"
+          : "ordinary archived boundary observed";
       const claim = vi.fn(async () => {
         throw new Error("ordinary archived boundary observed");
       });
@@ -806,8 +812,17 @@ it.each([
         stageNextProgressiveWorkerEvidence(f.db, noEngine, {
           afterEvidenceClaimed: claim,
         }),
-      ).rejects.toThrow("ordinary archived boundary observed");
-      expect(claim).toHaveBeenCalledOnce();
+      ).rejects.toThrow(expectedError);
+      if (reason === "invalid-elapsed") {
+        expect(claim).not.toHaveBeenCalled();
+        expect(await retainedArchiveState(f)).toEqual(beforeClaim);
+      } else {
+        expect(claim).toHaveBeenCalledOnce();
+      }
+      expect(
+        await f.db.execute(sql`SELECT attempt_count,last_error FROM progressive_worker_staging_failures
+          WHERE sim_job_id=${f.executionId}::uuid AND sequence=3510`),
+      ).toEqual([{ attempt_count: 1, last_error: expectedError }]);
       expect((await coveredRows(f)).some((r) => r.sequence === 3510)).toBe(
         false,
       );
@@ -1447,18 +1462,21 @@ it("replaces per-sequence terminal staging with one indexed proof page on the sa
     const rows = await coveredRows(f);
     expect(rows.map((r) => r.sequence)).toEqual(sequences);
     expect(claim).not.toHaveBeenCalled();
-    const plan = await f.db
-      .execute(sql`EXPLAIN (FORMAT JSON,COSTS OFF) SELECT 1 FROM public.progressive_worker_closed_staging_copies
-      WHERE sim_job_id=${f.executionId}::uuid AND sequence=3473`);
-    expect(JSON.stringify(plan)).toContain(
-      "progressive_worker_staging_copies_pkey",
-    );
-    // This is the full selector with real covered copies. A single-key plan
-    // above cannot catch an uncorrelated materialization in the outer query.
-    for (const preferActive of [false, true]) {
+    // A scan can be cheaper for this one page. Leave both benchmarks on the
+    // default planner and isolate index diagnostics from the shared fixture.
+    await f.db.execute(sql`SAVEPOINT proof_index_diagnostics`);
+    await f.db.execute(sql`SET LOCAL enable_seqscan=off`);
+    await f.db.execute(sql`SET LOCAL enable_bitmapscan=off`);
+    // Both full selectors must execute correlated probes. The single-key
+    // lookup alone cannot catch an uncorrelated materialization.
+    for (const query of [
+      sql`SELECT 1 FROM public.progressive_worker_closed_staging_copies
+        WHERE sim_job_id=${f.executionId}::uuid AND sequence=3473`,
+      progressiveStagingSelectionSql(false),
+      progressiveStagingSelectionSql(true),
+    ]) {
       const [measured] = await f.db
-        .execute(sql`EXPLAIN (ANALYZE,VERBOSE,BUFFERS,FORMAT JSON)
-        ${progressiveStagingSelectionSql(preferActive)}`);
+        .execute(sql`EXPLAIN (ANALYZE,VERBOSE,BUFFERS,FORMAT JSON) ${query}`);
       const nodes = [
         (measured["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0].Plan,
       ];
@@ -1479,6 +1497,8 @@ it("replaces per-sequence terminal staging with one indexed proof page on the sa
         expect(String(scan["Index Cond"])).toMatch(/sim_job_id.*sequence/);
       }
     }
+    await f.db.execute(sql`ROLLBACK TO SAVEPOINT proof_index_diagnostics`);
+    await f.db.execute(sql`RELEASE SAVEPOINT proof_index_diagnostics`);
     expect(await protectedState(f)).toEqual(original);
     console.info(
       JSON.stringify({

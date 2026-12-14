@@ -87,17 +87,42 @@ export async function archiveFixtureAttemptIdentity(db: DB, workerAttempt: strin
     WHERE a.id=${workerAttempt}::uuid`);
 }
 
+// Only the ordinary-original runner pins this run, port and exact case clone
+// before migration. Check the client too, since it can have an explicit URL.
+function ordinaryOriginalDatabase(client: ReturnType<typeof createClient>) {
+  const env = process.env;
+  const database = env.PGDATABASE;
+  const port = env.PGPORT;
+  const connection = client.sql.options;
+  if (
+    env.NODE_ENV !== "test" ||
+    env.PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB !== "1" ||
+    env.DEVCOORDINATOR_CHECK_NAME !== "backend-integration" ||
+    !env.DEVCOORDINATOR_RUN_ID ||
+    !database || !/^dc2_case_[0-9a-f]{32}$/.test(database) ||
+    !port || !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535 ||
+    port === "5432" || port === "5544" ||
+    env.ORDINARY_ORIGINAL_CASE !== `${env.DEVCOORDINATOR_RUN_ID}:${port}:${database}` ||
+    env.PGHOST !== "127.0.0.1" || env.PGUSER !== "aerodb" || !env.PGPASSWORD ||
+    env.DATABASE_URL !== `postgresql://aerodb:${env.PGPASSWORD}@127.0.0.1:${port}/${database}` ||
+    connection.host.length !== 1 || connection.host[0] !== env.PGHOST ||
+    connection.port.length !== 1 || connection.port[0] !== Number(port) ||
+    connection.database !== database || connection.user !== env.PGUSER ||
+    !Object.is(connection.pass, env.PGPASSWORD)
+  ) throw new Error("Ordinary restore requires its own Coordinator PostgreSQL case clone");
+  return database;
+}
+
 /** Reuse the exact setup fixture, with real migrated report tables/triggers.
- * Everything, including singleton normalization and immutable archives, rolls
- * back in the ordinary suite. The named paired-database acceptance explicitly
- * persists its fixture across transactions and drops its own databases afterwards. */
+ * The ordinary suite rolls back. Committed acceptance fixtures require
+ * their own disposable database and its owner's cleanup. */
 export async function withArchiveFixture(
   client: ReturnType<typeof createClient>,
   source: ArchiveSource,
   run: (fixture: ArchiveFixture) => Promise<void>,
   options: {
     normalized?: boolean;
-    serviceAcceptance?: "pending" | "ordinary";
+    serviceAcceptance?: "pending" | "ordinary" | "ordinary-original";
     stopped?: boolean;
     settled?: boolean;
     reportCount?: number;
@@ -127,7 +152,11 @@ export async function withArchiveFixture(
     };
   } = {},
 ) {
-  if (options.serviceAcceptance) {
+  const ordinaryOriginal = options.serviceAcceptance === "ordinary-original";
+  if (ordinaryOriginal && (source !== "worker" || options.stagingAcceptance))
+    throw new Error("Ordinary restore requires a worker source in its own case clone");
+  const ordinaryDatabase = ordinaryOriginal ? ordinaryOriginalDatabase(client) : undefined;
+  if (options.serviceAcceptance && !ordinaryOriginal) {
     const [target]=await client.sql`SELECT current_database() AS name`;
     if(source!=="remote" || target.name!=="shared_report_service" || process.env.PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB!=="1")
       throw new Error("Committed shared-report service fixtures require their isolated PG16 database");
@@ -148,6 +177,17 @@ export async function withArchiveFixture(
   try {
     await client.db.transaction(async (transaction) => {
       const db = transaction as unknown as DB;
+      if (ordinaryDatabase) {
+        // Verify the actual writing session before changing even a singleton.
+        const [target] = await db.execute(sql`SELECT current_database() AS name,
+          current_setting('server_version_num')::int / 10000 AS major
+          FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.oid=d.datdba
+          WHERE d.datname=current_database() AND NOT d.datistemplate
+            AND r.rolname='aerodb' AND r.rolname=current_user AND r.rolname=session_user
+            AND NOT r.rolsuper AND NOT r.rolcreatedb`);
+        if (target?.name !== ordinaryDatabase || target.major !== 16)
+          throw new Error("Ordinary restore requires its owned PostgreSQL 16 case clone");
+      }
       await setProgressiveReportNormalization(db, {
         enabled: options.normalized ?? true,
         readersReady: true,
@@ -341,7 +381,9 @@ export async function withArchiveFixture(
       let seededAttemptId: string | undefined;
       const slugForAngle = (angle: number) => angle === 0 ? "archive-case" : "archive-case-" + angle;
       const storedAngles = new Set([0, ...Object.values(options.scientificAngles ?? {})]);
-      for (const angle of force ? [] : storedAngles) {
+      // Ordinary restore needs a retained failed worker attempt as well as
+      // validated service reports. The other force workloads ingest it later.
+      for (const angle of force && !ordinaryOriginal ? [] : storedAngles) {
         const [result] = await db
           .insert(results)
           .values({
@@ -354,7 +396,8 @@ export async function withArchiveFixture(
             engineCaseSlug: slugForAngle(angle),
             status: "failed",
             source: "solved",
-            regime: "rans",
+            regime: ordinaryOriginal ? "urans" : "rans",
+            unsteady: point.unsteady,
             converged: false,
           })
           .returning();
@@ -371,7 +414,8 @@ export async function withArchiveFixture(
             engineCaseSlug: slugForAngle(angle),
             status: "failed",
             source: "solved",
-            regime: "rans",
+            regime: ordinaryOriginal ? "urans" : "rans",
+            unsteady: point.unsteady,
             validForPolar: false,
             converged: false,
             error: "retained archive regression diagnostic",
@@ -541,7 +585,7 @@ export async function withArchiveFixture(
         } else if (
           source === "worker" &&
           options.settled !== false &&
-          !(force && sequence === count)
+          !(force && !ordinaryOriginal && sequence === count)
         ) {
           if (force)
             await acknowledgeProgressiveWorkerReport(db, {
