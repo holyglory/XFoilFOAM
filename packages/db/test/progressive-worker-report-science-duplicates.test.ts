@@ -1465,16 +1465,21 @@ it("replaces per-sequence terminal staging with one indexed proof page on the sa
     // A scan can be cheaper for this one page. Leave both benchmarks on the
     // default planner and isolate index diagnostics from the shared fixture.
     await f.db.execute(sql`SAVEPOINT proof_index_diagnostics`);
+    // These rows are still uncommitted. Autovacuum cannot teach this session
+    // that every target has a different sequence and shares one source.
+    // Without those statistics the two (job, sequence) and (job, source)
+    // indexes can appear equally cheap on this small fixture.
+    await f.db.execute(sql`ANALYZE public.progressive_worker_staging_copies`);
     await f.db.execute(sql`SET LOCAL enable_seqscan=off`);
     await f.db.execute(sql`SET LOCAL enable_bitmapscan=off`);
     // Both full selectors must execute correlated probes. The single-key
     // lookup alone cannot catch an uncorrelated materialization.
-    for (const query of [
-      sql`SELECT 1 FROM public.progressive_worker_closed_staging_copies
-        WHERE sim_job_id=${f.executionId}::uuid AND sequence=3473`,
-      progressiveStagingSelectionSql(false),
-      progressiveStagingSelectionSql(true),
-    ]) {
+    for (const [label, query] of [
+      ["single", sql`SELECT 1 FROM public.progressive_worker_closed_staging_copies
+        WHERE sim_job_id=${f.executionId}::uuid AND sequence=3473`],
+      ["terminal", progressiveStagingSelectionSql(false)],
+      ["active", progressiveStagingSelectionSql(true)],
+    ] as const) {
       const [measured] = await f.db
         .execute(sql`EXPLAIN (ANALYZE,VERBOSE,BUFFERS,FORMAT JSON) ${query}`);
       const nodes = [
@@ -1489,12 +1494,13 @@ it("replaces per-sequence terminal staging with one indexed proof page on the sa
         )
           proofScans.push(node);
       }
-      expect(proofScans.length).toBeGreaterThan(0);
+      expect(proofScans.length, label).toBeGreaterThan(0);
       for (const scan of proofScans) {
-        expect(scan["Index Name"]).toBe(
+        const probe = `${label}: ${scan["Node Type"]} on ${scan["Index Cond"]}, filter ${scan["Filter"]}`;
+        expect(scan["Index Name"], probe).toBe(
           "progressive_worker_staging_copies_pkey",
         );
-        expect(String(scan["Index Cond"])).toMatch(/sim_job_id.*sequence/);
+        expect(String(scan["Index Cond"]), probe).toMatch(/sim_job_id.*\bsequence\b/);
       }
     }
     await f.db.execute(sql`ROLLBACK TO SAVEPOINT proof_index_diagnostics`);
