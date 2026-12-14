@@ -1,6 +1,11 @@
 import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attempt-evidence-consumer-reader";
 import { assertAttemptSourcePins, loadAttemptSourcePins, prepareAttemptSources } from "@aerodb/db/attempt-receipt-source";
-import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
+import {
+  resolveStoredProgressiveReport,
+  withWorkerReportDeliveryConnection,
+  withWorkerReportDeliveryReads,
+  workerReportArchiveTimeout,
+} from "@aerodb/db/progressive-report-reader";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import {
   analysisContentHash,
@@ -35,6 +40,7 @@ const STALE_REMOTE_OWNER_ERRORS = new Set([
 ]);
 
 const DELIVERY_CLAIM_TIMEOUT_MS = 30_000;
+const STOPPED_ARCHIVE_TIMEOUT_COOLDOWN_SECONDS = 120;
 
 async function claimNextProgressiveWorkerDelivery(
   db: DB,
@@ -134,6 +140,7 @@ export async function recordProgressiveWorkerEvidenceReceipt(
   }
   await db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
+    return withWorkerReportDeliveryConnection(db, connection, async () => {
     const [source] = await connection.execute(sourceQuery(false));
     if (!source)
       throw new Error(
@@ -215,11 +222,20 @@ export async function recordProgressiveWorkerEvidenceReceipt(
       WHERE sim_job_id=${expected.executionId}::uuid
         AND point_content_signature=${expected.pointContentSignature}
     `);
+    });
   });
   return receipt;
 }
 
-export async function deliverNextProgressiveWorkerEvidence(
+export function deliverNextProgressiveWorkerEvidence(
+  db: DB,
+  fetcher: typeof fetch = fetch,
+  selection: { preferActive?: boolean } = {},
+): Promise<boolean> {
+  return withWorkerReportDeliveryReads(db, () => deliverProgressiveWorkerEvidence(db, fetcher, selection));
+}
+
+async function deliverProgressiveWorkerEvidence(
   db: DB,
   fetcher: typeof fetch = fetch,
   selection: { preferActive?: boolean } = {},
@@ -454,15 +470,49 @@ export async function deliverNextProgressiveWorkerEvidence(
         !transientResponseFailure) ||
       staleRemoteOwner ||
       importConflictIds.length > 0;
+    const timeout = workerReportArchiveTimeout(error);
+    const archiveTimeout = responseStatus === null && timeout?.executionId === executionId &&
+      timeout.sequence === sequence && timeout.contentSignature === pending.report_signature ? timeout : undefined;
+    // Only verified scalar identities enter persisted diagnostics, never the
+    // report, archive URL, owner credentials or transport error payload.
+    const failureText = archiveTimeout
+      ? `${error instanceof Error ? error.message : String(error)} [bundle=${archiveTimeout.archiveBundleId}; archive=${archiveTimeout.archiveIdentity}; format=${archiveTimeout.archiveFormat}; storedBytes=${archiveTimeout.storedByteSize}; memberBytes=${archiveTimeout.reportByteSize}]`
+      : error instanceof Error ? error.message : String(error);
+    const stoppedArchive = archiveTimeout ? sql`EXISTS (
+      SELECT 1 FROM sim_jobs job
+      JOIN sync_sweep_promises promise ON promise.id::text=job.request_payload->>'syncPromiseId'
+      JOIN progressive_worker_reports report ON report.sim_job_id=job.id AND report.sequence=${sequence}
+        AND report.content_signature=${pending.report_signature} AND report.acknowledged_at IS NOT NULL
+        AND report.archived_at IS NOT NULL AND report.archive_bundle_id=${archiveTimeout.archiveBundleId}::uuid
+      JOIN public.progressive_report_archive_bundles bundle ON bundle.id=report.archive_bundle_id
+        AND bundle.source_kind='worker' AND bundle.sim_job_id=job.id AND bundle.verified_at IS NOT NULL
+        AND bundle.generation=${archiveTimeout.generation} AND bundle.archive_format=${archiveTimeout.archiveFormat}
+        AND bundle.stored_byte_size=${archiveTimeout.storedByteSize}
+      JOIN public.progressive_report_archive_members member ON member.bundle_id=bundle.id
+        AND member.source_kind='worker' AND member.member_kind='report' AND member.sim_job_id=job.id
+        AND member.sequence=report.sequence AND member.content_signature=report.content_signature
+        AND member.report_sha256=${archiveTimeout.reportSha256} AND member.report_byte_size=${archiveTimeout.reportByteSize}
+      WHERE job.id=${executionId}::uuid AND job.status IN ('cancelled','failed','done')
+        AND NOT (promise.status='active' AND promise."expiresAt">clock_timestamp())
+        AND EXISTS (SELECT 1 FROM progressive_worker_reports stopped WHERE stopped.sim_job_id=job.id
+          AND stopped.stopped_engine_job_id=job.id::text AND stopped.assignment_signature=report.assignment_signature
+          AND stopped.sequence>=report.sequence AND stopped.acknowledged_at IS NOT NULL)
+    )` : sql`false`;
     await db.execute(sql`
       INSERT INTO progressive_worker_delivery_failures
         (sim_job_id, sequence, result_attempt_id, point_content_signature, state, attempt_count, retry_after, last_http_status, last_error, remote_conflict_ids)
       VALUES (${executionId}::uuid, ${sequence}, ${pending.result_attempt_id}::uuid, ${pending.point_content_signature},
         ${conflict ? "conflict" : "retry"}, 1, ${conflict ? sql`NULL` : sql`clock_timestamp() + interval '2 seconds'`},
-        ${responseStatus}, ${error instanceof Error ? error.message : String(error)}, ${JSON.stringify(importConflictIds)}::jsonb)
+        ${responseStatus}, ${failureText}, ${JSON.stringify(importConflictIds)}::jsonb)
       ON CONFLICT (sim_job_id, point_content_signature) DO UPDATE SET
         state = excluded.state, attempt_count = progressive_worker_delivery_failures.attempt_count + 1,
         retry_after = CASE WHEN excluded.state = 'conflict' THEN NULL
+          WHEN ${stoppedArchive} AND progressive_worker_delivery_failures.state='retry'
+            AND progressive_worker_delivery_failures.last_http_status IS NULL
+            AND progressive_worker_delivery_failures.sequence=excluded.sequence
+            AND progressive_worker_delivery_failures.result_attempt_id=excluded.result_attempt_id
+            AND progressive_worker_delivery_failures.last_error=excluded.last_error
+          THEN clock_timestamp() + make_interval(secs => ${STOPPED_ARCHIVE_TIMEOUT_COOLDOWN_SECONDS})
           ELSE clock_timestamp() + make_interval(secs => LEAST(60, power(2, LEAST(5, progressive_worker_delivery_failures.attempt_count + 1)))::double precision) END,
         last_http_status = excluded.last_http_status, last_error = excluded.last_error,
         remote_conflict_ids = excluded.remote_conflict_ids, updated_at = clock_timestamp()

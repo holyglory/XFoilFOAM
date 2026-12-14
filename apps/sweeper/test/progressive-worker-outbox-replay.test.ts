@@ -40,6 +40,7 @@ import { fixtureStagingCandidateView } from "../../../packages/db/test-support/s
 import { progressiveStoppedStorageEligible } from "../src/progressive-stopped-storage";
 import { requeueExpiredProgressiveDeliveries } from "../src/progressive-expired-evidence-retry";
 import { reconcileProgressiveRemoteWorker } from "../src/progressive-remote-reconciliation";
+import { publishProgressiveWorkerReport } from "../src/progressive-remote-publication";
 import { deliverNextProgressiveWorkerEvidence } from "../src/progressive-worker-evidence-delivery";
 import {
   replayProgressiveWorkerOutbox,
@@ -89,12 +90,14 @@ async function withFixture(
   run: (fixture: {
     connection: DB;
     input: ProgressiveWorkerOutboxReplayInput;
+    stopProof: NonNullable<ProgressiveRemoteReport["stopProof"]>;
     receipt: (
       point: ProgressiveWorkerOutboxReplayInput["points"][number],
     ) => Record<string, unknown>;
   }) => Promise<void>,
   {
     pendingCount = 2,
+    runningDiagnostics = false,
     failedPoints = false,
     unconvergedMeasured = false,
     includeManifest = false,
@@ -106,6 +109,7 @@ async function withFixture(
     singleUncertifiedPeriod = false,
   }: {
     pendingCount?: number;
+    runningDiagnostics?: boolean;
     failedPoints?: boolean;
     unconvergedMeasured?: boolean;
     includeManifest?: boolean;
@@ -138,7 +142,8 @@ async function withFixture(
       sim_job_id uuid, sequence bigint, content_signature text, report jsonb, acknowledged_at timestamptz,
       created_at timestamptz DEFAULT clock_timestamp(),
       assignment_signature text GENERATED ALWAYS AS (report->>'assignmentSignature') STORED,
-      stopped_engine_job_id text GENERATED ALWAYS AS (report#>>'{stopProof,job_id}') STORED,
+      stopped_engine_job_id text GENERATED ALWAYS AS (CASE WHEN report#>>'{stopProof,execution_stopped}'='true'
+        THEN report#>>'{stopProof,job_id}' END) STORED,
       PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP`);
     await connection.execute(fixtureStagingCandidateView);
     await connection.execute(sql`CREATE TEMP TABLE progressive_worker_report_conflicts (
@@ -404,6 +409,22 @@ async function withFixture(
         ownership_basis: "recorded_execution_namespace",
       },
     };
+    const stopProof = report.stopProof!;
+    const reportedAngles = runningDiagnostics ? angles.slice(0, 4) : angles;
+    if (runningDiagnostics) {
+      report.status.state = "running";
+      report.status.completed_cases = reportedAngles.length;
+      report.result!.state = "running";
+      report.stopProof = null;
+      const polar = report.result!.polars[0]!;
+      polar.attempts = polar.points.slice(0, 3).map((point, index): typeof point => ({
+        ...point, cl: null, cd: null, cm: null, converged: false,
+        fidelity: index === 0 ? "rans" : "urans_precalc",
+        error: "Solver failed without physical evidence",
+        failure_disposition: "hard_solver", evidence_artifacts: [],
+      }));
+      polar.points = polar.points.slice(3, 4);
+    }
     await connection.execute(sql`INSERT INTO sync_api_settings VALUES
       (1,${instanceId}::uuid,'fixture',${solverId}::uuid,true,false,'fixture-credential',${upstream})`);
     await connection.execute(
@@ -413,14 +434,14 @@ async function withFixture(
       (id,engine_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,job_kind,reference_chord_m,status,
        request_payload,total_cases,completed_cases,ingest_lease_token,ingest_lease_expires_at)
       VALUES (${executionId}::uuid,${executionId},${airfoilId}::uuid,jsonb_build_array(${bcId}::uuid),
-      ${revisionId}::uuid,'sweep',1,'done',${JSON.stringify({
+      ${revisionId}::uuid,'sweep',1,${runningDiagnostics ? "running" : "done"},${JSON.stringify({
         remoteSolver: true,
         syncPromiseId: promiseId,
         upstreamBaseUrl: upstream,
         remoteProgressiveExecution: envelope,
         engineRequest: envelope.request,
       })}::jsonb,
-      0,0,NULL,NULL)`);
+      ${runningDiagnostics ? angles.length : 0},${runningDiagnostics ? reportedAngles.length : 0},NULL,NULL)`);
     await connection.execute(sql`INSERT INTO sync_sweep_promises VALUES
       (${promiseId}::uuid,${solverId}::uuid,${upstream},${airfoilId}::uuid,${revisionId}::uuid,
         'active',clock_timestamp()+interval '1 day','{}'::jsonb)`);
@@ -447,7 +468,7 @@ async function withFixture(
       storageOnly: false,
       receivedAt: "2026-09-09T00:01:00Z",
     });
-    for (const alpha of angles) {
+    for (const alpha of reportedAngles) {
       const reported = resolveProgressiveReportedPoint(report.result!, {
         alpha,
         speed: 30,
@@ -474,7 +495,7 @@ async function withFixture(
         ${executionId},${resultId}::uuid,${airfoilId}::uuid,${bcId}::uuid,${revisionId}::uuid,${alpha},
         ${reported.point.case_slug!},${JSON.stringify(projection.evidencePayload)}::jsonb,
         ${projection.cl},${projection.cd},${projection.cm},${projection.converged},${projection.unsteady},
-        ${projection.status},${projection.source},${unconvergedMeasured ? (projection.unsteady ? "urans" : "rans") : null},
+        ${projection.status},${projection.source},${runningDiagnostics ? projection.regime : unconvergedMeasured ? (projection.unsteady ? "urans" : "rans") : null},
         ${projection.status === "done" && !(unconvergedMeasured && alpha >= 7)})`);
       await connection.execute(sql`INSERT INTO results
         (id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,reynolds,speed,chord,mach,status,source,converged)
@@ -482,7 +503,9 @@ async function withFixture(
         ${revisionId}::uuid,${alpha},2000000,30,1,0.09,${projection.status},${projection.source},${projection.converged})`);
       await connection.execute(sql`INSERT INTO progressive_worker_evidence_attempts VALUES
         (${executionId}::uuid,${point.sequence},${resultAttemptId}::uuid,${point.pointContentSignature})`);
-      if (alpha < 7) {
+      if (runningDiagnostics) {
+        points.push(point);
+      } else if (alpha < 7) {
         await connection.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES
           (${executionId}::uuid,${point.sequence},${resultAttemptId}::uuid,${point.pointContentSignature},${JSON.stringify(receipt(point))}::jsonb)`);
       } else {
@@ -499,6 +522,7 @@ async function withFixture(
       await run({
         connection,
         input: { executionId, points, expectedCount: points.length },
+        stopProof,
         receipt,
       });
     } finally {
@@ -815,6 +839,111 @@ it("delivers a replay through the unchanged normal loop and removes only its fai
   });
 });
 
+it.each(["success", "lost-custody", "bad-bytes"] as const)(
+  "prepares one archived worker member through delivery and receipt while preserving current proofs (%s)", async kind => {
+    await withFixture(async ({ connection, input, receipt }) => {
+      input.points = input.points.slice(0, 1);
+      input.expectedCount = 1;
+      const rollback = new Error("rollback archived delivery preparation fixture");
+      try {
+        await connection.transaction(async tx => {
+          const db = tx as unknown as DB;
+          await replayProgressiveWorkerOutbox(db, input, { apply: true });
+          const point = input.points[0]!;
+          const archived = await archiveReportFixture(db, "worker", input.executionId, point.sequence);
+          const read = vi.fn(async () => kind === "bad-bytes" ? archived.text + " " : archived.text);
+          installProgressiveReportArchiveReader({ read });
+          const fetcher = vi.fn<typeof fetch>(async () => {
+            // The receipt must reselect catalog custody even though the same
+            // report was independently checked earlier in this operation.
+            if (kind === "lost-custody")
+              await db.execute(sql`UPDATE progressive_worker_reports SET archive_bundle_id=${randomUUID()}::uuid
+                WHERE sim_job_id=${input.executionId}::uuid AND sequence=${point.sequence}`);
+            return Response.json({ progressiveEvidenceReceipts: [receipt(point)] });
+          });
+          try {
+            if (kind === "success") {
+              expect(await deliverNextProgressiveWorkerEvidence(db, fetcher)).toBe(true);
+              expect(await db.execute(sql`SELECT 1 FROM progressive_worker_hub_receipts
+                WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(1);
+              expect(fetcher).toHaveBeenCalledOnce();
+            } else {
+              await expect(deliverNextProgressiveWorkerEvidence(db, fetcher)).rejects.toThrow(
+                kind === "lost-custody" ? "verified member custody" : "member bytes changed");
+              expect(await db.execute(sql`SELECT 1 FROM progressive_worker_hub_receipts
+                WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(0);
+              expect(await db.execute(sql`SELECT 1 FROM progressive_worker_delivery_failures
+                WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(1);
+              expect(fetcher).toHaveBeenCalledTimes(kind === "bad-bytes" ? 0 : 1);
+            }
+            expect(read).toHaveBeenCalledOnce();
+          } finally { installProgressiveReportArchiveReader(null); }
+          throw rollback;
+        });
+      } catch (error) { if (error !== rollback) throw error; }
+    }, { pendingCount: 1, includeHistory: true });
+  }, 120000,
+);
+
+it.each(["stopped", "active", "different-archive", "generic-error"] as const)(
+  "cools only repeated real timeouts on the identical stopped archived member (%s)", async kind => {
+    await withFixture(async ({ connection, input }) => {
+      input.points = input.points.slice(0, 1);
+      input.expectedCount = 1;
+      const rollback = new Error("rollback stopped archive timeout fixture");
+      try {
+        await connection.transaction(async tx => {
+          const db = tx as unknown as DB;
+          const point = input.points[0]!;
+          await replayProgressiveWorkerOutbox(db, input, { apply: true });
+          const archived = await archiveReportFixture(db, "worker", input.executionId, point.sequence);
+          await db.execute(sql`UPDATE sim_jobs SET status=${kind === "active" ? "running" : "cancelled"},
+            engine_state=${kind === "active" ? "running" : "cancelled"} WHERE id=${input.executionId}::uuid`);
+          await db.execute(sql`UPDATE sync_sweep_promises SET status=${kind === "active" ? "active" : "cancelled"},
+            "expiresAt"=clock_timestamp()+interval '1 hour'`);
+          const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity) => {
+            if (kind === "generic-error") return archived.text;
+            return new Promise<string>((_, reject) => {
+              identity.signal.addEventListener("abort", () => reject(new Error("fixture transport aborted")), { once: true });
+            });
+          });
+          installProgressiveReportArchiveReader({ read }, { timeoutMs: 100 });
+          const fetcher = vi.fn<typeof fetch>(async () => { throw new Error("Archived progressive full report read timed out"); });
+          try {
+            let previousError = "";
+            for (let attempt = 0; attempt < 2; attempt++) {
+              await db.execute(sql`UPDATE progressive_worker_delivery_failures SET retry_after=clock_timestamp()
+                WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`);
+              if (attempt === 1 && kind === "different-archive")
+                await db.execute(sql`UPDATE progressive_worker_delivery_failures SET last_error=${previousError + " different identity"}
+                  WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`);
+              await expect(deliverNextProgressiveWorkerEvidence(db, fetcher)).rejects.toThrow("timed out");
+              const [failure] = await db.execute(sql`SELECT state,last_error,last_http_status,
+                extract(epoch FROM retry_after-clock_timestamp())::float AS delay
+                FROM progressive_worker_delivery_failures WHERE sim_job_id=${input.executionId}::uuid
+                  AND result_attempt_id=${point.resultAttemptId}::uuid`);
+              expect(failure.state).toBe("retry");
+              expect(failure.last_http_status).toBeNull();
+              previousError = String(failure.last_error);
+              if (kind !== "generic-error") {
+                expect(previousError).toMatch(/\[bundle=[a-f0-9-]+; archive=[a-f0-9]{64}; format=jsonl; storedBytes=23; memberBytes=\d+\]$/);
+                expect(fetcher).not.toHaveBeenCalled();
+              }
+              if (attempt === 1 && kind === "stopped") {
+                expect(Number(failure.delay)).toBeGreaterThan(100);
+                expect(Number(failure.delay)).toBeLessThanOrEqual(120);
+              } else expect(Number(failure.delay)).toBeLessThanOrEqual(32);
+            }
+            expect(await db.execute(sql`SELECT 1 FROM progressive_worker_hub_receipts
+              WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(0);
+          } finally { installProgressiveReportArchiveReader(null); }
+          throw rollback;
+        });
+      } catch (error) { if (error !== rollback) throw error; }
+    }, { pendingCount: 1 });
+  }, 120000,
+);
+
 it.each([
   [
     "wrong execution",
@@ -1008,6 +1137,188 @@ it("requires a final stopped report even when its running bytes have a matching 
     ).rejects.toThrow("final report");
     expect(await snapshot(connection)).toEqual(before);
   });
+});
+
+const stopPending = {
+  code: "progressive_diagnostic_scope_pending",
+  error: "Diagnostic receipt awaits the exact terminal stop acknowledgement",
+};
+const stopPendingError = `Progressive evidence delivery failed (503): ${stopPending.code} ${stopPending.error}`;
+
+it("defers pending diagnostic delivery until stop acknowledgement without blocking physical points", async () => {
+  await withFixture(async ({ connection, input, receipt, stopProof }) => {
+    const { executionId, points } = input;
+    const physical = points[3]!;
+    const [row] = await connection.execute(sql`SELECT report,content_signature FROM progressive_worker_reports`);
+    const running = row.report as unknown as ProgressiveRemoteReport;
+    expect(running.status).toMatchObject({ state: "running", completed_cases: 4, total_cases: 8 });
+    const rejected = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url).endsWith(`/progressive-executions/${executionId}/reports`)).toBe(true);
+      const body = JSON.parse(String(init?.body));
+      expect(body.report).toEqual(running);
+      expect(body.diagnostic.pointContentSignature).toBe(points[body.diagnostic.aoaDeg]!.pointContentSignature);
+      return Response.json(stopPending, { status: 503, headers: { "retry-after": "0" } });
+    });
+    for (const point of points.slice(0, 3)) {
+      await expect(deliverNextProgressiveWorkerEvidence(connection, rejected, { preferActive: true }))
+        .rejects.toThrow(stopPendingError);
+      // Make each failure due immediately. It must not starve the next angle.
+      expect(await connection.execute(sql`UPDATE progressive_worker_delivery_failures
+        SET retry_after=clock_timestamp()-interval '1 second'
+        WHERE point_content_signature=${point.pointContentSignature}
+        RETURNING sequence::int, result_attempt_id, state, last_http_status, last_error, attempt_count`))
+        .toEqual([{ sequence: running.sequence, result_attempt_id: point.resultAttemptId, state: "retry",
+          last_http_status: 503, last_error: stopPendingError, attempt_count: 1 }]);
+    }
+    const measured = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url).endsWith("/polars")).toBe(true);
+      expect(JSON.parse(String(init?.body)).results[0].remoteResultAttemptId).toBe(physical.resultAttemptId);
+      return Response.json({ progressiveEvidenceReceipts: [receipt(physical)] });
+    });
+    expect(await deliverNextProgressiveWorkerEvidence(connection, measured)).toBe(true);
+    expect(measured).toHaveBeenCalledOnce();
+    const before = await snapshot(connection, ["progressive_worker_delivery_failures", "result_attempts",
+      "progressive_worker_evidence_delivery_claims"]);
+    const stopped: ProgressiveRemoteReport = {
+      ...running, sequence: running.sequence + 1, stopProof,
+      status: { ...running.status, state: "cancelled" },
+      result: { ...running.result!, state: "cancelled" },
+    };
+    const contentSignature = analysisContentHash(stopped);
+    await connection.execute(sql`INSERT INTO progressive_worker_reports (sim_job_id,sequence,content_signature,report)
+      VALUES (${executionId}::uuid,${stopped.sequence},${contentSignature},${JSON.stringify(stopped)}::jsonb)`);
+    const calls = rejected.mock.calls.length;
+    for (const preferActive of [false, true])
+      expect(await deliverNextProgressiveWorkerEvidence(connection, rejected, { preferActive })).toBe(false);
+    expect(rejected).toHaveBeenCalledTimes(calls);
+    expect(await snapshot(connection, Object.keys(before))).toEqual(before);
+
+    // The independent report outbox can still publish the cancellation. Its
+    // stop unlocks the original attempts without staging a new point alias.
+    const published = await publishProgressiveWorkerReport(connection, executionId, async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.report).toEqual(stopped);
+      expect(body.diagnostic).toBeUndefined();
+      return Response.json({ received: true, receipt: {
+        executionId, sequence: stopped.sequence, contentSignature, replayed: false,
+      } });
+    });
+    expect(published).toEqual({ kind: "published", sequence: stopped.sequence });
+    for (const point of points.slice(0, 3)) {
+      expect(await deliverNextProgressiveWorkerEvidence(connection, async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        expect(body.report.sequence).toBe(running.sequence);
+        expect(body.diagnostic.remoteResultAttemptId).toBe(point.resultAttemptId);
+        return Response.json({
+          received: true, receipt: { executionId, sequence: running.sequence, contentSignature: row.content_signature },
+          diagnosticReceipt: {
+            version: 2, kind: "retained-progressive-diagnostic", failureKind: "hard_solver",
+            executionId, sequence: running.sequence, reportContentSignature: row.content_signature,
+            pointContentSignature: point.pointContentSignature, receivedAt: new Date().toISOString(),
+          },
+        });
+      })).toBe(true);
+    }
+    expect(await connection.execute(sql`SELECT count(*)::int AS n FROM progressive_worker_hub_receipts`)).toEqual([{ n: 4 }]);
+    expect(await connection.execute(sql`SELECT FROM progressive_worker_delivery_failures`)).toHaveLength(0);
+    expect(await connection.execute(sql`SELECT FROM progressive_worker_evidence_delivery_claims`)).toHaveLength(0);
+  }, { pendingCount: 1, runningDiagnostics: true });
+});
+
+it("checks a pending diagnostic once per binding across outbox aliases and ignores unrelated stops", async () => {
+  await withFixture(async ({ connection, input, stopProof }) => {
+    const { executionId, points } = input;
+    const point = points[0]!;
+    const [row] = await connection.execute(sql`SELECT report FROM progressive_worker_reports`);
+    const running = row.report as unknown as ProgressiveRemoteReport;
+    const pick = () => connection.execute(progressiveDeliverySelectionSql(false));
+    await connection.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+      SELECT sim_job_id,sequence,result_attempt_id,point_content_signature,gen_random_uuid(),clock_timestamp()+interval '1 hour'
+      FROM progressive_worker_evidence_attempts WHERE result_attempt_id<>${point.resultAttemptId}::uuid`);
+    await connection.execute(sql`INSERT INTO progressive_worker_delivery_failures
+      (sim_job_id,sequence,result_attempt_id,point_content_signature,state,attempt_count,retry_after,last_http_status,last_error,remote_conflict_ids)
+      VALUES (${executionId}::uuid,${point.sequence},${point.resultAttemptId}::uuid,${point.pointContentSignature},
+        'retry',100,clock_timestamp()-interval '1 second',503,${stopPendingError},'[]'::jsonb)`);
+
+    // Mirror the production stop index and stage repeated reports of the same
+    // signed point. The wait decision must precede the alias walk.
+    await connection.execute(sql`CREATE INDEX fixture_stop_identity ON progressive_worker_reports
+      (sim_job_id,assignment_signature,stopped_engine_job_id) WHERE stopped_engine_job_id IS NOT NULL`);
+    const aliases = Array.from({ length: 256 }, (_, i) => {
+      const report = { ...running, sequence: running.sequence + i + 1 };
+      return { sequence: report.sequence, signature: analysisContentHash(report) };
+    });
+    await connection.execute(sql`INSERT INTO progressive_worker_reports (sim_job_id,sequence,content_signature,report,acknowledged_at)
+      SELECT sim_job_id,a.sequence,a.signature,jsonb_set(report,'{sequence}',to_jsonb(a.sequence)),clock_timestamp()
+      FROM progressive_worker_reports r CROSS JOIN jsonb_to_recordset(${JSON.stringify(aliases)}::jsonb) a(sequence bigint,signature text)`);
+    await connection.execute(sql`INSERT INTO progressive_worker_evidence_receipts
+      SELECT sim_job_id,sequence,content_signature FROM progressive_worker_reports WHERE sequence>${point.sequence}`);
+    await connection.execute(sql`INSERT INTO progressive_worker_evidence_attempts
+      SELECT sim_job_id,sequence,${point.resultAttemptId}::uuid,${point.pointContentSignature}
+      FROM progressive_worker_reports WHERE sequence>${point.sequence}`);
+    await connection.execute(sql`ANALYZE pg_temp.progressive_worker_reports`);
+    await connection.execute(sql`ANALYZE pg_temp.progressive_worker_evidence_attempts`);
+    const [plan] = await connection.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+      ${progressiveDeliverySelectionSql(true, randomUUID())}`);
+    const nodes: Record<string, unknown>[] = [];
+    function visit(node: Record<string, unknown>) {
+      nodes.push(node);
+      for (const child of (node.Plans ?? []) as Record<string, unknown>[]) visit(child);
+    }
+    visit((plan["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan);
+    const reads = (table: string) => nodes.filter(n => n["Relation Name"] === table)
+      .reduce((sum, n) => sum + Number(n["Actual Loops"]) *
+        (Number(n["Actual Rows"]) + Number(n["Rows Removed by Filter"] ?? 0)), 0);
+    expect(reads("progressive_worker_delivery_order")).toBe(0);
+    expect(reads("progressive_worker_evidence_attempts")).toBe(1);
+    expect(reads("progressive_worker_reports")).toBeLessThan(8);
+    expect(await pick()).toHaveLength(0);
+
+    for (const changed of [
+      sql`last_http_status=NULL,last_error='network timeout'`,
+      sql`last_http_status=502,last_error=${stopPendingError}`,
+      sql`last_http_status=503,last_error=${stopPendingError.replace("diagnostic", "cfd_evidence")}`,
+      sql`last_http_status=503,last_error=${stopPendingError + " timeout"}`,
+      sql`last_http_status=503,last_error=${stopPendingError},sequence=1`,
+    ]) {
+      await connection.execute(sql`UPDATE progressive_worker_delivery_failures SET ${changed}`);
+      expect((await pick())[0]?.result_attempt_id).toBe(point.resultAttemptId);
+    }
+    await connection.execute(sql`UPDATE progressive_worker_delivery_failures SET sequence=${point.sequence}`);
+    const otherAttempt = randomUUID();
+    await connection.execute(sql`INSERT INTO result_attempts
+      SELECT (jsonb_populate_record(NULL::result_attempts,to_jsonb(a)||jsonb_build_object('id',${otherAttempt}::uuid))).*
+      FROM result_attempts a WHERE id=${point.resultAttemptId}::uuid`);
+    await connection.execute(sql`INSERT INTO progressive_worker_evidence_attempts VALUES
+      (${executionId}::uuid,${point.sequence + 1},${otherAttempt}::uuid,${point.pointContentSignature})`);
+    expect((await pick())[0]?.result_attempt_id).toBe(otherAttempt);
+    await connection.execute(sql`DELETE FROM progressive_worker_evidence_attempts WHERE result_attempt_id=${otherAttempt}::uuid`);
+
+    const stopped = { ...running, status: { ...running.status, state: "failed" },
+      result: { ...running.result!, state: "failed" }, stopProof };
+    const next = point.sequence + aliases.length + 1;
+    for (const report of [
+      { ...stopped, sequence: point.sequence - 1 },
+      { ...stopped, sequence: next, assignmentSignature: "b".repeat(64) },
+      { ...stopped, sequence: next + 1, stopProof: { ...stopProof, job_id: randomUUID() } },
+      { ...stopped, sequence: next + 2 },
+    ]) {
+      await connection.execute(sql`INSERT INTO progressive_worker_reports (sim_job_id,sequence,content_signature,report,acknowledged_at)
+        VALUES (${executionId}::uuid,${report.sequence},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb,clock_timestamp())`);
+    }
+    await connection.execute(sql`INSERT INTO progressive_worker_report_conflicts VALUES (${executionId}::uuid,${next + 2})`);
+    expect(await pick()).toHaveLength(0);
+    await connection.execute(sql`DELETE FROM progressive_worker_report_conflicts`);
+    expect((await pick())[0]).toMatchObject({ sequence: String(point.sequence), result_attempt_id: point.resultAttemptId });
+    // The failed source can itself be the acknowledged stop. The earlier
+    // delivery alias remains first in the original order in either case.
+    await connection.execute(sql`INSERT INTO progressive_worker_evidence_receipts
+      SELECT sim_job_id,sequence,content_signature FROM progressive_worker_reports WHERE sequence=${next + 2}`);
+    await connection.execute(sql`INSERT INTO progressive_worker_evidence_attempts VALUES
+      (${executionId}::uuid,${next + 2},${point.resultAttemptId}::uuid,${point.pointContentSignature})`);
+    await connection.execute(sql`UPDATE progressive_worker_delivery_failures SET sequence=${next + 2}`);
+    expect((await pick())[0]).toMatchObject({ sequence: String(point.sequence), result_attempt_id: point.resultAttemptId });
+  }, { pendingCount: 1, runningDiagnostics: true });
 });
 
 it("leaves another scope-closed rejection terminal after one explicit replay", async () => {

@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { LegacyOriginSigner } from "./legacy-report-signature";
 import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
+import { registeredWorkerArchiveOwner } from "./registered-worker-archive-owner";
 import {
   canonicalReportJson,
   parseReportJson,
@@ -70,9 +71,10 @@ export async function recheckRemoteReportMember(db: DB, proof: VerifiedArchiveMe
  * response contains only the message. Do not attach report bodies or credentials. */
 export class ProgressiveReportArchiveTimeout extends Error {
   readonly member;
-  constructor(identity: ProgressiveReportArchiveIdentity) {
+  constructor(identity: ProgressiveReportArchiveIdentity, archiveBundleId?: string) {
     super("Archived progressive full report read timed out");
-    this.member = {
+    const { signal: _signal, ...pin } = identity;
+    this.member = Object.freeze({
       sourceKind: identity.sourceKind,
       executionId: identity.executionId,
       sequence: identity.sequence,
@@ -80,8 +82,26 @@ export class ProgressiveReportArchiveTimeout extends Error {
       generation: identity.generation,
       reportSha256: identity.reportSha256,
       reportByteSize: identity.reportByteSize,
-    };
+      archiveBundleId,
+      archiveIdentity: analysisContentHash(pin),
+      archiveFormat: identity.archiveFormat,
+      storedByteSize: identity.storedByteSize,
+    });
   }
+}
+
+const readerTimeouts = new WeakSet<ProgressiveReportArchiveTimeout>();
+function archiveReadTimeout(identity: ProgressiveReportArchiveIdentity, bundle: string) {
+  const error = new ProgressiveReportArchiveTimeout(identity, bundle);
+  readerTimeouts.add(error);
+  return error;
+}
+
+/** Only the installed reader's own deadline can authorize a delivery cooldown. */
+export function workerReportArchiveTimeout(error: unknown) {
+  return error instanceof ProgressiveReportArchiveTimeout && readerTimeouts.has(error) &&
+    error.member.sourceKind === "worker" && UUID.test(error.member.archiveBundleId ?? "")
+    ? error.member : undefined;
 }
 
 export interface ProgressiveReportArchiveReader {
@@ -112,11 +132,128 @@ const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const SHA256 = /^[a-f0-9]{64}$/;
 const MAX_REPORT_BYTES = 512 * 1024 * 1024;
 type ReportOwner = Pick<ProgressiveRemoteReport, "solverId" | "promiseId" | "assignmentSignature">;
-let installed: {
+interface InstalledReader {
   reader: ProgressiveReportArchiveReader;
   timeoutMs: number;
   pending: Map<string, Promise<ProgressiveRemoteReport>>;
-} | null = null;
+  workerPending: WeakMap<DB, Map<string, Promise<ProgressiveRemoteReport>>>;
+  workerPendingCount: number;
+  workerPendingBytes: number;
+}
+let installed: InstalledReader | null = null;
+
+const MAX_WORKER_PENDING = 16;
+const MAX_WORKER_PENDING_BYTES = 128 * 1024 ** 2;
+const MAX_WORKER_PREPARED = 4;
+const MAX_WORKER_PREPARED_BYTES = 64 * 1024 ** 2;
+interface WorkerDeliveryReads {
+  root: DB;
+  connections: Map<DB, number>;
+  prepared: Map<string, { installed: InstalledReader; report: ProgressiveRemoteReport; bytes: number }>;
+  bytes: number;
+  closed: boolean;
+  controllers: Set<AbortController>;
+}
+const workerDeliveryReads = new AsyncLocalStorage<WorkerDeliveryReads>();
+
+/** Prepared values live for exactly one point delivery, never its next retry. */
+export function withWorkerReportDeliveryReads<T>(db: DB, action: () => Promise<T>): Promise<T> {
+  const scope: WorkerDeliveryReads = {
+    root: db, connections: new Map([[db, 1]]), prepared: new Map(), bytes: 0, closed: false, controllers: new Set(),
+  };
+  return workerDeliveryReads.run(scope, async () => {
+    try { return await action(); }
+    finally {
+      scope.closed = true;
+      for (const controller of scope.controllers) controller.abort(new Error("Worker delivery preparation ended"));
+      scope.controllers.clear();
+      scope.prepared.clear();
+      scope.connections.clear();
+      scope.bytes = 0;
+    }
+  });
+}
+
+/** Call only with the actual child returned by parent.transaction(). */
+export async function withWorkerReportDeliveryConnection<T>(parent: DB, child: DB, action: () => Promise<T>): Promise<T> {
+  const scope = workerDeliveryReads.getStore();
+  if (!scope || scope.closed || !scope.connections.has(parent)) return action();
+  scope.connections.set(child, (scope.connections.get(child) ?? 0) + 1);
+  try { return await action(); }
+  finally {
+    const count = scope.connections.get(child) ?? 0;
+    if (count > 1) scope.connections.set(child, count - 1);
+    else scope.connections.delete(child);
+  }
+}
+
+async function workerDeliveryOwner(db: DB, identity: Omit<ProgressiveReportArchiveIdentity, "signal">,
+  bundleId: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const owned = await registeredWorkerArchiveOwner(db, identity.executionId);
+  signal.throwIfAborted();
+  const owner = { solverId: owned.envelope.solverId, promiseId: owned.envelope.promiseId,
+    assignmentSignature: owned.envelope.contentSignature };
+  // The broker's native read path also requires current registration and its
+  // exact local hub binding. Recheck these before every prepared/in-flight hit.
+  const native = identity.archiveFormat === "shared-result-v1" || (identity.archiveFormat === "jsonl" &&
+    identity.objectKey.endsWith(`/remote/${identity.executionId}/${identity.storedSha256}.jsonl.gz`));
+  const [binding] = await db.execute(sql`SELECT encode(digest(jsonb_build_array(
+      settings.instance_id,settings.remote_solver_registered_id,settings.upstream_base_url,
+      settings.remote_solver_auth_token,registration.id,registration.instance_id,registration.revoked_at,
+      job.request_payload->'remoteProgressiveExecution',job.request_payload->'upstreamBaseUrl',
+      promise.id,promise.registered_solver_id,promise.source_base_url,
+      link.hub_bundle_id,link.read_identity,link.worker_instance,link.registered_solver_id,link.promise_id,
+      link.assignment_signature,link.upstream_base_url,link.inventory_signature,
+      to_jsonb(link.*)->'shared_result_object',to_jsonb(link.*)->'point_anchors')::text,'sha256'),'hex') AS worker_read_binding,
+      (registration.id=${owner.solverId}::uuid AND registration.instance_id=settings.instance_id::text
+       AND registration.revoked_at IS NULL AND link.worker_instance=settings.instance_id
+       AND link.registered_solver_id=${owner.solverId}::uuid AND link.promise_id=${owner.promiseId}::uuid
+       AND link.assignment_signature=${owner.assignmentSignature} AND link.upstream_base_url=${owned.baseUrl}
+       AND link.read_identity=${JSON.stringify(identity)}::jsonb) AS native_binding_valid
+    FROM sync_api_settings settings
+    JOIN progressive_worker_reports report ON report.sim_job_id=${identity.executionId}::uuid AND report.sequence=${identity.sequence}
+      AND report.content_signature=${identity.signature} AND report.assignment_signature=${owner.assignmentSignature}
+      AND report.acknowledged_at IS NOT NULL AND report.archived_at IS NOT NULL
+      AND report.archive_bundle_id=${bundleId}::uuid
+    JOIN sim_jobs job ON job.id=report.sim_job_id AND job.request_payload->>'remoteSolver'='true'
+      AND job.request_payload#>>'{remoteProgressiveExecution,contentSignature}'=${owner.assignmentSignature}
+      AND job.request_payload->>'upstreamBaseUrl'=${owned.baseUrl}
+    JOIN sync_sweep_promises promise ON promise.id::text=job.request_payload->>'syncPromiseId'
+      AND promise.id=${owner.promiseId}::uuid AND promise.registered_solver_id=${owner.solverId}::uuid
+      AND promise.source_base_url=${owned.baseUrl}
+    JOIN public.progressive_report_archive_members member ON member.bundle_id=report.archive_bundle_id
+      AND member.source_kind='worker' AND member.member_kind='report' AND member.sim_job_id=report.sim_job_id
+      AND member.sequence=report.sequence AND member.content_signature=report.content_signature
+      AND member.report_sha256=${identity.reportSha256} AND member.report_byte_size=${identity.reportByteSize}
+    JOIN public.progressive_report_archive_bundles bundle ON bundle.id=member.bundle_id
+      AND bundle.source_kind='worker' AND bundle.sim_job_id=report.sim_job_id AND bundle.verified_at IS NOT NULL
+      AND bundle.bucket=${identity.bucket} AND bundle.object_key=${identity.objectKey} AND bundle.generation=${identity.generation}
+      AND bundle.mime_type=${identity.mimeType} AND bundle.compression=${identity.compression} AND bundle.archive_format=${identity.archiveFormat}
+      AND bundle.stored_sha256=${identity.storedSha256} AND bundle.stored_byte_size=${identity.storedByteSize}
+      AND bundle.crc32c=${identity.crc32c} AND bundle.member_count=${identity.memberCount}
+      AND bundle.first_sequence=${identity.firstSequence} AND bundle.last_sequence=${identity.lastSequence}
+      ${identity.archiveFormat === "worker-result-ref-v1"
+        ? sql`AND to_jsonb(bundle.*)->>'worker_result_sha256'=${identity.workerResultSha256}` : sql``}
+      ${identity.archiveFormat === "legacy-jsonl" ? sql`
+        AND to_jsonb(bundle.*)->>'legacy_instance_id'=${identity.legacyInstanceId}
+        AND to_jsonb(bundle.*)->>'legacy_solver_id'=${identity.legacySolverId}
+        AND to_jsonb(bundle.*)->>'legacy_scope_sha256'=${identity.legacyScopeSha256}
+        AND to_jsonb(bundle.*)->>'legacy_page_member_count'=${String(identity.legacyPageMemberCount)}
+        AND to_jsonb(bundle.*)->>'legacy_read_mode'=${identity.legacyReadMode}
+        AND (to_jsonb(bundle.*)->>'legacy_local_storage_key') IS NOT DISTINCT FROM ${identity.legacyLocalStorageKey ?? null}` : sql``}
+    LEFT JOIN registered_remote_solvers registration ON registration.id=settings.remote_solver_registered_id
+    LEFT JOIN progressive_worker_hub_report_links link ON link.hub_source_kind='remote'
+      AND link.sim_job_id=report.sim_job_id AND link.sequence=report.sequence
+    WHERE settings.id=1 AND settings.instance_id=${owned.workerInstance}::uuid
+      AND settings.remote_solver_registered_id=${owner.solverId}::uuid
+      AND encode(digest(settings.remote_solver_auth_token,'sha256'),'hex')=${createHash("sha256").update(owned.authToken).digest("hex")}`);
+  signal.throwIfAborted();
+  if (!SHA256.test(String(binding?.worker_read_binding)) || (native && binding.native_binding_valid !== true))
+    throw new Error("Archived worker report lacks its current exact delivery owner binding");
+  return { owner, key: analysisContentHash({ worker: owned.workerInstance, upstream: owned.baseUrl,
+    assignment: owned.envelope, binding: binding.worker_read_binding }) };
+}
 
 export function freezeProgressiveReport(report: ProgressiveRemoteReport): void {
   const freeze = (v: unknown): void => {
@@ -137,7 +274,8 @@ export function installProgressiveReportArchiveReader(
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000)
     throw new Error("Progressive report reads require a 1..30000ms deadline");
-  installed = reader ? { reader, timeoutMs, pending: new Map() } : null;
+  installed = reader ? { reader, timeoutMs, pending: new Map(), workerPending: new WeakMap(),
+    workerPendingCount: 0, workerPendingBytes: 0 } : null;
 }
 
 function verifyBody(value: unknown, reference: ProgressiveReportReference, signature = analysisContentHash(value)): ProgressiveRemoteReport {
@@ -324,6 +462,135 @@ async function materializeProgressiveReport(
     header.solverId === preparedOwner.solverId && header.promiseId === preparedOwner.promiseId &&
     header.assignmentSignature === preparedOwner.assignmentSignature;
 
+  const verifyRestored = (body: unknown, identity: ProgressiveReportArchiveIdentity,
+    owner = preparedOwner, immutable = Boolean(scoped)) => {
+    if (typeof body !== "string")
+      throw new Error("Archived progressive full report reader must return exact JSON text");
+    const raw = reportTextIdentity(body);
+    if (raw.byteSize !== reportByteSize || raw.sha256 !== stored.report_sha256)
+      throw new Error("Archived progressive full report member bytes changed");
+    let report: ProgressiveRemoteReport;
+    const page = storedIdentity.archiveFormat === "worker-result-ref-v1" && owner ? workerPage.getStore() : undefined;
+    if (page && owner && storedIdentity.workerResultSha256) {
+      report = page.materialize(body, reference, owner, storedIdentity.workerResultSha256);
+    } else {
+      const parsed = parseReportJson(body);
+      const signature = createHash("sha256").update(canonicalReportJson(parsed), "utf8").digest("hex");
+      report = verifyBody(reportValidationValue(parsed), reference, signature);
+    }
+    if (owner && (report.solverId !== owner.solverId || report.promiseId !== owner.promiseId ||
+      report.assignmentSignature !== owner.assignmentSignature))
+      throw new Error("Verified report belongs to another dispatch");
+    if (identity.sourceKind === "remote")
+      archivedMembers.set(report, Object.freeze({ bundleId: String(stored.archive_bundle_id), identity: Object.freeze(storedIdentity) }));
+    if (immutable) freezeProgressiveReport(report);
+    capture?.({ text: body, bundleId: String(stored.archive_bundle_id),
+      generation: storedIdentity.generation, storedSha256: storedIdentity.storedSha256 });
+    return report;
+  };
+
+  const delivery = workerDeliveryReads.getStore();
+  if (reference.sourceKind === "worker" && !capture && delivery?.closed)
+    throw new Error("Worker delivery preparation ended");
+  if (reference.sourceKind === "worker" && !capture && delivery && !delivery.closed && delivery.connections.has(db)) {
+    const controller = new AbortController();
+    delivery.controllers.add(controller);
+    const identity = Object.freeze({ ...storedIdentity, signal: controller.signal });
+    let ownKey: string | undefined;
+    let preparedKey: string | undefined;
+    let ownMap: Map<string, Promise<ProgressiveRemoteReport>> | undefined;
+    let sharedValue = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let abort!: () => void;
+    let bounded!: Promise<ProgressiveRemoteReport>;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(controller.signal.reason);
+      controller.signal.addEventListener("abort", abort, { once: true });
+    });
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = archiveReadTimeout(identity, String(stored.archive_bundle_id));
+        reject(error);
+        controller.abort(error);
+      }, active.timeoutMs);
+    });
+    const work = async () => {
+      const proof = await workerDeliveryOwner(db, storedIdentity, String(stored.archive_bundle_id), controller.signal);
+      const owner = proof.owner;
+      if ((preparedOwner && analysisContentHash(preparedOwner) !== analysisContentHash(owner)) ||
+        (header && ((header.solverId !== undefined && header.solverId !== owner.solverId) ||
+          (header.promiseId !== undefined && header.promiseId !== owner.promiseId) ||
+          (header.assignmentSignature !== undefined && header.assignmentSignature !== owner.assignmentSignature))))
+        throw new Error("Archived report header belongs to another dispatch");
+      const key = JSON.stringify([proof.key, stored.archive_bundle_id, storedIdentity]);
+      preparedKey = key;
+      let prepared = delivery.prepared.get(key);
+      if (prepared && prepared.installed !== active) {
+        delivery.prepared.delete(key);
+        delivery.bytes -= prepared.bytes;
+        prepared = undefined;
+      }
+      let report = prepared?.report;
+      sharedValue = Boolean(report);
+      if (!report) {
+        let pending = active.workerPending.get(delivery.root);
+        if (!pending) active.workerPending.set(delivery.root, pending = new Map());
+        const existing = pending.get(key);
+        if (existing) {
+          sharedValue = true;
+          report = await existing;
+        }
+        else {
+          if (active.workerPendingCount < MAX_WORKER_PENDING &&
+              active.workerPendingBytes + reportByteSize <= MAX_WORKER_PENDING_BYTES) {
+            ownKey = key;
+            ownMap = pending;
+            active.workerPendingCount++;
+            active.workerPendingBytes += reportByteSize;
+            pending.set(key, bounded);
+            sharedValue = true;
+          }
+          const body = await active.reader.read(identity, db);
+          controller.signal.throwIfAborted();
+          report = verifyRestored(body, identity, owner, sharedValue);
+        }
+      }
+      controller.signal.throwIfAborted();
+      const after = await workerDeliveryOwner(db, storedIdentity, String(stored.archive_bundle_id), controller.signal);
+      if (after.key !== proof.key) throw new Error("Archived worker delivery owner changed during preparation");
+      controller.signal.throwIfAborted();
+      if (!delivery.closed && !delivery.prepared.has(key) && delivery.prepared.size < MAX_WORKER_PREPARED &&
+          delivery.bytes + reportByteSize <= MAX_WORKER_PREPARED_BYTES) {
+        freezeProgressiveReport(report);
+        sharedValue = true;
+        delivery.prepared.set(key, { installed: active, report, bytes: reportByteSize });
+        delivery.bytes += reportByteSize;
+      }
+      return report;
+    };
+    bounded = Promise.race([Promise.resolve().then(work), deadline, cancelled]).finally(() => {
+      clearTimeout(timer);
+      controller.signal.removeEventListener("abort", abort);
+      controller.abort();
+      delivery.controllers.delete(controller);
+      if (ownKey && ownMap?.get(ownKey) === bounded) {
+        ownMap.delete(ownKey);
+        active.workerPendingCount--;
+        active.workerPendingBytes -= reportByteSize;
+      }
+    });
+    return bounded.then(report => sharedValue ? structuredClone(report) : report, error => {
+      const prepared = preparedKey ? delivery.prepared.get(preparedKey) : undefined;
+      if (preparedKey && prepared?.installed === active) {
+        delivery.prepared.delete(preparedKey);
+        delivery.bytes -= prepared.bytes;
+      }
+      // Timeout metadata and its real-deadline provenance are caller-local too.
+      if (workerReportArchiveTimeout(error)) throw archiveReadTimeout(identity, String(stored.archive_bundle_id));
+      throw error;
+    });
+  }
+
   const restore = async () => {
     const controller = new AbortController();
     const identity = Object.freeze({ ...storedIdentity, signal: controller.signal });
@@ -333,36 +600,12 @@ async function materializeProgressiveReport(
         active.reader.read(identity, db),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            reject(new ProgressiveReportArchiveTimeout(identity));
+            reject(archiveReadTimeout(identity, String(stored.archive_bundle_id)));
             controller.abort();
           }, active.timeoutMs);
         }),
       ]);
-      if (typeof body !== "string")
-        throw new Error("Archived progressive full report reader must return exact JSON text");
-      // PostgreSQL jsonb::text is the archive member identity. It is deliberately
-      // independent of the application's canonical content signature.
-      const raw = reportTextIdentity(body);
-      if (raw.byteSize !== reportByteSize || raw.sha256 !== stored.report_sha256)
-        throw new Error("Archived progressive full report member bytes changed");
-      let report: ProgressiveRemoteReport;
-      const page = storedIdentity.archiveFormat === "worker-result-ref-v1" && preparedOwner ? workerPage.getStore() : undefined;
-      if (page && preparedOwner && storedIdentity.workerResultSha256) {
-        report = page.materialize(body, reference, preparedOwner, storedIdentity.workerResultSha256);
-      } else {
-        const parsed = parseReportJson(body);
-        const signature = createHash("sha256").update(canonicalReportJson(parsed), "utf8").digest("hex");
-        report = verifyBody(reportValidationValue(parsed), reference, signature);
-      }
-      if (preparedOwner && (report.solverId !== preparedOwner.solverId || report.promiseId !== preparedOwner.promiseId ||
-        report.assignmentSignature !== preparedOwner.assignmentSignature))
-        throw new Error("Verified report belongs to another dispatch");
-      if (identity.sourceKind === "remote")
-        archivedMembers.set(report, Object.freeze({ bundleId: String(stored.archive_bundle_id), identity: Object.freeze(storedIdentity) }));
-      if (scoped) freezeProgressiveReport(report);
-      capture?.({ text: body, bundleId: String(stored.archive_bundle_id),
-        generation: storedIdentity.generation, storedSha256: storedIdentity.storedSha256 });
-      return report;
+      return verifyRestored(body, identity);
     } finally {
       clearTimeout(timer);
       controller.abort();

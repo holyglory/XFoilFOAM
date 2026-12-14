@@ -55,8 +55,13 @@ async function withWakeFixture(
       sql`CREATE UNIQUE INDEX wake_promise_identity_idx ON sync_sweep_promises((id::text))`,
     );
     await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_reports (
-      sim_job_id uuid,sequence bigint,acknowledged_at timestamptz,report jsonb,created_at timestamptz,stopped_engine_job_id text,
+      sim_job_id uuid,sequence bigint,acknowledged_at timestamptz,report jsonb,created_at timestamptz,
+      assignment_signature text GENERATED ALWAYS AS (report->>'assignmentSignature') STORED,
+      stopped_engine_job_id text GENERATED ALWAYS AS (CASE WHEN report#>>'{stopProof,execution_stopped}'='true'
+        THEN report#>>'{stopProof,job_id}' END) STORED,
       PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP`);
+    await transaction.execute(sql`CREATE INDEX wake_report_stop_idx ON progressive_worker_reports
+      (sim_job_id,assignment_signature,stopped_engine_job_id) WHERE stopped_engine_job_id IS NOT NULL`);
     await transaction.execute(fixtureStagingCandidateView);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_report_conflicts (
       sim_job_id uuid,sequence bigint,PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP`);
@@ -96,6 +101,7 @@ async function withWakeFixture(
     await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_delivery_failures (
       sim_job_id uuid,point_content_signature text,state text,retry_after timestamptz,
       last_http_status integer,last_error text,remote_conflict_ids jsonb DEFAULT '[]'::jsonb,
+      sequence bigint,result_attempt_id uuid,
       PRIMARY KEY(sim_job_id,point_content_signature)) ON COMMIT DROP`);
     await transaction.execute(sql`INSERT INTO progressive_worker_delivery_failures(sim_job_id,point_content_signature,state,retry_after)
       SELECT id,id::text,CASE WHEN variant='blocked' THEN 'blocked' ELSE 'retry' END,
@@ -236,6 +242,80 @@ it.each(["source", "keys"] as const)("keeps only eligible sequences and exact at
   });
 });
 
+it.each(["source", "keys"] as const)(
+  "defers only the pending diagnostic binding in ready and deadline wakes until an acknowledged stop (%s)",
+  async (reads) => {
+    await withWakeFixture("delivery", async db => {
+      const [job] = await db.execute(sql`SELECT id FROM wake_cases WHERE variant='future-retry'`);
+      const id = String(job.id);
+      await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${id}::uuid`);
+      // The same point appears before and after the failing report. Only
+      // sequence 2 identifies the failure, independent of the delivery alias.
+      await db.execute(sql`UPDATE progressive_worker_reports SET report=report||'{"assignmentSignature":"assigned"}'::jsonb
+        WHERE sim_job_id=${id}::uuid`);
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,acknowledged_at,report,created_at)
+        SELECT sim_job_id,n,acknowledged_at,report,created_at FROM progressive_worker_reports
+        CROSS JOIN generate_series(2,3)n WHERE sim_job_id=${id}::uuid`);
+      await db.execute(sql`INSERT INTO progressive_worker_evidence_receipts SELECT ${id}::uuid,n FROM generate_series(2,3)n`);
+      await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts
+        SELECT ${id}::uuid,n,${id}::uuid,${id}::text FROM generate_series(2,3)n`);
+      if (reads === "keys") await useFixtureStagingKeys(db);
+      const ready = async () => (await db.execute(progressiveEvidenceWakeSql("delivery", true)))[0]?.wake_at ?? null;
+      const deadline = async () => (await db.execute(progressiveEvidenceWakeSql("delivery", false)))[0].wake_at;
+      const sleeping = async () => {
+        expect(await ready()).toBeNull();
+        expect(await deadline()).toBeNull();
+      };
+      const [failure] = await db.execute(sql`UPDATE progressive_worker_delivery_failures
+        SET sequence=2,last_http_status=503,
+          last_error='Progressive evidence delivery failed (503): progressive_diagnostic_scope_pending Diagnostic receipt awaits the exact terminal stop acknowledgement'
+        WHERE sim_job_id=${id}::uuid RETURNING retry_after`);
+      // Incomplete identity cannot suppress an ordinary deadline.
+      expect(await deadline()).toEqual(failure.retry_after);
+      await db.execute(sql`UPDATE progressive_worker_delivery_failures SET result_attempt_id=${id}::uuid WHERE sim_job_id=${id}::uuid`);
+      await sleeping();
+      await db.execute(sql`UPDATE progressive_worker_delivery_failures SET retry_after=clock_timestamp()-interval '1 minute'
+        WHERE sim_job_id=${id}::uuid`);
+      await sleeping();
+      expect(await nextProgressiveEvidenceWakeAt(db, "delivery")).toBeNull();
+      // Other acknowledged aliases cannot stand in for the recorded source.
+      await db.execute(sql`INSERT INTO progressive_worker_report_conflicts VALUES(${id}::uuid,2)`);
+      expect(await ready()).not.toBeNull();
+      await db.execute(sql`DELETE FROM progressive_worker_report_conflicts WHERE sim_job_id=${id}::uuid AND sequence=2`);
+      await sleeping();
+
+      // Another exact attempt on this same point can still wake the worker.
+      await db.execute(sql`INSERT INTO result_attempts(id,sim_job_id,engine_job_id,result_id)
+        VALUES(md5('another-attempt')::uuid,${id}::uuid,${id},${id}::uuid)`);
+      await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts
+        VALUES(${id}::uuid,3,md5('another-attempt')::uuid,${id})`);
+      expect(await ready()).not.toBeNull();
+      const [claim] = await db.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+        VALUES(${id}::uuid,${id},${id}::uuid,clock_timestamp()+interval '1 hour') RETURNING claim_expires_at`);
+      expect(await ready()).toBeNull();
+      expect(await deadline()).toEqual(claim.claim_expires_at);
+      await db.execute(sql`DELETE FROM progressive_worker_evidence_attempts WHERE result_attempt_id=md5('another-attempt')::uuid`);
+      await sleeping();
+      await db.execute(sql`DELETE FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=${id}::uuid`);
+
+      // An acknowledged but quarantined stop, a different assignment, and
+      // an unpublished stop cannot release the old attempt.
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,acknowledged_at,report,created_at)
+        SELECT ${id}::uuid,n,CASE WHEN n<>6 THEN clock_timestamp() END,
+          jsonb_build_object('assignmentSignature',CASE WHEN n=4 THEN 'other' ELSE 'assigned' END,
+            'stopProof',jsonb_build_object('job_id',${id}::text,'execution_stopped',true)),clock_timestamp()
+        FROM generate_series(4,6)n`);
+      await db.execute(sql`INSERT INTO progressive_worker_report_conflicts VALUES(${id}::uuid,5)`);
+      await sleeping();
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=clock_timestamp()
+        WHERE sim_job_id=${id}::uuid AND sequence=6`);
+      expect(await ready()).not.toBeNull();
+      expect(await deadline()).not.toBeNull();
+      expect(await nextProgressiveEvidenceWakeAt(db, "delivery")).not.toBeNull();
+    });
+  },
+);
+
 it.each(wakeSources)(
   "keeps $scope via $reads ownership probes bounded with forty thousand retained reports",
   async ({scope, reads}) => {
@@ -293,6 +373,12 @@ it.each(wakeSources)(
           // Neither staging lane may evaluate report JSON to discover candidates.
           expect(nodes.some(n => n["Relation Name"] === "fixture_staging_keys")).toBe(true);
           expect(JSON.stringify(nodes)).not.toContain("jsonb_typeof");
+          if (scope === "delivery") {
+            // None of these ordinary retries is waiting on a diagnostic stop.
+            // Neither wake query should probe the origin or stop report.
+            expect(nodes.filter(n => n["Relation Name"] === "progressive_worker_reports" &&
+              Number(n["Actual Loops"]) > 0)).toEqual([]);
+          }
         }
         if (scope === "staging") {
           const copyProbes = nodes.filter(n => n.Schema === "public" &&

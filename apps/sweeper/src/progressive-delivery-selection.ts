@@ -42,6 +42,37 @@ export function progressiveDiagnosticRetrySql(
   return sql`(${closedScopeFailureSql(failureAlias)} AND ${progressiveMaterialDiagnosticSql(attemptAlias)})`;
 }
 
+// Both callers join failures by job and point. Only this hub response for the
+// same attempt warrants a stop lookup. A missing failure or unconfirmed source
+// must leave the binding runnable. Quarantines also have acknowledgement times.
+export function progressiveDiagnosticStopPendingSql(
+  failureAlias: string,
+  bindingAlias: string,
+) {
+  const failure = sql.identifier(failureAlias);
+  const binding = sql.identifier(bindingAlias);
+  return sql`(CASE WHEN ${failure}.state='retry' AND ${failure}.last_http_status=503
+    AND ${failure}.last_error='Progressive evidence delivery failed (503): progressive_diagnostic_scope_pending Diagnostic receipt awaits the exact terminal stop acknowledgement'
+    AND ${failure}.remote_conflict_ids='[]'::jsonb AND ${failure}.result_attempt_id=${binding}.result_attempt_id
+    THEN (
+      SELECT NOT EXISTS (
+        SELECT FROM progressive_worker_reports stopped
+        WHERE stopped.sim_job_id=origin.sim_job_id AND stopped.stopped_engine_job_id=origin.sim_job_id::text
+          AND stopped.assignment_signature=origin.assignment_signature AND stopped.sequence>=origin.sequence
+          AND stopped.acknowledged_at IS NOT NULL
+          AND NOT EXISTS (SELECT FROM progressive_worker_report_conflicts c
+            WHERE (c.sim_job_id,c.sequence)=(stopped.sim_job_id,stopped.sequence))
+      )
+      FROM progressive_worker_evidence_attempts failed
+      JOIN progressive_worker_reports origin USING (sim_job_id,sequence)
+      WHERE (failed.sim_job_id,failed.sequence,failed.result_attempt_id,failed.point_content_signature)=
+            (${failure}.sim_job_id,${failure}.sequence,${failure}.result_attempt_id,${failure}.point_content_signature)
+        AND origin.acknowledged_at IS NOT NULL AND origin.assignment_signature IS NOT NULL
+        AND NOT EXISTS (SELECT FROM progressive_worker_report_conflicts c
+          WHERE (c.sim_job_id,c.sequence)=(origin.sim_job_id,origin.sequence))
+    ) END IS TRUE)`;
+}
+
 export function progressiveDeliverySelectionSql(
   preferActive: boolean,
   claimToken?: string,
@@ -50,6 +81,7 @@ export function progressiveDeliverySelectionSql(
   // Classify cheap point-level blockers before reading the attempt or expanding report aliases.
   // NULL excludes this binding, false admits the ordinary retry path, and true requires the exact diagnostic proof.
   const needsDiagnostic = sql`CASE
+    WHEN ${progressiveDiagnosticStopPendingSql("failure", "b")} THEN NULL
     WHEN failure.sim_job_id IS NULL OR failure.state='retry' THEN false
     WHEN failure.state='conflict' AND failure.last_error ILIKE ANY(ARRAY[
       '%aborted%','%timeout%','%timed out%','%source is not retained yet%']) THEN false

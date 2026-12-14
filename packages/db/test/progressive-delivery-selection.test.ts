@@ -54,6 +54,17 @@ async function createReportStopFixture(connection: Pick<DB, "execute">) {
   ) ON COMMIT DROP`);
 }
 
+async function installDeliveryStopFixture(connection: Pick<DB, "execute">) {
+  const projection = readFileSync(
+    new URL("../migrations/0141_progressive_worker_stop_projection.sql", import.meta.url),
+    "utf8",
+  );
+  for (const statement of projection.split("--> statement-breakpoint"))
+    await connection.execute(sql.raw(statement));
+  await connection.execute(sql`ALTER TABLE progressive_worker_delivery_failures
+    ADD COLUMN sequence bigint, ADD COLUMN result_attempt_id uuid`);
+}
+
 async function analyzeSelectionFixture(connection: Pick<DB, "execute">) {
   const tables = await connection.execute(sql`SELECT relname FROM pg_class
     WHERE relnamespace=pg_my_temp_schema() AND relkind='r'`);
@@ -1764,6 +1775,7 @@ it("preserves exact eligible deliveries, active priority, fallback and cumulativ
     await transaction.execute(sql`ALTER TABLE progressive_worker_delivery_failures ADD PRIMARY KEY(sim_job_id,point_content_signature)`);
     await transaction.execute(sql`ALTER TABLE progressive_worker_report_conflicts ADD PRIMARY KEY(sim_job_id,sequence)`);
     await transaction.execute(sql`CREATE INDEX fixture_worker_attempt_idx ON progressive_worker_evidence_attempts(result_attempt_id)`);
+    await installDeliveryStopFixture(transaction);
     await installDeliveryIndexFixture(transaction);
     const selected = (active: boolean) =>
       transaction.execute(progressiveDeliverySelectionSql(active));
@@ -1898,6 +1910,8 @@ it("preserves exact eligible deliveries, active priority, fallback and cumulativ
       await nested.execute(sql`UPDATE sync_sweep_promises SET registered_solver_id=md5('other-solver')::uuid WHERE id<>${p.sim_job_id}::uuid`);
       await nested.execute(sql`DELETE FROM progressive_worker_evidence_attempts WHERE sim_job_id=${p.sim_job_id}::uuid
         AND point_content_signature<>${p.point_content_signature}`);
+      await nested.execute(sql`UPDATE progressive_worker_reports SET report=report||'{"assignmentSignature":"assigned"}'::jsonb
+        WHERE sim_job_id=${p.sim_job_id}::uuid`);
       await nested.execute(sql`INSERT INTO progressive_worker_delivery_failures
         (sim_job_id,point_content_signature,state,last_error,last_http_status,remote_conflict_ids,retry_after)
         VALUES(${p.sim_job_id}::uuid,${p.point_content_signature},'conflict','Progressive evidence delivery failed (409): progressive_scope_closed',409,'[]'::jsonb,NULL)`);
@@ -1930,6 +1944,18 @@ it("preserves exact eligible deliveries, active priority, fallback and cumulativ
       await nested.execute(sql`UPDATE progressive_worker_delivery_failures SET last_error='transfer timed out'
         WHERE sim_job_id=${p.sim_job_id}::uuid AND point_content_signature=${p.point_content_signature}`);
       expect((await pick())[0]).toMatchObject({sequence:1,result_attempt_id:p.result_attempt_id});
+      // Only a confirmed failure of this binding may wait. A different
+      // attempt for the same point remains independently claimable.
+      await nested.execute(sql`UPDATE progressive_worker_delivery_failures
+        SET state='retry',last_http_status=503,retry_after=clock_timestamp(),result_attempt_id=${p.result_attempt_id}::uuid,
+          last_error='Progressive evidence delivery failed (503): progressive_diagnostic_scope_pending Diagnostic receipt awaits the exact terminal stop acknowledgement'
+        WHERE sim_job_id=${p.sim_job_id}::uuid AND point_content_signature=${p.point_content_signature}`);
+      expect((await pick())[0]?.result_attempt_id).toBe(p.result_attempt_id);
+      await nested.execute(sql`UPDATE progressive_worker_delivery_failures SET sequence=1
+        WHERE sim_job_id=${p.sim_job_id}::uuid AND point_content_signature=${p.point_content_signature}`);
+      expect(await pick()).toEqual([]);
+      await nested.execute(sql`DELETE FROM progressive_worker_report_conflicts WHERE sim_job_id=${p.sim_job_id}::uuid AND sequence=2`);
+      expect((await pick())[0]).toEqual(eligible);
       await nested.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES(${p.sim_job_id}::uuid,${p.point_content_signature})`);
       expect(await pick()).toEqual([]);
       throw scopeRollback;
@@ -2260,6 +2286,7 @@ it("claims disjoint signed points and reopens every racing late alias across wor
     await peers.sql`INSERT INTO progressive_worker_reports SELECT ${job},n,timestamptz '2025-01-01'+n*interval '1 second',
       now(),md5(n::text),'{"result":{}}'::jsonb FROM generate_series(1,4) n`;
     await peers.sql`INSERT INTO progressive_worker_evidence_attempts VALUES(${job},1,${firstAttempt},${first}),(${job},2,${secondAttempt},${second})`;
+    await installDeliveryStopFixture(peers.db);
     await peers.sql.begin(async (tx) => {
       for (const statement of deliveryIndexMigration.split(
         "--> statement-breakpoint",

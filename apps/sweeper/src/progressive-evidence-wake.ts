@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { workerReportWithoutStagingProof } from "./progressive-staging-selection";
-import { progressiveDiagnosticRetrySql } from "./progressive-delivery-selection";
+import { progressiveDiagnosticRetrySql, progressiveDiagnosticStopPendingSql } from "./progressive-delivery-selection";
 
 export type ProgressiveEvidenceWakeScope = "staging" | "delivery";
 
@@ -58,6 +58,7 @@ function deliveryWakeSource(ready: boolean) {
       ON claim.sim_job_id=association.sim_job_id AND claim.point_content_signature=association.point_content_signature
     WHERE attempt.result_id IS NOT NULL
       AND (failure.sim_job_id IS NULL OR failure.state='retry' OR ${progressiveDiagnosticRetrySql("failure", "attempt")})
+      AND NOT ${progressiveDiagnosticStopPendingSql("failure", "association")}
       AND (claim.claim_token IS NULL OR claim.claim_expires_at IS NOT NULL)
       ${ready ? sql`AND (failure.sim_job_id IS NULL OR failure.retry_after<=clock_timestamp())
         AND (claim.claim_token IS NULL OR claim.claim_expires_at<=clock_timestamp())
