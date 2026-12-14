@@ -6484,6 +6484,15 @@ timeout_seconds = 600
 command = ["/usr/bin/corepack", "pnpm", "-r", "typecheck"]
 
 [[test.stalled-campaign-recovery.check]]
+name = "registered-campaign"
+tier = "development"
+requires = ["workspace", "coverage-driver-contract"]
+timeout_seconds = 1200
+env = { NODE_ENV = "test" }
+command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "campaign"]
+diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+
+[[test.stalled-campaign-recovery.check]]
 name = "backend-integration"
 tier = "development"
 requires = ["workspace", "coverage-driver-contract"]
@@ -6491,7 +6500,6 @@ timeout_seconds = 1200
 env = { NODE_ENV = "test" }
 case_command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh"]
 cases = [
-  { id = "campaign", args = ["campaign"], postgres = "default" },
   { id = "ordinary-original", args = ["ordinary-original"], postgres = "default" },
   { id = "stage-selection", args = ["stage-selection"], postgres = "default" },
   { id = "settlement", args = ["settlement"], postgres = "default" },

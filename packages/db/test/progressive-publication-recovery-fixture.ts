@@ -17,7 +17,7 @@ import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execut
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
 import { progressiveReportedPointSources } from "../src/progressive-remote-report";
 import { projectSignedProgressivePoint } from "../src/progressive-remote-point-projection";
-import { assertProgressiveRemoteEvidenceAttempt } from "../src/progressive-remote-evidence-receipts";
+import { assertProgressiveRemoteEvidenceAttempt, type ProgressiveRemoteEvidenceDelivery } from "../src/progressive-remote-evidence-receipts";
 import {
   acknowledgeProgressiveCfdExecutionStop,
   settleProgressiveCfdExecution,
@@ -46,9 +46,15 @@ export async function withRepairedPreciseMediaFixture(
     recoveryReason?: "needs_urans" | "hard_solver";
     completionRetry?: boolean;
     steady?: boolean;
+    prepareSteadyArchive?: (
+      connection: DB,
+      delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string; sourceInstanceId: string },
+    ) => Promise<void>;
     campaign?: { id: string; planRevisionId: string };
   } = {},
 ) {
+  if (options.steady && !options.prepareSteadyArchive)
+    throw new Error("Steady media recovery requires an authenticated archive fixture");
   const restore = new Error("Restore repaired precise media fixture");
   try {
     await db.transaction(async (transaction) => {
@@ -321,37 +327,9 @@ export async function withRepairedPreciseMediaFixture(
                 ${delivery.remoteResultAttemptId}::uuid,false)`);
             await assertProgressiveRemoteEvidenceAttempt(connection, delivery);
             if (options.steady) {
-              const pointId = randomUUID(), uploadId = randomUUID();
-              await connection.execute(sql`INSERT INTO sync_sweep_promise_points
-                (id,promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
-                VALUES(${pointId}::uuid,${promiseId}::uuid,${raw.airfoil_id}::uuid,
-                  ${raw.simulation_preset_revision_id}::uuid,${raw.aoa_deg},'fulfilled')`);
-              await connection.execute(sql`INSERT INTO sync_brokered_evidence_uploads
-                (id,idempotency_key,promise_id,promise_point_id,solver_id,source_instance_id,remote_result_id,remote_result_attempt_id,
-                  aoa_deg,engine_job_id,engine_case_slug,bucket,object_key,generation,stored_sha256,stored_byte_size,
-                  tar_sha256,tar_byte_size,manifest_sha256,manifest_byte_size,zstd_level,bundled_file_count,crc32c,
-                  state,verified_at)
-                SELECT ${uploadId}::uuid,${randomUUID()}::uuid,${promiseId}::uuid,${pointId}::uuid,${solverId}::uuid,${sourceInstanceId},
-                  ${delivery.remoteResultId}::uuid,${delivery.remoteResultAttemptId}::uuid,${delivery.aoaDeg},${jobId},${delivery.engineCaseSlug},
-                  blob.bucket,blob.object_key,blob.generation,blob.sha256,blob.byte_size,blob.uncompressed_tar_sha256,blob.uncompressed_tar_byte_size,
-                  manifest.sha256,manifest.byte_size,10,
-                  (SELECT count(*)-1 FROM solver_evidence_artifact_members WHERE archive_id=archive.id),blob.crc32c,
-                  'verified',clock_timestamp()
-                FROM solver_evidence_archives archive JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id
-                JOIN solver_evidence_artifacts manifest ON manifest.result_attempt_id=archive.result_attempt_id AND manifest.kind='manifest'
-                WHERE archive.result_attempt_id=${raw.id}::uuid AND archive.state='current'`);
-              await connection.execute(sql`UPDATE solver_evidence_artifacts artifact
-                SET metadata=artifact.metadata||jsonb_build_object('remoteEvidenceUploadId',upload.id::text,
-                  'storageBackend','gcs','bucket',upload.bucket,'objectKey',upload.object_key,'generation',upload.generation,
-                  'crc32c',upload.crc32c,'tarSha256',upload.tar_sha256,'tarByteSize',upload.tar_byte_size,
-                  'manifestSha256',upload.manifest_sha256,'manifestByteSize',upload.manifest_byte_size)
-                FROM solver_evidence_archives archive,sync_brokered_evidence_uploads upload
-                WHERE archive.result_attempt_id=${raw.id}::uuid AND upload.id=${uploadId}::uuid
-                  AND archive.state='current' AND artifact.id=archive.source_artifact_id`);
-              await connection.execute(sql`UPDATE sync_brokered_evidence_uploads upload SET state='bound',bound_at=clock_timestamp(),
-                canonical_result_id=archive.result_id,canonical_result_attempt_id=archive.result_attempt_id,canonical_artifact_id=archive.source_artifact_id
-                FROM solver_evidence_archives archive WHERE upload.id=${uploadId}::uuid
-                  AND archive.result_attempt_id=${raw.id}::uuid AND archive.state='current'`);
+              // Create complete provenance before archive links make the source
+              // immutable. All signed-source and archive rows roll back together.
+              await options.prepareSteadyArchive!(connection, { ...delivery, sourceInstanceId });
             }
           }
         }

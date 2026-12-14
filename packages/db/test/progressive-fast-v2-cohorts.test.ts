@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { createClient, type DB } from "../src/client";
 import { advanceGeneration } from "../src/progressive-campaigns";
 import { readFastV2BenchmarkReport } from "../src/progressive-fast-v2-benchmark";
@@ -25,7 +25,10 @@ async function withCohortFixture(
   }) => Promise<void>,
   benchmarkAngles: number[] = [-4, 7],
 ) {
-  const client = createClient({ max: 1 });
+  // Bound SQL inside the unchanged 120s test/cleanup budget. Vitest timeouts
+  // do not stop the callback or release its transaction-level admission lock.
+  const client = createClient({ max: 1, connection: { statement_timeout: "30s" } });
+  onTestFinished(() => client.sql.end());
   try {
     await client.db.transaction(async (transaction) => {
       const db = transaction as unknown as DB;
@@ -36,7 +39,7 @@ async function withCohortFixture(
         "progressive_generations (id uuid PRIMARY KEY, campaign_id uuid NOT NULL, epoch_id uuid NOT NULL, plan_revision_id uuid NOT NULL, benchmark_only boolean NOT NULL, stage smallint NOT NULL, status text NOT NULL, scope_signature text NOT NULL, completed_at timestamptz)",
         "polar_analysis_targets (id text PRIMARY KEY, physical jsonb NOT NULL)",
         "progressive_generation_targets (generation_id uuid NOT NULL, target_id text NOT NULL, revision_id uuid NOT NULL, angles double precision[] NOT NULL, recipes jsonb NOT NULL, PRIMARY KEY (generation_id, target_id))",
-        "progressive_work (id uuid PRIMARY KEY, generation_id uuid NOT NULL, target_id text NOT NULL, stage smallint NOT NULL, state text NOT NULL)",
+        "progressive_work (id uuid PRIMARY KEY, generation_id uuid NOT NULL, target_id text NOT NULL, stage smallint NOT NULL, state text NOT NULL, UNIQUE (generation_id, target_id, stage))",
         "progressive_cfd_units (id uuid PRIMARY KEY, work_id uuid NOT NULL, state text NOT NULL)",
         "progressive_generation_cohorts (generation_id uuid NOT NULL, cohort text NOT NULL, stage smallint NOT NULL DEFAULT 1 CHECK (stage IN (1,2,3)), status text NOT NULL DEFAULT 'active', updated_at timestamptz NOT NULL DEFAULT clock_timestamp(), PRIMARY KEY (generation_id, cohort))",
         "progressive_generation_cohort_targets (generation_id uuid NOT NULL, target_id text NOT NULL, cohort text NOT NULL, PRIMARY KEY (generation_id, target_id))",
@@ -90,6 +93,11 @@ async function withCohortFixture(
 }
 
 async function installStageTables(db: DB) {
+  // Match production work lookups (0107/0182) for the large catalog.
+  await db.execute(sql`CREATE INDEX progressive_work_pending_idx
+    ON progressive_work (generation_id,stage,state)`);
+  await db.execute(sql`CREATE INDEX progressive_work_pending_target_idx
+    ON progressive_work (generation_id,stage,target_id,id) WHERE state='pending'`);
   await db.execute(sql`ALTER TABLE sim_campaigns
     ADD COLUMN "createdAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
     ADD COLUMN "updatedAt" timestamptz,
@@ -533,6 +541,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
     });
 
     it("keeps campaign preselection independent of a large evidence catalog while preserving linked-fit priority", async () => {
+      const started = performance.now();
+      const report = (phase: string) => console.info("stage-selection catalog", {
+        phase, elapsedMs: Math.round(performance.now() - started),
+      });
       await withCohortFixture(async ({ db, campaignId, generations, preciseCampaignId, preciseGenerationId }) => {
         await installStageTables(db);
         // Two ordinary fast generations are eligible for the full selector;
@@ -589,6 +601,23 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await db.execute(sql`INSERT INTO progressive_prediction_links SELECT id,${prediction} FROM progressive_work
           WHERE generation_id=${preciseGenerationId}::uuid AND stage=1`);
         await db.execute(sql`INSERT INTO progressive_polar_fit_work(prediction_id,state) VALUES(${prediction},'pending')`);
+        report("catalog populated");
+        // Autovacuum cannot analyze temp tables; retain the full catalog and
+        // give its selector the statistics available in production.
+        await db.execute(sql`ANALYZE calculation_epochs,sim_campaigns,
+          campaign_progressive_execution_policies,progressive_generations,
+          progressive_generation_targets,progressive_work,progressive_generation_cohorts,
+          progressive_generation_cohort_targets,progressive_cfd_units,progressive_cfd_attempts,
+          progressive_cfd_execution_stops,progressive_cfd_evidence,progressive_cfd_evidence_reuses,
+          progressive_prediction_links,neuralfoil_predictions,progressive_polar_fit_work,
+          progressive_polar_geometry_verifications,progressive_polar_models,
+          progressive_cfd_stage_decisions,progressive_scope_requests,sim_jobs`);
+        expect(await db.execute(sql`SELECT
+          (SELECT count(*)::int FROM progressive_generation_targets WHERE generation_id=${backlog}::uuid) AS targets,
+          (SELECT count(*)::int FROM progressive_cfd_attempts) AS attempts,
+          (SELECT count(*)::int FROM progressive_cfd_evidence) AS evidence`))
+          .toEqual([{ targets: 20000, attempts: 20002, evidence: 20002 }]);
+        report("catalog analyzed");
 
         const retained = () => db.execute(sql`SELECT
           (SELECT md5(string_agg(to_jsonb(item)::text,'' ORDER BY token)) FROM progressive_cfd_attempts item) AS attempts,
@@ -623,6 +652,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           },
         });
         expect(await advanceProgressiveCfdStages(observed)).toMatchObject({ admitted: 0, closed: 1 });
+        report("lower-priority scope closed while linked fit waits");
         expect(plans).toHaveLength(1);
         const flatten = (plan: Plan): Plan[] => [plan, ...(plan.Plans ?? []).flatMap(flatten)];
         const candidate = flatten(plans[0]).find(plan => plan["Subplan Name"] === "CTE candidate_campaigns");
@@ -635,6 +665,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
         await db.execute(sql`UPDATE progressive_polar_fit_work SET state='gap' WHERE prediction_id=${prediction}`);
         expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0, closed: 1 });
+        report("higher-priority scope closed after linked fit settled");
         expect(await db.execute(sql`SELECT work_id FROM progressive_cfd_stage_decisions ORDER BY work_id`))
           .toEqual([high.id,low.id].sort().map(work_id => ({ work_id })));
         expect(await retained()).toEqual(before);

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -435,6 +436,16 @@ def test_engine_profile_discovers_private_evidence_without_losing_portable_tests
 
 
 def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite(tmp_path):
+    # Hub and worker copies require the native run fixture. Case clones
+    # intentionally cannot create other databases.
+    graph = tomllib.loads((ROOT / ".devcoordinator.toml").read_text())["test"]["stalled-campaign-recovery"]
+    checks = {item["name"]: item for item in graph["check"]}
+    registered = checks["registered-campaign"]
+    assert graph["postgres"]["database"] == "aerodb"
+    assert registered["command"] == ["/bin/bash", str(DRIVER.relative_to(ROOT)), "campaign"]
+    assert "cases" not in registered and "case_command" not in registered
+    assert "coverage-driver-contract" in registered["requires"]
+    assert all(case["id"] != "campaign" for case in checks["backend-integration"]["cases"])
     _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
     assert campaign[:3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
     for name in completion_campaign_report()[-2:]:
