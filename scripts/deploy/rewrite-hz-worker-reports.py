@@ -44,6 +44,18 @@ PATTERNS = (
 )
 GIB = 1024**3
 CONTROL = Path.home() / ".local/state/airfoils-pro/report-rewrite"
+READBACK_CHAIN = (
+    "airfoils-hz-worker-report-space-review-20261122.timer",
+    "airfoils-hz-worker-report-space-review-20261122.service",
+    "airfoils-hz-worker-report-window-readback-20261123.service",
+)
+READBACK_PROPERTIES = (
+    "Id,LoadState,ActiveState,SubState,FreezerState,MainPID,ControlGroup,"
+    "FragmentPath,DropInPaths,UnitFileState,NeedDaemonReload,InvocationID,"
+    "Result,ExecMainStatus,ExecMainStartTimestampMonotonic,"
+    "ExecMainExitTimestampMonotonic,ActiveEnterTimestampMonotonic,"
+    "InactiveEnterTimestampMonotonic,Triggers,TriggeredBy,OnSuccess,After"
+)
 spec = importlib.util.spec_from_file_location("hz_rewrite_host", HERE / FILES[1])
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
@@ -111,11 +123,15 @@ def read_units(names):
         if not re.fullmatch(r"[a-zA-Z0-9_.@:-]+\.(service|timer)", name):
             raise ValueError("Invalid report maintenance unit name")
         props = "LoadState,ActiveState,SubState,FreezerState,FragmentPath,UnitFileState,InvocationID,MainPID,ControlGroup"
+        if name in READBACK_CHAIN:
+            props = READBACK_PROPERTIES
         try:
             row = dict(
                 x.split("=", 1)
                 for x in ctl("show", name, "--property=" + props).splitlines()
             )
+            if name in READBACK_CHAIN:
+                row["definitionSha256"] = definition_digest(name)
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             result[name] = {
                 "captureRefusal": f"Could not inspect operator unit {name}: {exc}"
@@ -533,7 +549,139 @@ def dependency_activation(state, name, owner, current):
     return None
 
 
-def verify_restored_units(state, save, discover):
+def completed_timer_readback(state, current, recovered):
+    """Prove only the known, untouched read-only OnSuccess completion."""
+    timer, review, readback = READBACK_CHAIN
+    prior = state["units"]
+    if (
+        not state.get("submissionIntent")
+        or state["touched"]
+        or not recovered
+        or not recovered.get("snapshot")
+        or not stopped(recovered)
+        or not (
+            recovery_ok(recovered.get("result"))
+            or recovery_ok(recovered.get("recovered"))
+        )
+        or any(n not in prior or n not in current for n in READBACK_CHAIN)
+        or any(n in state.get("checkpointedOwners", {}) for n in (review, readback))
+    ):
+        return None
+    if (
+        (prior[readback].get("ActiveState"), prior[readback].get("SubState"))
+        != ("failed", "failed")
+        or (prior[timer].get("ActiveState"), prior[timer].get("SubState"))
+        != ("active", "waiting")
+    ):
+        return None
+
+    def capture():
+        rows = {}
+        for name in READBACK_CHAIN:
+            row = dict(
+                line.split("=", 1)
+                for line in ctl(
+                    "show", name, "--property=" + READBACK_PROPERTIES
+                ).splitlines()
+            )
+            row["definitionSha256"] = definition_digest(name)
+            rows[name] = row
+        return rows
+
+    before = capture()
+    after = capture()
+    if before != after:
+        return None
+    for name, row in after.items():
+        saved = prior[name]
+        if (
+            row.get("Id") != name
+            or row.get("LoadState") != "loaded"
+            or row.get("NeedDaemonReload") != "no"
+            or not row.get("InvocationID")
+            or not saved.get("InvocationID")
+            or row["InvocationID"] == saved.get("InvocationID")
+            or row.get("Result") != "success"
+            or any(
+                saved.get(k) != row.get(k)
+                for k in ("FragmentPath", "UnitFileState", "FreezerState")
+            )
+            or not Path(row.get("FragmentPath", "")).is_absolute()
+            or Path(row["FragmentPath"]).name != name
+            or any(
+                current[name].get(k) != row.get(k)
+                for k in current[name] if k in row
+            )
+            or any(
+                saved[k] != row.get(k)
+                for k in ("DropInPaths", "definitionSha256") if k in saved
+            )
+        ):
+            return None
+        if name == timer:
+            if (
+                row.get("ActiveState"), row.get("SubState"), row.get("UnitFileState")
+            ) != ("active", "waiting", "enabled"):
+                return None
+        elif (
+            (saved.get("ActiveState"), saved.get("SubState"))
+            not in (("inactive", "dead"), ("failed", "failed"))
+            or (
+                row.get("ActiveState"), row.get("SubState"), row.get("UnitFileState")
+            ) != ("inactive", "dead", "static")
+            or any(
+                v.get("MainPID") != "0" or v.get("ControlGroup") != ""
+                for v in (saved, row)
+            )
+            or row.get("ExecMainStatus") != "0"
+        ):
+            return None
+    t, r, c = (after[n] for n in READBACK_CHAIN)
+    if (
+        t.get("Triggers", "").split() != [review]
+        or t.get("OnSuccess") != ""
+        or t.get("TriggeredBy") != ""
+        or r.get("TriggeredBy", "").split() != [timer]
+        or r.get("OnSuccess", "").split() != [readback]
+        or timer not in r.get("After", "").split()
+        or review not in c.get("After", "").split()
+        or any(row.get("Triggers") != "" for row in (r, c))
+        or any(c.get(k) != "" for k in ("TriggeredBy", "OnSuccess"))
+    ):
+        return None
+    try:
+        times = [int(t["ActiveEnterTimestampMonotonic"])]
+        for row in (r, c):
+            times.extend(
+                int(row[k]) for k in (
+                    "ExecMainStartTimestampMonotonic",
+                    "ExecMainExitTimestampMonotonic",
+                    "InactiveEnterTimestampMonotonic",
+                )
+            )
+    except (KeyError, ValueError, TypeError):
+        return None
+    if not (
+        0 < times[0] < times[1] < times[2] <= times[3]
+        < times[4] < times[5] <= times[6] <= time.monotonic_ns() // 1000
+    ):
+        return None
+    # Submission is recorded only after the active timer was stopped. Both
+    # execution cleanup and --recover confirm HZ recovery before restoring it;
+    # timers are restored last. Its new activation therefore bounds this
+    # completed chain after server recovery, including old operator journals
+    # which did not yet capture the systemd timing properties.
+    return {
+        "unit": readback,
+        "prior": {n: dict(prior[n]) for n in READBACK_CHAIN},
+        "before": before,
+        "after": after,
+        "serverRecovery": recovered,
+        "checkedAt": time.time(),
+    }
+
+
+def verify_restored_units(state, save, discover, recovered=None):
     deadline = time.monotonic() + state.get("restoreReserve", 300)
     while True:
         current = discover(state["extraUnits"])
@@ -592,7 +740,22 @@ def verify_restored_units(state, save, discover):
             owner["restoredInvocation"] = actual["InvocationID"]
             save()
         if not waiting:
-            check_units(state, False, lambda _: current)
+            proof = None
+            readback = READBACK_CHAIN[-1]
+            if readback in state["units"] and not same_unit(
+                state["units"][readback], current.get(readback), paused=False
+            ):
+                proof = completed_timer_readback(state, current, recovered)
+            checked = state
+            if proof:
+                # Keep the captured failure immutable; the general guard still
+                # checks every unit against an explicit expected snapshot.
+                checked = dict(state, units=dict(state["units"]))
+                checked["units"][readback] = current[readback]
+            check_units(checked, False, lambda _: current)
+            if proof:
+                state.setdefault("completedTimerReadbacks", []).append(proof)
+                save()
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(
@@ -602,7 +765,7 @@ def verify_restored_units(state, save, discover):
         time.sleep(2)
 
 
-def restore_units(state, save, discover=None, control=ctl):
+def restore_units(state, save, discover=None, control=ctl, *, recovered=None):
     # Release each captured process independently even when a different writer
     # is restarting or systemd cannot enumerate the full inventory.
     lookup = read_units if discover is None else discover
@@ -652,7 +815,7 @@ def restore_units(state, save, discover=None, control=ctl):
             failures.append(f"{name}: {exc}")
     if failures:
         raise RuntimeError("Operator recovery incomplete: " + "; ".join(failures))
-    verify_restored_units(state, save, discover or inventory)
+    verify_restored_units(state, save, discover or inventory, recovered)
 
 
 PROBE = """
@@ -1029,9 +1192,10 @@ def transaction(state, directory, *, recovery=False):
                 + str(marker)
             )
         if recovery:
+            recovered = None
             if state.get("submissionIntent"):
-                recover_host(state)
-            restore_units(state, save)
+                recovered = recover_host(state)
+            restore_units(state, save, recovered=recovered)
             verify_restarted_checkpoints(state, save)
             marker.unlink(missing_ok=True)
             if state.get("submissionIntent"):

@@ -490,10 +490,83 @@ def units_fixture():
     }
 
 
+def timed_readback_fixture(monkeypatch):
+    timer, review, readback = (
+        "airfoils-hz-worker-report-space-review-20261122.timer",
+        "airfoils-hz-worker-report-space-review-20261122.service",
+        "airfoils-hz-worker-report-window-readback-20261123.service",
+    )
+    prior = {}
+    for name in (timer, review, readback):
+        prior[name] = dict(
+            LoadState="loaded", ActiveState="inactive", SubState="dead",
+            FreezerState="running", MainPID="0", ControlGroup="",
+            FragmentPath="/home/fixture/.config/systemd/user/" + name,
+            UnitFileState="static", InvocationID="old-" + name,
+        )
+    prior[timer].update(ActiveState="active", SubState="waiting", UnitFileState="enabled")
+    prior[readback].update(ActiveState="failed", SubState="failed")
+    live = {n: dict(v, InvocationID="new-" + n) for n, v in prior.items()}
+    live[readback].update(ActiveState="inactive", SubState="dead")
+    props = {
+        n: dict(
+            v, Id=n, DropInPaths="", NeedDaemonReload="no", Result="success",
+            ExecMainStatus="0", OnSuccess="", Triggers="", TriggeredBy="", After="",
+            ActiveEnterTimestampMonotonic="0", InactiveEnterTimestampMonotonic="0",
+        )
+        for n, v in live.items()
+    }
+    props[timer].update(
+        ActiveEnterTimestampMonotonic="3334122858448", Triggers=review,
+        # Real systemctl humanizes this property. It is deliberately unused.
+        LastTriggerUSecMonotonic="1month 1w 1d 3h 48min 35.934659s",
+    )
+    props[review].update(
+        TriggeredBy=timer, OnSuccess=readback, After="app.slice " + timer,
+        DropInPaths=prior[review]["FragmentPath"] + ".d/30-certified-parking-window.conf",
+        ExecMainStartTimestampMonotonic="3334715935293",
+        ExecMainExitTimestampMonotonic="3334735757753",
+        InactiveEnterTimestampMonotonic="3334735757897",
+    )
+    props[readback].update(
+        After=review + " basic.target app.slice -.mount",
+        ExecMainStartTimestampMonotonic="3334735758992",
+        ExecMainExitTimestampMonotonic="3334736132477",
+        ActiveEnterTimestampMonotonic="3334735808933",
+        InactiveEnterTimestampMonotonic="3334736132602",
+    )
+
+    def control(action, name, *args):
+        if action == "cat":
+            return "# " + prior[name]["FragmentPath"] + "\nfixture definition " + name
+        assert action == "show", "Recovery must not control the read-only chain"
+        assert args == ("--property=" + ops.READBACK_PROPERTIES,)
+        return "\n".join(f"{k}={v}" for k, v in props[name].items())
+
+    monkeypatch.setattr(ops, "ctl", control)
+    monkeypatch.setattr(ops.time, "monotonic_ns", lambda: 3336000000000000)
+    state = dict(units=prior, extraUnits=[], touched=[], submissionIntent=True)
+    recovered = dict(
+        ActiveState="failed", SubState="failed", snapshot=True,
+        result=dict(operation_exit="143", exit="143", recovery_failed="false", readiness_failed="false"),
+        recovered=None,
+    )
+    return state, live, props, recovered
+
+
+@pytest.mark.parametrize("toast", [False, True])
 def test_operator_cancel_releases_real_wait_and_restores_original_containers(
-    runtime, monkeypatch
+    runtime, monkeypatch, tmp_path, toast
 ):
-    env, directory, _, prior = runtime
+    env, directory, host, prior = runtime
+    plan = json.loads((directory / "plan.json").read_text())
+    if toast:
+        plan["budget"]["mode"] = "toast"
+        host.dump(directory / "plan.json", plan)
+    original_files = sql("""SELECT pg_relation_filenode(oid),
+        pg_relation_filenode(reltoastrelid) FROM pg_class
+        WHERE oid='progressive_worker_reports'::regclass""")
+    original_status = ops.status
     state = {"run": directory.name}
     remote, unit = ops.location(state)
     holder = subprocess.Popen(
@@ -547,6 +620,79 @@ def test_operator_cancel_releases_real_wait_and_restores_original_containers(
         holder.stdin.flush()
         assert holder.stdout.readline().strip() == "still held"
         restored(env, prior)
+        if toast:
+            # Resume the actual cancelled TOAST run after its operator had
+            # restored all services, then lost the final checkpoint reply.
+            state, live, props, _ = timed_readback_fixture(monkeypatch)
+            state.update(plan)
+            state["checkpointedOwners"] = {}
+            run_dir = tmp_path / "operator-run"
+            run_dir.mkdir()
+            host.dump(run_dir / "operator.json", state)
+            monkeypatch.setattr(ops, "CONTROL", tmp_path / "operator-control")
+            ops.CONTROL.mkdir()
+            marker = ops.CONTROL / "active-rewrite.json"
+            host.dump(marker, {"run": state["run"], "directory": str(run_dir)})
+            result = (directory / "result").read_bytes()
+            assert b"operation_exit=0\n" not in result
+            systemctl = Path(env["PATH"].split(os.pathsep)[0]) / "systemctl"
+            systemctl.write_text("#!/bin/sh\nprintf '%s\\n' LoadState=loaded ActiveState=failed SubState=failed\n")
+            systemctl.chmod(0o700)
+
+            def read_transport(machine, args, **kwargs):
+                assert machine == ops.HOST and args[:3] == ["python3", "-B", "-c"]
+                return subprocess.check_output(
+                    [sys.executable, "-B", "-c", args[3], str(directory), *args[5:]],
+                    env=env, text=True,
+                )
+
+            monkeypatch.setattr(ops, "ssh", read_transport)
+            monkeypatch.setattr(ops, "status", original_status)
+            monkeypatch.setattr(ops, "inventory", lambda _: json.loads(json.dumps(live)))
+            thaw = ops.restore_units
+            monkeypatch.setattr(
+                ops, "restore_units",
+                lambda s, save, **kw: thaw(
+                    s, save, lambda _: json.loads(json.dumps(live)),
+                    lambda *_: pytest.fail("recontrolled an already restored unit"), **kw,
+                ),
+            )
+            monkeypatch.setattr(
+                ops, "launch", lambda *_a, **_kw: pytest.fail("resubmitted cancelled SQL")
+            )
+            monkeypatch.setattr(
+                ops.audit, "query",
+                lambda role, q: [json.loads(x) for x in sql("BEGIN READ ONLY;\n" + q + "\nCOMMIT;").splitlines()],
+            )
+            # Ordinary collection can progress after restoration without
+            # resubmitting the cancelled rewrite or waiting for a quiet engine.
+            sql("""INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report)
+                SELECT sim_job_id,s,encode(sha256(convert_to(body::text,'UTF8')),'hex'),body
+                FROM (SELECT sim_job_id,max(sequence)+1 s FROM progressive_worker_reports GROUP BY sim_job_id) x
+                CROSS JOIN LATERAL (SELECT jsonb_build_object('status','running','sequence',s) body) b""")
+            monkeypatch.setattr(sys, "argv", ["rewrite", "--recover", str(run_dir)])
+            ops.main()
+            saved = json.loads((run_dir / "operator.json").read_text())
+            proof = saved["completedTimerReadbacks"][-1]
+            assert proof["before"] == proof["after"]
+            assert proof["prior"] == state["units"] == saved["units"]
+            assert proof["serverRecovery"]["result"]["exit"] != "0"
+            assert not marker.exists() and saved["touched"] == []
+            assert json.loads((run_dir / "collection.json").read_text())["state"] == "observed-new-report"
+            assert (run_dir / "result").read_bytes() == result == (directory / "result").read_bytes()
+            assert not (directory / "rewrite-commit.json").exists()
+            assert ops.status(saved)["committed"] is False
+            assert original_files == sql("""SELECT pg_relation_filenode(oid),
+                pg_relation_filenode(reltoastrelid) FROM pg_class
+                WHERE oid='progressive_worker_reports'::regclass""")
+            # A saved receipt never bypasses fresh live validation.
+            props[ops.READBACK_CHAIN[-1]]["Result"] = "exit-code"
+            host.dump(marker, {"run": state["run"], "directory": str(run_dir)})
+            with pytest.raises(RuntimeError, match="Unexpected operator unit state"):
+                ops.main()
+            assert marker.exists()
+            assert len(json.loads((run_dir / "operator.json").read_text())["completedTimerReadbacks"]) == 1
+            restored(env, prior)
     finally:
         holder.terminate()
         holder.wait(timeout=5)
@@ -602,6 +748,156 @@ def test_operator_will_not_thaw_a_replacement_or_start_an_originally_failed_unit
             lambda *_: pytest.fail("mutated a replacement"),
         )
     assert s["touched"]
+
+
+def test_recovery_records_only_the_completed_untouched_timer_chain(monkeypatch):
+    state, live, _, recovered = timed_readback_fixture(monkeypatch)
+    captured = json.loads(json.dumps(state["units"]))
+    saved = []
+    # Neither the paused validator nor the ordinary inventory guard adopts it.
+    for paused in (True, False):
+        with pytest.raises(RuntimeError, match="Unexpected operator unit state"):
+            ops.check_units(state, paused, lambda _: live)
+    with pytest.raises(RuntimeError, match="Unexpected operator unit state"):
+        ops.restore_units(state, lambda: saved.append(True), lambda _: live)
+    ops.restore_units(
+        state, lambda: saved.append(True), lambda _: live, recovered=recovered
+    )
+    assert saved == [True] and state["units"] == captured and state["touched"] == []
+    proof = state["completedTimerReadbacks"][-1]
+    assert proof["prior"] == captured and proof["before"] == proof["after"]
+    assert proof["after"][ops.READBACK_CHAIN[-1]]["Result"] == "success"
+    assert proof["serverRecovery"]["result"]["operation_exit"] == "143"
+    # A previous acceptance is evidence, never authority for a later guard.
+    with pytest.raises(RuntimeError, match="Unexpected operator unit state"):
+        ops.check_units(state, False, lambda _: live)
+
+
+@pytest.mark.parametrize("fault", [
+    "unsubmitted", "server-running", "no-snapshot", "failed-recovery", "failed-readiness",
+    "no-recovery", "missing-prior-invocation", "prior-inactive-timer", "readback-touched",
+    "untouched-timer-invocation", "unchanged-review-invocation",
+    "unchanged-readback-invocation", "prior-active-readback", "prior-live-pid",
+    "prior-live-cgroup", "prior-active-review", "timer-inactive", "timer-disabled",
+    "readback-active", "readback-pid", "readback-cgroup", "review-pid", "review-cgroup",
+    "readback-failed", "review-failed", "readback-status", "review-status",
+    "reload", "fragment", "static", "frozen", "captured-definition", "captured-dropin",
+    "trigger", "triggered-by", "on-success", "ordering", "extra-success",
+    "missing-start", "human-start", "before-timer", "before-review-exit",
+    "exit-before-start", "inactive-before-exit", "future-exit", "changed-observation",
+    "checkpointed-readback", "checkpointed-review", "extra-active-writer", "missing-chain",
+    "changed-id", "other-readback",
+])
+def test_recovery_refuses_unproven_timer_readbacks(monkeypatch, fault):
+    state, live, props, recovered = timed_readback_fixture(monkeypatch)
+    timer, review, readback = ops.READBACK_CHAIN
+    changes = {
+        "untouched-timer-invocation": (timer, "InvocationID", state["units"][timer]["InvocationID"]),
+        "unchanged-review-invocation": (review, "InvocationID", state["units"][review]["InvocationID"]),
+        "unchanged-readback-invocation": (readback, "InvocationID", state["units"][readback]["InvocationID"]),
+        "timer-inactive": (timer, "ActiveState", "inactive"),
+        "timer-disabled": (timer, "UnitFileState", "disabled"),
+        "readback-active": (readback, "ActiveState", "active"),
+        "readback-pid": (readback, "MainPID", "123"),
+        "readback-cgroup": (readback, "ControlGroup", "/live.service"),
+        "review-pid": (review, "MainPID", "123"),
+        "review-cgroup": (review, "ControlGroup", "/live.service"),
+        "readback-failed": (readback, "Result", "exit-code"),
+        "review-failed": (review, "Result", "exit-code"),
+        "readback-status": (readback, "ExecMainStatus", "1"),
+        "review-status": (review, "ExecMainStatus", "1"),
+        "reload": (review, "NeedDaemonReload", "yes"),
+        "fragment": (readback, "FragmentPath", "/changed/" + readback),
+        "static": (readback, "UnitFileState", "transient"),
+        "frozen": (readback, "FreezerState", "frozen"),
+        "trigger": (timer, "Triggers", "other.service"),
+        "triggered-by": (review, "TriggeredBy", "other.timer"),
+        "on-success": (review, "OnSuccess", "other.service"),
+        "ordering": (readback, "After", "basic.target"),
+        "extra-success": (readback, "OnSuccess", "writer.service"),
+        "missing-start": (readback, "ExecMainStartTimestampMonotonic", "0"),
+        "human-start": (readback, "ExecMainStartTimestampMonotonic", "1month 1w"),
+        "before-timer": (review, "ExecMainStartTimestampMonotonic", "3334122858447"),
+        "before-review-exit": (readback, "ExecMainStartTimestampMonotonic", "3334735757752"),
+        "exit-before-start": (readback, "ExecMainExitTimestampMonotonic", "3334735758991"),
+        "inactive-before-exit": (readback, "InactiveEnterTimestampMonotonic", "3334736132476"),
+        "future-exit": (readback, "InactiveEnterTimestampMonotonic", "9999999999999"),
+        "changed-id": (readback, "Id", "other.service"),
+    }
+    if fault in changes:
+        name, key, value = changes[fault]
+        props[name][key] = value
+        if key in live[name]:
+            live[name][key] = value
+    elif fault == "unsubmitted":
+        state["submissionIntent"] = False
+    elif fault == "server-running":
+        recovered.update(ActiveState="active", SubState="running")
+    elif fault == "no-snapshot":
+        recovered["snapshot"] = False
+    elif fault in ("failed-recovery", "failed-readiness"):
+        recovered["result"]["recovery_failed" if fault == "failed-recovery" else "readiness_failed"] = "true"
+    elif fault == "no-recovery":
+        recovered = None
+    elif fault == "missing-prior-invocation":
+        state["units"][readback]["InvocationID"] = ""
+    elif fault == "prior-inactive-timer":
+        state["units"][timer].update(ActiveState="inactive", SubState="dead")
+    elif fault == "readback-touched":
+        state["touched"] = [readback]
+    elif fault == "prior-active-readback":
+        state["units"][readback].update(ActiveState="active", SubState="running")
+    elif fault == "prior-live-pid":
+        state["units"][readback]["MainPID"] = "123"
+    elif fault == "prior-live-cgroup":
+        state["units"][readback]["ControlGroup"] = "/former-writer.service"
+    elif fault == "prior-active-review":
+        state["units"][review].update(ActiveState="active", SubState="running")
+    elif fault == "captured-definition":
+        state["units"][review]["definitionSha256"] = "different"
+    elif fault == "captured-dropin":
+        state["units"][review]["DropInPaths"] = "/old.conf"
+    elif fault == "changed-observation":
+        live[readback]["InvocationID"] = "unrelated"
+    elif fault in ("checkpointed-readback", "checkpointed-review"):
+        state["checkpointedOwners"] = {readback if fault.endswith("readback") else review: {}}
+    elif fault == "extra-active-writer":
+        live["airfoils-hz-new-writer.service"] = units_fixture()["airfoils-hz-bulk.service"]
+    elif fault == "missing-chain":
+        del state["units"][timer]
+    elif fault == "other-readback":
+        for rows in (state["units"], live, props):
+            rows["other-readback.service"] = rows.pop(readback)
+    else:
+        pytest.fail("unhandled refusal fixture")
+    saves = []
+    with pytest.raises(RuntimeError):
+        ops.restore_units(
+            state, lambda: saves.append(True), lambda _: live, recovered=recovered
+        )
+    assert not saves and "completedTimerReadbacks" not in state
+
+
+@pytest.mark.parametrize("race", ["properties", "definition"])
+def test_recovery_refuses_a_timer_chain_that_changes_during_capture(monkeypatch, race):
+    state, live, props, recovered = timed_readback_fixture(monkeypatch)
+    control = ops.ctl
+    calls = []
+
+    def changing(action, name, *args):
+        if name == ops.READBACK_CHAIN[-1] and action == ("show" if race == "properties" else "cat"):
+            calls.append(name)
+            if len(calls) == 2:
+                if race == "properties":
+                    props[name]["InvocationID"] = "changed-during-capture"
+                else:
+                    return "changed definition"
+        return control(action, name, *args)
+
+    monkeypatch.setattr(ops, "ctl", changing)
+    with pytest.raises(RuntimeError, match="Unexpected operator unit state"):
+        ops.restore_units(state, lambda: pytest.fail("saved a racing receipt"), lambda _: live, recovered=recovered)
+    assert "completedTimerReadbacks" not in state
 
 
 def test_operator_refuses_to_freeze_itself_before_stopping_any_timer(monkeypatch):
@@ -947,7 +1243,7 @@ def test_operator_recovers_the_same_rewrite_and_witnesses_collection(
         ops, "freeze_units", lambda s, save: freeze(s, save, discover, control)
     )
     monkeypatch.setattr(
-        ops, "restore_units", lambda s, save: thaw(s, save, discover, control)
+        ops, "restore_units", lambda s, save, **kw: thaw(s, save, discover, control, **kw)
     )
 
     def query(role, q):
