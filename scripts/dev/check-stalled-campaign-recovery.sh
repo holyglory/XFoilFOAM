@@ -64,6 +64,9 @@ case "$campaign_profile" in
   media)
     set -- @aerodb/sweeper test/media-repair.test.ts test/media-repair-worker-policy.test.ts
     ;;
+  media-uploads)
+    set -- @aerodb/sweeper test/retention.test.ts test/media-object-store.test.ts -t 'media upload discovery|result media object storage'
+    ;;
   engine)
     # Private evidence stays outside the captured source. An explicit path is
     # authoritative, including when invalid: the replay must fail, not skip.

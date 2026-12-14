@@ -155,6 +155,14 @@ REQUIRED = {
                            "revoked-sender", "unsigned-source", "wrong-receipt", "missing-stop", "changed-stop", "wrong-archive-generation",
                            "missing-archive-member", "changed-hold", "stale-classification", "public-disqualification")],
     ],
+    "media-uploads": [
+        ("upload-discovery-eligibility", r"^test/retention\.test\.ts media upload discovery > matches legacy eligibility for mixed identities and preserves every existing storage row$", 1),
+        ("upload-discovery-ordering", r"^test/retention\.test\.ts media upload discovery > keeps stable oldest-first limits, duplicate-content identities and late old arrivals without skips$", 1),
+        ("upload-discovery-conflict", r"^test/retention\.test\.ts media upload discovery > ignores an insert conflict without resetting the competing upload or skipping the next candidate$", 1),
+        ("media-storage-generation", r"^test/media-object-store\.test\.ts result media object storage > uses create-only upload and verifies the pinned generation to EOF on retries$", 1),
+        ("media-storage-corruption", r"^test/media-object-store\.test\.ts result media object storage > rejects a pre-existing object whose bytes do not match its content address$", 1),
+        ("media-storage-path", r"^test/media-object-store\.test\.ts result media object storage > never resolves a local reclaim key outside managed media roots$", 1),
+    ],
     "engine": [
         ("live-observation-state", r"\btests\.test_continuation test_stage_continuation_copies_state_and_locates_restart$", 1),
         ("archived-observation-state", r"\btests\.test_continuation test_archived_continuation_preserves_exact_transient_start_marker$", 1),
