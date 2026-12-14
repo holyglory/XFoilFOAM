@@ -58,6 +58,8 @@ REQUIRED = {
         ("real-pending-delivery-projection", r"installs the full ordered journal and the real pending-delivery projection on the fresh database$", 1),
         ("bounded-terminal-lane", r"reserves a bounded terminal lane with", 4),
         ("concurrent-late-aliases", r"claims disjoint signed points and reopens every racing late alias across worker connections$", 1),
+        ("archive-retry-precedence", r"^test/progressive-delivery-selection\.test\.ts resumes due archive retries and expired claims before untouched work while preserving ownership and deadlines$", 1),
+        ("archive-manifest-prefilter-hz", r"^test/progressive-delivery-selection\.test\.ts prefilters archived and manifest-free attempts before archive receipt bodies and classifications at HZ scale$", 1),
     ],
     "unused-checkpoint": [
         ("original-allocation", r"previews read-only, then reuses exactly the original allocation and preserves all evidence and billing", 1),
@@ -66,6 +68,10 @@ REQUIRED = {
         ("original-source-host", r"derives remote source authority from the original verified source rather than the failed child's host", 1),
         ("local-usability-required", r"requires a separately retained local usability check and refuses an archive-only assertion", 1),
         ("signed-accounting-refusal", r"refuses a correctly signed earlier work report even when the last report and persisted accounting say zero", 1),
+        ("checkpoint-caller-limits", r"^test/progressive-unused-checkpoint-rearm\.test\.ts explicit unused cross-host checkpoint recovery > keeps stricter caller limits during recovery and restores settings after preview, refusal, apply and replay$", 1),
+        *[(f"legacy-wrong-archive-{owner}",
+           rf"^test/progressive-unused-checkpoint-rearm\.test\.ts authenticated legacy destination recovery: wrong-archive-{owner}$", 1)
+          for owner in ("attempt", "result", "artifact")],
         ("legacy-positive", r"authenticated legacy destination recovery: positive$", 1),
         ("legacy-rollback", r"authenticated legacy destination recovery: rollback$", 1),
         ("legacy-replayed-live-proof", r"authenticated legacy destination recovery: replayed-live-proof$", 1),
@@ -166,7 +172,9 @@ REQUIRED = {
         ("transfer-original-identity", r"^test/remote-evidence-upload\.test\.ts uploads exact tar\.zst bytes through an opaque capability without credentials$", 1),
         ("transfer-resume-range", r"^test/remote-evidence-upload\.test\.ts resumes at the exact committed byte and rejects local size drift$", 1),
         ("transfer-redirect-refusal", r"^test/remote-evidence-upload\.test\.ts rejects redirects and never follows the capability to another host$", 1),
-        ("transfer-early-http", r"^test/remote-evidence-upload\.test\.ts closes a live file before querying upload status after an early HTTP response$", 1),
+        *[(f"transfer-early-http-{recovery}",
+           rf"^test/remote-evidence-upload\.test\.ts closes a live file before querying upload status after an early HTTP response \({recovery}\)$", 1)
+          for recovery in ("completed", "resume")],
         ("transfer-early-completed-false", r"^test/remote-evidence-upload\.test\.ts closes an early completed request before returning \(partial=false\)$", 1),
         ("transfer-early-completed-true", r"^test/remote-evidence-upload\.test\.ts closes an early completed request before returning \(partial=true\)$", 1),
         ("transfer-range-boundary", r"^test/remote-evidence-upload\.test\.ts closes every early 308 range before opening the next exact range$", 1),

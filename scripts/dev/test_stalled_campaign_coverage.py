@@ -67,6 +67,92 @@ def test_stage_selection_requires_both_statistics_states(tmp_path, omitted):
     assert int(coverage.get("failures")) == int(omitted is not None)
 
 
+CHECKPOINT_CASES = [
+    ("checkpoint-caller-limits", "test/progressive-unused-checkpoint-rearm.test.ts",
+     "explicit unused cross-host checkpoint recovery > keeps stricter caller limits during recovery and restores settings after preview, refusal, apply and replay"),
+    *[(f"legacy-wrong-archive-{owner}", "test/progressive-unused-checkpoint-rearm.test.ts",
+       f"authenticated legacy destination recovery: wrong-archive-{owner}")
+      for owner in ("attempt", "result", "artifact")],
+]
+ARCHIVE_SELECTION_CASES = [
+    ("archive-retry-precedence", "test/progressive-delivery-selection.test.ts",
+     "resumes due archive retries and expired claims before untouched work while preserving ownership and deadlines"),
+    ("archive-manifest-prefilter-hz", "test/progressive-delivery-selection.test.ts",
+     "prefilters archived and manifest-free attempts before archive receipt bodies and classifications at HZ scale"),
+]
+
+
+def checkpoint_selection_report(profile) -> ET.Element:
+    # Independent names preserve the existing requirements while testing each
+    # newly mandatory journey, even if its verifier requirement is removed.
+    suite = ET.Element("testsuite", name=f"Vitest {profile} fixture")
+    if profile == "unused-checkpoint":
+        module = "test/progressive-unused-checkpoint-rearm.test.ts"
+        names = [
+            "previews read-only, then reuses exactly the original allocation and preserves all evidence and billing",
+            "serializes concurrent explicit uses into one rearm and one exact replay",
+            "uses the normal stage-three claim on the original host with a fresh token and the same remaining allowance",
+            "derives remote source authority from the original verified source rather than the failed child's host",
+            "requires a separately retained local usability check and refuses an archive-only assertion",
+            "refuses a correctly signed earlier work report even when the last report and persisted accounting say zero",
+        ]
+        names = [f"explicit unused cross-host checkpoint recovery > {name}" for name in names]
+        names += [f"authenticated legacy destination recovery: {scenario}" for scenario in (
+            "positive", "rollback", "replayed-live-proof", "changed-deployment", "missing-live-proof",
+            "corrupt-member", "replayed-archive-aad", "changed-generation", "source-owner-changed",
+            "accepted-history", "newer-claim", "diagnostic-has-work", "different-destination",
+            "extra-diagnostic", "archive-row-only", "lost-live-lease",
+        )]
+        cases = CHECKPOINT_CASES
+    else:
+        module = "test/progressive-delivery-selection.test.ts"
+        names = [
+            "selects closed terminal jobs with retained evidence for classification settlement",
+            "settles fulfilled and active jobs fairly while expired work keeps arriving",
+            "preserves exact eligible deliveries, active priority, fallback and cumulative-report ordering",
+            "installs the full ordered journal and the real pending-delivery projection on the fresh database",
+            "claims disjoint signed points and reopens every racing late alias across worker connections",
+            *[f"reserves a bounded terminal lane with {active} active jobs and {reports} reports each"
+              for active in (12, 80) for reports in (1, 120)],
+        ]
+        cases = ARCHIVE_SELECTION_CASES
+    for name in names:
+        ET.SubElement(suite, "testcase", classname=module, name=name)
+    for _, module, name in cases:
+        ET.SubElement(suite, "testcase", classname=module, name=name)
+    return suite
+
+
+@pytest.mark.parametrize("profile", ["unused-checkpoint", "settlement"])
+def test_checkpoint_and_archive_selection_reports_satisfy_all_requirements(tmp_path, profile):
+    result, coverage = verify(tmp_path, checkpoint_selection_report(profile), profile)
+    assert result.returncode == 0, result.stderr
+    assert coverage.get("failures") == "0"
+
+
+@pytest.mark.parametrize("change", ["absent", "skipped", "failure", "error", "wrong-module", "name-prefix"])
+@pytest.mark.parametrize("profile,guard,module,name", [
+    *[("unused-checkpoint", *case) for case in CHECKPOINT_CASES],
+    *[("settlement", *case) for case in ARCHIVE_SELECTION_CASES],
+])
+def test_checkpoint_and_archive_selection_require_each_exact_pass(tmp_path, profile, guard, module, name, change):
+    suite = checkpoint_selection_report(profile)
+    case = next(case for case in suite if case.get("classname") == module and case.get("name") == name)
+    sibling = next(other for other in suite if other is not case)
+    if change == "wrong-module":
+        case.set("classname", "test/unrelated.test.ts")
+    elif change == "name-prefix":
+        case.set("name", name + " unrelated")
+    else:
+        unexecute(suite, name, change)
+    suite.append(deepcopy(sibling))
+    result, coverage = verify(tmp_path, suite, profile)
+    assert result.returncode == 1
+    assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
+    # Settlement's existing no-skips guard remains independently mandatory.
+    assert int(coverage.get("failures")) == 1 + int(profile == "settlement" and change == "skipped")
+
+
 @pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
 def test_unexecuted_or_failed_required_cases_never_count_as_passes(tmp_path, missing_kind):
     suite = diagnostic_report()
@@ -398,7 +484,8 @@ TRANSFER_CASES = [
     ("transfer-original-identity", "test/remote-evidence-upload.test.ts", "uploads exact tar.zst bytes through an opaque capability without credentials"),
     ("transfer-resume-range", "test/remote-evidence-upload.test.ts", "resumes at the exact committed byte and rejects local size drift"),
     ("transfer-redirect-refusal", "test/remote-evidence-upload.test.ts", "rejects redirects and never follows the capability to another host"),
-    ("transfer-early-http", "test/remote-evidence-upload.test.ts", "closes a live file before querying upload status after an early HTTP response"),
+    ("transfer-early-http-completed", "test/remote-evidence-upload.test.ts", "closes a live file before querying upload status after an early HTTP response (completed)"),
+    ("transfer-early-http-resume", "test/remote-evidence-upload.test.ts", "closes a live file before querying upload status after an early HTTP response (resume)"),
     ("transfer-early-completed-false", "test/remote-evidence-upload.test.ts", "closes an early completed request before returning (partial=false)"),
     ("transfer-early-completed-true", "test/remote-evidence-upload.test.ts", "closes an early completed request before returning (partial=true)"),
     ("transfer-range-boundary", "test/remote-evidence-upload.test.ts", "closes every early 308 range before opening the next exact range"),
@@ -423,12 +510,19 @@ def transfer_report() -> ET.Element:
     return suite
 
 
+@pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error", "wrong-module", "name-prefix"])
 @pytest.mark.parametrize("guard,module,name", TRANSFER_CASES)
-def test_transfer_gate_refuses_a_skipped_or_duplicated_variant(tmp_path, guard, module, name):
+def test_transfer_gate_refuses_an_unexecuted_or_substituted_variant(tmp_path, guard, module, name, missing_kind):
     suite = transfer_report()
-    skipped = next(case for case in suite if case.get("name") == name)
-    ET.SubElement(skipped, "skipped")
-    suite.append(deepcopy(next(case for case in suite if case is not skipped)))
+    case = next(case for case in suite if case.get("classname") == module and case.get("name") == name)
+    sibling = next(other for other in suite if other is not case)
+    if missing_kind == "wrong-module":
+        case.set("classname", "test/unrelated.test.ts")
+    elif missing_kind == "name-prefix":
+        case.set("name", name + " unrelated")
+    else:
+        unexecute(suite, name, missing_kind)
+    suite.append(deepcopy(sibling))
     result, coverage = verify(tmp_path, suite, "transfer-close")
     assert result.returncode == 1
     assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
@@ -632,6 +726,10 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     assert selected[:-2] == ["@aerodb/sweeper", *dict.fromkeys(module for _, module, _ in TRANSFER_CASES)]
     assert selected[-2] == "-t"
     assert all(re.search(selected[-1], name) for _, _, name in TRANSFER_CASES)
+    _, *checkpoints = profile_setup(tmp_path, "unused-checkpoint", dict(os.environ))
+    assert checkpoints == ["@aerodb/db", "test/progressive-unused-checkpoint-rearm.test.ts"]
+    _, *settlement = profile_setup(tmp_path, "settlement", dict(os.environ))
+    assert settlement == ["@aerodb/db", "test/progressive-delivery-selection.test.ts"]
     uploads = [case for case in checks["backend-integration"]["cases"] if case["id"] == "media-uploads"]
     assert uploads == [{"id": "media-uploads", "args": ["media-uploads"], "postgres": "default"}]
     _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
