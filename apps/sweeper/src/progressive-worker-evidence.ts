@@ -23,6 +23,7 @@ import { coverHistoricalWorkerStagingCopies } from "./progressive-worker-staging
 import {
   prepareHistoricalWorkerStagingCopies,
   coverPreparedHistoricalWorkerStagingCopies,
+  coverIsolatedHistoricalWorkerStagingCopies,
 } from "./progressive-worker-cold-staging-copies";
 import { reusableProgressiveReportAttempts } from "./progressive-evidence-reuse";
 import {
@@ -333,8 +334,10 @@ export async function stageNextProgressiveWorkerEvidence(
     afterEvidenceStaged?: () => Promise<void>;
     afterEvidenceClaimed?: (executionId: string) => Promise<void>;
     preferActive?: boolean;
+    signal?: AbortSignal;
   } = {},
 ): Promise<boolean> {
+  if (hooks.signal?.aborted) return false;
   let pending: { sim_job_id: string; sequence: number } | undefined;
   try {
     const preferActive = hooks.preferActive === true;
@@ -357,17 +360,28 @@ export async function stageNextProgressiveWorkerEvidence(
         // entering the owner transaction. Optional failures leave ordinary
         // staging available and never create failure/scientific receipts.
         if (selected.cold_history === true) {
-          const prepared = await prepareHistoricalWorkerStagingCopies(
+          const isolated = await coverIsolatedHistoricalWorkerStagingCopies(
             db,
             sim_job_id,
             sequence,
-          ).catch(() => null);
-          if (prepared) {
-            const covered = await coverPreparedHistoricalWorkerStagingCopies(
+            { signal: hooks.signal },
+          ).catch(() => 0);
+          if (isolated !== null) {
+            if (isolated > 0) return { covered: isolated };
+          } else {
+            const prepared = await prepareHistoricalWorkerStagingCopies(
               db,
-              prepared,
-            ).catch(() => 0);
-            if (covered > 0) return { covered };
+              sim_job_id,
+              sequence,
+              { signal: hooks.signal },
+            ).catch(() => null);
+            if (prepared) {
+              const covered = await coverPreparedHistoricalWorkerStagingCopies(
+                db,
+                prepared,
+              ).catch(() => 0);
+              if (covered > 0) return { covered };
+            }
           }
         } else {
           const covered = await db
@@ -382,6 +396,7 @@ export async function stageNextProgressiveWorkerEvidence(
           if (covered > 0) return { covered };
         }
       }
+      if (hooks.signal?.aborted) return undefined;
       return claimProgressiveWorkerEvidence(
         db,
         pending.sim_job_id,

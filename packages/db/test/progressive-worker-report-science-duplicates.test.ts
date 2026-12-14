@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { createRequire } from "node:module";
+import { Worker } from "node:worker_threads";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { createClient, type DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
@@ -22,6 +23,8 @@ import * as coldStaging from "../../../apps/sweeper/src/progressive-worker-cold-
 import {
   prepareHistoricalWorkerStagingCopies,
   coverPreparedHistoricalWorkerStagingCopies,
+  makeDefaultHistoricalStagingDatabase,
+  coverIsolatedHistoricalWorkerStagingCopies,
 } from "../../../apps/sweeper/src/progressive-worker-cold-staging-copies";
 import {
   verifyLegacyReportCustodyPage,
@@ -2314,4 +2317,370 @@ it("honors hub report references and does not prune an unrelated or replay-only 
       },
     });
   });
+}, 120000);
+
+// The registered science-duplicate-reclamation case owns this disposable clone.
+// Savepoint fixtures cannot prove independent-worker SQL, socket failures or a
+// real root COMMIT. Keep this final fixture committed until the case DB is
+// discarded by its owner; never enable it against the shared development DB.
+it("contains real ROOT cold lock/idle failures, joins workers and retries without false evidence", async () => {
+  const root = makeDefaultHistoricalStagingDatabase(1);
+  const observer = createClient({ max: 1 });
+  let volume: string | undefined;
+  try {
+    const [target] = await root.db.execute(
+      sql`SELECT current_database() AS name`,
+    );
+    if (
+      process.env.NODE_ENV !== "test" ||
+      process.env.PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB !== "1" ||
+      process.env.DEVCOORDINATOR_CHECK_NAME !==
+        "science-duplicate-reclamation" ||
+      !process.env.DEVCOORDINATOR_RUN_ID ||
+      !/^dc2_case_[0-9a-f]{32}$/.test(String(target.name)) ||
+      target.name !== root.sql.options.database ||
+      target.name !== observer.sql.options.database
+    )
+      throw new Error(
+        "ROOT cold staging requires its registered disposable case database",
+      );
+
+    // Reuse every real setup/archive step. Only the fixture's outer rollback
+    // wrapper is replaced; all product transactions use the real root pool.
+    const setup = new Proxy(root.db, {
+      get(db, key) {
+        if (key === "transaction")
+          return (run: (connection: DB) => Promise<unknown>) => run(root.db);
+        const value = Reflect.get(db, key);
+        return typeof value === "function" ? value.bind(db) : value;
+      },
+    });
+    await withArchiveFixture(
+      { ...root, db: setup },
+      "worker",
+      async (base) => {
+        const f = await prepare(base, false, { minimalReports: true });
+        volume = f.volume;
+        await prepareBackground(f);
+        await apply(f, await pageFor(f, [3473, f.sourceSequence]));
+        const before = await retainedArchiveState(f);
+        const limits = sql`SELECT current_setting('statement_timeout') AS statement,
+        current_setting('lock_timeout') AS lock,current_setting('idle_in_transaction_session_timeout') AS idle`;
+        const poolLimits = await root.db.execute(limits);
+        const attempts = await root.db
+          .execute(sql`SELECT id FROM result_attempts
+        WHERE sim_job_id=${f.executionId}::uuid ORDER BY id`);
+        // Supplied roots and nested callers retain their exact DB, even when
+        // the parent of the transaction was created by the production factory.
+        expect(
+          await coverIsolatedHistoricalWorkerStagingCopies(
+            observer.db,
+            f.executionId,
+            3473,
+          ),
+        ).toBeNull();
+        await root.db.transaction(async (tx) => {
+          expect(
+            await coverIsolatedHistoricalWorkerStagingCopies(
+              tx as unknown as DB,
+              f.executionId,
+              3473,
+            ),
+          ).toBeNull();
+        });
+
+        const probe = randomUUID(),
+          blocker = randomUUID();
+        const functionName = `cold_root_${randomUUID().replaceAll("-", "")}`;
+        const triggerName = `${functionName}_trigger`;
+        let release!: () => void, acquired!: () => void;
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const ready = new Promise<void>((resolve) => {
+          acquired = resolve;
+        });
+        const holding = observer.db.transaction(async (tx) => {
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${blocker},0))`,
+          );
+          acquired();
+          await released;
+        });
+        void holding.catch(() => {});
+        let pending: Promise<unknown> | undefined;
+        let triggerCreated = false;
+        try {
+          await Promise.race([
+            ready,
+            holding.then(() => {
+              throw new Error("Blocker ended before admission");
+            }),
+          ]);
+          // A real insert trigger waits after all guarded rechecks and the owner
+          // lock. A refused connection would not exercise rollback correctness.
+          await root.db.execute(
+            sql.raw(`CREATE FUNCTION public.${functionName}() RETURNS trigger LANGUAGE plpgsql AS $body$
+          BEGIN
+            IF NEW.sim_job_id='${f.executionId}'::uuid THEN
+              IF current_setting('lock_timeout')<>'250ms' OR current_setting('idle_in_transaction_session_timeout')<>'250ms'
+                OR (SELECT setting::int FROM pg_settings WHERE name='statement_timeout')>2000 THEN
+                RAISE EXCEPTION 'Missing bounded root cold commit guards';
+              END IF;
+              PERFORM pg_advisory_xact_lock(hashtextextended('${probe}',0));
+              PERFORM pg_advisory_xact_lock(hashtextextended('${blocker}',0));
+            END IF;
+            RETURN NEW;
+          END $body$`),
+          );
+          await root.db
+            .execute(sql`CREATE TRIGGER ${sql.identifier(triggerName)} BEFORE INSERT
+          ON public.progressive_worker_staging_copies FOR EACH ROW EXECUTE FUNCTION ${sql.identifier(functionName)}()`);
+          triggerCreated = true;
+          let overlap: Promise<number | null> | undefined;
+          pending = coverIsolatedHistoricalWorkerStagingCopies(
+            root.db,
+            f.executionId,
+            3473,
+            {
+              onPageRead: () => {
+                // The opposite lane cannot create a second optional worker/client.
+                overlap = coverIsolatedHistoricalWorkerStagingCopies(
+                  root.db,
+                  f.executionId,
+                  3473,
+                );
+              },
+            },
+          ).then(
+            () => null,
+            (error: unknown) => error,
+          );
+          expect(sqlState(await pending)).toBe("55P03");
+          expect(overlap).toBeDefined();
+          expect(await overlap).toBe(0);
+        } finally {
+          release();
+          await holding;
+          await pending;
+          if (triggerCreated)
+            await root.db.execute(
+              sql`DROP TRIGGER ${sql.identifier(triggerName)} ON public.progressive_worker_staging_copies`,
+            );
+          await root.db.execute(
+            sql`DROP FUNCTION IF EXISTS ${sql.identifier(functionName)}()`,
+          );
+        }
+        const [unlocked] = await root.db.execute(
+          sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${probe},0)) AS available`,
+        );
+        expect(unlocked.available).toBe(true);
+        await root.db.transaction(async (tx) => {
+          expect(
+            await tx.execute(
+              sql`SELECT id FROM sim_jobs WHERE id=${f.executionId}::uuid FOR UPDATE NOWAIT`,
+            ),
+          ).toHaveLength(1);
+        });
+        expect(await coveredRows(f)).toEqual([]);
+        expect(await retainedArchiveState(f)).toEqual(before);
+
+        // Pause the ACTUAL dedicated worker after its SET LOCAL limits query.
+        // PostgreSQL drops the idle transaction at 250ms; postgres-js then resumes
+        // on its stale socket in this heap only. No global process-error handler.
+        const source = new URL(
+          "../../../apps/sweeper/src/progressive-worker-cold-staging-copies.ts",
+          import.meta.url,
+        ).href;
+        const worker = new Worker(
+          `
+        const {parentPort,workerData}=require('node:worker_threads');
+        const {tsImport}=require(workerData.loader);
+        Promise.all([tsImport(workerData.source,workerData.source),
+          tsImport('drizzle-orm',workerData.source),tsImport('drizzle-orm/pg-core',workerData.source)])
+          .then(async ([m,{sql},{PgDialect}])=>{
+            let injected=false;
+            const wrap=db=>new Proxy(db,{get(target,key){
+              if(key==='transaction')return run=>target.transaction(tx=>run(wrap(tx)));
+              if(key==='execute')return async query=>{
+                const rows=await target.execute(query);
+                if(!injected && new PgDialect().sqlToQuery(query).sql.includes("set_config('idle_in_transaction_session_timeout'")){
+                  injected=true;
+                  const [row]=await target.execute(sql\`SELECT pg_backend_pid() AS pid,
+                    pg_advisory_xact_lock(hashtextextended(\${workerData.probe},0)),
+                    current_setting('idle_in_transaction_session_timeout') AS idle\`);
+                  parentPort.postMessage({kind:'parked',pid:row.pid,idle:row.idle});
+                  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1200);
+                }
+                return rows;
+              };
+              const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+            }});
+            return m.coverHistoricalWorkerStagingPageInWorker(workerData.job,3473,Date.now()+30000,wrap);
+          })
+          .then(()=>parentPort.postMessage({kind:'unexpected-success'}),()=>parentPort.postMessage({kind:'failed'}))
+          .finally(()=>parentPort.close());
+      `,
+          {
+            eval: true,
+            execArgv: [],
+            workerData: {
+              source,
+              loader: createRequire(import.meta.url).resolve("tsx/esm/api"),
+              job: f.executionId,
+              probe,
+            },
+          },
+        );
+        let failure: unknown;
+        worker.on("error", (error) => {
+          failure = error;
+        });
+        const exited = new Promise<number>((resolve) =>
+          worker.once("exit", resolve),
+        );
+        const messages: { kind: string; pid?: number; idle?: string }[] = [];
+        worker.on("message", (message) => messages.push(message));
+        let timedOut = false;
+        let forcedJoin: Promise<number> | undefined;
+        const workerDeadline = setTimeout(() => {
+          timedOut = true;
+          forcedJoin = worker.terminate();
+        }, 30_000);
+        try {
+          await expect
+            .poll(() => messages.find((m) => m.kind === "parked"), {
+              timeout: 15_000,
+              interval: 10,
+            })
+            .toMatchObject({ idle: "250ms" });
+          const pid = messages.find((m) => m.kind === "parked")!.pid!;
+          await expect
+            .poll(
+              async () => {
+                const rows = await root.db.execute(
+                  sql`SELECT pid FROM pg_stat_activity WHERE pid=${pid}`,
+                );
+                return rows.length;
+              },
+              { timeout: 3_000, interval: 10 },
+            )
+            .toBe(0);
+          const [releasedLock] = await root.db.execute(
+            sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${probe},0)) AS available`,
+          );
+          expect(releasedLock.available).toBe(true);
+          await exited;
+          expect(timedOut).toBe(false);
+          expect(
+            Boolean(failure) || messages.some((m) => m.kind === "failed"),
+          ).toBe(true);
+          expect(messages.some((m) => m.kind === "unexpected-success")).toBe(
+            false,
+          );
+        } finally {
+          clearTimeout(workerDeadline);
+          await (forcedJoin ?? worker.terminate());
+          await exited;
+        }
+        // The parent and its original pool are still usable after the real drop.
+        expect(await root.db.execute(limits)).toEqual(poolLimits);
+        expect(await coveredRows(f)).toEqual([]);
+        expect(await retainedArchiveState(f)).toEqual(before);
+        expect(
+          await root.db.execute(
+            sql`SELECT * FROM progressive_worker_staging_failures WHERE sim_job_id=${f.executionId}::uuid`,
+          ),
+        ).toEqual([]);
+
+        const stop = new AbortController();
+        const aborted = coverIsolatedHistoricalWorkerStagingCopies(
+          root.db,
+          f.executionId,
+          3473,
+          {
+            signal: stop.signal,
+          },
+        );
+        stop.abort();
+        await expect(aborted).rejects.toThrow("Historical preparation aborted");
+        expect(await coveredRows(f)).toEqual([]);
+
+        const legacy = vi.spyOn(
+          coldStaging,
+          "prepareHistoricalWorkerStagingCopies",
+        );
+        const claimed = vi.fn();
+        // Lose the real post-COMMIT response at the transport boundary. The
+        // worker exits without confirmation; ordinary claim rechecks committed
+        // coverage instead of creating a lease, science or a success receipt.
+        const emit = Worker.prototype.emit;
+        let lost = false;
+        const transport = vi
+          .spyOn(Worker.prototype, "emit")
+          .mockImplementation(function (this: Worker, event, ...args) {
+            if (
+              !lost &&
+              event === "message" &&
+              args[0]?.kind === "done" &&
+              typeof args[0].covered === "number"
+            ) {
+              lost = true;
+              return true;
+            }
+            return emit.call(this, event, ...args);
+          });
+        try {
+          expect(
+            await stageNextProgressiveWorkerEvidence(root.db, noEngine, {
+              afterEvidenceClaimed: claimed,
+            }),
+          ).toBe(false);
+          expect(lost).toBe(true);
+          expect((await coveredRows(f)).map((r) => r.sequence)).toEqual([3473]);
+          expect(claimed).not.toHaveBeenCalled();
+          expect(await retainedArchiveState(f)).toEqual(before);
+        } finally {
+          transport.mockRestore();
+        }
+        await root.db.execute(
+          sql`DELETE FROM progressive_worker_staging_copies WHERE sim_job_id=${f.executionId}::uuid`,
+        );
+        // Retry through the production selector/factory, with no RPC preparation
+        // or new evidence lease/attempt. Repeated selection cannot invent success.
+        expect(
+          await stageNextProgressiveWorkerEvidence(root.db, noEngine, {
+            afterEvidenceClaimed: claimed,
+          }),
+        ).toBe(true);
+        expect(legacy).not.toHaveBeenCalled();
+        expect(claimed).not.toHaveBeenCalled();
+        expect((await coveredRows(f)).map((r) => r.sequence)).toEqual([3473]);
+        expect(
+          await stageNextProgressiveWorkerEvidence(root.db, noEngine),
+        ).toBe(false);
+        expect(
+          await root.db.execute(
+            sql`SELECT id FROM result_attempts WHERE sim_job_id=${f.executionId}::uuid ORDER BY id`,
+          ),
+        ).toEqual(attempts);
+        expect(await retainedArchiveState(f)).toEqual(before);
+        await expect
+          .poll(
+            async () => {
+              const [state] = await root.db
+                .execute(sql`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname=current_database() AND application_name='progressive-cold-staging'`);
+              return state.n;
+            },
+            { timeout: 3_000, interval: 10 },
+          )
+          .toBe(0);
+      },
+      { reportCount: 1, normalized: true, angles: [0] },
+    );
+  } finally {
+    await Promise.all([root.sql.end(), observer.sql.end()]);
+    if (volume) await rm(volume, { recursive: true, force: true });
+  }
 }, 120000);

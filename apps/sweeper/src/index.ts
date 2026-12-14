@@ -19,6 +19,7 @@ import {
   runProgressiveReportService,
 } from "./progressive-report-service";
 import { runProgressiveEvidenceService } from "./progressive-evidence-service";
+import { makeDefaultHistoricalStagingDatabase } from "./progressive-worker-cold-staging-copies";
 import { runProgressiveArchiveService } from "./progressive-archive-service";
 import { runReportStorageProcess } from "./report-storage-process";
 import { runArchiveReclaimService } from "./archive-reclaim-service";
@@ -35,7 +36,7 @@ const { db, sql, engine } = makeContext();
 const critical = makeIsolatedDatabase(2);
 const hubProgress = makeIsolatedDatabase(4);
 const retention = makeIsolatedDatabase(1);
-const evidence = makeIsolatedDatabase(8);
+const evidence = makeDefaultHistoricalStagingDatabase(8);
 const reports = makeIsolatedDatabase(reportLaneCount);
 const archive = makeIsolatedDatabase(2);
 const reportStorage = makeReportStorageDatabase("report-storage");

@@ -115,7 +115,7 @@ export async function runProgressiveEvidenceService(
   const stage =
     options.stage ??
     ((preferActive: boolean) =>
-      stageNextProgressiveWorkerEvidence(db, engine, { preferActive }));
+      stageNextProgressiveWorkerEvidence(db, engine, { preferActive, signal }));
   const deliver =
     options.deliver ??
     ((preferActive: boolean) =>

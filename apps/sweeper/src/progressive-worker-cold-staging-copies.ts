@@ -3,7 +3,8 @@ import { CasingCache } from "drizzle-orm/casing";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import { createRequire } from "node:module";
 import { Worker, isMainThread, parentPort } from "node:worker_threads";
-import type { DB } from "@aerodb/db/client";
+import { createClient, type DB } from "@aerodb/db/client";
+import { databaseUrl } from "@aerodb/db/env";
 import {
   parseReportJson,
   reportJsonObject,
@@ -844,6 +845,193 @@ async function withHistoricalSql<T>(
 // this process. Busy, failed and oversized tasks preserve ordinary ingestion;
 // active/warm selection and explicit recovery never wait for this worker.
 let coldPreparationRunning = false;
+
+// Only this factory's root pool can opt in. In particular, a transaction,
+// proxy or explicitly supplied database must never be redirected to the env DB.
+const defaultHistoricalDatabases = new WeakMap<DB, string>();
+export function makeDefaultHistoricalStagingDatabase(max = 1) {
+  const client = createClient({ max });
+  defaultHistoricalDatabases.set(client.db, databaseUrl());
+  return client;
+}
+
+/** null means the caller owns its database path. Zero means this optional
+ * isolated attempt did not confirm coverage; ordinary claim must recheck it. */
+export async function coverIsolatedHistoricalWorkerStagingCopies(
+  db: DB,
+  job: string,
+  sequence: number,
+  options: { signal?: AbortSignal; onPageRead?: () => void } = {},
+): Promise<number | null> {
+  if (!defaultHistoricalDatabases.has(db) || db instanceof PgTransaction)
+    return null;
+  options.signal?.throwIfAborted();
+  if (
+    defaultHistoricalDatabases.get(db) !== databaseUrl() ||
+    coldPreparationRunning
+  )
+    return 0;
+  coldPreparationRunning = true;
+  const expires = Date.now() + PREPARATION_MS;
+  let worker: Worker | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    // Inherit the exact configured environment. No URL, password, SQL or DB
+    // handle crosses workerData/messages. This heap owns BOTH preparation SQL
+    // and the guarded commit, including postgres-js's asynchronous callbacks.
+    worker = new Worker(
+      `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { tsImport } = require(workerData.loader);
+      tsImport(workerData.source, workerData.source)
+        .then(m => m.coverHistoricalWorkerStagingPageInWorker(workerData.job, workerData.sequence, workerData.expires))
+        .then(covered => parentPort.postMessage({kind:'done',covered}),
+          error => {
+            let code;
+            for(let depth=0;error && depth<8;depth++,error=error.cause) {
+              if(typeof error.code==='string' && /^[0-9A-Z]{5}$/.test(error.code)) {code=error.code;break;}
+            }
+            parentPort.postMessage({kind:'failed',code});
+          })
+        .finally(() => parentPort.close());
+    `,
+      {
+        eval: true,
+        execArgv: [],
+        workerData: {
+          source: import.meta.url,
+          loader: createRequire(import.meta.url).resolve("tsx/esm/api"),
+          job,
+          sequence,
+          expires,
+        },
+        resourceLimits: {
+          maxOldGenerationSizeMb: 512,
+          maxYoungGenerationSizeMb: 16,
+          stackSizeMb: 4,
+        },
+      },
+    );
+    const running = worker;
+    return await new Promise<number>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: Error, covered = 0) => {
+        if (settled) return;
+        settled = true;
+        error ? reject(error) : resolve(covered);
+      };
+      onAbort = () => finish(new Error("Historical preparation aborted"));
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(
+        () => finish(new Error("Historical preparation deadline exceeded")),
+        Math.max(1, expires - Date.now()),
+      );
+      // Do not suppress uncaught process errors. An uncaught driver error is
+      // local to this worker and its error/exit is an ordinary optional miss.
+      running.once("error", () =>
+        finish(new Error("Historical staging worker failed")),
+      );
+      running.once("exit", () =>
+        finish(new Error("Historical staging worker exited before completion")),
+      );
+      running.on("message", (message) => {
+        if (settled) return;
+        if (Date.now() >= expires) {
+          finish(new Error("Historical preparation deadline exceeded"));
+          return;
+        }
+        if (message?.kind === "page-read") {
+          try {
+            options.onPageRead?.();
+          } catch {
+            finish(new Error("Historical staging observer failed"));
+          }
+        } else if (
+          message?.kind === "done" &&
+          Number.isSafeInteger(message.covered) &&
+          message.covered >= 0 &&
+          message.covered <= MAX_MEMBERS
+        ) {
+          finish(undefined, message.covered);
+        } else if (message?.kind === "failed") {
+          // Retain only a validated SQLSTATE, never driver messages/parameters.
+          const error = new Error(
+            "Historical staging worker did not confirm coverage",
+          );
+          if (
+            typeof message.code === "string" &&
+            /^[0-9A-Z]{5}$/.test(message.code)
+          )
+            Object.assign(error, { code: message.code });
+          finish(error);
+        } else {
+          finish(
+            new Error("Historical staging worker did not confirm coverage"),
+          );
+        }
+      });
+      if (options.signal?.aborted) onAbort();
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) options.signal?.removeEventListener("abort", onAbort);
+    try {
+      // Join on success, abort, timeout AND crash before releasing admission.
+      await worker?.terminate();
+    } finally {
+      coldPreparationRunning = false;
+    }
+  }
+}
+
+/** One heap and one connection for the complete optional operation. The
+ * adapter is an in-worker diagnostic seam; production never serializes one. */
+export async function coverHistoricalWorkerStagingPageInWorker(
+  job: string,
+  sequence: number,
+  expires: number,
+  adapt: (db: DB) => DB = (db) => db,
+): Promise<number> {
+  if (isMainThread || !parentPort)
+    throw new Error("Cold staging requires its isolated worker");
+  remaining(expires);
+  const client = createClient({
+    max: 1,
+    connection: {
+      application_name: "progressive-cold-staging",
+      statement_timeout: `${SQL_MS}ms`,
+      lock_timeout: `${LOCK_MS}ms`,
+      idle_in_transaction_session_timeout: `${IDLE_MS}ms`,
+    },
+  });
+  try {
+    const db = adapt(client.db);
+    // Never hold a transaction over archive I/O or CPU authentication. Each
+    // read has its own server-bounded transaction in this same isolated heap.
+    const reads = {
+      execute: (query: SQL) =>
+        withHistoricalSql(db, expires, (connection) =>
+          connection.execute(query),
+        ),
+    } as unknown as DB;
+    const page = await prepareHistoricalWorkerStagingPage(
+      reads,
+      job,
+      sequence,
+      expires,
+    );
+    if (!page) return 0;
+    const commitExpires = Math.min(expires, Date.now() + COMMIT_MS);
+    const signal = AbortSignal.timeout(remaining(commitExpires));
+    return await withHistoricalSql(db, commitExpires, (connection) =>
+      coverPreparedHistoricalWorkerStagingPage(connection, page, signal),
+    );
+  } finally {
+    // No pool or late driver callback may outlive the worker's result message.
+    await client.sql.end({ timeout: 0 });
+  }
+}
 
 export async function prepareHistoricalWorkerStagingCopies(
   db: DB,
