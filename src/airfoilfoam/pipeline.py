@@ -6947,9 +6947,12 @@ def _extend_transient_until_periods(
                 reason = (
                     f"URANS integration {URANS_BUDGET_STOP_MARKER}: "
                     f"retained {retained:.1f} of {target:g} periods (budget); "
-                    f"projected {projected_wall_s / 3600.0:.1f}h continuation exceeds "
-                    f"{URANS_REFINE_BUDGET_FRACTION:.0%} of the {timeout / 3600.0:.1f}h "
-                    f"solver timeout{period_note}; {result.quality.reason}"
+                    f"{total_wall / 3600.0:.2f}h elapsed plus "
+                    f"{projected_wall_s / 3600.0:.2f}h estimated for the next chunk. "
+                    f"The projected total of {(total_wall + projected_wall_s) / 3600.0:.2f}h "
+                    f"exceeds the {URANS_REFINE_BUDGET_FRACTION * timeout / 3600.0:.2f}h "
+                    f"continuation limit ({URANS_REFINE_BUDGET_FRACTION:.0%} of the "
+                    f"{timeout / 3600.0:.2f}h solver timeout){period_note}. {result.quality.reason}"
                 )
                 logger.warning(reason)
                 result.quality = _quality_with(

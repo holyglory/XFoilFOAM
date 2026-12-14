@@ -296,6 +296,9 @@ def engine_report() -> ET.Element:
         ("test_march_guard", "test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpoint", 16),
         *[("test_no_shedding_urans", name, count) for name, count, _ in OBSERVATION_CASES],
     ])
+    for timeout in (7200, 21600):
+        ET.SubElement(suite, "testcase", classname="tests.test_frame_track",
+                      name=f"test_continuation_budget_stop_grades_retained_periods_honestly[{timeout}]")
     ET.SubElement(suite, "testcase", classname="tests.test_no_shedding_urans", name=PRIVATE_REPLAY)
     return suite
 
@@ -331,6 +334,23 @@ def authority_report() -> ET.Element:
     return suite
 
 
+MEDIA_UPLOAD_CASES = [
+    ("upload-discovery-eligibility", "test/retention.test.ts", "media upload discovery > matches legacy eligibility for mixed identities and preserves every existing storage row"),
+    ("upload-discovery-ordering", "test/retention.test.ts", "media upload discovery > keeps stable oldest-first limits, duplicate-content identities and late old arrivals without skips"),
+    ("upload-discovery-conflict", "test/retention.test.ts", "media upload discovery > ignores an insert conflict without resetting the competing upload or skipping the next candidate"),
+    ("media-storage-generation", "test/media-object-store.test.ts", "result media object storage > uses create-only upload and verifies the pinned generation to EOF on retries"),
+    ("media-storage-corruption", "test/media-object-store.test.ts", "result media object storage > rejects a pre-existing object whose bytes do not match its content address"),
+    ("media-storage-path", "test/media-object-store.test.ts", "result media object storage > never resolves a local reclaim key outside managed media roots"),
+]
+
+
+def media_upload_report() -> ET.Element:
+    suite = ET.Element("testsuite", name="Vitest media upload discovery fixture")
+    for _, module, name in MEDIA_UPLOAD_CASES:
+        ET.SubElement(suite, "testcase", classname=module, name=name)
+    return suite
+
+
 def unexecute(suite, name, missing_kind):
     case = next(case for case in suite if case.get("name").split("[", 1)[0] == name)
     if missing_kind == "absent":
@@ -339,7 +359,7 @@ def unexecute(suite, name, missing_kind):
         ET.SubElement(case, missing_kind)
 
 
-@pytest.mark.parametrize("profile,report", [("engine", engine_report), ("recovery-operations", recovery_operations_report), ("authority", authority_report)])
+@pytest.mark.parametrize("profile,report", [("engine", engine_report), ("recovery-operations", recovery_operations_report), ("authority", authority_report), ("media-uploads", media_upload_report)])
 def test_r5_reports_include_all_existing_and_new_required_passes(tmp_path, profile, report):
     result, coverage = verify(tmp_path, report(), profile)
     assert result.returncode == 0, result.stderr
@@ -363,6 +383,26 @@ def test_r5_gate_requires_each_worker_admission_guard(tmp_path, missing_kind, na
     unexecute(suite, name, missing_kind)
     result, coverage = verify(tmp_path, suite, "authority")
     assert result.returncode == 1
+    assert int(coverage.get("failures")) == 1
+
+
+@pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error", "wrong-file", "name-prefix", "name-suffix", "duplicate"])
+@pytest.mark.parametrize("guard,module,name", MEDIA_UPLOAD_CASES)
+def test_media_upload_gate_requires_each_exact_executed_pass(tmp_path, missing_kind, guard, module, name):
+    suite = media_upload_report()
+    case = next(case for case in suite if case.get("name") == name)
+    if missing_kind == "wrong-file":
+        case.set("classname", "test/unrelated.test.ts")
+    elif missing_kind in ("name-prefix", "name-suffix"):
+        case.set("name", "unrelated " + name if missing_kind == "name-prefix" else name + " unrelated")
+    elif missing_kind == "duplicate":
+        suite.remove(case)
+        suite.append(deepcopy(suite[0]))
+    else:
+        unexecute(suite, name, missing_kind)
+    result, coverage = verify(tmp_path, suite, "media-uploads")
+    assert result.returncode == 1
+    assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
     assert int(coverage.get("failures")) == 1
 
 
@@ -432,7 +472,8 @@ def test_engine_profile_discovers_private_evidence_without_losing_portable_tests
     expected = "" if supply == "absent" else str(explicit if supply.startswith("explicit") else default)
     assert selected == expected
     assert tests == ["tests/test_continuation.py", "tests/test_compressible_case.py", "tests/test_compressible_execution.py",
-                     "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py"]
+                     "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py",
+                     "tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly"]
 
 
 def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite(tmp_path):
@@ -455,3 +496,8 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     _, *authority = profile_setup(tmp_path, "authority", dict(os.environ))
     assert authority == ["@aerodb/sweeper", "test/progressive-cfd-jobs.test.ts", "test/progressive-remote-admission.test.ts",
                          "test/admission-predicate-transitions.test.ts", "test/closed-progressive-retention.test.ts", "test/progressive-parallel-admission.test.ts"]
+    uploads = [case for case in checks["backend-integration"]["cases"] if case["id"] == "media-uploads"]
+    assert uploads == [{"id": "media-uploads", "args": ["media-uploads"], "postgres": "default"}]
+    _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
+    assert selected == ["@aerodb/sweeper", "test/retention.test.ts", "test/media-object-store.test.ts",
+                        "-t", "media upload discovery|result media object storage"]

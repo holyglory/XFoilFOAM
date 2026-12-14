@@ -10,6 +10,7 @@ No OpenFOAM needed.
 """
 import json
 import math
+import re
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -2772,22 +2773,35 @@ def test_continuation_extends_until_min_whole_periods_retained(tmp_path, monkeyp
     assert result.wall_seconds == pytest.approx(2.0)
 
 
-def test_continuation_budget_stop_grades_retained_periods_honestly(tmp_path, monkeypatch):
-    # Base pass: 1.0 simulated s burned 3000 wall s. Default target 7 periods
-    # needs a ~4.83s chunk -> projected ~14500 wall s >> 0.8 * 7200 budget:
-    # the guard must stop WITHOUT launching the chunk and grade honestly.
+@pytest.mark.parametrize("timeout", [7200, 21600])
+def test_continuation_budget_stop_grades_retained_periods_honestly(tmp_path, monkeypatch, timeout):
+    # 3000s elapsed + a 16000s continuation (including 0.6 safety cycles).
+    # At 6h the new chunk alone fits the 80% threshold. Only the sum exceeds it.
     period = 0.5
     calls = _install_continuation_fakes(
         monkeypatch, period=period, spans=[1.0, 99.0], wall_seconds=3000.0, quality_ok_at_end=False
     )
 
-    result = _run_transient_for_test(tmp_path / "case", SolverParams(), timeout=7200)
+    result = _run_transient_for_test(tmp_path / "case", SolverParams(), timeout=timeout)
 
     assert len(calls) == 1  # no chunk launched
     assert result is not None
     assert not result.quality.ok
     assert not result.quality.can_refine  # a refined pass would blow the same budget
     assert "retained 1.2 of 7 periods (budget)" in result.quality.reason
+    costs = re.search(
+        r"([\d.]+)h elapsed plus ([\d.]+)h estimated for the next chunk\. "
+        r"The projected total of ([\d.]+)h exceeds the ([\d.]+)h continuation limit",
+        result.quality.reason,
+    )
+    assert costs is not None, result.quality.reason
+    elapsed, additional, total, limit = map(float, costs.groups())
+    assert elapsed == pytest.approx(3000 / 3600, abs=0.005)
+    assert additional == pytest.approx(16000 / 3600, rel=0.02)
+    assert total == pytest.approx(elapsed + additional, abs=0.015)
+    assert limit == pytest.approx(0.8 * timeout / 3600)
+    assert total > limit
+    assert (additional < limit) == (timeout == 21600)
     # Cross-runtime recall pin: the budget-stop grade carries the continuable
     # marker the node predicate matches by substring (urans-quality.ts).
     assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
