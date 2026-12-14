@@ -113,7 +113,11 @@ it('authenticates ordinary restore through the real registered API and PG custod
         VALUES(${f.executionId}::uuid,${f.promiseId}::uuid,${String(envelope.solverId)}::uuid,1,${String(envelope.contentSignature)},${JSON.stringify(envelope)}::jsonb)`);
       await db.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
         SELECT sim_job_id,sequence,content_signature,report FROM progressive_worker_reports WHERE sim_job_id=${f.executionId}::uuid`);
-      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=clock_timestamp() WHERE sim_job_id=${f.executionId}::uuid`);
+      // withArchiveFixture has already acknowledged the settled reports.
+      // Changing those timestamps would violate the same guard used in production.
+      const [ack] = await db.execute(sql`SELECT count(*)::int AS total, count(acknowledged_at)::int AS acknowledged
+        FROM progressive_worker_reports WHERE sim_job_id=${f.executionId}::uuid`);
+      expect(ack).toMatchObject({total:f.reports.length,acknowledged:f.reports.length});
       const pin = {uploadId:upload,sourceSolverId:String(envelope.solverId),sourceJobId:f.executionId,sourceResultAttemptId:String(a.id),
         engineCaseSlug:String(a.engine_case_slug),evidenceBase:'a0/evidence',...remote,memberSetSha256:'4'.repeat(64),
         sourceResultId:String(a.result_id),sourceInstanceId:String(settings.instance_id),

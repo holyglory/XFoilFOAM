@@ -163,13 +163,14 @@ def test_ordinary_restore_rejects_corrupted_or_incomplete_archive_without_public
     unchanged(f)
 
 
-@pytest.mark.parametrize('fault',['sidecar','status','competing-archive','directory'])
+@pytest.mark.parametrize('fault',['sidecar','sidecar-intent','sidecar-completion','status','competing-archive','directory'])
 def test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_source(tmp_path,naca0012_selig_text,fault):
     f = fixture(tmp_path,naca0012_selig_text)
     def exchange(op,value):
         if op == 'guard':
-            if fault == 'sidecar':
-                (f.folder / OPERATOR['SIDECARS'][0]).write_text('{}')
+            if fault in ('sidecar', 'sidecar-intent', 'sidecar-completion'):
+                index = ('sidecar', 'sidecar-intent', 'sidecar-completion').index(fault)
+                (f.folder / OPERATOR['SIDECARS'][index]).write_text('{}')
             elif fault == 'status':
                 (f.root / 'status.json').write_text(json.dumps({'job_id':f.root.name,'state':'running'}))
             elif fault == 'competing-archive':
@@ -188,6 +189,120 @@ def test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_s
         assert f.archive.read_bytes() == b'preserve this competing original'
     else:
         assert not f.archive.exists()
+
+
+def reject_malformed_sidecar(f, sidecar, raw, when, message='Invalid ordinary sidecar'):
+    """Use the real recovery/reader path and observe refusal before publication."""
+    path = f.folder / OPERATOR['SIDECARS'][sidecar]
+    if when == 'initial':
+        path.write_bytes(raw)
+
+    def exchange(op, value):
+        if op == 'guard' and when == 'late':
+            path.write_bytes(raw)
+        return f.exchange(op, value)
+
+    with pytest.raises(ValueError, match=message):
+        invoke(f, exchange=exchange)
+    assert f.calls == ([] if when == 'initial' else ['download', 'guard'])
+    assert not f.archive.exists()
+    assert path.read_bytes() == raw
+    assert all(p.read_bytes() == original for p, original in f.protected.items() if p != path)
+
+
+@pytest.mark.parametrize('when', ['initial', 'late'])
+@pytest.mark.parametrize('sidecar', [0, 1, 2], ids=['binding', 'intent', 'completion'])
+@pytest.mark.parametrize('raw', [
+    pytest.param(b'{}', id='missing-fields'),
+    pytest.param(b'[]', id='array'),
+    pytest.param(b'[{}]', id='array-of-objects'),
+    pytest.param(b'null', id='null'),
+    pytest.param(b'false', id='boolean'),
+    pytest.param(b'1', id='number'),
+    pytest.param(b'"metadata"', id='string'),
+    pytest.param(b'{', id='invalid-json'),
+    pytest.param(b'{"state":NaN}', id='nonfinite-json'),
+    pytest.param(b'{"state":1e999}', id='overflowed-json-number'),
+    pytest.param(bytes([255]), id='invalid-encoding'),
+])
+def test_ordinary_restore_rejects_malformed_sidecars(tmp_path, naca0012_selig_text, when, sidecar, raw):
+    f = fixture(tmp_path, naca0012_selig_text)
+    reject_malformed_sidecar(f, sidecar, raw, when,
+        message='Invalid ordinary sidecar ' + OPERATOR['SIDECARS'][sidecar].replace('.', r'\.'))
+
+
+# Every authorization is independently untrusted, even when the binding row
+# remains valid. Receipt children use the authenticated receipt's exact shape.
+_SIDECAR_FIELD_FAULTS = [
+    pytest.param(index, path, value, id=f'{label}-{name}')
+    for index, label in enumerate(('binding', 'intent', 'completion'))
+    for name, path, value in (
+        ('missing-auth', ('authorization',), 'DELETE'),
+        ('null-auth', ('authorization',), None),
+        ('array-auth', ('authorization',), []),
+        ('empty-auth', ('authorization',), {}),
+        ('missing-job', ('authorization', 'jobId'), 'DELETE'),
+        ('array-job', ('authorization', 'jobId'), []),
+        ('object-case', ('authorization', 'caseSlug'), {}),
+        ('empty-base', ('authorization', 'evidenceBase'), ''),
+        ('missing-receipt', ('authorization', 'receipt'), 'DELETE'),
+        ('array-receipt', ('authorization', 'receipt'), []),
+        ('empty-receipt', ('authorization', 'receipt'), {}),
+        ('array-receipt-source', ('authorization', 'receipt', 'source'), []),
+        ('missing-receipt-source-job', ('authorization', 'receipt', 'source', 'engineJobId'), 'DELETE'),
+        ('object-receipt-source-job', ('authorization', 'receipt', 'source', 'engineJobId'), {}),
+        ('null-receipt-remote', ('authorization', 'receipt', 'remote'), None),
+        ('array-receipt-remote', ('authorization', 'receipt', 'remote'), []),
+        ('missing-receipt-size', ('authorization', 'receipt', 'remote', 'storedByteSize'), 'DELETE'),
+        ('boolean-receipt-size', ('authorization', 'receipt', 'remote', 'storedByteSize'), True),
+        ('string-receipt-size', ('authorization', 'receipt', 'remote', 'storedByteSize'), '1'),
+        ('array-receipt-canonical', ('authorization', 'receipt', 'canonical'), []),
+        ('missing-receipt-attempt', ('authorization', 'receipt', 'canonical', 'resultAttemptId'), 'DELETE'),
+    )
+] + [
+    pytest.param(index, path, value, id=name)
+    for name, index, path, value in (
+        ('missing-binding-state', 0, ('state',), 'DELETE'),
+        ('array-binding-state', 0, ('state',), []),
+        ('missing-intent-paths', 1, ('paths',), 'DELETE'),
+        ('object-intent-paths', 1, ('paths',), {}),
+        ('string-intent-paths', 1, ('paths',), 'engine_evidence.tar.zst'),
+        ('array-intent-path', 1, ('paths',), [[]]),
+        ('null-intent-path', 1, ('paths',), [None]),
+        ('missing-intent-path-name', 1, ('paths',), [{}]),
+        ('array-intent-path-name', 1, ('paths',), [{'name': []}]),
+        ('missing-intent-count', 1, ('plannedPathCount',), 'DELETE'),
+        ('boolean-intent-count', 1, ('plannedPathCount',), True),
+        ('array-intent-count', 1, ('plannedPathCount',), []),
+        ('missing-completion-state', 2, ('state',), 'DELETE'),
+        ('object-completion-state', 2, ('state',), {}),
+        ('missing-deleted-paths', 2, ('deletedPaths',), 'DELETE'),
+        ('string-deleted-paths', 2, ('deletedPaths',), 'engine_evidence.tar.zst'),
+        ('object-deleted-paths', 2, ('deletedPaths',), {'engine_evidence.tar.zst': True}),
+        ('array-deleted-path', 2, ('deletedPaths',), ['engine_evidence.tar.zst', []]),
+        ('object-deleted-path', 2, ('deletedPaths',), ['engine_evidence.tar.zst', {}]),
+        ('missing-intent-digest', 2, ('intentSha256',), 'DELETE'),
+        ('array-intent-digest', 2, ('intentSha256',), []),
+        ('invalid-intent-digest', 2, ('intentSha256',), 'not-a-digest'),
+    )
+]
+
+
+@pytest.mark.parametrize('when', ['initial', 'late'])
+@pytest.mark.parametrize('sidecar,path,value', _SIDECAR_FIELD_FAULTS)
+def test_ordinary_restore_rejects_malformed_sidecar_fields(
+    tmp_path, naca0012_selig_text, when, sidecar, path, value,
+):
+    f = fixture(tmp_path, naca0012_selig_text)
+    doc = json.loads((f.folder / OPERATOR['SIDECARS'][sidecar]).read_bytes())
+    parent = doc
+    for part in path[:-1]:
+        parent = parent[part]
+    if value == 'DELETE':
+        del parent[path[-1]]
+    else:
+        parent[path[-1]] = deepcopy(value)
+    reject_malformed_sidecar(f, sidecar, encode(doc), when)
 
 
 def test_local_proof_refuses_missing_archive_without_implicit_download(tmp_path,naca0012_selig_text):
