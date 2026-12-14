@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
-import { createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
+import { canonicalAnalysisJson, createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
   syncApiPermissions } from '@aerodb/db';
 import { withArchiveFixture } from './progressive-report-archive-fixture';
 import { register } from 'tsx/cjs/api';
@@ -10,7 +10,7 @@ import { register } from 'tsx/cjs/api';
 const requireApi = createRequire(new URL('../../api/package.json', import.meta.url));
 const Fastify: () => Awaited<ReturnType<typeof import('../../api/src/server').buildServer>> = requireApi('fastify');
 const unregister = register();
-const { ordinaryAuthority, withOrdinarySource } = await import('../../../scripts/deploy/hz-ordinary-original-authority.mjs');
+const { ordinaryAuthority, ordinarySetupMapping, withOrdinarySource } = await import('../../../scripts/deploy/hz-ordinary-original-authority.mjs');
 
 // Keep the real API routes/authentication and all real PG queries on the fixture's
 // rollback connection. Only the object-store engine is a controlled HTTP peer.
@@ -134,6 +134,48 @@ it('authenticates ordinary restore through the real registered API and PG custod
       expect(response.headers.get('x-gcs-generation')).toBe(generation);
       const known = await ordinaryAuthority(db,request);
       expect(known.facts.signedReceipt).toEqual(signed);
+      const [local] = await db.execute(sql`SELECT revision.id AS simulation_preset_revision_id,
+        revision.preset_id AS setup_preset_id,revision.signature_hash AS setup_signature,revision.snapshot AS setup_snapshot
+        FROM simulation_preset_revisions revision JOIN sim_jobs job ON job.simulation_preset_revision_id=revision.id
+        WHERE job.id=${f.executionId}::uuid`);
+      const snapshot = local.setup_snapshot as Record<string,any>;
+      const canonical = {id:String(local.simulation_preset_revision_id),signatureHash:String(local.setup_signature),snapshot};
+      expect(known.facts.canonicalSetup).toEqual({revisionId:canonical.id,signatureHash:canonical.signatureHash,
+        snapshotSha256:createHash('sha256').update(canonicalAnalysisJson(snapshot)).digest('hex')});
+      // Mirroring keeps the upstream signature while replacing local catalogue
+      // identities. Every other snapshot value, including output, remains exact.
+      const peerPreset = randomUUID();
+      const peer = {simulation_preset_revision_id:randomUUID(),setup_preset_id:peerPreset,setup_signature:canonical.signatureHash,
+        setup_snapshot:{...snapshot,preset:{...snapshot.preset,id:peerPreset,slug:'isolated-peer-preset',enabled:false,
+          legacyBoundaryConditionId:randomUUID()},flowState:{...snapshot.flowState,mediumId:randomUUID()}}};
+      const mapping = ordinarySetupMapping(peer,canonical,known.facts.canonicalSetup);
+      expect(peer.simulation_preset_revision_id).not.toBe(canonical.id);
+      expect(mapping.canonicalSetup).toEqual(known.facts.canonicalSetup);
+      expect(mapping.setupSnapshotSha256).not.toBe(mapping.canonicalSetup.snapshotSha256);
+      // Older catalogue snapshots can omit optional identity keys. Preserve
+      // absence exactly instead of hashing newly introduced undefined values.
+      const historical = structuredClone(canonical);
+      delete historical.snapshot.preset.legacyBoundaryConditionId;
+      delete historical.snapshot.preset.enabled;
+      delete historical.snapshot.flowState.mediumId;
+      expect(ordinarySetupMapping(peer,historical).canonicalSetup.snapshotSha256)
+        .toBe(createHash('sha256').update(canonicalAnalysisJson(historical.snapshot)).digest('hex'));
+      for (const [section,key,value] of [
+        ['solver','transientMaxCourant',Number(snapshot.solver.transientMaxCourant ?? 0)+0.1],
+        ['mesh','nSurface',Number(snapshot.mesh.nSurface)+1],['output','writeImages',!snapshot.output.writeImages],
+        ['flowState','speedMps',Number(snapshot.flowState.speedMps)+1],
+        ['referenceGeometry','referenceLengthM',Number(snapshot.referenceGeometry.referenceLengthM)+1],
+      ] as const) {
+        const changed = structuredClone(peer);
+        (changed.setup_snapshot as Record<string,any>)[section][key] = value;
+        expect(()=>ordinarySetupMapping(changed,canonical,known.facts.canonicalSetup)).toThrow('setup values changed');
+      }
+      expect(()=>ordinarySetupMapping({...peer,setup_signature:'foreign-signature'},canonical)).toThrow('setup mapping');
+      expect(()=>ordinarySetupMapping({...peer,setup_preset_id:randomUUID()},canonical)).toThrow('setup mapping');
+      await expect(ordinaryAuthority(db,{...request,canonicalSetup:{...known.facts.canonicalSetup,revisionId:randomUUID()}}))
+        .rejects.toThrow('canonical setup changed');
+      await expect(ordinaryAuthority(db,{...request,kind:'legacy-checkpoint-live-request-v1'}))
+        .rejects.toThrow('canonical setup challenge');
       for (const changed of [{sourceJobId:randomUUID()},{engineCaseSlug:'different-original'},
         {generation:'1793123873666598'},{canonicalResultAttemptId:randomUUID()}])
         await expect(ordinaryAuthority(db,{...request,ordinaryArchive:{...pin,...changed}})).rejects.toThrow();
@@ -162,5 +204,5 @@ it('authenticates ordinary restore through the real registered API and PG custod
       env.engineUrl=prior.engineUrl; env.engineControlPlaneToken=prior.engineControlPlaneToken;
       await app.close(); await engine.close();
     }
-  },{normalized:false,reportCount:3});
+  },{normalized:false,reportCount:3,serviceAcceptance:"ordinary"});
 },120_000);

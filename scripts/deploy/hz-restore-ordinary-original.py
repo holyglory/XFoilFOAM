@@ -247,6 +247,16 @@ def recover(volume, request, facts, mode, exchange, deployment):
             and facts['solverId'] == p['sourceSolverId'] and facts['resultAttemptId'] == p['sourceResultAttemptId']
             and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', p['engineCaseSlug'])
             and re.fullmatch(r'a[0-9]+/evidence', p['evidenceBase']), 'Invalid ordinary native source')
+    canonical_setup = facts.get('canonicalSetup')
+    require(isinstance(canonical_setup, dict) and isinstance(canonical_setup.get('revisionId'), str)
+            and UUID.fullmatch(canonical_setup['revisionId'])
+            and isinstance(canonical_setup.get('signatureHash'), str) and canonical_setup['signatureHash']
+            and isinstance(canonical_setup.get('snapshotSha256'), str) and SHA.fullmatch(canonical_setup['snapshotSha256'])
+            and isinstance(facts.get('setupRevisionId'), str) and UUID.fullmatch(facts['setupRevisionId'])
+            and isinstance(facts.get('setupSnapshotSha256'), str) and SHA.fullmatch(facts['setupSnapshotSha256'])
+            and (request.get('kind') != 'legacy-checkpoint-live-request-v1' or 'canonicalSetup' in request)
+            and ('canonicalSetup' not in request or request['canonicalSetup'] == canonical_setup),
+            'Ordinary peer-local setup proof differs from its challenge')
     root = volume / 'jobs' / p['sourceJobId']
     folder = root / 'cases' / p['engineCaseSlug'] / p['evidenceBase']
     require(folder.resolve(strict=True) == folder and folder.is_dir(), 'Original evidence directory moved')
@@ -318,7 +328,8 @@ def recover(volume, request, facts, mode, exchange, deployment):
                     'resultAttemptId':facts['resultAttemptId'],
                     'canonicalResultAttemptId':facts['signedReceipt']['receipt']['canonical']['resultAttemptId'],
                     'sourceInstanceId':facts['sourceInstanceId'],
-                    'setupRevisionId':facts['setupRevisionId'], 'assignmentSignature':facts['assignmentSignature'],
+                    'setupRevisionId':facts['setupRevisionId'], 'canonicalSetup':canonical_setup,
+                    'setupSnapshotSha256':facts['setupSnapshotSha256'], 'assignmentSignature':facts['assignmentSignature'],
                     'caseSlug':p['engineCaseSlug'], 'evidenceBase':p['evidenceBase'], 'transientSubdir':transient,
                     'restoredArchivePath':str(target), 'manifestPostPath':json.loads(raws['evidence_manifest.json'])['postPath']},
                 'verification':verification, 'owner':{name:{'device':int(pair[0]),'inode':int(pair[1])} for name,pair in owner.items()}}

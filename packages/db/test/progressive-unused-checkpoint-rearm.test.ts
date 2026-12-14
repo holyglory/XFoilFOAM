@@ -36,6 +36,7 @@ const tables = [
   "progressive_publication_recovery_claims", "campaign_local_step_policies", "progressive_cfd_local_step_claims",
   "progressive_scope_requests", "progressive_cfd_claim_turns", "polar_analysis_targets",
   "sync_brokered_evidence_uploads", "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs", "force_history",
+  "simulation_preset_revisions",
 ] as const;
 const id = Object.fromEntries(["campaign", "plan", "epoch", "generation", "work", "unit", "revision",
   "executionRevision", "airfoil", "older", "source", "failed", "sourceJob", "failedJob", "raw", "solver", "otherSolver", "promise"]

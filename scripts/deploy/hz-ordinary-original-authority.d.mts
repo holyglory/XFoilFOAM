@@ -20,7 +20,9 @@ type Archive = Omit<ProgressiveEvidenceCustodyReceipt["remote"], "zstdLevel"> & 
   evidenceBase: string;
   memberSetSha256: string;
 };
-type Selection = { version: 1; nonce: string; ordinaryArchive: Archive };
+type CanonicalSetup = { revisionId: string; signatureHash: string; snapshotSha256: string };
+type Selection = { version: 1; nonce: string; ordinaryArchive: Archive;
+  kind?: "legacy-checkpoint-live-request-v1"; canonicalSetup?: CanonicalSetup };
 type Facts = {
   solverId: string;
   sourceInstanceId: string;
@@ -30,6 +32,8 @@ type Facts = {
   evidenceBase: string;
   aoaDeg: number;
   setupRevisionId: string;
+  canonicalSetup: CanonicalSetup;
+  setupSnapshotSha256: string;
   assignmentSignature: string;
   request: Owner["envelope"]["request"];
   requestSha256: string;
@@ -40,6 +44,11 @@ type Facts = {
 };
 
 export function validateSelection(request: Selection): Archive;
+export function ordinarySetupMapping(local: {
+  simulation_preset_revision_id: string; setup_preset_id: string; setup_signature: string;
+  setup_snapshot: Record<string, any>;
+}, canonical: { id: string; signatureHash: string; snapshot: Record<string, any> },
+  expected?: CanonicalSetup): { canonicalSetup: CanonicalSetup; setupSnapshotSha256: string };
 export function ordinaryAuthority(db: DB, request: Selection, signal?: AbortSignal): Promise<{ facts: Facts; owner: Owner }>;
 export function withOrdinarySource<T>(
   db: DB,

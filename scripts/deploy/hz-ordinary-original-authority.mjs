@@ -28,6 +28,37 @@ export function validateSelection(request) {
   return p;
 }
 
+// The mirror retains the upstream signature and all setup values. Only the
+// catalogue identities rewritten by ensureRemoteRevision may differ locally.
+// This helper is called only with the fresh authenticated assignment below.
+export function ordinarySetupMapping(local, canonical, expected) {
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  must(UUID.test(local.simulation_preset_revision_id) && UUID.test(local.setup_preset_id) &&
+    canonical && UUID.test(canonical.id) && typeof canonical.signatureHash === 'string' && canonical.signatureHash.length > 0 &&
+    local.setup_signature === canonical.signatureHash && object(local.setup_snapshot) && object(canonical.snapshot) &&
+    object(local.setup_snapshot.preset) && object(canonical.snapshot.preset) &&
+    object(local.setup_snapshot.flowState) && object(canonical.snapshot.flowState) &&
+    local.setup_snapshot.preset.id === local.setup_preset_id,
+    'Ordinary source has no exact peer-local setup mapping');
+  const snapshot = local.setup_snapshot;
+  const identities = (values, upstream, keys) => {
+    const restored = {...values};
+    for (const key of keys) {
+      if (Object.hasOwn(upstream,key)) restored[key] = upstream[key];
+      else delete restored[key];
+    }
+    return restored;
+  };
+  const projected = {...snapshot,
+    preset:identities(snapshot.preset,canonical.snapshot.preset,['id','slug','legacyBoundaryConditionId','enabled']),
+    flowState:identities(snapshot.flowState,canonical.snapshot.flowState,['mediumId'])};
+  must(equal(projected, canonical.snapshot), 'Ordinary peer-local setup values changed');
+  const canonicalSetup = {revisionId:canonical.id, signatureHash:canonical.signatureHash,
+    snapshotSha256:analysisContentHash(canonical.snapshot)};
+  must(expected === undefined || equal(expected, canonicalSetup), 'Ordinary canonical setup changed');
+  return {canonicalSetup, setupSnapshotSha256:analysisContentHash(snapshot)};
+}
+
 async function jsonResponse(response) {
   must(response.status === 200 && response.body && !response.headers.get('content-encoding') &&
     response.headers.get('content-type')?.split(';')[0] === 'application/json', 'Registered assignment unavailable');
@@ -53,7 +84,8 @@ export async function ordinaryAuthority(db, request, signal = AbortSignal.timeou
     report.content_signature AS report_signature,report.assignment_signature,
     last.sequence AS stopped_sequence,last.content_signature AS stopped_signature,last.stopped_engine_job_id,
     last.acknowledged_at AS stopped_ack,last.assignment_signature AS stopped_assignment,
-    j.request_payload
+    j.request_payload,revision.preset_id AS setup_preset_id,
+    revision.signature_hash AS setup_signature,revision.snapshot AS setup_snapshot
     FROM progressive_worker_archive_receipts ar
     JOIN progressive_worker_hub_receipts h USING(sim_job_id,point_content_signature)
     JOIN progressive_worker_archive_reclaims reclaimed USING(sim_job_id,point_content_signature)
@@ -63,6 +95,11 @@ export async function ordinaryAuthority(db, request, signal = AbortSignal.timeou
     JOIN result_attempts a ON a.id=h.result_attempt_id AND a.sim_job_id=j.id AND a.engine_job_id=j.id::text
       AND a.id=${p.sourceResultAttemptId}::uuid AND a.engine_case_slug=${p.engineCaseSlug}
       AND a.simulation_preset_revision_id=j.simulation_preset_revision_id
+    JOIN simulation_preset_revisions revision ON revision.id=a.simulation_preset_revision_id
+    JOIN sync_sweep_promises mirrored ON mirrored.id=${owner.envelope.promiseId}::uuid
+      AND mirrored.id::text=j.request_payload->>'syncPromiseId'
+      AND mirrored.registered_solver_id=${p.sourceSolverId}::uuid
+      AND mirrored.simulation_preset_revision_id=revision.id
     JOIN progressive_worker_reports report ON report.sim_job_id=j.id
       AND report.sequence=(ar.receipt#>>'{receipt,source,progressiveEvidence,sequence}')::bigint
       AND report.acknowledged_at IS NOT NULL
@@ -77,7 +114,7 @@ export async function ordinaryAuthority(db, request, signal = AbortSignal.timeou
       AND NOT EXISTS(SELECT FROM sim_jobs child WHERE child.id<>j.id AND child.status IN ('pending','submitted','running','ingesting')
         AND (child.parent_job_id=j.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.id::text
           OR child.request_payload#>>'{remoteProgressiveExecution,request,continue_from,engine_job_id}'=j.id::text))
-    LIMIT 2`);
+    LIMIT 2 FOR SHARE OF revision`);
   must(rows.length === 1, 'No unique stopped ordinary source without competing work');
   const r = rows[0], signed = r.receipt;
   must(typeof r.simulation_preset_revision_id === 'string' && UUID.test(r.simulation_preset_revision_id),
@@ -108,9 +145,14 @@ export async function ordinaryAuthority(db, request, signal = AbortSignal.timeou
     observed.continuation?.kind === 'stop' && a.promise?.id === s.promiseId &&
     ['fulfilled','cancelled','expired'].includes(a.promise.status) && ['done','failed','cancelled'].includes(a.job?.status) &&
     ['completed','failed','cancelled'].includes(a.job?.engineState), 'Registered source has active or changed ownership');
+  // The upstream ID is authoritative only through this authenticated assignment;
+  // it is never supplied by a saved proof or inferred from the worker UUID.
+  const setup = ordinarySetupMapping(r, a.promise.setupRevision, request.canonicalSetup);
+  must(request.kind !== 'legacy-checkpoint-live-request-v1' || request.canonicalSetup,
+    'Live checkpoint proof requires its canonical setup challenge');
   const facts = {solverId:s.solverId,sourceInstanceId:owner.workerInstance,sourceJobId:job,resultAttemptId:r.id,
     caseSlug:p.engineCaseSlug,evidenceBase:p.evidenceBase,aoaDeg:s.aoaDeg,
-    setupRevisionId:r.simulation_preset_revision_id,assignmentSignature:owner.envelope.contentSignature,
+    setupRevisionId:r.simulation_preset_revision_id,...setup,assignmentSignature:owner.envelope.contentSignature,
     request:owner.envelope.request,requestSha256:analysisContentHash(owner.envelope.request),
     signedReceipt:signed,remote,stoppedSequence:Number(r.stopped_sequence),
     stoppedReportSignature:r.stopped_signature};

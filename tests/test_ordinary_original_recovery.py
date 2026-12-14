@@ -25,13 +25,15 @@ recover = OPERATOR['recover']
 encode = OPERATOR['encoded']
 
 
-def fixture(tmp_path, coordinates):
+def fixture(tmp_path, coordinates, native_subdir="transient"):
     job, upload, solver, attempt = (str(uuid4()) for _ in range(4))
     volume = tmp_path / 'volume'
     root = volume / 'jobs' / job
     case = root / 'cases' / 'ordinary'
     request = saved._make_compressible_saved_case(case, coordinates)
     transient = case / 'transient'
+    if native_subdir != 'transient':
+        transient = transient.rename(case / native_subdir)
     for moment in ('0.05','0.075'):
         saved._write_compressible_time_dir(transient, moment)
     evidence = case / 'a0' / 'evidence'
@@ -72,6 +74,7 @@ def fixture(tmp_path, coordinates):
          'crc32c':base64.b64encode(google_crc32c.Checksum(body).digest()).decode()}
     point_path = root / 'result.json'
     result = json.loads(point_path.read_bytes())
+    result['polars'][0]['attempts'][0]['continuation_transient_subdir'] = native_subdir
     result['polars'][0]['attempts'][0]['evidence_artifacts'] = [
         {'kind':'engine_bundle','path':'a0/evidence/'+archive.name,'sha256':p['storedSha256'],'byte_size':len(body)}]
     point_path.write_bytes(encode(result))
@@ -85,7 +88,9 @@ def fixture(tmp_path, coordinates):
     receipt = {'brokeredUploadId':upload,'source':{'engineJobId':job,'solverId':solver,'engineCaseSlug':case.name},
         'remote':remote,'canonical':{'resultAttemptId':str(uuid4())}}
     facts = {'sourceJobId':job,'solverId':solver,'resultAttemptId':attempt,'sourceInstanceId':str(uuid4()),
-        'setupRevisionId':str(uuid4()),'assignmentSignature':'a'*64,'aoaDeg':saved.SPEC.aoa_deg,
+        'setupRevisionId':str(uuid4()),'canonicalSetup':{'revisionId':str(uuid4()),
+            'signatureHash':'c'*32,'snapshotSha256':'d'*64},'setupSnapshotSha256':'e'*64,
+        'assignmentSignature':'a'*64,'aoaDeg':saved.SPEC.aoa_deg,
         'signedReceipt':{'receipt':receipt,'receiptHmac':'b'*64},'remote':remote,
         'request':request.model_dump(mode='json'),'requestSha256':sha256(encode(request.model_dump(mode='json'))).hexdigest()}
     auth = {'jobId':job,'caseSlug':case.name,'evidenceBase':p['evidenceBase'],'receipt':receipt}
@@ -97,7 +102,8 @@ def fixture(tmp_path, coordinates):
         (evidence / name).write_bytes(encode(value))
     protected = {p:p.read_bytes() for p in root.rglob('*') if p.is_file()}
     deployment = {'engine':saved.OPENCFD_2606_IDENTITY.model_dump(mode='json')}
-    request_packet = {'version':1,'nonce':str(uuid4()),'ordinaryArchive':p,'expectedDeployment':deployment}
+    request_packet = {'version':1,'nonce':str(uuid4()),'ordinaryArchive':p,'expectedDeployment':deployment,
+        'canonicalSetup':deepcopy(facts['canonicalSetup'])}
     calls = []
     def exchange(op, value):
         calls.append(op)
@@ -136,6 +142,76 @@ def test_ordinary_restore_authenticates_all_members_and_real_restart_reader_with
     assert v['sourceRequestFileSha256'] == sha256((f.root/'request.json').read_bytes()).hexdigest()
     assert result['source']['canonicalResultAttemptId'] == f.facts['signedReceipt']['receipt']['canonical']['resultAttemptId']
     assert all(type(pair['device']) is int and type(pair['inode']) is int for pair in result['owner'].values())
+    unchanged(f)
+
+
+@pytest.mark.parametrize('native_subdir', ['transient', 'transient_a0'])
+def test_local_proof_keeps_distinct_peer_local_and_canonical_setups(tmp_path, naca0012_selig_text, native_subdir):
+    f = fixture(tmp_path, naca0012_selig_text, native_subdir=native_subdir)
+    f.request['kind'] = 'legacy-checkpoint-live-request-v1'
+    assert f.facts['setupRevisionId'] != f.facts['canonicalSetup']['revisionId']
+    restored = invoke(f)
+    proof = invoke(f, 'prove-local')
+    for result in (restored, proof):
+        assert result['source']['setupRevisionId'] == f.facts['setupRevisionId']
+        assert result['source']['canonicalSetup'] == f.request['canonicalSetup']
+        assert result['source']['setupSnapshotSha256'] == f.facts['setupSnapshotSha256']
+        assert result['source']['transientSubdir'] == native_subdir
+        assert result['verification']['stagedTransientSubdir'] == 'transient'
+        assert result['verification']['ranCfd'] is False
+    assert f.archive.read_bytes() == f.body
+    unchanged(f)
+
+
+@pytest.mark.parametrize('fault', ['missing-canonical', 'changed-canonical-id', 'changed-canonical-values',
+                                 'invalid-worker-id', 'missing-worker-hash', 'nonstring-revision', 'missing-challenge'])
+def test_ordinary_restore_refuses_unbound_setup_mapping_before_archive_io(tmp_path, naca0012_selig_text, fault):
+    f = fixture(tmp_path, naca0012_selig_text)
+    f.request['kind'] = 'legacy-checkpoint-live-request-v1'
+    if fault == 'missing-canonical':
+        del f.facts['canonicalSetup']
+    elif fault == 'changed-canonical-id':
+        f.facts['canonicalSetup']['revisionId'] = str(uuid4())
+    elif fault == 'changed-canonical-values':
+        f.facts['canonicalSetup']['snapshotSha256'] = 'f' * 64
+    elif fault == 'invalid-worker-id':
+        f.facts['setupRevisionId'] = 'unbound-revision'
+    elif fault == 'missing-worker-hash':
+        del f.facts['setupSnapshotSha256']
+    elif fault == 'nonstring-revision':
+        f.facts['canonicalSetup']['revisionId'] = True
+    else:
+        del f.request['canonicalSetup']
+    with pytest.raises(ValueError, match='peer-local setup proof'):
+        invoke(f)
+    assert f.calls == [] and not f.archive.exists()
+    unchanged(f)
+
+
+@pytest.mark.parametrize('field', ['canonicalSetup', 'setupSnapshotSha256'])
+def test_ordinary_restore_rechecks_peer_local_mapping_before_publication(tmp_path, naca0012_selig_text, field):
+    f = fixture(tmp_path, naca0012_selig_text)
+    def exchange(op, value):
+        answer = f.exchange(op, value)
+        if op == 'guard':
+            changed = deepcopy(answer)
+            if field == 'canonicalSetup':
+                changed[field]['revisionId'] = str(uuid4())
+            else:
+                changed[field] = 'f' * 64
+            return changed
+        return answer
+    with pytest.raises(ValueError, match='Fresh ordinary authority changed'):
+        invoke(f, exchange=exchange)
+    assert f.calls == ['download', 'guard'] and not f.archive.exists()
+    unchanged(f)
+
+
+def test_unpinned_explicit_restore_still_derives_setup_from_authenticated_authority(tmp_path, naca0012_selig_text):
+    f = fixture(tmp_path, naca0012_selig_text)
+    del f.request['canonicalSetup']
+    result = invoke(f)
+    assert result['source']['canonicalSetup'] == f.facts['canonicalSetup']
     unchanged(f)
 
 

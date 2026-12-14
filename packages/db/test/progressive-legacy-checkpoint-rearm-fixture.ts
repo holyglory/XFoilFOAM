@@ -1,4 +1,4 @@
-import { randomUUID, createHash } from "node:crypto";
+import { randomUUID, randomInt, createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { sql } from "drizzle-orm";
@@ -6,6 +6,7 @@ import { expect, vi } from "vitest";
 import { crc32c } from "../../core/src/result-history-storage";
 import type { DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
+import { simulationSetupSignature, type SimulationSetupSnapshot } from "../src/simulation-setup";
 import { projectSignedProgressivePoint } from "../src/progressive-remote-point-projection";
 import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execution";
 import { readProgressiveReportArchiveText, reportTextIdentity } from "../src/progressive-report-archive";
@@ -18,7 +19,9 @@ type Row = Record<string, any>;
 const h = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 export const legacyScenarios = ["positive", "rollback", "replayed-live-proof", "changed-deployment", "missing-live-proof",
   "corrupt-member", "replayed-archive-aad", "changed-generation", "source-owner-changed", "accepted-history",
-  "newer-claim", "diagnostic-has-work", "different-destination", "extra-diagnostic", "archive-row-only", "lost-live-lease", "wrong-canonical-result", "changed-member-set", "active-sibling", "unrestored-proof", "changed-stop-epoch", "changed-terminal-counter"] as const;
+  "newer-claim", "diagnostic-has-work", "different-destination", "extra-diagnostic", "archive-row-only", "lost-live-lease", "wrong-canonical-result", "changed-member-set", "active-sibling", "unrestored-proof", "changed-stop-epoch", "changed-terminal-counter",
+  "single-terminal", "sparse-terminal-only", "newer-progress", "extra-child-report", "terminal-drift", "wrong-canonical-setup",
+  "changed-setup-values", "missing-setup-proof", "bad-worker-setup-id", "setup-catalog-drift"] as const;
 export type LegacyScenario = typeof legacyScenarios[number];
 
 /** Called inside an outer rollback transaction by the existing rearm suite.
@@ -65,11 +68,43 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
   await db.execute(sql`UPDATE progressive_cfd_units SET active_seconds=312,recipe=${JSON.stringify(firstRecipe)}::jsonb`);
   await db.execute(sql`UPDATE progressive_cfd_execution_recipes SET id=${sourceRecipeId},recipe=${JSON.stringify(sourceRecipe)}::jsonb`);
   await insert("progressive_cfd_execution_recipes",{id:firstRecipeId,source_revision_id:id.revision,execution_revision_id:firstRevision,recipe:firstRecipe});
+  const setupSnapshot = { preset:{id:randomUUID(),slug:"isolated-source",name:"Source setup",enabled:true,
+    legacyBoundaryConditionId:randomUUID()}, flowState:{mediumId:randomUUID(),speedMps:90,density:1.2},
+    solver:{flowSolverFamily:"pimpleFoam",transientMaxCourant:0.2}, output:{writeImages:true},
+    mesh:{nSurface:120}, engine:logical };
+  const setupSignature = simulationSetupSignature(setupSnapshot as unknown as SimulationSetupSnapshot);
+  await insert("simulation_preset_revisions",{id:id.executionRevision,preset_id:setupSnapshot.preset.id,
+    signature_hash:setupSignature,snapshot:setupSnapshot});
+  const workerRevision = randomUUID();
+  const workerSnapshot = {...setupSnapshot,preset:{...setupSnapshot.preset,id:randomUUID(),slug:"isolated-local",
+    legacyBoundaryConditionId:randomUUID(),enabled:false},flowState:{...setupSnapshot.flowState,mediumId:randomUUID()}};
   const planId = randomUUID();
   await db.execute(sql`DELETE FROM progressive_remote_dispatches`);
   let firstSignature = "";
   const objects = new Map<string,Buffer>();
-  const texts = new Map<string,string>();
+  const terminals = new Map<string,Row>();
+  const archiveReport = async (report: Row) => {
+    const signatureReport=analysisContentHash(report);
+    await insert("progressive_remote_reports",{sim_job_id:report.executionId,sequence:report.sequence,content_signature:signatureReport,report});
+    const [stored]=await db.execute(sql`SELECT report::text AS text FROM progressive_remote_reports
+      WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+    const text=String(stored.text), proof=reportTextIdentity(text), bundle=randomUUID(), key=`isolated/${bundle}.jsonl.gz`;
+    const metadata={kind:"report",sourceKind:"remote",executionId:report.executionId,sequence:report.sequence,contentSignature:signatureReport,
+      reportSha256:proof.sha256,reportByteSize:proof.byteSize};
+    const bytes=gzipSync(JSON.stringify(metadata).slice(0,-1)+',"report":'+text+"}\n");
+    objects.set(key,bytes);
+    await db.execute(sql`INSERT INTO public.progressive_report_archive_bundles
+      (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,member_count,first_sequence,last_sequence,verified_at)
+      VALUES (${bundle}::uuid,'remote',${report.executionId}::uuid,'isolated-legacy',${key},'12345678901234567',${h(bytes)},${bytes.length},${crc32c(bytes)},1,${report.sequence},${report.sequence},clock_timestamp())`);
+    await db.execute(sql`INSERT INTO public.progressive_report_archive_members
+      (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
+      VALUES (${bundle}::uuid,'remote',${report.executionId}::uuid,${report.sequence},'report',${signatureReport},${proof.sha256},${proof.byteSize})`);
+    await db.execute(sql`UPDATE progressive_remote_reports SET report=public.progressive_report_compact_header(report),
+      archive_bundle_id=${bundle}::uuid,archived_at=clock_timestamp()
+      WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+  };
+  const progress = (report: Row, sequence: number) => ({...report,sequence,
+    status:{...report.status,state:"running",completed_cases:0},result:null,stopProof:null});
   for (const [index,item] of originals.entries()) {
     const req = request(item.job,item.remaining,index===2);
     req.expected_engine=logical;req.solver={...req.solver,flow_solver_family:index===0?"simpleFoam":"pimpleFoam",
@@ -113,27 +148,15 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     if(index===1) await insert("progressive_cfd_recovery_plans",{id:planId,unit_id:id.unit,ordinal:1,reason:"needs_urans",
       parent_job_id:firstJob,parent_attempt_token:id.older,diagnostic_attempt_id:firstRaw,
       diagnostic_signature:firstSignature,recipe:sourceRecipe});
-    const report={version:1,solverId:id.solver,promiseId,executionId:item.job,assignmentSignature:envelope.contentSignature,sequence:1,
+    const sequence = scenario === "single-terminal" ? 1 : randomInt(100,10000);
+    const report={version:1,solverId:id.solver,promiseId,executionId:item.job,assignmentSignature:envelope.contentSignature,sequence,
       status:{job_id:item.job,state:item.state,total_cases:1,completed_cases:1,engine:runtime},
       result:{job_id:item.job,state:item.state,engine:runtime,mesh_recovery_version:3,polars:[polar]},stopProof:stop(item.job)};
-    const signatureReport=analysisContentHash(report);
-    await insert("progressive_remote_reports",{sim_job_id:item.job,sequence:1,content_signature:signatureReport,report});
-    // Real JSONB member bytes, gzip root and the real canonical decoder. The
-    // test transport cannot replay a different job/sequence/signature as AAD.
-    const [stored]=await db.execute(sql`SELECT report::text AS text FROM progressive_remote_reports WHERE sim_job_id=${item.job}::uuid`);
-    const text=String(stored.text), proof=reportTextIdentity(text), bundle=randomUUID(), key=`isolated/${bundle}.jsonl.gz`;
-    const metadata={kind:"report",sourceKind:"remote",executionId:item.job,sequence:1,contentSignature:signatureReport,
-      reportSha256:proof.sha256,reportByteSize:proof.byteSize};
-    const bytes=gzipSync(JSON.stringify(metadata).slice(0,-1)+',"report":'+text+"}\n");
-    objects.set(key,bytes);texts.set(item.job,text);
-    await db.execute(sql`INSERT INTO public.progressive_report_archive_bundles
-      (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,member_count,first_sequence,last_sequence,verified_at)
-      VALUES (${bundle}::uuid,'remote',${item.job}::uuid,'isolated-legacy',${key},'12345678901234567',${h(bytes)},${bytes.length},${crc32c(bytes)},1,1,1,clock_timestamp())`);
-    await db.execute(sql`INSERT INTO public.progressive_report_archive_members
-      (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
-      VALUES (${bundle}::uuid,'remote',${item.job}::uuid,1,'report',${signatureReport},${proof.sha256},${proof.byteSize})`);
-    await db.execute(sql`UPDATE progressive_remote_reports r SET report=public.progressive_report_compact_header(report),
-      archive_bundle_id=${bundle}::uuid,archived_at=clock_timestamp() WHERE sim_job_id=${item.job}::uuid`);
+    terminals.set(item.job,report);
+    if(scenario !== "single-terminal" && (index === 0 || (index === 1 && scenario !== "sparse-terminal-only") || scenario === "extra-child-report"))
+      await archiveReport(progress(report,sequence-7));
+    await archiveReport(report);
+    if(scenario === "newer-progress" && index === 1) await archiveReport(progress(report,sequence+11));
   }
   await insert("progressive_cfd_recovery_claims",{attempt_token:id.source,recovery_plan_id:planId});
   const upload=randomUUID(),artifact=randomUUID(),archive=randomUUID(),blob=randomUUID();
@@ -157,7 +180,8 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
   let released: string[]=[];
   const verifier=vi.fn(async (q: LegacyCheckpointLiveRequest) => {
     const response={version:1,kind:"ordinary-archive-local-usability",state:"already-present",nonce:q.nonce,checkedAt:new Date().toISOString(),deployment:q.expectedDeployment,
-      source:{solverId:id.solver,jobId:id.sourceJob,resultAttemptId:q.ordinaryArchive.sourceResultAttemptId,canonicalResultAttemptId:id.raw,sourceInstanceId:instanceId,setupRevisionId:id.executionRevision,assignmentSignature:"",caseSlug:sourceCase,evidenceBase:"a0/evidence",transientSubdir:transient,
+      source:{solverId:id.solver,jobId:id.sourceJob,resultAttemptId:q.ordinaryArchive.sourceResultAttemptId,canonicalResultAttemptId:id.raw,sourceInstanceId:instanceId,setupRevisionId:workerRevision,
+        canonicalSetup:q.canonicalSetup,setupSnapshotSha256:analysisContentHash(workerSnapshot),assignmentSignature:"",caseSlug:sourceCase,evidenceBase:"a0/evidence",transientSubdir:transient,
         restoredArchivePath:`/data/airfoilfoam/jobs/${id.sourceJob}/cases/${sourceCase}/a0/evidence/engine_evidence.tar.zst`,
         manifestPostPath:`/data/airfoilfoam/jobs/${id.sourceJob}/cases/${sourceCase}/${transient}`},archive:q.ordinaryArchive,
       verification:{...q.ordinaryArchive,memberSetSha256:q.ordinaryArchive.memberSetSha256,sourceRequestSha256:"",
@@ -167,6 +191,16 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
       FROM sim_jobs j JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id WHERE j.id=${id.sourceJob}::uuid`);
     response.source.assignmentSignature=String(source.content_signature);
     response.verification.sourceRequestSha256=analysisContentHash(source.request);
+    if(scenario==="terminal-drift") {
+      const terminal=terminals.get(id.sourceJob)!;
+      await archiveReport({...terminal,sequence:Number(terminal.sequence)+1});
+    }
+    if(scenario==="setup-catalog-drift") await db.execute(sql`UPDATE simulation_preset_revisions
+      SET snapshot=jsonb_set(snapshot,'{solver,transientMaxCourant}','0.4'::jsonb) WHERE id=${id.executionRevision}::uuid`);
+    if(scenario==="wrong-canonical-setup")response.source.canonicalSetup={...q.canonicalSetup,revisionId:randomUUID()};
+    if(scenario==="changed-setup-values")response.source.canonicalSetup={...q.canonicalSetup,snapshotSha256:"0".repeat(64)};
+    if(scenario==="missing-setup-proof")delete (response.source as Row).canonicalSetup;
+    if(scenario==="bad-worker-setup-id")response.source.setupRevisionId="not-a-revision";
     if(scenario==="unrestored-proof")response.state="verified-only";
     if(scenario==="wrong-canonical-result")response.source.canonicalResultAttemptId=randomUUID();
     if(scenario==="changed-member-set")response.verification.memberSetSha256="0".repeat(64);
@@ -194,7 +228,7 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     if(scenario==="archive-row-only")installProgressiveReportArchiveReader(null);
     if(scenario==="active-sibling")await insert("progressive_cfd_units",{id:randomUUID(),work_id:id.work,aoa_deg:0,state:"leased",lease_token:randomUUID()});
     const preview=()=>rearmUnusedProgressiveCheckpoint(db,selection);
-    const refusing=["corrupt-member","replayed-archive-aad","changed-generation","source-owner-changed","accepted-history","newer-claim","diagnostic-has-work","different-destination","extra-diagnostic","archive-row-only","active-sibling","changed-stop-epoch","changed-terminal-counter"].includes(scenario);
+    const refusing=["corrupt-member","replayed-archive-aad","changed-generation","source-owner-changed","accepted-history","newer-claim","diagnostic-has-work","different-destination","extra-diagnostic","archive-row-only","active-sibling","changed-stop-epoch","changed-terminal-counter","newer-progress","extra-child-report"].includes(scenario);
     if(refusing){
       await expect(preview()).rejects.toThrow();
       expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{state:"exhausted"}]);
@@ -202,7 +236,7 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     }
     const preserve=async()=>Promise.all(["progressive_cfd_attempts","sim_jobs","result_attempts","progressive_cfd_evidence",
       "progressive_remote_reports","progressive_remote_dispatches","progressive_cfd_execution_stops","progressive_cfd_execution_recipes",
-      "solver_evidence_artifacts","solver_evidence_archives","solver_evidence_blobs","sync_brokered_evidence_uploads"]
+      "solver_evidence_artifacts","solver_evidence_archives","solver_evidence_blobs","sync_brokered_evidence_uploads","simulation_preset_revisions"]
       .map(table=>db.execute(sql`SELECT to_jsonb(e) AS row FROM ${sql.identifier(table)} e ORDER BY to_jsonb(e)::text`)));
     const before=await preserve();
     const result=await preview();
@@ -210,8 +244,13 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
     expect(read).toHaveBeenCalled();
     const apply=()=>rearmUnusedProgressiveCheckpoint(db,selection,{apply:true,manifest:result.manifest,checkpoint:manual,
       ...(scenario==="missing-live-proof"?{}:{verifyLegacyCheckpoint:verifier})});
-    if(["replayed-live-proof","changed-deployment","missing-live-proof","lost-live-lease", "wrong-canonical-result", "changed-member-set", "active-sibling", "unrestored-proof"].includes(scenario)){
-      await expect(apply()).rejects.toThrow();return;
+    if(["replayed-live-proof","changed-deployment","missing-live-proof","lost-live-lease", "wrong-canonical-result", "changed-member-set", "active-sibling", "unrestored-proof", "terminal-drift", "wrong-canonical-setup", "changed-setup-values",
+      "missing-setup-proof", "bad-worker-setup-id", "setup-catalog-drift"].includes(scenario)){
+      await expect(apply()).rejects.toThrow();
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{state:"exhausted"}]);
+      expect(await db.execute(sql`SELECT attempts,active_seconds FROM progressive_cfd_units WHERE id=${id.unit}::uuid`))
+        .toEqual([{attempts:3,active_seconds:312}]);
+      return;
     }
     if(scenario==="rollback"){
       await db.execute(sql`CREATE FUNCTION refuse_legacy_rearm() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'legacy rollback proof'; END $$`);
@@ -221,7 +260,13 @@ export async function verifyLegacyCheckpointRecovery(db: DB, ctx: Row, scenario:
       expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{state:"exhausted"}]);
       expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${id.unit}::uuid`)).toEqual([{state:"gap"}]);return;
     }
-    expect((await apply()).outcome).toBe("rearmed");expect(released).toEqual(["committed"]);
+    const applied=await apply();
+    expect(applied.outcome).toBe("rearmed");expect(released).toEqual(["committed"]);
+    expect(workerRevision).not.toBe(id.executionRevision);
+    expect(verifier.mock.calls[0][0].canonicalSetup).toEqual({revisionId:id.executionRevision,
+      signatureHash:setupSignature,snapshotSha256:analysisContentHash(setupSnapshot)});
+    expect(applied).toMatchObject({authenticatedLiveProof:{source:{setupRevisionId:workerRevision,
+      canonicalSetup:{revisionId:id.executionRevision},setupSnapshotSha256:analysisContentHash(workerSnapshot)}}});
     expect(await preserve()).toEqual(before);
     expect((await apply()).outcome).toBe("already_rearmed");
     const [unit]=await db.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units WHERE id=${id.unit}::uuid`);

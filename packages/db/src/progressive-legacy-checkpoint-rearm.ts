@@ -40,12 +40,18 @@ export interface OrdinaryCheckpointArchive {
   generation: string; storedSha256: string; storedByteSize: number; tarSha256: string; tarByteSize: number;
   crc32c: string; manifestSha256: string; manifestByteSize: number; bundledFileCount: number; memberSetSha256: string;
 }
+export interface CanonicalCheckpointSetup {
+  revisionId: string;
+  signatureHash: string;
+  snapshotSha256: string;
+}
 export interface LegacyCheckpointLiveRequest {
   version: 1;
   kind: "legacy-checkpoint-live-request-v1";
   nonce: string;
   selection: UnusedCheckpointSelection;
   ordinaryArchive: OrdinaryCheckpointArchive;
+  canonicalSetup: CanonicalCheckpointSetup;
   expectedDeployment: CanonicalCheckpointDeployment;
 }
 /** Trusted transport adapter, installed by the operator CLI. Never populate
@@ -75,6 +81,7 @@ export interface PreparedLegacyCheckpointRearm {
     point: NonNullable<ProgressiveRemoteReport["result"]>["polars"][number]["points"][number];
     envelope: ReturnType<typeof verifyProgressiveRemoteExecution> }>;
   ordinaryArchive: OrdinaryCheckpointArchive;
+  canonicalSetup: CanonicalCheckpointSetup;
   custodyPin: string;
   originalRawId: string;
   diagnosticRawId: string;
@@ -123,12 +130,18 @@ export async function prepareLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpo
       solverId: h.solver_id, promiseId: h.promise_id, contentSignature: h.content_signature });
     requireLegacy(same(envelope.request, h.job.request_payload.engineRequest) &&
       same(envelope.scope, h.job.request_payload.progressive) && h.stop_epoch_id === envelope.scope.epochId, "signed assignment or stop epoch changed");
+    // Retention may leave sparse progress/terminal history. Select the newest
+    // original report, then authenticate its terminal stop and exact point below.
+    // The unused child must still have only one retained, zero-work report.
     const rows = await db.execute<Row>(sql`SELECT sequence,content_signature,archive_bundle_id,archived_at,result_payload_hash
-      FROM progressive_remote_reports WHERE sim_job_id=${h.job.id}::uuid ORDER BY sequence LIMIT 2`);
-    requireLegacy(rows.length === 1 && Number(rows[0].sequence) === 1, "legacy terminal history is missing or has another report");
+      FROM progressive_remote_reports WHERE sim_job_id=${h.job.id}::uuid
+      ORDER BY sequence DESC LIMIT ${index === 2 ? 2 : 1} ${cached ? sql`FOR SHARE` : sql``}`);
     const header = rows[0];
+    const sequence = Number(header?.sequence);
+    requireLegacy(header && Number.isSafeInteger(sequence) && sequence > 0 && (index !== 2 || rows.length === 1),
+      "legacy terminal history is missing or the unused child has another report");
     const restored = cached?.reports[index].readValue ?? await readProgressiveReport(db, { sourceKind: "remote", executionId: h.job.id,
-      sequence: 1, contentSignature: header.content_signature }, {
+      sequence, contentSignature: header.content_signature }, {
       solverId: h.solver_id, promiseId: h.promise_id, assignmentSignature: h.content_signature,
     });
     const member = verifiedProgressiveReportMember(restored);
@@ -239,8 +252,15 @@ export async function prepareLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpo
     !ordinaryArchive.evidenceBase.split("/").some((x: string) => x === "." || x === "..") && /^[A-Za-z0-9+/]{6}==$/.test(ordinaryArchive.crc32c) &&
     [ordinaryArchive.storedByteSize,ordinaryArchive.tarByteSize,ordinaryArchive.manifestByteSize].every(n => Number.isSafeInteger(n) && n > 0),
   "ordinary archive pins are incomplete");
-  const custodyPin = analysisContentHash(json({ history, headers: reports.map(r => r.header), ordinaryArchive, plan }));
-  return { history, reports, ordinaryArchive, custodyPin, originalRawId: original.raw.id, diagnosticRawId: diagnostic.raw.id };
+  const [setup] = await db.execute<Row>(sql`SELECT id,signature_hash,snapshot FROM simulation_preset_revisions
+    WHERE id=${checkpoint.raw.simulation_preset_revision_id}::uuid ${cached ? sql`FOR SHARE` : sql``}`);
+  requireLegacy(setup && UUID.test(setup.id) && typeof setup.signature_hash === "string" && setup.signature_hash.length > 0 &&
+    setup.snapshot && typeof setup.snapshot === "object" && !Array.isArray(setup.snapshot),
+    "canonical source setup is missing");
+  const canonicalSetup = { revisionId: setup.id, signatureHash: setup.signature_hash,
+    snapshotSha256: analysisContentHash(setup.snapshot) };
+  const custodyPin = analysisContentHash(json({ history, headers: reports.map(r => r.header), ordinaryArchive, canonicalSetup, plan }));
+  return { history, reports, ordinaryArchive, canonicalSetup, custodyPin, originalRawId: original.raw.id, diagnosticRawId: diagnostic.raw.id };
 }
 
 export async function recheckLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpointSelection,
@@ -252,7 +272,8 @@ export async function recheckLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpo
   for (const r of prepared.reports) {
     if (r.member) requireLegacy(await recheckRemoteReportMember(db, r.member), "verified archive member changed before apply");
     const [row] = await db.execute<Row>(sql`SELECT sequence,content_signature,archive_bundle_id,archived_at,result_payload_hash
-      FROM progressive_remote_reports WHERE sim_job_id=${r.envelope.scope.executionId}::uuid AND sequence=1 FOR SHARE`);
+      FROM progressive_remote_reports WHERE sim_job_id=${r.envelope.scope.executionId}::uuid
+        AND sequence=${Number(r.header.sequence)} FOR SHARE`);
     requireLegacy(row && same(row, r.header), "signed report custody changed before apply");
   }
   const [extra] = await db.execute<Row>(sql`SELECT
@@ -270,7 +291,8 @@ export async function proveLegacyCheckpointUsable(chosen: UnusedCheckpointSelect
   manual: SavedCheckpointConfirmation | undefined) {
   requireLegacy(typeof verifier === "function" && manual, "authenticated live checkpoint verifier and separate manual confirmation are required");
   const request: LegacyCheckpointLiveRequest = { version: 1, kind: "legacy-checkpoint-live-request-v1", nonce: randomUUID(),
-    selection: chosen, ordinaryArchive: prepared.ordinaryArchive, expectedDeployment: chosen.expectedDeployment! };
+    selection: chosen, ordinaryArchive: prepared.ordinaryArchive, canonicalSetup: prepared.canonicalSetup,
+    expectedDeployment: chosen.expectedDeployment! };
   const lease = await verifier(request);
   try {
   requireLegacy(lease && typeof lease.release === "function" && typeof lease.assertActive === "function", "live verifier must retain its source/deployment lock lease");
@@ -286,7 +308,11 @@ export async function proveLegacyCheckpointUsable(chosen: UnusedCheckpointSelect
     proof.source.restoredArchivePath === `/data/airfoilfoam/jobs/${source.job.id}/cases/${raw.engine_case_slug}/${request.ordinaryArchive.evidenceBase}/engine_evidence.tar.zst` &&
     proof.source.manifestPostPath === `/data/airfoilfoam/jobs/${source.job.id}/cases/${raw.engine_case_slug}/${raw.evidence_payload.continuation_transient_subdir}` &&
     proof.source.sourceInstanceId === request.ordinaryArchive.sourceInstanceId &&
-    proof.source.setupRevisionId === raw.simulation_preset_revision_id &&
+    typeof proof.source.setupRevisionId === "string" && UUID.test(proof.source.setupRevisionId) &&
+    proof.source.canonicalSetup && typeof proof.source.canonicalSetup === "object" &&
+    same(proof.source.canonicalSetup, request.canonicalSetup) &&
+    proof.source.canonicalSetup.revisionId === raw.simulation_preset_revision_id &&
+    typeof proof.source.setupSnapshotSha256 === "string" && SHA.test(proof.source.setupSnapshotSha256) &&
     proof.source.assignmentSignature === source.content_signature &&
     manual.readerBuildId === proof.deployment.engine.build_id &&
     ["family","distribution","version","numerics_revision","adapter_contract_version"].every(k =>
