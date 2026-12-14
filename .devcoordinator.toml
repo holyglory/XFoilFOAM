@@ -5607,310 +5607,316 @@ command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/swee
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [test.progressive-report-archive]
-# Host admission time counts against the complete graph's deadline.
-timeout_seconds = 28800
+# The complete deadline includes host admission.
+timeout_seconds=28800
 
 [[test.progressive-report-archive.check]]
-name = "deployment-storage-cleanup"
-tier = "development"
-timeout_seconds = 60
-command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest tests/test_deployment_storage_prune.py tests/test_closed_worker_report_operator.py -q"]
+name="deployment-storage-cleanup"
+tier="development"
+timeout_seconds=60
+command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest tests/test_deployment_storage_prune.py tests/test_closed_worker_report_operator.py -q"]
 
 [test.progressive-report-archive.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
+
+# Ordered SQL paths and bytes partition cluster capacity.
+[test.progressive-report-archive.postgres.templates.worker-custody]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/locks.sql"]
+[test.progressive-report-archive.postgres.templates.relation-retention]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql"]
+[test.progressive-report-archive.postgres.templates.legacy-transport]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/locks.sql"]
+[test.progressive-report-archive.postgres.templates.science-reclamation]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql","scripts/dev/postgres/jsonb.sql"]
+[test.progressive-report-archive.postgres.templates.report-protocol]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/time.sql"]
 
 [[test.progressive-report-archive.check]]
-name = "workspace"
-tier = "development"
-timeout_seconds = 600
+name="workspace"
+tier="development"
+timeout_seconds=600
 command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts","--offline"]
 
 [[test.progressive-report-archive.check]]
-name = "schema"
-tier = "development"
-timeout_seconds = 300
-requires = ["workspace"]
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
+name="schema"
+tier="development"
+timeout_seconds=300
+requires=["workspace"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 
 [[test.progressive-report-archive.check]]
-name = "seed"
-tier = "development"
-timeout_seconds = 600
-requires = ["schema"]
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
+name="seed"
+tier="development"
+timeout_seconds=600
+requires=["schema"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
 
 [[test.progressive-report-archive.check]]
-name = "types"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
+name="types"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
 command=["/usr/bin/corepack","pnpm","-r","--filter","@aerodb/core","--filter","@aerodb/db","--filter","@aerodb/sweeper","--filter","@aerodb/api","typecheck"]
 
-# The portable CLI opens a second session and commits the 0198 policy for its
-# lock/retry case. Give it its own migrated database, including the benchmark.
+# The prefix CLI commits policy 0198 in a second session; use a migrated clone.
 [[test.progressive-report-archive.check]]
-name = "native-report-prefix"
-tier = "development"
-timeout_seconds = 300
-requires = ["workspace"]
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB = "1" }
-case_command = ["/bin/bash", "-c", "/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/native-worker-report-sharing.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-cases = [{ id = "native-prefix-postgres", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="native-report-prefix"
+tier="development"
+timeout_seconds=300
+requires=["workspace"]
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
+case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/native-worker-report-sharing.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+cases=[{id="native-prefix-postgres",args=[],postgres="worker-custody"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "archive-database"
-tier = "development"
-timeout_seconds = 600
-requires = ["seed"]
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB = "1" }
-command = ["/bin/bash", "scripts/dev/check-registered-terminal-mirrors.sh"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" },{ format = "junit", path = "registered/report.xml" }]
+name="archive-database"
+tier="development"
+timeout_seconds=600
+requires=["seed"]
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
+command=["/bin/bash","scripts/dev/check-registered-terminal-mirrors.sh"]
+diagnostic_sources=[{format="junit",path="report.xml"},{format="junit",path="registered/report.xml"}]
 
-# The actual lock-timeout tests contend on the singleton worker identity and
-# must not share it with concurrently running sync-route and archive fixtures.
+# Lock contention uses the singleton worker, apart from shared archive fixtures.
 [[test.progressive-report-archive.check]]
-name = "legacy-worker-custody-contention"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB = "1" }
-case_command = ["/bin/bash", "-c", "/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/legacy-report-storage-custody-worker.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-cases = [{ id = "isolated-worker", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
-
-[[test.progressive-report-archive.check]]
-name = "worker-replay"
-tier = "development"
-timeout_seconds = 600
-requires = ["seed"]
-command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/sweeper", "test/progressive-worker-outbox-replay.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="legacy-worker-custody-contention"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
+case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/legacy-report-storage-custody-worker.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+cases=[{id="isolated-worker",args=[],postgres="worker-custody"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "retained-report-api"
-tier = "development"
-timeout_seconds = 300
-requires = ["seed"]
-command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/api", "test/retained-report-routes.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="worker-replay"
+tier="development"
+timeout_seconds=600
+requires=["seed"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-worker-outbox-replay.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "archive-transport"
-tier = "development"
-timeout_seconds = 300
-requires = ["workspace"]
-env = { VITEST_PURE_REDUCER_TEST = "1" }
+name="retained-report-api"
+tier="development"
+timeout_seconds=300
+requires=["seed"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/retained-report-routes.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[[test.progressive-report-archive.check]]
+name="archive-transport"
+tier="development"
+timeout_seconds=300
+requires=["workspace"]
+env={VITEST_PURE_REDUCER_TEST="1"}
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-report-archive-roundtrip.test.ts","test/report-archive-broker-client.test.ts","test/attempt-evidence-archive.test.ts","test/legacy-worker-report-read.test.ts","test/legacy-worker-report-product-read.test.ts","test/legacy-report-result-transport.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "worker-report-volume"
-tier = "development"
-timeout_seconds = 300
-requires = ["workspace"]
-env = { VITEST_PURE_REDUCER_TEST = "1" }
-command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/sweeper", "test/progressive-report-archive-volume.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="worker-report-volume"
+tier="development"
+timeout_seconds=300
+requires=["workspace"]
+env={VITEST_PURE_REDUCER_TEST="1"}
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-report-archive-volume.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "solver-history-storage"
-tier = "development"
-timeout_seconds = 300
-requires = ["seed"]
+name="solver-history-storage"
+tier="development"
+timeout_seconds=300
+requires=["seed"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/solver-history-storage.test.ts","test/result-history-storage.test.ts","test/attempt-evidence-gcs.test.ts","test/solver-history-service.test.ts","test/result-history-service.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
-# Legacy fixtures install their historical schema in an empty database. The
-# native case fixture has its own connection environment and cleanup, separate
-# from the migrated database used by the rest of this graph. Its isolated DB
-# has no shared admission singleton, so the ordinary shared-DB setup is omitted.
+# Legacy fixtures install historical schema in an empty clone without shared-DB setup.
 [[test.progressive-report-archive.check]]
-name = "legacy-report-storage"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
-env = { LEGACY_REPORT_STORAGE_DISPOSABLE_DB = "1", VITEST_PURE_REDUCER_TEST = "1" }
-case_command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/legacy-report-storage.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-cases = [{ id = "empty-schema", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="legacy-report-storage"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
+env={LEGACY_REPORT_STORAGE_DISPOSABLE_DB="1",VITEST_PURE_REDUCER_TEST="1"}
+case_command=["/bin/bash","-c","exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/legacy-report-storage.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+cases=[{id="empty-schema",args=[],postgres="relation-retention"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "report-reader-deployment-role"
-tier = "development"
-timeout_seconds = 120
-requires = ["workspace"]
-command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_remote_solver_2606_deploy.py -k report_archive_readers_share_the_deployed_role --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="report-reader-deployment-role"
+tier="development"
+timeout_seconds=120
+requires=["workspace"]
+command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_remote_solver_2606_deploy.py -k report_archive_readers_share_the_deployed_role --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "legacy-result-transport"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
-env = { LEGACY_REPORT_STORAGE_DISPOSABLE_DB = "1", VITEST_PURE_REDUCER_TEST = "1" }
-case_command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/sweeper", "test/legacy-report-result-transport-db.test.ts"]
-cases = [{ id = "transport-schema", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="legacy-result-transport"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
+env={LEGACY_REPORT_STORAGE_DISPOSABLE_DB="1",VITEST_PURE_REDUCER_TEST="1"}
+case_command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/legacy-report-result-transport-db.test.ts"]
+cases=[{id="transport-schema",args=[],postgres="legacy-transport"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "package-report-migrator"
-tier = "development"
-timeout_seconds = 180
-requires = ["workspace"]
-command = ["node", "scripts/deploy/package-report-migrator.mjs"]
-retained_artifacts = [{ name = "report-migrator", path = ".codex-artifacts/report-migrator", max_bytes = 16777216 }]
+name="package-report-migrator"
+tier="development"
+timeout_seconds=180
+requires=["workspace"]
+command=["node","scripts/deploy/package-report-migrator.mjs"]
+retained_artifacts=[{name="report-migrator",path=".codex-artifacts/report-migrator",max_bytes=16777216}]
 
 [[test.progressive-report-archive.check]]
-name = "report-table-maintenance"
-tier = "development"
-timeout_seconds = 300
-requires = ["workspace"]
-command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_deploy_sweeper_state.py -k \"compaction_preserves_existing_lock or compaction_refuses_unproven_state or compaction_server_run_outlives_observer\" --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="report-table-maintenance"
+tier="development"
+timeout_seconds=300
+requires=["workspace"]
+command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_deploy_sweeper_state.py -k \"compaction_preserves_existing_lock or compaction_refuses_unproven_state or compaction_server_run_outlives_observer\" --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "closed-job-custody"
-tier = "development"
-requires = ["workspace"]
-timeout_seconds = 600
-case_command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "custody"]
-cases = [{ id = "closed-job-database", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="closed-job-custody"
+tier="development"
+requires=["workspace"]
+timeout_seconds=600
+case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","custody"]
+cases=[{id="closed-job-database",args=[],postgres="relation-retention"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "closed-job-file-verification"
-tier = "development"
-requires = ["workspace"]
-timeout_seconds = 300
-command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && export PYTHONPATH=\"$PWD/src\" && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_retention.py --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="closed-job-file-verification"
+tier="development"
+requires=["workspace"]
+timeout_seconds=300
+command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && export PYTHONPATH=\"$PWD/src\" && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_retention.py --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "worker-report-native-reclamation"
-tier = "development"
-timeout_seconds = 120
-requires = ["workspace"]
-env = { HZ_REPORT_AUTOVACUUM_TEST_DB = "1" }
-case_command = ["/bin/bash", "-c", "case_db=$(python3 -c 'import os; from urllib.parse import unquote, urlsplit; print(unquote(urlsplit(os.environ[\"DATABASE_URL\"]).path[1:]))') && test -n \"$case_db\" && : \"${PGHOST:?disposable PostgreSQL host required}\" \"${PGPORT:?disposable PostgreSQL port required}\" && psql -d \"$case_db\" -X -q -v ON_ERROR_STOP=1 -c \"CREATE TABLE public.progressive_worker_reports (id bigint PRIMARY KEY, report jsonb)\" -f scripts/deploy/reclaim-progressive-worker-reports.sql && exec python3 tests/test_worker_report_autovacuum.py"]
-cases = [{ id = "disposable-relation", args = [], postgres = "default" }]
+name="worker-report-native-reclamation"
+tier="development"
+timeout_seconds=120
+requires=["workspace"]
+env={HZ_REPORT_AUTOVACUUM_TEST_DB="1"}
+case_command=["/bin/bash","-c","case_db=$(python3 -c 'import os; from urllib.parse import unquote, urlsplit; print(unquote(urlsplit(os.environ[\"DATABASE_URL\"]).path[1:]))') && test -n \"$case_db\" && : \"${PGHOST:?disposable PostgreSQL host required}\" \"${PGPORT:?disposable PostgreSQL port required}\" && psql -d \"$case_db\" -X -q -v ON_ERROR_STOP=1 -c \"CREATE TABLE public.progressive_worker_reports (id bigint PRIMARY KEY, report jsonb)\" -f scripts/deploy/reclaim-progressive-worker-reports.sql && exec python3 tests/test_worker_report_autovacuum.py"]
+cases=[{id="disposable-relation",args=[],postgres="relation-retention"}]
 
 [[test.progressive-report-archive.check]]
-name = "stopped-progressive-history"
-tier = "development"
-requires = ["schema"]
-timeout_seconds = 600
-command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && export PATH=\"${repo_git%/*}/.venv/bin:$PATH\" && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'shortens and replays a stopped progressive stage-3 history|shortens current and historical receipt-bearing RANS histories|publishes the exact pointerless URANS cycle history after verified offload|replays a signed remote point after its receipt-bearing RANS history moves to storage|republishes current-scope storage-only evidence append-only and remains idempotent [(](accepted|rejected)[)]' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="stopped-progressive-history"
+tier="development"
+requires=["schema"]
+timeout_seconds=600
+command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && export PATH=\"${repo_git%/*}/.venv/bin:$PATH\" && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'shortens and replays a stopped progressive stage-3 history|shortens current and historical receipt-bearing RANS histories|publishes the exact pointerless URANS cycle history after verified offload|replays a signed remote point after its receipt-bearing RANS history moves to storage|republishes current-scope storage-only evidence append-only and remains idempotent [(](accepted|rejected)[)]' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "receipt-bound-fit-rebuild"
-tier = "development"
-requires = ["schema"]
-timeout_seconds = 360
-command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && export XFOILFOAM_PYTHON=\"${repo_git%/*}/.venv/bin/python\" && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-fit-archived-evidence.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="receipt-bound-fit-rebuild"
+tier="development"
+requires=["schema"]
+timeout_seconds=360
+command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && export XFOILFOAM_PYTHON=\"${repo_git%/*}/.venv/bin/python\" && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-fit-archived-evidence.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "attempt-history-transition"
-tier = "development"
-timeout_seconds = 600
-requires = ["solver-history-storage"]
-command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/sweeper", "test/attempt-evidence-settlement.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="attempt-history-transition"
+tier="development"
+timeout_seconds=600
+requires=["solver-history-storage"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/attempt-evidence-settlement.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "attempt-history-replay"
-tier = "development"
-timeout_seconds = 600
-requires = ["report-readers", "attempt-history-transition"]
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB = "1" }
-command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/sweeper", "test/attempt-evidence-consumer-integration.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="attempt-history-replay"
+tier="development"
+timeout_seconds=600
+requires=["report-readers","attempt-history-transition"]
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/attempt-evidence-consumer-integration.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "hz-history-transfer"
-tier = "development"
-timeout_seconds = 600
-requires = ["schema"]
-env = { VITEST_PURE_REDUCER_TEST = "1" }
-command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/sweeper", "test/hz-point-history-storage.test.ts", "test/hz-point-history-protocol.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="hz-history-transfer"
+tier="development"
+timeout_seconds=600
+requires=["schema"]
+env={VITEST_PURE_REDUCER_TEST="1"}
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/hz-point-history-storage.test.ts","test/hz-point-history-protocol.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "storage-reset-classification"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
-command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_solver_domain_reset.py --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="storage-reset-classification"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
+command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_solver_domain_reset.py --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "report-readers"
-tier = "development"
-timeout_seconds = 300
-requires = ["schema"]
+name="report-readers"
+tier="development"
+timeout_seconds=300
+requires=["schema"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-report-reader.test.ts","test/attempt-evidence-reader.test.ts","test/attempt-evidence-consumers.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "legacy-custody"
-tier = "development"
-timeout_seconds = 300
-# This fixture changes both instance identity and report normalization for its transaction.
-requires = ["workspace"]
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB = "1" }
-case_command = ["/bin/bash", "-c", "/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/legacy-report-custody.test.ts test/legacy-report-custody-page.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-cases = [{ id = "isolated-custody", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="legacy-custody"
+tier="development"
+timeout_seconds=300
+# This clone changes instance identity and normalization.
+requires=["workspace"]
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
+case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/legacy-report-custody.test.ts test/legacy-report-custody-page.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+cases=[{id="isolated-custody",args=[],postgres="worker-custody"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "science-duplicate-reclamation"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB = "1" }
-case_command = ["/bin/bash", "-c", "/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-worker-report-science-duplicates.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-cases = [{ id = "isolated-owner", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="science-duplicate-reclamation"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
+case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-worker-report-science-duplicates.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+cases=[{id="isolated-owner",args=[],postgres="science-reclamation"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "report-protocol"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
-# Parallel archive fixtures update the same public normalization-policy row.
-case_command = ["/bin/bash", "-c", "/usr/bin/corepack pnpm --filter @aerodb/db migrate && exec /bin/bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/db test/progressive-report-retention.test.ts test/progressive-remote-report.test.ts"]
-cases = [{ id = "isolated-retention", args = [], postgres = "default" }]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="report-protocol"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
+# Isolate the shared normalization-policy row.
+case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && exec /bin/bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/db test/progressive-report-retention.test.ts test/progressive-remote-report.test.ts"]
+cases=[{id="isolated-retention",args=[],postgres="report-protocol"}]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "broker-and-storage-api"
-tier = "development"
-timeout_seconds = 300
-requires = ["seed"]
+name="broker-and-storage-api"
+tier="development"
+timeout_seconds=300
+requires=["seed"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/report-archive-broker.test.ts","test/progressive-report-archive-reader.test.ts","test/legacy-worker-report-read.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "force-history-api"
-tier = "development"
-timeout_seconds = 1200
-requires = ["seed"]
-command = ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/api", "test/exact-generation-public.test.ts", "test/sync-remote-validation.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="force-history-api"
+tier="development"
+timeout_seconds=1200
+requires=["seed"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/exact-generation-public.test.ts","test/sync-remote-validation.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
-name = "terminal-recovery"
-tier = "development"
-timeout_seconds = 900
-requires = ["workspace"]
-# The registered round creates independent hub and worker databases in the
-# run's PostgreSQL instance. The enrollment fixture creates and drops its own database.
+name="terminal-recovery"
+tier="development"
+timeout_seconds=900
+requires=["workspace"]
+# Terminal enrollment creates hub/worker DBs in the unchanged run fixture.
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","terminal evidence inventory preserves exact ownership|recovers an authenticated mixed RANS promotion from a fresh stage-2 execution|progressive remote dispatch pins one exact request|progressive remote dispatch composes only after authenticated capabilities"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 # Exact per-attempt shortening boundary: disposable schema, real 0207/0208,
 # verified compressed object transport and the installed app/consumer contracts.
@@ -6456,88 +6462,97 @@ command = ["/bin/bash", "scripts/dev/verify-sweeper-retention-image.sh"]
 # Every database case owns its own PostgreSQL fixture. Existing release graphs
 # remain independent; this block creates no delivery target or publication step.
 [test.stalled-campaign-recovery]
-timeout_seconds = 28800
+timeout_seconds=28800
 
 [test.stalled-campaign-recovery.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
+
+[test.stalled-campaign-recovery.postgres.templates.campaign-selection]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql"]
+[test.stalled-campaign-recovery.postgres.templates.worker-authority]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql","scripts/dev/postgres/locks.sql"]
+[test.stalled-campaign-recovery.postgres.templates.artifact-transfer]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/locks.sql","scripts/dev/postgres/time.sql"]
+[test.stalled-campaign-recovery.postgres.templates.force-evidence]
+init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/time.sql"]
 
 [[test.stalled-campaign-recovery.check]]
-name = "coverage-driver-contract"
-tier = "development"
-timeout_seconds = 120
-command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "driver"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+name="coverage-driver-contract"
+tier="development"
+timeout_seconds=120
+command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","driver"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.stalled-campaign-recovery.check]]
-name = "workspace"
-tier = "development"
-timeout_seconds = 600
+name="workspace"
+tier="development"
+timeout_seconds=600
 command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts","--offline"]
 
 [[test.stalled-campaign-recovery.check]]
-name = "workspace-types"
-tier = "development"
-requires = ["workspace"]
-timeout_seconds = 600
-command = ["/usr/bin/corepack", "pnpm", "-r", "typecheck"]
+name="workspace-types"
+tier="development"
+requires=["workspace"]
+timeout_seconds=600
+command=["/usr/bin/corepack","pnpm","-r","typecheck"]
 
 [[test.stalled-campaign-recovery.check]]
-name = "registered-campaign"
-tier = "development"
-requires = ["workspace", "coverage-driver-contract"]
-timeout_seconds = 1200
-env = { NODE_ENV = "test" }
-command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "campaign"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+name="registered-campaign"
+tier="development"
+requires=["workspace","coverage-driver-contract"]
+timeout_seconds=1200
+env={NODE_ENV="test"}
+command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","campaign"]
+diagnostic_sources=[{format="junit",path="report.xml"},{format="junit",path="coverage.xml"}]
 
 [[test.stalled-campaign-recovery.check]]
-name = "backend-integration"
-tier = "development"
-requires = ["workspace", "coverage-driver-contract"]
-timeout_seconds = 1200
-env = { NODE_ENV = "test" }
-case_command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh"]
-cases = [
-  { id = "ordinary-original", args = ["ordinary-original"], postgres = "default" },
-  { id = "stage-selection", args = ["stage-selection"], postgres = "default" },
-  { id = "settlement", args = ["settlement"], postgres = "default" },
-  { id = "unused-checkpoint", args = ["unused-checkpoint"], postgres = "default" },
-  { id = "diagnostics", args = ["diagnostics"], postgres = "default" },
-  { id = "authority", args = ["authority"], postgres = "default" },
-  { id = "registered-retention", args = ["registered-retention"], postgres = "default" },
-  { id = "restart-retention", args = ["restart-retention"], postgres = "default" },
-  { id = "media", args = ["media"], postgres = "default" },
-  { id = "media-uploads", args = ["media-uploads"], postgres = "default" },
-  { id = "transfer-close", args = ["transfer-close"], postgres = "default" },
-  { id = "force-core", args = ["force-core"] },
-  { id = "force-cache", args = ["force-cache"], postgres = "default" },
-  { id = "force-fit", args = ["force-fit"], postgres = "default" },
-  { id = "force-precalc", args = ["force-precalc"], postgres = "default" },
+name="backend-integration"
+tier="development"
+requires=["workspace","coverage-driver-contract"]
+timeout_seconds=1200
+env={NODE_ENV="test"}
+case_command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh"]
+cases=[
+{id="ordinary-original",args=["ordinary-original"],postgres="campaign-selection"},
+{id="stage-selection",args=["stage-selection"],postgres="campaign-selection"},
+{id="settlement",args=["settlement"],postgres="campaign-selection"},
+{id="unused-checkpoint",args=["unused-checkpoint"],postgres="campaign-selection"},
+{id="diagnostics",args=["diagnostics"],postgres="worker-authority"},
+{id="authority",args=["authority"],postgres="worker-authority"},
+{id="registered-retention",args=["registered-retention"],postgres="worker-authority"},
+{id="restart-retention",args=["restart-retention"],postgres="worker-authority"},
+{id="media",args=["media"],postgres="artifact-transfer"},
+{id="media-uploads",args=["media-uploads"],postgres="artifact-transfer"},
+{id="transfer-close",args=["transfer-close"],postgres="artifact-transfer"},
+{id="force-core",args=["force-core"]},
+{id="force-cache",args=["force-cache"],postgres="force-evidence"},
+{id="force-fit",args=["force-fit"],postgres="force-evidence"},
+{id="force-precalc",args=["force-precalc"],postgres="force-evidence"},
 ]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"},{format="junit",path="coverage.xml"}]
 
 [[test.stalled-campaign-recovery.check]]
-name = "python-engine"
-tier = "development"
-requires = ["coverage-driver-contract"]
-timeout_seconds = 900
-command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "engine"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+name="python-engine"
+tier="development"
+requires=["coverage-driver-contract"]
+timeout_seconds=900
+command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","engine"]
+diagnostic_sources=[{format="junit",path="report.xml"},{format="junit",path="coverage.xml"}]
 
 [[test.stalled-campaign-recovery.check]]
-name = "python-evidence"
-tier = "development"
-requires = ["coverage-driver-contract"]
-timeout_seconds = 900
-command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "engine-evidence"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+name="python-evidence"
+tier="development"
+requires=["coverage-driver-contract"]
+timeout_seconds=900
+command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","engine-evidence"]
+diagnostic_sources=[{format="junit",path="report.xml"},{format="junit",path="coverage.xml"}]
 
 [[test.stalled-campaign-recovery.check]]
-name = "python-recovery-operations"
-tier = "development"
-requires = ["coverage-driver-contract"]
-timeout_seconds = 900
-command = ["/bin/bash", "scripts/dev/check-stalled-campaign-recovery.sh", "recovery-operations"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }, { format = "junit", path = "coverage.xml" }]
+name="python-recovery-operations"
+tier="development"
+requires=["coverage-driver-contract"]
+timeout_seconds=900
+command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","recovery-operations"]
+diagnostic_sources=[{format="junit",path="report.xml"},{format="junit",path="coverage.xml"}]

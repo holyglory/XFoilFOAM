@@ -843,7 +843,7 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
                          "test/admission-predicate-transitions.test.ts", "test/closed-progressive-retention.test.ts", "test/progressive-parallel-admission.test.ts",
                          "test/result-interpretations-rans-hold.test.ts"]
     transfers = [case for case in checks["backend-integration"]["cases"] if case["id"] == "transfer-close"]
-    assert transfers == [{"id": "transfer-close", "args": ["transfer-close"], "postgres": "default"}]
+    assert transfers == [{"id": "transfer-close", "args": ["transfer-close"], "postgres": "artifact-transfer"}]
     _, *selected = profile_setup(tmp_path, "transfer-close", dict(os.environ))
     assert selected[:-2] == ["@aerodb/sweeper", *dict.fromkeys(module for _, module, _ in TRANSFER_CASES)]
     assert selected[-2] == "-t"
@@ -853,7 +853,7 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     _, *settlement = profile_setup(tmp_path, "settlement", dict(os.environ))
     assert settlement == ["@aerodb/db", "test/progressive-delivery-selection.test.ts"]
     uploads = [case for case in checks["backend-integration"]["cases"] if case["id"] == "media-uploads"]
-    assert uploads == [{"id": "media-uploads", "args": ["media-uploads"], "postgres": "default"}]
+    assert uploads == [{"id": "media-uploads", "args": ["media-uploads"], "postgres": "artifact-transfer"}]
     _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
     assert selected == ["@aerodb/sweeper", "test/retention.test.ts", "test/media-object-store.test.ts",
                         "-t", "media upload discovery|result media object storage"]
@@ -910,8 +910,8 @@ def test_r14_graph_keeps_separate_database_cases_and_complete_suites(tmp_path):
     cases = checks["backend-integration"]["cases"]
     for profile, workspace, module, database in (
         ("force-core", "@aerodb/core", "test/rans-hold-certificate-contract.test.ts", None),
-        ("force-cache", "@aerodb/db", "test/polar-cache-atomicity.test.ts", "default"),
-        ("force-fit", "@aerodb/db", "test/progressive-fit-archived-evidence.test.ts", "default"),
+        ("force-cache", "@aerodb/db", "test/polar-cache-atomicity.test.ts", "force-evidence"),
+        ("force-fit", "@aerodb/db", "test/progressive-fit-archived-evidence.test.ts", "force-evidence"),
     ):
         expected = {"id": profile, "args": [profile]}
         if database is not None:
@@ -920,7 +920,7 @@ def test_r14_graph_keeps_separate_database_cases_and_complete_suites(tmp_path):
         _, *selected = profile_setup(tmp_path, profile, dict(os.environ))
         assert selected == [workspace, module]  # No title filter may hide a new case.
     assert [case for case in cases if case["id"] == "force-precalc"] == [
-        {"id": "force-precalc", "args": ["force-precalc"], "postgres": "default"}]
+        {"id": "force-precalc", "args": ["force-precalc"], "postgres": "force-evidence"}]
     _, *precalc = profile_setup(tmp_path, "force-precalc", dict(os.environ))
     assert precalc[:-1] == ["@aerodb/db", "test/precalc-continuation-progress.test.ts", "-t"]
     assert precalc[-1].split("|") == ["accepts the exact numbered retained coefficient dialect",
@@ -940,3 +940,84 @@ def test_r14_graph_keeps_separate_database_cases_and_complete_suites(tmp_path):
     assert replay["command"] == ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh",
                                  "@aerodb/sweeper", "test/progressive-worker-outbox-replay.test.ts"]
     assert "seed" in replay["requires"]
+
+
+def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema():
+    graphs = tomllib.loads((ROOT / ".devcoordinator.toml").read_text())["test"]
+    # Independent pins: a template name alone does not partition the pool.
+    # Its ordered source paths AND bytes must differ from every other group.
+    groups = {
+        "progressive-report-archive": {
+            "worker-custody": (["pg16", "locks"], [
+                ("native-report-prefix", "native-prefix-postgres"),
+                ("legacy-worker-custody-contention", "isolated-worker"),
+                ("legacy-custody", "isolated-custody")]),
+            "relation-retention": (["pg16", "jsonb"], [
+                ("legacy-report-storage", "empty-schema"),
+                ("closed-job-custody", "closed-job-database"),
+                ("worker-report-native-reclamation", "disposable-relation")]),
+            "legacy-transport": (["pg16", "jsonb", "locks"], [
+                ("legacy-result-transport", "transport-schema")]),
+            "science-reclamation": (["pg16", "cte", "jsonb"], [
+                ("science-duplicate-reclamation", "isolated-owner")]),
+            "report-protocol": (["pg16", "jsonb", "time"], [
+                ("report-protocol", "isolated-retention")]),
+        },
+        "stalled-campaign-recovery": {
+            "campaign-selection": (["pg16", "cte"], [
+                ("backend-integration", name) for name in (
+                    "ordinary-original", "stage-selection", "settlement", "unused-checkpoint")]),
+            "worker-authority": (["pg16", "cte", "locks"], [
+                ("backend-integration", name) for name in (
+                    "diagnostics", "authority", "registered-retention", "restart-retention")]),
+            "artifact-transfer": (["pg16", "locks", "time"], [
+                ("backend-integration", name) for name in ("media", "media-uploads", "transfer-close")]),
+            "force-evidence": (["pg16", "cte", "jsonb", "time"], [
+                ("backend-integration", name) for name in ("force-cache", "force-fit", "force-precalc")]),
+        },
+    }
+    fingerprints = set()
+    for graph_name, expected_groups in groups.items():
+        graph = graphs[graph_name]
+        postgres = graph["postgres"]
+        assert {key: value for key, value in postgres.items() if key != "templates"} == {
+            "image": "postgres:16-alpine", "database": "aerodb", "user": "aerodb"}
+        assert set(postgres["templates"]) == set(expected_groups)
+        expected_cases = {}
+        for template, (inputs, cases) in expected_groups.items():
+            assert 1 <= len(cases) <= 4
+            paths = [f"scripts/dev/postgres/{name}.sql" for name in inputs]
+            assert postgres["templates"][template] == {"init_sql": paths}
+            for path in paths:
+                assert (ROOT / path).is_file() and (ROOT / path).resolve().is_relative_to(ROOT)
+            fingerprint = tuple((path, (ROOT / path).read_bytes()) for path in paths)
+            assert fingerprint not in fingerprints, (graph_name, template)
+            fingerprints.add(fingerprint)
+            for check, case in cases:
+                assert (check, case) not in expected_cases
+                expected_cases[check, case] = {
+                    "id": case, "args": [] if graph_name == "progressive-report-archive" else [case],
+                    "postgres": template}
+        if graph_name == "stalled-campaign-recovery":
+            expected_cases["backend-integration", "force-core"] = {"id": "force-core", "args": ["force-core"]}
+        cases = [(check["name"], case) for check in graph["check"] for case in check.get("cases", [])]
+        assert len(cases) == len(expected_cases)
+        assert {(check, case["id"]): case for check, case in cases} == expected_cases
+
+    capabilities = {
+        "pg16": ["current_setting('server_version_num')", ">= 160000"],
+        "cte": ["WITH RECURSIVE", "UNION ALL", "array_agg("],
+        "jsonb": ["MATERIALIZED", "repeat(", "pg_column_size(", "jsonb_build_object(", "::text::jsonb"],
+        "locks": ["pg_try_advisory_xact_lock(", "hashtextextended("],
+        "time": ["timestamp '", "interval '", "extract(epoch FROM"],
+    }
+    for name, fragments in capabilities.items():
+        source = (ROOT / f"scripts/dev/postgres/{name}.sql").read_text()
+        sql = re.sub(r"--[^\n]*", "", source).strip()
+        assert all(fragment in sql for fragment in fragments), name
+        assert re.match(r"(?:SELECT|WITH)\b", sql), name
+        assert sql.endswith(";") and sql.count(";") == 1, name
+        assert not re.search(
+            r"\b(?:CREATE|ALTER|DROP|INSERT|UPDATE|DELETE|MERGE|INTO|TRUNCATE|COPY|GRANT|REVOKE|SET|RESET|DO|CALL)\b",
+            sql, re.IGNORECASE), name
+        assert "aerodb" not in sql and "dc2_seed_" not in sql, name
