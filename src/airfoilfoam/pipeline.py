@@ -3140,23 +3140,26 @@ def _copy_case_tree(src_case: Path, dst_case: Path) -> None:
     """Copy a saved case dir into the new job (hardlinking bulk data where
     safe, falling back to a real copy across devices). Follows symlinks so a
     shared-mesh polyMesh symlink materialises as real files; skips derived
-    media/evidence dirs and stale divergence verdicts."""
+    media/evidence dirs and stale live-case markers. Historical numerical
+    recovery evidence is copied in full, without sharing writable inodes."""
     if dst_case.exists():
         shutil.rmtree(dst_case)
     dst_case.mkdir(parents=True, exist_ok=True)
     for root, dirs, files in os.walk(src_case, followlinks=True):
         rel_root = Path(root).relative_to(src_case)
+        preserved_recovery = URANS_NUMERICAL_RECOVERY_DIR in rel_root.parts
         dirs[:] = sorted(
             d
             for d in dirs
-            if d not in CONTINUATION_SKIP_DIRS and not d.startswith("processor")
+            if preserved_recovery
+            or (d not in CONTINUATION_SKIP_DIRS and not d.startswith("processor"))
         )
         dst_root = dst_case / rel_root
         dst_root.mkdir(parents=True, exist_ok=True)
         for name in sorted(files):
-            # Stale verdicts/arming from the SOURCE job must never poison the
-            # resumed run (the fresh chunk re-arms its own march budget).
-            if name in (
+            # Live verdicts/arming must not poison the fresh chunk. The same
+            # filenames inside a preserved failed pass are diagnostic receipts.
+            if not preserved_recovery and name in (
                 DIVERGENCE_MARKER_FILENAME,
                 MARCH_BUDGET_MARKER_FILENAME,
                 MARCH_STOP_MARKER_FILENAME,
@@ -3166,7 +3169,7 @@ def _copy_case_tree(src_case: Path, dst_case: Path) -> None:
             if not src.is_file():
                 continue  # dangling symlink etc.
             dst = dst_root / name
-            if _hardlinkable(rel_root / name):
+            if not preserved_recovery and _hardlinkable(rel_root / name):
                 try:
                     os.link(src, dst)
                     continue

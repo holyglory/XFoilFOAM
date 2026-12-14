@@ -500,13 +500,56 @@ def test_task_hard_time_limit_uses_budget_override():
 
 
 def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
-    src = tmp_path / "src_job" / "cases" / "c0p1_u25_a15"
+    # An ancestor's name must not exempt the live case from marker stripping.
+    src = tmp_path / "numerical_recovery" / "src_job" / "cases" / "c0p1_u25_a15"
     tcase = _make_saved_case(src)
     observation_state = '{"requested_chunk_s": 0.02}\n'
     (tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).write_text(observation_state)
-    recovery = tcase / pipeline.URANS_NUMERICAL_RECOVERY_DIR / "v2" / "event_001"
-    recovery.mkdir(parents=True)
-    (recovery / "failure.json").write_text('{"classification":"numerical"}\n')
+    marker_names = (
+        pipeline.DIVERGENCE_MARKER_FILENAME,
+        pipeline.MARCH_BUDGET_MARKER_FILENAME,
+        pipeline.MARCH_STOP_MARKER_FILENAME,
+    )
+    live_dirs = (src, tcase, tcase / "0.1", tcase / "numerical_recovery_live")
+    for live_dir in live_dirs:
+        live_dir.mkdir(exist_ok=True)
+        pipeline.write_divergence_condemnation(live_dir, "old numerical verdict")
+        for name in marker_names[1:]:
+            (live_dir / name).write_bytes(b'{"stale": true}\r\n')
+    # The real writer snapshots complete dictionaries and last-time fields,
+    # including nested diagnostics whose names resemble disposable live state.
+    for name in ("evidence", "processor_diagnostics"):
+        diagnostic = tcase / "system" / name / "receipt.bin"
+        diagnostic.parent.mkdir()
+        diagnostic.write_bytes(b"\x00failed-pass diagnostic\r\n\xff")
+    for live_case in (src, tcase):
+        event = pipeline._next_transient_recovery_event(live_case)
+        for pass_number in (1, 2):
+            pipeline._preserve_transient_failure_evidence(
+                live_case,
+                event,
+                pass_number=pass_number,
+                classification="numerical",
+                result=SimpleNamespace(
+                    command="pimpleFoam", returncode=143, timed_out=False,
+                    stdout="Time = 0.1\nFloating point exception\n",
+                ),
+                failure=pipeline.HardSolverError("old numerical verdict"),
+                start_time=0.0,
+                target_end_time=0.2,
+            )
+            receipt = event / f"pass_{pass_number}_numerical" / marker_names[0]
+            assert receipt.read_bytes() == (live_case / marker_names[0]).read_bytes()
+
+    def recovery_bytes(case_dir):
+        return {
+            path.relative_to(case_dir): path.read_bytes()
+            for live_case in (case_dir, case_dir / "transient")
+            for path in (live_case / pipeline.URANS_NUMERICAL_RECOVERY_DIR).rglob("*")
+            if path.is_file()
+        }
+
+    original_recovery = recovery_bytes(src)
     dst = tmp_path / "new_job" / "cases" / "c0p1_u25_a15"
 
     source = stage_continuation_case(src, dst)
@@ -521,8 +564,11 @@ def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
     assert (dst / "transient" / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat").is_file()
     assert read_transient_start_marker(dst / "transient") == 0.0
     assert (dst / "transient" / pipeline.URANS_FULL_OBSERVATION_MARKER).read_text() == observation_state
-    copied_recovery = dst / "transient" / recovery.relative_to(tcase)
-    assert (copied_recovery / "failure.json").read_bytes() == (recovery / "failure.json").read_bytes()
+    assert recovery_bytes(dst) == original_recovery
+    for rel in original_recovery:
+        assert not os.path.samefile(src / rel, dst / rel), (
+            f"{rel} is immutable failed-pass evidence and must be a real copy"
+        )
     # Bulk field data hardlinks (same volume); mutable files are REAL copies.
     src_u = src / "transient" / "0.1" / "U"
     dst_u = dst / "transient" / "0.1" / "U"
@@ -531,13 +577,28 @@ def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
         assert (
             os.stat(src / "transient" / rel).st_ino != os.stat(dst / "transient" / rel).st_ino
         ), f"{rel} must be a real copy (rewritten in place by the resumed run)"
-    # Derived media/evidence, VTK, stale decompositions and stale divergence
-    # verdicts never travel with a continuation.
+    # Derived live media/evidence, VTK, stale decompositions and live markers
+    # never travel with a continuation. Historical receipts above do survive.
     assert not (dst / "evidence").exists()
     assert not (dst / "images").exists()
     assert not (dst / "transient" / "VTK").exists()
     assert not (dst / "transient" / "processor0").exists()
-    assert not (dst / "transient" / "divergence_condemned.json").exists()
+    for live_dir in live_dirs:
+        for name in marker_names:
+            assert not (dst / live_dir.relative_to(src) / name).exists()
+            assert (live_dir / name).is_file(), "staging must not disarm the source"
+    # Fresh live verdicts and in-place solver writes cannot change either
+    # generation's preserved receipts, dictionaries, coefficients or fields.
+    for name in marker_names:
+        (dst / "transient" / name).write_text('{"reason":"fresh attempt"}\n')
+    for rel in ("system/controlDict", "postProcessing/forceCoeffs1/0/coefficient.dat"):
+        source_file = tcase / rel
+        original = source_file.read_bytes()
+        with (dst / "transient" / rel).open("ab") as resumed:
+            resumed.write(b"\n// resumed attempt\n")
+        assert source_file.read_bytes() == original
+    assert recovery_bytes(src) == original_recovery
+    assert recovery_bytes(dst) == original_recovery
 
 
 def test_archived_continuation_restores_recovery_provenance_and_exact_solver_clock(tmp_path):
