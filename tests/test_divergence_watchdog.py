@@ -14,6 +14,7 @@ excursions with sign flips) — not like the detector's implementation.
 from __future__ import annotations
 
 import math
+import os
 import signal
 import time as time_mod
 from pathlib import Path
@@ -43,12 +44,16 @@ _HEADER = (
 def _write_coeff(path: Path, rows: list[tuple[float, float, float]]) -> None:
     """OpenFOAM-shaped coefficient.dat: (time, cd, cl) rows under the real header."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    foundation = path.stem.split("_", 1)[0] == "forceCoeffs"
     lines = [
         "# forceCoeffs forceCoeffs1 write:",
-        _HEADER,
+        "# Time Cm Cd Cl" if foundation else _HEADER,
     ]
     for t, cd, cl in rows:
-        lines.append(f"{t:.10g}\t{cd:.8g}\t0\t0\t{cl:.8g}\t0\t0\t-0.01\t0\t0\t0\t0\t0")
+        if foundation:
+            lines.append(f"{t:.10g}\t-0.01\t{cd:.8g}\t{cl:.8g}")
+        else:
+            lines.append(f"{t:.10g}\t{cd:.8g}\t0\t0\t{cl:.8g}\t0\t0\t-0.01\t0\t0\t0\t0\t0")
     path.write_text("\n".join(lines) + "\n")
 
 
@@ -217,7 +222,10 @@ def _running(job_id: str, phase: JobPhase) -> JobStatus:
     return JobStatus(job_id=job_id, state=JobState.running, phase=phase)
 
 
-def test_check_and_condemn_kills_case_and_writes_truthful_marker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("filename", [
+    "coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat",
+])
+def test_check_and_condemn_kills_case_and_writes_truthful_marker(tmp_path, monkeypatch, filename):
     store = JobStore(Settings(data_dir=tmp_path / "data"))
     job_id = "j-div"
     store.write_status(_running(job_id, JobPhase.solving_urans))
@@ -225,11 +233,11 @@ def test_check_and_condemn_kills_case_and_writes_truthful_marker(tmp_path, monke
     bad_case = job_dir / "cases" / "c1_u15_a0" / "transient"
     good_case = job_dir / "cases" / "c1_u15_a4" / "transient"
     _write_coeff(
-        bad_case / "postProcessing" / "forceCoeffs1" / "0.05" / "coefficient.dat",
+        bad_case / "postProcessing" / "forceCoeffs1" / "0.05" / filename,
         _diverged_rows(),
     )
     _write_coeff(
-        good_case / "postProcessing" / "forceCoeffs1" / "0.05" / "coefficient.dat",
+        good_case / "postProcessing" / "forceCoeffs1" / "0.05" / filename,
         _post_stall_rows(),
     )
 
@@ -363,10 +371,13 @@ def test_check_and_condemn_only_monitors_solving_phases(tmp_path, monkeypatch):
     assert read_divergence_condemnation(case) is None
 
 
-def test_stale_coefficient_segments_are_ignored(tmp_path):
+@pytest.mark.parametrize("filename", [
+    "coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat",
+])
+def test_stale_coefficient_segments_are_ignored(tmp_path, filename):
     """A live process's stale coefficient segment must not be observed."""
     case = tmp_path / "job" / "cases" / "c1"
-    coeff = case / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat"
+    coeff = case / "postProcessing" / "forceCoeffs1" / "0" / filename
     _write_coeff(coeff, _diverged_rows())
     processes = [
         {
@@ -381,6 +392,58 @@ def test_stale_coefficient_segments_are_ignored(tmp_path):
         (case.resolve(), coeff)
     ]
     assert tasks._live_coefficient_segments(processes, now + 3600.0) == []
+    coeff.unlink()
+    assert tasks._live_coefficient_segments(processes, now) == []
+
+
+@pytest.mark.parametrize("stem", ["coefficient", "forceCoeffs"])
+def test_watchdog_restart_generation_resets_verdict_and_never_borrows_old(tmp_path, monkeypatch, stem):
+    store = JobStore(Settings(data_dir=tmp_path / "data"))
+    job_id = "numbered-retry"
+    store.write_status(_running(job_id, JobPhase.solving_rans))
+    case = store.job_dir(job_id) / "cases/c2_u166"
+    directory = case / "postProcessing/forceCoeffs1/0"
+    processes = [{"pid": 4321, "cwd": str(case), "solver_mode": "rans", "command": "rhoSimpleFoam"}]
+    monkeypatch.setattr(JobStore, "job_process_details", lambda *_: processes)
+    kills = []
+    monkeypatch.setattr(tasks, "_kill_pids", lambda pids, sig: kills.append((list(pids), sig)))
+    now = time_mod.time()
+    classic = directory / f"{stem}.dat"
+    _write_coeff(classic, _diverged_rows())
+    os.utime(classic, (now + 100, now + 100))
+    watchdog = _watchdog()
+    for beat in range(DIVERGENCE_CL_CONSECUTIVE - 1):
+        tasks._check_and_condemn_divergence(store, job_id, watchdog, now=now + beat)
+    assert kills == []
+
+    # A cold retry starts a new file at a lower iteration. Its consecutive
+    # beats must not inherit the previous generation's nearly-triggered count.
+    current = directory / f"{stem}_0.dat"
+    _write_coeff(current, _diverged_rows(t0=0.01))
+    os.utime(current, (now, now))
+    assert tasks._live_coefficient_segments(processes, now) == [(case.resolve(), current)]
+    for beat in range(DIVERGENCE_CL_CONSECUTIVE - 1):
+        tasks._check_and_condemn_divergence(store, job_id, watchdog, now=now + 10 + beat)
+    assert kills == []
+    tasks._check_and_condemn_divergence(store, job_id, watchdog, now=now + 20)
+    assert kills == [([4321], signal.SIGTERM)]
+    (case / DIVERGENCE_MARKER_FILENAME).unlink()  # pipeline re-arms a retry
+
+    # _10 must supersede _2 numerically. Neither the old condemned tail nor
+    # an empty/malformed current generation may produce a verdict.
+    _write_coeff(directory / f"{stem}_2.dat", _diverged_rows())
+    current = directory / f"{stem}_10.dat"
+    for content in ("", "# Time Cl\n", "# Time Cl\ninvalid row\n"):
+        current.write_text(content)
+        os.utime(current, (now, now))
+        assert tasks._live_coefficient_segments(processes, now) == [(case.resolve(), current)]
+        for beat in range(DIVERGENCE_CL_CONSECUTIVE + 1):
+            tasks._check_and_condemn_divergence(store, job_id, watchdog, now=now + 30 + beat)
+        assert len(kills) == 1
+    _write_coeff(current, _post_stall_rows())
+    os.utime(current, (now - 3600, now - 3600))
+    # A stale current generation does not make an older fresh file live again.
+    assert tasks._live_coefficient_segments(processes, now) == []
 
 
 # --------------------------------------------------------------------------- #

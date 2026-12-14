@@ -1057,6 +1057,45 @@ def test_api_running_guard_and_delete_status_codes(tmp_path):
     assert client.delete("/jobs/retention-api-missing").status_code == 404
 
 
+def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path):
+    from airfoilfoam.closed_progressive_retention import _preserved_solver_tree
+
+    root = tmp_path / "job"
+    solver = root / "cases" / "foil" / "transient_a2" / "postProcessing" / "forceCoeffs1" / "0"
+    _write(solver / "coefficient.dat", b"classic generation")
+    _write(solver / "coefficient_0.dat", b"older numbered generation")
+    current = _write(solver / "coefficient_12.dat", b"current numbered generation")
+
+    preserved = _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
+
+    assert preserved["sample"] == {
+        "path": current.relative_to(root).as_posix(),
+        "sha256": hashlib.sha256(current.read_bytes()).hexdigest(),
+        "byteSize": current.stat().st_size,
+    }
+    assert (solver / "coefficient.dat").is_file()
+    assert (solver / "coefficient_0.dat").is_file()
+
+    mixed = _write(solver / "forceCoeffs.dat", b"mixed dialect")
+    with pytest.raises(JobRetentionRefused, match="ambiguous force coefficient dialects"):
+        _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
+    mixed.unlink()
+
+    segment_alias = _write(solver.parent / "0.0" / "coefficient.dat", b"aliased segment")
+    with pytest.raises(JobRetentionRefused, match="ambiguous force coefficient segments"):
+        _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
+    segment_alias.unlink()
+
+    _write(solver / "coefficient_01.dat", b"ambiguous generation")
+    with pytest.raises(JobRetentionRefused, match="ambiguous force coefficient generations"):
+        _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
+
+    (solver / "coefficient_01.dat").unlink()
+    current.write_bytes(b"")
+    with pytest.raises(JobRetentionRefused, match="current force coefficient generation is empty"):
+        _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
+
+
 @pytest.mark.parametrize("mode", ["no-media", "rans-images", "urans-images", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-foreign-method", "urans-foreign-solver"])
 def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, monkeypatch, mode):
     keep_media = mode != "no-media"
@@ -1730,6 +1769,8 @@ def test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_
         folder = root / directory
         members = {
             "openfoam/postProcessing/forceCoeffs.dat": (b"0 0.4 0.03 0\n" * 9000) + bytes([n]),
+            "openfoam/postProcessing/forceCoeffs_0.dat": b"older numbered generation" + bytes([n]),
+            "openfoam/postProcessing/forceCoeffs_2.dat": b"current numbered generation" + bytes([n]),
             "time_directories/1/U": (b"isolated stored field fixture\n" * 3200) + bytes([n]),
             "openfoam/logs/transient_a0/source.log": b"isolated stored log" + bytes([n]),
         }
@@ -1757,6 +1798,8 @@ def test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_
             "evidence_manifest.json": "manifest",
             "engine_evidence.tar.zst": "engine_bundle",
             "openfoam/postProcessing/forceCoeffs.dat": "force_coefficients",
+            "openfoam/postProcessing/forceCoeffs_0.dat": "force_coefficients",
+            "openfoam/postProcessing/forceCoeffs_2.dat": "force_coefficients",
             "time_directories/1/U": "field_data",
             "openfoam/logs/transient_a0/source.log": "log",
         }
@@ -1899,7 +1942,7 @@ def test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_
             return json.loads(response["body"])["result"]
 
         plan = signed_request()
-        assert plan["files"] == 8 and all(
+        assert plan["files"] == 12 and all(
             not (root / p["directory"] / historical_raw_restore.MARKER).exists() for p in proofs
         )
         readbacks = []
@@ -1912,6 +1955,7 @@ def test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_
                 and resp.headers["x-historical-raw-source"] == "registered-hub"
             )
             sample = plan["historicalSamples"][c["point_content_signature"]]
+            assert sample["path"] == "openfoam/postProcessing/forceCoeffs_2.dat"
             member = read(p, sample["path"], force=True)
             assert member.status_code == 200 and member.headers["x-historical-raw-source"] == "registered-hub"
             assert member.headers["x-gcs-generation"] == resp.headers["x-gcs-generation"]
@@ -1988,6 +2032,8 @@ def test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_
             for name in (
                 "engine_evidence.tar.zst",
                 "openfoam/postProcessing/forceCoeffs.dat",
+                "openfoam/postProcessing/forceCoeffs_0.dat",
+                "openfoam/postProcessing/forceCoeffs_2.dat",
                 "time_directories/1/U",
                 "openfoam/logs/transient_a0/source.log",
             ):

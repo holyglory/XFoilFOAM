@@ -50,7 +50,10 @@ from .pipeline import (
     write_march_stop,
 )
 from .storage import JobStore
-from .openfoam.dialects import FORCE_COEFFICIENT_FILENAMES
+from .openfoam.dialects import (
+    FORCE_COEFFICIENT_FILENAMES,
+    current_force_coefficient_file,
+)
 
 HEARTBEAT_INTERVAL_S = 10
 
@@ -78,21 +81,36 @@ def newest_progress_file_mtime(job_dir: Path) -> Optional[float]:
     caller short-circuits on cheap status.json evidence first."""
     newest: Optional[float] = None
     cases_root = job_dir / "cases"
-    if not cases_root.exists():
+    try:
+        cases_root = cases_root.resolve()
+        cases_root.relative_to(job_dir.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not cases_root.is_dir():
         return None
     for root, _dirs, files in os.walk(cases_root):
-        in_frames = "frames" in Path(root).parts[-2:]
+        directory = Path(root)
+        in_frames = "frames" in directory.parts[-2:]
+        tokens = []
+        if directory.parts[-3:-1] == ("postProcessing", "forceCoeffs1"):
+            for filename in FORCE_COEFFICIENT_FILENAMES:
+                coeff = current_force_coefficient_file(directory, filename)
+                if coeff is not None and coefficient_tail(coeff):
+                    tokens.append(coeff)
         for name in files:
             if (
-                name not in FORCE_COEFFICIENT_FILENAMES
-                and not name.endswith(".vtu")
+                not name.endswith(".vtu")
                 and not name.endswith(".vtk")
                 and not (in_frames and name.endswith(".png"))
             ):
                 continue
+            tokens.append(directory / name)
+        for token in tokens:
             try:
-                mtime = (Path(root) / name).stat().st_mtime
-            except OSError:
+                if not token.resolve().is_relative_to(cases_root):
+                    continue
+                mtime = token.stat().st_mtime
+            except (OSError, RuntimeError):
                 continue
             if newest is None or mtime > newest:
                 newest = mtime
@@ -263,7 +281,9 @@ def coefficient_tail(path: Path, max_rows: int = DIVERGENCE_TAIL_ROWS) -> list[t
         if len(parts) <= max(time_col, cl_col):
             continue
         try:
-            rows.append((float(parts[time_col]), float(parts[cl_col])))
+            t, cl = float(parts[time_col]), float(parts[cl_col])
+            if math.isfinite(t) and math.isfinite(cl):
+                rows.append((t, cl))
         except ValueError:
             continue
     return rows[-max_rows:]
@@ -400,6 +420,31 @@ class DivergenceWatchdog:
         return state.condemned_reason
 
 
+def _current_coefficient_segments(
+    case_root: Path, *, include_nested: bool = False
+) -> list[Path]:
+    """One generation per directory/dialect, contained in this case.
+
+    Watchdogs use the exact solver cwd. Runtime progress retains its existing
+    fixed-depth nested-case search without walking unrelated output trees.
+    """
+    segments = []
+    depths = ("", "*", "*/*", "*/*/*") if include_nested else ("",)
+    for depth in depths:
+        prefix = f"{depth}/" if depth else ""
+        for directory in case_root.glob(f"{prefix}postProcessing/forceCoeffs1/*"):
+            try:
+                if not directory.resolve().is_relative_to(case_root):
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            for filename in FORCE_COEFFICIENT_FILENAMES:
+                coeff = current_force_coefficient_file(directory, filename)
+                if coeff is not None:
+                    segments.append(coeff)
+    return segments
+
+
 def _live_coefficient_segments(
     processes: list[dict],
     now: float,
@@ -428,22 +473,18 @@ def _live_coefficient_segments(
             case_root = Path(str(raw_cwd)).resolve()
         except (OSError, RuntimeError):
             continue
-        for filename in FORCE_COEFFICIENT_FILENAMES:
-            for coeff in case_root.glob(
-                f"postProcessing/forceCoeffs1/*/{filename}"
-            ):
-                try:
-                    mtime = coeff.stat().st_mtime
-                except OSError:
-                    continue
-                if now - mtime > DIVERGENCE_ACTIVE_WINDOW_S:
-                    continue
-                best = newest_per_case.get(case_root)
-                if best is None or mtime > best[0]:
-                    newest_per_case[case_root] = (mtime, coeff)
+        for coeff in _current_coefficient_segments(case_root):
+            try:
+                mtime = coeff.stat().st_mtime
+            except OSError:
+                continue
+            best = newest_per_case.get(case_root)
+            if best is None or mtime > best[0]:
+                newest_per_case[case_root] = (mtime, coeff)
     return [
         (case_root, coeff)
-        for case_root, (_mtime, coeff) in newest_per_case.items()
+        for case_root, (mtime, coeff) in newest_per_case.items()
+        if now - mtime <= DIVERGENCE_ACTIVE_WINDOW_S
     ]
 
 
@@ -1091,30 +1132,29 @@ def _active_case_progress_mtime(
 
     if not case_slug:
         return None
-    cases_root = (job_dir / "cases").resolve()
-    case_root = (cases_root / case_slug).resolve()
     try:
+        cases_root = (job_dir / "cases").resolve()
+        cases_root.relative_to(job_dir.resolve())
+        case_root = (cases_root / case_slug).resolve()
         case_root.relative_to(cases_root)
-    except ValueError:
+    except (OSError, RuntimeError, ValueError):
         return None
     if not case_root.is_dir():
         return None
 
-    newest: Optional[float] = None
-    for depth in ("", "*", "*/*", "*/*/*"):
-        prefix = f"{depth}/" if depth else ""
-        for filename in FORCE_COEFFICIENT_FILENAMES:
-            pattern = (
-                f"{prefix}postProcessing/forceCoeffs1/*/{filename}"
-            )
-            for coeff in case_root.glob(pattern):
-                try:
-                    mtime = coeff.stat().st_mtime
-                except OSError:
-                    continue
-                if newest is None or mtime > newest:
-                    newest = mtime
-    return newest
+    newest: Optional[tuple[float, Path]] = None
+    for coeff in _current_coefficient_segments(case_root, include_nested=True):
+        try:
+            mtime = coeff.stat().st_mtime
+        except OSError:
+            continue
+        if newest is None or mtime > newest[0]:
+            newest = (mtime, coeff)
+    # Validate only after selecting the current file. A malformed generation
+    # cannot make an earlier segment's timestamp look like current progress.
+    if newest is None or not coefficient_tail(newest[1]):
+        return None
+    return newest[0]
 
 
 def _runtime_last_progress_at(

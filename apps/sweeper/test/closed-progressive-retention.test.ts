@@ -828,7 +828,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         VALUES(${child},'cancelled',${child},'failed',${foil},${revision},${JSON.stringify(req)}::jsonb)`);
     }
     const directory = "cases/foil/transient_a1";
-    const sample = { path: directory + "/postProcessing/forces/0/coefficient.dat", sha256: sha("0.1 0.03"), byteSize: 8 };
+    const sample = { path: directory + "/postProcessing/forceCoeffs1/0/coefficient_0.dat", sha256: sha("0.1 0.03"), byteSize: 8 };
     const kept = { directory, treeSha256: "a".repeat(64), entries: 6, files: 2, byteSize: 80, allocatedBytes: 8192, sample, ...(linked?{linkedContinuation:{jobId:child,caseSlug:childCase,sharedFiles:2,otherLinks:3,pathSetSha256:"d".repeat(64)}}:{}) };
     const unit = {unitId:randomUUID(),token:randomUUID(),alpha:0,activeBudgetSeconds:900};
     const envelope = sealProgressiveRemoteExecution({solverId:solver,promiseId,scope:{executionContract:"progressive-cfd-v1",
@@ -889,6 +889,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     const options = {now:clock,ageMs:1,timeoutMs:3000,keepMedia:true,preserveSolver:directory,...(linked?{linkedContinuation:child+"/"+childCase}:{})};
     try {
       const preview = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      const retainedSamplePath = sample.path;
+      sample.path += ".bak";
+      await expect(closedProgressiveJob(db, backend, id, { ...options, inspect: true })).rejects.toThrow(/Unreported solver/);
+      sample.path = retainedSamplePath;
       const pinned = {...options, expectedPlan:preview.plan.plan!,expectedMediaSha256:preview.mediaSha256,expectedScientificSha256:preview.scientificSha256};
       expect(routes).toContain(`/jobs/${id}/files/${sample.path}`);
       expect(routes).toContain(`/api/media/jobs/${id}/${sample.path}`);

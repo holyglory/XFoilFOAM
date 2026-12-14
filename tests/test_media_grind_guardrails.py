@@ -676,14 +676,17 @@ def test_stall_detector_spares_advancing_tokens_and_quiet_phases():
     assert tasks.stall_reason(None, 0, None, now, 20 * 60.0) is None
 
 
-def test_newest_progress_file_mtime_tracks_coeffs_frames_and_vtus(tmp_path):
+@pytest.mark.parametrize("filename", [
+    "coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat",
+])
+def test_newest_progress_file_mtime_tracks_coeffs_frames_and_vtus(tmp_path, filename):
     job_dir = tmp_path / "job"
-    coeff = job_dir / "cases" / "c1_u25" / "transient" / "postProcessing" / "forceCoeffs1" / "0.4" / "coefficient.dat"
+    coeff = job_dir / "cases" / "c1_u25" / "transient" / "postProcessing" / "forceCoeffs1" / "0.4" / filename
     coeff.parent.mkdir(parents=True)
-    coeff.write_text("# t cl cd\n0.4 0.5 0.05\n")
+    coeff.write_text("# Time Cl Cd\n0.4 0.5 0.05\n")
     old = time_mod.time() - 3 * 3600.0
     os.utime(coeff, (old, old))
-    assert tasks.newest_progress_file_mtime(job_dir) == pytest.approx(old, abs=2.0)
+    assert tasks.newest_progress_file_mtime(job_dir) == pytest.approx(old, rel=0, abs=2.0)
 
     # an advancing frame PNG is a progress token (media stage IS advancing)
     png = job_dir / "cases" / "c1_u25" / "a0" / "frames" / "vorticity" / "f0003.png"
@@ -769,7 +772,10 @@ def test_parallel_runtime_case_observation_never_borrows_unrelated_aoa():
     assert aoa is None
 
 
-def test_active_case_progress_mtime_is_targeted_and_never_invented(tmp_path):
+@pytest.mark.parametrize("filename", [
+    "coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat",
+])
+def test_active_case_progress_mtime_is_targeted_and_never_invented(tmp_path, filename):
     """Only the selected case's real coefficient append advances progress."""
     job_dir = tmp_path / "job"
     active_slug = "c1_u50_am4"
@@ -782,7 +788,7 @@ def test_active_case_progress_mtime_is_targeted_and_never_invented(tmp_path):
         / "postProcessing"
         / "forceCoeffs1"
         / "0.02"
-        / "coefficient.dat"
+        / filename
     )
     sibling = (
         job_dir
@@ -792,7 +798,7 @@ def test_active_case_progress_mtime_is_targeted_and_never_invented(tmp_path):
         / "postProcessing"
         / "forceCoeffs1"
         / "0.02"
-        / "coefficient.dat"
+        / filename
     )
     active.parent.mkdir(parents=True)
     sibling.parent.mkdir(parents=True)
@@ -804,10 +810,108 @@ def test_active_case_progress_mtime_is_targeted_and_never_invented(tmp_path):
     os.utime(sibling, (sibling_mtime, sibling_mtime))
 
     assert tasks._active_case_progress_mtime(job_dir, active_slug) == pytest.approx(
-        active_mtime, abs=2.0
+        active_mtime, rel=0, abs=2.0
     )
     assert tasks._active_case_progress_mtime(job_dir, "missing") is None
     assert tasks._active_case_progress_mtime(job_dir, None) is None
+
+
+@pytest.mark.parametrize("stem", ["coefficient", "forceCoeffs"])
+def test_runtime_progress_follows_numbered_restart_without_borrowing_old(tmp_path, stem):
+    """Replay the cold retry: a lower iteration in a new file is real progress."""
+    job = tmp_path / "job"
+    slug = "c2_u166"
+    directory = job / "cases" / slug / "postProcessing/forceCoeffs1/0"
+    directory.mkdir(parents=True)
+    classic = directory / f"{stem}.dat"
+    classic.write_text("# Time Cl\n1276 0.2\n")
+    now = time_mod.time()
+    os.utime(classic, (now + 100, now + 100))  # mtime must not select the old run
+    process = {"case_slug": slug, "solver_mode": "rans", "cwd": str(directory.parents[2])}
+
+    def assert_progress(stamp):
+        observed = tasks._active_case_progress_mtime(job, slug)
+        assert observed == pytest.approx(stamp, rel=0, abs=0.001)
+        assert tasks.newest_progress_file_mtime(job) == pytest.approx(stamp, rel=0, abs=0.001)
+        assert tasks._runtime_last_progress_at(process, None, observed) == datetime.fromtimestamp(observed, timezone.utc)
+
+    for i, iteration in enumerate((578, 1219, 1328)):
+        current = directory / f"{stem}_0.dat"
+        current.write_text(f"# Time Cl\n{iteration} 0.3\n")
+        stamp = now + 10 * i
+        os.utime(current, (stamp, stamp))
+        assert_progress(stamp)
+
+    # Numeric generation order wins over lexicographic order and timestamps.
+    for suffix in ("2", "10"):
+        path = directory / f"{stem}_{suffix}.dat"
+        path.write_text("# Time Cl\n20 0.4\n")
+        os.utime(path, (now - int(suffix), now - int(suffix)))
+    assert_progress(now - 10)
+
+    # A malformed current generation cannot borrow any older file's rows/mtime.
+    current = directory / f"{stem}_10.dat"
+    for content in ("", "# Time Cl\n", "# Time Cl\ninvalid row\n", "# Time Cl\n20 nan\n"):
+        current.write_text(content)
+        assert tasks._active_case_progress_mtime(job, slug) is None
+        assert tasks.newest_progress_file_mtime(job) is None
+    current.write_text("# Time Cl\n20 0.4\n")
+    os.utime(current, (now - 3600, now - 3600))
+    assert_progress(now - 3600)
+
+
+@pytest.mark.parametrize("stem", ["coefficient", "forceCoeffs"])
+def test_progress_ignores_noncanonical_numbered_names_and_unrelated_paths(tmp_path, stem):
+    job = tmp_path / "job"
+    case = job / "cases/c1"
+    directory = case / "postProcessing/forceCoeffs1/0"
+    directory.mkdir(parents=True)
+    for suffix in ("-1", "+1", "1.0", "1e2", "", "one", "١", "1.dat.bak"):
+        (directory / f"{stem}_{suffix}.dat").write_text("# Time Cl\n1 0.2\n")
+    (case / f"{stem}_10.dat").write_text("# Time Cl\n1 0.2\n")
+    assert tasks._active_case_progress_mtime(job, "c1") is None
+    assert tasks.newest_progress_file_mtime(job) is None
+    assert tasks._live_coefficient_segments(
+        [{"cwd": str(case), "solver_mode": "rans"}], time_mod.time()
+    ) == []
+
+
+@pytest.mark.parametrize("stem", ["coefficient", "forceCoeffs"])
+@pytest.mark.parametrize("escape", ["file", "segment", "ancestor", "case"])
+def test_progress_readers_never_follow_symlink_escapes(tmp_path, stem, escape):
+    job = tmp_path / "job"
+    case = job / "cases/c1"
+    external = tmp_path / "outside-case"
+    external.mkdir()
+    source = external / f"{stem}_10.dat"
+    source.write_text("# Time Cl\n1 0.2\n")
+    directory = case / "postProcessing/forceCoeffs1/0"
+    if escape == "file":
+        directory.mkdir(parents=True)
+        (directory / f"{stem}_10.dat").symlink_to(source)
+        # A rejected current file must not expose the valid classic file.
+        (directory / f"{stem}.dat").write_text("# Time Cl\n2 0.3\n")
+    elif escape == "segment":
+        directory.parent.mkdir(parents=True)
+        directory.symlink_to(external, target_is_directory=True)
+    elif escape == "ancestor":
+        case.mkdir(parents=True)
+        (case / "postProcessing").symlink_to(external, target_is_directory=True)
+        nested = external / "forceCoeffs1/0"
+        nested.mkdir(parents=True)
+        (nested / source.name).write_text(source.read_text())
+    else:
+        case.parent.mkdir(parents=True)
+        case.symlink_to(external, target_is_directory=True)
+        nested = external / "postProcessing/forceCoeffs1/0"
+        nested.mkdir(parents=True)
+        (nested / source.name).write_text(source.read_text())
+    assert tasks._active_case_progress_mtime(job, "c1") is None
+    assert tasks.newest_progress_file_mtime(job) is None
+    if escape != "case":
+        assert tasks._live_coefficient_segments(
+            [{"cwd": str(case), "solver_mode": "rans"}], time_mod.time()
+        ) == []
 
 
 def test_parallel_runtime_progress_never_borrows_newer_sibling_status_token():

@@ -98,6 +98,15 @@ from .openfoam.budget import (
     case_solver_remaining_seconds,
 )
 from .openfoam.execution import is_compressible, is_density_based
+from .openfoam.steady_retry import (
+    STEADY_RETRY_EVIDENCE_DIR,
+    complete_steady_retry_transfer,
+    preserve_failed_steady_pass,
+    recover_steady_retry_transfers,
+    require_steady_retry_custody,
+    restage_published_steady_retry_evidence,
+    stage_steady_retry_evidence,
+)
 from .openfoam.acoustic_startup import acoustic_startup_step
 from .openfoam.potential_initialization import (
     PRESSURE_INITIALIZATION_DIR,
@@ -8063,12 +8072,21 @@ def _archive_case_evidence(
     """Copy immutable raw evidence for this AoA and write manifest + bundle."""
     evidence_rel = Path(image_subdir) / "evidence" if image_subdir else Path("evidence")
     evidence_dir = case_dir / evidence_rel
+    settings = get_settings()
+    # Finish an interrupted authenticated handoff before replacing its outer
+    # archive, then retain existing diagnostic payloads across finalizer retries.
+    recover_steady_retry_transfers(case_dir)
+    restage_published_steady_retry_evidence(case_dir, evidence_dir, settings.evidence_zstd_level)
     if evidence_dir.exists():
         shutil.rmtree(evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
     entries: list[dict[str, object]] = []
     raw_dir = evidence_dir / "openfoam"
+    retry_entries, retry_transfers = stage_steady_retry_evidence(
+        case_dir, evidence_dir, outcome.spec, settings.evidence_zstd_level,
+    )
+    entries.extend(retry_entries)
     _copy_tree_files(case_dir / "system", raw_dir / "system", entries, "dictionary", manifest_base=evidence_dir)
     _copy_tree_files_classified(
         case_dir / "constant",
@@ -8231,6 +8249,7 @@ def _archive_case_evidence(
             if missing:
                 unavailable[role] = missing
 
+    entries.sort(key=lambda entry: str(entry["path"]))
     manifest = {
         "schemaVersion": 2,
         "engine": (
@@ -8268,9 +8287,9 @@ def _archive_case_evidence(
         "files": entries,
     }
     manifest_path = evidence_dir / "evidence_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
 
-    settings = get_settings()
     publication = create_local_evidence_archive(evidence_dir, settings)
     try:
         publication = publish_evidence_archive(publication, settings)
@@ -8376,6 +8395,7 @@ def _archive_case_evidence(
             )
         )
     outcome.evidence_artifacts = artifacts
+    complete_steady_retry_transfer(case_dir, evidence_dir, publication, manifest_bytes, retry_transfers)
     if publication.remote and settings.evidence_remote_only:
         bundle_artifact = next(
             artifact for artifact in artifacts if artifact.kind == "engine_bundle"
@@ -9328,6 +9348,7 @@ def run_case(
             if mesh_dir is not None:
                 _link_mesh(case_dir, mesh_dir, runner)
 
+        require_steady_retry_custody(case_dir)
         write_case(steady_solver_params)
 
         if mesh_dir is None:
@@ -9336,7 +9357,10 @@ def run_case(
             outcome.n_cells = mesher.cell_count(resolved) if hasattr(mesher, "cell_count") else 0
         _check_cancel(cancel_check)
 
+        native_steady_result: Optional[RunResult] = None
+
         def solve_once(sp) -> "RunResult":
+            nonlocal native_steady_result
             _check_cancel(cancel_check)
             write_case(sp)
             # Each steady attempt earns its own divergence verdict (the upwind
@@ -9368,6 +9392,7 @@ def run_case(
                 case_dir, runner, sp, n_proc, steady_timeout, seeded=seeded,
                 cancel_check=lambda: _check_cancel(cancel_check),
             )
+            native_steady_result = res
             _check_cancel(cancel_check)
             try:
                 check_material_domain(case_dir, res)
@@ -9393,6 +9418,9 @@ def run_case(
         if not _is_forced_physical_compressible_transient(runner, solver_params):
             res = solve_once(steady_solver_params)
             if not res.ok and steady_solver_params.momentum_scheme != "upwind":
+                preserve_failed_steady_pass(
+                    case_dir, native_steady_result, spec=spec, settings=get_settings(), retry_trigger=res,
+                )
                 outcome.first_order_fallback = True
                 res = solve_once(steady_solver_params.model_copy(update={"momentum_scheme": "upwind"}))
             if solver_params.force_transient and not res.ok:
@@ -10392,6 +10420,7 @@ def _solve_cold_marched(
 ):
     """Cold-start the first AoA of a polar (build case, reuse mesh, potentialFoam,
     or a cached-solution seed from a previous job when one is close enough)."""
+    require_steady_retry_custody(polar_dir)
     dialect = dialect_for_runner(runner)
 
     def write_case(sp):
@@ -10440,6 +10469,7 @@ def _solve_cold_marched(
 
     res = solve_once(solver_params)
     if not res.ok and solver_params.momentum_scheme != "upwind":
+        preserve_failed_steady_pass(polar_dir, res, spec=spec, settings=get_settings())
         outcome.first_order_fallback = True
         res = solve_once(solver_params.model_copy(update={"momentum_scheme": "upwind"}))
     return res
@@ -10505,6 +10535,7 @@ def _clear_steady_march_working_state(polar_dir: Path) -> None:
     this is called.  Only numeric time directories, decomposed processor
     directories, and mutable post-processing output are removed.
     """
+    require_steady_retry_custody(polar_dir)
     if not polar_dir.exists():
         return
     for child in polar_dir.iterdir():

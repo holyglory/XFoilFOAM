@@ -7,6 +7,8 @@ an adapter instead of branching on distribution strings throughout execution.
 """
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -249,17 +251,146 @@ FORCE_COEFFICIENT_FILENAMES: tuple[str, ...] = tuple(
 )
 
 
-def find_force_coefficient_files(case_dir: Path) -> list[Path]:
-    """All forceCoeffs segments across supported OpenFOAM output dialects."""
+def force_coefficient_file_generation(name: str) -> tuple[str, int] | None:
+    """Return (dialect filename, generation), or None for an unrelated name.
 
-    files: list[Path] = []
+    The classic filename is generation -1. OpenFOAM restart output uses
+    ``<stem>_<nonnegative decimal integer>.dat``; only ASCII digits count.
+    """
     for filename in FORCE_COEFFICIENT_FILENAMES:
-        files.extend(case_dir.glob(f"postProcessing/forceCoeffs1/*/{filename}"))
+        if name == filename:
+            return filename, -1
+        stem = Path(filename).stem
+        match = re.fullmatch(rf"{re.escape(stem)}_([0-9]+)\.dat", name)
+        if match is not None:
+            try:
+                return filename, int(match.group(1))
+            except ValueError:
+                # An unbounded digit string is not a usable generation name.
+                return None
+    return None
 
-    def start_time(path: Path) -> float:
-        try:
-            return float(path.parent.name)
-        except ValueError:
-            return -1.0
 
-    return sorted(set(files), key=lambda path: (start_time(path), path.name))
+def current_force_coefficient_file(directory: Path, filename: str) -> Path | None:
+    """Resolve one dialect's current generation in exactly this directory.
+
+    Pass ``dialect.coefficient_filename``. Numbered generations supersede the
+    classic file, ordered numerically rather than by mtime or sample time.
+    Selection precedes file validation: an unusable current generation never
+    falls back to an older one. An empty/malformed regular file is returned so
+    readers can report unavailable data without borrowing earlier samples.
+    Duplicate spellings of the newest numeric generation are ambiguous and
+    fail closed. Callers traversing a case must also keep directory ancestors
+    in that case.
+    """
+    if filename not in FORCE_COEFFICIENT_FILENAMES:
+        raise ValueError(f"Unsupported force-coefficient filename: {filename}")
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+        candidates = []
+        for path in directory.iterdir():
+            generation = force_coefficient_file_generation(path.name)
+            if generation is not None and generation[0] == filename:
+                candidates.append((generation[1], path.name, path))
+        if not candidates:
+            return None
+        newest_generation = max(candidate[0] for candidate in candidates)
+        newest = [candidate for candidate in candidates if candidate[0] == newest_generation]
+        if len(newest) != 1:
+            return None
+        selected = newest[0][2]
+        if (
+            selected.is_symlink()
+            or not selected.is_file()
+            or selected.resolve(strict=True).parent != directory.resolve(strict=True)
+        ):
+            return None
+        return selected
+    except (OSError, RuntimeError):
+        return None
+
+
+def find_force_coefficient_files(case_dir: Path) -> list[Path]:
+    """Return current histories without falling back past an unusable latest segment.
+
+    A retry may leave ``coefficient.dat`` beside numbered generations in one
+    segment. Resolve that choice through :func:`current_force_coefficient_file`
+    instead of globbing the legacy name. Numeric segment directories are
+    ordered by their finite start time; aliases with the same start time are
+    ambiguous. A segment containing both dialect families is also ambiguous.
+    If the newest numeric segment cannot select exactly one safe current file,
+    return no histories: callers using the last item must never certify an old
+    pass instead. An unusable earlier segment is omitted when a later genuine
+    continuation exists. Non-finite directory names remain unrelated output.
+    """
+    case_dir = Path(case_dir)
+    try:
+        if case_dir.is_symlink() or not case_dir.is_dir():
+            return []
+        case_root = case_dir.resolve(strict=True)
+        post_processing = case_dir / "postProcessing"
+        force_root = post_processing / "forceCoeffs1"
+        if (
+            post_processing.is_symlink()
+            or force_root.is_symlink()
+            or not post_processing.is_dir()
+            or not force_root.is_dir()
+        ):
+            return []
+        resolved_force_root = force_root.resolve(strict=True)
+        if (
+            resolved_force_root.parent != post_processing.resolve(strict=True)
+            or not resolved_force_root.is_relative_to(case_root)
+        ):
+            return []
+
+        by_start: dict[float, list[Path]] = {}
+        for segment in force_root.iterdir():
+            try:
+                start = float(segment.name)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(start):
+                continue
+            by_start.setdefault(start, []).append(segment)
+
+        def segment_file(segment: Path) -> Path | None:
+            if segment.is_symlink() or not segment.is_dir():
+                return None
+            resolved_segment = segment.resolve(strict=True)
+            if (
+                resolved_segment.parent != resolved_force_root
+                or not resolved_segment.is_relative_to(case_root)
+            ):
+                return None
+            # Inspect names before selecting or validating a file. An unsafe
+            # generation from either family cannot expose the other family's
+            # older readable bytes as the current solve.
+            families = {
+                generation[0]
+                for path in segment.iterdir()
+                if (generation := force_coefficient_file_generation(path.name)) is not None
+            }
+            if len(families) != 1:
+                return None
+            return current_force_coefficient_file(segment, next(iter(families)))
+
+        newest_start = max(by_start, default=None)
+        files: list[tuple[float, Path]] = []
+        for start, segments in by_start.items():
+            # ``0`` and ``0.0`` can be old/new attempts with the same physical
+            # origin. There is no trustworthy ownership rule between them.
+            current = segment_file(segments[0]) if len(segments) == 1 else None
+            if current is None:
+                if start == newest_start:
+                    return []
+                continue
+            files.append((start, current))
+
+        return [
+            path
+            for _start, path in sorted(files, key=lambda item: (item[0], item[1].name))
+        ]
+    except (OSError, RuntimeError, ValueError):
+        return []

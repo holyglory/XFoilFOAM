@@ -76,10 +76,14 @@ _HEADER = "# Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw Cs Cs(f) Cs
 
 def _write_coeff(path: Path, t_rows: list[float]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["# forceCoeffs forceCoeffs1 write:", _HEADER]
+    foundation = path.stem.split("_", 1)[0] == "forceCoeffs"
+    lines = ["# forceCoeffs forceCoeffs1 write:", "# Time Cm Cd Cl" if foundation else _HEADER]
     for t in t_rows:
         cl = 0.7 + 0.05 * math.sin(2 * math.pi * t / PERIOD_S)
-        lines.append(f"{t:.10g}\t0.02\t0\t0\t{cl:.8g}\t0\t0\t-0.01\t0\t0\t0\t0\t0")
+        if foundation:
+            lines.append(f"{t:.10g}\t-0.01\t0.02\t{cl:.8g}")
+        else:
+            lines.append(f"{t:.10g}\t0.02\t0\t0\t{cl:.8g}\t0\t0\t-0.01\t0\t0\t0\t0\t0")
     path.write_text("\n".join(lines) + "\n")
 
 
@@ -238,7 +242,10 @@ def _running(job_id: str, phase: JobPhase) -> JobStatus:
     return JobStatus(job_id=job_id, state=JobState.running, phase=phase)
 
 
-def test_heartbeat_stops_hopeless_case_and_spares_healthy_and_unarmed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("filename", [
+    "coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat",
+])
+def test_heartbeat_stops_hopeless_case_and_spares_healthy_and_unarmed(tmp_path, monkeypatch, filename):
     import os
 
     store = JobStore(Settings(data_dir=tmp_path / "data"))
@@ -269,9 +276,9 @@ def test_heartbeat_stops_hopeless_case_and_spares_healthy_and_unarmed(tmp_path, 
     wd = MarchRateWatchdog()
     healthy_rate = END_T / (0.5 * BUDGET_S)
     coeffs = {
-        hopeless: (hopeless / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat", HOPELESS_RATE),
-        healthy: (healthy / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat", healthy_rate),
-        unarmed: (unarmed / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat", HOPELESS_RATE),
+        hopeless: (hopeless / "postProcessing" / "forceCoeffs1" / "0" / filename, HOPELESS_RATE),
+        healthy: (healthy / "postProcessing" / "forceCoeffs1" / "0" / filename, healthy_rate),
+        unarmed: (unarmed / "postProcessing" / "forceCoeffs1" / "0" / filename, HOPELESS_RATE),
     }
     stopped_at_beat = None
     for i in range(40):
@@ -281,6 +288,10 @@ def test_heartbeat_stops_hopeless_case_and_spares_healthy_and_unarmed(tmp_path, 
             ts = [elapsed * rate - k * 1e-5 * rate for k in range(5, -1, -1)]
             _write_coeff(path, [max(t, 0.0) for t in ts])
             os.utime(path, (now, now))  # live segment at synthetic 'now'
+            if "_" in path.stem:
+                classic = path.with_name(path.stem.rsplit("_", 1)[0] + ".dat")
+                _write_coeff(classic, [END_T])  # an old completed attempt is misleading
+                os.utime(classic, (now + 1, now + 1))
         tasks._check_and_stop_hopeless_march(store, job_id, wd, now=now)
         if read_march_stop(hopeless) is not None and stopped_at_beat is None:
             stopped_at_beat = i
@@ -296,6 +307,41 @@ def test_heartbeat_stops_hopeless_case_and_spares_healthy_and_unarmed(tmp_path, 
     assert any(sig == signal.SIGKILL for _pids, sig in kills[1:])
     assert read_march_stop(healthy) is None
     assert read_march_stop(unarmed) is None
+
+
+@pytest.mark.parametrize("stem", ["coefficient", "forceCoeffs"])
+def test_heartbeat_march_restart_generation_resets_sampling(tmp_path, monkeypatch, stem):
+    import os
+
+    store = JobStore(Settings(data_dir=tmp_path / "data"))
+    job_id = "march-restart"
+    store.write_status(_running(job_id, JobPhase.solving_urans))
+    case = store.job_dir(job_id) / "cases/c1/transient"
+    directory = case / "postProcessing/forceCoeffs1/0"
+    now = time_mod.time()
+    write_march_budget_marker(case, end_t=END_T, budget_s=BUDGET_S, wall_start=now - 2000)
+    monkeypatch.setattr(JobStore, "job_process_details", lambda *_: [
+        {"pid": 111, "cwd": str(case), "solver_mode": "urans", "command": "pimpleFoam"},
+    ])
+    kills = []
+    monkeypatch.setattr(tasks, "_kill_pids", lambda pids, sig: kills.append((list(pids), sig)))
+    watchdog = MarchRateWatchdog(warmup_s=0, min_span_s=30, window_s=120)
+    classic = directory / f"{stem}.dat"
+    _write_coeff(classic, [0.001])
+    os.utime(classic, (now + 100, now + 100))
+    tasks._check_and_stop_hopeless_march(store, job_id, watchdog, now=now)
+
+    current = directory / f"{stem}_0.dat"
+    _write_coeff(current, [0.00101])
+    os.utime(current, (now + 30, now + 30))
+    tasks._check_and_stop_hopeless_march(store, job_id, watchdog, now=now + 30)
+    assert kills == []  # the old sample must not complete the new sample window
+    assert read_march_stop(case) is None
+    _write_coeff(current, [0.00102])
+    os.utime(current, (now + 60, now + 60))
+    tasks._check_and_stop_hopeless_march(store, job_id, watchdog, now=now + 60)
+    assert kills == [([111], signal.SIGTERM)]
+    assert "march-rate guard" in read_march_stop(case)
 
 
 def test_heartbeat_ignores_non_solving_phases(tmp_path, monkeypatch):

@@ -202,6 +202,69 @@ def _manifest(
     }
 
 
+def test_archive_coefficient_members_select_only_the_current_generation():
+    entries = [
+        {"path": "openfoam/postProcessing/forceCoeffs1/0/coefficient.dat", "role": "force_coefficients"},
+        {"path": "openfoam/postProcessing/forceCoeffs1/0/coefficient_0.dat", "role": "force_coefficients"},
+        {"path": "openfoam/postProcessing/forceCoeffs1/0/coefficient_12.dat", "role": "force_coefficients"},
+        {"path": "openfoam/postProcessing/forceCoeffs1/10/coefficient.dat", "role": "force_coefficients"},
+        {"path": "openfoam/postProcessing/forceCoeffs1/10/coefficient_2.dat", "role": "force_coefficients"},
+    ]
+
+    assert archive_reduction._coefficient_members(entries) == [
+        "openfoam/postProcessing/forceCoeffs1/0/coefficient_12.dat",
+        "openfoam/postProcessing/forceCoeffs1/10/coefficient_2.dat",
+    ]
+
+
+def test_archive_coefficient_members_refuse_ambiguous_numeric_generations():
+    entries = [
+        {"path": "openfoam/postProcessing/forceCoeffs1/0/coefficient_1.dat", "role": "force_coefficients"},
+        {"path": "openfoam/postProcessing/forceCoeffs1/0/coefficient_01.dat", "role": "force_coefficients"},
+    ]
+
+    with pytest.raises(ArchiveReductionError, match="ambiguous force coefficient generations"):
+        archive_reduction._coefficient_members(entries)
+
+
+def test_archive_coefficient_members_refuse_mixed_dialects_and_segment_aliases():
+    with pytest.raises(ArchiveReductionError, match="ambiguous force coefficient dialects"):
+        archive_reduction._coefficient_members([
+            {"path": "openfoam/postProcessing/forceCoeffs1/0/coefficient.dat", "role": "force_coefficients"},
+            {"path": "openfoam/postProcessing/forceCoeffs1/0/forceCoeffs.dat", "role": "force_coefficients"},
+        ])
+
+    with pytest.raises(ArchiveReductionError, match="ambiguous force coefficient segments"):
+        archive_reduction._coefficient_members([
+            {"path": "openfoam/postProcessing/forceCoeffs1/0/coefficient.dat", "role": "force_coefficients"},
+            {"path": "openfoam/postProcessing/forceCoeffs1/0.0/coefficient.dat", "role": "force_coefficients"},
+            {"path": "openfoam/postProcessing/forceCoeffs1/10/coefficient.dat", "role": "force_coefficients"},
+        ])
+
+
+def test_archive_reduction_does_not_fall_back_to_an_older_generation(tmp_path: Path):
+    old = tmp_path / "coefficient.dat"
+    _write_flat_coefficient_history(old)
+    current = tmp_path / "coefficient_1.dat"
+    current.write_text("# Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw Cs Cs(f) Cs(r)\n")
+    old_member = "postProcessing/forceCoeffs1/0/coefficient.dat"
+    current_member = "postProcessing/forceCoeffs1/0/coefficient_1.dat"
+    manifest = _manifest(current_member, [])
+    manifest["files"].insert(0, {"path": old_member, "role": "force_coefficients"})
+    manifest_path = tmp_path / "evidence_manifest.json"
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8"))
+    store = FakeVerifiedArchiveStore(
+        {
+            "evidence_manifest.json": manifest_path,
+            old_member: old,
+            current_member: current,
+        }
+    )
+
+    with pytest.raises(ArchiveReductionError, match="force coefficient members cannot be reduced"):
+        reduce_remote_archive_clean_cycles(store, _pointer(), fidelity="urans_full")
+
+
 def test_raw_archive_backfill_excludes_corrupt_startup_and_records_clean_cycles(
     tmp_path: Path,
 ) -> None:

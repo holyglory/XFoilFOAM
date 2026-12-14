@@ -1,5 +1,9 @@
 from pathlib import Path
+import hashlib
+import base64
 import json
+import os
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -8,11 +12,15 @@ from pydantic import ValidationError
 from airfoilfoam import pipeline
 from airfoilfoam.airfoil import Airfoil, parse_airfoil
 from airfoilfoam.cache import EngineCache
+from airfoilfoam.evidence_store import (
+    EvidenceIntegrityError, EvidenceStoreError, extract_verified_evidence_archive, verify_local_archive_manifest_members,
+)
 from airfoilfoam.meshing.base import BoundaryPatch
 from airfoilfoam.models import CaseSpec, FailureDisposition, PolarPoint, PolarRequest, SolverParams
 from airfoilfoam.openfoam.budget import BudgetedRunner
 from airfoilfoam.openfoam.dialects import OPENCFD_2606, dialect_for_runner
 from airfoilfoam.openfoam.execution import configure_flow_execution, is_compressible, is_density_based
+from airfoilfoam.openfoam import steady_retry
 from airfoilfoam.openfoam.rans_hold import root_entry
 from airfoilfoam.openfoam.runner import InfrastructureError, MaterialDomainError, RunResult, Runner
 from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
@@ -737,3 +745,317 @@ def test_compressible_steady_material_failure_restarts_from_potential_seed(
     assert (case_dir / "log.simpleFoam.init").is_file()
     assert not (case_dir / ".compressible-potential-seed").exists()
     assert any("restarted from the potential-flow seed" in item for item in quality_warnings)
+
+
+@pytest.mark.parametrize("marched,failure", [
+    (marched, failure) for marched in (False, True)
+    for failure in ("nonzero", "timeout", "seal", "verify", "layout-links", "already-upwind",
+                    "outer-seal", "outer-verify", "cleanup-interrupt", "loose-extra", "inner-corrupt", "remote-failure")
+] + [(False, "material")])
+def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
+    request_payload, monkeypatch, tmp_path, marched, failure
+):
+    """Use real case builders and archive custody with a stubbed solver.
+
+    The rejected pass is ahead of the replacement's clock, as in the live
+    coefficient.dat/coefficient_0.dat incident. No CFD acceptance is simulated.
+    """
+    request_payload["solver"].update(transient_fallback=False)
+    if failure == "already-upwind":
+        request_payload["solver"]["momentum_scheme"] = "upwind"
+    request = PolarRequest.model_validate(request_payload)
+    runner = RecordedRunner()
+    configure_flow_execution(runner, request)
+    airfoil = Airfoil.from_contour("ag24", parse_airfoil(request.airfoil.coordinates))
+    spec = pipeline._spec_with_airfoil_geometry(request.cases()[0], airfoil)
+    patches = [BoundaryPatch("airfoil", "wall"), BoundaryPatch("inlet", "inlet"),
+               BoundaryPatch("outlet", "outlet"), BoundaryPatch("frontAndBack", "empty")]
+    mesher = SimpleNamespace(patches=lambda _: patches, cell_count=lambda _: 0)
+    settings = SimpleNamespace(evidence_zstd_level=1, evidence_bucket=None, evidence_remote_only=False)
+    mesh_dir = tmp_path / "mesh"
+    mesh_dir.mkdir()
+    (mesh_dir / "points").write_bytes(b"shared immutable mesh fixture\n")
+    case_dir = tmp_path / "case"
+    case_dir.mkdir()
+    previous_log = case_dir / "log.a9"
+    previous_log.write_bytes(b"previous angle's archived log\n")
+    previous_evidence = case_dir / "a9/evidence/pinned.txt"
+    previous_evidence.parent.mkdir(parents=True)
+    previous_evidence.write_bytes(b"previous angle's immutable evidence\n")
+    failed_bytes = {}
+    calls = []
+    native_stdout = "native failed steady fixture\r\nTime = 1328\n"
+    custody_failures = {"seal", "verify"}
+    publication_failures = {"outer-seal", "outer-verify", "cleanup-interrupt", "loose-extra", "inner-corrupt"}
+    aliased_field = tmp_path / "aliased-initial-field"
+    sealed = {}
+    expected_links = {}
+    original_outer_create = pipeline.create_local_evidence_archive
+    original_verify = steady_retry._verify_archive
+    original_unlink = Path.unlink
+
+    def link_mesh(directory, *_):
+        destination = directory / "constant/polyMesh"
+        if not destination.exists():
+            destination.symlink_to(mesh_dir, target_is_directory=True)
+
+    def finalize(directory, outcome, *_args, **kwargs):
+        pipeline._archive_case_evidence(
+            directory, directory, outcome, image_subdir=kwargs.get("image_subdir", ""),
+        )
+
+    def solve(directory, app, n_proc, timeout, restart=False):
+        assert n_proc == 2 and not restart
+        calls.append(app)
+        if len(calls) == 1:
+            fixtures = {
+                "0/failed-only": b"unwritten-by-builder field\x00\n",
+                "1328/U": b"rejected high-iteration field\n",
+                "1328/uniform/time": b"real-layout iteration-clock fixture\n",
+                "processor0/1328/T": b"rejected decomposed field\n",
+                "processors2_0-1/1328/U": b"rejected collated field\n",
+                "postProcessing/forceCoeffs1/0/coefficient.dat": b"# fixture\n1276 1 2 3\n",
+                "postProcessing/yPlus/0/yPlus.dat": b"failed yplus fixture\n",
+                "VTK/failed.vtu": b"failed exported field fixture\n",
+                "_seed_stage/U": b"failed mutable seed stage\n",
+                "system/failed-only": b"failed executed dictionary\n",
+                "constant/failed-only": b"failed material dictionary\n",
+                "log.localSteadyStartup.fixture": b"failed startup native log\r\n",
+                "divergence_condemned.json": b'{"reason":"fixture numerical rejection"}\n',
+                "material-domain-diagnostic.json": b'{"fixture":"rejected pass"}\n',
+            }
+            for name, content in fixtures.items():
+                path = directory / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            os.link(directory / "0/U", aliased_field)
+            links = {"processor0/1328/uniform": "../../1328/uniform"}
+            if failure == "layout-links":
+                links["processor0/1328/outside"] = str(tmp_path / "never-read-external-target")
+            for name, target in links.items():
+                (directory / name).symlink_to(target, target_is_directory=True)
+                expected_links["openfoam/" + name] = os.fsencode(target)
+            for name in (*fixtures, "0/U", "system/controlDict", "system/fvSchemes",
+                         "system/fvSolution", "constant/numericalExecution.json"):
+                failed_bytes[name] = (directory / name).read_bytes()
+            return RunResult(app, 0 if failure == "material" else 124 if failure == "timeout" else 1, native_stdout,
+                             timed_out=failure == "timeout")
+
+        retained, = (directory / steady_retry.STEADY_RETRY_EVIDENCE_DIR).iterdir()
+        sealed["directory"] = retained
+        sealed["custody"] = json.loads((retained / "custody.json").read_text())
+        assert (retained / "custody.json").is_file()  # custody precedes the second launch
+        verify_local_archive_manifest_members(
+            retained / "engine_evidence.tar.zst",
+            expected_manifest=(retained / "evidence_manifest.json").read_bytes(), level=1,
+        )
+        assert (retained / "log.solver").read_bytes() == native_stdout.encode()
+        for name, content in failed_bytes.items():
+            assert (retained / "openfoam" / name).read_bytes() == content
+        layout = json.loads((retained / "layout.json").read_text())
+        assert {item["path"]: base64.b64decode(item["targetBase64"]) for item in layout["links"]} == expected_links
+        for item in layout["links"]:
+            held = retained / item["heldPath"]
+            assert held.is_symlink() and os.readlink(os.fsencode(held)) == expected_links[item["path"]]
+            assert not (retained / item["path"]).exists()
+        assert not (retained / "openfoam/constant/polyMesh").exists()
+        assert pipeline._latest_time_dir(directory).name == "0"
+        for name in ("1328", "processor0", "processors2_0-1", "postProcessing", "VTK", "_seed_stage",
+                     "0/failed-only", "system/failed-only", "constant/failed-only",
+                     "divergence_condemned.json", "material-domain-diagnostic.json"):
+            assert not (directory / name).exists()
+        assert b"upwind" in (directory / "system/fvSchemes").read_bytes()
+        assert previous_log.read_bytes() == b"previous angle's archived log\n"
+        assert previous_evidence.read_bytes() == b"previous angle's immutable evidence\n"
+        aliased_field.write_bytes(b"later unrelated alias writer\n")
+        assert (retained / "openfoam/0/U").read_bytes() == failed_bytes["0/U"]
+        (directory / "200").mkdir()
+        (directory / "200/U").write_bytes(b"new lower-iteration field fixture\n")
+        coefficients = directory / "postProcessing/forceCoeffs1/0/coefficient.dat"
+        coefficients.parent.mkdir(parents=True)
+        coefficients.write_bytes(b"# fresh replacement fixture\n200 4 5 6\n")
+        if failure == "loose-extra":
+            (retained / "unmanifested.bin").write_bytes(b"must remain retained\n")
+        elif failure == "inner-corrupt":
+            (retained / "engine_evidence.tar.zst").write_bytes(b"corrupt failed-pass archive fixture")
+        return RunResult(app, 0, "\nTime = 200\nSIMPLE solution converged in 200 iterations\n")
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
+    monkeypatch.setattr(pipeline, "resolve_mesh_params", lambda mesh, *_: mesh)
+    monkeypatch.setattr(pipeline, "_link_mesh", link_mesh)
+    monkeypatch.setattr(pipeline, "_try_seed_initial_field", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(pipeline, "_potential_initialization", lambda *_: RunResult("potentialFoam", 0, ""))
+    monkeypatch.setattr(pipeline, "_finalize_outcome", finalize)
+    monkeypatch.setattr(runner, "solver", solve)
+    if failure == "material":
+        def reject_material(directory, result):
+            if result.stdout == native_stdout:
+                log = directory / "log.material-domain-fixture"
+                log.write_bytes(native_stdout.encode())
+                failed_bytes[log.name] = log.read_bytes()
+                raise MaterialDomainError("fixture native material-domain rejection")
+        monkeypatch.setattr(pipeline, "check_material_domain", reject_material)
+    if failure in {"seal", "verify"}:
+        operation = "create_local_evidence_archive" if failure == "seal" else "verify_local_archive_manifest_members"
+        def refuse(*_args, **_kwargs):
+            raise EvidenceIntegrityError("fixture custody failure")
+        monkeypatch.setattr(steady_retry, operation, refuse)
+    if failure == "outer-seal":
+        def refuse_outer(*_args, **_kwargs):
+            raise EvidenceIntegrityError("fixture outer archive failure")
+        monkeypatch.setattr(pipeline, "create_local_evidence_archive", refuse_outer)
+    elif failure == "outer-verify":
+        def refuse_outer_verification(path, manifest, level):
+            if path.parent.name == "evidence":
+                raise EvidenceIntegrityError("fixture outer authentication failure")
+            return original_verify(path, manifest, level)
+        monkeypatch.setattr(steady_retry, "_verify_archive", refuse_outer_verification)
+    elif failure == "cleanup-interrupt":
+        def interrupt_unlink(path, *args, **kwargs):
+            result = original_unlink(path, *args, **kwargs)
+            if path.name == "U" and path.parent.name == "1328" and steady_retry.STEADY_RETRY_EVIDENCE_DIR in path.parts:
+                raise OSError("fixture interruption after authenticated unlink")
+            return result
+        monkeypatch.setattr(Path, "unlink", interrupt_unlink)
+    elif failure == "remote-failure":
+        def refuse_remote(*_args, **_kwargs):
+            raise EvidenceStoreError("fixture remote publication unavailable")
+        monkeypatch.setattr(pipeline, "publish_evidence_archive", refuse_remote)
+
+    if marched:
+        outcome = pipeline.CaseOutcome(spec=spec, reynolds=spec.speed * spec.chord / request.fluid.nu)
+        if failure in custody_failures:
+            with pytest.raises(InfrastructureError, match="failed-pass custody is incomplete"):
+                pipeline._solve_cold_marched(
+                    case_dir, mesh_dir, airfoil, patches, request.mesh, spec, request.fluid,
+                    request.roughness, request.solver, runner, 30, outcome, n_proc=2,
+                )
+        else:
+            result = pipeline._solve_cold_marched(
+                case_dir, mesh_dir, airfoil, patches, request.mesh, spec, request.fluid,
+                request.roughness, request.solver, runner, 30, outcome, n_proc=2,
+            )
+            if result.ok:
+                if failure in publication_failures:
+                    with pytest.raises((EvidenceStoreError, OSError)):
+                        finalize(case_dir, outcome)
+                else:
+                    finalize(case_dir, outcome)
+    else:
+        outcome = pipeline.run_case(
+            case_dir, airfoil, spec, request.fluid, request.roughness, request.mesh, request.solver,
+            mesher, runner, mesh_dir=mesh_dir, render_images=False, n_proc=2,
+        )
+
+    assert (mesh_dir / "points").read_bytes() == b"shared immutable mesh fixture\n"
+    if failure == "already-upwind":
+        assert len(calls) == 1 and not outcome.first_order_fallback
+        assert not (case_dir / steady_retry.STEADY_RETRY_EVIDENCE_DIR).exists()
+        assert (case_dir / "1328/U").read_bytes() == failed_bytes["1328/U"]
+        return
+    if failure in custody_failures:
+        retained, = (case_dir / steady_retry.STEADY_RETRY_EVIDENCE_DIR).iterdir()
+        for name, content in failed_bytes.items():
+            assert (retained / "openfoam" / name).read_bytes() == content
+        assert len(calls) == 1 and not outcome.first_order_fallback
+        assert not (retained / "custody.json").exists()
+        if not marched:
+            assert outcome.failure_disposition == FailureDisposition.infrastructure
+        with pytest.raises(InfrastructureError, match="failed-pass custody is incomplete"):
+            pipeline._clear_steady_march_working_state(case_dir)
+        # A partial receipt from interrupted publication cannot unlock reuse.
+        (retained / "custody.json").write_text("{")
+        with pytest.raises(InfrastructureError, match="failed-pass custody is incomplete"):
+            pipeline._solve_cold_marched(
+                case_dir, mesh_dir, airfoil, patches, request.mesh, spec, request.fluid,
+                request.roughness, request.solver, runner, 30, outcome, n_proc=2,
+            )
+        assert len(calls) == 1
+        return
+    retained = sealed["directory"]
+    if failure in publication_failures:
+        assert retained.exists()
+        if failure != "cleanup-interrupt":
+            for name, content in failed_bytes.items():
+                assert (retained / "openfoam" / name).read_bytes() == content
+        if failure in {"loose-extra", "inner-corrupt"}:
+            if failure == "loose-extra":
+                assert (retained / "unmanifested.bin").read_bytes() == b"must remain retained\n"
+            else:
+                assert (retained / "engine_evidence.tar.zst").read_bytes() == b"corrupt failed-pass archive fixture"
+            assert not list(retained.parent.glob("transfer-*.json"))
+            return  # Unowned bytes require review; they are never auto-deleted.
+        monkeypatch.setattr(pipeline, "create_local_evidence_archive", original_outer_create)
+        monkeypatch.setattr(steady_retry, "_verify_archive", original_verify)
+        monkeypatch.setattr(Path, "unlink", original_unlink)
+        if failure == "cleanup-interrupt":
+            assert list(retained.parent.glob("transfer-*.json"))
+            before = steady_retry._inventory(retained)
+            outer_archive = case_dir / "evidence/engine_evidence.tar.zst"
+            valid_bytes = outer_archive.read_bytes()
+            outer_archive.write_bytes(b"corrupt outer archive fixture")
+            with pytest.raises(EvidenceStoreError):
+                steady_retry.recover_steady_retry_transfers(case_dir)
+            assert steady_retry._inventory(retained) == before
+            outer_archive.write_bytes(valid_bytes)
+            steady_retry.recover_steady_retry_transfers(case_dir)
+            assert not retained.parent.exists()
+        # Retrying finalization must retain the diagnostic even if its loose
+        # source was already removed by a completed interrupted handoff.
+        finalize(case_dir, outcome)
+    assert len(calls) == 2 and outcome.first_order_fallback
+    assert not (case_dir / steady_retry.STEADY_RETRY_EVIDENCE_DIR).exists()
+    assert pipeline._latest_time_dir(case_dir).name == "200"
+    assert [path.name for path in (case_dir / "postProcessing/forceCoeffs1/0").iterdir()] == ["coefficient.dat"]
+    if failure == "remote-failure":
+        assert any("remote evidence archival pending" in item for item in outcome.quality_warnings)
+    custody = sealed["custody"]
+    assert custody["accepted"] is False and custody["timedOut"] is (failure == "timeout")
+    if failure == "material":
+        assert custody["returnCode"] == 0 and custody["retryTriggerReturnCode"] == 1
+    manifest = (case_dir / "evidence/evidence_manifest.json").read_bytes()
+    outer_archive = case_dir / "evidence/engine_evidence.tar.zst"
+    verify_local_archive_manifest_members(outer_archive, expected_manifest=manifest, level=1)
+    restored = tmp_path / "restored-complete-fallback"
+    extract_verified_evidence_archive(outer_archive, restored, compression="zstd", expected_manifest=manifest)
+    final = restored / "openfoam" / steady_retry.STEADY_RETRY_EVIDENCE_DIR / retained.name
+    inner_manifest = (final / "failed-pass.manifest.json").read_bytes()
+    inner_archive = final / "failed-pass.archive.tar.zst"
+    assert hashlib.sha256(inner_archive.read_bytes()).hexdigest() == custody["files"]["engine_evidence.tar.zst"]["sha256"]
+    failed = tmp_path / "restored-failed-pass"
+    extract_verified_evidence_archive(inner_archive, failed, compression="zstd", expected_manifest=inner_manifest)
+    assert (failed / "log.solver").read_bytes() == native_stdout.encode()
+    for name, content in failed_bytes.items():
+        assert (failed / "openfoam" / name).read_bytes() == content
+    layout = json.loads((failed / "layout.json").read_text())
+    assert {item["path"]: base64.b64decode(item["targetBase64"]) for item in layout["links"]} == expected_links
+    assert not (failed / "link_objects").exists()
+    # Storage consumers find exactly one primary manifest/bundle. Diagnostic
+    # blobs have ordinary authenticated member roles and cannot claim either.
+    assert list((case_dir / "evidence").rglob("evidence_manifest.json")) == [case_dir / "evidence/evidence_manifest.json"]
+    assert list((case_dir / "evidence").rglob("engine_evidence.tar.zst")) == [outer_archive]
+    assert sum(artifact.kind == "manifest" for artifact in outcome.evidence_artifacts) == 1
+    assert sum(artifact.kind == "engine_bundle" for artifact in outcome.evidence_artifacts) == 1
+    for artifact in outcome.evidence_artifacts:
+        if steady_retry.STEADY_RETRY_EVIDENCE_DIR in Path(artifact.path).parts:
+            assert artifact.role == "quality_evidence" and artifact.kind == "field_data"
+    # A different angle must not claim this failed pass in its evidence.
+    sibling = pipeline.CaseOutcome(
+        spec=spec.model_copy(update={"aoa_deg": spec.aoa_deg + 1}), reynolds=outcome.reynolds,
+    )
+    pipeline._archive_case_evidence(case_dir, case_dir, sibling, image_subdir="a1")
+    assert not (case_dir / "a1/evidence/openfoam" / steady_retry.STEADY_RETRY_EVIDENCE_DIR).exists()
+    # A completed archive may be finalized again without dropping diagnostics.
+    if failure == "nonzero":
+        finalize(case_dir, outcome)
+        assert not retained.parent.exists()
+        payload = case_dir / "evidence/openfoam" / steady_retry.STEADY_RETRY_EVIDENCE_DIR / retained.name / "failed-pass.archive.tar.zst"
+        assert hashlib.sha256(payload.read_bytes()).hexdigest() == custody["files"]["engine_evidence.tar.zst"]["sha256"]
+    # Run the existing full-strip path against this small isolated fixture;
+    # exclude only the deliberately incomplete prior-angle history fixture.
+    from airfoilfoam.retention import strip_job_dir
+    job = tmp_path / "retention-fixture"
+    shutil.copytree(case_dir, job / "cases/case", symlinks=True,
+                    ignore=lambda parent, _names: ["a9"] if Path(parent) == case_dir else [])
+    report = strip_job_dir(job)
+    assert not report.unknown_entries

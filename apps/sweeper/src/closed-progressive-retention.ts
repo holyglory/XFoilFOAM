@@ -442,7 +442,7 @@ async function checkPreservedSolver(id: string, directory: string, plan: ClosedP
   if (!kept || kept.directory !== directory || !/^[a-f0-9]{64}$/.test(kept.treeSha256) ||
       ![kept.entries, kept.files, kept.byteSize, kept.allocatedBytes].every(n => Number.isSafeInteger(n) && n >= 0) ||
       !kept.files || kept.entries < kept.files || !sample || !sample.path.startsWith(directory + "/") ||
-      sample.path.split("/").some(c => !c || c === "." || c === "..") || !/\/postProcessing\/.*\/(?:coefficient|forceCoeffs)\.dat$/.test(sample.path) ||
+      sample.path.split("/").some(c => !c || c === "." || c === "..") || !/\/postProcessing\/.*\/(?:coefficient|forceCoeffs)(?:_[0-9]+)?\.dat$/.test(sample.path) ||
       !Number.isSafeInteger(sample.byteSize) || sample.byteSize <= 0 || sample.byteSize > kept.byteSize ||
       !/^[a-f0-9]{64}$/.test(sample.sha256) || !Array.isArray(plan.workingPaths) ||
       plan.workingPaths.some(p => p === directory || p.startsWith(directory + "/")))

@@ -88,6 +88,8 @@ const RESTART_ARCHIVE_MEMBERS = [
   "time_directories/10/phi",
   "openfoam/postProcessing/forceCoeffs1/0/coefficient.dat",
 ] as const;
+const RESTART_COEFFICIENT_MEMBER =
+  "openfoam/postProcessing/forceCoeffs1/0/coefficient.dat";
 
 async function attachVerifiedRestartArchive(input: {
   resultId: string;
@@ -100,6 +102,7 @@ async function attachVerifiedRestartArchive(input: {
   solverImplementationId: string;
   suffix: string;
   omitMember?: string;
+  coefficientFile?: string;
 }): Promise<void> {
   const [manifest] = await db
     .insert(solverEvidenceArtifacts)
@@ -164,9 +167,11 @@ async function attachVerifiedRestartArchive(input: {
       blobId: blob.id,
     })
     .returning({ id: solverEvidenceArchives.id });
-  const memberPaths = RESTART_ARCHIVE_MEMBERS.filter(
-    (path) => path !== input.omitMember,
-  );
+  const memberPaths = RESTART_ARCHIVE_MEMBERS.map((path) =>
+    path === RESTART_COEFFICIENT_MEMBER && input.coefficientFile
+      ? `openfoam/postProcessing/forceCoeffs1/0/${input.coefficientFile}`
+      : path,
+  ).filter((path) => path !== input.omitMember);
   const artifacts = await db
     .insert(solverEvidenceArtifacts)
     .values(
@@ -309,6 +314,7 @@ afterAll(async () => {
 
 async function completeRejectedSegment(input: {
   archive?: "valid" | "missing" | "incomplete";
+  coefficientFile?: string;
   suffix: string;
   continueFromResultAttemptId?: string;
   targetObligationId?: string;
@@ -452,6 +458,9 @@ async function completeRejectedSegment(input: {
       suffix: input.suffix,
       ...(input.archive === "incomplete"
         ? { omitMember: "time_directories/10/p" }
+        : {}),
+      ...(input.coefficientFile
+        ? { coefficientFile: input.coefficientFile }
         : {}),
     });
   }
@@ -1339,6 +1348,68 @@ describe("cross-segment preliminary URANS progress", () => {
       });
     }
   }, 120_000);
+
+  it.each(["coefficient_0.dat", "forceCoeffs_0.dat"])(
+    "accepts the exact numbered retained coefficient dialect %s",
+    async (coefficientFile) => {
+      const targetAoaDeg = coefficientFile.startsWith("force") ? 84.61 : 84.6;
+      const [obligation] = await ensurePrecalcObligations(
+        db,
+        [{ airfoilId, revisionId, aoaDeg: targetAoaDeg }],
+        { backgroundOwner: true },
+      );
+      if (!obligation) throw new Error("numbered coefficient obligation missing");
+      obligationIds.push(obligation.id);
+      const attempt = await completeRejectedSegment({
+        suffix: `typed-numbered-${coefficientFile.replaceAll(".", "-")}`,
+        targetObligationId: obligation.id,
+        targetAoaDeg,
+        archive: "valid",
+        coefficientFile,
+      });
+
+      expect(
+        await isExactRestartablePrecalcAttempt(db, attempt.resultId, attempt.id),
+      ).toBe(true);
+      expect(
+        await precalcContinuationsForObligations(db, [obligation.id]),
+      ).toEqual([
+        expect.objectContaining({
+          obligationId: obligation.id,
+          resultId: attempt.resultId,
+          resultAttemptId: attempt.id,
+        }),
+      ]);
+    },
+  );
+
+  it.each(["coefficient_0.dat.bak", "forceCoeffs_1.0.dat"])(
+    "does not restart from malformed coefficient member %s",
+    async (coefficientFile) => {
+      const targetAoaDeg = coefficientFile.startsWith("force") ? 84.63 : 84.62;
+      const [obligation] = await ensurePrecalcObligations(
+        db,
+        [{ airfoilId, revisionId, aoaDeg: targetAoaDeg }],
+        { backgroundOwner: true },
+      );
+      if (!obligation) throw new Error("malformed coefficient obligation missing");
+      obligationIds.push(obligation.id);
+      const attempt = await completeRejectedSegment({
+        suffix: `typed-malformed-${coefficientFile.replaceAll(".", "-")}`,
+        targetObligationId: obligation.id,
+        targetAoaDeg,
+        archive: "valid",
+        coefficientFile,
+      });
+
+      expect(
+        await isExactRestartablePrecalcAttempt(db, attempt.resultId, attempt.id),
+      ).toBe(false);
+      expect(
+        await precalcContinuationsForObligations(db, [obligation.id]),
+      ).toEqual([]);
+    },
+  );
 
   it("MUST-CATCH: a stale mutable result projection does not hide an exact archived checkpoint", async () => {
     const targetAoaDeg = 84.5;

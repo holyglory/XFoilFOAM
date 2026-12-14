@@ -31,6 +31,7 @@ from .models import (
     UransCycleCertificateCycle,
     UransCycleDisposition,
 )
+from .openfoam.dialects import force_coefficient_file_generation
 from .postprocess.unsteady import (
     CLEAN_CYCLE_CERTIFICATION_VERSION,
     NO_SHEDDING_ABS_FLOOR,
@@ -210,12 +211,55 @@ def _frame_times(entries: Iterable[Mapping[str, object]]) -> list[float]:
 
 
 def _coefficient_members(entries: Iterable[Mapping[str, object]]) -> list[str]:
-    paths: list[str] = []
+    generations: dict[tuple[object, ...], dict[str, Any]] = {}
     for entry in entries:
         if entry.get("role") != "force_coefficients":
             continue
-        paths.append(_safe_member_path(entry.get("path"), "force coefficient path"))
-    return sorted(set(paths))
+        path = _safe_member_path(entry.get("path"), "force coefficient path")
+        parsed_path = PurePosixPath(path)
+        parsed = force_coefficient_file_generation(parsed_path.name)
+        if parsed is None:
+            raise ArchiveReductionError(
+                "force coefficient path has an unsupported filename generation"
+            )
+        filename, generation = parsed
+        segment_parent = parsed_path.parent
+        try:
+            segment_start = float(segment_parent.name)
+        except (TypeError, ValueError, OverflowError):
+            output_key: tuple[object, ...] = ("literal", segment_parent)
+        else:
+            output_key = (
+                ("numeric", segment_parent.parent, segment_start)
+                if math.isfinite(segment_start)
+                else ("literal", segment_parent)
+            )
+        group = generations.setdefault(
+            output_key,
+            {"parents": set(), "families": set(), "by_generation": {}},
+        )
+        parents: set[PurePosixPath] = group["parents"]
+        parents.add(segment_parent)
+        if len(parents) != 1:
+            raise ArchiveReductionError("ambiguous force coefficient segments")
+        families: set[str] = group["families"]
+        families.add(filename)
+        if len(families) != 1:
+            raise ArchiveReductionError("ambiguous force coefficient dialects")
+        by_generation: dict[int, str] = group["by_generation"]
+        if generation in by_generation:
+            raise ArchiveReductionError("ambiguous force coefficient generations")
+        by_generation[generation] = path
+
+    # OpenFOAM may leave coefficient.dat beside coefficient_0.dat and later
+    # numbered generations after a cold restart.  The highest numeric
+    # generation owns that exact output directory.  Keep every other
+    # authenticated manifest member in custody, but never feed an older
+    # generation into a reduction as a second segment.
+    return sorted(
+        max(group["by_generation"].items(), key=lambda item: item[0])[1]
+        for group in generations.values()
+    )
 
 
 @contextmanager
@@ -455,51 +499,59 @@ def _steady_equivalent_declaration(
     fields: dict[float, set[str]] = {}
     field_labels: dict[float, str] = {}
     coefficient_starts: set[float] = set()
+    for path in _coefficient_members(entries):
+        parts = path.split("/")
+        parsed_filename = force_coefficient_file_generation(parts[-1])
+        if (
+            len(parts) == 7
+            and parts[:6] == [
+                "openfoam", "transient", "steady_initialization",
+                "postProcessing", "forceCoeffs1", "0",
+            ]
+            and parsed_filename is not None
+            and parsed_filename[0] == "coefficient.dat"
+        ):
+            continue
+        if (
+            len(parts) != 5
+            or parts[:3] != ["openfoam", "postProcessing", "forceCoeffs1"]
+            or parsed_filename is None
+            or parsed_filename[0] != "coefficient.dat"
+        ):
+            raise ArchiveReductionError("mixed steady-equivalent coefficient sources")
+        try:
+            segment_start = float(parts[3])
+        except ValueError as exc:
+            raise ArchiveReductionError("invalid transient coefficient segment") from exc
+        if not math.isfinite(segment_start) or segment_start < 0:
+            raise ArchiveReductionError("invalid transient coefficient segment")
+        if segment_start in coefficient_starts:
+            raise ArchiveReductionError("ambiguous transient coefficient segments")
+        coefficient_starts.add(segment_start)
     for entry in entries:
+        if entry.get("role") != "time_directory":
+            continue
         path = entry["path"]
-        if entry.get("role") == "force_coefficients":
-            parts = path.split("/")
-            if path == (
-                "openfoam/transient/steady_initialization/"
-                "postProcessing/forceCoeffs1/0/coefficient.dat"
-            ):
-                continue
-            if (
-                len(parts) != 5
-                or parts[:3] != ["openfoam", "postProcessing", "forceCoeffs1"]
-                or parts[-1] != "coefficient.dat"
-            ):
-                raise ArchiveReductionError("mixed steady-equivalent coefficient sources")
-            try:
-                segment_start = float(parts[3])
-            except ValueError as exc:
-                raise ArchiveReductionError("invalid transient coefficient segment") from exc
-            if not math.isfinite(segment_start) or segment_start < 0:
-                raise ArchiveReductionError("invalid transient coefficient segment")
-            if segment_start in coefficient_starts:
-                raise ArchiveReductionError("ambiguous transient coefficient segments")
-            coefficient_starts.add(segment_start)
-        elif entry.get("role") == "time_directory":
-            parts = path.split("/")
-            if len(parts) < 3 or parts[0] != "time_directories":
-                raise ArchiveReductionError("mixed steady-equivalent field sources")
-            try:
-                timestamp = float(parts[1])
-            except ValueError as exc:
-                raise ArchiveReductionError("invalid steady-equivalent field time") from exc
-            if not (
-                certificate.observation_start_time <= timestamp
-                <= certificate.observation_end_time
-            ):
-                raise ArchiveReductionError("steady-equivalent field time is outside observation")
-            if timestamp in field_labels and field_labels[timestamp] != parts[1]:
-                raise ArchiveReductionError("ambiguous steady-equivalent field times")
-            field_labels[timestamp] = parts[1]
-            field_set = fields.setdefault(timestamp, set())
-            if len(parts) == 3 and parts[2] in {"U", "p"}:
-                if type(entry.get("byteSize")) is not int or entry["byteSize"] <= 0:
-                    raise ArchiveReductionError("steady-equivalent field member is empty")
-                field_set.add(parts[2])
+        parts = path.split("/")
+        if len(parts) < 3 or parts[0] != "time_directories":
+            raise ArchiveReductionError("mixed steady-equivalent field sources")
+        try:
+            timestamp = float(parts[1])
+        except ValueError as exc:
+            raise ArchiveReductionError("invalid steady-equivalent field time") from exc
+        if not (
+            certificate.observation_start_time <= timestamp
+            <= certificate.observation_end_time
+        ):
+            raise ArchiveReductionError("steady-equivalent field time is outside observation")
+        if timestamp in field_labels and field_labels[timestamp] != parts[1]:
+            raise ArchiveReductionError("ambiguous steady-equivalent field times")
+        field_labels[timestamp] = parts[1]
+        field_set = fields.setdefault(timestamp, set())
+        if len(parts) == 3 and parts[2] in {"U", "p"}:
+            if type(entry.get("byteSize")) is not int or entry["byteSize"] <= 0:
+                raise ArchiveReductionError("steady-equivalent field member is empty")
+            field_set.add(parts[2])
     if not fields or any(not {"U", "p"}.issubset(names) for names in fields.values()):
         raise ArchiveReductionError("steady-equivalent observation has no complete U/p fields")
     return certificate

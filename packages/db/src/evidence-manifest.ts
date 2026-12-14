@@ -218,7 +218,7 @@ export function exactVerifiedRestartableEvidenceArchiveSql(
           FROM solver_evidence_artifact_members coefficients
           WHERE coefficients.archive_id = archive.id
             AND coefficients.member_path ~
-              '^openfoam/postProcessing/forceCoeffs[^/]*/[^/]+/coefficient[.]dat$'
+              '^openfoam/postProcessing/forceCoeffs[^/]*/[^/]+/(coefficient|forceCoeffs)(_[0-9]+)?[.]dat$'
         )
     )`;
 }

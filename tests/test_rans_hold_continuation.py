@@ -31,6 +31,17 @@ def coefficient_file(directory, start, iterations, steady=True):
     return path
 
 
+def named_coefficient_file(
+    directory, start, filename, rows=((1, 0.02, 0.5, -0.03),)
+):
+    path = directory / "postProcessing/forceCoeffs1" / str(start) / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = ["# Time Cd Cl CmPitch"]
+    body.extend(f"{time} {cd} {cl} {cm}" for time, cd, cl, cm in rows)
+    path.write_text("\n".join(body) + "\n")
+    return path
+
+
 class HoldingRunner:
     flow_dialect = OPENCFD_2606
     settings = SimpleNamespace(engine_identity=lambda: OPENCFD_2606.identity)
@@ -142,6 +153,122 @@ def test_hold_dictionary_preflight_refuses_ambiguous_or_transient_settings():
         hold_dictionaries(CONTROL + "endTime 600;\n", SOLUTION, 300, 200)
     with pytest.raises(InfrastructureError, match="steady SIMPLE"):
         hold_dictionaries(CONTROL, SOLUTION.replace("SIMPLE", "PIMPLE"), 300, 200)
+
+
+def test_force_files_choose_one_numeric_generation_and_keep_continuations(tmp_path):
+    old = named_coefficient_file(
+        tmp_path, 0, "coefficient.dat", ((1276, 0.2, 8.0, 0.1),)
+    )
+    current = named_coefficient_file(tmp_path, 0, "coefficient_0.dat")
+    later = named_coefficient_file(
+        tmp_path, 600, "coefficient.dat", ((601, 0.02, 0.5, -0.03),)
+    )
+    named_coefficient_file(tmp_path, 1200, "forceCoeffs.dat")
+    foundation_current = named_coefficient_file(tmp_path, 1200, "forceCoeffs_0.dat")
+
+    assert find_force_coefficient_files(tmp_path) == [current, later, foundation_current]
+
+    generation_two = named_coefficient_file(tmp_path, 0, "coefficient_2.dat")
+    generation_ten = named_coefficient_file(tmp_path, 0, "coefficient_10.dat")
+    assert find_force_coefficient_files(tmp_path) == [generation_ten, later, foundation_current]
+    assert old.is_file() and generation_two.is_file()
+
+
+def test_force_files_fail_closed_on_invalid_or_ambiguous_newest(tmp_path):
+    old = named_coefficient_file(tmp_path, 0, "coefficient.dat")
+    newest = old.with_name("coefficient_0.dat")
+    newest.write_text("# Time Cd Cl CmPitch\nnot a coefficient row\n")
+
+    # The malformed current generation remains selected so the RANS reducer
+    # reports unavailable evidence instead of borrowing the accepted old pass.
+    assert find_force_coefficient_files(tmp_path) == [newest]
+    assert analyze_rans_hold(newest) is None
+
+    newest.unlink()
+    outside = tmp_path / "outside-coefficient.dat"
+    outside.write_text("# Time Cd Cl CmPitch\n1 0.02 0.5 -0.03\n")
+    newest.symlink_to(outside)
+    assert find_force_coefficient_files(tmp_path) == []
+
+    newest.unlink()
+    named_coefficient_file(tmp_path, 0, "coefficient_1.dat")
+    named_coefficient_file(tmp_path, 0, "coefficient_01.dat")
+    assert find_force_coefficient_files(tmp_path) == []
+
+
+def test_force_files_skip_nonfinite_and_overlapping_segment_starts(tmp_path):
+    first = named_coefficient_file(tmp_path, 0, "coefficient.dat")
+    second = named_coefficient_file(
+        tmp_path, 600, "coefficient.dat", ((601, 0.02, 0.5, -0.03),)
+    )
+    named_coefficient_file(tmp_path, "nan", "coefficient.dat")
+    named_coefficient_file(tmp_path, "inf", "coefficient.dat")
+    assert find_force_coefficient_files(tmp_path) == [first, second]
+
+    alias = named_coefficient_file(tmp_path, "0.0", "coefficient.dat")
+    assert find_force_coefficient_files(tmp_path) == [second]
+    assert alias.is_file()
+
+
+@pytest.mark.parametrize("unusable", [
+    "segment-alias", "linked-segment", "broken-linked-segment", "segment-file",
+    "linked-generation", "broken-linked-generation", "generation-directory",
+    "generation-alias", "mixed-dialects", "unsafe-other-dialect", "empty-segment",
+])
+def test_unusable_newest_force_segment_never_exposes_an_old_certificate(tmp_path, unusable):
+    inner, runner, spec, initial, old = fixture(tmp_path, current=200)
+    coefficient_file(tmp_path, 0, range(1, 201), True)
+    original = old.read_bytes()
+    assert analyze_rans_hold(old).certified
+    newest = old.parent.parent / "600"
+    if unusable == "linked-segment":
+        newest.symlink_to(old.parent, target_is_directory=True)
+    elif unusable == "broken-linked-segment":
+        newest.symlink_to(tmp_path / "absent-segment", target_is_directory=True)
+    elif unusable == "segment-file":
+        newest.write_text("not a segment directory\n")
+    elif unusable == "empty-segment":
+        newest.mkdir()
+    else:
+        named_coefficient_file(tmp_path, 600, "coefficient.dat")
+        if unusable == "segment-alias":
+            named_coefficient_file(tmp_path, "600.0", "coefficient.dat")
+        elif unusable in {"linked-generation", "broken-linked-generation"}:
+            target = old if unusable == "linked-generation" else tmp_path / "absent-coefficients"
+            (newest / "coefficient_1.dat").symlink_to(target)
+        elif unusable == "generation-directory":
+            (newest / "coefficient_1.dat").mkdir()
+        elif unusable == "generation-alias":
+            named_coefficient_file(tmp_path, 600, "coefficient_1.dat")
+            named_coefficient_file(tmp_path, 600, "coefficient_01.dat")
+        elif unusable == "mixed-dialects":
+            named_coefficient_file(tmp_path, 600, "forceCoeffs.dat")
+        elif unusable == "unsafe-other-dialect":
+            (newest / "forceCoeffs_1.dat").symlink_to(old)
+
+    assert find_force_coefficient_files(tmp_path) == []
+    assert complete_rans_hold(tmp_path, initial, runner, SolverParams(), spec, 1, 10) is initial
+    assert inner.calls == []
+    assert old.read_bytes() == original
+
+    # The same earlier ambiguity cannot hide a genuine later continuation.
+    later = coefficient_file(tmp_path, 900, range(901, 1101), True)
+    assert find_force_coefficient_files(tmp_path) == [old, later]
+    assert analyze_rans_hold(find_force_coefficient_files(tmp_path)[-1]).certified
+    assert old.read_bytes() == original
+
+
+@pytest.mark.parametrize("content", ["# Time Cd Cl CmPitch\nnot a coefficient row\n"])
+def test_malformed_latest_force_generation_stays_latest_instead_of_old_certified_pass(tmp_path, content):
+    old = coefficient_file(tmp_path, 0, range(1, 201), True)
+    stale = coefficient_file(tmp_path, 600, range(601, 801), True)
+    newest = stale.with_name("coefficient_1.dat")
+    newest.write_text(content)
+
+    assert analyze_rans_hold(old).certified and analyze_rans_hold(stale).certified
+    assert find_force_coefficient_files(tmp_path) == [old, newest]
+    assert analyze_rans_hold(find_force_coefficient_files(tmp_path)[-1]) is None
+    assert old.is_file() and stale.is_file()
 
 
 def test_existing_certificate_and_density_based_mode_do_not_start_hold_work(tmp_path):

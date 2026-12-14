@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from .evidence_runtime import EvidenceCleanupError, _atomic_create_json
 from .evidence_store import MAX_EVIDENCE_MANIFEST_BYTES, _size_and_sha256
+from .openfoam.dialects import force_coefficient_file_generation
 from .retention import JobRetentionRefused, _job_retention_guard
 
 
@@ -145,6 +146,52 @@ def _time(name):
         return number if math.isfinite(number) and number >= 0 else -1
     except ValueError:
         return -1
+
+
+def _force_coefficient_output_key(path):
+    segment_parent = path.parent
+    try:
+        segment_start = float(segment_parent.name)
+    except (TypeError, ValueError, OverflowError):
+        return ("literal", segment_parent)
+    if not math.isfinite(segment_start):
+        return ("literal", segment_parent)
+    return ("numeric", segment_parent.parent, segment_start)
+
+
+def _current_force_coefficient_paths(paths, *, reject_unrecognized=False):
+    """Select one numeric generation for each exact output directory/dialect."""
+    generations = {}
+    for path in paths:
+        parsed = force_coefficient_file_generation(path.name)
+        if parsed is None:
+            if reject_unrecognized:
+                _require(False, "force coefficient artifact has an unsupported filename generation")
+            continue
+        filename, generation = parsed
+        group = generations.setdefault(
+            _force_coefficient_output_key(path),
+            {"parents": set(), "families": set(), "by_generation": {}},
+        )
+        parents = group["parents"]
+        parents.add(path.parent)
+        if len(parents) != 1:
+            _require(False, "ambiguous force coefficient segments")
+        families = group["families"]
+        families.add(filename)
+        if len(families) != 1:
+            _require(False, "ambiguous force coefficient dialects")
+        by_generation = group["by_generation"]
+        if generation in by_generation:
+            _require(False, "ambiguous force coefficient generations")
+        by_generation[generation] = path
+    return sorted(
+        (
+            max(group["by_generation"].items(), key=lambda item: item[0])[1]
+            for group in generations.values()
+        ),
+        key=lambda path: path.as_posix(),
+    )
 
 
 def _live_member(member, latest, urans_solver=None):
@@ -448,6 +495,8 @@ def _preserved_solver_tree(root, directory, linked_case=None):
     entries = files = logical = allocated = 0
     def walk_error(exc):
         raise exc
+    coefficient_paths = []
+    coefficient_files = {}
     for parent, dirs, names in os.walk(tree, followlinks=False, onerror=walk_error):
         folder = Path(parent)
         dirs.sort()
@@ -461,6 +510,8 @@ def _preserved_solver_tree(root, directory, linked_case=None):
             entries += 1
             _require(entries <= 100_000, "preserved solver exceeds the named inventory")
             identity = [rel.as_posix(), st.st_mode, st.st_dev, st.st_ino]
+            if "postProcessing" in rel.parts and force_coefficient_file_generation(name) is not None:
+                coefficient_paths.append(rel)
             if stat.S_ISREG(st.st_mode):
                 _require((st.st_nlink == 1 or links is not None) and path.resolve() == path, "shared or redirected preserved source")
                 if links:
@@ -471,8 +522,8 @@ def _preserved_solver_tree(root, directory, linked_case=None):
                 logical += size
                 allocated += st.st_blocks * 512
                 identity.extend([size, sha, st.st_mtime_ns, st.st_ctime_ns])
-                if size and "postProcessing" in rel.parts and name in ("coefficient.dat", "forceCoeffs.dat"):
-                    samples.append({"path": path.relative_to(root).as_posix(), "sha256": sha, "byteSize": size})
+                if rel in coefficient_paths:
+                    coefficient_files[rel] = (st, size, sha)
             elif stat.S_ISLNK(st.st_mode):
                 target = path.resolve(strict=True)
                 if not target.is_relative_to(tree):
@@ -486,6 +537,12 @@ def _preserved_solver_tree(root, directory, linked_case=None):
             else:
                 _require(stat.S_ISDIR(st.st_mode), "special file in preserved solver")
             digest.update(json.dumps(identity, separators=(",", ":")).encode() + b"\n")
+    for relative in _current_force_coefficient_paths(coefficient_paths):
+        observation = coefficient_files.get(relative)
+        _require(observation is not None, "current force coefficient generation is unusable")
+        _st, size, sha = observation
+        _require(size > 0, "current force coefficient generation is empty")
+        samples.append({"path": (tree / relative).relative_to(root).as_posix(), "sha256": sha, "byteSize": size})
     _require(samples, "unreported solver has no readable original coefficient history")
     digest.update(json.dumps(meshes, sort_keys=True, separators=(",", ":")).encode())
     return {"directory": directory.as_posix(), "treeSha256": digest.hexdigest(), "entries": entries,
@@ -602,9 +659,26 @@ def _historical_inventory(root, proofs, readbacks, kept, resuming, samples):
         _require(len(members) == len(checked[2]), "ambiguous historical manifest members")
         raw_members[directory] = members
         forces = {name for kind, name, _, _ in reported[key] if kind == "force_coefficients"}
-        # Prefer the original coefficient file. Break ties deterministically by size and path.
-        candidates = [(name.as_posix() not in forces, size, name.as_posix(), sha)
-                      for name, (size, sha) in members.items() if name.parts[0] in _RAW_DIRS]
+        force_paths = [
+            name for name in members
+            if name.parts[0] in _RAW_DIRS and name.as_posix() in forces
+        ]
+        current_force_paths = _current_force_coefficient_paths(
+            force_paths, reject_unrecognized=True,
+        )
+        current_force_names = {path.as_posix() for path in current_force_paths}
+        for path in current_force_paths:
+            _require(members[path][0] > 0, "current force coefficient member is empty")
+        # Prefer the current coefficient generation. Break ties among distinct
+        # output directories deterministically by size and path.
+        candidate_paths = current_force_paths or [
+            name for name in members if name.parts[0] in _RAW_DIRS
+        ]
+        candidates = [
+            (name.as_posix() not in current_force_names, size, name.as_posix(), sha)
+            for name in candidate_paths
+            for size, sha in [members[name]]
+        ]
         sample = None
         if candidates:
             _, size, name, checksum = min(candidates)
