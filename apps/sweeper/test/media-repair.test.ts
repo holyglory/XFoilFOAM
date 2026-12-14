@@ -354,8 +354,16 @@ async function createSolvedResult(
 async function createImportedManifestArchive(
   fixture: Fixture,
   scenario = "valid",
+  options: {
+    connection?: DB;
+    prepareSource?: (context: {
+      manifest: typeof solverEvidenceArtifacts.$inferSelect;
+      blob: typeof solverEvidenceBlobs.$inferSelect;
+    }) => Promise<Record<string, unknown>>;
+  } = {},
 ) {
-  const [manifest] = await db
+  const connection = options.connection ?? db;
+  const [manifest] = await connection
     .select()
     .from(solverEvidenceArtifacts)
     .where(
@@ -365,7 +373,7 @@ async function createImportedManifestArchive(
       ),
     );
   const evidenceBase = `evidence/imported-${fixture.resultAttemptId}`;
-  await db
+  await connection
     .update(solverEvidenceArtifacts)
     .set({
       storageKey: `sync-imports/${manifest.sha256}.json`,
@@ -389,21 +397,7 @@ async function createImportedManifestArchive(
   };
   if (scenario === "missing-identity") delete metadata.manifestSha256;
   const { id: manifestId, ...owner } = manifest;
-  const [source] = await db
-    .insert(solverEvidenceArtifacts)
-    .values({
-      ...owner,
-      kind: scenario === "wrong-kind" ? "dictionary" : "engine_bundle",
-      engineCaseSlug:
-        scenario === "wrong-owner" ? "different-case" : manifest.engineCaseSlug,
-      storageKey,
-      mimeType: "application/zstd",
-      sha256: storedSha,
-      byteSize: 4096,
-      metadata,
-    })
-    .returning();
-  const [blob] = await db
+  const [blob] = await connection
     .insert(solverEvidenceBlobs)
     .values({
       backend: "gcs",
@@ -428,16 +422,33 @@ async function createImportedManifestArchive(
     })
     .returning();
   evidenceBlobIds.push(blob.id);
+  // Authenticated provenance must be complete before the source is inserted
+  // and linked. An archived artifact cannot be enriched afterwards.
+  const provenance = await options.prepareSource?.({ manifest, blob });
+  const [source] = await connection
+    .insert(solverEvidenceArtifacts)
+    .values({
+      ...owner,
+      kind: scenario === "wrong-kind" ? "dictionary" : "engine_bundle",
+      engineCaseSlug:
+        scenario === "wrong-owner" ? "different-case" : manifest.engineCaseSlug,
+      storageKey,
+      mimeType: "application/zstd",
+      sha256: storedSha,
+      byteSize: 4096,
+      metadata: { ...metadata, ...provenance },
+    })
+    .returning();
   const archiveId = randomUUID();
   if (scenario !== "missing-archive") {
-    await db.insert(solverEvidenceArchives).values({
+    await connection.insert(solverEvidenceArchives).values({
       id: archiveId,
       resultId: fixture.resultId,
       resultAttemptId: fixture.resultAttemptId,
       sourceArtifactId: source.id,
       blobId: blob.id,
     });
-    const members = await db
+    const members = await connection
       .insert(solverEvidenceArtifacts)
       .values(
         VERIFIED_RESTART_ARCHIVE_MEMBERS.map((path, index) => ({
@@ -451,7 +462,7 @@ async function createImportedManifestArchive(
         })),
       )
       .returning();
-    await db.insert(solverEvidenceArtifactMembers).values([
+    await connection.insert(solverEvidenceArtifactMembers).values([
       ...(scenario === "missing-member"
         ? []
         : [
@@ -747,7 +758,6 @@ async function withUnclassifiedSteadyRecovery(
     const fixture = await createSolvedResult(`steady-${label}-${ordinal}`, { airfoilId, aoa: ordinal + startAoa,
       cl: 0.81 + ordinal * 0.12, fidelity: "rans", unsteady: false, regime: "rans",
       simJobId: jobId, engineJobId: jobId, ransHoldCertificate: hold, classify: false });
-    await createImportedManifestArchive(fixture);
     await db.update(results).set({ status: "pending", source: "queued", simJobId: null,
       engineJobId: null, engineCaseSlug: null, currentResultAttemptId: null, chord: null, speed: null })
       .where(eq(results.id, fixture.resultId));
@@ -757,7 +767,54 @@ async function withUnclassifiedSteadyRecovery(
     const [raw] = await connection.select({ revisionId: resultAttempts.simulationPresetRevisionId })
       .from(resultAttempts).where(eq(resultAttempts.id, fixtures[0].resultAttemptId));
     await verify(connection, { fixtures, jobId, revisionId: raw.revisionId!, scope });
-  }, { steady: true });
+  }, {
+    steady: true,
+    prepareSteadyArchive: async (connection, delivery) => {
+      const fixture = fixtures.find(f => f.resultAttemptId === delivery.resultAttemptId);
+      if (!fixture) throw new Error("Steady archive must belong to this media fixture");
+      const pointId = randomUUID(), uploadId = randomUUID();
+      const promised = await connection.execute(querySql`INSERT INTO sync_sweep_promise_points
+        (id,promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+        SELECT ${pointId}::uuid,${delivery.promiseId}::uuid,airfoil_id,simulation_preset_revision_id,aoa_deg,'fulfilled'
+        FROM result_attempts WHERE id=${delivery.resultAttemptId}::uuid RETURNING id`);
+      expect(promised).toHaveLength(1);
+      const archive = await createImportedManifestArchive(fixture, "valid", {
+        connection,
+        prepareSource: async ({ manifest, blob }) => {
+          // The signed receipt already exists. Use the exact retained-source
+          // admission path for a fulfilled lease, with every database guard on.
+          await connection.execute(querySql`INSERT INTO sync_brokered_evidence_uploads
+            (id,idempotency_key,promise_id,promise_point_id,solver_id,source_instance_id,remote_result_id,remote_result_attempt_id,
+              aoa_deg,engine_job_id,engine_case_slug,bucket,object_key,generation,stored_sha256,stored_byte_size,
+              tar_sha256,tar_byte_size,manifest_sha256,manifest_byte_size,zstd_level,bundled_file_count,crc32c,
+              state,verified_at)
+            VALUES(${uploadId}::uuid,${randomUUID()}::uuid,${delivery.promiseId}::uuid,${pointId}::uuid,
+              ${delivery.solverId}::uuid,${delivery.sourceInstanceId},${delivery.remoteResultId}::uuid,
+              ${delivery.remoteResultAttemptId}::uuid,${delivery.aoaDeg},${delivery.engineJobId},${delivery.engineCaseSlug},
+              ${blob.bucket},${blob.objectKey},${blob.generation},${blob.sha256},${blob.byteSize},
+              ${blob.uncompressedTarSha256},${blob.uncompressedTarByteSize},${manifest.sha256},${manifest.byteSize},
+              10,${VERIFIED_RESTART_ARCHIVE_MEMBERS.length},${blob.crc32c},'verified',clock_timestamp())`);
+          return {
+            remoteEvidenceUploadId: uploadId,
+            storageBackend: "gcs",
+            bucket: blob.bucket,
+            objectKey: blob.objectKey,
+            generation: blob.generation,
+            crc32c: blob.crc32c,
+            tarSha256: blob.uncompressedTarSha256,
+            tarByteSize: String(blob.uncompressedTarByteSize),
+            manifestSha256: manifest.sha256,
+            manifestByteSize: String(manifest.byteSize),
+          };
+        },
+      });
+      const bound = await connection.execute(querySql`UPDATE sync_brokered_evidence_uploads
+        SET state='bound',bound_at=clock_timestamp(),canonical_result_id=${fixture.resultId}::uuid,
+          canonical_result_attempt_id=${fixture.resultAttemptId}::uuid,canonical_artifact_id=${archive.sourceId}::uuid
+        WHERE id=${uploadId}::uuid AND state='verified' RETURNING id`);
+      expect(bound).toHaveLength(1);
+    },
+  });
 }
 
 async function steadyRecoveryPublicApi(connection: DB) {
@@ -1013,6 +1070,17 @@ describe("durable result media repair", () => {
       const read = (fixture: Fixture) => app.inject({ method: "GET", url: `/api/airfoils/${airfoil.slug}/sim?resultId=${fixture.resultId}` });
       const ids = fixtures.map(f => f.resultAttemptId);
       try {
+        const sources = await connection.select({ source: solverEvidenceArtifacts }).from(solverEvidenceArchives)
+          .innerJoin(solverEvidenceArtifacts, eq(solverEvidenceArtifacts.id, solverEvidenceArchives.sourceArtifactId))
+          .where(inArray(solverEvidenceArchives.resultAttemptId, ids));
+        expect(sources).toHaveLength(fixtures.length);
+        for (const { source } of sources) {
+          await expect(connection.transaction(async immutable => {
+            await immutable.update(solverEvidenceArtifacts)
+              .set({ metadata: { ...source.metadata, unexpectedFixtureMutation: true } })
+              .where(eq(solverEvidenceArtifacts.id, source.id));
+          })).rejects.toThrow("linked solver evidence artifacts are immutable");
+        }
         expect(await connection.select().from(resultClassifications).where(inArray(resultClassifications.resultAttemptId, ids))).toHaveLength(0);
         expect(await connection.select().from(resultMediaRepairs).where(inArray(resultMediaRepairs.resultAttemptId, ids))).toHaveLength(0);
         expect(await connection.select().from(resultMedia).where(inArray(resultMedia.resultAttemptId, ids))).toHaveLength(0);
