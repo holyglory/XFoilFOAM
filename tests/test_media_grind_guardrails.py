@@ -1030,6 +1030,7 @@ def test_check_and_condemn_spares_fresh_status(tmp_path, monkeypatch):
 
 def test_run_polar_redelivery_discards_terminal_results(tmp_path, monkeypatch):
     from airfoilfoam.models import AoASpec, PolarRequest
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
 
     settings = Settings(data_dir=tmp_path / "data")
     store = JobStore(settings)
@@ -1040,13 +1041,17 @@ def test_run_polar_redelivery_discards_terminal_results(tmp_path, monkeypatch):
     request = PolarRequest(
         airfoil={"name": "a", "points": [[1, 0], [0.5, 0.1], [0, 0], [0.5, -0.1], [1, 0]]},
         aoa=AoASpec(angles=[0.0]),
+        expected_engine=OPENCFD_2606_IDENTITY,
     )
     store.create("jdead", request)
     store.write_result(JobResult(job_id="jdead", state=JobState.failed, message="stalled in postprocessing — no progress for 21m"))
+    result_path = store.job_dir("jdead") / "result.json"
+    original_result = result_path.read_bytes()
 
     out = tasks.run_polar("jdead", request.model_dump_json())
 
     assert out == {"job_id": "jdead", "state": "failed"}
+    assert result_path.read_bytes() == original_result
 
 
 # --------------------------------------------------------------------------- #
