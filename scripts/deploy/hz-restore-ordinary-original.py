@@ -73,10 +73,81 @@ def archive_identity(path):
     return (sha.hexdigest(), st.st_size, base64.b64encode(crc.digest()).decode()), st
 
 
+def sidecar_object(value, fields, label):
+    require(isinstance(value, dict), f'Invalid ordinary sidecar {label}: expected an object')
+    missing = [field for field in fields if field not in value]
+    require(not missing, f'Invalid ordinary sidecar {label}: missing required fields {missing}')
+    return value
+
+
+def sidecar_receipt_shape(value, expected, label):
+    """Check nested receipt types against authenticated authority before equality.
+
+    In particular, Python bool/number equality must not disguise a malformed
+    JSON field. Exact receipt identity is still checked by the custody guard.
+    """
+    if isinstance(expected, dict):
+        sidecar_object(value, expected, label)
+        for key, child in expected.items():
+            sidecar_receipt_shape(value[key], child, f'{label}.{key}')
+    elif isinstance(expected, list):
+        require(isinstance(value, list) and len(value) == len(expected),
+                f'Invalid ordinary sidecar {label}: expected the receipt array shape')
+        for index, child in enumerate(expected):
+            sidecar_receipt_shape(value[index], child, f'{label}[{index}]')
+    else:
+        if type(expected) in (int, float):
+            valid = type(value) in (int, float) and (type(value) is int or math.isfinite(value))
+        else:
+            valid = type(value) is type(expected)
+        require(valid, f'Invalid ordinary sidecar {label}: unexpected receipt value type')
+
+
+def ordinary_sidecars(raws, receipt):
+    rows = []
+    required = (('state', 'authorization'), ('authorization', 'paths', 'plannedPathCount'),
+                ('state', 'authorization', 'deletedPaths', 'intentSha256'))
+    for name, fields in zip(SIDECARS, required):
+        def invalid_constant(_value):
+            raise ValueError('non-finite JSON value')
+        try:
+            row = json.loads(raws[name], parse_constant=invalid_constant)
+            # Also reject overflowed JSON numbers anywhere in the document,
+            # before canonical intent hashing or nested custody comparisons.
+            encoded(row)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f'Invalid ordinary sidecar {name}: invalid JSON') from exc
+        sidecar_object(row, fields, name)
+        auth = sidecar_object(row['authorization'], ('jobId', 'caseSlug', 'evidenceBase', 'receipt'),
+                              f'{name}.authorization')
+        for key in ('jobId', 'caseSlug', 'evidenceBase'):
+            require(isinstance(auth[key], str) and auth[key],
+                    f'Invalid ordinary sidecar {name}.authorization.{key}: expected a nonempty string')
+        sidecar_receipt_shape(auth['receipt'], receipt, f'{name}.authorization.receipt')
+        if 'state' in fields:
+            require(isinstance(row['state'], str), f'Invalid ordinary sidecar {name}.state: expected a string')
+        rows.append(row)
+    ack, intent, done = rows
+    require(isinstance(intent['paths'], list),
+            f'Invalid ordinary sidecar {SIDECARS[1]}.paths: expected an array')
+    for index, path in enumerate(intent['paths']):
+        label = f'{SIDECARS[1]}.paths[{index}]'
+        sidecar_object(path, ('name',), label)
+        require(isinstance(path['name'], str) and path['name'],
+                f'Invalid ordinary sidecar {label}.name: expected a nonempty string')
+    require(type(intent['plannedPathCount']) is int and intent['plannedPathCount'] == len(intent['paths']),
+            f'Invalid ordinary sidecar {SIDECARS[1]}.plannedPathCount: expected the array length')
+    require(isinstance(done['deletedPaths'], list) and all(isinstance(path, str) and path for path in done['deletedPaths']),
+            f'Invalid ordinary sidecar {SIDECARS[2]}.deletedPaths: expected an array of nonempty strings')
+    require(isinstance(done['intentSha256'], str) and SHA.fullmatch(done['intentSha256']),
+            f'Invalid ordinary sidecar {SIDECARS[2]}.intentSha256: expected a SHA-256 digest')
+    return ack, intent, done
+
+
 def original_metadata(root, folder, request, facts):
     p = request['ordinaryArchive']
     raws = {name: read_regular(folder / name, 1024**2) for name in SIDECARS}
-    ack, intent, done = (json.loads(raws[name]) for name in SIDECARS)
+    ack, intent, done = ordinary_sidecars(raws, facts['signedReceipt']['receipt'])
     auth = ack['authorization']
     require(ack['state'] == 'hub_progressive_custody' and auth == intent['authorization'] == done['authorization']
             and auth['receipt'] == facts['signedReceipt']['receipt'] and auth['jobId'] == root.name
