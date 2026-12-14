@@ -31,7 +31,10 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { progressiveDeliverySelectionSql } from "../src/progressive-delivery-selection";
-import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
+import {
+  installProgressiveReportArchiveReader,
+  type ProgressiveReportArchiveIdentity,
+} from "@aerodb/db/progressive-report-reader";
 import { archiveReportFixture } from "../../../packages/db/test-support/progressive-report-archive-fixture";
 import { fixtureStagingCandidateView } from "../../../packages/db/test-support/staging-candidate-view";
 import { progressiveStoppedStorageEligible } from "../src/progressive-stopped-storage";
@@ -592,40 +595,83 @@ it("dry-runs by default, then requeues exactly one selected source without alter
   });
 });
 
-it("replays an archived closed-scope source from exact PostgreSQL text without changing its evidence", async () => {
-  await withFixture(async ({ connection, input }) => {
-    input.points = input.points.slice(0, 1);
-    input.expectedCount = 1;
-    const rollback = new Error("rollback immutable archived replay catalog");
-    try {
-      await connection.transaction(async (transaction) => {
-        const scoped = transaction as unknown as DB;
-        const archived = await archiveReportFixture(scoped, "worker", input.executionId, input.points[0].sequence);
-        const read = vi.fn(async () => archived.text);
-        installProgressiveReportArchiveReader({ read });
-        try {
-          const before = await snapshot(scoped);
-          const preview = await replayProgressiveWorkerOutbox(scoped, input);
-          expect(preview.points[0].outcome).toBe("would_requeue");
-          expect(await snapshot(scoped)).toEqual(before);
-          const applied = await replayProgressiveWorkerOutbox(scoped, {
-            ...input, expectedCount: undefined, manifestSignature: preview.manifestSignature,
-          }, { apply: true });
-          expect(applied.requeuedCount).toBe(1);
-          expect(await snapshot(scoped, TABLES.filter((table) => table !== "progressive_worker_delivery_failures")))
-            .toEqual(Object.fromEntries(Object.entries(before).filter(([table]) => table !== "progressive_worker_delivery_failures")));
-          expect(read).toHaveBeenCalled();
-          expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
-        } finally {
-          installProgressiveReportArchiveReader(null);
-        }
-        throw rollback;
-      });
-    } catch (error) {
-      if (error !== rollback) throw error;
-    }
-  });
-});
+it.each(["exact custody", "missing member", "different member bytes"] as const)(
+  "replays a large archived closed-scope source only with exact custody (%s)",
+  async (kind) => {
+    await withFixture(async ({ connection, input }) => {
+      input.points = input.points.slice(0, 1);
+      input.expectedCount = 1;
+      const source = await readStoredAttemptEvidenceText(connection, input.points[0].resultAttemptId);
+      expect(Buffer.byteLength(source)).toBeGreaterThan(262144);
+      expect(JSON.parse(source).force_history.t).toHaveLength(60 * 80);
+      expect(JSON.parse(source).frame_track.frames).toHaveLength(60 * 24);
+      const rollback = new Error("rollback immutable archived replay catalog");
+      try {
+        await connection.transaction(async (transaction) => {
+          const scoped = transaction as unknown as DB;
+          const archived = await archiveReportFixture(scoped, "worker", input.executionId, input.points[0].sequence,
+            kind === "missing member" ? { omitMember: true }
+              : kind === "different member bytes" ? { memberText: (text) => text + "\n" } : {});
+          expect(Buffer.byteLength(archived.text)).toBeGreaterThan(262144);
+          // Substitute only exact-text transport; the production reader still
+          // verifies public catalog custody, member bytes and report signatures.
+          const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity) => {
+            expect(identity).toMatchObject({
+              sourceKind: "worker", executionId: input.executionId, sequence: input.points[0].sequence,
+              signature: archived.contentSignature, reportSha256: archived.proof.sha256,
+              reportByteSize: archived.proof.byteSize,
+            });
+            return archived.text;
+          });
+          installProgressiveReportArchiveReader({ read });
+          try {
+            const before = await snapshot(scoped);
+            if (kind === "exact custody") {
+              const preview = await replayProgressiveWorkerOutbox(scoped, input);
+              expect(preview.points[0].outcome).toBe("would_requeue");
+              expect(await snapshot(scoped)).toEqual(before);
+              await scoped.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()},
+                ingest_lease_expires_at=clock_timestamp()+interval '2 minutes'
+                WHERE id=${input.executionId}::uuid`);
+              const owned = await snapshot(scoped);
+              for (const apply of [false, true]) {
+                await expect(replayProgressiveWorkerOutbox(scoped, input, { apply }))
+                  .rejects.toThrow("active ingest claim");
+                expect(await snapshot(scoped)).toEqual(owned);
+              }
+              await scoped.execute(sql`UPDATE sim_jobs SET ingest_lease_token=NULL,ingest_lease_expires_at=NULL
+                WHERE id=${input.executionId}::uuid`);
+              const released = await snapshot(scoped);
+              const applied = await replayProgressiveWorkerOutbox(scoped, {
+                ...input, expectedCount: undefined, manifestSignature: preview.manifestSignature,
+              }, { apply: true });
+              expect(applied.requeuedCount).toBe(1);
+              expect(await snapshot(scoped, TABLES.filter((table) => table !== "progressive_worker_delivery_failures")))
+                .toEqual(Object.fromEntries(Object.entries(released).filter(([table]) => table !== "progressive_worker_delivery_failures")));
+              expect(read.mock.calls.length).toBeGreaterThanOrEqual(4);
+            } else {
+              for (const apply of [false, true]) {
+                await expect(replayProgressiveWorkerOutbox(scoped, input, { apply })).rejects.toThrow(
+                  kind === "missing member"
+                    ? "Archived progressive report lacks exact verified member custody"
+                    : "Archived progressive full report member bytes changed",
+                );
+                expect(await snapshot(scoped)).toEqual(before);
+              }
+              expect(read).toHaveBeenCalledTimes(kind === "missing member" ? 0 : 2);
+            }
+          } finally {
+            installProgressiveReportArchiveReader(null);
+          }
+          throw rollback;
+        });
+      } catch (error) {
+        if (error !== rollback) throw error;
+      }
+    }, { includeHistory: true, periodicHistory: true, periodicCycles: 60, failedPoints: true, pendingCount: 1 });
+  },
+  120000,
+);
 
 it("retargets one stale closed-scope failure to the newer final report", async () => {
   await withFixture(async ({ connection, input }) => {
@@ -1366,6 +1412,36 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
             await db.execute(sql`SELECT report::text AS text,content_signature AS signature
         FROM progressive_worker_reports WHERE sim_job_id=${input.executionId}::uuid AND sequence=${p.sequence}`);
           const full = String(body.text);
+          await db.execute(sql`CREATE TEMP TABLE progressive_report_archive_bundles
+        (LIKE public.progressive_report_archive_bundles INCLUDING DEFAULTS) ON COMMIT DROP`);
+          await db.execute(sql`CREATE TEMP TABLE progressive_report_archive_members
+        (LIKE public.progressive_report_archive_members INCLUDING DEFAULTS) ON COMMIT DROP`);
+          await db.execute(
+            sql`ALTER TABLE progressive_worker_reports ADD COLUMN archived_at timestamptz, ADD COLUMN archive_bundle_id uuid`,
+          );
+          await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',"ingestedAt"=clock_timestamp()
+        WHERE id=${input.executionId}::uuid`);
+          await db.execute(
+            sql`UPDATE sync_sweep_promises SET status='cancelled'`,
+          );
+          await db.execute(
+            sql`UPDATE result_attempts SET regime=${periodic || tiny ? "urans" : "rans"} WHERE id=${id}::uuid`,
+          );
+          const ack = { ...receipt(p), storageOnly: true };
+          if (kind !== "tiny undelivered") await db.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES(${input.executionId}::uuid,${p.sequence},
+        ${id}::uuid,${p.pointContentSignature},${JSON.stringify(ack)}::jsonb)`);
+          const source = await readStoredAttemptEvidenceText(db, id);
+          if (kind === "owner lease") {
+            // The owner race archives the large attempt through the real
+            // original-copy helper. Keep its signed report inline: private
+            // archive rows cannot establish the public reader's member custody.
+            expect(Buffer.byteLength(source)).toBeGreaterThan(262144);
+            expect(JSON.parse(source).force_history.t).toHaveLength(60 * 80);
+            expect(JSON.parse(source).frame_track.frames).toHaveLength(60 * 24);
+            await verifyHzAttemptTransition(db,id,input,source,root,full,true,undefined,false,undefined,undefined,true);
+            expect(network).not.toHaveBeenCalled();
+            return;
+          }
           const proof = reportTextIdentity(full);
           const head = {
             sourceKind: "worker",
@@ -1381,10 +1457,6 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           );
           const sha = createHash("sha256").update(bytes).digest("hex"),
             bundle = randomUUID();
-          await db.execute(sql`CREATE TEMP TABLE progressive_report_archive_bundles
-        (LIKE public.progressive_report_archive_bundles INCLUDING DEFAULTS) ON COMMIT DROP`);
-          await db.execute(sql`CREATE TEMP TABLE progressive_report_archive_members
-        (LIKE public.progressive_report_archive_members INCLUDING DEFAULTS) ON COMMIT DROP`);
           await db.execute(sql`INSERT INTO progressive_report_archive_bundles(id,source_kind,sim_job_id,bucket,object_key,
         generation,stored_sha256,stored_byte_size,crc32c,member_count,first_sequence,last_sequence,verified_at)
         VALUES (${bundle}::uuid,'worker',${input.executionId}::uuid,'report-test',${"progressive-reports/v1/worker/" + input.executionId + "/" + sha + ".jsonl.gz"},
@@ -1392,23 +1464,8 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           await db.execute(sql`INSERT INTO progressive_report_archive_members(bundle_id,source_kind,sim_job_id,sequence,
         member_kind,content_signature,report_sha256,report_byte_size) VALUES(${bundle}::uuid,'worker',${input.executionId}::uuid,
         ${p.sequence},'report',${body.signature},${proof.sha256},${proof.byteSize})`);
-          await db.execute(
-            sql`ALTER TABLE progressive_worker_reports ADD COLUMN archived_at timestamptz, ADD COLUMN archive_bundle_id uuid`,
-          );
           await db.execute(sql`UPDATE progressive_worker_reports SET report=public.progressive_report_compact_header(report),
         archived_at=clock_timestamp(),archive_bundle_id=${bundle}::uuid WHERE sim_job_id=${input.executionId}::uuid AND sequence=${p.sequence}`);
-          await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',"ingestedAt"=clock_timestamp()
-        WHERE id=${input.executionId}::uuid`);
-          await db.execute(
-            sql`UPDATE sync_sweep_promises SET status='cancelled'`,
-          );
-          await db.execute(
-            sql`UPDATE result_attempts SET regime=${periodic || tiny ? "urans" : "rans"} WHERE id=${id}::uuid`,
-          );
-          const ack = { ...receipt(p), storageOnly: true };
-          if (kind !== "tiny undelivered") await db.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES(${input.executionId}::uuid,${p.sequence},
-        ${id}::uuid,${p.pointContentSignature},${JSON.stringify(ack)}::jsonb)`);
-          const source = await readStoredAttemptEvidenceText(db, id);
           if (kind === "canonical result" || kind === "canonical frames") {
             await verifyHzAttemptTransition(db,id,input,source,root,full,false,undefined,false,undefined,
               kind === "canonical frames" ? "frame_track" : "steady_history");
@@ -1417,17 +1474,6 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           if (tiny) {
             await verifyHzAttemptTransition(db,id,input,source,root,full,false,undefined,false,
               kind === "tiny undelivered" ? "failed" : "received");
-            return;
-          }
-          if (kind === "owner lease") {
-            // Keep the large original that exercises the source-limit owner
-            // race; it must enter custody through the original-copy path.
-            expect(Buffer.byteLength(source)).toBeGreaterThan(262144);
-            expect(JSON.parse(source).force_history.t).toHaveLength(60 * 80);
-            expect(JSON.parse(source).frame_track.frames).toHaveLength(60 * 24);
-            await storeWorkerReportVolume(Readable.from([bytes]),{storedSha256:sha,storedByteSize:bytes.length},root);
-            await verifyHzAttemptTransition(db,id,input,source,root,full,true,undefined,false,undefined,undefined,true);
-            expect(network).not.toHaveBeenCalled();
             return;
           }
           const read = () =>
