@@ -16538,11 +16538,19 @@ describe("subsonic through precise priority", () => {
 
   // These journeys share the existing real campaign enrollment, baseline,
   // composer, result classification and dependency-ordered cleanup fixtures.
+  async function completionQuery<T>(run: (connection: DB) => Promise<T>): Promise<T> {
+    return db.transaction(async tx => {
+      const connection = tx as unknown as DB;
+      await connection.execute(sql`SET LOCAL statement_timeout='15s'; SET LOCAL lock_timeout='5s'`);
+      return run(connection);
+    });
+  }
+
   async function completionRollback<T>(run: (connection: DB) => Promise<T>): Promise<T> {
     const sentinel = new Error("restore precise completion journey");
     let value: T;
     try {
-      await db.transaction(async tx => { value = await run(tx as unknown as DB); throw sentinel; });
+      await completionQuery(async connection => { value = await run(connection); throw sentinel; });
     } catch (error) { if (error !== sentinel) throw error; }
     return value!;
   }
@@ -16632,8 +16640,9 @@ describe("subsonic through precise priority", () => {
     return { ...fixture, works, near, ordinary, progress, options, remaining, sources };
   }
 
-  async function completionCursor(campaignId: string, connection = db) {
-    return connection.execute(sql`SELECT precise_completion_cursor FROM progressive_cfd_claim_turns WHERE campaign_id=${campaignId}::uuid`);
+  async function completionCursor(campaignId: string, connection?: DB) {
+    const read = (c: DB) => c.execute(sql`SELECT precise_completion_cursor FROM progressive_cfd_claim_turns WHERE campaign_id=${campaignId}::uuid`);
+    return connection ? read(connection) : completionQuery(read);
   }
 
   it("completion-aware precise closes the exact two-angle grid, preserves fair ordinary admissions and rolls back the first batch", async () => {
@@ -16697,16 +16706,25 @@ describe("subsonic through precise priority", () => {
         WHERE work_id IN (SELECT id FROM progressive_work WHERE generation_id=${fixture.generationId}::uuid AND target_id=${fixture.near.target_id} AND stage=2)`)],
       ["recipe", c => c.execute(sql`INSERT INTO progressive_cfd_recovery_plans
         (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,reason,recipe)
-        SELECT unit_id,2,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,reason,
+        SELECT unit_id,2,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,'accepted_precalc',
           jsonb_set(recipe,'{solver,transientMaxCourant}','0.125'::jsonb)
         FROM progressive_cfd_recovery_plans WHERE unit_id=${head!.id}::uuid AND ordinal=1`)],
       ["parent", c => c.execute(sql`INSERT INTO progressive_cfd_recovery_plans
         (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,reason,recipe)
-        SELECT unit_id,2,parent_attempt_token,${fixture.sources[1]!.composed.jobId}::uuid,diagnostic_attempt_id,diagnostic_signature,scope,reason,recipe
-        FROM progressive_cfd_recovery_plans WHERE unit_id=${head!.id}::uuid AND ordinal=1`)],
+        SELECT plan.unit_id,2,attempt.token,attempt.sim_job_id,evidence.result_attempt_id,evidence.evidence_signature,
+          plan.scope,'accepted_precalc',plan.recipe
+        FROM progressive_cfd_recovery_plans plan JOIN progressive_cfd_attempts attempt ON attempt.unit_id=plan.unit_id
+        JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=attempt.token
+        WHERE plan.unit_id=${head!.id}::uuid AND plan.ordinal=1 AND attempt.sim_job_id=${fixture.sources[1]!.composed.jobId}::uuid`)],
     ];
     for (const [label, change] of changes) await completionRollback(async connection => {
       await change(connection);
+      if (label === "recipe" || label === "parent")
+        expect(await connection.execute(sql`SELECT ordinal,reason,parent_job_id FROM progressive_cfd_recovery_plans
+          WHERE unit_id=${head!.id}::uuid AND ordinal=2`), label).toEqual([{
+            ordinal: 2, reason: "accepted_precalc",
+            parent_job_id: fixture.sources[label === "parent" ? 1 : 0]!.composed.jobId,
+          }]);
       const expected = await connection.execute(sql`SELECT id FROM progressive_cfd_units
         WHERE work_id=${fixture.ordinary.id}::uuid AND state='pending' ORDER BY ordinal LIMIT 8`);
       const batch = await claimProgressiveCfdBatch(connection, fixture.options);
@@ -16715,6 +16733,7 @@ describe("subsonic through precise priority", () => {
     });
     await completionRollback(async connection => {
       const batch = await claimProgressiveCfdBatch(connection, { ...fixture.options, solverBudgetVersion: 1 });
+      expect(batch).toHaveLength(8);
       expect(batch.every(lease => lease.workId === fixture.ordinary.id)).toBe(true);
     });
     for (const capability of [{ allowPhysicalTime: false }, { allowedSolverFamilies: ["rhoSimpleFoam"] as const }])
@@ -16726,6 +16745,7 @@ describe("subsonic through precise priority", () => {
     await db.transaction(async holder => {
       await holder.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${head!.id}::uuid FOR UPDATE`);
       const fallback = await claimProgressiveCfdBatch(db, fixture.options);
+      expect(fallback).toHaveLength(8);
       expect(fallback.every(lease => lease.workId === fixture.ordinary.id)).toBe(true);
     });
     expect((await fixture.remaining()).map(row => row.id)).toContain(head!.id);
@@ -16733,19 +16753,33 @@ describe("subsonic through precise priority", () => {
 
   it("completion-aware precise bounds indexed discovery, advances past 64 scopes, wraps and ignores old-app plan cursors", async () => {
     const fixture = await completionScope(false, 66, false);
-    const firstWindow = fixture.works.slice(0, PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT);
+    const boundedClaim = (maximumUnits: number) => completionQuery(connection =>
+      claimProgressiveCfdBatch(connection, { ...fixture.options, maximumUnits }));
+    // Discovery also visits future high-Mach work without initialized units.
+    // Those cheap rejections belong to the cursor's contiguous prefix too.
+    const pendingScopes = await completionQuery(connection => connection.execute(sql`SELECT id,target_id FROM progressive_work
+      WHERE generation_id=${fixture.generationId}::uuid AND stage=3 AND state='pending' ORDER BY target_id,id`));
+    const firstWindow = pendingScopes.slice(0, PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT);
+    const lowWorkIds = new Set(fixture.works.map(work => work.id));
+    const exactHeads = firstWindow.filter(work => lowWorkIds.has(work.id)).slice(0, PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT);
+    expect(exactHeads).toHaveLength(PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT);
+    expect(exactHeads.every(head => fixture.works.slice(0, 6).some(work => work.id === head.id))).toBe(true);
+    const examined = new Set(exactHeads.map(work => work.id));
+    const unexamined = firstWindow.findIndex(work => lowWorkIds.has(work.id) && !examined.has(work.id));
+    const firstCursorTarget = firstWindow[(unexamined < 0 ? firstWindow.length : unexamined) - 1]!.target_id;
+    expect(pendingScopes.findIndex(work => work.id === fixture.near.id)).toBeGreaterThanOrEqual(PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT);
     await db.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
       WHERE work_id IN (${sql.join(fixture.works.slice(0, 6).map(work => sql`${work.id}::uuid`), sql`,`)}) AND ordinal=1`);
     const statements: Array<{ sql: string; params: unknown[] }> = [];
     const dialect = new PgDialect();
     // Capture the real query and its plan in the existing isolated DB journey.
-    const capture = (connection: DB): DB => ({
+    const capture = (connection: DB, output = statements): DB => ({
       execute: async (statement: SQL) => {
-        statements.push(dialect.sqlToQuery(statement.getSQL()));
+        output.push(dialect.sqlToQuery(statement.getSQL()));
         return connection.execute(statement);
       },
       transaction: async (callback: (tx: DB) => Promise<unknown>) =>
-        connection.transaction(tx => callback(capture(tx as unknown as DB))),
+        connection.transaction(tx => callback(capture(tx as unknown as DB, output))),
     }) as unknown as DB;
     await completionRollback(async connection => {
       const batch = await claimProgressiveCfdBatch(capture(connection), { ...fixture.options, maximumUnits: 1 });
@@ -16753,20 +16787,56 @@ describe("subsonic through precise priority", () => {
     });
     // Dedicated capture below also checks that the traversal remains directly
     // usable by the pending target index rather than an aggregate over units.
-    const plans = await db.execute(sql`EXPLAIN (FORMAT JSON) SELECT id,target_id FROM progressive_work
+    const plans = await completionQuery(connection => connection.execute(sql`EXPLAIN (FORMAT JSON) SELECT id,target_id FROM progressive_work
       WHERE generation_id=${fixture.generationId}::uuid AND stage=3 AND state='pending'
         AND target_id > ${firstWindow[firstWindow.length - 1]!.target_id}
-      ORDER BY target_id,id LIMIT ${PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT}`);
+      ORDER BY target_id,id LIMIT ${PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT}`));
     expect(JSON.stringify(plans)).toMatch(/progressive_work_pending_target_idx|Index Scan|Index Only Scan/);
-    const first = await claimProgressiveCfdBatch(db, { ...fixture.options, maximumUnits: 1 });
+    const first = await boundedClaim(1);
     expect(first[0]!.workId).not.toBe(fixture.near.id);
     expect((await completionCursor(fixture.campaignId))[0]!.precise_completion_cursor).toMatchObject({
-      targetId: firstWindow[PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT - 1]!.target_id, lastCompletion: true,
+      targetId: firstCursorTarget, lastCompletion: true,
     });
-    await claimProgressiveCfdBatch(db, { ...fixture.options, maximumUnits: 1 }); // normal fairness turn
-    const later = await claimProgressiveCfdBatch(db, fixture.options);
+    let later: ProgressiveCfdLease[] = [];
+    // Each completion turn must advance past an examined or cheaply rejected
+    // prefix. Preserve ordinary turns while traversing the actual mixed index.
+    for (let turn = 0; turn < fixture.works.length; turn++) {
+      const before = (await completionCursor(fixture.campaignId))[0]!.precise_completion_cursor as { targetId: string };
+      expect(await boundedClaim(1)).toHaveLength(1);
+      expect((await completionCursor(fixture.campaignId))[0]!.precise_completion_cursor)
+        .toEqual({ ...before, lastCompletion: false });
+      later = await boundedClaim(2);
+      expect(later.length).toBeGreaterThan(0);
+      expect(later.every(lease => lease.physical.derived.mach! < 1)).toBe(true);
+      if (later[0]!.workId === fixture.near.id) break;
+      expect((await completionCursor(fixture.campaignId))[0]!.precise_completion_cursor)
+        .toMatchObject({ lastCompletion: true });
+      expect(((await completionCursor(fixture.campaignId))[0]!.precise_completion_cursor as { targetId: string }).targetId)
+        .not.toBe(before.targetId);
+    }
     expect(later.map(lease => lease.alpha)).toEqual([12, 13]);
     expect(later.every(lease => lease.workId === fixture.near.id)).toBe(true);
+    const wrapStatements: typeof statements = [];
+    await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET precise_completion_cursor=
+        precise_completion_cursor || jsonb_build_object('targetId',${pendingScopes.at(-1)!.target_id}::text,'lastCompletion',false)
+        WHERE campaign_id=${fixture.campaignId}::uuid`);
+      expect(await claimProgressiveCfdBatch(capture(connection, wrapStatements), { ...fixture.options, maximumUnits: 1 })).toHaveLength(1);
+      expect((await completionCursor(fixture.campaignId, connection))[0]!.precise_completion_cursor).toMatchObject({ lastCompletion: true });
+    });
+    const wrapTraversals = wrapStatements.filter(row => row.sql.includes("ORDER BY work.target_id, work.id LIMIT"));
+    expect(wrapTraversals).toHaveLength(2);
+    expect(wrapTraversals[0]!.sql).toContain("work.target_id >");
+    expect(wrapTraversals[1]!.sql).toContain("work.target_id <=");
+    expect(wrapTraversals.map(row => row.params.at(-1))).toEqual([
+      PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT, PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT,
+    ]);
+    const freshCursor = await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET precise_completion_cursor='{}'::jsonb
+        WHERE campaign_id=${fixture.campaignId}::uuid`);
+      await claimProgressiveCfdBatch(connection, { ...fixture.options, maximumUnits: 1 });
+      return (await completionCursor(fixture.campaignId, connection))[0]!.precise_completion_cursor;
+    });
     // A previous executable can change stage/class and row scope while leaving
     // the additive JSON cursor untouched. Its own tags prevent stale steering.
     await completionRollback(async connection => {
@@ -16777,22 +16847,20 @@ describe("subsonic through precise priority", () => {
       expect(await connection.execute(sql`SELECT precise_completion_cursor FROM completion_turn_compatibility`))
         .toEqual([{ precise_completion_cursor: {} }]);
       await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET precise_completion_cursor=jsonb_build_object(
-        'version',1,'epochId',${randomUUID()},'planRevisionId',${randomUUID()},'lastCompletion',true,
-        'generationId',${fixture.generationId},'targetId',${fixture.near.target_id}) WHERE campaign_id=${fixture.campaignId}::uuid`);
+        'version',1,'epochId',${randomUUID()}::text,'planRevisionId',${randomUUID()}::text,'lastCompletion',true,
+        'generationId',${fixture.generationId}::text,'targetId',${fixture.near.target_id}::text) WHERE campaign_id=${fixture.campaignId}::uuid`);
       await connection.execute(sql`INSERT INTO progressive_cfd_claim_turns(campaign_id,epoch_id,plan_revision_id,last_stage,last_precise_measured)
         SELECT campaign_id,epoch_id,plan_revision_id,2,true FROM progressive_cfd_claim_turns WHERE campaign_id=${fixture.campaignId}::uuid
         ON CONFLICT(campaign_id) DO UPDATE SET epoch_id=excluded.epoch_id,plan_revision_id=excluded.plan_revision_id,
           last_stage=excluded.last_stage,last_precise_measured=excluded.last_precise_measured`);
       await claimProgressiveCfdBatch(connection, { ...fixture.options, maximumUnits: 1 });
-      expect((await completionCursor(fixture.campaignId, connection))[0]!.precise_completion_cursor).toMatchObject({
-        epochId: fixture.epochId, lastCompletion: true, targetId: firstWindow[PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT - 1]!.target_id,
-      });
+      expect((await completionCursor(fixture.campaignId, connection))[0]!.precise_completion_cursor).toEqual(freshCursor);
     });
     // Shape checks use captured bound parameters, not string-substituted SQL.
     const traversals = statements.filter(row => row.sql.includes("ORDER BY work.target_id, work.id LIMIT"));
     expect(traversals).toHaveLength(1);
     expect(statements.filter(row => row.sql.includes("bounded precise completion exact alternative")))
-      .toHaveLength(PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT);
+      .toHaveLength(exactHeads.length);
     const summaries = statements.filter(row => row.sql.includes("bounded precise completion summaries"));
     expect(summaries).toHaveLength(1);
     expect(summaries[0]!.params.filter(value => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value)))
@@ -16800,7 +16868,7 @@ describe("subsonic through precise priority", () => {
     expect(summaries[0]!.sql).not.toMatch(/progressive_cfd_attempts|GROUP BY|sum\(/i);
     expect(summaries[0]!.sql).toContain("done.work_id=work.id");
     expect(summaries[0]!.sql).toContain("pending.work_id=work.id");
-    for (const statement of traversals) {
+    for (const statement of [...traversals, ...wrapTraversals]) {
       expect(statement.params.at(-1)).toBeLessThanOrEqual(PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT);
       expect(statement.sql).not.toMatch(/progressive_cfd_attempts|GROUP BY|sum\(/i);
     }

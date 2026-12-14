@@ -553,7 +553,14 @@ export async function verifyRegisteredPreciseCompletion(db: DB, fixture: {
       });
       const refusals: Array<[string, (c: DB) => Promise<unknown>]> = [
         ["paused", c => c.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`)],
-        ["fence", c => c.execute(sql`UPDATE sweeper_state SET admission_fence_active=true WHERE id=1`)],
+        ["fence", c => c.execute(sql`UPDATE sweeper_state SET
+          enabled=false,max_concurrent_jobs=0,cpu_slots=0,admission_fence_active=true,
+          last_admission_fence_at=clock_timestamp(),
+          last_admission_fence_reason='registered precise dispatch refusal',
+          last_admission_fence_trigger_key='registered-precise-fixture',
+          last_admission_fence_details=jsonb_build_object('previousEnabled',enabled,
+            'previousMaxConcurrentJobs',max_concurrent_jobs,'previousCpuSlots',cpu_slots)
+          WHERE id=1`)],
         ["disk", c => c.execute(sql`UPDATE sweeper_state SET disk_admission_blocked=true WHERE id=1`)],
         ["permission", c => c.execute(sql`UPDATE sync_api_permissions SET can_fetch=false WHERE data_type='sweeps'`)],
         ["revoked", c => c.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${solverId}::uuid`)],
