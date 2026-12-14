@@ -84,6 +84,132 @@ export function hasIncompleteUransIntegrationWarning(
   );
 }
 
+/** Stable rejection reason for a steady-RANS point whose newest force-output
+ * segment contains competing classic and numbered generations. */
+export const AMBIGUOUS_RANS_FORCE_GENERATION_REASON =
+  "ambiguous-rans-force-generation";
+
+const RANS_FORCE_SEGMENT_START =
+  /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$/;
+const RANS_FORCE_OUTPUT = /^(coefficient|forceCoeffs)(?:_([0-9]+))?\.dat$/;
+const RANS_FORCE_MAX_COMPONENT_LENGTH = 64;
+// Keep the textual bound below float64 overflow even with the longest
+// accepted mantissa component (64 chars), so path parsing cannot throw in a
+// downstream numeric reader.
+const RANS_FORCE_MAX_EXPONENT = 230;
+
+function parseRansForceSegmentStart(value: string): number | null {
+  if (value.length > RANS_FORCE_MAX_COMPONENT_LENGTH) return null;
+  const match = RANS_FORCE_SEGMENT_START.exec(value);
+  if (!match) return null;
+  if (
+    match[1] !== undefined &&
+    (match[1].length > 4 ||
+      Math.abs(Number(match[1])) > RANS_FORCE_MAX_EXPONENT)
+  ) {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * Detects the raw OpenFOAM force-file shape that cannot prove which output
+ * generation supplied a steady-RANS point.
+ *
+ * The case key is the complete path prefix before `postProcessing/forceCoeffs1`.
+ * A later numeric segment resolves a competing pair in an earlier
+ * continuation; a classic file beside a numbered file in the newest segment
+ * remains unresolved. This deliberately reads paths only: iteration counters
+ * and hold-certificate end values do not identify the file generation. Both
+ * OpenCFD and Foundation filenames are accepted, while malformed paths and
+ * non-force artifacts are ignored.
+ */
+export function hasAmbiguousRansForceGeneration(payload: unknown): boolean {
+  if (!isRecord(payload)) return false;
+
+  const artifactLists = [
+    payload.evidence_artifacts,
+    payload.evidenceArtifacts,
+  ].filter((value): value is unknown[] => Array.isArray(value));
+  const latestByCase = new Map<
+    string,
+    {
+      start: number;
+      startText: string;
+      dialect: string;
+      classic: boolean;
+      numberedGenerations?: Map<string, string>;
+      ambiguous: boolean;
+    }
+  >();
+
+  for (const artifacts of artifactLists) {
+    for (const artifact of artifacts) {
+      if (!isRecord(artifact)) continue;
+      if (
+        artifact.kind !== "force_coefficients" &&
+        artifact.role !== "force_coefficients"
+      ) {
+        continue;
+      }
+      if (
+        typeof artifact.path !== "string" ||
+        artifact.path.length > 4096 ||
+        artifact.path.startsWith("/") ||
+        artifact.path.includes("//")
+      ) {
+        continue;
+      }
+
+      const segments = artifact.path.split("/");
+      const index = segments.length - 4;
+      if (
+        index < 0 ||
+        segments[index] !== "postProcessing" ||
+        segments[index + 1] !== "forceCoeffs1"
+      ) {
+        continue;
+      }
+      const startText = segments[index + 2]!;
+      const outputName = segments[index + 3]!;
+      const start = parseRansForceSegmentStart(startText);
+      if (start === null || outputName.length > 128) continue;
+      const output = RANS_FORCE_OUTPUT.exec(outputName);
+      if (output === null) continue;
+
+      const caseKey = segments.slice(0, index).join("/");
+      const dialect = output[1]!;
+      const generation = output[2];
+      const classic = generation === undefined;
+      let latest = latestByCase.get(caseKey);
+      if (latest && start < latest.start) continue;
+      // Artifact order is arbitrary. A later real continuation replaces
+      // every ambiguity at the previous start, including directory aliases.
+      if (!latest || start > latest.start) {
+        latest = { start, startText, dialect, classic, ambiguous: false };
+        latestByCase.set(caseKey, latest);
+      } else if (
+        latest.startText !== startText ||
+        latest.dialect !== dialect ||
+        latest.classic !== classic
+      ) {
+        latest.ambiguous = true;
+      }
+      if (latest.ambiguous || generation === undefined) continue;
+      const key = generation.replace(/^0+(?=\d)/, "");
+      latest.numberedGenerations ??= new Map<string, string>();
+      const previous = latest.numberedGenerations.get(key);
+      if (previous === undefined) latest.numberedGenerations.set(key, generation);
+      else if (previous !== generation) latest.ambiguous = true;
+    }
+  }
+  for (const latest of latestByCase.values()) {
+    if (latest.ambiguous) return true;
+  }
+  return false;
+}
+
 /** Minimum retained shedding periods for FULL-fidelity URANS acceptance
  *  (frame-track gate). Cross-runtime parity pin: the engine's early-stop
  *  retention (src/airfoilfoam/pipeline.py URANS_STABLE_RETAINED_CYCLES) must
@@ -247,6 +373,10 @@ export interface PolarEvidencePoint {
   firstOrderFallback?: boolean | null;
   validForPolar?: boolean | null;
   sourceGeometryCompatible?: boolean;
+  /** SQL projects this from immutable evidence_artifacts without returning
+   * the artifact list. Pure callers may instead provide evidencePayload. */
+  ambiguousRansForceGeneration?: boolean | null;
+  evidencePayload?: unknown;
   hasForceHistory?: boolean;
   hasVideo?: boolean;
   /** Engine frame_track payload (results.frame_track / attempt evidence
@@ -414,6 +544,13 @@ export function baseRejectionReasons(p: PolarEvidencePoint): string[] {
   const reasons: string[] = [];
   if (p.sourceGeometryCompatible === false)
     reasons.push("unverified-source-geometry");
+  if (
+    isSteadyRansEvidence(p) &&
+    (p.ambiguousRansForceGeneration === true ||
+      hasAmbiguousRansForceGeneration(p.evidencePayload))
+  ) {
+    reasons.push(AMBIGUOUS_RANS_FORCE_GENERATION_REASON);
+  }
   // A selected archive interpretation is the current, authenticated
   // coefficient reduction for this exact periodic URANS attempt.  It may
   // supersede stale engine-summary *quality* gates, but never basic result

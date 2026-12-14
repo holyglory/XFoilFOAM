@@ -7,7 +7,10 @@
  * explicit canonical-selection event only after the normal evidence/classifier
  * transaction accepts the exact attempt.
  */
-import { selectedCleanCycleQualityReasons } from "@aerodb/core";
+import {
+  hasAmbiguousRansForceGeneration,
+  selectedCleanCycleQualityReasons,
+} from "@aerodb/core";
 import { AttemptEvidenceReadError } from "@aerodb/db/attempt-evidence-reader";
 import { readOriginalAttemptForProjection } from "./attempt-evidence-consumer-reader";
 import {
@@ -51,6 +54,7 @@ export const RESULT_INTERPRETATION_REDUCER_POLICY = {
   },
   rans: {
     certificate: RANS_HOLD_CERTIFICATE_VERSION,
+    forceGeneration: "unambiguous-rans-force-generation-v1",
     dedicatedHoldRequired: true,
     requiredFinalWindowSamples: 200,
   },
@@ -541,6 +545,22 @@ export function draftResultInterpretationForPoint(
   point: PolarPoint,
   fidelity: PointFidelity,
 ): { draft: InterpretationDraft; certificate: UransCycleCertificate | null } {
+  if (
+    fidelity === "rans" &&
+    point.unsteady !== true &&
+    hasAmbiguousRansForceGeneration(point)
+  ) {
+    const reason = "ambiguous-rans-force-generation";
+    return {
+      certificate: null,
+      draft: {
+        ...ransHoldContinuationDraft(reason, { reason }),
+        state: "terminal_failure",
+        continuationReason: null,
+        terminalReason: reason,
+      },
+    };
+  }
   const noShedding = noSheddingUransProof(point, fidelity);
   // No-shedding URANS is an honest steady-equivalent result. It does not
   // invent periodic evidence, but it does require a typed slow-wake physical
@@ -876,6 +896,10 @@ export async function stageEngineResultInterpretation(opts: {
     opts.fidelity,
   );
   const inputEvidenceSignature = stableSha256({
+    fidelity: opts.fidelity,
+    unsteady: opts.point.unsteady ?? null,
+    firstOrderFallback: opts.point.first_order_fallback ?? null,
+    iterations: opts.point.iterations ?? null,
     forceHistory: opts.point.force_history ?? null,
     frameTrack: opts.point.frame_track ?? null,
     cycleCertificate: opts.point.urans_cycle_certificate ?? null,

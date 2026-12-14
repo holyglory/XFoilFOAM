@@ -1,8 +1,13 @@
-import { NON_PHYSICAL_COEFFICIENT_LIMIT } from "@aerodb/core";
+import {
+  hasAmbiguousRansForceGeneration,
+  NON_PHYSICAL_COEFFICIENT_LIMIT,
+} from "@aerodb/core";
 import {
   analysisContentHash,
   claimProgressivePolarFit,
+  deriveProgressiveFitHistories,
   failProgressivePolarFit,
+  PROGRESSIVE_FIT_HISTORY_OVERFLOW_ERROR,
   ProgressiveFitPreparationError,
   progressiveEvidencePreservesGeometry,
   SOURCE_GEOMETRY_MESH_VERSION,
@@ -238,6 +243,12 @@ function candidateFor(
       : {}),
   };
   const candidate: Candidate = { evidence, observation, history: null };
+  if (
+    payload.unsteady !== true &&
+    !["urans_precalc", "urans_full"].includes(String(payload.fidelity)) &&
+    hasAmbiguousRansForceGeneration(payload)
+  )
+    return excluded(candidate, "ambiguous-rans-force-generation");
   if (["exclude", "defer"].includes(evidence.review?.verdict ?? ""))
     return excluded(candidate, `review_${evidence.review!.verdict}`);
   if (evidence.classification?.state === "superseded_by_urans")
@@ -403,9 +414,12 @@ export function buildProgressiveFitRequest(
     accepted.push(candidate);
     return candidate;
   });
-  const histories = candidates.flatMap((candidate) =>
-    candidate.history ? [candidate.history] : [],
+  const historyInputs = candidates.flatMap((candidate) =>
+    candidate.history
+      ? [{ history: candidate.history, payload: candidate.evidence.payload }]
+      : [],
   );
+  const histories = historyInputs.map((input) => input.history);
   const observations = candidates
     .filter((candidate) => !candidate.history)
     .map((candidate) => candidate.observation);
@@ -416,13 +430,12 @@ export function buildProgressiveFitRequest(
   );
   if (
     blocksPerHistory < 1 ||
-    histories.length > 64 ||
-    histories.reduce((sum, history) => sum + history.coordinate.length, 0) >
-      32768
+    histories.length > 64
   )
-    throw new Error(
-      "Joint fit requires a larger bounded history reduction batch",
-    );
+    throw new Error(PROGRESSIVE_FIT_HISTORY_OVERFLOW_ERROR);
+  const boundedHistories = deriveProgressiveFitHistories(historyInputs).map(
+    (derivation) => derivation.history,
+  );
   const duration = Math.max(
     1e-12,
     ...histories
@@ -456,7 +469,7 @@ export function buildProgressiveFitRequest(
       },
     },
     observations,
-    histories,
+    histories: boundedHistories,
     history_policy: histories.length
       ? {
           block_duration: duration / blocksPerHistory,
@@ -474,6 +487,20 @@ export function buildProgressiveFitRequest(
         ? { uncertified_fast_bias_std: HISTORY_BIAS_STD }
         : {}),
     },
+  };
+}
+
+/** Replay offsets describe custody of full originals, not the Python API. */
+export function progressiveFitEngineRequest(
+  request: ProgressivePolarFitRequest,
+): ProgressivePolarFitRequest {
+  return {
+    ...request,
+    histories: request.histories.map((history) => {
+      const { sample_offset: _sampleOffset, ...wireHistory } = history as
+        ProgressivePolarHistory & { sample_offset?: number };
+      return wireHistory;
+    }),
   };
 }
 
@@ -505,7 +532,7 @@ export async function runProgressiveFitBatch(
   if (!lease) return { claimed: 0, stored: 0, errors: [] };
   try {
     const request = buildProgressiveFitRequest(lease);
-    const response = await engine.fitProgressivePolar(request, {
+    const response = await engine.fitProgressivePolar(progressiveFitEngineRequest(request), {
       timeoutMs: 120_000,
     });
     await storeProgressivePolarFit(db, lease, request, response);

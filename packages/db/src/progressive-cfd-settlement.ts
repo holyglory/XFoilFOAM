@@ -2,7 +2,12 @@ import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-ev
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
-import { classifyPolarEvidence, PROGRESSIVE_COMPUTE_POLICY, type PolarEvidencePoint } from "@aerodb/core";
+import {
+  classifyPolarEvidence,
+  hasAmbiguousRansForceGeneration,
+  PROGRESSIVE_COMPUTE_POLICY,
+  type PolarEvidencePoint,
+} from "@aerodb/core";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import type { EngineExecutionStopProof } from "../../engine-client/src/types";
 import { analysisContentHash, canonicalAnalysisJson, createAnalysisTarget, type AnalysisPhysical } from "./analysis-target";
@@ -135,7 +140,7 @@ export async function withRepairedProgressiveCfdEvidence(
           attempt.sim_job_id, attempt.execution_recipe_id, attempt.finished_at,
           recipe.source_revision_id, recipe.execution_revision_id, recipe.recipe AS execution_recipe,
           generation_scope.revision_id AS scope_revision_id,
-          raw.id AS result_attempt_id, raw.result_id, raw.airfoil_id, raw.engine_job_id, raw.engine_case_slug, ${attemptDigestColumns(sql`raw`)},
+          raw.id AS result_attempt_id, raw.result_id, raw.airfoil_id, raw.engine_job_id, raw.engine_case_slug, ${attemptDigestColumns(sql`raw`, true)},
           evidence.evidence_signature AS payload_signature,
           raw.status AS raw_status, raw.source AS raw_source, raw.valid_for_polar,
           raw.converged, raw.stalled, raw.unsteady, raw.cl, raw.cd, raw.cm,
@@ -232,7 +237,8 @@ export async function withRepairedProgressiveCfdEvidence(
         scope.raw_source !== "solved" ||
         !scope.valid_for_polar ||
         (!steady && (scope.fidelity !== "urans_full" || scope.regime !== "urans")) ||
-        (steady && (scope.classification_state !== "accepted" || !scope.converged || scope.stalled === true || scope.unsteady === true ||
+        (steady && (hasAmbiguousRansForceGeneration(scope.evidence_payload) ||
+          scope.classification_state !== "accepted" || !scope.converged || scope.stalled === true || scope.unsteady === true ||
           !scope.finished_at || !scope.steady_cell || !scope.steady_unreserved ||
           analysisContentHash(scope.execution_recipe) !== analysisContentHash(scope.recipe))) ||
         scope.outcome !== "failed" ||
@@ -537,6 +543,7 @@ export async function withRepairedProgressiveCfdEvidence(
             }, true);
             if (steady) {
               const payload = verified.payload as Record<string, unknown>;
+              if (hasAmbiguousRansForceGeneration(payload)) return "waiting";
               const hold =
                 payload.rans_hold_certificate ?? payload.ransHoldCertificate ?? null;
               const classification = classifyPolarEvidence([
@@ -873,7 +880,8 @@ export async function settleProgressiveCfdExecution(
         return { ...counts, waiting: 1 };
     }
     const sources = await connection.execute(sql`
-      SELECT receipt.evidence_signature, ${attemptDigestColumns(sql`raw`)} FROM progressive_cfd_attempts attempt
+      SELECT receipt.result_attempt_id, raw.regime, raw.unsteady,
+        receipt.evidence_signature, ${attemptDigestColumns(sql`raw`, true)} FROM progressive_cfd_attempts attempt
       JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = attempt.token
       JOIN result_attempts raw ON raw.id = receipt.result_attempt_id WHERE attempt.sim_job_id = ${simJobId}
         ${selectedReceiptScope} LIMIT 2049
@@ -888,6 +896,13 @@ export async function settleProgressiveCfdExecution(
       throw new Error(
         "Progressive CFD settlement has changed or unbounded receipt evidence",
       );
+    // Classification and old fit contributors can predate the provenance guard.
+    // Compact archived payloads retain the artifact paths and fallback metadata.
+    const ambiguousAttempts = sources
+      .filter((source) =>
+        source.regime === "rans" && source.unsteady !== true &&
+        hasAmbiguousRansForceGeneration(source.evidence_payload))
+      .map((source) => String(source.result_attempt_id));
     const units = await connection.execute(sql`
       SELECT attempt.token, attempt.outcome, attempt.active_seconds AS attempt_active_seconds,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
@@ -904,7 +919,7 @@ export async function settleProgressiveCfdExecution(
         (SELECT count(*)::int FROM progressive_cfd_attempts history WHERE history.unit_id = unit.id) AS recorded_attempts,
         work.stage, epoch.current AND generation.status = 'active' AND generation.plan_revision_id = campaign.current_plan_revision_id
           AND campaign.status IN ('active', 'attention', 'paused') AS current_scope,
-        evidence.count, evidence.accepted, evidence.infrastructure_only, fitted.state AS fit_state,
+        evidence.count, evidence.accepted, evidence.ambiguous, evidence.infrastructure_only, fitted.state AS fit_state,
         EXISTS (SELECT 1 FROM progressive_cfd_recovery_plans recovery
           WHERE recovery.unit_id = unit.id AND recovery.parent_attempt_token = attempt.token) AS numerical_recovery,
         EXISTS (SELECT 1 FROM progressive_cfd_recovery_plans recovery
@@ -923,6 +938,7 @@ export async function settleProgressiveCfdExecution(
         EXISTS (SELECT 1 FROM progressive_cfd_evidence receipt,
           jsonb_array_elements(coalesce(fitted.response->'estimate'->'contributors', '[]'::jsonb)) contributor
           WHERE receipt.attempt_token = attempt.token AND receipt.result_attempt_id::text = contributor->>'attempt_id'
+            AND NOT (receipt.result_attempt_id = ANY(${sql.param(ambiguousAttempts)}::uuid[]))
             ${selectedReceiptScope}) AS informative
       FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
       JOIN progressive_work work ON work.id = unit.work_id
@@ -932,9 +948,11 @@ export async function settleProgressiveCfdExecution(
       LEFT JOIN LATERAL (
         SELECT count(*)::int AS count,
           coalesce(bool_or(raw.status = 'done' AND raw.valid_for_polar AND classification.state = 'accepted'
+            AND NOT (raw.id = ANY(${sql.param(ambiguousAttempts)}::uuid[]))
             AND (work.stage = 2 OR raw.regime = 'rans' OR raw.evidence_payload->>'fidelity' = 'urans_full')
             AND coalesce((SELECT review.verdict FROM result_review_verdicts review WHERE review.result_id = raw.result_id
               AND review."revokedAt" IS NULL ORDER BY review."createdAt" DESC, review.id DESC LIMIT 1), '') NOT IN ('exclude', 'defer')), false) AS accepted,
+          coalesce(bool_or(raw.id = ANY(${sql.param(ambiguousAttempts)}::uuid[])), false) AS ambiguous,
           coalesce(bool_and(coalesce(raw.evidence_payload->>'failure_disposition', '') = 'infrastructure'), false) AS infrastructure_only
         FROM progressive_cfd_evidence receipt JOIN result_attempts raw ON raw.id = receipt.result_attempt_id
         LEFT JOIN result_classifications classification ON classification.result_attempt_id = raw.id
@@ -1094,6 +1112,8 @@ export async function settleProgressiveCfdExecution(
           (Number(unit.count) > 0 && unit.infrastructure_only === true)));
       const reason = complete
         ? null
+        : unit.ambiguous === true && !retry
+          ? "ambiguous-rans-force-generation"
         : budgetExtensionRetry
           ? "bounded URANS budget continuation admitted"
         : retry

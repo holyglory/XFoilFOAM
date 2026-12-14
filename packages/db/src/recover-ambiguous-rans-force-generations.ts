@@ -1,0 +1,487 @@
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import {
+  AMBIGUOUS_RANS_FORCE_GENERATION_REASON as REASON,
+  hasAmbiguousRansForceGeneration,
+  POLAR_CLASSIFIER_VERSION,
+} from "@aerodb/core";
+import { sql } from "drizzle-orm";
+import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
+import type { PolarRequest } from "../../engine-client/src/types";
+import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
+import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
+import { createClient, type DB } from "./client";
+import { acquireProgressiveAdmissionLock } from "./progressive-admission-lock";
+import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
+import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
+import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
+
+const KIND = "withdraw-ambiguous-rans-force-generations-v1";
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const SHA = /^[a-f0-9]{64}$/;
+const TERMINAL = ["done", "failed", "cancelled"];
+type Row = Record<string, any>;
+const json = (value: unknown) => JSON.parse(JSON.stringify(value));
+const same = (left: unknown, right: unknown) =>
+  canonicalAnalysisJson(json(left)) === canonicalAnalysisJson(json(right));
+
+export class AmbiguousRansForceGenerationRecoveryRefused extends Error {}
+
+function requireMatch(value: unknown, reason: string): asserts value {
+  if (!value) throw new AmbiguousRansForceGenerationRecoveryRefused(reason);
+}
+
+export interface AmbiguousRansForceGenerationSelection {
+  /** HZ is the producing worker's local mirror, not a hub campaign scope. */
+  scope: "hub" | "hz";
+  attempts: Array<{
+    resultAttemptId: string;
+    resultId: string;
+    simJobId: string;
+    /** Canonical application digest of the ORIGINAL point, including cold rows. */
+    evidenceSignature: string;
+  }>;
+}
+
+export interface AmbiguousRansForceGenerationPlan {
+  resultAttemptId: string;
+  resultId: string;
+  simJobId: string;
+  classificationBefore: string | null;
+  rejectAttempt: boolean;
+  currentResultAttemptId: string | null;
+  clearCurrentPointer: boolean;
+  rejectResultProjection: boolean;
+  progressiveFits: Array<{
+    predictionId: string;
+    modelId: string | null;
+    fallbackModelId: string | null;
+    sourceVersion: number;
+    via: "classification-trigger" | "model-contributor";
+  }>;
+  retirePolarFitIds: string[];
+  retireCompatibilityFitIds: string[];
+  gapUnitId: string | null;
+  gapWorkId: string | null;
+  attentionGenerationId: string | null;
+  attentionCampaignId: string | null;
+  unitRepair: string;
+  /** Pins the attempt, compact representation and producer independently of derived state. */
+  sourceSignature: string;
+}
+
+export interface AmbiguousRansForceGenerationManifest {
+  kind: typeof KIND;
+  selection: AmbiguousRansForceGenerationSelection;
+  plan: AmbiguousRansForceGenerationPlan[];
+  stateSignature: string;
+  signature: string;
+}
+
+function select(input: AmbiguousRansForceGenerationSelection) {
+  requireMatch(input && Object.keys(input).sort().join(",") === "attempts,scope" &&
+    ["hub", "hz"].includes(input.scope) && Array.isArray(input.attempts) &&
+    input.attempts.length > 0 && input.attempts.length <= 128,
+  "Select one hub or HZ scope and 1–128 explicitly reviewed attempts");
+  for (const item of input.attempts) {
+    requireMatch(item && Object.keys(item).sort().join(",") ===
+      "evidenceSignature,resultAttemptId,resultId,simJobId" &&
+      [item.resultAttemptId, item.resultId, item.simJobId].every(id => typeof id === "string" && UUID.test(id)) &&
+      typeof item.evidenceSignature === "string" && SHA.test(item.evidenceSignature),
+    "Every attempt requires exact attempt/result/job IDs and its original evidence signature");
+  }
+  requireMatch(new Set(input.attempts.map(item => item.resultAttemptId)).size === input.attempts.length,
+    "Duplicate reviewed attempt");
+  return { scope: input.scope, attempts: input.attempts.map(item => ({ ...item }))
+    .sort((a, b) => a.resultAttemptId.localeCompare(b.resultAttemptId)) };
+}
+
+function needsRejection(classification: Row | null | undefined) {
+  return classification?.state !== "rejected" || !classification.reasons?.includes(REASON);
+}
+
+/** Membership alone is not contribution: a corrected refit retains excluded
+ * source membership for replay. Do not repeatedly invalidate that safe model. */
+function usesAmbiguousSource(model: Row, attemptId: string) {
+  const observations = [
+    ...(Array.isArray(model.request?.observations) ? model.request.observations : []),
+    ...(Array.isArray(model.request?.histories) ? model.request.histories.map((h: Row) => h.observation) : []),
+  ].filter((value): value is Row => Boolean(value && typeof value === "object" && value.attempt_id === attemptId));
+  return model.response?.estimate?.contributors?.some((value: Row) => value.attempt_id === attemptId) === true ||
+    observations.length === 0 || observations.some(value => value.eligible !== false || value.exclusion_reason !== REASON);
+}
+
+async function producer(db: DB, chosen: AmbiguousRansForceGenerationSelection, raw: Row, lock: boolean) {
+  const [job] = await db.execute<Row>(sql`SELECT id,engine_job_id,campaign_id,airfoil_id,bc_ids,
+    simulation_preset_revision_id,status,engine_state,"ingestedAt",ingest_lease_token,ingest_lease_expires_at,request_payload
+    FROM sim_jobs WHERE id=${raw.reviewed_job}::uuid ${lock ? sql`FOR UPDATE` : sql``}`);
+  requireMatch(job && job.id === raw.reviewed_job && job.engine_job_id === job.id &&
+    raw.engine_job_id === job.id && raw.airfoil_id === job.airfoil_id &&
+    raw.simulation_preset_revision_id === job.simulation_preset_revision_id &&
+    job.bc_ids?.includes(raw.bc_id) && TERMINAL.includes(job.status) &&
+    ["done", "completed", "failed", "cancelled"].includes(job.engine_state) &&
+    job.ingestedAt !== null && job.ingest_lease_token === null &&
+    (job.ingest_lease_expires_at === null || new Date(job.ingest_lease_expires_at).getTime() <= Date.now()),
+  `${raw.id}: producing job is not an exact terminal ingested owner without reservations`);
+  const payload = job.request_payload;
+  let owner: unknown;
+  let stop: Row;
+  let scope: ReturnType<typeof validateProgressiveExecutionScope>;
+  if (chosen.scope === "hub") {
+    assertProgressiveExecutionIdentity(job.id, job.engine_job_id, payload);
+    scope = validateProgressiveExecutionScope(payload.engineRequest as PolarRequest, payload.progressive);
+    const [fence] = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_execution_stops
+      WHERE sim_job_id=${job.id}::uuid ${lock ? sql`FOR SHARE` : sql``}`);
+    requireMatch(fence && fence.engine_job_id === job.id && fence.epoch_id === scope.epochId &&
+      analysisContentHash(fence.proof) === fence.proof_signature, `${raw.id}: exact execution stop proof is missing or changed`);
+    validateProgressiveExecutionStopProof(fence.proof);
+    requireMatch(fence.proof.job_id === job.id, `${raw.id}: stop proof belongs to another execution`);
+    stop = fence;
+    const [dispatch] = await db.execute<Row>(sql`SELECT sim_job_id,solver_id,promise_id,content_signature,envelope
+      FROM progressive_remote_dispatches WHERE sim_job_id=${job.id}::uuid ${lock ? sql`FOR SHARE` : sql``}`);
+    if (dispatch) {
+      const [registered] = await db.execute<Row>(sql`SELECT solver.id,promise.registered_solver_id
+        FROM registered_remote_solvers solver JOIN sync_sweep_promises promise ON promise.id=${dispatch.promise_id}::uuid
+        WHERE solver.id=${dispatch.solver_id}::uuid ${lock ? sql`FOR SHARE OF solver,promise` : sql``}`);
+      requireMatch(registered?.registered_solver_id === dispatch.solver_id,
+        `${raw.id}: dispatch has no exact registered promise owner`);
+      const sealed = verifyProgressiveRemoteExecution(dispatch.envelope, {
+        executionId: job.id, solverId: dispatch.solver_id, promiseId: dispatch.promise_id,
+        contentSignature: dispatch.content_signature,
+      });
+      requireMatch(same(sealed.scope, scope) && same(sealed.request, payload.engineRequest),
+        `${raw.id}: registered dispatch changed the producing scope`);
+      owner = dispatch;
+    } else {
+      requireMatch(!payload.remoteProgressiveExecution && payload.remoteSolver !== true,
+        `${raw.id}: hub execution has unknown remote ownership`);
+      owner = { local: true };
+    }
+  } else {
+    const [mirror] = await db.execute<Row>(sql`SELECT cfg.instance_id,worker.id AS solver_id,worker.revoked_at,
+      promise.id AS promise_id,promise.status AS promise_status,intent.assignment_signature,intent.authorization
+      FROM sync_api_settings cfg
+      JOIN registered_remote_solvers worker ON worker.id=cfg.remote_solver_registered_id
+        AND worker.instance_id=cfg.instance_id::text AND worker.revoked_at IS NULL
+      JOIN sync_sweep_promises promise ON promise.id::text=${payload?.syncPromiseId ?? ""}
+        AND promise.registered_solver_id=worker.id AND promise.source_base_url=cfg.upstream_base_url
+        AND promise.airfoil_id=${raw.airfoil_id}::uuid
+        AND promise.simulation_preset_revision_id=${raw.simulation_preset_revision_id}::uuid
+      JOIN progressive_worker_submission_intents intent ON intent.sim_job_id=${job.id}::uuid
+      WHERE cfg.id=1 AND cfg.upstream_base_url=${payload?.upstreamBaseUrl ?? ""}
+      ${lock ? sql`FOR SHARE OF cfg,worker,promise,intent` : sql``}`);
+    requireMatch(mirror && payload.remoteSolver === true && job.campaign_id === null &&
+      mirror.authorization?.kind === "authorized" && mirror.authorization.executionId === job.id &&
+      mirror.authorization.contentSignature === mirror.assignment_signature &&
+      ["fulfilled", "cancelled", "expired"].includes(mirror.promise_status),
+    `${raw.id}: HZ mirror lacks its exact registered, authorized, closed owner`);
+    const sealed = verifyProgressiveRemoteExecution(payload.remoteProgressiveExecution, {
+      executionId: job.id, solverId: mirror.solver_id, promiseId: mirror.promise_id,
+      contentSignature: mirror.assignment_signature,
+    });
+    requireMatch(same(sealed.request, payload.engineRequest), `${raw.id}: HZ request differs from its signed assignment`);
+    scope = sealed.scope;
+    const [fence] = await db.execute<Row>(sql`SELECT sequence,content_signature,assignment_signature,report->'stopProof' AS proof
+      FROM progressive_worker_reports WHERE sim_job_id=${job.id}::uuid AND stopped_engine_job_id=${job.id}
+        AND acknowledged_at IS NOT NULL AND assignment_signature=${mirror.assignment_signature}
+      ORDER BY sequence DESC LIMIT 1 ${lock ? sql`FOR SHARE` : sql``}`);
+    requireMatch(fence, `${raw.id}: HZ execution has no acknowledged physical stop`);
+    validateProgressiveExecutionStopProof(fence.proof);
+    requireMatch(fence.proof.job_id === job.id, `${raw.id}: HZ stop belongs to another execution`);
+    const associations = await db.execute<Row>(sql`SELECT association.*,report.content_signature,hub.receipt
+      FROM progressive_worker_evidence_attempts association
+      JOIN progressive_worker_reports report ON report.sim_job_id=association.sim_job_id
+        AND report.sequence=association.sequence AND report.assignment_signature=${mirror.assignment_signature}
+        AND report.acknowledged_at IS NOT NULL
+      LEFT JOIN progressive_worker_hub_receipts hub ON hub.sim_job_id=association.sim_job_id
+        AND hub.point_content_signature=association.point_content_signature AND hub.result_attempt_id=association.result_attempt_id
+      WHERE association.sim_job_id=${job.id}::uuid AND association.result_attempt_id=${raw.id}::uuid
+      ORDER BY association.sequence LIMIT 129`);
+    requireMatch(associations.length > 0 && associations.length <= 128,
+      `${raw.id}: HZ attempt has no bounded acknowledged source association`);
+    stop = fence;
+    owner = { mirror, associations };
+  }
+  requireMatch(scope.executionId === job.id && [2, 3].includes(scope.stage) &&
+    scope.units.some(unit => unit.alpha === raw.aoa_deg), `${raw.id}: source is not exact progressive CFD work`);
+  const [safety] = await db.execute<Row>(sql`SELECT
+    NOT EXISTS (SELECT FROM sim_jobs child WHERE child.status IN ('pending','submitted','running','ingesting')
+      AND (child.parent_job_id=${job.id}::uuid OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=${job.id}))
+    AND NOT EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims claim WHERE claim.sim_job_id=${job.id}::uuid)
+    AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries delivery WHERE delivery.sim_job_id=${job.id}::uuid AND delivery.state='pushing')
+    AS safe`);
+  // A known terminal source can still contaminate a fit while a later job or
+  // transfer is active. Contain its science without changing that ownership;
+  // defer the optional unit repair until the separate reservation is settled.
+  return { job, owner, stop, scope, repairSafe: safety?.safe === true };
+}
+
+async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lock: boolean) {
+  const plans: AmbiguousRansForceGenerationPlan[] = [];
+  const pins: unknown[] = [];
+  const sources: Array<{ raw: Row; receipt: Row | undefined }> = [];
+  for (const expected of chosen.attempts) {
+    const [raw] = await db.execute<Row>(sql`SELECT a.*,${attemptDigestColumns(sql`a`, true)},
+      to_jsonb(cell) AS cell,archive.sim_job_id AS original_job,
+      CASE WHEN a.evidence_archive_id IS NOT NULL THEN EXISTS (
+        SELECT FROM attempt_evidence_history_projections projection
+        WHERE projection.result_attempt_id=a.id AND projection.archive_id=a.evidence_archive_id
+          AND projection.projection->>'compactSha256'=encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex')
+      ) ELSE true END AS compact_verified
+      FROM result_attempts a JOIN results cell ON cell.id=a.result_id
+      LEFT JOIN attempt_evidence_archives archive ON archive.id=a.evidence_archive_id AND archive.result_attempt_id=a.id
+      WHERE a.id=${expected.resultAttemptId}::uuid AND octet_length(a.evidence_payload::text)<=2097152
+      ${lock ? sql`FOR UPDATE OF a,cell` : sql``}`);
+    // The shared scientific digest helper intentionally admits a narrower
+    // verifier set than the HZ storage readers. A standalone worker source may
+    // instead carry one of those existing, sealed worker-consumer receipts.
+    if (chosen.scope === "hz" && raw?.evidence_archive_id && !raw.archived_application_sha256) {
+      const [sealed] = await db.execute<Row>(sql`SELECT event.verification#>>'{dependencies,applicationSha256}' AS digest
+        FROM attempt_evidence_storage_events event JOIN attempt_evidence_archives archive
+          ON archive.id=event.archive_id AND archive.result_attempt_id=event.result_attempt_id
+        JOIN attempt_evidence_history_projections projection ON projection.archive_id=archive.id
+          AND projection.result_attempt_id=archive.result_attempt_id
+        WHERE event.id=${raw.evidence_storage_event_id}::uuid AND event.archive_id=${raw.evidence_archive_id}::uuid
+          AND event.result_attempt_id=${raw.id}::uuid AND event.completed AND event.action='shorten'
+          AND archive.result_id=${expected.resultId}::uuid AND archive.sim_job_id=${expected.simJobId}::uuid
+          AND event.verification#>>'{dependencies,verifier}' IN ('server-consumers/hz-worker-steady-rans-v1',
+            'server-consumers/hz-retained-original-v2','server-consumers/hz-settled-receipt-v3')
+          AND event.verification#>>'{dependencies,sourceSha256}'=archive.source_sha256
+          AND projection.projection->>'sourceSha256'=archive.source_sha256
+          AND (projection.projection->>'sourceByteSize')::bigint=archive.source_byte_size`);
+      raw.archived_application_sha256 = sealed?.digest ?? null;
+    }
+    requireMatch(raw && raw.result_id === expected.resultId &&
+      (raw.sim_job_id ?? raw.original_job) === expected.simJobId &&
+      raw.cell.airfoil_id === raw.airfoil_id && raw.cell.simulation_preset_revision_id === raw.simulation_preset_revision_id &&
+      raw.cell.aoa_deg === raw.aoa_deg && raw.regime === "rans" && raw.unsteady === false &&
+      ["done", "failed"].includes(raw.status) &&
+      [undefined, null, "rans"].includes(raw.evidence_payload?.fidelity) && raw.evidence_payload?.unsteady !== true &&
+      matchesOriginalAttemptDigest(raw, expected.evidenceSignature) && raw.compact_verified === true,
+    `${expected.resultAttemptId}: exact steady RANS owner or original evidence changed`);
+    requireMatch(hasAmbiguousRansForceGeneration(raw.evidence_payload),
+      `${raw.id}: newest force segment is valid, resolved, or has no machine-proven ambiguity`);
+    raw.reviewed_job = expected.simJobId;
+    const source = await producer(db, chosen, raw, lock);
+    const classifications = await db.execute<Row>(sql`SELECT * FROM result_classifications
+      WHERE result_attempt_id=${raw.id}::uuid OR result_id=${raw.result_id}::uuid ORDER BY id
+      ${lock ? sql`FOR UPDATE` : sql``}`);
+    const classification = classifications.find(row => row.result_attempt_id === raw.id);
+    requireMatch(!classification || classification.airfoil_id === raw.airfoil_id &&
+      classification.simulation_preset_revision_id === raw.simulation_preset_revision_id && classification.aoa_deg === raw.aoa_deg,
+    `${raw.id}: classification belongs to another physical cell`);
+    requireMatch(!classification?.result_id || raw.cell.current_result_attempt_id === null || raw.cell.current_result_attempt_id === raw.id,
+      `${raw.id}: combined legacy classification also owns a newer result projection; separate that ownership first`);
+    const [receipt] = await db.execute<Row>(sql`SELECT to_jsonb(evidence) AS evidence,to_jsonb(attempt) AS attempt,
+      to_jsonb(unit) AS unit,to_jsonb(work) AS work,to_jsonb(generation) AS generation,to_jsonb(campaign) AS campaign,
+      epoch.current AS current_epoch,
+      NOT EXISTS (SELECT FROM progressive_cfd_attempts newer WHERE newer.unit_id=unit.id
+        AND (newer.started_at,newer.token)>(attempt.started_at,attempt.token)) AS latest,
+      NOT EXISTS (SELECT FROM progressive_cfd_evidence other JOIN result_classifications quality
+        ON quality.result_attempt_id=other.result_attempt_id AND quality.state='accepted'
+        WHERE other.attempt_token=attempt.token AND other.result_attempt_id<>evidence.result_attempt_id) AS only_accepted_receipt
+      FROM progressive_cfd_evidence evidence JOIN progressive_cfd_attempts attempt ON attempt.token=evidence.attempt_token
+      JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id
+      JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id
+      WHERE evidence.result_attempt_id=${raw.id}::uuid
+      ${lock ? sql`FOR UPDATE OF attempt,unit,work,generation,campaign` : sql``}`);
+    requireMatch(chosen.scope === "hub" ? receipt && receipt.evidence.evidence_signature === expected.evidenceSignature &&
+      receipt.attempt.sim_job_id === expected.simJobId && receipt.unit.aoa_deg === raw.aoa_deg && receipt.work.stage === source.scope.stage &&
+      receipt.generation.id === source.scope.generationId && receipt.generation.epoch_id === source.scope.epochId &&
+      receipt.generation.campaign_id === source.job.campaign_id && receipt.work.target_id === source.scope.targetId &&
+      receipt.attempt.execution_recipe_id === source.scope.recipeId &&
+      source.scope.units.some(unit => unit.unitId === receipt.unit.id && unit.token === receipt.attempt.token)
+      : !receipt, `${raw.id}: hub receipt or standalone mirror ownership is missing or inconsistent`);
+    const rejectAttempt = needsRejection(classification);
+    const clearCurrentPointer = raw.cell.current_result_attempt_id === raw.id;
+    const noNewerPointer = raw.cell.current_result_attempt_id === null || clearCurrentPointer;
+    const projection = classifications.find(row => row.result_id === raw.result_id);
+    const rejectResultProjection = noNewerPointer && projection !== undefined && projection.id !== classification?.id &&
+      (projection.result_attempt_id === raw.id || clearCurrentPointer && projection.result_attempt_id === null) && needsRejection(projection);
+    const fits = await db.execute<Row>(sql`SELECT fit.*,prediction.target_id,prediction.epoch_id,
+      coalesce((SELECT jsonb_agg(jsonb_build_object('id',model.id,'request',model.request,'response',model.response) ORDER BY model.id)
+        FROM progressive_polar_models model JOIN progressive_polar_model_evidence member ON member.model_id=model.id
+        WHERE member.result_attempt_id=${raw.id}::uuid AND model.id IN (fit.model_id,fit.policy_refresh_model_id)), '[]'::jsonb) AS attached
+      FROM progressive_polar_fit_work fit JOIN neuralfoil_predictions prediction ON prediction.id=fit.prediction_id
+      WHERE (${rejectAttempt && Boolean(receipt)} AND prediction.target_id=${receipt?.work.target_id ?? ""}
+          AND prediction.epoch_id=${receipt?.generation.epoch_id ?? "00000000-0000-0000-0000-000000000000"}::uuid)
+        OR EXISTS (SELECT FROM progressive_polar_model_evidence member WHERE member.result_attempt_id=${raw.id}::uuid
+          AND member.model_id IN (fit.model_id,fit.policy_refresh_model_id))
+      ORDER BY fit.prediction_id LIMIT 513 ${lock ? sql`FOR UPDATE OF fit` : sql``}`);
+    requireMatch(fits.length <= 512, `${raw.id}: affected fits exceed the reviewed bound`);
+    const affectedFits = fits.filter(fit => rejectAttempt && receipt && fit.target_id === receipt.work.target_id &&
+      fit.epoch_id === receipt.generation.epoch_id || fit.attached.some((model: Row) => usesAmbiguousSource(model, raw.id)));
+    const retireCanonicalCaches = clearCurrentPointer || rejectResultProjection;
+    const revisionFits = retireCanonicalCaches ? await db.execute<Row>(sql`SELECT id FROM polar_fit_sets
+      WHERE airfoil_id=${raw.airfoil_id}::uuid AND simulation_preset_revision_id=${raw.simulation_preset_revision_id}::uuid
+        AND is_current ORDER BY id ${lock ? sql`FOR UPDATE` : sql``}`) : [];
+    const compatibilityFits = retireCanonicalCaches ? await db.execute<Row>(sql`SELECT fit.id FROM polar_compatibility_fit_sets fit
+      WHERE fit.is_current AND EXISTS (SELECT FROM polar_compatibility_fit_members member
+        WHERE member.fit_set_id=fit.id AND member.result_id=${raw.result_id}::uuid)
+      ORDER BY fit.id ${lock ? sql`FOR UPDATE OF fit` : sql``}`) : [];
+    // Classification and refit are safe for retained historical contributors.
+    // A unit is different: prove its current receipt even when ordinary
+    // reclassification has already withdrawn the public pointer.
+    const gap = Boolean(receipt && source.repairSafe && noNewerPointer && raw.cell.sim_job_id === expected.simJobId &&
+      receipt.unit.state === "complete" && receipt.latest &&
+      receipt.only_accepted_receipt && receipt.current_epoch && receipt.work.stage === 3 && receipt.unit.purpose === "precise" &&
+      receipt.attempt.finished_at !== null && receipt.attempt.outcome !== "running" &&
+      receipt.evidence.solver_active_seconds === receipt.attempt.active_seconds &&
+      Number.isFinite(receipt.unit.active_seconds) && receipt.unit.active_seconds >= receipt.attempt.active_seconds &&
+      receipt.unit.lease_token === null && receipt.unit.lease_owner === null && receipt.unit.lease_until === null &&
+      receipt.work.lease_token === null && receipt.work.lease_owner === null && receipt.work.lease_until === null &&
+      receipt.generation.plan_revision_id === receipt.campaign.current_plan_revision_id &&
+      ["active", "complete", "attention"].includes(receipt.generation.status) &&
+      ["active", "paused", "attention", "completed"].includes(receipt.campaign.status));
+    const { repairSafe, ...origin } = source;
+    const sourceSignature = analysisContentHash(json({ raw: { ...raw, cell: undefined }, source: origin }));
+    plans.push({
+      resultAttemptId: raw.id, resultId: raw.result_id, simJobId: expected.simJobId,
+      classificationBefore: classification?.state ?? null, rejectAttempt,
+      currentResultAttemptId: raw.cell.current_result_attempt_id, clearCurrentPointer, rejectResultProjection,
+      progressiveFits: affectedFits.map(fit => ({ predictionId: fit.prediction_id, modelId: fit.model_id,
+        fallbackModelId: fit.policy_refresh_model_id, sourceVersion: Number(fit.source_version),
+        via: rejectAttempt && receipt && fit.target_id === receipt.work.target_id && fit.epoch_id === receipt.generation.epoch_id
+          ? "classification-trigger" as const : "model-contributor" as const })),
+      retirePolarFitIds: revisionFits.map(fit => fit.id), retireCompatibilityFitIds: compatibilityFits.map(fit => fit.id),
+      gapUnitId: gap ? receipt!.unit.id : null,
+      gapWorkId: gap && receipt!.work.state === "complete" ? receipt!.work.id : null,
+      attentionGenerationId: gap && receipt!.generation.status === "complete" ? receipt!.generation.id : null,
+      attentionCampaignId: gap && receipt!.campaign.status === "completed" ? receipt!.campaign.id : null,
+      unitRepair: chosen.scope === "hz" ? "standalone mirror; canonical repair belongs to hub"
+        : gap ? "closed current precise receipt becomes a gap; separate corrected-engine recovery required"
+          : !source.repairSafe ? "unit retained; dependent execution or delivery owns separate work"
+            : "unit retained; not a current closed completion receipt",
+      sourceSignature,
+    });
+    pins.push(json({ sourceSignature, repairSafe, classifications, receipt: receipt ?? null,
+      cell: raw.cell, fits, revisionFits, compatibilityFits }));
+    sources.push({ raw, receipt });
+  }
+  return { plans, sources, stateSignature: analysisContentHash(pins) };
+}
+
+function hasWrites(plan: AmbiguousRansForceGenerationPlan) {
+  return plan.rejectAttempt || plan.clearCurrentPointer || plan.rejectResultProjection || plan.progressiveFits.length > 0 ||
+    plan.retirePolarFitIds.length > 0 || plan.retireCompatibilityFitIds.length > 0 || plan.gapUnitId !== null;
+}
+
+/** Containment only. No raw evidence, receipts, runtime totals, immutable model
+ * manifests or execution outcomes are rewritten. A gap is never a new claim. */
+export async function recoverAmbiguousRansForceGenerations(
+  db: DB,
+  input: AmbiguousRansForceGenerationSelection,
+  options: { apply?: boolean; manifest?: AmbiguousRansForceGenerationManifest } = {},
+) {
+  const chosen = select(input);
+  const reviewed = options.manifest;
+  requireMatch(!options.apply || reviewed, "Apply requires its reviewed dry-run manifest");
+  if (reviewed) {
+    const { signature, ...unsigned } = reviewed;
+    requireMatch(Object.keys(reviewed).sort().join(",") === "kind,plan,selection,signature,stateSignature" &&
+      reviewed.kind === KIND && SHA.test(reviewed.stateSignature) && SHA.test(signature) &&
+      same(reviewed.selection, chosen) && Array.isArray(reviewed.plan) && analysisContentHash(unsigned) === signature,
+    "Reviewed withdrawal manifest changed");
+  }
+  return db.transaction(async rawTx => {
+    const tx = rawTx as unknown as DB;
+    await tx.execute(options.apply ? sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`
+      : sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+    await tx.execute(sql`SET LOCAL statement_timeout='30s'`);
+    await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
+    if (options.apply) await acquireProgressiveAdmissionLock(tx);
+    const inspected = await inspect(tx, chosen, options.apply === true);
+    const unsigned = { kind: KIND as typeof KIND, selection: chosen, plan: inspected.plans, stateSignature: inspected.stateSignature };
+    const manifest: AmbiguousRansForceGenerationManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
+    const unchanged = inspected.plans.every(plan => !hasWrites(plan));
+    if (!options.apply) return { applied: false, unchanged, manifest };
+    // A replay of this exact operation may see its own completed derived state.
+    // Original source/representation/owner pins must still match in that case.
+    requireMatch(reviewed!.plan.length === manifest.plan.length && reviewed!.plan.every((plan, index) =>
+      plan.resultAttemptId === manifest.plan[index].resultAttemptId && plan.sourceSignature === manifest.plan[index].sourceSignature),
+    "Reviewed attempt, evidence representation or producing ownership changed");
+    if (unchanged) return { applied: true, unchanged: true, manifest };
+    requireMatch(reviewed!.stateSignature === manifest.stateSignature && same(reviewed!.plan, manifest.plan),
+      "Reviewed classifications, pointers, units or live fits changed; preview again");
+    for (let index = 0; index < manifest.plan.length; index += 1) {
+      const plan = manifest.plan[index];
+      const { raw } = inspected.sources[index];
+      if (plan.rejectAttempt) await tx.execute(sql`INSERT INTO result_classifications
+        (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
+        VALUES (${raw.id}::uuid,${raw.airfoil_id}::uuid,${raw.simulation_preset_revision_id}::uuid,${raw.aoa_deg},'rans',
+          ${POLAR_CLASSIFIER_VERSION},'rejected',ARRAY[${REASON}]::text[])
+        ON CONFLICT (result_attempt_id) DO UPDATE SET state='rejected',classifier_version=${POLAR_CLASSIFIER_VERSION},
+          reasons=CASE WHEN ${REASON}=ANY(result_classifications.reasons) THEN result_classifications.reasons
+            ELSE array_append(result_classifications.reasons,${REASON}) END,"updatedAt"=clock_timestamp()`);
+      // 0113 + 0157 invalidate the original target on a classification change,
+      // including policy_refresh_model_id. Explicitly cover unchanged rejected
+      // contributors and reused models under OTHER prediction targets too.
+      for (const fit of plan.progressiveFits) await tx.execute(sql`UPDATE progressive_polar_fit_work
+        SET source_version=source_version+1,state='pending',model_id=NULL,policy_refresh_model_id=NULL,
+          policy_refresh_policy_id=NULL,lease_token=NULL,lease_owner=NULL,lease_until=NULL,
+          attempts=0,error=NULL,updated_at=clock_timestamp()
+        WHERE prediction_id=${fit.predictionId} AND (model_id IS NOT NULL OR policy_refresh_model_id IS NOT NULL)
+          AND (model_id IN (${fit.modelId},${fit.fallbackModelId}) OR policy_refresh_model_id IN (${fit.modelId},${fit.fallbackModelId}))`);
+      if (plan.rejectResultProjection) await tx.execute(sql`UPDATE result_classifications
+        SET state='rejected',classifier_version=${POLAR_CLASSIFIER_VERSION},
+          reasons=CASE WHEN ${REASON}=ANY(reasons) THEN reasons ELSE array_append(reasons,${REASON}) END,
+          "updatedAt"=clock_timestamp()
+        WHERE result_id=${raw.result_id}::uuid AND (result_attempt_id IS NULL OR result_attempt_id=${raw.id}::uuid)`);
+      if (plan.retirePolarFitIds.length) await tx.execute(sql`UPDATE polar_fit_sets SET is_current=false
+        WHERE id=ANY(${sql.param(plan.retirePolarFitIds)}::uuid[]) AND is_current`);
+      if (plan.retireCompatibilityFitIds.length) await tx.execute(sql`UPDATE polar_compatibility_fit_sets SET is_current=false
+        WHERE id=ANY(${sql.param(plan.retireCompatibilityFitIds)}::uuid[]) AND is_current`);
+      if (plan.clearCurrentPointer) {
+        const cleared = await tx.execute(sql`UPDATE results SET current_result_attempt_id=NULL,"updatedAt"=clock_timestamp()
+          WHERE id=${raw.result_id}::uuid AND current_result_attempt_id=${raw.id}::uuid RETURNING id`);
+        requireMatch(cleared.length === 1, `${raw.id}: current attempt CAS failed`);
+      }
+      if (plan.gapUnitId) {
+        const changed = await tx.execute(sql`UPDATE progressive_cfd_units SET state='gap',
+          error=CASE WHEN coalesce(error,'')='' THEN ${REASON} ELSE error || E'\n' || ${REASON} END
+          WHERE id=${plan.gapUnitId}::uuid AND state='complete' AND lease_token IS NULL AND lease_owner IS NULL
+            AND lease_until IS NULL RETURNING id`);
+        requireMatch(changed.length === 1, `${raw.id}: closed completion CAS failed`);
+        if (plan.gapWorkId) await tx.execute(sql`UPDATE progressive_work SET state='gap',completed_at=NULL,
+          error=CASE WHEN coalesce(error,'')='' THEN ${REASON} ELSE error || E'\n' || ${REASON} END
+          WHERE id=${plan.gapWorkId}::uuid AND state='complete'`);
+        // Attention remains unschedulable until the separate normal repair.
+        if (plan.attentionGenerationId) await tx.execute(sql`UPDATE progressive_generations SET status='attention',completed_at=NULL
+          WHERE id=${plan.attentionGenerationId}::uuid AND status='complete'`);
+        if (plan.attentionCampaignId) await tx.execute(sql`UPDATE sim_campaigns SET status='attention',"completedAt"=NULL,"updatedAt"=clock_timestamp()
+          WHERE id=${plan.attentionCampaignId}::uuid AND status='completed'`);
+      }
+    }
+    return { applied: true, unchanged: false, manifest };
+  });
+}
+
+async function main() {
+  const [mode, inputPath, ...extra] = process.argv.slice(2);
+  requireMatch(["--preview", "--apply"].includes(mode) && inputPath && extra.length === 0,
+    "Usage: recover-ambiguous-rans-force-generations --preview SELECTION_JSON | --apply MANIFEST_JSON");
+  const bytes = await readFile(inputPath);
+  requireMatch(bytes.length <= 4194304, "Withdrawal input exceeds 4 MiB");
+  const input = JSON.parse(bytes.toString("utf8"));
+  const apply = mode === "--apply";
+  const { db, sql: connection } = createClient({ max: 1,
+    ...(!apply ? { connection: { default_transaction_read_only: "on" } } : {}) });
+  try {
+    const result = await recoverAmbiguousRansForceGenerations(db, apply ? input.selection : input,
+      apply ? { apply: true, manifest: input } : {});
+    console.log(JSON.stringify(result));
+  } finally {
+    await connection.end();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    // Database/connection errors can contain private configuration. The CLI
+    // prints only our deliberately bounded maintenance refusal messages.
+    console.error(error instanceof AmbiguousRansForceGenerationRecoveryRefused ? error.message
+      : "Ambiguous RANS withdrawal failed; inspect privately before retrying");
+    process.exitCode = 1;
+  });
+}

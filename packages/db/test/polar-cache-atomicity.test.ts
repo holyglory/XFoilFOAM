@@ -1302,6 +1302,203 @@ describe("revision polar cache transaction boundary", () => {
     await refreshPolarCacheForRevision(db, airfoilId, revisionId);
   }, 60_000);
 
+  it("rejects ambiguous raw RANS force generations in both attempt and result refreshes", async () => {
+    const engineJobId = `${PREFIX}-ambiguous-rans-generation`;
+    const cases = [
+      {
+        name: "classic-numbered",
+        paths: ["0/coefficient.dat", "0/coefficient_0.dat"],
+      },
+      {
+        name: "mixed",
+        paths: [
+          "0/coefficient.dat",
+          "0/forceCoeffs.dat",
+          "1/coefficient.dat/unrelated",
+        ],
+      },
+      {
+        name: "mixed-numbered",
+        paths: ["600/coefficient_1.dat", "600/forceCoeffs_2.dat"],
+      },
+      {
+        name: "start-alias",
+        paths: ["0/coefficient.dat", "0.0/coefficient.dat"],
+        sibling: "600/coefficient.dat",
+      },
+      {
+        name: "generation-alias",
+        paths: ["0/forceCoeffs_1.dat", "0/forceCoeffs_01.dat"],
+      },
+      {
+        name: "continuation",
+        paths: [
+          "0/coefficient.dat",
+          "0.0/coefficient.dat",
+          "0/forceCoeffs.dat",
+          "600/coefficient_1.dat",
+          "600/coefficient_10.dat",
+          "600/coefficient.dat/unrelated",
+        ],
+        sibling: "600.0/forceCoeffs.dat",
+        accepted: true,
+      },
+    ];
+    const resultIds: string[] = [];
+    const attemptIds: string[] = [];
+    try {
+      for (const [index, { name, paths, sibling }] of cases.entries()) {
+        const aoaDeg = 6 + index / 10;
+        const engineCaseSlug = `ambiguous-rans-${name}`;
+        const root = `${engineCaseSlug}/evidence/openfoam/postProcessing/forceCoeffs1`;
+        const forcePaths = paths.map((path) => `nested/${root}/${path}`);
+        if (sibling) forcePaths.push(`sibling/${root}/${sibling}`);
+        const [result] = await db
+          .insert(results)
+          .values({
+            airfoilId,
+            bcId,
+            simulationPresetRevisionId: revisionId,
+            aoaDeg,
+            status: "done",
+            source: "solved",
+            regime: "rans",
+            fidelity: "rans",
+            cl: 0.6,
+            cd: 0.02,
+            cm: -0.04,
+            clCd: 30,
+            converged: true,
+            stalled: false,
+            solvedAt: new Date(),
+          })
+          .returning({ id: results.id });
+        resultIds.push(result.id);
+        const [attempt] = await db
+          .insert(resultAttempts)
+          .values({
+            resultId: result.id,
+            airfoilId,
+            bcId,
+            simulationPresetRevisionId: revisionId,
+            aoaDeg,
+            engineJobId,
+            engineCaseSlug,
+            status: "done",
+            source: "solved",
+            regime: "rans",
+            validForPolar: true,
+            cl: 0.6,
+            cd: 0.02,
+            cm: -0.04,
+            clCd: 30,
+            converged: true,
+            stalled: false,
+            iterations: 1382,
+            firstOrderFallback: true,
+            evidencePayload: {
+              fidelity: "rans",
+              iterations: 1382,
+              first_order_fallback: true,
+              evidence_artifacts: forcePaths.map((path) => ({
+                kind: "force_coefficients",
+                path,
+              })),
+            },
+            solvedAt: new Date(),
+          })
+          .returning({ id: resultAttempts.id });
+        attemptIds.push(attempt.id);
+        await db.insert(solverEvidenceArtifacts).values([
+          {
+            resultId: result.id,
+            resultAttemptId: attempt.id,
+            airfoilId,
+            engineJobId,
+            engineCaseSlug,
+            aoaDeg,
+            kind: "manifest",
+            storageKey: `${PREFIX}/${engineCaseSlug}/manifest.json`,
+            mimeType: "application/json",
+            sha256: "a".repeat(64),
+            byteSize: 128,
+          },
+          ...forcePaths.map((path, index) => ({
+            resultId: result.id,
+            resultAttemptId: attempt.id,
+            airfoilId,
+            engineJobId,
+            engineCaseSlug,
+            aoaDeg,
+            kind: "force_coefficients" as const,
+            storageKey: path,
+            mimeType: "text/plain",
+            sha256: (index + 1).toString(16).repeat(64),
+            byteSize: 256,
+          })),
+        ]);
+        await db
+          .update(results)
+          .set({ currentResultAttemptId: attempt.id })
+          .where(eq(results.id, result.id));
+      }
+
+      await refreshPolarCacheForRevision(db, airfoilId, revisionId);
+
+      const attempts = await db
+        .select({
+          id: resultClassifications.resultAttemptId,
+          state: resultClassifications.state,
+          reasons: resultClassifications.reasons,
+        })
+        .from(resultClassifications)
+        .where(inArray(resultClassifications.resultAttemptId, attemptIds));
+      const verdicts = await db
+        .select({
+          id: resultClassifications.resultId,
+          state: resultClassifications.state,
+        })
+        .from(resultClassifications)
+        .where(inArray(resultClassifications.resultId, resultIds));
+      const selections = await db
+        .select({ id: results.id, currentResultAttemptId: results.currentResultAttemptId })
+        .from(results)
+        .where(inArray(results.id, resultIds));
+      for (const [index, { name, accepted }] of cases.entries()) {
+        const resultId = resultIds[index]!;
+        const attemptId = attemptIds[index]!;
+        const state = accepted ? "accepted" : "rejected";
+        expect(attempts.find((row) => row.id === attemptId), name).toMatchObject({
+          state,
+          reasons: accepted
+            ? []
+            : expect.arrayContaining(["ambiguous-rans-force-generation"]),
+        });
+        expect(verdicts.find((row) => row.id === resultId)?.state, name).toBe(state);
+        expect(selections.find((row) => row.id === resultId), name).toMatchObject({
+          currentResultAttemptId: accepted ? attemptId : null,
+        });
+      }
+    } finally {
+      await db
+        .update(results)
+        .set({ currentResultAttemptId: null })
+        .where(inArray(results.id, resultIds));
+      await db
+        .delete(resultClassifications)
+        .where(inArray(resultClassifications.resultId, resultIds));
+      await db
+        .delete(resultClassifications)
+        .where(inArray(resultClassifications.resultAttemptId, attemptIds));
+      await db
+        .delete(solverEvidenceArtifacts)
+        .where(inArray(solverEvidenceArtifacts.resultAttemptId, attemptIds));
+      await db.delete(resultAttempts).where(inArray(resultAttempts.id, attemptIds));
+      await db.delete(results).where(inArray(results.id, resultIds));
+      await refreshPolarCacheForRevision(db, airfoilId, revisionId);
+    }
+  }, 60_000);
+
   it("keeps a selected RANS projection provisional after its rejected low-AoA sibling is withdrawn", async () => {
     const cells = await db
       .select({

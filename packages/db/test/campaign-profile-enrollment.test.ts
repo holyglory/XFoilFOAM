@@ -8982,6 +8982,116 @@ describe("progressive execution stop and settlement", () => {
     });
   });
 
+  it.each([
+    { stage: 2, history: false, state: "accepted", certificate: true },
+    { stage: 2, history: true, state: "needs_urans", certificate: false },
+    { stage: 3, history: false, state: "accepted", certificate: false },
+  ] as const)("excludes ambiguous RANS forces from fits and settlement before reclassification ($stage/$history/$state)", async ({ stage, history, state, certificate }) => {
+    const fixture = await fitFixture(stage, false, [0]);
+    const evidence = await fixture.save(60);
+    const iterations = Array.from({ length: 200 }, (_, index) => 801 + index);
+    const steadyHistory = {
+      iterations, window: { start_iter: 801 },
+      cl: iterations.map(() => 0.7), cd: iterations.map(() => 0.025), cm: iterations.map(() => -0.03),
+    };
+    const payload = {
+      solver_active_seconds: 60, fidelity: "rans", unsteady: false,
+      converged: true, first_order_fallback: true, cl: 0.7, cd: 0.025, cm: -0.03,
+      ...(certificate ? { rans_hold_certificate: { end_iteration: 1000 } } : {}),
+      ...(history ? { steady_history: steadyHistory } : {}),
+      evidence_artifacts: ["coefficient.dat", "coefficient_0.dat"].map((name) => ({
+        kind: "force_coefficients",
+        path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}`,
+      })),
+    };
+    await db.update(resultAttempts).set({
+      status: "done", validForPolar: true, converged: true, unsteady: false,
+      firstOrderFallback: true, evidencePayload: payload,
+    }).where(eq(resultAttempts.id, evidence));
+    await db.execute(sql`
+      INSERT INTO result_classifications(result_attempt_id,airfoil_id,simulation_preset_revision_id,
+        aoa_deg,classifier_version,state,reasons)
+      SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'before-force-provenance-guard',
+        ${state}::result_classification_state,'{}' FROM result_attempts WHERE id=${evidence}::uuid
+    `);
+    await fixture.record([evidence]);
+    const immutable = () => db.execute(sql`
+      SELECT to_jsonb(raw) AS raw,to_jsonb(receipt) AS receipt,to_jsonb(classification) AS classification
+      FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
+      JOIN result_classifications classification ON classification.result_attempt_id=raw.id
+      WHERE raw.id=${evidence}::uuid
+    `);
+    const before = await immutable();
+    const lease = (await fixture.acquire())!;
+    expect(lease.source.evidence[0].payload).toEqual(payload);
+    const request = buildProgressiveFitRequest(lease);
+    expect(request.histories).toEqual([]);
+    expect(request.observations).toHaveLength(1);
+    expect(request.observations[0]).toMatchObject({
+      attempt_id: evidence, eligible: false, coefficients: null, standard_error: null,
+      exclusion_reason: "ambiguous-rans-force-generation",
+    });
+    const response = await fitUsingPython(request);
+    expect(response.estimate.best_method).toBe("neuralfoil");
+    expect(response.estimate.contributors).toEqual([]);
+
+    // Both point and history deliveries must be revalidated against the raw source.
+    const forged = structuredClone(request);
+    forged.observations[0] = {
+      ...forged.observations[0], eligible: true, exclusion_reason: null,
+      coefficients: [0.7, 0.025, -0.03], standard_error: [0.02, 0.002, 0.003],
+    };
+    await expect(storeProgressivePolarFit(db, lease, forged, response)).rejects.toThrow("eligibility");
+    if (history) {
+      const forgedHistory = structuredClone(request);
+      forgedHistory.observations = [];
+      forgedHistory.histories = [{
+        observation: { ...forged.observations[0], coefficients: null, standard_error: null },
+        artifact_sha256: analysisContentHash(steadyHistory), coordinate_kind: "iteration",
+        coordinate: iterations, coefficients: iterations.map((): ProgressiveCoefficientVector => [0.7, 0.025, -0.03]),
+        informative_start: 801, correlation_time: null, correlation_evidence_id: null,
+      }];
+      await expect(storeProgressivePolarFit(db, lease, forgedHistory, response)).rejects.toThrow("eligibility");
+    }
+    await storeProgressivePolarFit(db, lease, request, response);
+
+    if (history) {
+      // Reconstruct an immutable model made before this guard. Settlement must
+      // not trust its contributor even while the old classification remains.
+      const legacy = fittingRequest(lease);
+      const legacyResponse = await fitUsingPython(legacy);
+      expect(legacyResponse.estimate.contributors).toHaveLength(1);
+      const id = analysisContentHash({ source: lease.source.signature, request: legacy, response: legacyResponse });
+      await db.execute(sql`INSERT INTO progressive_polar_models(id,prediction_id,source_signature,request,response)
+        VALUES(${id},${lease.predictionId},${lease.source.signature},
+          ${JSON.stringify({ kind: "progressive-fit-replay-manifest-v1", ...legacy })}::jsonb,${JSON.stringify(legacyResponse)}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_polar_geometry_verifications(model_id,policy_version,source_geometry_compatible)
+        VALUES(${id},1,true)`);
+      await db.execute(sql`INSERT INTO progressive_polar_model_evidence(model_id,attempt_token,result_attempt_id)
+        VALUES(${id},${lease.source.evidence[0].attemptToken}::uuid,${evidence}::uuid)`);
+      await db.execute(sql`UPDATE progressive_polar_fit_work SET state='ready',model_id=${id}
+        WHERE prediction_id=${lease.predictionId}`);
+    }
+    const continuation = structuredClone(lease);
+    (continuation.source.evidence[0].payload.evidence_artifacts as typeof payload.evidence_artifacts).push({
+      kind: "force_coefficients", path: "a1/evidence/openfoam/postProcessing/forceCoeffs1/800/coefficient.dat",
+    });
+    const continued = buildProgressiveFitRequest(continuation);
+    expect(history ? continued.histories[0].observation.eligible : continued.observations[0].eligible).toBe(true);
+
+    await acknowledgeProgressiveCfdExecutionStop(db, {
+      simJobId: fixture.composed.jobId, proof: executionStopProof(fixture.engineJobId),
+    });
+    await db.update(simJobs).set({ status: "done", ingestedAt: new Date() })
+      .where(eq(simJobs.id, fixture.composed.jobId));
+    expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId)).toMatchObject({
+      complete: 0, gaps: 1, retry: 0, waiting: 0,
+    });
+    expect(await db.execute(sql`SELECT state,error FROM progressive_cfd_units WHERE id=${fixture.leases[0].id}::uuid`))
+      .toEqual([{ state: "gap", error: "ambiguous-rans-force-generation" }]);
+    expect(await immutable()).toEqual(before);
+  }, 120_000);
+
   it("settles an informative fast anchor without promoting it to accepted CFD", async () => {
     const fixture = await fitFixture();
     const evidence = await fixture.save(60);
@@ -18663,5 +18773,416 @@ describe("budget continuation checkpoint authority", () => {
     const source = await cfdEvidenceFixture(speed, 3, [], [0], false,
       { campaignId: parent.campaignId, leases: recovery }, physical, 1);
     await verifyProgressiveCheckpointAuthority(db, source, remote, executionStopProof);
+  }, 120_000);
+});
+
+describe("exact ambiguous RANS maintenance", () => {
+  const reason = "ambiguous-rans-force-generation";
+  type MaintenanceRow = Record<string, any>;
+  type LegacyState = "accepted" | "needs_urans" | "rejected" | "unclassified" | "superseded_by_urans";
+
+  async function legacySource(state: LegacyState = "accepted", historyModel = false) {
+    const fixture = await fitFixture(3, false, [0]);
+    const id = await fixture.save(60);
+    const iterations = Array.from({ length: 1500 }, (_, index) => index + 1);
+    const history = { iterations, cl: iterations.map(i => 0.7 + 0.001 * Math.sin(i / 20)),
+      cd: iterations.map(i => 0.025 + 0.0001 * Math.cos(i / 20)), cm: iterations.map(() => -0.03),
+      window: { start_iter: 200, end_iter: 1500 }, mean_stable: true };
+    const payload = { aoa_deg: 0, solver_active_seconds: 60, fidelity: "rans", unsteady: false,
+      converged: true, cl: 0.7, cd: 0.025, cm: -0.03, iterations: 200,
+      rans_hold_certificate: { end_iteration: 1000 }, steady_history: history,
+      evidence_artifacts: ["coefficient.dat", "coefficient_0.dat"].map(name => ({ kind: "force_coefficients",
+        path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}` })) };
+    await db.update(resultAttempts).set({ status: "done", source: "solved", validForPolar: true,
+      converged: true, unsteady: false, error: null, cl: 0.7, cd: 0.025, cm: -0.03, iterations: 200,
+      evidencePayload: payload }).where(eq(resultAttempts.id, id));
+    if (state !== "unclassified") await db.execute(sql`INSERT INTO result_classifications
+      (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
+      SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'rans','historical-before-force-guard',
+        ${state}::result_classification_state,${state === "rejected" ? sql`ARRAY[${reason}]::text[]` : sql`'{}'::text[]`}
+      FROM result_attempts WHERE id=${id}::uuid`);
+    await fixture.record([id]);
+    const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, id));
+    const selected = state === "accepted" || state === "needs_urans";
+    await db.update(results).set({ currentResultAttemptId: selected ? id : null, status: "done", source: "solved",
+      regime: "rans", cl: 0.7, cd: 0.025, cm: -0.03, steadyHistory: history })
+      .where(eq(results.id, raw.resultId!));
+    if (selected) await db.execute(sql`INSERT INTO result_classifications
+      (result_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
+      SELECT result_id,airfoil_id,simulation_preset_revision_id,aoa_deg,'rans','historical-result-projection',
+        ${state}::result_classification_state,'{}' FROM result_attempts WHERE id=${id}::uuid`);
+    const lease = (await fixture.acquire())!;
+    const request = fittingRequest(lease);
+    if (historyModel) {
+      const observation = { ...request.observations[0], coefficients: null, standard_error: null,
+        statistical_certification: "informative_uncertified" };
+      request.observations = [];
+      request.histories = [{ observation, artifact_sha256: analysisContentHash(history), coordinate_kind: "iteration",
+        coordinate: iterations, coefficients: iterations.map((_, i): ProgressiveCoefficientVector => [history.cl[i], history.cd[i], history.cm[i]]),
+        informative_start: 200, correlation_time: null, correlation_evidence_id: null }];
+      request.history_policy = { block_duration: 200, minimum_samples: 4, noise_floor: [0.01, 0.001, 0.002] };
+    }
+    // Reconstruct a real fit made before the new guard, with its exact request
+    // and gateway response. The current writer correctly refuses this input.
+    const response = await fitUsingPython(request);
+    expect(response.estimate.contributors.some(row => row.attempt_id === id)).toBe(true);
+    const modelId = analysisContentHash({ source: lease.source.signature, request, response });
+    const manifest = { kind: "progressive-fit-replay-manifest-v1", ...request,
+      histories: request.histories.map(({ coordinate, coefficients: _coefficients, ...item }) =>
+        ({ ...item, sample_count: coordinate.length })) };
+    await db.execute(sql`INSERT INTO progressive_polar_models(id,prediction_id,source_signature,request,response)
+      VALUES(${modelId},${lease.predictionId},${lease.source.signature},${JSON.stringify(manifest)}::jsonb,${JSON.stringify(response)}::jsonb)`);
+    await db.execute(sql`INSERT INTO progressive_polar_geometry_verifications(model_id,policy_version,source_geometry_compatible)
+      VALUES(${modelId},1,true)`);
+    await db.execute(sql`INSERT INTO progressive_polar_model_evidence(model_id,attempt_token,result_attempt_id)
+      VALUES(${modelId},${fixture.leases[0].token}::uuid,${id}::uuid)`);
+    await db.execute(sql`UPDATE progressive_polar_fit_work SET state=${state === "needs_urans" ? "pending" : "ready"},
+      model_id=${state === "needs_urans" ? null : modelId},policy_refresh_model_id=${state === "needs_urans" ? modelId : null},
+      policy_refresh_policy_id=${state === "needs_urans" ? "historical-refresh" : null},lease_token=NULL,lease_owner=NULL,lease_until=NULL
+      WHERE prediction_id=${lease.predictionId}`);
+    await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: fixture.composed.jobId,
+      proof: executionStopProof(fixture.engineJobId) });
+    await db.execute(sql`UPDATE sim_jobs SET status='done',engine_state='completed',"ingestedAt"=clock_timestamp(),
+      ingest_lease_token=NULL,ingest_lease_expires_at=NULL WHERE id=${fixture.composed.jobId}::uuid`);
+    // Preserve the historical completion as incident input; invoking the new
+    // settlement gate here would already diagnose the ambiguity.
+    await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='complete',finished_at=clock_timestamp()
+      WHERE token=${fixture.leases[0].token}::uuid`);
+    await db.execute(sql`UPDATE progressive_cfd_units SET state=${state === "needs_urans" ? "gap" : "complete"},
+      lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${fixture.leases[0].id}::uuid`);
+    await db.execute(sql`UPDATE progressive_work SET state='complete',completed_at=clock_timestamp()
+      WHERE id=${fixture.leases[0].workId}::uuid`);
+    const selection = { scope: "hub" as const, attempts: [{ resultAttemptId: id, resultId: raw.resultId!,
+      simJobId: fixture.composed.jobId, evidenceSignature: analysisContentHash(payload) }] };
+    return { fixture, id, resultId: raw.resultId!, payload, history, modelId, selection };
+  }
+
+  it.each(["accepted", "needs_urans", "rejected", "unclassified", "superseded_by_urans"] as const)(
+    "withdraws ambiguous RANS force generations from exact classifications and live fits (%s)", async state => {
+      const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+      const source = await legacySource(state, state === "unclassified");
+      const { fixture, id, resultId, modelId, selection } = source;
+      let replacement: string | null = null;
+      if (state === "superseded_by_urans") {
+        replacement = await fixture.save(70, "urans", 0, { ...periodicPoint(0, 70, true) });
+        await db.update(resultAttempts).set({ status: "done", source: "solved", regime: "urans", validForPolar: true,
+          unsteady: true, converged: true, error: null }).where(eq(resultAttempts.id, replacement));
+        await db.execute(sql`INSERT INTO result_classifications
+          (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
+          SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'urans','newer-accepted-generation','accepted','{}'
+          FROM result_attempts WHERE id=${replacement}::uuid`);
+        await db.update(results).set({ currentResultAttemptId: replacement, regime: "urans" }).where(eq(results.id, resultId));
+      }
+      const cached: { revision: string; compatibility: string } | null = state === "accepted"
+        ? { revision: randomUUID(), compatibility: randomUUID() } : null;
+      if (cached) {
+        const { POLAR_COMPATIBILITY_VERSION, resolveRevisionMethodCompatibilityHash } = await import("../src/polar-compatibility-cache");
+        const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, id));
+        const hash = (await resolveRevisionMethodCompatibilityHash(db, raw.simulationPresetRevisionId!))!;
+        expect(hash).toMatch(/^[a-f0-9]{64}$/);
+        await db.execute(sql`INSERT INTO polar_fit_sets(id,airfoil_id,simulation_preset_revision_id,fit_version,
+          evidence_signature,status,accepted_point_count,is_current) VALUES(${cached.revision}::uuid,
+          ${raw.airfoilId}::uuid,${raw.simulationPresetRevisionId}::uuid,'historical-before-force-guard',
+          ${selection.attempts[0].evidenceSignature},'final',1,true)`);
+        await db.execute(sql`INSERT INTO polar_fit_points(fit_set_id,aoa_deg,cl,cd,cm,cl_cd)
+          VALUES(${cached.revision}::uuid,0,${raw.cl},${raw.cd},${raw.cm},${Number(raw.cl) / Number(raw.cd)})`);
+        await db.execute(sql`INSERT INTO polar_compatibility_fit_sets(id,airfoil_id,compatibility_version,compatibility_hash,
+          fit_version,evidence_signature,status,accepted_point_count,is_current) VALUES(${cached.compatibility}::uuid,
+          ${raw.airfoilId}::uuid,${POLAR_COMPATIBILITY_VERSION},${hash},'historical-before-force-guard',
+          ${selection.attempts[0].evidenceSignature},'final',1,true)`);
+        await db.execute(sql`INSERT INTO polar_compatibility_fit_members(fit_set_id,result_id,simulation_preset_revision_id,
+          aoa_deg,role,selection_rank,selection_reason,classification_state,classification_region,classification_reasons,
+          classification_confidence,fidelity,regime,cl,cd,cm,cl_cd,stalled,unsteady,converged,result_updated_at)
+          SELECT ${cached.compatibility}::uuid,r.id,r.simulation_preset_revision_id,0,'selected',0,'historical accepted attempt',
+            'accepted','unknown','{}',1,'rans','rans',r.cl,r.cd,r.cm,r.cl/r.cd,false,false,true,r."updatedAt"
+          FROM results r WHERE r.id=${resultId}::uuid`);
+        await db.execute(sql`UPDATE progressive_generations SET status='complete',completed_at=clock_timestamp()
+          WHERE id=${fixture.leases[0].generationId}::uuid`);
+        await db.execute(sql`UPDATE sim_campaigns SET status='completed',"completedAt"=clock_timestamp()
+          WHERE id=${fixture.campaignId}::uuid`);
+      }
+      const immutable = () => db.execute<MaintenanceRow>(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(receipt) AS receipt,
+        to_jsonb(attempt) AS execution_attempt,unit.active_seconds,unit.active_budget_seconds,unit.attempts,
+        to_jsonb(model) AS model,to_jsonb(member) AS membership,to_jsonb(job) AS job
+        FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
+        JOIN progressive_cfd_attempts attempt ON attempt.token=receipt.attempt_token
+        JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+        JOIN progressive_polar_model_evidence member ON member.result_attempt_id=raw.id AND member.model_id=${modelId}
+        JOIN progressive_polar_models model ON model.id=member.model_id JOIN sim_jobs job ON job.id=raw.sim_job_id
+        WHERE raw.id=${id}::uuid`);
+      const derived = () => db.execute<MaintenanceRow>(sql`SELECT to_jsonb(cell) AS cell,
+        (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c WHERE c.result_attempt_id=${id}::uuid OR c.result_id=cell.id) AS classifications,
+        (SELECT to_jsonb(fit) FROM progressive_polar_fit_work fit WHERE fit.prediction_id=${fixture.predictionId}) AS fit,
+        (SELECT to_jsonb(unit) FROM progressive_cfd_units unit WHERE unit.id=${fixture.leases[0].id}::uuid) AS unit
+        FROM results cell WHERE cell.id=${resultId}::uuid`);
+      const before = await immutable(), beforeDerived = await derived();
+      const newer = replacement ? await db.execute(sql`SELECT to_jsonb(a) AS raw,to_jsonb(c) AS quality FROM result_attempts a
+        JOIN result_classifications c ON c.result_attempt_id=a.id WHERE a.id=${replacement}::uuid`) : [];
+      const preview = await recover(db, selection);
+      expect(preview.applied).toBe(false);
+      expect(await immutable()).toEqual(before);
+      expect(await derived()).toEqual(beforeDerived);
+      expect(preview.manifest.plan[0]).toMatchObject({ resultAttemptId: id,
+        rejectAttempt: state !== "rejected", clearCurrentPointer: state === "accepted" || state === "needs_urans",
+        gapUnitId: state !== "needs_urans" && state !== "superseded_by_urans" ? fixture.leases[0].id : null,
+        progressiveFits: [expect.objectContaining({ predictionId: fixture.predictionId,
+          via: state === "rejected" ? "model-contributor" : "classification-trigger" })] });
+      if (cached) expect(preview.manifest.plan[0]).toMatchObject({ retirePolarFitIds: [cached.revision],
+        retireCompatibilityFitIds: [cached.compatibility], gapWorkId: fixture.leases[0].workId,
+        attentionGenerationId: fixture.leases[0].generationId, attentionCampaignId: fixture.campaignId });
+      await expect(recover(db, selection, { apply: true })).rejects.toThrow("reviewed");
+      expect(await recover(db, selection, { apply: true, manifest: preview.manifest })).toMatchObject({ applied: true, unchanged: false });
+      expect(await immutable()).toEqual(before);
+      expect(await db.execute(sql`SELECT state,reasons FROM result_classifications WHERE result_attempt_id=${id}::uuid`))
+        .toEqual([{ state: "rejected", reasons: [reason] }]);
+      const [after] = await derived();
+      expect(after.cell.current_result_attempt_id).toBe(replacement);
+      expect(after.fit).toMatchObject({ state: "pending", model_id: null, policy_refresh_model_id: null });
+      expect(Number(after.fit.source_version)).toBeGreaterThan(Number(beforeDerived[0].fit.source_version));
+      expect(after.unit.state).toBe(state === "superseded_by_urans" ? "complete" : "gap");
+      if (cached) {
+        expect(await db.execute(sql`SELECT is_current FROM polar_fit_sets WHERE id=${cached.revision}::uuid`))
+          .toEqual([{ is_current: false }]);
+        expect(await db.execute(sql`SELECT is_current FROM polar_compatibility_fit_sets WHERE id=${cached.compatibility}::uuid`))
+          .toEqual([{ is_current: false }]);
+        expect(await db.execute(sql`SELECT cl,cd,cm FROM polar_fit_points WHERE fit_set_id=${cached.revision}::uuid`))
+          .toEqual([{ cl: 0.7, cd: 0.025, cm: -0.03 }]);
+        expect(await db.execute(sql`SELECT role FROM polar_compatibility_fit_members WHERE fit_set_id=${cached.compatibility}::uuid`))
+          .toEqual([{ role: "selected" }]);
+        expect(await db.execute(sql`SELECT status,completed_at FROM progressive_generations WHERE id=${fixture.leases[0].generationId}::uuid`))
+          .toEqual([{ status: "attention", completed_at: null }]);
+        expect(await db.execute(sql`SELECT status,"completedAt" FROM sim_campaigns WHERE id=${fixture.campaignId}::uuid`))
+          .toEqual([{ status: "attention", completedAt: null }]);
+      }
+      if (replacement) expect(await db.execute(sql`SELECT to_jsonb(a) AS raw,to_jsonb(c) AS quality FROM result_attempts a
+        JOIN result_classifications c ON c.result_attempt_id=a.id WHERE a.id=${replacement}::uuid`)).toEqual(newer);
+      const stable = await derived();
+      expect(await recover(db, selection, { apply: true, manifest: preview.manifest })).toMatchObject({ unchanged: true });
+      expect(await derived()).toEqual(stable);
+      // Refit through the normal guarded writer, retain excluded membership,
+      // and prove a later maintenance replay cannot invalidate the safe fit.
+      const lease = (await fixture.acquire())!;
+      const request = buildProgressiveFitRequest(lease);
+      const response = await fitUsingPython(request);
+      expect(response.estimate.contributors.some(row => row.attempt_id === id)).toBe(false);
+      const corrected = await storeProgressivePolarFit(db, lease, request, response);
+      const curves = await publicProgressivePolars(db, originalId, fixture.leases[0].revisionId);
+      expect(curves.flatMap(curve => curve.explanation.contributors ?? []).some(row => row.attemptId === id)).toBe(false);
+      expect(await recover(db, selection, { apply: true, manifest: preview.manifest })).toMatchObject({ unchanged: true });
+      expect(await db.execute(sql`SELECT model_id FROM progressive_polar_fit_work WHERE prediction_id=${fixture.predictionId}`))
+        .toEqual([{ model_id: corrected }]);
+      expect(await immutable()).toEqual(before);
+    }, 120_000);
+
+  it("withdraws ambiguous RANS force generations after history shortening while preserving the original archive and proof", async () => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const { archiveAttemptEvidence } = await import("../../../apps/sweeper/src/attempt-evidence-service");
+    const { AttemptEvidenceStore } = await import("../../../apps/sweeper/src/attempt-evidence-store");
+    const { SettlementGcs } = await import("../../../apps/sweeper/test-support/attempt-settlement-fixture");
+    const { configuredAttemptEvidenceSettlementDependencies, settleAttemptEvidenceHistory } =
+      await import("../../../apps/sweeper/src/attempt-evidence-settlement");
+    const { setAttemptEvidenceStoragePolicy } = await import("../src/attempt-evidence-projection");
+    const { env } = await import("../../../apps/api/src/env");
+    const source = await legacySource("accepted", true);
+    const memory = new SettlementGcs();
+    const store = new AttemptEvidenceStore(memory as unknown as ConstructorParameters<typeof AttemptEvidenceStore>[0]);
+    const realRead = store.read.bind(store);
+    const read = vi.spyOn(AttemptEvidenceStore.prototype, "read").mockImplementation(realRead);
+    const savedBucket = env.evidenceBucket;
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+    vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "fixture");
+    env.evidenceBucket = "fixture";
+    try {
+      await setAttemptEvidenceStoragePolicy(db, { enabled: true, consumerContractVersion: 1, receiptBearing: true });
+      const { archive } = await archiveAttemptEvidence(db, store, { attemptId: source.id, bucket: "fixture", sourceInstance: "fixture" });
+      await settleAttemptEvidenceHistory(db, { ...(await configuredAttemptEvidenceSettlementDependencies(db)), store },
+        { attemptId: source.id, archiveId: archive.id });
+      const retained = () => db.execute<MaintenanceRow>(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(archive) AS archive,
+        to_jsonb(event) AS event,to_jsonb(projection) AS projection,to_jsonb(receipt) AS receipt
+        FROM result_attempts raw JOIN attempt_evidence_archives archive ON archive.id=raw.evidence_archive_id
+        JOIN attempt_evidence_storage_events event ON event.id=raw.evidence_storage_event_id
+        JOIN attempt_evidence_history_projections projection ON projection.archive_id=archive.id
+          AND projection.result_attempt_id=raw.id JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
+        WHERE raw.id=${source.id}::uuid`);
+      const before = await retained();
+      expect(before).toHaveLength(1);
+      expect(before[0].raw.evidence_payload.evidence_artifacts).toEqual(source.payload.evidence_artifacts);
+      expect(before[0].raw.evidence_payload.steady_history).not.toHaveProperty("iterations");
+      const preview = await recover(db, source.selection);
+      expect(preview.manifest.plan[0]).toMatchObject({ clearCurrentPointer: true, gapUnitId: source.fixture.leases[0].id });
+      await recover(db, source.selection, { apply: true, manifest: preview.manifest });
+      expect(await retained()).toEqual(before);
+      expect((await store.read(archive)).payloadText).toContain("coefficient_0.dat");
+      expect(await recover(db, source.selection, { apply: true, manifest: preview.manifest })).toMatchObject({ unchanged: true });
+    } finally {
+      read.mockRestore();
+      env.evidenceBucket = savedBucket;
+      vi.unstubAllEnvs();
+    }
+  }, 120_000);
+
+  it("withdraws ambiguous RANS force generations only from an unchanged reviewed plan and refuses live, modified or resolved sources", async () => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await legacySource();
+    const preview = await recover(db, source.selection);
+    const raw = () => db.execute(sql`SELECT to_jsonb(a) AS attempt,to_jsonb(r) AS result FROM result_attempts a
+      JOIN results r ON r.id=a.result_id WHERE a.id=${source.id}::uuid`);
+    const before = await raw();
+    const edited = structuredClone(preview.manifest);
+    edited.plan[0].clearCurrentPointer = false;
+    await expect(recover(db, source.selection, { apply: true, manifest: edited })).rejects.toThrow("manifest changed");
+    await db.execute(sql`UPDATE progressive_polar_fit_work SET error='state changed after review'
+      WHERE prediction_id=${source.fixture.predictionId}`);
+    await expect(recover(db, source.selection, { apply: true, manifest: preview.manifest })).rejects.toThrow("preview again");
+    expect(await raw()).toEqual(before);
+    await expect(recover(db, { ...source.selection, attempts: [{ ...source.selection.attempts[0], evidenceSignature: "0".repeat(64) }] }))
+      .rejects.toThrow("original evidence changed");
+    await expect(recover(db, { ...source.selection, attempts: [{ ...source.selection.attempts[0], simJobId: randomUUID() }] }))
+      .rejects.toThrow("owner");
+    await db.update(simJobs).set({ status: "running", engineState: "running" }).where(eq(simJobs.id, source.fixture.composed.jobId));
+    await expect(recover(db, source.selection)).rejects.toThrow("terminal");
+    await db.update(simJobs).set({ status: "done", engineState: "completed" }).where(eq(simJobs.id, source.fixture.composed.jobId));
+    await expect(recover(db, { ...source.selection, scope: "hz" })).rejects.toThrow("HZ mirror");
+    // A competing old segment is resolved by a later clean segment. Build a
+    // separate exact receipt, rather than modifying the original incident.
+    const valid = await fitFixture(3, false, [0]);
+    const payload = { ...source.payload, evidence_artifacts: [...source.payload.evidence_artifacts,
+      { kind: "force_coefficients", path: "a1/evidence/openfoam/postProcessing/forceCoeffs1/800/coefficient.dat" }] };
+    const validId = await valid.save(60, "rans", 0);
+    await db.update(resultAttempts).set({ evidencePayload: payload }).where(eq(resultAttempts.id, validId));
+    await valid.record([validId]);
+    await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: valid.composed.jobId, proof: executionStopProof(valid.engineJobId) });
+    await db.update(simJobs).set({ status: "done", engineState: "completed", ingestedAt: new Date() }).where(eq(simJobs.id, valid.composed.jobId));
+    const [validRaw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, validId));
+    await expect(recover(db, { scope: "hub", attempts: [{ resultAttemptId: validId, resultId: validRaw.resultId!,
+      simJobId: valid.composed.jobId, evidenceSignature: analysisContentHash(payload) }] })).rejects.toThrow("newest force segment");
+    expect(await raw()).toEqual(before);
+    const childId = randomUUID();
+    try {
+      await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,parent_job_id,airfoil_id,bc_ids,
+        simulation_preset_revision_id,reference_chord_m,status,engine_state)
+        SELECT ${childId}::uuid,${childId},id,airfoil_id,bc_ids,simulation_preset_revision_id,
+          reference_chord_m,'running','running' FROM sim_jobs WHERE id=${source.fixture.composed.jobId}::uuid`);
+      const child = () => db.execute(sql`SELECT to_jsonb(job) AS job FROM sim_jobs job WHERE id=${childId}::uuid`);
+      const activeBefore = await child();
+      const containment = await recover(db, source.selection);
+      expect(containment.manifest.plan[0]).toMatchObject({ clearCurrentPointer: true, gapUnitId: null,
+        unitRepair: "unit retained; dependent execution or delivery owns separate work" });
+      await recover(db, source.selection, { apply: true, manifest: containment.manifest });
+      expect(await child()).toEqual(activeBefore);
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${source.fixture.leases[0].id}::uuid`))
+        .toEqual([{ state: "complete" }]);
+      expect(await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${source.resultId}::uuid`))
+        .toEqual([{ current_result_attempt_id: null }]);
+    } finally {
+      await db.delete(simJobs).where(eq(simJobs.id, childId));
+    }
+  }, 120_000);
+
+  it.each([true, false])("withdraws ambiguous RANS force generations on a standalone unqualified HZ mirror with exact CAS (selected=%s)", async selected => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await cfdEvidenceFixture(selected ? 32.763921 : 32.763923, 3, [], [0], false,
+      undefined, { chordM: selected ? 0.763921 : 0.763923 }, 1, true);
+    const executionId = randomUUID(), solverId = randomUUID(), instanceId = randomUUID(), promiseId = randomUUID();
+    const upstream = "https://ambiguous-rans-mirror-fixture.invalid/api/sync/v1";
+    const [recorded] = await db.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs
+      WHERE id=${source.composed.jobId}::uuid`);
+    const envelope = sealProgressiveRemoteExecution({ solverId, promiseId,
+      scope: { ...(recorded.scope as Record<string, unknown>), executionId },
+      request: { ...source.composed.request, execution_id: executionId } });
+    const [settings] = await db.execute(sql`SELECT instance_id,remote_solver_registered_id,upstream_base_url
+      FROM sync_api_settings WHERE id=1`);
+    const [cell] = await db.select().from(results).where(eq(results.simJobId, source.composed.jobId));
+    const canonical = () => db.execute(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(attempt) AS attempt,to_jsonb(job) AS job
+      FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+      JOIN sim_jobs job ON job.id=attempt.sim_job_id WHERE attempt.token=${source.leases[0].token}::uuid`);
+    const beforeCanonical = await canonical();
+    try {
+      await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget)
+        VALUES(${solverId}::uuid,${instanceId},'ambiguous mirror fixture',1,1)`);
+      await db.execute(sql`INSERT INTO sync_api_settings(id,instance_id,remote_solver_registered_id,upstream_base_url)
+        VALUES(1,${instanceId},${solverId}::uuid,${upstream}) ON CONFLICT(id) DO UPDATE SET
+          instance_id=EXCLUDED.instance_id,remote_solver_registered_id=EXCLUDED.remote_solver_registered_id,
+          upstream_base_url=EXCLUDED.upstream_base_url`);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,source_base_url,airfoil_id,
+        simulation_preset_revision_id,aoa_count,"expiresAt",request_payload,status)
+        VALUES(${promiseId}::uuid,${solverId}::uuid,${upstream},${cell.airfoilId}::uuid,
+          ${cell.simulationPresetRevisionId}::uuid,1,clock_timestamp()-interval '1 second','{"remoteSolver":true}'::jsonb,'expired')`);
+      const requestPayload = { remoteSolver: true, solverId, syncPromiseId: promiseId, upstreamBaseUrl: upstream,
+        remoteProgressiveExecution: envelope, engineRequest: envelope.request };
+      await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,
+        reference_chord_m,status,engine_state,request_payload,"ingestedAt")
+        SELECT ${executionId}::uuid,${executionId},airfoil_id,bc_ids,simulation_preset_revision_id,
+          reference_chord_m,'done','completed',${JSON.stringify(requestPayload)}::jsonb,clock_timestamp()
+        FROM sim_jobs WHERE id=${source.composed.jobId}::uuid`);
+      await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,authorization)
+        VALUES(${executionId}::uuid,${randomUUID()}::uuid,${envelope.contentSignature},
+          ${JSON.stringify({ kind: "authorized", executionId, contentSignature: envelope.contentSignature })}::jsonb)`);
+      const payload = { aoa_deg: 0, solver_active_seconds: 45, fidelity: "rans", unsteady: false,
+        evidence_artifacts: ["coefficient.dat", "coefficient_0.dat"].map(name => ({ kind: "force_coefficients",
+          path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}` })) };
+      const [attempt] = await db.insert(resultAttempts).values({ resultId: cell.id, airfoilId: cell.airfoilId,
+        bcId: cell.bcId, simulationPresetRevisionId: cell.simulationPresetRevisionId, simJobId: executionId,
+        engineJobId: executionId, aoaDeg: 0, regime: "rans", status: "done", source: "solved",
+        validForPolar: false, unsteady: false, evidencePayload: payload }).returning();
+      const report = { version: 1, executionId, sequence: 1, solverId, promiseId, assignmentSignature: envelope.contentSignature,
+        stopProof: executionStopProof(executionId), status: { job_id: executionId, state: "completed", total_cases: 1, completed_cases: 1 },
+        result: { job_id: executionId, state: "completed", polars: [] } };
+      const reportSignature = analysisContentHash(report), pointSignature = analysisContentHash(payload);
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+        VALUES(${executionId}::uuid,1,${reportSignature},${JSON.stringify(report)}::jsonb,clock_timestamp())`);
+      await db.execute(sql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+        VALUES(${executionId}::uuid,1,${reportSignature})`);
+      await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+        VALUES(${executionId}::uuid,1,${attempt.id}::uuid,${pointSignature})`);
+      let pointer = attempt.id;
+      if (!selected) {
+        const [newer] = await db.insert(resultAttempts).values({ resultId: cell.id, airfoilId: cell.airfoilId,
+          bcId: cell.bcId, simulationPresetRevisionId: cell.simulationPresetRevisionId, simJobId: executionId,
+          engineJobId: executionId, aoaDeg: 0, regime: "urans", status: "done", source: "solved",
+          validForPolar: true, unsteady: true, evidencePayload: periodicPoint(0, 60, true) }).returning();
+        pointer = newer.id;
+        await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,simulation_preset_revision_id,
+          aoa_deg,regime,classifier_version,state,reasons) VALUES(${newer.id}::uuid,${cell.airfoilId}::uuid,
+          ${cell.simulationPresetRevisionId}::uuid,0,'urans','newer-mirror-generation','accepted','{}')`);
+      }
+      await db.update(results).set({ simJobId: executionId, engineJobId: executionId, status: "done", source: "solved",
+        currentResultAttemptId: pointer }).where(eq(results.id, cell.id));
+      const selection = { scope: "hz" as const, attempts: [{ resultAttemptId: attempt.id, resultId: cell.id,
+        simJobId: executionId, evidenceSignature: analysisContentHash(payload) }] };
+      const retained = () => db.execute(sql`SELECT to_jsonb(a) AS raw,to_jsonb(h) AS association,to_jsonb(report) AS report
+        FROM result_attempts a JOIN progressive_worker_evidence_attempts h ON h.result_attempt_id=a.id
+        JOIN progressive_worker_reports report ON report.sim_job_id=h.sim_job_id AND report.sequence=h.sequence
+        WHERE a.id=${attempt.id}::uuid`);
+      const before = await retained();
+      const preview = await recover(db, selection);
+      expect(preview.manifest.plan[0]).toMatchObject({ clearCurrentPointer: selected, gapUnitId: null, progressiveFits: [] });
+      expect(await retained()).toEqual(before);
+      await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=NULL WHERE id=1`);
+      await expect(recover(db, selection, { apply: true, manifest: preview.manifest })).rejects.toThrow("registered");
+      await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${solverId}::uuid WHERE id=1`);
+      await recover(db, selection, { apply: true, manifest: preview.manifest });
+      expect(await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${cell.id}::uuid`))
+        .toEqual([{ current_result_attempt_id: selected ? null : pointer }]);
+      expect(await db.execute(sql`SELECT state,reasons FROM result_classifications WHERE result_attempt_id=${attempt.id}::uuid`))
+        .toEqual([{ state: "rejected", reasons: [reason] }]);
+      if (!selected) expect(await db.execute(sql`SELECT state FROM result_classifications WHERE result_attempt_id=${pointer}::uuid`))
+        .toEqual([{ state: "accepted" }]);
+      expect(await canonical()).toEqual(beforeCanonical);
+      expect(await retained()).toEqual(before);
+      expect(await recover(db, selection, { apply: true, manifest: preview.manifest })).toMatchObject({ unchanged: true });
+    } finally {
+      await db.update(results).set({ currentResultAttemptId: null, simJobId: source.composed.jobId, engineJobId: null })
+        .where(eq(results.id, cell.id));
+      await db.delete(resultAttempts).where(eq(resultAttempts.simJobId, executionId));
+      await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${executionId}::uuid`);
+      await db.execute(sql`DELETE FROM progressive_worker_submission_intents WHERE sim_job_id=${executionId}::uuid`);
+      await db.execute(sql`DELETE FROM sim_jobs WHERE id=${executionId}::uuid`);
+      await db.execute(sql`DELETE FROM sync_sweep_promises WHERE id=${promiseId}::uuid`);
+      if (settings) await db.execute(sql`UPDATE sync_api_settings SET instance_id=${settings.instance_id},
+        remote_solver_registered_id=${settings.remote_solver_registered_id}::uuid,upstream_base_url=${settings.upstream_base_url} WHERE id=1`);
+      else await db.execute(sql`DELETE FROM sync_api_settings WHERE id=1`);
+      await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+    }
   }, 120_000);
 });

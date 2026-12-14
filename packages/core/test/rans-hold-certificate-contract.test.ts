@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AMBIGUOUS_RANS_FORCE_GENERATION_REASON,
   classifyPolarEvidence,
+  hasAmbiguousRansForceGeneration,
   type PolarEvidencePoint,
 } from "../src/polar-fit";
 
@@ -47,6 +49,14 @@ function steadyRansEvidence(): PolarEvidencePoint {
     stalled: false,
     unsteady: false,
     ransHoldCertificate: holdCertificate(),
+  };
+}
+
+function forceArtifacts(paths: string[], camel = false): Record<string, unknown> {
+  return {
+    [camel ? "evidenceArtifacts" : "evidence_artifacts"]: paths.map(
+      (path) => ({ kind: "force_coefficients", path }),
+    ),
   };
 }
 
@@ -126,5 +136,174 @@ describe("current RANS final-window proof", () => {
     expect(classified.classifications[0].reasons).toEqual(
       expect.arrayContaining(["not-converged", "missing-rans-hold-certificate"]),
     );
+  });
+
+  it("detects newest classic-plus-numbered force files per nested case and dialect", () => {
+    const root = "case-a/nested/evidence/openfoam/postProcessing/forceCoeffs1";
+    const sibling = "case-b/nested/evidence/openfoam/postProcessing/forceCoeffs1";
+    const ambiguous = (paths: string[]) =>
+      hasAmbiguousRansForceGeneration(forceArtifacts(paths));
+    const continuation = `${root}/1753/coefficient.dat`;
+    for (const pair of [
+      ["0/coefficient.dat", "0/forceCoeffs.dat"],
+      ["0/coefficient_1.dat", "0/forceCoeffs_2.dat"],
+      ["0/coefficient.dat", "0.0/coefficient.dat"],
+      ["6e2/forceCoeffs_1.dat", "600/forceCoeffs_2.dat"],
+    ]) {
+      const conflict = pair.map((path) => `${root}/${path}`);
+      expect(ambiguous(conflict)).toBe(true);
+      expect(ambiguous([...conflict, `${sibling}/1753/coefficient.dat`])).toBe(true);
+      expect(ambiguous([...conflict, continuation])).toBe(false);
+      expect(ambiguous([continuation, ...conflict])).toBe(false);
+    }
+    expect(
+      ambiguous([`${root}/0/coefficient.dat`, `${sibling}/0.0/forceCoeffs.dat`]),
+    ).toBe(false);
+    for (const filename of ["coefficient", "forceCoeffs"]) {
+      expect(
+        hasAmbiguousRansForceGeneration(
+          forceArtifacts([
+            `case-a/nested/evidence/openfoam/postProcessing/forceCoeffs1/0/${filename}.dat`,
+            `case-a/nested/evidence/openfoam/postProcessing/forceCoeffs1/0/${filename}_0.dat`,
+          ]),
+        ),
+      ).toBe(true);
+    }
+    expect(
+      hasAmbiguousRansForceGeneration(
+        forceArtifacts([
+          "case-a/nested/postProcessing/forceCoeffs1/0/coefficient.dat",
+          "case-a/nested/postProcessing/forceCoeffs1/0/coefficient_0.dat",
+          "case-a/nested/postProcessing/forceCoeffs1/1753/coefficient.dat",
+        ]),
+      ),
+    ).toBe(false);
+    expect(
+      hasAmbiguousRansForceGeneration(
+        forceArtifacts([
+          "case-a/postProcessing/forceCoeffs1/0/coefficient.dat",
+          "case-b/postProcessing/forceCoeffs1/0/coefficient_0.dat",
+        ]),
+      ),
+    ).toBe(false);
+  });
+
+  it("fails closed on duplicate numeric generations while ignoring malformed paths and metadata", () => {
+    const root = "case-a/postProcessing/forceCoeffs1";
+    expect(
+      hasAmbiguousRansForceGeneration(
+        forceArtifacts([
+          `${root}/0/coefficient_1.dat`,
+          `${root}/0/coefficient_1.dat`,
+          `${root}/0/coefficient_10.dat`,
+          `${root}/0/coefficient.dat/unrelated`,
+        ]),
+      ),
+    ).toBe(false);
+    expect(
+      hasAmbiguousRansForceGeneration(
+        forceArtifacts([
+          `${root}/0/coefficient.dat`,
+          `${root}/0/forceCoeffs.dat`,
+          `${root}/1/coefficient.dat/unrelated`,
+        ]),
+      ),
+    ).toBe(true);
+    expect(
+      hasAmbiguousRansForceGeneration(
+        forceArtifacts([
+          "case-a/postProcessing/forceCoeffs1/0/coefficient_1.dat",
+          "case-a/postProcessing/forceCoeffs1/0/coefficient_01.dat",
+        ]),
+      ),
+    ).toBe(true);
+    expect(
+      hasAmbiguousRansForceGeneration({
+        iterations: 1382,
+        rans_hold_certificate: { end_iteration: 2060 },
+        evidence_artifacts: [
+          {
+            kind: "force_coefficients",
+            path: "case-a/postProcessing/forceCoeffs1/1e999/coefficient.dat",
+          },
+          {
+            kind: "force_coefficients",
+            path: "case-a/postProcessing/forceCoeffs1/1e999/coefficient_0.dat",
+          },
+          {
+            kind: "force_coefficients",
+            path: "case-a/postProcessing/forceCoeffs1/0/coefficient_bad.dat",
+          },
+          {
+            kind: "log",
+            path: "case-a/postProcessing/forceCoeffs1/0/coefficient_0.dat",
+          },
+          {
+            kind: "force_coefficients",
+            path: "/case-a/postProcessing/forceCoeffs1/0/coefficient_0.dat",
+          },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      hasAmbiguousRansForceGeneration(
+        forceArtifacts([
+          "case-a/postProcessing/forceCoeffs1/0/coefficient.dat",
+          "case-a/postProcessing/forceCoeffs1/0/coefficient_0.dat",
+        ], true),
+      ),
+    ).toBe(true);
+  });
+
+  it("makes the path bit reject steady RANS without changing URANS", () => {
+    const rans = classifyPolarEvidence([
+      {
+        ...steadyRansEvidence(),
+        validForPolar: true,
+        evidencePayload: {
+          ...forceArtifacts([
+            "case-a/postProcessing/forceCoeffs1/0/coefficient.dat",
+            "case-a/postProcessing/forceCoeffs1/0/coefficient_0.dat",
+          ]),
+          first_order_fallback: true,
+          iterations: 1382,
+          rans_hold_certificate: { end_iteration: 2060 },
+        },
+      },
+    ]);
+    expect(rans.classifications[0]).toMatchObject({
+      state: "rejected",
+      reasons: [AMBIGUOUS_RANS_FORCE_GENERATION_REASON],
+    });
+    expect(rans.needsUransAoas).toEqual([]);
+    expect(rans.hardRejectedAoas).toEqual([4]);
+
+    const projected = classifyPolarEvidence([
+      { ...steadyRansEvidence(), ambiguousRansForceGeneration: true },
+    ]);
+    expect(projected.classifications[0]).toMatchObject({
+      state: "rejected",
+      reasons: [AMBIGUOUS_RANS_FORCE_GENERATION_REASON],
+    });
+
+    const urans = classifyPolarEvidence([
+      {
+        ...steadyRansEvidence(),
+        regime: "urans",
+        fidelity: "urans_precalc",
+        unsteady: true,
+        stalled: true,
+        hasForceHistory: true,
+        hasVideo: true,
+        evidencePayload: forceArtifacts([
+          "case-a/postProcessing/forceCoeffs1/0/coefficient.dat",
+          "case-a/postProcessing/forceCoeffs1/0/coefficient_0.dat",
+        ]),
+      },
+    ]);
+    expect(urans.classifications[0]).toMatchObject({
+      state: "accepted",
+      reasons: [],
+    });
   });
 });

@@ -118,6 +118,88 @@ function hasAttemptForceHistory(
   return attemptEvidenceHasForceHistorySql(payload, attempt, projection);
 }
 
+/** Project only the force-file ambiguity bit from the immutable attempt
+ * payload. History arrays may be shortened into attempt projections, but the
+ * artifact paths remain in the compact payload; the aggregate read never
+ * returns the artifact list. Keep this SQL shape in parity with the pure core
+ * helper, including both artifact key dialects and both engine filenames. */
+function hasAmbiguousRansForceGenerationSql(payload: SQL): SQL<boolean> {
+  const snakeArtifacts = sql`${payload}->'evidence_artifacts'`;
+  const camelArtifacts = sql`${payload}->'evidenceArtifacts'`;
+  return sql<boolean>`EXISTS (
+    WITH artifact_arrays AS (
+      SELECT ${snakeArtifacts} AS artifacts
+      WHERE jsonb_typeof(${snakeArtifacts}) = 'array'
+      UNION ALL
+      SELECT ${camelArtifacts} AS artifacts
+      WHERE jsonb_typeof(${camelArtifacts}) = 'array'
+    ), force_paths AS (
+      SELECT
+        COALESCE(btrim(matches[1], '/'), '') AS case_key,
+        matches[2] AS start_text,
+        CASE
+          WHEN length(matches[2]) <= 64
+            AND (
+              matches[7] IS NULL
+              OR (
+                length(matches[7]) <= 4
+                AND (
+                  CASE WHEN length(matches[7]) <= 4
+                    THEN matches[7]::integer ELSE 9999 END
+              ) BETWEEN -230 AND 230
+              )
+            )
+          THEN matches[2]::double precision
+        END AS start_value,
+        matches[9] AS dialect,
+        matches[11] AS generation_text,
+        CASE WHEN matches[11] IS NULL THEN NULL
+          ELSE COALESCE(NULLIF(ltrim(matches[11], '0'), ''), '0')
+        END AS generation_key,
+        matches[11] IS NOT NULL AS numbered
+      FROM artifact_arrays
+      CROSS JOIN LATERAL jsonb_array_elements(artifact_arrays.artifacts) artifact
+      CROSS JOIN LATERAL regexp_match(
+        CASE
+          WHEN length(COALESCE(artifact->>'path', '')) <= 4096
+            AND COALESCE(artifact->>'path', '') NOT LIKE '/%'
+            AND COALESCE(artifact->>'path', '') NOT LIKE '%//%'
+          THEN artifact->>'path'
+        END,
+        '^(.*[/])?postProcessing/forceCoeffs1/((([0-9]+)([.][0-9]*)?|[.][0-9]+)([eE]([+-]?[0-9]+))?)/((coefficient|forceCoeffs)(_([0-9]+))?[.]dat)$'
+      ) matches
+      WHERE jsonb_typeof(artifact) = 'object'
+        AND (artifact->>'kind' = 'force_coefficients'
+          OR artifact->>'role' = 'force_coefficients')
+        AND length(matches[8]) <= 128
+    ), finite_force_paths AS (
+      SELECT *
+      FROM force_paths
+      WHERE start_value IS NOT NULL
+        AND start_value >= 0
+        AND start_value < 'Infinity'::double precision
+    ), latest AS (
+      SELECT case_key, max(start_value) AS start_value
+      FROM finite_force_paths
+      GROUP BY case_key
+      HAVING count(*) > 1
+    )
+    SELECT 1
+    FROM finite_force_paths candidate
+    JOIN latest
+      ON latest.case_key = candidate.case_key
+     AND latest.start_value = candidate.start_value
+    GROUP BY candidate.case_key
+    HAVING min(candidate.start_text) <> max(candidate.start_text)
+       OR min(candidate.dialect) <> max(candidate.dialect)
+       OR bool_or(candidate.numbered) <> bool_and(candidate.numbered)
+       -- Repeated artifacts are harmless. Different spellings of the same
+       -- numbered generation collapse to fewer distinct numeric keys.
+       OR count(DISTINCT candidate.generation_text) > count(DISTINCT candidate.generation_key)
+    LIMIT 1
+  )`;
+}
+
 function toEvidence(row: {
   id?: string | null;
   attemptId?: string | null;
@@ -140,6 +222,7 @@ function toEvidence(row: {
   firstOrderFallback: boolean | null;
   validForPolar?: boolean | null;
   sourceGeometryCompatible?: boolean;
+  ambiguousRansForceGeneration?: boolean | null;
   meshRecoveryVersion?: unknown;
   hasForceHistory?: boolean | null;
   hasVideo?: boolean | null;
@@ -197,6 +280,7 @@ function toEvidence(row: {
     firstOrderFallback: row.firstOrderFallback,
     validForPolar: row.validForPolar,
     sourceGeometryCompatible: row.sourceGeometryCompatible,
+    ambiguousRansForceGeneration: row.ambiguousRansForceGeneration ?? false,
     hasForceHistory: row.hasForceHistory ?? false,
     hasVideo: row.hasVideo ?? false,
     // Raw jsonb passthrough: null/undefined = legacy pre-contract evidence →
@@ -294,6 +378,10 @@ async function loadResultEvidence(
     sql.raw('"current_attempt"'),
     sql`current_attempt_projection.projection`,
   );
+  const currentAttemptAmbiguousForcePayload =
+    hasAmbiguousRansForceGenerationSql(
+      sql.raw('"result_attempts"."evidence_payload"'),
+    );
   // A selected archive interpretation is usable only when all ownership
   // links agree *and* its archive is still the current generation for this
   // exact attempt.  If any link changes (including archive supersession), the
@@ -386,6 +474,14 @@ async function loadResultEvidence(
       validForPolar: sql<
         boolean | null
       >`CASE WHEN ${results.currentResultAttemptId} IS NOT NULL THEN ${resultAttempts.validForPolar} ELSE NULL END`,
+      ambiguousRansForceGeneration: sql<boolean>`CASE
+        WHEN ${results.currentResultAttemptId} IS NOT NULL
+          AND ${resultAttempts.regime} = 'rans'
+          AND COALESCE(${resultAttempts.evidencePayload}->>'fidelity', 'rans')
+            NOT IN ('urans_precalc', 'urans_full')
+        THEN ${currentAttemptAmbiguousForcePayload}
+        ELSE FALSE
+      END`,
       simJobId: sql<
         string | null
       >`CASE WHEN ${results.currentResultAttemptId} IS NOT NULL THEN ${resultAttempts.simJobId} ELSE NULL END`,
@@ -582,6 +678,9 @@ async function loadAttemptEvidence(
     sql.raw('"result_attempts"'),
     sql`attempt_history_projection.projection`,
   );
+  const ambiguousAttemptForcePayload = hasAmbiguousRansForceGenerationSql(
+    sql.raw('"result_attempts"."evidence_payload"'),
+  );
   const query = db
     .select({
       id: resultAttempts.resultId,
@@ -606,6 +705,13 @@ async function loadAttemptEvidence(
       iterations: resultAttempts.iterations,
       firstOrderFallback: resultAttempts.firstOrderFallback,
       validForPolar: resultAttempts.validForPolar,
+      ambiguousRansForceGeneration: sql<boolean>`CASE
+        WHEN ${resultAttempts.regime} = 'rans'
+          AND COALESCE(${resultAttempts.evidencePayload}->>'fidelity', 'rans')
+            NOT IN ('urans_precalc', 'urans_full')
+        THEN ${ambiguousAttemptForcePayload}
+        ELSE FALSE
+      END`,
       simJobId: resultAttempts.simJobId,
       engineJobId: resultAttempts.engineJobId,
       updatedAt: sql<Date>`COALESCE(${resultAttempts.solvedAt}, ${resultAttempts.createdAt})`,

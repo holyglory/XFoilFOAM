@@ -202,6 +202,66 @@ describe("current RANS interpretation reducer", () => {
     });
   });
 
+  it.each(["present", "missing", "omitted"] as const)(
+    "rejects conflicting final RANS force generations with a %s hold certificate",
+    (certificateState) => {
+      const current = point();
+      current.first_order_fallback = true;
+      current.evidence_artifacts = ["coefficient.dat", "coefficient_0.dat"].map(
+        (name) => ({
+          kind: "force_coefficients",
+          path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}`,
+          mime_type: "text/plain",
+          sha256: "a".repeat(64),
+          byte_size: 100,
+        }),
+      );
+      if (certificateState === "missing") current.rans_hold_certificate = null;
+      if (certificateState === "omitted") delete current.rans_hold_certificate;
+      const original = structuredClone(current);
+
+      const { draft, certificate } = draftResultInterpretationForPoint(current, "rans");
+
+      expect(certificate).toBeNull();
+      expect(draft).toMatchObject({
+        state: "terminal_failure",
+        terminalReason: "ambiguous-rans-force-generation",
+        continuationReason: null,
+        cl: null,
+        cd: null,
+        cm: null,
+        uncertaintyBasis: "not_available",
+      });
+      expect(canSelectImmediateEngineInterpretation({ ...draft, source: "engine_reported" })).toBe(false);
+      expect(current).toEqual(original);
+    },
+  );
+
+  it("keeps a legitimate RANS continuation with conflicts only in an earlier directory eligible", () => {
+    const current = point();
+    current.first_order_fallback = true;
+    current.evidence_artifacts = [
+      "0/coefficient.dat", "0/coefficient_0.dat", "800/coefficient.dat",
+    ].map((path) => ({
+      kind: "force_coefficients",
+      path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/${path}`,
+      mime_type: "text/plain",
+      sha256: "a".repeat(64),
+      byte_size: 100,
+    }));
+
+    expect(draftResultInterpretationForPoint(current, "rans").draft).toMatchObject({
+      state: "accepted", regime: "rans_hold", cl: 0.62, cd: 0.021, cm: -0.071,
+    });
+
+    const transient = certifiedFastUransPoint();
+    transient.first_order_fallback = true;
+    transient.evidence_artifacts = current.evidence_artifacts.slice(0, 2);
+    expect(draftResultInterpretationForPoint(transient, "urans_precalc").draft).toMatchObject({
+      state: "accepted", regime: "periodic",
+    });
+  });
+
   it("turns an explicit current lack of proof into a durable continuation", () => {
     const current = point();
     current.rans_hold_certificate = null;

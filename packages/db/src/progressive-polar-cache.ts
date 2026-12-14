@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { hasAmbiguousRansForceGeneration } from "@aerodb/core";
 import { sql } from "drizzle-orm";
 import type {
   ProgressiveCoefficientVector,
@@ -75,6 +76,23 @@ class ProgressiveFitSourceError extends Error {}
 
 /** The claimed unit has already been returned to its normal bounded retry path. */
 export class ProgressiveFitPreparationError extends Error {}
+
+export const PROGRESSIVE_FIT_HISTORY_SAMPLE_LIMIT = 32768;
+export const PROGRESSIVE_FIT_MIN_RETAINED_HISTORY_SAMPLES = 4;
+export const PROGRESSIVE_FIT_HISTORY_OVERFLOW_ERROR =
+  "Joint fit requires a larger bounded history reduction batch";
+
+export type ProgressiveFitWireHistory = ProgressivePolarHistory & {
+  sample_offset?: number;
+};
+
+export interface ProgressiveFitHistoryDerivation {
+  history: ProgressiveFitWireHistory;
+  fullCoordinate: number[];
+  fullCoefficients: ProgressiveCoefficientVector[];
+  sampleCount: number;
+  sampleOffset: number | null;
+}
 
 type FitOriginal = Pick<PreparedAttemptSource, "pin" | "payload">;
 type FitRead =
@@ -284,42 +302,13 @@ async function sourceForPrediction(
 }
 
 type StoredHistory = Omit<
-  ProgressivePolarHistory,
+  ProgressiveFitWireHistory,
   "coordinate" | "coefficients"
 > & { sample_count: number };
 type FitManifest = Omit<ProgressivePolarFitRequest, "histories"> & {
   kind: string;
   histories: StoredHistory[];
 };
-
-function historySamples(
-  payload: Record<string, unknown>,
-  history: Pick<ProgressivePolarHistory, "coordinate_kind" | "artifact_sha256">,
-) {
-  const physical = history.coordinate_kind === "physical_time";
-  const raw = payload[physical ? "force_history" : "steady_history"] as Record<
-    string,
-    unknown
-  > | null;
-  const coordinate = raw?.[physical ? "t" : "iterations"];
-  const { cl, cd, cm } = raw ?? {};
-  if (
-    !Array.isArray(coordinate) ||
-    !Array.isArray(cl) ||
-    !Array.isArray(cd) ||
-    !Array.isArray(cm) ||
-    [cl, cd, cm].some((channel) => channel.length !== coordinate.length)
-  )
-    throw new Error("Polar history has no exact stored coefficient samples");
-  if (history.artifact_sha256 !== analysisContentHash(raw))
-    throw new Error("Polar history samples differ from their immutable source");
-  return {
-    coordinate: coordinate as number[],
-    coefficients: coordinate.map(
-      (_, i): ProgressiveCoefficientVector => [cl[i], cd[i], cm[i]],
-    ),
-  };
-}
 
 /** Rebuild the immutable model's request using its own membership, policy and verdicts.
  * Later reviews or a newer selected attempt belong to a new fit. This lookup has no write lease. */
@@ -371,15 +360,19 @@ export async function readHistoricalProgressiveFit(
   );
   const request: ProgressivePolarFitRequest = {
     ...manifest,
-    histories: histories.map(({ sample_count, ...history }) => {
-      const samples = historySamples(
-        bodies.get(history.observation.attempt_id)!,
-        history,
-      );
-      if (samples.coordinate.length !== sample_count)
-        throw new Error("Stored progressive fit history length changed");
-      return { ...history, ...samples };
-    }),
+    histories: (() => {
+      const inputs = histories.map(({ sample_count, ...history }) => ({
+        history: history as ProgressiveFitWireHistory,
+        payload: bodies.get(history.observation.attempt_id)!,
+        sampleCount: sample_count,
+      }));
+      const derivations = deriveProgressiveFitHistories(inputs);
+      return derivations.map((derivation, index) => {
+        if (derivation.sampleCount !== inputs[index].sampleCount)
+          throw new Error("Stored progressive fit history length changed");
+        return derivation.history;
+      });
+    })(),
   };
   const response = model.response as ProgressivePolarFitResponse;
   const sourceSignature = String(model.source_signature);
@@ -445,10 +438,22 @@ export async function claimProgressivePolarFit(
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
     const [work] = await connection.execute(sql`
+      SELECT work.prediction_id, work.source_version, work.attempts FROM progressive_polar_fit_work work
+      JOIN neuralfoil_predictions prediction ON prediction.id = work.prediction_id
+      WHERE prediction.epoch_id = ${epoch.id}
+        AND (NOT ${input.requireSweeperEnabled ?? false} OR (
+          EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)
+          AND NOT EXISTS (SELECT 1 FROM sync_api_settings WHERE remote_solver_enabled)))
+        AND ${input.predictionId ? sql`prediction.id = ${input.predictionId}` : sql`true`}
+        AND EXISTS (SELECT 1 FROM progressive_generation_targets scope JOIN progressive_generations generation ON generation.id = scope.generation_id
+          WHERE scope.target_id = prediction.target_id AND generation.epoch_id = prediction.epoch_id)
+        AND (work.state = 'pending'
+          OR (work.state = 'leased' AND work.lease_until <= clock_timestamp())
+          OR (work.state = 'ready' AND work.model_id IS NULL))
       ${
         input.requireCfdEvidence || input.currentCampaignEvidenceOnly
-          ? sql`WITH evidence_targets AS MATERIALIZED (
-        SELECT DISTINCT source_work.target_id FROM progressive_cfd_evidence receipt
+          ? sql`AND ((
+        SELECT 1 FROM progressive_cfd_evidence receipt
         JOIN progressive_cfd_attempts attempt ON attempt.token=receipt.attempt_token
         JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
         JOIN progressive_work source_work ON source_work.id=unit.work_id
@@ -462,12 +467,14 @@ export async function claimProgressivePolarFit(
           AND campaign.status IN ('active','attention','paused','completed')`
             : sql``
         }
-        WHERE generation.epoch_id=${epoch.id}
+        WHERE source_work.target_id=prediction.target_id
+          AND generation.epoch_id=${epoch.id}
           AND generation.benchmark_only = false
           AND (source_work.stage=2 AND source_scope.recipes->'fast'->>'publication' = ${PROGRESSIVE_BENCHMARK_PUBLICATION}) IS NOT TRUE
           ${input.currentCampaignEvidenceOnly ? sql`AND generation.status<>'cancelled'` : sql``}
-        UNION
-        SELECT DISTINCT successor_work.target_id
+        LIMIT 1
+      ) = 1 OR prediction.target_id IN (
+        SELECT successor_work.target_id
         FROM progressive_cfd_evidence_reuses reuse
         JOIN progressive_cfd_attempts source_attempt ON source_attempt.token=reuse.source_attempt_token
         JOIN progressive_cfd_units source_unit ON source_unit.id=source_attempt.unit_id
@@ -492,28 +499,9 @@ export async function claimProgressivePolarFit(
             AND successor_campaign.status IN ('active','attention','paused','completed')`
               : sql``
           }
-      )`
+      ))`
           : sql``
       }
-      SELECT work.prediction_id, work.source_version, work.attempts FROM progressive_polar_fit_work work
-      JOIN neuralfoil_predictions prediction ON prediction.id = work.prediction_id
-      ${input.requireCfdEvidence || input.currentCampaignEvidenceOnly ? sql`JOIN evidence_targets ON evidence_targets.target_id=prediction.target_id` : sql``}
-      WHERE prediction.epoch_id = ${epoch.id}
-        ${input.requireCfdEvidence || input.currentCampaignEvidenceOnly ? sql`AND EXISTS (
-          -- Avoid building all evidence scopes for an empty queue. A leased
-          -- row passes this coarse check; the actual claim checks its expiry.
-          SELECT 1 FROM progressive_polar_fit_work queued
-          WHERE queued.state IN ('pending','leased') OR (queued.state='ready' AND queued.model_id IS NULL)
-        )` : sql``}
-        AND (NOT ${input.requireSweeperEnabled ?? false} OR (
-          EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)
-          AND NOT EXISTS (SELECT 1 FROM sync_api_settings WHERE remote_solver_enabled)))
-        AND ${input.predictionId ? sql`prediction.id = ${input.predictionId}` : sql`true`}
-        AND EXISTS (SELECT 1 FROM progressive_generation_targets scope JOIN progressive_generations generation ON generation.id = scope.generation_id
-          WHERE scope.target_id = prediction.target_id AND generation.epoch_id = prediction.epoch_id)
-        AND (work.state = 'pending'
-          OR (work.state = 'leased' AND work.lease_until <= clock_timestamp())
-          OR (work.state = 'ready' AND work.model_id IS NULL))
       ORDER BY work.updated_at, work.prediction_id LIMIT 1 FOR UPDATE OF work SKIP LOCKED
     `);
     if (!work) return null;
@@ -561,6 +549,145 @@ function sameJson(left: unknown, right: unknown): boolean {
   return canonicalAnalysisJson(left) === canonicalAnalysisJson(right);
 }
 
+function objectRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function exactFullHistorySamples(
+  payload: Record<string, unknown>,
+  history: ProgressiveFitWireHistory,
+) {
+  const physical = history.coordinate_kind === "physical_time";
+  if (history.coordinate_kind !== "physical_time" && history.coordinate_kind !== "iteration")
+    throw new Error("Polar history has an unknown coordinate kind");
+  const raw = objectRecord(payload[physical ? "force_history" : "steady_history"]);
+  const coordinateValue = raw?.[physical ? "t" : "iterations"];
+  const channels = raw ? [raw.cl, raw.cd, raw.cm] : [];
+  if (
+    !raw ||
+    !Array.isArray(coordinateValue) ||
+    channels.length !== 3 ||
+    !channels.every(Array.isArray) ||
+    (channels as unknown[][]).some(
+      (channel) => channel.length !== coordinateValue.length,
+    ) ||
+    coordinateValue.length < PROGRESSIVE_FIT_MIN_RETAINED_HISTORY_SAMPLES
+  )
+    throw new Error("Polar history has no exact stored coefficient samples");
+  const rawChannels = channels as unknown[][];
+  const coordinate = coordinateValue.map((value) =>
+    typeof value === "number" ? value : Number.NaN,
+  );
+  if (
+    !coordinate.every(Number.isFinite) ||
+    coordinate.some((value, index) => index > 0 && value <= coordinate[index - 1])
+  )
+    throw new Error("Polar history coordinates are not ordered exact samples");
+  const coefficients = coordinate.map((_, index) => {
+    const row = rawChannels.map((channel) =>
+      typeof channel[index] === "number" ? channel[index] : Number.NaN,
+    );
+    if (!row.every(Number.isFinite))
+      throw new Error("Polar history coefficients are not exact finite samples");
+    return row as ProgressiveCoefficientVector;
+  });
+  if (history.artifact_sha256 !== analysisContentHash(raw))
+    throw new Error("Polar history samples differ from their immutable source");
+
+  let windowStart: number | null = null;
+  if (!physical) {
+    const window = objectRecord(raw.window);
+    const start = window?.start_iter;
+    const end = window?.end_iter;
+    if (
+      typeof start !== "number" ||
+      !Number.isFinite(start) ||
+      typeof end !== "number" ||
+      !Number.isFinite(end) ||
+      end < start ||
+      start < coordinate[0] ||
+      end > coordinate.at(-1)! ||
+      history.informative_start !== start
+    )
+      throw new Error("Steady history window differs from its immutable payload");
+    windowStart = start;
+  }
+  return { coordinate, coefficients, windowStart };
+}
+
+/** Derive the only bounded wire representation permitted for a joint fit.
+ * Full source arrays are always hashed and validated before a steady suffix
+ * may be selected. URANS histories remain complete; steady histories retain
+ * the last sample at or before the immutable start and at least four samples. */
+export function deriveProgressiveFitHistories(
+  inputs: ReadonlyArray<{
+    history: ProgressiveFitWireHistory;
+    payload: Record<string, unknown>;
+  }>,
+): ProgressiveFitHistoryDerivation[] {
+  const full = inputs.map(({ history, payload }) => ({
+    history,
+    payload,
+    samples: exactFullHistorySamples(payload, history),
+  }));
+  const fullCount = full.reduce(
+    (total, item) => total + item.samples.coordinate.length,
+    0,
+  );
+  const overBudget = fullCount > PROGRESSIVE_FIT_HISTORY_SAMPLE_LIMIT;
+  const derivations = full.map(({ history, samples }) => {
+    const requestedOffset = history.sample_offset;
+    if (
+      requestedOffset !== undefined &&
+      (!Number.isInteger(requestedOffset) || requestedOffset < 0)
+    )
+      throw new Error("Invalid progressive fit history sample offset");
+
+    let offset = 0;
+    if (overBudget && history.coordinate_kind === "iteration") {
+      let lastAtOrBeforeStart = 0;
+      while (
+        lastAtOrBeforeStart + 1 < samples.coordinate.length &&
+        samples.coordinate[lastAtOrBeforeStart + 1] <= samples.windowStart!
+      )
+        lastAtOrBeforeStart++;
+      offset = Math.min(
+        lastAtOrBeforeStart,
+        samples.coordinate.length - PROGRESSIVE_FIT_MIN_RETAINED_HISTORY_SAMPLES,
+      );
+    }
+    if (requestedOffset !== undefined && requestedOffset !== (offset || undefined))
+      throw new Error("Progressive fit history sample offset is not canonical");
+    if (!overBudget && requestedOffset !== undefined)
+      throw new Error("Progressive fit history sample offset is not permitted under budget");
+    if (overBudget && history.coordinate_kind === "physical_time" && requestedOffset !== undefined)
+      throw new Error("Progressive fit history sample offset applies only to steady history");
+
+    const { coordinate: _coordinate, coefficients: _coefficients, sample_offset: _sampleOffset, ...metadata } = history;
+    const wire: ProgressiveFitWireHistory = {
+      ...metadata,
+      coordinate: samples.coordinate.slice(offset),
+      coefficients: samples.coefficients.slice(offset),
+      ...(offset ? { sample_offset: offset } : {}),
+    };
+    return {
+      history: wire,
+      fullCoordinate: samples.coordinate,
+      fullCoefficients: samples.coefficients,
+      sampleCount: samples.coordinate.length,
+      sampleOffset: offset || null,
+    };
+  });
+  if (
+    derivations.reduce((total, item) => total + item.history.coordinate.length, 0) >
+    PROGRESSIVE_FIT_HISTORY_SAMPLE_LIMIT
+  )
+    throw new Error(PROGRESSIVE_FIT_HISTORY_OVERFLOW_ERROR);
+  return derivations;
+}
+
 function exactObservation(
   source: ProgressiveFitSource,
   observation: ProgressivePolarObservation,
@@ -580,6 +707,15 @@ function exactObservation(
   )
     throw new Error(
       "Polar observation differs from its exact physical evidence source",
+    );
+  if (
+    observation.eligible &&
+    row.payload.unsteady !== true &&
+    !["urans_precalc", "urans_full"].includes(String(row.payload.fidelity)) &&
+    hasAmbiguousRansForceGeneration(row.payload)
+  )
+    throw new Error(
+      "Polar observation overstates its evidence eligibility: ambiguous-rans-force-generation",
     );
   if (
     observation.eligible &&
@@ -657,6 +793,10 @@ function validateFitInput(
         "Polar point values differ from their immutable evidence",
       );
   }
+  const historyInputs: Array<{
+    history: ProgressiveFitWireHistory;
+    payload: Record<string, unknown>;
+  }> = [];
   for (const history of request.histories) {
     const evidence = exactObservation(source, history.observation);
     if (
@@ -667,15 +807,17 @@ function validateFitInput(
       throw new Error(
         "History correlation time has no matching stored interpretation evidence",
       );
-    const { coordinate, coefficients } = historySamples(evidence.payload, history);
-    if (
-      !sameJson(history.coordinate, coordinate) ||
-      !sameJson(history.coefficients, coefficients)
-    )
-      throw new Error(
-        "Polar history samples differ from their immutable source",
-      );
+    historyInputs.push({
+      history: history as ProgressiveFitWireHistory,
+      payload: evidence.payload,
+    });
   }
+  const derivations = deriveProgressiveFitHistories(historyInputs);
+  request.histories.forEach((history, index) => {
+    if (!sameJson(history, derivations[index].history))
+      throw new Error("Polar history samples differ from their immutable source");
+  });
+  return derivations;
 }
 
 function validateFitOutput(
@@ -899,15 +1041,26 @@ export async function storeProgressivePolarFit(
     });
     if (current.signature !== lease.source.signature)
       throw new Error("Fitted polar evidence changed during calculation");
-    validateFitInput(current, request);
+    const validatedHistories = validateFitInput(current, request);
     const manifest = {
       kind: "progressive-fit-replay-manifest-v1",
       ...request,
-      histories: request.histories.map(
-        ({ coordinate, coefficients, ...history }) => ({
-          ...history,
-          sample_count: coordinate.length,
-        }),
+      histories: validatedHistories.map(
+        ({ history, sampleCount }) => {
+          const {
+            coordinate: _coordinate,
+            coefficients: _coefficients,
+            sample_offset: sampleOffset,
+            ...metadata
+          } = history;
+          return {
+            ...metadata,
+            sample_count: sampleCount,
+            ...(sampleOffset === undefined
+              ? {}
+              : { sample_offset: sampleOffset }),
+          };
+        },
       ),
     };
     await connection.execute(sql`
