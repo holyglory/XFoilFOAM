@@ -236,7 +236,8 @@ CONTINUATION_CASES = [
 PRIVATE_REPLAY = "test_full_observation_retained_real_prefix"
 S3025_REPLAY = "test_full_observation_retained_s3025_archives"
 STEADY_REPLAY_CASES = [
-    ("test_archive_real_producer_shape_requires_explicit_full_revalidation", 1, "steady-replay-opt-in"),
+    ("test_archive_real_producer_shape_requires_explicit_full_revalidation", 2, "steady-replay-opt-in"),
+    ("test_archive_coefficient_sources_keep_bytes_and_release_leases", 6, "steady-replay-member-locks"),
     ("test_archive_true_urans_marker_preserves_the_independent_path", 2, "steady-replay-existing-urans"),
     ("test_archive_steady_equivalent_refuses_incompatible_declarations", 55, "steady-replay-declaration"),
     ("test_archive_steady_equivalent_requires_the_exact_owner_context", 6, "steady-replay-ownership"),
@@ -269,9 +270,19 @@ PARALLEL_ADMISSION_CASES = [
 
 def pytest_report(groups) -> ET.Element:
     suite = ET.Element("testsuite", name="pytest-format recovery fixture")
+    # These use actual pytest IDs so a repeated case or an unrelated member
+    # count cannot stand in for an untested archive layout or failure path.
+    archive_variants = {
+        "test_archive_real_producer_shape_requires_explicit_full_revalidation": ["False", "True"],
+        "test_archive_coefficient_sources_keep_bytes_and_release_leases": [
+            f"{fails}-{size}" for fails in (False, True) for size in (1, 2, 12)
+        ],
+    }
     for module, name, count in groups:
         for index in range(count):
             suffix = f"[case-{index}]" if count > 1 else ""
+            if name in archive_variants:
+                suffix = f"[{archive_variants[name][index]}]"
             ET.SubElement(suite, "testcase", classname=f"tests.{module}", name=name + suffix)
     return suite
 

@@ -164,7 +164,8 @@ REQUIRED = {
         ("media-storage-path", r"^test/media-object-store\.test\.ts result media object storage > never resolves a local reclaim key outside managed media roots$", 1),
     ],
     "engine": [
-        ("steady-replay-opt-in", r"\btests\.test_archive_reduction test_archive_real_producer_shape_requires_explicit_full_revalidation$", 1),
+        ("steady-replay-opt-in", r"\btests\.test_archive_reduction test_archive_real_producer_shape_requires_explicit_full_revalidation\[(?:False|True)\]$", 2),
+        ("steady-replay-member-locks", r"\btests\.test_archive_reduction test_archive_coefficient_sources_keep_bytes_and_release_leases\[(?:False|True)-(?:1|2|12)\]$", 6),
         ("steady-replay-existing-urans", r"\btests\.test_archive_reduction test_archive_true_urans_marker_preserves_the_independent_path\[.*\]$", 2),
         ("steady-replay-declaration", r"\btests\.test_archive_reduction test_archive_steady_equivalent_refuses_incompatible_declarations\[.*\]$", 55),
         ("steady-replay-ownership", r"\btests\.test_archive_reduction test_archive_steady_equivalent_requires_the_exact_owner_context\[.*\]$", 6),
