@@ -104,6 +104,7 @@ async function withFixture(
     includeHistory = false,
     periodicHistory = false,
     periodicCycles = 6,
+    anchorPeriodicCycles = periodicCycles,
     tinyHistory = false,
     steadySamples = 1100,
     singleUncertifiedPeriod = false,
@@ -116,6 +117,7 @@ async function withFixture(
     includeHistory?: boolean;
     periodicHistory?: boolean;
     periodicCycles?: number;
+    anchorPeriodicCycles?: number;
     tinyHistory?: boolean;
     steadySamples?: number;
     singleUncertifiedPeriod?: boolean;
@@ -332,7 +334,11 @@ async function withFixture(
               first_order_fallback: false,
               ...(periodicHistory
                 ? {
-                    ...periodicPoint(alpha, singleUncertifiedPeriod ? 1 : periodicCycles, !singleUncertifiedPeriod),
+                    ...periodicPoint(
+                      alpha,
+                      singleUncertifiedPeriod ? 1 : alpha < 7 ? anchorPeriodicCycles : periodicCycles,
+                      !singleUncertifiedPeriod,
+                    ),
                     case_slug: `fixture-${alpha}`,
                     converged: !((failedPoints || unconvergedMeasured) && alpha >= 7),
                   }
@@ -1753,6 +1759,18 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
             // The owner race archives the large attempt through the real
             // original-copy helper. Keep its signed report inline: private
             // archive rows cannot establish the public reader's member custody.
+            // Only the selected attempt needs 60 cycles to exceed the transfer
+            // limit. Keep six certified cycles on each delivered anchor so the
+            // owner races need not repeatedly parse eight oversized histories.
+            const report = JSON.parse(full) as ProgressiveRemoteReport;
+            expect(report.result!.polars[0]!.points.map((point) => [
+              point.aoa_deg,
+              point.force_history!.t.length,
+              point.frame_track!.frames.length,
+            ])).toEqual([
+              ...[0, 1, 2, 3, 4, 5, 6].map(alpha => [alpha, 6 * 80, 6 * 24]),
+              [10, 60 * 80, 60 * 24],
+            ]);
             expect(Buffer.byteLength(source)).toBeGreaterThan(262144);
             expect(JSON.parse(source).force_history.t).toHaveLength(60 * 80);
             expect(JSON.parse(source).frame_track.frames).toHaveLength(60 * 24);
@@ -1848,6 +1866,7 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           pendingCount: kind === "contended" ? 2 : 1,
           periodicHistory: periodic,
           periodicCycles: kind === "owner lease" ? 60 : 6,
+          anchorPeriodicCycles: kind === "owner lease" ? 6 : undefined,
           tinyHistory: tiny,
           steadySamples: kind === "canonical result" ? 36 : 1100,
           singleUncertifiedPeriod: kind === "canonical frames",
