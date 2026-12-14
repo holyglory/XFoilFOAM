@@ -955,7 +955,7 @@ def test_full_true_flat_signal_waits_for_same_physical_horizon(
             start_time=start,
             end_time=end,
             run_time=end - start,
-            wall_seconds=0.0,
+            wall_seconds=(end - start) * 100.0,
         )
 
     first_end = 10.0 * guess_period
@@ -1019,6 +1019,379 @@ def test_full_true_flat_signal_waits_for_same_physical_horizon(
     )
     assert all(call["coeff_start_time"] == pytest.approx(0.0) for call in calls)
     assert all(not call["refined"] for call in calls)
+
+
+def _full_observation_case(
+    tmp_path, monkeypatch, *, origin=600.0, speed=30.0, chord=0.1,
+    wall_seconds=5500.0, timeout=43200.0, span=None, rate_origin=None,
+):
+    """Exercise the existing continuation boundary with costed solver doubles.
+
+    Defaults are synthetic cost/trace inputs. Private retained records are
+    supplied separately by the governed caller, never copied into this suite.
+    """
+    from dataclasses import replace
+
+    span = 20.0 * chord / speed if span is None else span
+    end = origin + span
+    period = 0.65 * span
+    tcase = tmp_path / "transient"
+    (tcase / f"{origin:.15g}").mkdir(parents=True)
+    (tcase / f"{end:.15g}").mkdir(exist_ok=True)
+    history = _flat_history(0.25, 0.04, t0=origin + 0.4 * span, t1=end)
+    history.cl = [0.3 - 0.1 * i / (len(history.t) - 1) for i in range(len(history.t))]
+    history.cl_mean = sum(history.cl) / len(history.cl)
+    history.cl_rms = math.sqrt(sum((x - history.cl_mean) ** 2 for x in history.cl) / len(history.cl))
+    history.period_s = period
+    solver = SolverParams(
+        force_transient=True, urans_fidelity="full", urans_min_periods=7,
+        transient_cycles=10, transient_discard_fraction=0.4,
+    )
+    first = TransientResult(
+        avg=SimpleNamespace(cl=history.cl_mean, cd=history.cd_mean, cm=0.0),
+        case_dir=tcase, force_history=history,
+        quality=pipeline.UransQuality(
+            ok=False, can_refine=True, reason="retained cycles 0.92 < 7.00",
+            measured_period_s=period, retained_cycles=0.6 * span / period,
+        ),
+        start_time=origin, end_time=end, run_time=span,
+        wall_seconds=wall_seconds,
+    )
+    case = SimpleNamespace(
+        tcase=tcase, first=first, solver=solver,
+        spec=CaseSpec(speed=speed, chord=chord, aoa_deg=-5.0),
+        origin=origin, rate_origin=rate_origin, timeout=timeout,
+        calls=[], fraction=1.0, quiet=False, failure=None,
+    )
+
+    def fake_attempt(case_dir, *args, run_time, **kwargs):
+        case.calls.append(dict(run_time=run_time, args=args, **kwargs))
+        if case.failure == "timeout":
+            raise pipeline.TransientTimeoutError("observation timed out", restartable=True)
+        if case.failure == "crash":
+            return None
+        start = pipeline._latest_time(case_dir)
+        end = start + run_time * case.fraction
+        (case_dir / f"{end:.15g}").mkdir(exist_ok=True)
+        quality = case.first.quality
+        history = case.first.force_history
+        if case.quiet:
+            # The actual grader still owns acceptance. A short quiet suffix
+            # cannot inherit the whole trajectory's physical observation.
+            history = _flat_history(0.0006, 0.012, t0=case.origin, t1=end, n=2001)
+            quality = evaluate_urans_quality(
+                case_dir, history, speed, chord, min_cycles=7,
+                min_no_shedding_observation_s=pipeline._no_shedding_min_observation_s(speed, chord),
+                no_shedding_history=history, no_shedding_history_authoritative=True,
+            )
+        rate_span = case.first.end_time - (
+            case.rate_origin if case.rate_origin is not None else case.origin
+        )
+        return replace(
+            case.first, quality=quality, force_history=history,
+            start_time=start, end_time=end, run_time=end - start,
+            wall_seconds=case.first.wall_seconds * (end - start) / max(rate_span, 1e-12),
+        )
+
+    def run(**kwargs):
+        return pipeline._extend_transient_until_periods(
+            case.tcase, replace(case.first), case.origin, None, None, {},
+            case.spec, None, None, case.solver, None, 1, case.timeout,
+            chord / (pipeline.TRANSIENT_INITIAL_STROUHAL * speed * 5000.0),
+            rate_origin=case.rate_origin, **kwargs,
+        )
+
+    monkeypatch.setattr(pipeline, "_run_transient_attempt", fake_attempt)
+    case.run = run
+    return case
+
+
+@pytest.mark.parametrize("origin", [0.0, 422.0, 600.0])
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh-cost", "resumed-cost"])
+@pytest.mark.parametrize("quiet", [False, True], ids=["rejected-drift", "accepted-quiet"])
+def test_full_tentative_period_observes_steady_horizon_with_measured_cost(
+    tmp_path, monkeypatch, origin, quiet, resumed,
+):
+    case = _full_observation_case(tmp_path, monkeypatch, origin=origin)
+    if resumed:
+        case.rate_origin = origin + 0.01
+    case.quiet = quiet
+    if quiet:
+        # Preserve a truly quiet prefix; the continuation must not rewrite a
+        # drifting prefix into a quiet raw observation.
+        original = case.first.force_history
+        case.first.force_history = _flat_history(
+            0.0006, 0.012, t0=original.t[0], t1=original.t[-1],
+        )
+        case.first.force_history.period_s = original.period_s
+        case.first.avg = SimpleNamespace(cl=0.0006, cd=0.012, cm=0.0)
+    original_solver = case.solver.model_dump(mode="json")
+    estimate = pipeline._continuation_period_estimate(case.tcase, case.first, case.spec, case.solver)
+    assert estimate is None or estimate.ambiguous
+    with monkeypatch.context() as baseline:
+        baseline.setattr(pipeline, "_full_observation_chunk", lambda *a, **k: None)
+        refused = case.run()
+    assert not case.calls
+    assert pipeline.URANS_BUDGET_STOP_MARKER in refused.quality.reason
+    assert not refused.quality.ok
+
+    result = case.run()
+    horizon = pipeline._no_shedding_min_observation_s(case.spec.speed, case.spec.chord)
+    assert len(case.calls) == 1
+    call = case.calls[0]
+    padding = case.spec.chord / (pipeline.TRANSIENT_INITIAL_STROUHAL * case.spec.speed)
+    checkpoint = horizon + padding
+    assert call["run_time"] == pytest.approx(checkpoint - case.first.run_time)
+    assert call["coeff_start_time"] == pytest.approx(origin)
+    assert call["delta_t"] == pytest.approx(case.spec.chord / (0.5 * case.spec.speed * 5000.0))
+    assert call["write_interval"] == pytest.approx(case.first.quality.measured_period_s / 30.0)
+    assert call["max_delta_t"] == call["write_interval"]
+    assert call["refined"] is False
+    assert call["args"][6] is case.solver
+    assert case.solver.model_dump(mode="json") == original_solver
+    assert result.quality.ok is quiet
+    assert result.quality.no_shedding is quiet
+    current_span = case.first.end_time - (case.rate_origin if resumed else origin)
+    assert result.wall_seconds == pytest.approx(
+        case.first.wall_seconds * (1.0 + call["run_time"] / current_span)
+    )
+    marker = json.loads((case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).read_text())
+    assert marker["cost_origin"] == (case.rate_origin if resumed else origin)
+    assert marker["checkpoint_time"] == pytest.approx(origin + checkpoint)
+    assert marker["horizon_s"] == pytest.approx(horizon)
+    assert marker["projected_wall_s"] > 0
+    if not quiet:
+        assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+        assert not result.quality.can_refine
+
+
+@pytest.mark.parametrize("condition", [
+    "expensive", "zero-cost", "missing-history", "no-current-progress",
+    "resume-cost-origin", "tiny-deficit", "horizon-met", "deadline", "case-budget",
+    "already-used", "unmeasured-period",
+])
+def test_full_observation_requires_useful_affordable_progress(tmp_path, monkeypatch, condition):
+    case = _full_observation_case(tmp_path, monkeypatch)
+    if condition == "expensive":
+        case.first.wall_seconds = 39000.0
+    elif condition == "zero-cost":
+        case.first.wall_seconds = 0.0
+    elif condition == "missing-history":
+        case.first.force_history = None
+    elif condition in {"no-current-progress", "resume-cost-origin"}:
+        # Prior jobs' retained physics must not be charged as progress of a
+        # short/zero-progress current job when estimating solver cost.
+        case.rate_origin = case.first.end_time - (0.002 if condition == "resume-cost-origin" else 0.0)
+    elif condition in {"tiny-deficit", "horizon-met"}:
+        horizon = pipeline._no_shedding_min_observation_s(case.spec.speed, case.spec.chord)
+        end = case.origin + horizon - (1e-7 if condition == "tiny-deficit" else 0.0)
+        (case.tcase / f"{end:.15g}").mkdir()
+        case.first.wall_seconds *= (end - case.origin) / case.first.run_time
+    elif condition == "already-used":
+        (case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).write_text("{}\n")
+    elif condition == "unmeasured-period":
+        case.first.force_history.period_s = None
+        case.first.quality = pipeline._quality_with(
+            case.first.quality, measured_period_s=None,
+            reason="URANS quality could not be measured: missing or flat shedding history.",
+        )
+    kwargs = {}
+    if condition == "deadline":
+        kwargs["deadline"] = pipeline.time.monotonic() + 1.0
+    if condition == "case-budget":
+        monkeypatch.setattr(pipeline, "case_solver_remaining_seconds", lambda *a: 1.0)
+    result = case.run(**kwargs)
+    marker = case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER
+    if condition == "zero-cost":
+        # Unknown cost leaves the ordinary legacy chunk unchanged; it cannot
+        # justify the smaller cost-aware exception.
+        assert case.calls and case.calls[0]["run_time"] > 0.14
+    elif condition == "unmeasured-period":
+        # The cheap existing acquisition checkpoint is preserved.
+        assert case.calls
+        assert case.calls[0]["run_time"] == pytest.approx(case.first.run_time)
+    else:
+        assert not case.calls
+    assert marker.exists() is (condition == "already-used")
+    assert not result.quality.ok
+
+
+@pytest.mark.parametrize("guard", [
+    "precalc", "stable-period", "chunk-repair", "recovery-cap", "impulse-recovery",
+    "early-stop", "refined", "accepted", "steady", "budget-stop", "timed out",
+    "stopped early", "failed", "crashed", "diverged", "grading error", "reducer-error",
+    "evidence is missing", "recovery exhausted", "no-progress-stop", "numerical-recovery",
+    "target-met",
+])
+def test_full_observation_preserves_terminal_and_periodic_guards(tmp_path, monkeypatch, guard):
+    from airfoilfoam.postprocess.unsteady import CleanCycleAudit, PeriodEstimate
+
+    case = _full_observation_case(tmp_path, monkeypatch)
+    if guard == "precalc":
+        case.solver = case.solver.model_copy(update={"urans_fidelity": pipeline.UransFidelity.precalc})
+    elif guard == "stable-period":
+        period = case.first.quality.measured_period_s
+        monkeypatch.setattr(pipeline, "_continuation_period_estimate", lambda *a: PeriodEstimate(period, False, period, period))
+    elif guard in {"chunk-repair", "recovery-cap"}:
+        audit = CleanCycleAudit(
+            period_s=case.first.quality.measured_period_s, phase_samples=20,
+            cycles=(), terminal_clean_cycles=0, required_clean_cycles=5,
+            template_cycles=0, shape_error=0.0,
+            measured_periods=12 if guard == "recovery-cap" else 1,
+        )
+        case.first.quality = pipeline._quality_with(case.first.quality, clean_cycle_audit=audit)
+    elif guard == "impulse-recovery":
+        (case.tcase / pipeline.URANS_IMPULSE_RECOVERY_MARKER).write_text("{}\n")
+    elif guard == "target-met":
+        case.first.quality = pipeline._quality_with(
+            case.first.quality, retained_cycles=7.0, reason="window not stationary",
+        )
+    elif guard == "numerical-recovery":
+        (case.tcase / pipeline.URANS_NUMERICAL_RECOVERY_DIR).mkdir()
+    elif guard in {"early-stop", "refined"}:
+        setattr(case.first, "early_stopped" if guard == "early-stop" else "refined", True)
+    elif guard in {"accepted", "steady"}:
+        case.first.quality = pipeline._quality_with(case.first.quality, ok=True, no_shedding=guard == "steady")
+    else:
+        reason = {
+            "budget-stop": pipeline.URANS_BUDGET_STOP_MARKER,
+            "no-progress-stop": pipeline.URANS_CONTINUATION_REQUIRED_MARKER,
+        }.get(guard, guard)
+        # can_refine=True must not let a terminal reason into the exception.
+        case.first.quality = pipeline._quality_with(case.first.quality, reason=reason)
+    result = case.run()
+    assert not case.calls
+    assert not (case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).exists()
+    if guard == "recovery-cap":
+        assert "clean-cycle recovery exhausted" in result.quality.reason
+
+
+@pytest.mark.parametrize("outcome", ["partial", "tiny-residual", "no-progress", "timeout", "crash"])
+def test_full_observation_partial_chunk_is_not_retried(tmp_path, monkeypatch, outcome):
+    case = _full_observation_case(tmp_path, monkeypatch)
+    case.fraction = {"partial": 0.25, "tiny-residual": 1.0 - 1e-7, "no-progress": 0.0}.get(outcome, 1.0)
+    case.failure = outcome if outcome in {"timeout", "crash"} else None
+    result = case.run()
+    marker = case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER
+    assert len(case.calls) == 1
+    assert marker.is_file()
+    assert not result.quality.ok
+    if outcome == "no-progress":
+        assert "no measurable simulated-time" in result.quality.reason
+    elif outcome == "timeout":
+        assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    elif outcome == "crash":
+        assert "chunk crashed" in result.quality.reason
+    # A later invocation with a restored pre-stop quality cannot renew the
+    # trajectory's one opportunity, even after a partial extension.
+    case.first.wall_seconds = result.wall_seconds
+    case.run()
+    assert len(case.calls) == 1
+
+
+def test_full_observation_retained_real_prefix(tmp_path, monkeypatch):
+    """Optional private replay: point the governed check at the diagnosis dir.
+
+    XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR holds retained JSONL records, not
+    repository fixtures. The compact transported force windows can size work;
+    they must never become raw acceptance certificates or extrapolated forces.
+    """
+    import os
+
+    root = os.environ.get("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR")
+    if not root:
+        pytest.skip("private retained evidence was not supplied by the governed caller")
+    root = Path(root)
+    requests = {}
+    attempts = []
+    for line in (root / "hz-named-attempts.jsonl").read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        row = json.loads(line)
+        if "request" in row:
+            requests[row["id"]] = row["request"]["engineRequest"]
+        elif row.get("regime") == "urans":
+            attempts.append(row)
+    wanted = {("FX83W108", -5): True, ("AG27", -5): False, ("AG27", 1): True, ("E339", -5): True, ("E339", -4): False, ("E339", -2): False}
+    seen = set()
+    for row in attempts:
+        request = requests[row["sim_job_id"]]
+        name = request["airfoil"]["name"].upper()
+        name = "AG27" if name.startswith("AG27") else re.sub(r"[^A-Z0-9]", "", name)
+        key = (name, row["aoa_deg"])
+        if key not in wanted:
+            continue
+        seen.add(key)
+        evidence = row["evidence"]
+        stored = evidence["force_history"]
+        origin = stored["source_start_time"]
+        chord = request["chord_lengths"][0]
+        speed = request["speeds"][0]
+        case = _full_observation_case(
+            tmp_path / f"prefix-{len(seen)}", monkeypatch,
+            origin=origin, speed=speed, chord=chord,
+            wall_seconds=evidence["solver_active_seconds"],
+            timeout=evidence["solver_budget"]["limit_seconds"],
+            span=stored["window_end"] - origin,
+        )
+        history = case.first.force_history
+        for name in ("t", "cl", "cd", "cm", "period_s", "window_start", "window_end", "samples", "retained_cycles", "shedding_freq_hz"):
+            setattr(history, name, stored[name])
+        for channel in ("cl", "cd", "cm"):
+            setattr(history, channel + "_mean", evidence[channel])
+            setattr(history, channel + "_rms", evidence[channel + "_std"])
+        case.solver = SolverParams.model_validate(request["solver"])
+        case.spec = CaseSpec(chord=chord, speed=speed, aoa_deg=row["aoa_deg"])
+        case.first.quality = evaluate_urans_quality(
+            case.tcase, history, speed, chord, min_cycles=7,
+            min_no_shedding_observation_s=pipeline._no_shedding_min_observation_s(speed, chord),
+        )
+        assert not case.first.quality.ok
+        with monkeypatch.context() as baseline:
+            baseline.setattr(pipeline, "_full_observation_chunk", lambda *a, **k: None)
+            refused = case.run()
+        assert not case.calls
+        assert pipeline.URANS_BUDGET_STOP_MARKER in refused.quality.reason
+        result = case.run()
+        assert bool(case.calls) is wanted[key], key
+        assert len(case.calls) <= 1
+        assert not result.quality.ok
+        assert not result.quality.no_shedding
+        assert result.quality.aperiodic_mean_certificate is None
+    assert seen == set(wanted)
+
+    # These retained controls contain certificates and metadata, not raw force
+    # arrays. Preserve their accepted state without fabricating a raw replay.
+    controls = 0
+    for line in (root / "hub-accepted-controls-evidence.jsonl").read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        row = json.loads(line)
+        evidence = row["evidence"]
+        certificate = evidence["no_shedding_certificate"]
+        assert row["converged"] and row["valid_for_polar"]
+        assert certificate["certified"]
+        assert certificate["observed_observation_s"] + 1e-9 >= certificate["required_observation_s"]
+        match = re.fullmatch(r"c([0-9p]+)_u([0-9p]+)", evidence["case_slug"])
+        assert match is not None
+        chord, speed = (float(value.replace("p", ".")) for value in match.groups())
+        history = evidence["force_history"]
+        case = _full_observation_case(
+            tmp_path / f"control-{controls}", monkeypatch,
+            origin=history["source_start_time"], speed=speed, chord=chord,
+            span=history["window_end"] - history["source_start_time"],
+            wall_seconds=evidence["solver_active_seconds"],
+        )
+        case.first.force_history = None
+        case.first.quality = pipeline._quality_with(
+            case.first.quality, ok=True, no_shedding=True, can_refine=False,
+            reason="retained certified steady control",
+        )
+        result = case.run()
+        assert not case.calls
+        assert result.quality.ok and result.quality.no_shedding
+        controls += 1
+    assert controls == 3
 
 
 def test_shedding_history_takes_normal_path(tmp_path):

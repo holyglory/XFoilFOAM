@@ -499,7 +499,9 @@ def test_task_hard_time_limit_uses_budget_override():
 
 def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
     src = tmp_path / "src_job" / "cases" / "c0p1_u25_a15"
-    _make_saved_case(src)
+    tcase = _make_saved_case(src)
+    observation_state = '{"requested_chunk_s": 0.02}\n'
+    (tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).write_text(observation_state)
     dst = tmp_path / "new_job" / "cases" / "c0p1_u25_a15"
 
     source = stage_continuation_case(src, dst)
@@ -513,6 +515,7 @@ def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
     assert (dst / "transient" / "system" / "controlDict").is_file()
     assert (dst / "transient" / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat").is_file()
     assert read_transient_start_marker(dst / "transient") == 0.0
+    assert (dst / "transient" / pipeline.URANS_FULL_OBSERVATION_MARKER).read_text() == observation_state
     # Bulk field data hardlinks (same volume); mutable files are REAL copies.
     src_u = src / "transient" / "0.1" / "U"
     dst_u = dst / "transient" / "0.1" / "U"
@@ -1121,6 +1124,8 @@ def test_archived_continuation_preserves_exact_transient_start_marker(tmp_path):
     src = tmp_path / "src-job" / "cases" / "exact-marker"
     tcase = _make_saved_case(src)
     write_transient_start_marker(tcase, 0.012345)
+    observation_state = '{"requested_chunk_s": 0.02}\n'
+    (tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).write_text(observation_state)
     early_stop_bytes = (
         '{"period_s": 0.02, "retain_from": 0.25, "reason": "certified"}\n'
     )
@@ -1163,6 +1168,7 @@ def test_archived_continuation_preserves_exact_transient_start_marker(tmp_path):
         entries["openfoam/transient/transient_start.json"]
         == "continuation_state"
     )
+    assert entries["openfoam/transient/urans_full_observation.json"] == "continuation_state"
     assert (
         entries["openfoam/transient/urans_early_stop.json"]
         == "quality_evidence"
@@ -1205,6 +1211,7 @@ def test_archived_continuation_preserves_exact_transient_start_marker(tmp_path):
     assert (
         dst / "transient" / pipeline.URANS_EARLY_STOP_MARKER
     ).read_text() == early_stop_bytes
+    assert (dst / "transient" / pipeline.URANS_FULL_OBSERVATION_MARKER).read_text() == observation_state
 
 
 def test_live_continuation_resumes_exact_selected_refined_trajectory(tmp_path):

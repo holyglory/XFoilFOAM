@@ -1508,6 +1508,8 @@ URANS_ANIMATION_FRAMES = 141
 URANS_MAX_ANIMATION_FRAMES = 220
 URANS_EARLY_STOP_MARKER = "urans_early_stop.json"
 URANS_IMPULSE_RECOVERY_MARKER = "urans_impulse_recovery.json"
+# Scheduling state only: one costed observation opportunity per trajectory.
+URANS_FULL_OBSERVATION_MARKER = "urans_full_observation.json"
 # A discontinuity-free tail is mandatory evidence, but an isolated numerical
 # impulse is recoverable in-place.  The live OpenCFD 2606 canary that exposed
 # this path cleared only after pressure/transport solves were tightened and the
@@ -3352,6 +3354,7 @@ def _materialize_archived_continuation_case(
         TRANSIENT_START_MARKER,
         URANS_EARLY_STOP_MARKER,
         URANS_IMPULSE_RECOVERY_MARKER,
+        URANS_FULL_OBSERVATION_MARKER,
     ):
         archived_marker = archived_transient / marker_name
         if archived_marker.is_file():
@@ -6569,6 +6572,86 @@ def _period_ambiguity_detail(estimate: PeriodEstimate) -> str:
     )
 
 
+def _full_observation_chunk(
+    tcase: Path,
+    result: TransientResult,
+    spec: CaseSpec,
+    solver_params: SolverParams,
+    *,
+    estimate: Optional[PeriodEstimate],
+    transient_start: float,
+    span: float,
+    proposed_chunk: float,
+    rate: float,
+    total_wall: float,
+    timeout: float,
+    remaining_seconds: float,
+) -> Optional[float]:
+    """One useful raw-horizon observation, never a periodic repair or a grade.
+
+    This is considered only after the ordinary chunk fails its wall projection.
+    Keep its numerical/output controls; shorten only its next decision boundary.
+    Unknown cost and a sub-guess residual cannot justify another solver call.
+    One existing acquisition guess pads the checkpoint for discrete force
+    endpoints; the independent raw certificate horizon remains unchanged.
+    """
+    quality = result.quality
+    if (
+        solver_params.urans_fidelity != UransFidelity.full
+        or result.refined
+        or result.early_stopped
+        or quality.ok
+        or quality.no_shedding
+        or quality.clean_cycle_audit is not None
+        or quality.retained_cycles + 1e-9 >= float(solver_params.urans_min_periods)
+        or (estimate is not None and not estimate.ambiguous)
+        or result.force_history is None
+        or len(result.force_history.t) < 8
+        or (tcase / URANS_FULL_OBSERVATION_MARKER).exists()
+        or (tcase / URANS_IMPULSE_RECOVERY_MARKER).exists()
+        or (tcase / URANS_NUMERICAL_RECOVERY_DIR).exists()
+    ):
+        return None
+    if any(
+        marker in quality.reason.lower()
+        for marker in (
+            URANS_BUDGET_STOP_MARKER, "timed out", "stopped early",
+            "failed", "crashed", "diverged", "grading error", "reducer-error",
+            "evidence is missing", "recovery exhausted",
+            URANS_CONTINUATION_REQUIRED_MARKER,
+        )
+    ):
+        return None
+    horizon = _no_shedding_min_observation_s(spec.speed, spec.chord)
+    minimum_chunk = physics.shedding_period(
+        spec.speed, spec.chord, strouhal=TRANSIENT_INITIAL_STROUHAL
+    )
+    checkpoint = horizon + minimum_chunk * URANS_PERIOD_ACQUISITION_MIN_CHUNK_GUESSES
+    restart_time = _latest_time(tcase)
+    chunk = transient_start + checkpoint - restart_time
+    if not all(
+        math.isfinite(value)
+        for value in (
+            horizon, minimum_chunk, span, chunk, rate, total_wall, timeout,
+            remaining_seconds,
+        )
+    ):
+        return None
+    if (
+        rate <= 0.0 or total_wall <= 0.0 or timeout <= 0.0
+        or horizon - span < minimum_chunk
+        or chunk <= 0.0 or chunk >= proposed_chunk
+    ):
+        return None
+    projected = chunk / rate
+    if (
+        total_wall + projected > URANS_REFINE_BUDGET_FRACTION * timeout
+        or projected > remaining_seconds
+    ):
+        return None
+    return chunk
+
+
 def _extend_transient_until_periods(
     tcase: Path,
     first: TransientResult,
@@ -6600,6 +6683,9 @@ def _extend_transient_until_periods(
     Stops early — grading honestly — when the wall-clock budget guard projects
     (from the measured solve rate) that the next chunk cannot fit the solver
     timeout budget: quality then carries "retained M.x of N periods (budget)".
+    FULL may shorten one unaffordable tentative-period extension to the
+    existing independent raw steady horizon when measured cost permits it.
+    This scheduling opportunity survives continuation and never certifies data.
     A physically long-enough no-shedding observation and a tier-certified
     stable early stop break the loop immediately.
     """
@@ -6611,6 +6697,7 @@ def _extend_transient_until_periods(
     chunks = 0
     while chunks < URANS_CONTINUATION_MAX_CHUNKS:
         history = result.force_history
+        estimate = None
         acquiring_period = _quality_needs_period_acquisition(
             result.quality, solver_params
         )
@@ -6815,6 +6902,48 @@ def _extend_transient_until_periods(
             rate = rate_span / total_wall  # simulated seconds per wall second
             projected_wall_s = chunk_sim / rate if rate > 0.0 else math.inf
             if total_wall + projected_wall_s > URANS_REFINE_BUDGET_FRACTION * timeout:
+                remaining = max(0.0, float(timeout) - total_wall)
+                if deadline is not None:
+                    remaining = min(remaining, max(0.0, deadline - time.monotonic()))
+                case_remaining = case_solver_remaining_seconds(runner, spec)
+                if case_remaining is not None:
+                    remaining = min(remaining, case_remaining)
+                observation_chunk = _full_observation_chunk(
+                    tcase, result, spec, solver_params,
+                    estimate=estimate, transient_start=transient_start, span=span,
+                    proposed_chunk=chunk_sim, rate=rate, total_wall=total_wall,
+                    timeout=float(timeout), remaining_seconds=remaining,
+                )
+                if observation_chunk is not None:
+                    # Exclusive creation consumes the opportunity before launch.
+                    # Even a partial/failed/interrupted call must not earn it again.
+                    try:
+                        with (tcase / URANS_FULL_OBSERVATION_MARKER).open("x") as marker:
+                            json.dump({
+                                "transient_start": transient_start,
+                                "horizon_s": _no_shedding_min_observation_s(spec.speed, spec.chord),
+                                "checkpoint_time": _latest_time(tcase) + observation_chunk,
+                                "requested_chunk_s": observation_chunk,
+                                "cost_origin": rate_origin if rate_origin is not None else transient_start,
+                                "measured_wall_s": total_wall,
+                                "projected_wall_s": observation_chunk / rate,
+                            }, marker, sort_keys=True)
+                            marker.write("\n")
+                    except FileExistsError:
+                        observation_chunk = None
+                    except OSError as exc:
+                        raise InfrastructureError("Cannot retain FULL observation scheduling state") from exc
+                if observation_chunk is not None:
+                    chunk_sim = observation_chunk
+                    period_note += " (one bounded FULL raw-horizon observation)"
+                    logger.warning(
+                        "URANS continuation%s: %.6gs in projected %.0fs",
+                        period_note, chunk_sim, chunk_sim / rate,
+                    )
+            projected_wall_s = chunk_sim / rate if rate > 0.0 else math.inf
+            if total_wall + projected_wall_s > URANS_REFINE_BUDGET_FRACTION * timeout:
+                if (tcase / URANS_FULL_OBSERVATION_MARKER).exists():
+                    period_note += " (bounded FULL observation already requested; no repeat)"
                 reason = (
                     f"URANS integration {URANS_BUDGET_STOP_MARKER}: "
                     f"retained {retained:.1f} of {target:g} periods (budget); "
@@ -7611,6 +7740,12 @@ def _archive_case_evidence(
                 entries,
                 "continuation_state",
                 manifest_base=evidence_dir,
+            )
+        observation_marker = post_dir / URANS_FULL_OBSERVATION_MARKER
+        if observation_marker.is_file():
+            _copy_file_preserving_rel(
+                post_dir, observation_marker, raw_dir / "transient", entries,
+                "continuation_state", manifest_base=evidence_dir,
             )
         early_stop_marker = post_dir / URANS_EARLY_STOP_MARKER
         if early_stop_marker.is_file():
