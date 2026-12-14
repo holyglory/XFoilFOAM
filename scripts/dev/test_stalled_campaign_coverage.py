@@ -497,8 +497,15 @@ TRANSFER_CASES = [
     ("transfer-read-error", "test/owned-readable.test.ts", "keeps a source read error observable while cleanup closes the descriptor"),
     ("transfer-multipart-false", "test/owned-readable.test.ts", "closes the inner file before its multipart wrapper completes (failure=false)"),
     ("transfer-multipart-true", "test/owned-readable.test.ts", "closes the inner file before its multipart wrapper completes (failure=true)"),
-    ("transfer-pinned-200", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (200)"),
-    ("transfer-pinned-503", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (503)"),
+    ("transfer-pinned-200-false", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (200, partial=false)"),
+    ("transfer-pinned-503-false", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (503, partial=false)"),
+    ("transfer-pinned-200-true", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (200, partial=true)"),
+    ("transfer-pinned-503-true", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle when the hub answers before consuming the page (503, partial=true)"),
+    ("transfer-pinned-error-transport", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle and preserves a transport error without an unhandled stream error"),
+    ("transfer-pinned-error-abort", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle and preserves a abort error without an unhandled stream error"),
+    ("transfer-pinned-error-source", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle and preserves a source error without an unhandled stream error"),
+    ("transfer-pinned-error-pending-source", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle and preserves a pending-source error without an unhandled stream error"),
+    ("transfer-pinned-error-receipt", "test/report-archive-broker-client.test.ts", "closes its pinned FileHandle and preserves a receipt error without an unhandled stream error"),
     ("transfer-multipart-retry", "test/remote-solver-validation.test.ts", "remote solver push validation regressions > persists a failed point delivery and retries only undelivered results"),
 ]
 
