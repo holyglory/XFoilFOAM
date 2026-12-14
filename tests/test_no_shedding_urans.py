@@ -1106,6 +1106,222 @@ def _full_observation_case(
     return case
 
 
+def _full_resumed_raw_case(tmp_path, monkeypatch, *, origin=0.0, wall=5500.0, ambiguous=True, span_tc=20):
+    """Saved raw coefficients and actual-shaped solver clock records, no private data.
+
+    Only the external solver and the period ambiguity decision are doubled.
+    Staging/execution integration lives in test_continuation; this fixture
+    exercises the real first-call sizing, dictionaries, history and graders.
+    """
+    spec = CaseSpec(chord=0.1, speed=30.0, aoa_deg=0.0)
+    tc = spec.chord / spec.speed
+    latest = origin + span_tc * tc
+    tcase = tmp_path / "transient_a3"
+    (tcase / "system").mkdir(parents=True)
+    (tcase / "system" / "controlDict").write_text("application pimpleFoam;\n")
+    for t in (origin, latest):
+        directory = tcase / f"{t:.17g}"
+        directory.mkdir()
+        for field in ("U", "p"):
+            (directory / field).write_text(f"saved {field}\n")
+    pipeline.write_transient_start_marker(tcase, origin)
+
+    def coefficients(start, end, segment):
+        path = tcase / "postProcessing" / "forceCoeffs1" / f"{segment:.17g}" / "coefficient.dat"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Time Cd Cl Cm\n" + "".join(
+            f"{start + (end-start)*i/2000:.17g} 0.012 0.0006 0\n" for i in range(2001)
+        ))
+
+    coefficients(origin, latest, origin)
+    (tcase / "log.pimpleFoam").write_text(
+        "Exec : decomposePar -latestTime -force\nCreate mesh for time = 0\n"
+        "Exec : pimpleFoam -parallel\n"
+        f"Create mesh for time = {origin:.17g}\n"
+        f"Time = {origin + 0.5*(latest-origin):.17g}\n"
+        f"ExecutionTime = 1 s  ClockTime = {wall / 2:.17g} s\n"
+        f"Time = {latest:.17g}\nExecutionTime = 2 s  ClockTime = {wall:.17g} s\n"
+    )
+    period = 0.65 * (latest-origin)
+    estimate = pipeline.PeriodEstimate(period, ambiguous, period, period)
+    monkeypatch.setattr(pipeline, "estimate_period", lambda *a, **k: estimate)
+    calls = []
+    state = SimpleNamespace(fraction=1.0, timed_out=False, source_refined=False)
+
+    class Solver:
+        def solver(self, case_dir, app, n_proc, *, restart, **kwargs):
+            assert case_dir == tcase and restart
+            control = (case_dir / "system" / "controlDict").read_text()
+            start = float(re.search(r"\bstartTime\s+([^;]+);", control)[1])
+            end = float(re.search(r"\bendTime\s+([^;]+);", control)[1])
+            calls.append((start, end, control, kwargs))
+            actual_end = start + (end-start) * state.fraction
+            coefficients(start, actual_end, start)
+            directory = case_dir / f"{actual_end:.17g}"
+            directory.mkdir(exist_ok=True)
+            for field in ("U", "p"):
+                (directory / field).write_text(f"continued {field}\n")
+            return SimpleNamespace(
+                ok=not state.timed_out, returncode=124 if state.timed_out else 0,
+                timed_out=state.timed_out,
+                stdout=f"Exec : pimpleFoam\nCreate mesh for time = {start:.17g}\nTime = {actual_end:.17g}\n"
+                       f"ExecutionTime = 1 s  ClockTime = {wall:.17g} s\n",
+            )
+
+    solver = SolverParams(force_transient=True, urans_fidelity="full", urans_min_periods=7,
+                          transient_cycles=10, transient_discard_fraction=0.4,
+                          transient_auto_refine=False, write_images=[])
+
+    def run():
+        return pipeline._run_transient(
+            tmp_path, None, pipeline.MeshParams(), spec,
+            FluidProperties(density=1.225, kinematic_viscosity=1.5e-5),
+            RoughnessParams(), solver, Solver(), 1, 43200,
+            resume=pipeline.TransientResume(
+                transient_start=origin, resume_from=pipeline._latest_time(tcase),
+                transient_subdir=tcase.name, budget_stopped=True,
+                source_refined=state.source_refined,
+            ),
+        )
+
+    return SimpleNamespace(run=run, tcase=tcase, spec=spec, solver=solver,
+                           origin=origin, latest=latest, calls=calls, state=state, tc=tc)
+
+
+@pytest.mark.parametrize("fault", [None, "oversize", "long-line", "wrong-origin", "early-reset"])
+def test_full_resume_streams_solver_log_with_independent_bounds(tmp_path, monkeypatch, fault):
+    case = _full_resumed_raw_case(tmp_path, monkeypatch, origin=600.0)
+    log = case.tcase / "log.pimpleFoam"
+    # Put the original mesh line and first clock far from the final saved
+    # time. A tail-only reader would miss the inconsistent earlier clock.
+    prefix, end = log.read_bytes().rsplit(b"\nTime = ", 1)
+    padding = b"Solving for Ux, initial residual = 0.001\n" * 100
+    if fault == "long-line":
+        padding += b"x" * 128 + b"\n"
+    elif fault == "wrong-origin":
+        prefix = prefix.replace(b"mesh for time = 600", b"mesh for time = 600.01")
+    elif fault == "early-reset":
+        prefix = prefix.replace(b"ClockTime = 2750", b"ClockTime = 7000")
+    log.write_bytes(prefix + b"\n" + padding + b"Time = " + end)
+    size = log.stat().st_size
+    monkeypatch.setattr(pipeline, "_CONTINUATION_METADATA_MAX_BYTES", 128)
+    monkeypatch.setattr(pipeline, "_CONTINUATION_SOLVER_LOG_MAX_BYTES", size - int(fault == "oversize"))
+    monkeypatch.setattr(pipeline, "_CONTINUATION_SOLVER_LOG_MAX_LINE_BYTES", 128)
+    resume = pipeline.TransientResume(case.origin, case.latest, transient_subdir=case.tcase.name)
+    paths = pipeline._transient_coeff_selection(case.tcase, case.origin)
+    cost = pipeline._saved_transient_solve_cost(case.tcase, resume, paths)
+    if fault is None:
+        assert cost == (case.origin, case.latest, 5500.0)
+    else:
+        assert cost is None
+
+
+@pytest.mark.parametrize("origin", [0.0, 600.0])
+@pytest.mark.parametrize("branch", ["ambiguous-expensive", "ambiguous-affordable", "confident-unaffordable"])
+def test_full_resume_first_call_uses_saved_clock_and_real_grade(tmp_path, monkeypatch, origin, branch):
+    case = _full_resumed_raw_case(tmp_path, monkeypatch, origin=origin,
+        wall=50.0 if branch == "ambiguous-affordable" else 5500.0,
+        ambiguous=branch != "confident-unaffordable")
+    original = case.solver.model_dump(mode="json")
+    result = case.run()
+    marker = case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER
+    if branch == "confident-unaffordable":
+        assert not case.calls and not marker.exists()
+        assert not result.quality.ok
+        assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+        return
+    assert len(case.calls) == 1
+    start, end, control, _kwargs = case.calls[0]
+    assert start == pytest.approx(case.latest)
+    assert result.start_time == pytest.approx(origin)
+    assert result.quality.ok and result.quality.no_shedding
+    assert case.solver.model_dump(mode="json") == original
+    assert pipeline.read_transient_start_marker(case.tcase) == origin
+    certificate, error = pipeline._no_shedding_observation_certificate(
+        result.force_history, result.quality, case.spec, raw_coefficient_paths=result.coeff_paths,
+    )
+    assert certificate is not None, error
+    if branch == "ambiguous-expensive":
+        assert end == pytest.approx(origin + 44*case.tc)
+        recorded = json.loads(marker.read_text())
+        assert recorded["cost_basis"] == "saved_solver_log"
+        assert recorded["cost_origin"] == origin
+        assert recorded["measured_wall_s"] == 5500.0
+    else:
+        assert end > origin + 44*case.tc
+        assert not marker.exists()
+    assert "writeInterval" in control and "maxDeltaT" in control
+
+
+@pytest.mark.parametrize("guard", ["missing-cost", "wrong-origin", "wrong-time", "reset-clock",
+    "expired-budget", "budget-during-grading", "elapsed", "impulse", "numerical",
+    "archived-refined", "already-used"])
+def test_full_resume_refuses_unjustified_first_observation(tmp_path, monkeypatch, guard):
+    case = _full_resumed_raw_case(tmp_path, monkeypatch)
+    log = case.tcase / "log.pimpleFoam"
+    if guard == "missing-cost":
+        log.unlink()
+    elif guard == "wrong-origin":
+        log.write_text(log.read_text().replace("Create mesh for time = 0", "Create mesh for time = -10"))
+    elif guard == "wrong-time":
+        log.write_text(log.read_text().replace(f"Time = {case.latest:.17g}", "Time = 0.1234"))
+    elif guard == "reset-clock":
+        log.write_text(log.read_text().replace("ClockTime = 5500", "ClockTime = 1"))
+    elif guard == "expired-budget":
+        monkeypatch.setattr(pipeline, "case_solver_remaining_seconds", lambda *a: 1.0)
+    elif guard == "budget-during-grading":
+        budgets = iter((43200.0, 1.0))
+        monkeypatch.setattr(pipeline, "case_solver_remaining_seconds", lambda *a: next(budgets, 1.0))
+    elif guard == "archived-refined":
+        case.state.source_refined = True
+    elif guard == "impulse":
+        (case.tcase / pipeline.URANS_IMPULSE_RECOVERY_MARKER).write_text("{}\n")
+    elif guard == "numerical":
+        (case.tcase / pipeline.URANS_NUMERICAL_RECOVERY_DIR).mkdir()
+    elif guard == "already-used":
+        (case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).write_text("{}\n")
+    if guard == "elapsed":
+        now = pipeline.time.monotonic()
+        _chunk, result = pipeline._initial_full_resume_chunk(
+            case.tcase, pipeline.TransientResume(0.0, case.latest, transient_subdir=case.tcase.name),
+            case.spec, case.solver, None, proposed_chunk=1.0, initial_period=2*case.tc,
+            period=0.65*(case.latest-case.origin), timeout=43200,
+            started=now-35000, deadline=now+8200,
+        )
+    else:
+        result = case.run()
+    assert result is not None and not result.quality.ok and not case.calls
+    assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    assert (case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).exists() is (guard == "already-used")
+
+
+def test_full_resume_partial_observation_keeps_marker_and_failed_grade(tmp_path, monkeypatch):
+    case = _full_resumed_raw_case(tmp_path, monkeypatch, origin=600.0)
+    case.state.fraction, case.state.timed_out = 0.25, True
+    result = case.run()
+    assert not result.quality.ok and pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    marker = case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER
+    retained = marker.read_bytes()
+    again = case.run()
+    assert not again.quality.ok and len(case.calls) == 1
+    assert marker.read_bytes() == retained
+
+
+@pytest.mark.parametrize("span_tc", [2, 20])
+def test_full_resume_without_clock_preserves_only_existing_small_acquisition(tmp_path, monkeypatch, span_tc):
+    case = _full_resumed_raw_case(tmp_path, monkeypatch, origin=600.0, span_tc=span_tc)
+    (case.tcase / "log.pimpleFoam").unlink()
+    monkeypatch.setattr(pipeline, "estimate_period", lambda *a, **k: None)
+    result = case.run()
+    if span_tc == 20:
+        assert case.calls and result.quality.ok
+        assert case.calls[0][1] - case.calls[0][0] == pytest.approx(4*case.tc)
+    else:
+        assert not case.calls and not result.quality.ok
+        assert "timing is unavailable" in result.quality.reason
+    assert not (case.tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).exists()
+
+
 @pytest.mark.parametrize("origin", [0.0, 422.0, 600.0])
 @pytest.mark.parametrize("resumed", [False, True], ids=["fresh-cost", "resumed-cost"])
 @pytest.mark.parametrize("quiet", [False, True], ids=["rejected-drift", "accepted-quiet"])

@@ -49,6 +49,24 @@ def test_realistic_vitest_names_satisfy_required_coverage(tmp_path):
     assert coverage.get("failures") == "0"
 
 
+@pytest.mark.parametrize("omitted", [None, "fresh", "missing-generation-stats"])
+def test_stage_selection_requires_both_statistics_states(tmp_path, omitted):
+    suite = ET.Element("testsuite", name="Vitest stage selection")
+    for variant in ("fresh", "missing-generation-stats"):
+        if variant != omitted:
+            ET.SubElement(suite, "testcase", name=(
+                "keeps campaign preselection independent of a large evidence catalog "
+                f"while preserving linked-fit priority ({variant})"))
+    ET.SubElement(suite, "testcase", name=(
+        "settles physically stopped benchmark gaps with exhausted measured angles beside 8,208 open precise units"))
+    for stage in (2, 3):
+        ET.SubElement(suite, "testcase", name=(
+            f"appends immutable stage-{stage} closure history after the same units are reopened"))
+    result, coverage = verify(tmp_path, suite, "stage-selection")
+    assert result.returncode == int(omitted is not None), result.stderr
+    assert int(coverage.get("failures")) == int(omitted is not None)
+
+
 @pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
 def test_unexecuted_or_failed_required_cases_never_count_as_passes(tmp_path, missing_kind):
     suite = diagnostic_report()
@@ -228,12 +246,23 @@ def test_driver_source_resolution_does_not_depend_on_snapshot_git_metadata(tmp_p
 # These names/counts are independent of REQUIRED so removing a verifier guard
 # cannot silently remove its must-catch input as well.
 OBSERVATION_CASES = [
+    ("test_full_resume_first_call_uses_saved_clock_and_real_grade", 6, "resume-origin-first-step"),
+    ("test_full_resume_refuses_unjustified_first_observation", 11, "resume-first-step-refusals"),
+    ("test_full_resume_streams_solver_log_with_independent_bounds", 5, "resume-clock-streaming"),
+    ("test_full_resume_partial_observation_keeps_marker_and_failed_grade", 1, "resume-used-marker"),
+    ("test_full_resume_without_clock_preserves_only_existing_small_acquisition", 2, "resume-clock-required"),
     ("test_full_tentative_period_observes_steady_horizon_with_measured_cost", 12, "full-observation-measured-cost"),
     ("test_full_observation_requires_useful_affordable_progress", 11, "full-observation-affordability"),
     ("test_full_observation_preserves_terminal_and_periodic_guards", 22, "full-observation-terminal-guards"),
     ("test_full_observation_partial_chunk_is_not_retried", 5, "full-observation-single-chunk"),
 ]
 CONTINUATION_CASES = [
+    ("test_archived_continuation_restores_recovery_provenance_and_exact_solver_clock", 1, "resume-archive-clock"),
+    ("test_archived_continuation_clock_cannot_escape_selected_trajectory", 3, "resume-clock-path"),
+    ("test_staged_numerical_recovery_keeps_recorded_active_rung", 2, "resume-fidelity-rung"),
+    ("test_full_resume_cannot_reset_cumulative_clean_cycle_limit", 1, "resume-cumulative-limit"),
+    ("test_full_resume_corrective_tail_only_uses_remaining_measured_period", 1, "resume-tail-limit"),
+    ("test_execute_job_selected_trajectory_reaches_solver_grade_and_publication", 6, "resume-selected-trajectory"),
     ("test_stage_continuation_copies_state_and_locates_restart", 1, "live-observation-state"),
     ("test_archived_continuation_preserves_exact_transient_start_marker", 1, "archived-observation-state"),
 ]

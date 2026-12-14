@@ -161,6 +161,7 @@ from .postprocess.unsteady import (
     StablePeriodResult,
     additional_periods_for_clean_suffix,
     audit_period_cycles,
+    clean_cycle_max_periods,
     clean_cycle_recovery_exhausted,
     clean_cycle_minimum,
     clean_periodic_tail,
@@ -2446,7 +2447,6 @@ CONTINUATION_SKIP_DIRS = frozenset(
         "VTK",
         "custom_renders",
         "_seed_stage",
-        URANS_NUMERICAL_RECOVERY_DIR,
         URANS_RECOVERY_CHECKPOINT_DIR,
     }
 )
@@ -2474,6 +2474,14 @@ class TransientResume:
     #: Ordinary shortfall/budget continuation stays at one period; a source
     #: that explicitly failed stationarity or field cadence requires three.
     corrective_tail_periods: float = 1.0
+    #: Exact trajectory selected by staging, including marched/refined cases.
+    transient_subdir: str = "transient"
+    #: An immutable source wall-budget stop, not the current job's quality.
+    budget_stopped: bool = False
+    #: An archive may have normalized a refined trajectory to "transient".
+    source_refined: bool = False
+    #: Set by execution, never inferred from an unrelated saved sibling.
+    active_transient_subdir: str | None = field(default=None, init=False)
 
 
 @dataclass
@@ -2484,6 +2492,8 @@ class ContinuationSource:
     transient_start: float
     resume_from: float
     corrective_tail_periods: float = 1.0
+    budget_stopped: bool = False
+    source_refined: bool = False
 
 
 @dataclass(frozen=True)
@@ -2508,6 +2518,10 @@ class ContinuationJobMetadata:
 
 
 _CONTINUATION_METADATA_MAX_BYTES = 64 * 1024**2
+# Solver stdout includes every physical step. Stream it from the first byte
+# so the command, mesh origin and any intervening clock reset stay visible.
+_CONTINUATION_SOLVER_LOG_MAX_BYTES = 2 * 1024**3
+_CONTINUATION_SOLVER_LOG_MAX_LINE_BYTES = 64 * 1024
 _CONTINUATION_METADATA_SCHEMA_VERSION = 1
 _KNOWN_CONTINUATION_ENGINES = (
     OPENCFD_2406_IDENTITY,
@@ -3339,9 +3353,15 @@ def _validate_restartable_continuation_case(
 def _materialize_archived_continuation_case(
     restored_evidence: Path,
     staged_case: Path,
+    source_transient_subdir: str | None = None,
 ) -> None:
     """Map immutable evidence layout back to one restartable OpenFOAM case."""
 
+    if source_transient_subdir is not None and (
+        not source_transient_subdir.startswith("transient")
+        or Path(source_transient_subdir).name != source_transient_subdir
+    ):
+        raise _continuation_permanent("source records an unsafe transient trajectory")
     openfoam = restored_evidence / "openfoam"
     archived_transient = openfoam / "transient"
     staged_transient = staged_case / "transient"
@@ -3373,6 +3393,16 @@ def _materialize_archived_continuation_case(
             shutil.copy2(archived_marker, staged_transient / marker_name)
     copy_tree(openfoam / "postProcessing", staged_transient / "postProcessing")
     copy_tree(restored_evidence / "time_directories", staged_transient)
+    # This is immutable failed-pass provenance AND a scheduling exclusion.
+    # Dropping it would renew the trajectory's FULL observation opportunity.
+    copy_tree(
+        archived_transient / URANS_NUMERICAL_RECOVERY_DIR,
+        staged_transient / URANS_NUMERICAL_RECOVERY_DIR,
+    )
+    if source_transient_subdir is not None:
+        solver_log = openfoam / "logs" / source_transient_subdir / "log.pimpleFoam"
+        if solver_log.is_file():
+            shutil.copy2(solver_log, staged_transient / solver_log.name)
 
     # Logs are not required to restart, but the transient initialization log
     # disambiguates the original coefficient-history start for old evidence
@@ -3588,6 +3618,8 @@ def _finish_staged_continuation(
     *,
     source_description: str,
     corrective_tail_periods: float = 1.0,
+    budget_stopped: bool = False,
+    source_refined: bool = False,
 ) -> ContinuationSource:
     dst_t = dst_case / transient_subdir
     transient_start = read_transient_start_marker(dst_t)
@@ -3617,6 +3649,8 @@ def _finish_staged_continuation(
         transient_start=transient_start,
         resume_from=resume_from,
         corrective_tail_periods=corrective_tail_periods,
+        budget_stopped=budget_stopped,
+        source_refined=source_refined or transient_subdir.endswith("_refined"),
     )
 
 
@@ -3668,6 +3702,10 @@ def stage_continuation_case(
                 f"case and AoA {aoa_deg:g}"
             )
     source_result = _require_exact_source_result_point(metadata, aoa_deg)
+    budget_stopped = bool(source_result is not None and any(
+        URANS_BUDGET_STOP_MARKER in str(source_result.get(key, "")).lower()
+        for key in ("error", "quality_warnings")
+    ))
     if expected_engine is not None and metadata.solver is None:
         raise _continuation_permanent(
             "source job has no resolved solver request; continuation cannot infer "
@@ -3711,6 +3749,7 @@ def stage_continuation_case(
                 transient_subdir,
                 source_description="live saved case",
                 corrective_tail_periods=corrective_tail_periods,
+                budget_stopped=budget_stopped,
             )
     else:
         live_error = InfrastructureError(
@@ -3732,7 +3771,9 @@ def stage_continuation_case(
             source_engine=metadata.engine,
             expected_engine=expected_engine,
         )
-        _materialize_archived_continuation_case(restored, staged_case)
+        _materialize_archived_continuation_case(
+            restored, staged_case, selected_transient_subdir,
+        )
         transient_subdir = _validate_restartable_continuation_case(
             staged_case,
             expected_engine=source_engine,
@@ -3782,6 +3823,8 @@ def stage_continuation_case(
         transient_subdir,
         source_description=source_description,
         corrective_tail_periods=corrective_tail_periods,
+        budget_stopped=budget_stopped,
+        source_refined=bool(selected_transient_subdir and selected_transient_subdir.endswith("_refined")),
     )
 
 
@@ -3795,6 +3838,8 @@ def _make_urans_monitor(
     startup_max_delta_t: Optional[float] = None,
     allow_quiet_startup_release: bool = False,
     solver_active_seconds: Callable[[], float | None] | None = None,
+    preserve_recovery_numerics: bool = False,
+    allow_target_extension: bool = True,
 ) -> Callable[[], None]:
     configured_max_courant = (
         solver_params.transient_max_courant
@@ -3804,7 +3849,7 @@ def _make_urans_monitor(
     impulse_recovery_armed = (
         tcase / URANS_IMPULSE_RECOVERY_MARKER
     ).is_file()
-    if impulse_recovery_armed:
+    if impulse_recovery_armed and not preserve_recovery_numerics:
         _restore_urans_impulse_recovery(
             tcase,
             fallback_max_delta_t=startup_max_delta_t,
@@ -3908,7 +3953,7 @@ def _make_urans_monitor(
                 # writes, but not enough to relax the conservative physical
                 # timestep.  Keep the startup maxDeltaT until the same two
                 # periods also carry the required publishable field frames.
-                if result.ok and not state.get("impulse_recovery_armed"):
+                if result.ok and not state.get("impulse_recovery_armed") and not preserve_recovery_numerics:
                     cadence_entries["maxDeltaT"] = write_interval
                 _set_control_dict_entries(
                     tcase / "system" / "controlDict",
@@ -3980,7 +4025,7 @@ def _make_urans_monitor(
                         {"stopAt": "writeNow", "runTimeModifiable": True},
                     )
                     state["stop_requested"] = True
-                else:
+                elif allow_target_extension:
                     target_period = state.get("target_period")
                     if target_period is None or abs(float(target_period) - period) / max(period, 1e-12) > 0.15:
                         extended_end = max(required_end, latest + period)
@@ -5706,6 +5751,26 @@ def _transient_attempt_deadlines(runner, spec, solver_params, n_proc, tier_deadl
     return {key: tier_deadline}
 
 
+def _saved_recovery_numerics(tcase: Path) -> tuple[dict[str, bytes], dict[str, float]] | None:
+    """Keep the active recorded rung, not the failed pass's earlier settings."""
+    if not (tcase / URANS_NUMERICAL_RECOVERY_DIR).exists():
+        return None
+    try:
+        dictionaries = {}
+        for name in ("fvSchemes", "fvSolution", "controlDict"):
+            path = tcase / "system" / name
+            if not path.is_file() or not 0 < path.stat().st_size <= _CONTINUATION_METADATA_MAX_BYTES:
+                raise ValueError(f"missing or oversized {name}")
+            dictionaries[name] = path.read_bytes()
+        control = dictionaries.pop("controlDict").decode("utf-8")
+        ceilings = {key: float(_continuation_control_entry(control, key)) for key in ("maxCo", "maxDeltaT")}
+        if not all(math.isfinite(value) and value > 0 for value in ceilings.values()):
+            raise ValueError("invalid numerical ceilings")
+        return dictionaries, ceilings
+    except (OSError, UnicodeError, ValueError, TypeError) as exc:
+        raise InfrastructureError("Saved numerical-recovery rung cannot be continued without its recorded controls") from exc
+
+
 def _run_transient_attempt(
     tcase: Path,
     airfoil,
@@ -5727,6 +5792,7 @@ def _run_transient_attempt(
     cancel_check: CancelCheck = None,
     deadline: float | None = None,
     solver_deadline: float | None = None,
+    allow_target_extension: bool = True,
 ) -> Optional[TransientResult]:
     _check_cancel(cancel_check)
     reconstruction_timeout = _precise_mpi_reconstruction_timeout(
@@ -5740,6 +5806,11 @@ def _run_transient_attempt(
             )
         if max_delta_t is None:
             max_delta_t = STARTUP_MAX_DELTA_T_FACTOR * delta_t
+    recovery_numerics = _saved_recovery_numerics(tcase)
+    if recovery_numerics is not None:
+        recorded_step = recovery_numerics[1]["maxDeltaT"]
+        max_delta_t = min(max_delta_t or recorded_step, recorded_step)
+        delta_t = min(delta_t, max_delta_t)
     # Fresh attempt = fresh verdict: a marker left by a condemned earlier stage
     # (e.g. the steady init) must not poison this pimpleFoam pass.
     clear_divergence_condemnation(tcase)
@@ -5779,6 +5850,7 @@ def _run_transient_attempt(
         pass_delta_t: float,
         pass_max_delta_t: float | None,
         settled_max_courant: float | None,
+        preserve_recovery_numerics: bool = False,
     ) -> tuple[object, float, str | None, bool, OpenFOAMError | None]:
         nonlocal wall_seconds
         remaining = float(timeout)
@@ -5812,11 +5884,20 @@ def _run_transient_attempt(
             write_interval=write_interval,
             max_delta_t=pass_max_delta_t,
         )
+        if preserve_recovery_numerics and recovery_numerics is not None:
+            dictionaries, ceilings = recovery_numerics
+            for name, content in dictionaries.items():
+                (tcase / "system" / name).write_bytes(content)
+            step_ceiling = min(ceilings["maxDeltaT"], pass_max_delta_t or ceilings["maxDeltaT"])
+            _set_control_dict_entries(tcase / "system" / "controlDict", {
+                "maxCo": min(ceilings["maxCo"], pass_params.transient_max_courant),
+                "maxDeltaT": step_ceiling, "deltaT": min(pass_delta_t, step_ceiling),
+            })
         # write_transient refreshes generated dictionaries for every same-case
         # continuation chunk.  Reapply a previously armed recovery rung before
         # the solver starts so a clean suffix cannot silently fall back to the
         # looser numerics that produced its condemned prefix.
-        if (tcase / URANS_IMPULSE_RECOVERY_MARKER).is_file():
+        if (tcase / URANS_IMPULSE_RECOVERY_MARKER).is_file() and not preserve_recovery_numerics:
             _restore_urans_impulse_recovery(
                 tcase,
                 fallback_max_delta_t=pass_max_delta_t,
@@ -5824,6 +5905,8 @@ def _run_transient_attempt(
             )
         if is_density_based(runner):
             startup_delta_t = acoustic_startup_step(tcase, runner, pass_params.transient_max_courant)
+            if preserve_recovery_numerics and recovery_numerics is not None:
+                startup_delta_t = min(startup_delta_t, recovery_numerics[1]["maxDeltaT"])
             _set_control_dict_entries(tcase / "system" / "controlDict", {"deltaT": startup_delta_t})
         # Arm the heartbeat march-rate watchdog for this chunk: it projects
         # trailing simulated-time progress against the bounded tier budget.
@@ -5866,6 +5949,8 @@ def _run_transient_attempt(
                 settled_max_courant=settled_max_courant,
                 startup_max_delta_t=pass_max_delta_t,
                 solver_active_seconds=lambda: case_solver_active_seconds(runner, spec),
+                preserve_recovery_numerics=preserve_recovery_numerics,
+                allow_target_extension=allow_target_extension,
             ),
         )
         wall_seconds += max(0.0, time.monotonic() - solve_started)
@@ -5894,6 +5979,8 @@ def _run_transient_attempt(
         )
 
     startup_max_courant = _urans_startup_max_courant(solver_params, runner, spec)
+    if recovery_numerics is not None:
+        startup_max_courant = min(startup_max_courant, recovery_numerics[1]["maxCo"])
     startup_params = solver_params.model_copy(
         update={
             "transient_max_courant": startup_max_courant
@@ -5904,7 +5991,8 @@ def _run_transient_attempt(
             startup_params,
             pass_delta_t=delta_t,
             pass_max_delta_t=max_delta_t,
-            settled_max_courant=float(solver_params.transient_max_courant),
+            settled_max_courant=None if recovery_numerics is not None else float(solver_params.transient_max_courant),
+            preserve_recovery_numerics=recovery_numerics is not None,
         )
     except BaseException:
         _remove_transient_recovery_checkpoint(checkpoint)
@@ -6649,7 +6737,7 @@ def _full_observation_chunk(
     ):
         return None
     if (
-        rate <= 0.0 or total_wall <= 0.0 or timeout <= 0.0
+        rate <= 0.0 or total_wall < 0.0 or timeout <= 0.0
         or horizon - span < minimum_chunk
         or chunk <= 0.0 or chunk >= proposed_chunk
     ):
@@ -6661,6 +6749,253 @@ def _full_observation_chunk(
     ):
         return None
     return chunk
+
+
+def _claim_full_observation(
+    tcase: Path, spec: CaseSpec, *, transient_start: float, chunk: float,
+    cost_origin: float, measured_wall: float, rate: float,
+    cost_basis: str = "current_job",
+) -> bool:
+    """Consume the same trajectory opportunity before any solver invocation."""
+    try:
+        with (tcase / URANS_FULL_OBSERVATION_MARKER).open("x") as marker:
+            json.dump({
+                "transient_start": transient_start,
+                "horizon_s": _no_shedding_min_observation_s(spec.speed, spec.chord),
+                "checkpoint_time": _latest_time(tcase) + chunk,
+                "requested_chunk_s": chunk,
+                "cost_origin": cost_origin,
+                "measured_wall_s": measured_wall,
+                "projected_wall_s": chunk / rate,
+                "cost_basis": cost_basis,
+            }, marker, sort_keys=True)
+            marker.write("\n")
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        raise InfrastructureError("Cannot retain FULL observation scheduling state") from exc
+    return True
+
+
+def _saved_transient_solve_cost(
+    tcase: Path, resume: TransientResume, coeff_paths: list[Path],
+) -> tuple[float, float, float] | None:
+    """Read an actual stopped solver's clock, never infer cost from history age.
+
+    A log can cover only the last restart, while force history covers many jobs.
+    Require its own mesh-time origin and a completed Time/ClockTime record at
+    the selected saved field, corroborated by the coefficient bytes. ClockTime
+    is the elapsed wall clock of that process, including its startup; using it
+    rather than CPU ExecutionTime also remains conservative for MPI. Missing,
+    reset, oversized, partial or mismatched records do not authorize a rate.
+    """
+    path = tcase / "log.pimpleFoam"
+    try:
+        before = path.stat()
+        if not path.is_file() or not 0 < before.st_size <= _CONTINUATION_SOLVER_LOG_MAX_BYTES:
+            return None
+        control = tcase / "system" / "controlDict"
+        if not control.is_file() or control.stat().st_size > _CONTINUATION_METADATA_MAX_BYTES:
+            return None
+        application = _continuation_control_entry(control.read_text(), "application")
+        if application not in {"pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"}:
+            return None
+        active = seen_solver = False
+        origin = pending = None
+        previous_time = previous_clock = None
+        measured = None
+        tolerance = 1e-9 * max(1.0, resume.resume_from - resume.transient_start)
+        with path.open("rb", buffering=1024**2) as log:
+            consumed = 0
+            while raw := log.readline(_CONTINUATION_SOLVER_LOG_MAX_LINE_BYTES + 1):
+                consumed += len(raw)
+                if len(raw) > _CONTINUATION_SOLVER_LOG_MAX_LINE_BYTES or consumed > before.st_size:
+                    return None
+                raw = raw.lstrip()
+                if not raw.startswith((b"Exec", b"Create mesh", b"Time")):
+                    continue
+                line = raw.decode("utf-8")
+                command = re.fullmatch(r"\s*Exec\s*:\s*(.*?)\s*", line)
+                if command:
+                    active = re.search(r"(?:^|\s)" + re.escape(application) + r"(?:\s|$)", command[1]) is not None
+                    if active:
+                        if seen_solver:
+                            return None
+                        seen_solver = True
+                    continue
+                if not active:
+                    continue  # MPI preparation/reconstruction clocks are not solver cost.
+                mesh = re.fullmatch(r"\s*Create mesh for time = (\S+)\s*", line)
+                step = re.fullmatch(r"\s*Time = (\S+)\s*", line)
+                clock = re.fullmatch(r"\s*ExecutionTime = \S+ s\s+ClockTime = (\S+) s\s*", line)
+                if mesh:
+                    if origin is not None:
+                        return None
+                    origin = float(mesh[1])
+                    if not math.isfinite(origin) or not resume.transient_start <= origin < resume.resume_from:
+                        return None
+                elif step:
+                    if pending is not None:
+                        return None
+                    pending = float(step[1])
+                    if not math.isfinite(pending):
+                        return None
+                elif clock and pending is not None:
+                    wall = float(clock[1])
+                    if (
+                        origin is None or not math.isfinite(wall) or wall < 0.0
+                        or pending <= origin
+                        or (previous_time is not None and pending <= previous_time)
+                        or (previous_clock is not None and wall < previous_clock)
+                    ):
+                        return None
+                    previous_time, previous_clock = pending, wall
+                    if wall > 0.0 and abs(pending - resume.resume_from) <= tolerance:
+                        measured = (origin, pending, wall)
+                    pending = None
+        after = path.stat()
+        if (
+            consumed != before.st_size or measured is None
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+        ):
+            return None
+        times, _cl, _cd, _cm = coefficient_series(coeff_paths)
+        invalid = coefficient_invalid_value_times(coeff_paths)
+        start, end, wall = measured
+        rate = (end - start) / wall
+        if (
+            not math.isfinite(rate) or rate <= 0.0
+            or not any(abs(_time_of(path) - start) <= tolerance for path in coeff_paths)
+            or ((times >= start - tolerance) & (times <= end + tolerance)).sum() < 8
+            or not (abs(times - end) <= tolerance).any()
+            or any(start - tolerance <= float(t) <= end + tolerance for t in invalid)
+        ):
+            return None
+        return measured
+    except (OSError, UnicodeError, ValueError, IndexError):
+        return None
+
+
+def _saved_full_resume_result(
+    tcase: Path, resume: TransientResume, spec: CaseSpec,
+    solver_params: SolverParams, coeff_paths: list[Path],
+) -> TransientResult:
+    """Reassess saved raw bytes for scheduling; never edit the failed source row."""
+    history = compute_force_history(
+        coeff_paths, spec.speed, spec.chord, solver_params.transient_discard_fraction,
+        target_cycles=int(solver_params.urans_min_periods),
+        alpha_deg=spec.aoa_deg, section_thickness_ratio=spec.section_thickness_ratio,
+    )
+    quiet = _force_history_for_no_shedding_horizon(
+        coeff_paths, spec, target_cycles=int(solver_params.urans_min_periods),
+    )
+    if is_no_shedding(quiet):
+        history = quiet
+    quality = evaluate_urans_quality(
+        tcase, history, spec.speed, spec.chord,
+        min_cycles=float(solver_params.urans_min_periods),
+        no_shedding_history=quiet, no_shedding_history_authoritative=True,
+    )
+    early_stopped = bool(_read_early_stop_marker(tcase))
+    quality = _grade_full_strict_stationarity(
+        tcase, coeff_paths, spec, solver_params, quality,
+        early_stopped=early_stopped,
+    )
+    return TransientResult(
+        avg=AveragedCoefficients(
+            cl=history.cl_mean, cd=history.cd_mean, cm=history.cm_mean,
+            cl_std=history.cl_rms, cd_std=history.cd_rms, cm_std=history.cm_rms,
+            samples=history.samples,
+        ),
+        case_dir=tcase, force_history=history, quality=quality,
+        start_time=resume.transient_start, end_time=resume.resume_from,
+        run_time=resume.resume_from - resume.transient_start,
+        refined=resume.source_refined or resume.transient_subdir.endswith("_refined"),
+        early_stopped=early_stopped, coeff_paths=coeff_paths,
+    )
+
+
+def _initial_full_resume_chunk(
+    tcase: Path, resume: TransientResume, spec: CaseSpec,
+    solver_params: SolverParams, runner, *, proposed_chunk: float,
+    initial_period: float, period: float | None, timeout: float,
+    started: float, deadline: float,
+) -> tuple[float, TransientResult | None]:
+    """Apply the existing FULL observation gate before a budget-stop restart.
+
+    Historical solver cost is an estimate for this one decision, not elapsed
+    time or measured progress of the new job. Subsequent chunks use only the
+    new job's measured rate. Ordinary affordable chunks retain their controls.
+    """
+    paths = _transient_coeff_selection(tcase, resume.transient_start)
+    if (
+        not paths or not math.isfinite(resume.transient_start)
+        or not math.isfinite(resume.resume_from) or resume.resume_from <= resume.transient_start
+        or _latest_time(tcase) != resume.resume_from
+        or read_transient_start_marker(tcase) != resume.transient_start
+        or any(_time_of(path) < resume.transient_start - 1e-9 for path in paths)
+    ):
+        raise InfrastructureError("Saved FULL continuation does not match the staged time lineage")
+    try:
+        saved = _saved_full_resume_result(tcase, resume, spec, solver_params, paths)
+    except (OSError, ValueError, IndexError, ZeroDivisionError) as exc:
+        raise InfrastructureError("Saved FULL continuation has unreadable force history") from exc
+    audit = saved.quality.clean_cycle_audit
+    exhausted = clean_cycle_recovery_exhausted(audit, fidelity="full")
+    if audit is not None and not exhausted:
+        # A three-period corrective tail cannot reset the original trajectory's
+        # physical cap. Count whole periods just as the live recovery loop does.
+        available_periods = clean_cycle_max_periods("full") - audit.physical_periods
+        proposed_chunk = min(proposed_chunk, available_periods * audit.period_s)
+
+    def current_budget() -> tuple[float, float]:
+        now = time.monotonic()
+        elapsed = max(0.0, now - started)
+        remaining = max(0.0, min(timeout - elapsed, deadline - now))
+        case_remaining = case_solver_remaining_seconds(runner, spec)
+        if case_remaining is not None:
+            remaining = min(remaining, case_remaining)
+        return elapsed, remaining
+
+    cost = None if exhausted else _saved_transient_solve_cost(tcase, resume, paths)
+    elapsed, remaining = current_budget()
+    if cost is not None:
+        cost_origin, cost_end, measured_wall = cost
+        rate = (cost_end - cost_origin) / measured_wall
+        projected = proposed_chunk / rate
+        if elapsed + projected <= URANS_REFINE_BUDGET_FRACTION * timeout and projected <= remaining:
+            return proposed_chunk, None
+        estimate = _continuation_period_estimate(tcase, saved, spec, solver_params)
+        span = max(0.0, _transient_physical_progress_time(tcase, saved) - resume.transient_start)
+        elapsed, remaining = current_budget()
+        observation = _full_observation_chunk(
+            tcase, saved, spec, solver_params, estimate=estimate,
+            transient_start=resume.transient_start, span=span,
+            proposed_chunk=proposed_chunk, rate=rate, total_wall=elapsed,
+            timeout=timeout, remaining_seconds=remaining,
+        )
+        if observation is not None and _claim_full_observation(
+            tcase, spec, transient_start=resume.transient_start, chunk=observation,
+            cost_origin=cost_origin, measured_wall=measured_wall, rate=rate,
+            cost_basis="saved_solver_log",
+        ):
+            return observation, None
+        detail = "the first chunk and eligible FULL observation cannot fit the remaining budget"
+    elif (
+        not exhausted and period is None and proposed_chunk <= 2.0 * initial_period
+        and remaining > 0.0 and elapsed < URANS_REFINE_BUDGET_FRACTION * timeout
+    ):
+        # Preserve the existing small no-period acquisition fallback. Do not
+        # turn unknown cost into a guessed rate for a large retained deficit.
+        return proposed_chunk, None
+    else:
+        detail = "saved solver timing is unavailable" if not exhausted else "the cumulative FULL clean-cycle recovery limit is exhausted"
+    saved.quality = _quality_with(
+        saved.quality, ok=False, can_refine=False,
+        reason=f"URANS integration {URANS_BUDGET_STOP_MARKER}: {detail}; {saved.quality.reason}",
+    )
+    return proposed_chunk, saved
 
 
 def _extend_transient_until_periods(
@@ -6928,22 +7263,12 @@ def _extend_transient_until_periods(
                 if observation_chunk is not None:
                     # Exclusive creation consumes the opportunity before launch.
                     # Even a partial/failed/interrupted call must not earn it again.
-                    try:
-                        with (tcase / URANS_FULL_OBSERVATION_MARKER).open("x") as marker:
-                            json.dump({
-                                "transient_start": transient_start,
-                                "horizon_s": _no_shedding_min_observation_s(spec.speed, spec.chord),
-                                "checkpoint_time": _latest_time(tcase) + observation_chunk,
-                                "requested_chunk_s": observation_chunk,
-                                "cost_origin": rate_origin if rate_origin is not None else transient_start,
-                                "measured_wall_s": total_wall,
-                                "projected_wall_s": observation_chunk / rate,
-                            }, marker, sort_keys=True)
-                            marker.write("\n")
-                    except FileExistsError:
+                    if not _claim_full_observation(
+                        tcase, spec, transient_start=transient_start, chunk=observation_chunk,
+                        cost_origin=rate_origin if rate_origin is not None else transient_start,
+                        measured_wall=total_wall, rate=rate,
+                    ):
                         observation_chunk = None
-                    except OSError as exc:
-                        raise InfrastructureError("Cannot retain FULL observation scheduling state") from exc
                 if observation_chunk is not None:
                     chunk_sim = observation_chunk
                     period_note += " (one bounded FULL raw-horizon observation)"
@@ -7151,11 +7476,15 @@ def _run_transient(
     job (cross-job continuation): mesh/steady/prepare stages are skipped, the
     transient restarts from latestTime, and grading/media run over the history
     merged from the transient's ORIGINAL start."""
+    if resume is not None:
+        subdir = _find_continuable_transient(case_dir, resume.transient_subdir)
+        resume.active_transient_subdir = subdir
     tcase = case_dir / subdir
     initial_period = physics.shedding_period(spec.speed, spec.chord, strouhal=TRANSIENT_INITIAL_STROUHAL)
     initial_delta_t = initial_period / 5000.0
     tier_deadline: Optional[float] = None
     if resume is not None:
+        resume_started = time.monotonic()
         # Staged continuation: the saved state IS the case — never wipe or
         # re-prepare it. The shared mesh already sits in constant/polyMesh.
         tmesh = resolved
@@ -7215,18 +7544,32 @@ def _run_transient(
             )
             write_interval = None
             delta_t = initial_delta_t
+        tier_deadline = time.monotonic() + float(timeout)
+        guarded_resume = resume.budget_stopped and solver_params.urans_fidelity == UransFidelity.full
+        if guarded_resume:
+            tier_deadline = resume_started + float(timeout)
+            chunk_sim, blocked = _initial_full_resume_chunk(
+                tcase, resume, spec, solver_params, runner,
+                proposed_chunk=chunk_sim, initial_period=initial_period, period=period,
+                timeout=float(timeout), started=resume_started, deadline=tier_deadline,
+            )
+            if blocked is not None:
+                return blocked
         logger.warning(
             "continuation: resuming transient %s from t=%g (merged history start t=%g) "
             "with wall budget %gs",
             tcase, resume.resume_from, transient_start, timeout,
         )
-        tier_deadline = time.monotonic() + float(timeout)
         first = _run_transient_attempt(
             tcase, airfoil, tmesh, patches, spec, fluid, roughness, solver_params,
             runner, n_proc, timeout,
             run_time=chunk_sim, delta_t=delta_t,
             write_interval=write_interval,
             max_delta_t=write_interval,
+            refined=resume.source_refined or subdir.endswith("_refined"),
+            # A stable monitor may stop early, but must not enlarge the
+            # first budget-checked chunk before the controller regrades.
+            allow_target_extension=not guarded_resume,
             coeff_start_time=transient_start,
             cancel_check=cancel_check,
             **_transient_attempt_deadlines(runner, spec, solver_params, n_proc, tier_deadline),
@@ -7403,6 +7746,8 @@ def _run_transient(
         )
         return first
     try:
+        if resume is not None:
+            resume.active_transient_subdir = refined_case.name
         refined = _run_transient_attempt(
             refined_case,
             airfoil,
@@ -8087,6 +8432,9 @@ def _finalize_outcome(
     ``MEDIA_BUDGET_FRACTION_DEFAULT * solver_timeout``); on breach the job
     completes with partial media and a loud quality warning.
     """
+    if resume is not None:
+        transient_subdir = resume.transient_subdir
+        outcome.continuation_transient_subdir = transient_subdir
     _check_cancel(cancel_check)
     coeff_files = _coeff_files(case_dir)
     steady_coeff: Optional[Path] = None
@@ -8220,7 +8568,9 @@ def _finalize_outcome(
             # before restoring its checkpoint; archive that bundle before the
             # outer batch catcher turns this into a typed unavailable result.
             refined_failure_dir = case_dir / f"{transient_subdir}_refined"
-            if (
+            if resume is not None:
+                failure_post_dir = case_dir / (resume.active_transient_subdir or transient_subdir)
+            elif (
                 refined_failure_dir.is_dir()
                 and (
                     refined_failure_dir / URANS_NUMERICAL_RECOVERY_DIR
@@ -8905,6 +9255,7 @@ def run_case(
         # Cross-job continuation: state exists — no mesh build, no steady
         # stage; the transient path in _finalize_outcome resumes from
         # latestTime and grades the merged history.
+        outcome.continuation_transient_subdir = resume.transient_subdir
         try:
             _check_cancel(cancel_check)
             effective, derived_warnings = effective_mesh_params_for_airfoil(
@@ -8925,6 +9276,7 @@ def run_case(
                 case_slug=case_slug,
                 media_budget_s=media_budget_s,
                 resume=resume,
+                transient_subdir=resume.transient_subdir,
                 urans_budget_s=urans_budget_s,
                 urans_mesh=urans_mesh,
                 urans_precalc_mesh=urans_precalc_mesh,

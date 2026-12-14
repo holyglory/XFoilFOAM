@@ -43,7 +43,9 @@ REQUIRED = {
         ("marched-remote-worker-submission", r"composes a sequential stage-2 marched multi-AoA remote execution$", 1),
     ],
     "stage-selection": [
-        ("catalog-independent-selection", r"keeps campaign preselection independent of a large evidence catalog while preserving linked-fit priority", 1),
+        *[(f"catalog-independent-selection-{variant}",
+           rf"keeps campaign preselection independent of a large evidence catalog while preserving linked-fit priority \({variant}\)$", 1)
+          for variant in ("fresh", "missing-generation-stats")],
         ("physically-stopped-gap", r"settles physically stopped benchmark gaps with exhausted measured angles beside 8,208 open precise units", 1),
         ("immutable-stage-closure", r"appends immutable stage-[23] closure history after the same units are reopened", 2),
     ],
@@ -82,6 +84,7 @@ REQUIRED = {
         ("legacy-lost-live-lease", r"authenticated legacy destination recovery: lost-live-lease$", 1),
     ],
     "ordinary-original": [
+        ("isolated-original-owner", r"refuses unpinned, mismatched and shared databases before committing ordinary worker fixtures$", 1),
         ("registered-api-and-signed-pg-custody", r"authenticates ordinary restore through the real registered API and PG custody, refuses changed owners and exact generation drift", 1),
     ],
     "recovery-operations": [
@@ -205,6 +208,17 @@ REQUIRED = {
         ("full-observation-affordability", r"\btests\.test_no_shedding_urans test_full_observation_requires_useful_affordable_progress\[.*\]$", 11),
         ("full-observation-terminal-guards", r"\btests\.test_no_shedding_urans test_full_observation_preserves_terminal_and_periodic_guards\[.*\]$", 22),
         ("full-observation-single-chunk", r"\btests\.test_no_shedding_urans test_full_observation_partial_chunk_is_not_retried\[.*\]$", 5),
+        ("resume-origin-first-step", r"\btests\.test_no_shedding_urans test_full_resume_first_call_uses_saved_clock_and_real_grade\[.*\]$", 6),
+        ("resume-first-step-refusals", r"\btests\.test_no_shedding_urans test_full_resume_refuses_unjustified_first_observation\[.*\]$", 11),
+        ("resume-clock-streaming", r"\btests\.test_no_shedding_urans test_full_resume_streams_solver_log_with_independent_bounds\[.*\]$", 5),
+        ("resume-used-marker", r"\btests\.test_no_shedding_urans test_full_resume_partial_observation_keeps_marker_and_failed_grade$", 1),
+        ("resume-clock-required", r"\btests\.test_no_shedding_urans test_full_resume_without_clock_preserves_only_existing_small_acquisition\[.*\]$", 2),
+        ("resume-archive-clock", r"\btests\.test_continuation test_archived_continuation_restores_recovery_provenance_and_exact_solver_clock$", 1),
+        ("resume-clock-path", r"\btests\.test_continuation test_archived_continuation_clock_cannot_escape_selected_trajectory\[.*\]$", 3),
+        ("resume-fidelity-rung", r"\btests\.test_continuation test_staged_numerical_recovery_keeps_recorded_active_rung\[.*\]$", 2),
+        ("resume-cumulative-limit", r"\btests\.test_continuation test_full_resume_cannot_reset_cumulative_clean_cycle_limit$", 1),
+        ("resume-tail-limit", r"\btests\.test_continuation test_full_resume_corrective_tail_only_uses_remaining_measured_period$", 1),
+        ("resume-selected-trajectory", r"\btests\.test_continuation test_execute_job_selected_trajectory_reaches_solver_grade_and_publication\[.*\]$", 6),
         ("compressible-live-archives", r"test_compressible_continuation_preserves_original_restart_inputs", 18),
         ("missing-original-inputs", r"test_compressible_continuation_rejects_missing_original_restart_inputs", 34),
         ("incomplete-fields", r"test_compressible_continuation_rejects_incomplete_checkpoint_fields", 6),

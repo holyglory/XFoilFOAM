@@ -102,8 +102,10 @@ def _coeff_rows(t_start: float, t_end: float, dt: float = 0.001, cl0: float = 0.
         cl = cl0 + 0.05 * math.sin(2 * math.pi * t / PERIOD_S)
         cd = 0.2 + 0.01 * math.sin(2 * math.pi * t / PERIOD_S + 0.7)
         row = [t, cd, 0.0, 0.0, cl, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0]
-        lines.append(" ".join(f"{v:.6g}" for v in row))
-        t += dt
+        # A 600-second initialization coordinate must not round distinct
+        # physical samples onto the same millisecond timestamp.
+        lines.append(f"{t:.17g} " + " ".join(f"{v:.6g}" for v in row[1:]))
+        t = t_start + (len(lines) - 1) * dt
     return "\n".join(lines) + "\n"
 
 
@@ -502,6 +504,9 @@ def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
     tcase = _make_saved_case(src)
     observation_state = '{"requested_chunk_s": 0.02}\n'
     (tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).write_text(observation_state)
+    recovery = tcase / pipeline.URANS_NUMERICAL_RECOVERY_DIR / "v2" / "event_001"
+    recovery.mkdir(parents=True)
+    (recovery / "failure.json").write_text('{"classification":"numerical"}\n')
     dst = tmp_path / "new_job" / "cases" / "c0p1_u25_a15"
 
     source = stage_continuation_case(src, dst)
@@ -516,6 +521,8 @@ def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
     assert (dst / "transient" / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat").is_file()
     assert read_transient_start_marker(dst / "transient") == 0.0
     assert (dst / "transient" / pipeline.URANS_FULL_OBSERVATION_MARKER).read_text() == observation_state
+    copied_recovery = dst / "transient" / recovery.relative_to(tcase)
+    assert (copied_recovery / "failure.json").read_bytes() == (recovery / "failure.json").read_bytes()
     # Bulk field data hardlinks (same volume); mutable files are REAL copies.
     src_u = src / "transient" / "0.1" / "U"
     dst_u = dst / "transient" / "0.1" / "U"
@@ -531,6 +538,109 @@ def test_stage_continuation_copies_state_and_locates_restart(tmp_path):
     assert not (dst / "transient" / "VTK").exists()
     assert not (dst / "transient" / "processor0").exists()
     assert not (dst / "transient" / "divergence_condemned.json").exists()
+
+
+def test_archived_continuation_restores_recovery_provenance_and_exact_solver_clock(tmp_path):
+    src = tmp_path / "source" / "cases" / "saved"
+    tcase = _make_saved_case(src)
+    _write_source_job_metadata(src, engine_identity=OPENCFD_2606_IDENTITY,
+        quality_warnings=[pipeline.URANS_BUDGET_STOP_MARKER], continuation_transient_subdir="transient")
+    log_bytes = (
+        b"Exec : pimpleFoam\nCreate mesh for time = 0\n"
+        b"Time = 0.05\nExecutionTime = 20 s  ClockTime = 100 s\n"
+        b"Time = 0.1\nExecutionTime = 40 s  ClockTime = 200 s\n"
+    )
+    (tcase / "log.pimpleFoam").write_bytes(log_bytes)
+    event = tcase / pipeline.URANS_NUMERICAL_RECOVERY_DIR / "v2" / "event_001" / "pass_1_numerical"
+    event.mkdir(parents=True)
+    event_bytes = b'{"classification":"numerical","startTime":0}\n'
+    (event / "failure.json").write_bytes(event_bytes)
+    outcome = CaseOutcome(spec=SPEC, reynolds=166666, engine=get_settings().engine_runtime_identity())
+    pipeline._archive_case_evidence(src, tcase, outcome)
+    archive = src / "evidence" / "engine_evidence.tar.zst"
+    protected = _sha256(archive)
+    shutil.rmtree(tcase)
+    dst = tmp_path / "restored"
+    staged = stage_continuation_case(src, dst, aoa_deg=SPEC.aoa_deg,
+                                     expected_engine=OPENCFD_2606_IDENTITY)
+    assert staged.budget_stopped
+    restored = dst / staged.transient_subdir
+    assert (restored / "log.pimpleFoam").read_bytes() == log_bytes
+    assert (restored / event.relative_to(tcase) / "failure.json").read_bytes() == event_bytes
+    resume = TransientResume(staged.transient_start, staged.resume_from,
+                             transient_subdir=staged.transient_subdir)
+    paths = pipeline._transient_coeff_selection(restored, resume.transient_start)
+    assert pipeline._saved_transient_solve_cost(restored, resume, paths) == (0.0, 0.1, 200.0)
+    assert _sha256(archive) == protected
+
+
+@pytest.mark.parametrize("trajectory", ["../transient", "transient/../../other", "/tmp/transient"])
+def test_archived_continuation_clock_cannot_escape_selected_trajectory(tmp_path, trajectory):
+    with pytest.raises(ContinuationPermanentError, match="unsafe transient trajectory"):
+        pipeline._materialize_archived_continuation_case(
+            tmp_path / "archive", tmp_path / "staged", trajectory,
+        )
+    assert not (tmp_path / "staged").exists()
+
+
+@pytest.mark.parametrize("missing_controls", [False, True])
+def test_staged_numerical_recovery_keeps_recorded_active_rung(tmp_path, missing_controls):
+    src = tmp_path / "source" / "cases" / "saved"
+    original = _make_saved_case(src)
+    recovery = original / pipeline.URANS_NUMERICAL_RECOVERY_DIR / "v2" / "event_001"
+    recovery.mkdir(parents=True)
+    (recovery / "failure.json").write_text('{"classification":"numerical"}\n')
+    schemes = "FoamFile { object fvSchemes; }\ndivSchemes { div(phi,U) Gauss upwind; }\n"
+    solution = "FoamFile { object fvSolution; }\nPIMPLE { nOuterCorrectors 4; nCorrectors 3; }\n"
+    (original / "system" / "fvSchemes").write_text(schemes)
+    (original / "system" / "fvSolution").write_text(solution)
+    # This older impulse ceiling must not overwrite the later recorded rung.
+    (original / pipeline.URANS_IMPULSE_RECOVERY_MARKER).write_text(
+        '{"max_courant":0.5,"max_delta_t":0.001}\n'
+    )
+    control = "application pimpleFoam;\nmaxCo 0.2;\nmaxDeltaT 1e-6;\n"
+    if missing_controls:
+        control = "application pimpleFoam;\n"
+    (original / "system" / "controlDict").write_text(control)
+    solver = SolverParams(force_transient=True, urans_fidelity="full", urans_min_periods=7,
+        transient_max_courant=4.0, transient_discard_fraction=0.0, transient_auto_refine=False, write_images=[])
+    _write_source_job_metadata(src, engine_identity=OPENCFD_2606_IDENTITY, solver=solver,
+                              continuation_transient_subdir="transient")
+    protected = {p.relative_to(src): _sha256(p) for p in src.rglob("*") if p.is_file()}
+    dst = tmp_path / "continued"
+    staged = stage_continuation_case(src, dst, aoa_deg=SPEC.aoa_deg, expected_engine=OPENCFD_2606_IDENTITY)
+    calls = []
+
+    class Solver:
+        def solver(self, case_dir, *args, **kwargs):
+            calls.append(case_dir)
+            assert (case_dir / "system" / "fvSchemes").read_text() == schemes
+            assert (case_dir / "system" / "fvSolution").read_text() == solution
+            active = (case_dir / "system" / "controlDict").read_text()
+            assert float(pipeline._continuation_control_entry(active, "maxCo")) == 0.2
+            assert float(pipeline._continuation_control_entry(active, "maxDeltaT")) <= 1e-6
+            assert float(pipeline._continuation_control_entry(active, "deltaT")) <= 1e-6
+            _write_time_dir(case_dir, "0.12")
+            coeff = case_dir / "postProcessing" / "forceCoeffs1" / "0.1" / "coefficient.dat"
+            coeff.parent.mkdir(parents=True)
+            coeff.write_text(_coeff_rows(0.1005, 0.12, dt=0.0005))
+            return RunResult("pimpleFoam", 124, "Time = 0.12\n", timed_out=True)
+
+    def run():
+        return pipeline._run_transient(
+            dst, None, MeshParams(), SPEC, FLUID, RoughnessParams(), solver, Solver(), 1, 43200,
+            resume=TransientResume(staged.transient_start, staged.resume_from,
+                                   transient_subdir=staged.transient_subdir),
+        )
+
+    if missing_controls:
+        with pytest.raises(InfrastructureError, match="recorded controls"):
+            run()
+        assert not calls
+    else:
+        result = run()
+        assert len(calls) == 1 and not result.quality.ok
+    assert {p.relative_to(src): _sha256(p) for p in src.rglob("*") if p.is_file()} == protected
 
 
 def test_continuation_uses_bounded_case_metadata_when_batch_result_is_oversized(
@@ -1212,6 +1322,11 @@ def test_archived_continuation_preserves_exact_transient_start_marker(tmp_path):
         dst / "transient" / pipeline.URANS_EARLY_STOP_MARKER
     ).read_text() == early_stop_bytes
     assert (dst / "transient" / pipeline.URANS_FULL_OBSERVATION_MARKER).read_text() == observation_state
+    restored_failure = dst / "transient" / failed_pass.relative_to(tcase)
+    assert (restored_failure / "failure.json").read_text() == (
+        '{"classification":"numerical","uransRecoveryVersion":2}\n'
+    )
+    assert (restored_failure / "log.pimpleFoam").read_text() == "first pass divergence\n"
 
 
 def test_live_continuation_resumes_exact_selected_refined_trajectory(tmp_path):
@@ -1244,6 +1359,7 @@ def test_live_continuation_resumes_exact_selected_refined_trajectory(tmp_path):
     )
 
     assert source.transient_subdir == "transient_refined"
+    assert source.source_refined
     assert source.resume_from == pytest.approx(0.2)
     assert source.transient_start == pytest.approx(0.012345)
     assert (dst / "transient_refined" / "0.2" / "U").read_text() == (
@@ -1296,6 +1412,7 @@ def test_refined_trajectory_archive_preserves_exact_start_marker(tmp_path):
     )
 
     assert source.transient_subdir == "transient"
+    assert source.source_refined
     assert source.resume_from == pytest.approx(0.25)
     assert source.transient_start == pytest.approx(0.023456)
     assert read_transient_start_marker(dst / "transient") == pytest.approx(
@@ -1699,6 +1816,59 @@ def test_transient_start_recovery_without_marker(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
+def test_full_resume_cannot_reset_cumulative_clean_cycle_limit(tmp_path):
+    case_dir = tmp_path / "continued"
+    tcase = _make_saved_case(case_dir, latest="0.3")
+    coeff = tcase / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat"
+    coeff.write_text(_coeff_rows(0.00025, 0.3, dt=0.00025))
+    for index in range(1, 600):
+        _write_time_dir(tcase, f"{index*0.0005:.17g}")
+    solver = SolverParams(force_transient=True, urans_fidelity="full", urans_min_periods=7,
+                          transient_discard_fraction=0.4, write_images=[])
+
+    class NoMoreSolver:
+        def solver(self, *args, **kwargs):
+            raise AssertionError("a new job must not reset the FULL physical-period cap")
+
+    result = pipeline._run_transient(
+        case_dir, None, MeshParams(), SPEC, FLUID, RoughnessParams(), solver,
+        NoMoreSolver(), 1, 43200,
+        resume=TransientResume(0.0, 0.3, budget_stopped=True),
+    )
+    assert result is not None and not result.quality.ok
+    assert "cumulative FULL clean-cycle recovery limit" in result.quality.reason
+    assert result.quality.clean_cycle_audit.physical_periods >= 12
+
+
+def test_full_resume_corrective_tail_only_uses_remaining_measured_period(tmp_path):
+    # Eleven whole periods measured from the original start. A corrective
+    # request for three more must stop for grading after one.
+    latest = 0.235
+    tcase = _make_saved_case(tmp_path / "continued", latest=str(latest))
+    coeff = tcase / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat"
+    coeff.write_text(_coeff_rows(0.00025, 0.2, dt=0.00025))
+    restarted = coeff.parent.parent / "0.2" / "coefficient.dat"
+    restarted.parent.mkdir()
+    restarted.write_text(_coeff_rows(0.2, latest, dt=0.00025))
+    for index in range(1, 470):
+        _write_time_dir(tcase, f"{index*0.0005:.17g}")
+    (tcase / "log.pimpleFoam").write_text(
+        "Exec : pimpleFoam\nCreate mesh for time = 0.2\n"
+        "Time = 0.235\nExecutionTime = 1 s  ClockTime = 100 s\n"
+    )
+    solver = SolverParams(force_transient=True, urans_fidelity="full", urans_min_periods=7,
+                          transient_discard_fraction=0.4, write_images=[])
+    resume = TransientResume(0.0, latest, corrective_tail_periods=3, budget_stopped=True)
+    now = pipeline.time.monotonic()
+    chunk, blocked = pipeline._initial_full_resume_chunk(
+        tcase, resume, SPEC, solver, None, proposed_chunk=3 * PERIOD_S,
+        initial_period=0.008, period=PERIOD_S, timeout=43200, started=now, deadline=now+43200,
+    )
+    assert blocked is None
+    assert chunk == pytest.approx(PERIOD_S, rel=0.02)
+    assert not (tcase / pipeline.URANS_FULL_OBSERVATION_MARKER).exists()
+
+
 @pytest.mark.parametrize("family", [None, "rhoPimpleFoam"])
 @pytest.mark.parametrize("source_storage", ["live", "canonical"])
 def test_resume_restarts_from_latest_time_and_merges_both_segments(
@@ -2059,10 +2229,11 @@ def test_execute_job_continuation_wiring(monkeypatch, naca0012_selig_text):
     captured = {}
     completed_count_observations: list[bool] = []
     source = ContinuationSource(
-        transient_subdir="transient",
+        transient_subdir="transient_a3",
         transient_start=0.42,
         resume_from=1.1,
         corrective_tail_periods=pipeline.URANS_NONSTATIONARY_EXTENSION_PERIODS,
+        budget_stopped=True,
     )
 
     def fake_stage(
@@ -2137,6 +2308,8 @@ def test_execute_job_continuation_wiring(monkeypatch, naca0012_selig_text):
     resume = captured["resume"]
     assert isinstance(resume, TransientResume)
     assert resume.transient_start == 0.42 and resume.resume_from == 1.1
+    assert resume.transient_subdir == "transient_a3"
+    assert resume.budget_stopped
     assert resume.corrective_tail_periods == pytest.approx(
         pipeline.URANS_NONSTATIONARY_EXTENSION_PERIODS
     )
@@ -2150,6 +2323,114 @@ def test_execute_job_continuation_wiring(monkeypatch, naca0012_selig_text):
     assert points[0].fidelity == "urans_full"
     assert points[0].continuation_transient_subdir == "transient_refined"
     assert completed_count_observations == [True]
+
+
+@pytest.mark.parametrize("origin", [0.0, 600.0])
+@pytest.mark.parametrize("timed_out", [False, True, "launch-failed"],
+                         ids=["new-evidence", "failed-evidence", "early-failure"])
+def test_execute_job_selected_trajectory_reaches_solver_grade_and_publication(
+    tmp_path, monkeypatch, naca0012_selig_text, origin, timed_out,
+):
+    """Keep the real staging/job/finalizer/solver adapter/grade/publication chain.
+
+    The process double writes coefficients and fields at the requested time;
+    no grade, staging or finalization boundary is mocked. A valid but wrong
+    default sibling must neither run nor replace the selected attempt's name.
+    """
+    settings = get_settings().model_copy(update={
+        "data_dir": tmp_path / "data", "cpu_token_state_path": tmp_path / "cpu.json",
+        "worker_cpu_budget": 1, "mesh_cpu_budget": 1,
+    })
+    store = JobStore(settings)
+    request = _continuation_request(naca0012_selig_text, solver=SolverParams(
+        force_transient=True, urans_fidelity="full", urans_min_periods=7,
+        transient_discard_fraction=0.0, transient_auto_refine=False, write_images=[],
+    ))
+    cf = request.continue_from
+    src = store.cases_dir(cf.engine_job_id) / cf.case_slug
+    original = _make_saved_case(src)
+    for path in list(original.iterdir()):
+        if path.is_dir():
+            try:
+                t = float(path.name)
+            except ValueError:
+                continue
+            if origin:
+                path.rename(original / f"{origin+t:.16g}")
+    shutil.rmtree(original / "postProcessing")
+    coeff = original / "postProcessing" / "forceCoeffs1" / f"{origin:g}" / "coefficient.dat"
+    coeff.parent.mkdir(parents=True)
+    coeff.write_text(_coeff_rows(origin+0.00025, origin+0.1, dt=0.00025))
+    for index in range(1, 200):
+        _write_time_dir(original, f"{origin+index*0.0005:.16g}")
+    write_transient_start_marker(original, origin)
+    (original / "log.pimpleFoam").write_text(
+        f"Exec : pimpleFoam\nCreate mesh for time = {origin:g}\n"
+        f"Time = {origin+0.1:.16g}\nExecutionTime = 2 s  ClockTime = 100 s\n"
+    )
+    selected = src / "transient_a3"
+    original.rename(selected)
+    shutil.copytree(selected, src / "transient")
+    _write_time_dir(src / "transient", f"{origin+0.3:.16g}")
+    wrong_refined = src / f"{selected.name}_refined"
+    shutil.copytree(selected, wrong_refined)
+    (wrong_refined / pipeline.URANS_NUMERICAL_RECOVERY_DIR).mkdir()
+    (wrong_refined / pipeline.URANS_NUMERICAL_RECOVERY_DIR / "failure.json").write_text(
+        '{"classification":"unrelated sibling failure"}\n'
+    )
+    _write_source_job_metadata(src, engine_identity=OPENCFD_2606_IDENTITY,
+                               solver=request.solver, continuation_transient_subdir=selected.name,
+                               quality_warnings=[pipeline.URANS_BUDGET_STOP_MARKER])
+    protected = {p.relative_to(src): _sha256(p) for p in src.rglob("*") if p.is_file()}
+    calls = []
+
+    class ProcessRunner:
+        external_paths_visible = True
+
+        def __init__(self):
+            self.settings = settings
+
+        def solver(self, case_dir, app, n_proc, *, restart, **kwargs):
+            assert case_dir.name == selected.name and restart and app == "pimpleFoam"
+            control = (case_dir / "system" / "controlDict").read_text()
+            start = float(re.search(r"\bstartTime\s+([^;]+);", control)[1])
+            end = float(re.search(r"\bendTime\s+([^;]+);", control)[1])
+            calls.append((case_dir, start, end))
+            if timed_out == "launch-failed":
+                raise InfrastructureError("isolated process launch failure")
+            actual_end = start + (end-start) * (0.25 if timed_out else 1.0)
+            segment = case_dir / "postProcessing" / "forceCoeffs1" / f"{start:.17g}" / "coefficient.dat"
+            segment.parent.mkdir(parents=True, exist_ok=True)
+            segment.write_text(_coeff_rows(start+0.00025, actual_end, dt=0.00025))
+            n = max(1, math.ceil((actual_end-start)/0.0005))
+            for index in range(1, n+1):
+                _write_time_dir(case_dir, f"{start+(actual_end-start)*index/n:.16g}")
+            return RunResult(app, 124 if timed_out else 0, f"Time = {actual_end:.17g}\n",
+                             timed_out=timed_out)
+
+        def application(self, case_dir, app, **kwargs):
+            assert app not in {"blockMesh", "simpleFoam"}
+            return RunResult(app, 0, "")
+
+    monkeypatch.setattr(jobs, "get_runner", lambda _settings: ProcessRunner())
+    monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
+    result = jobs.execute_job("selected-trajectory-job", request, store=store, settings=settings)
+    assert calls and calls[0][1] == pytest.approx(origin+0.1)
+    assert all(path.name == selected.name for path, _start, _end in calls)
+    rows = result.polars[0].attempts if timed_out else result.polars[0].points
+    assert len(rows) == 1
+    point = rows[0]
+    assert point.continuation_transient_subdir == selected.name
+    assert point.fidelity == "urans_full"
+    if timed_out != "launch-failed":
+        assert point.force_history is not None
+    assert point.converged is (not timed_out)
+    assert bool(point.error) is bool(timed_out)
+    assert point.evidence_artifacts
+    assert pipeline.read_transient_start_marker(calls[0][0]) == origin
+    assert {p.relative_to(src): _sha256(p) for p in src.rglob("*") if p.is_file()} == protected
+    persisted = store.read_result(result.job_id)
+    assert persisted is not None and persisted.model_dump() == result.model_dump()
 
 
 @pytest.mark.parametrize("source_metadata", [False, True], ids=["missing-job", "missing-case"])

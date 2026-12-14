@@ -678,6 +678,9 @@ def execute_job(
             transient_start=source.transient_start,
             resume_from=source.resume_from,
             corrective_tail_periods=source.corrective_tail_periods,
+            transient_subdir=source.transient_subdir,
+            budget_stopped=source.budget_stopped,
+            source_refined=source.source_refined,
         )
 
         def continuation_phase_progress(
