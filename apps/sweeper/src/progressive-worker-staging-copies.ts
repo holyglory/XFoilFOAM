@@ -27,10 +27,32 @@ const stableHeader = sql`((r.report - ARRAY['sequence','result','archivedReport'
 const limitBytes = 8 * 1024 ** 2;
 const limitRows = 32;
 
+// Preserve exact numeric spellings without conflating a number with an
+// unknown object that happens to contain a "text" key. This is comparison
+// only; canonical transport signatures keep their existing serializer.
+export function reportTokenIdentity(value: ReportJson): string {
+  if (value instanceof ReportJsonNumber) return value.text;
+  if (Array.isArray(value))
+    return "[" + value.map(reportTokenIdentity).join(",") + "]";
+  if (value !== null && typeof value === "object")
+    return (
+      "{" +
+      Object.entries(value)
+        .sort(([a], [b]) => a.localeCompare(b, "en"))
+        .map(
+          ([key, item]) =>
+            JSON.stringify(key) + ":" + reportTokenIdentity(item),
+        )
+        .join(",") +
+      "}"
+    );
+  return JSON.stringify(value);
+}
+
 // Preserve every reported physical case, running flag, limit and unknown
 // budget field. Only the two changing clocks observed in historical polls
 // are omitted. Token-preserving JSON also distinguishes numeric spellings.
-function budgetIdentity(report: ReportJson): string | undefined {
+export function budgetIdentity(report: ReportJson): string | undefined {
   const s = reportJsonObject(report).status;
   if (
     !s ||
@@ -75,7 +97,7 @@ function budgetIdentity(report: ReportJson): string | undefined {
       return undefined;
     fixed.push(physical);
   }
-  return JSON.stringify({ ...metadata, cases: fixed });
+  return reportTokenIdentity({ ...metadata, cases: fixed });
 }
 
 // All matching snapshots have the same scientific result. Reuse the SHA
@@ -117,16 +139,24 @@ function comparableHeader(report: ProgressiveRemoteReport) {
   return analysisContentHash({ ...fixed, status: progress });
 }
 
-/** The caller owns a transaction. Select and prove a bounded page BEFORE taking
- * an ingestion lease. Explicit per-sequence staging and archive readback remain
- * independent of this scheduling cache. */
-export async function coverHistoricalWorkerStagingCopies(
+/** Read-only during cold preparation; repeat with the ordinary owner lock
+ * before publishing coverage. The digest pins settings, lease, setup, promise
+ * and the latest actual stop proof without returning private settings. */
+export async function historicalWorkerStagingOwner(
   db: DB,
   job: string,
   sequence: number,
-): Promise<number> {
+  lock = false,
+  pin = false,
+) {
   const [owner] =
     await db.execute(sql`SELECT j.request_payload->'remoteProgressiveExecution' AS envelope,p.id::text AS promise,
+    ${
+      pin
+        ? sql`encode(sha256(convert_to(jsonb_build_array(to_jsonb(j.*),to_jsonb(p.*),to_jsonb(s.*),
+      (SELECT to_jsonb(stop.*) FROM public.progressive_worker_reports stop WHERE stop.sim_job_id=j.id ORDER BY stop.sequence DESC LIMIT 1))::text,'UTF8')),'hex')`
+        : sql`NULL::text`
+    } AS identity,
     s.remote_solver_registered_id::text AS solver FROM public.sim_jobs j JOIN public.sync_api_settings s ON s.id=1
     JOIN public.sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' AND p.registered_solver_id=s.remote_solver_registered_id
     WHERE j.id=${job}::uuid AND j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL
@@ -152,7 +182,19 @@ export async function coverHistoricalWorkerStagingCopies(
       AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_reports pending WHERE pending.sim_job_id=j.id AND pending.acknowledged_at IS NULL)
       AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_evidence_delivery_claims claim WHERE claim.sim_job_id=j.id AND claim.claim_expires_at>clock_timestamp())
       AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_delivery_failures f WHERE f.sim_job_id=j.id AND f.state='retry')
-    FOR UPDATE OF j SKIP LOCKED FOR SHARE OF p SKIP LOCKED`);
+    ${lock ? sql`FOR UPDATE OF j SKIP LOCKED FOR SHARE OF p${pin ? sql`,s` : sql``} SKIP LOCKED` : sql``}`);
+  return owner;
+}
+
+/** The caller owns a transaction. Select and prove a bounded page BEFORE taking
+ * an ingestion lease. Explicit per-sequence staging and archive readback remain
+ * independent of this scheduling cache. */
+export async function coverHistoricalWorkerStagingCopies(
+  db: DB,
+  job: string,
+  sequence: number,
+): Promise<number> {
+  const owner = await historicalWorkerStagingOwner(db, job, sequence, true);
   if (!owner) return 0;
   const [first] = await db.execute(sql`WITH original AS MATERIALIZED (
       SELECT public.resolve_progressive_report(r.report,r.result_payload_hash)::text AS body,r.content_signature,${stableHeader} AS stable
