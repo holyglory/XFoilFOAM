@@ -9004,10 +9004,10 @@ describe("progressive execution stop and settlement", () => {
   });
 
   it.each([
-    { stage: 2, history: false, state: "accepted", certificate: true },
-    { stage: 2, history: true, state: "needs_urans", certificate: false },
-    { stage: 3, history: false, state: "accepted", certificate: false },
-  ] as const)("excludes ambiguous RANS forces from fits and settlement before reclassification ($stage/$history/$state)", async ({ stage, history, state, certificate }) => {
+    [2, false, "accepted", true],
+    [2, true, "needs_urans", false],
+    [3, false, "accepted", false],
+  ] as const)("excludes ambiguous RANS forces from fits and settlement before reclassification (%s/%s/%s)", async (stage, history, state, certificate) => {
     const fixture = await ambiguousRansFitFixture(stage);
     const evidence = await fixture.save(60);
     const iterations = Array.from({ length: 200 }, (_, index) => 801 + index);
