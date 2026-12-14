@@ -519,9 +519,9 @@ it("rebuilds and historically replays a receipt-bearing fitted history across sh
           encode(sha256(convert_to('fit-acquisition-prediction-'||ordinal,'UTF8')),'hex') AS prediction_id
         FROM generate_series(1,512) ordinal`);
       await tx.execute(sql`INSERT INTO progressive_generation_targets(generation_id,target_id,recipes)
-        SELECT ${generation},target_id,'{}'::jsonb FROM fit_acquisition_background`);
+        SELECT ${generation}::uuid,target_id,'{}'::jsonb FROM fit_acquisition_background`);
       await tx.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage)
-        SELECT work_id,${generation},target_id,2 FROM fit_acquisition_background`);
+        SELECT work_id,${generation}::uuid,target_id,2 FROM fit_acquisition_background`);
       await tx.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg)
         SELECT unit_id,work_id,0 FROM fit_acquisition_background`);
       await tx.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,outcome)
@@ -554,18 +554,18 @@ it("rebuilds and historically replays a receipt-bearing fitted history across sh
       await tx.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,status,benchmark_only)
         VALUES(${successorGeneration},${epoch},${campaignId},${revisionId},'active',false)`);
       await tx.execute(sql`INSERT INTO progressive_generation_targets(generation_id,target_id,recipes)
-        SELECT ${successorGeneration},target_id,'{}'::jsonb FROM fit_acquisition_background
-        UNION ALL SELECT ${successorGeneration},${target},'{}'::jsonb`);
+        SELECT ${successorGeneration}::uuid,target_id,'{}'::jsonb FROM fit_acquisition_background
+        UNION ALL SELECT ${successorGeneration}::uuid,${target},'{}'::jsonb`);
       await tx.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage)
         VALUES(${successorWork},${successorGeneration},${target},2)`);
       await tx.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg) VALUES(${successorUnit},${successorWork},0)`);
       await tx.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage)
-        SELECT successor_work_id,${successorGeneration},target_id,2 FROM fit_acquisition_background WHERE ordinal<=61`);
+        SELECT successor_work_id,${successorGeneration}::uuid,target_id,2 FROM fit_acquisition_background WHERE ordinal<=61`);
       await tx.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg)
         SELECT successor_unit_id,successor_work_id,0 FROM fit_acquisition_background WHERE ordinal<=61`);
       await tx.execute(sql`INSERT INTO progressive_cfd_evidence_reuses(successor_unit_id,source_attempt_token,
         source_result_attempt_id,source_generation_id,source_evidence_signature)
-        SELECT background.successor_unit_id,background.token,receipt.result_attempt_id,${generation},${signature}
+        SELECT background.successor_unit_id,background.token,receipt.result_attempt_id,${generation}::uuid,${signature}
         FROM fit_acquisition_background background JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=background.token
         WHERE background.ordinal<=61`);
       await tx.execute(sql`INSERT INTO progressive_cfd_evidence_reuses(successor_unit_id,source_attempt_token,
@@ -586,7 +586,7 @@ it("rebuilds and historically replays a receipt-bearing fitted history across sh
       // None has direct evidence in this epoch or a reuse; the shared reuse set
       // must run only once, without hiding the later eligible prediction.
       await tx.execute(sql`INSERT INTO neuralfoil_predictions(id,epoch_id,target_id,payload)
-        SELECT prediction_id,${epoch},target_id,'{}'::jsonb FROM fit_acquisition_background WHERE ordinal>61`);
+        SELECT prediction_id,${epoch}::uuid,target_id,'{}'::jsonb FROM fit_acquisition_background WHERE ordinal>61`);
       await tx.execute(sql`INSERT INTO progressive_polar_fit_work(prediction_id,source_version,state,attempts,updated_at)
         SELECT prediction_id,1,'pending',0,clock_timestamp()-interval '1 day' FROM fit_acquisition_background WHERE ordinal>61`);
       await tx.execute(sql`UPDATE progressive_polar_fit_work SET updated_at=clock_timestamp() WHERE prediction_id=${predictionId}`);
