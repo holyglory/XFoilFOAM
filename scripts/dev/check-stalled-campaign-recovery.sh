@@ -33,7 +33,7 @@ PY
 
 case "$campaign_profile" in
   campaign)
-    campaign_pattern='preserves candidate-prefix eligibility|completion-aware precise|alternates measured operator-requeued steady repairs|gives required low initial FAST retries|keeps a reserved low initial FAST retry batch|prioritizes untouched initial fast anchors|inherits priority on new-profile enrollment|claims multiple precise units in order|ingests native NUL failure diagnostics|polls long-unpolled and incremental jobs|budget continuation checkpoint authority|uses the effective stage for remote|admits one exact saved-case FAST continuation|continues one bounded precise full-URANS case|reopens only settled FAST budget gaps|refuses FAST budget extension|reconciles budget stops without releasing work|progressive remote dispatch composes only after authenticated capabilities|prefers one complete registered short-work group|progressive durable stage transitions|closes settled fast anchors without a NeuralFoil prior|progressive remote dispatch pins one exact'
+    campaign_pattern='preserves candidate-prefix eligibility|completion-aware precise|alternates measured operator-requeued steady repairs|gives required low initial FAST retries|keeps a reserved low initial FAST retry batch|prioritizes untouched initial fast anchors|inherits priority on new-profile enrollment|claims multiple precise units in order|ingests native NUL failure diagnostics|polls long-unpolled and incremental jobs|budget continuation checkpoint authority|uses the effective stage for remote|admits one exact saved-case FAST continuation|continues one bounded precise full-URANS case|reopens only settled FAST budget gaps|refuses FAST budget extension|reconciles budget stops without releasing work|progressive remote dispatch composes only after authenticated capabilities|prefers one complete registered short-work group|progressive durable stage transitions|closes settled fast anchors without a NeuralFoil prior|progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop|composes a sequential stage-2 marched multi-AoA remote execution'
     set -- @aerodb/db test/campaign-profile-enrollment.test.ts -t "$campaign_pattern"
     ;;
   ordinary-original)
@@ -53,7 +53,7 @@ case "$campaign_profile" in
     set -- @aerodb/sweeper test/native-failure-diagnostic.test.ts test/reconcile-budget.test.ts test/progressive-terminal-mirror.test.ts
     ;;
   authority)
-    set -- @aerodb/sweeper test/progressive-cfd-jobs.test.ts test/progressive-remote-admission.test.ts test/admission-predicate-transitions.test.ts test/closed-progressive-retention.test.ts
+    set -- @aerodb/sweeper test/progressive-cfd-jobs.test.ts test/progressive-remote-admission.test.ts test/admission-predicate-transitions.test.ts test/closed-progressive-retention.test.ts test/progressive-parallel-admission.test.ts
     ;;
   registered-retention)
     set -- @aerodb/sweeper test/legacy-report-storage-custody-worker.test.ts -t 'native report custody, durable storage and normal readers'
@@ -65,7 +65,15 @@ case "$campaign_profile" in
     set -- @aerodb/sweeper test/media-repair.test.ts test/media-repair-worker-policy.test.ts
     ;;
   engine)
-    set -- tests/test_continuation.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_march_guard.py tests/test_solver_budget.py tests/test_rans_hold_continuation.py
+    # Private evidence stays outside the captured source. An explicit path is
+    # authoritative, including when invalid: the replay must fail, not skip.
+    if [[ -z "${XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR:-}" && -n "${HOME:-}" ]]; then
+      campaign_observation_dir="$HOME/.local/state/airfoils-pro/urans-observation-validation"
+      if [[ -d "$campaign_observation_dir" ]]; then
+        export XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR="$campaign_observation_dir"
+      fi
+    fi
+    set -- tests/test_continuation.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_march_guard.py tests/test_solver_budget.py tests/test_rans_hold_continuation.py tests/test_no_shedding_urans.py
     ;;
   engine-evidence)
     set -- tests/test_retention.py tests/test_evidence_archive_verify_api.py

@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -29,11 +30,15 @@ def diagnostic_report() -> ET.Element:
     return suite
 
 
-def verify(tmp_path: Path, suite: ET.Element, profile="diagnostics"):
+def verify(tmp_path: Path, suite: ET.Element, profile="diagnostics", *, evidence_dir=None):
     report = tmp_path / "report.xml"
     ET.ElementTree(suite).write(report, encoding="utf-8")
+    environment = dict(os.environ)
+    environment.pop("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR", None)
+    if evidence_dir is not None:
+        environment["XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR"] = str(evidence_dir)
     result = subprocess.run([sys.executable, str(CHECKER), profile, str(report)],
-                            capture_output=True, text=True, timeout=15)
+                            env=environment, capture_output=True, text=True, timeout=15)
     return result, ET.parse(tmp_path / "coverage.xml").getroot()
 
 
@@ -111,7 +116,8 @@ def completion_campaign_report() -> ET.Element:
         "waits for a refreshed fit without starving a different ready campaign",
         "closes settled fast anchors without a NeuralFoil prior (local)",
         "closes settled fast anchors without a NeuralFoil prior (remote)",
-        "progressive remote dispatch pins one exact request",
+        "progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop",
+        "composes a sequential stage-2 marched multi-AoA remote execution",
     ]
     for name in names:
         ET.SubElement(suite, "testcase", classname="test/campaign-profile-enrollment.test.ts", name=name)
@@ -125,7 +131,7 @@ def test_campaign_gate_requires_executed_completion_and_existing_priority_journe
 
 
 @pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
-@pytest.mark.parametrize("index", range(12))
+@pytest.mark.parametrize("index", [*range(12), 31, 32])
 def test_campaign_gate_refuses_missing_completion_or_policy_evidence(tmp_path, missing_kind, index):
     suite = completion_campaign_report()
     case = suite[index]
@@ -212,3 +218,229 @@ def test_driver_source_resolution_does_not_depend_on_snapshot_git_metadata(tmp_p
         assert "Unknown recovery check profile" in result.stderr
     else:
         assert "imports must resolve from the captured checkout" in result.stderr
+
+
+# These names/counts are independent of REQUIRED so removing a verifier guard
+# cannot silently remove its must-catch input as well.
+OBSERVATION_CASES = [
+    ("test_full_tentative_period_observes_steady_horizon_with_measured_cost", 12, "full-observation-measured-cost"),
+    ("test_full_observation_requires_useful_affordable_progress", 11, "full-observation-affordability"),
+    ("test_full_observation_preserves_terminal_and_periodic_guards", 22, "full-observation-terminal-guards"),
+    ("test_full_observation_partial_chunk_is_not_retried", 5, "full-observation-single-chunk"),
+]
+CONTINUATION_CASES = [
+    ("test_stage_continuation_copies_state_and_locates_restart", 1, "live-observation-state"),
+    ("test_archived_continuation_preserves_exact_transient_start_marker", 1, "archived-observation-state"),
+]
+PRIVATE_REPLAY = "test_full_observation_retained_real_prefix"
+SIDECAR_CASES = [
+    ("test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_source", 6, "ordinary-late-owner"),
+    ("test_ordinary_restore_rejects_malformed_sidecars", 66, "ordinary-malformed-sidecars"),
+    ("test_ordinary_restore_rejects_malformed_sidecar_fields", 170, "ordinary-malformed-sidecar-fields"),
+]
+PARALLEL_ADMISSION_CASES = [
+    "starts independent authorization requests without waiting for the first slow response",
+    "honors the existing configured single-request concurrency",
+    "retains full-capacity and safety holds before issuing any request",
+    "does not exceed remote capacity while filling assignment batches",
+    "shapes parallel one-slot and four-slot starts to exact headroom at the 96-slot cap",
+    "passes unaffordable assignment prefixes without authorizing or resizing them",
+    "withholds authorization for invalid slot weights while affordable siblings progress",
+    "shares overlapping intake passes while their exact weighted starts await authorization",
+    "queues rejected starts without waiting for a blocked stop endpoint or claiming stop proof",
+    "continues past stale assignment cleanup to reach later fresh assignments",
+    "applies the default per-tick admission bound across assignment batches",
+    "respects a smaller per-tick budget before issuing any start requests",
+]
+
+
+def pytest_report(groups) -> ET.Element:
+    suite = ET.Element("testsuite", name="pytest-format recovery fixture")
+    for module, name, count in groups:
+        for index in range(count):
+            suffix = f"[case-{index}]" if count > 1 else ""
+            ET.SubElement(suite, "testcase", classname=f"tests.{module}", name=name + suffix)
+    return suite
+
+
+def engine_report() -> ET.Element:
+    continuation = [
+        ("test_compressible_continuation_preserves_original_restart_inputs", 18),
+        ("test_compressible_continuation_rejects_missing_original_restart_inputs", 34),
+        ("test_compressible_continuation_rejects_incomplete_checkpoint_fields", 6),
+        ("test_compressible_continuation_rejects_wrong_case_solver", 12),
+        ("test_continuation_never_infers_solver_intent_from_case_properties", 6),
+        ("test_compressible_continuation_rejects_changed_stage_or_energy_recipe", 8),
+        ("test_resume_restarts_from_latest_time_and_merges_both_segments", 4),
+        ("test_precise_mpi_spent_solver_deadline_publishes_restart_without_more_solver_time", 8),
+        ("test_precise_mpi_publication_requires_complete_matching_rank_and_root_fields", 20),
+        ("test_precise_mpi_independent_publication_failure_never_claims_continuation", 3),
+        ("test_precise_mpi_publication_never_extends_explicit_infrastructure_deadline", 2),
+        ("test_precise_mpi_publication_preserves_cancellation", 3),
+        ("test_healthy_precise_mpi_keeps_its_existing_shared_timing", 1),
+        ("test_fast_and_unbudgeted_mpi_keep_the_original_shared_deadline", 2),
+        ("test_precise_serial_does_not_acquire_an_mpi_publication_stage", 1),
+        ("test_precise_mpi_march_stop_keeps_signal_policy_and_requires_saved_rank_fields", 1),
+        ("test_precise_mpi_streams_every_selected_restart_field_without_rereading_116_older_times", 2),
+        *[(name, count) for name, count, _ in CONTINUATION_CASES],
+    ]
+    suite = pytest_report([
+        *[("test_continuation", name, count) for name, count in continuation],
+        ("test_solver_budget", "test_initialization_retries_and_transient_share_one_budget", 1),
+        ("test_compressible_case", "test_dictionaries", 1),
+        ("test_compressible_execution", "test_execution", 1),
+        ("test_march_guard", "test_guard", 1),
+        ("test_rans_hold_continuation", "test_saved_hold", 1),
+        ("test_march_guard", "test_pipeline_march_marker_uses_remaining_physical_case_budget", 6),
+        ("test_march_guard", "test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpoint", 16),
+        *[("test_no_shedding_urans", name, count) for name, count, _ in OBSERVATION_CASES],
+    ])
+    ET.SubElement(suite, "testcase", classname="tests.test_no_shedding_urans", name=PRIVATE_REPLAY)
+    return suite
+
+
+def recovery_operations_report() -> ET.Element:
+    ordinary = [
+        ("test_ordinary_restore_authenticates_all_members_and_real_restart_reader_without_changing_originals", 1),
+        ("test_ordinary_restore_replay_retains_exact_existing_archive_and_never_fetches_again", 1),
+        ("test_ordinary_restore_rejects_corrupted_or_incomplete_archive_without_publication", 3),
+        ("test_local_proof_refuses_missing_archive_without_implicit_download", 1),
+        ("test_nonce_bound_local_proof_holds_native_owner_until_explicit_release", 4),
+        ("test_proof_wire_preserves_coalesced_frames", 1),
+        ("test_proof_wire_refuses_eof_or_timeout_before_release", 2),
+        *[(name, count) for name, count, _ in SIDECAR_CASES],
+    ]
+    return pytest_report([
+        *[("test_ordinary_original_recovery", name, count) for name, count in ordinary],
+        ("test_historical_original_recovery", "test_atomic_registered_original_recovery_preserves_completed_reclaim_and_foreground", 1),
+        ("test_deployment_storage_prune", "test_cleanup_and_core_guard_refuse_missing_or_symlinked_deploy_lock", 2),
+        ("test_deployment_storage_prune", "test_core_guard_shares_the_exact_deploy_inode_and_excludes_deployment", 1),
+        ("test_deployment_storage_prune", "test_real_top_level_installer_installs_and_validates_the_solver_core_dropin", 2),
+        ("test_deployment_storage_prune", "test_solver_core_soft_limit_is_inherited_and_reversible_for_the_exact_tree", 1),
+        ("test_deployment_storage_prune", "test_cleanup_bounds_releases_and_staging_without_touching_live_or_fresh_sources", 1),
+    ])
+
+
+def authority_report() -> ET.Element:
+    suite = ET.Element("testsuite", name="Vitest worker admission fixture")
+    for module in ("progressive-cfd-jobs", "progressive-remote-admission", "admission-predicate-transitions", "closed-progressive-retention"):
+        ET.SubElement(suite, "testcase", classname=f"test/{module}.test.ts", name="existing authority guard")
+    for name in PARALLEL_ADMISSION_CASES:
+        ET.SubElement(suite, "testcase", classname="test/progressive-parallel-admission.test.ts", name=name)
+    return suite
+
+
+def unexecute(suite, name, missing_kind):
+    case = next(case for case in suite if case.get("name").split("[", 1)[0] == name)
+    if missing_kind == "absent":
+        suite.remove(case)
+    else:
+        ET.SubElement(case, missing_kind)
+
+
+@pytest.mark.parametrize("profile,report", [("engine", engine_report), ("recovery-operations", recovery_operations_report), ("authority", authority_report)])
+def test_r5_reports_include_all_existing_and_new_required_passes(tmp_path, profile, report):
+    result, coverage = verify(tmp_path, report(), profile)
+    assert result.returncode == 0, result.stderr
+    assert coverage.get("failures") == "0"
+
+
+@pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
+@pytest.mark.parametrize("name,count,guard", OBSERVATION_CASES + CONTINUATION_CASES + SIDECAR_CASES)
+def test_r5_gate_requires_every_portable_case_without_private_evidence(tmp_path, missing_kind, name, count, guard):
+    profile, suite = ("recovery-operations", recovery_operations_report()) if (name, count, guard) in SIDECAR_CASES else ("engine", engine_report())
+    unexecute(suite, name, missing_kind)
+    result, coverage = verify(tmp_path, suite, profile)
+    assert result.returncode == 1
+    assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
+
+
+@pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
+@pytest.mark.parametrize("name", PARALLEL_ADMISSION_CASES)
+def test_r5_gate_requires_each_worker_admission_guard(tmp_path, missing_kind, name):
+    suite = authority_report()
+    unexecute(suite, name, missing_kind)
+    result, coverage = verify(tmp_path, suite, "authority")
+    assert result.returncode == 1
+    assert int(coverage.get("failures")) == 1
+
+
+def test_private_replay_may_skip_only_without_supplied_evidence(tmp_path):
+    suite = engine_report()
+    unexecute(suite, PRIVATE_REPLAY, "skipped")
+    result, coverage = verify(tmp_path, suite, "engine")
+    assert result.returncode == 0, result.stderr
+    assert coverage.find("testcase[@name='full-observation-private-replay']") is None
+    result, coverage = verify(tmp_path, suite, "engine", evidence_dir=tmp_path / "private evidence")
+    assert result.returncode == 1
+    assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is not None
+
+
+def test_supplied_evidence_requires_a_pass_from_the_actual_private_replay(tmp_path):
+    result, coverage = verify(tmp_path, engine_report(), "engine", evidence_dir=tmp_path / "private evidence")
+    assert result.returncode == 0, result.stderr
+    assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is None
+    assert coverage.find("testcase[@name='full-observation-private-replay']") is not None
+
+
+@pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
+def test_private_replay_cannot_be_missing_or_unexecuted_when_supplied(tmp_path, missing_kind):
+    suite = engine_report()
+    unexecute(suite, PRIVATE_REPLAY, missing_kind)
+    result, coverage = verify(tmp_path, suite, "engine", evidence_dir=tmp_path / "not present")
+    assert result.returncode == 1
+    assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is not None
+
+
+@pytest.mark.parametrize("replacement", ["wrong-module", "name-prefix"])
+def test_private_replay_requires_its_exact_module_and_test_name(tmp_path, replacement):
+    suite = engine_report()
+    case = suite[-1]
+    case.set("classname" if replacement == "wrong-module" else "name",
+             "tests.test_other" if replacement == "wrong-module" else PRIVATE_REPLAY + "_unrelated")
+    result, coverage = verify(tmp_path, suite, "engine", evidence_dir=tmp_path)
+    assert result.returncode == 1
+    assert coverage.find("testcase[@name='full-observation-private-replay']/failure") is not None
+
+
+def profile_setup(tmp_path, profile, environment):
+    # Evaluate only profile selection, without invoking Python, Vitest or DB work.
+    body = DRIVER.read_text().split(f"  {profile})\n", 1)[1].split("    ;;", 1)[0]
+    # Read the exported value in a child, as pytest and the coverage reader do.
+    probe = '\nprintenv XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR || printf "\\n"\nprintf "%s\\n" "$@"'
+    result = subprocess.run(["/bin/bash", "-euc", body + probe],
+                            cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+@pytest.mark.parametrize("supply", ["absent", "default", "explicit", "explicit-missing"])
+def test_engine_profile_discovers_private_evidence_without_losing_portable_tests(tmp_path, supply):
+    home = tmp_path / "home"
+    default = home / ".local/state/airfoils-pro/urans-observation-validation"
+    explicit = tmp_path / "explicit evidence"
+    if supply != "absent":
+        default.mkdir(parents=True)
+    if supply == "explicit":
+        explicit.mkdir()
+    environment = {**os.environ, "HOME": str(home)}
+    environment.pop("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR", None)
+    if supply.startswith("explicit"):
+        environment["XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR"] = str(explicit)
+    selected, *tests = profile_setup(tmp_path, "engine", environment)
+    expected = "" if supply == "absent" else str(explicit if supply.startswith("explicit") else default)
+    assert selected == expected
+    assert tests == ["tests/test_continuation.py", "tests/test_compressible_case.py", "tests/test_compressible_execution.py",
+                     "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py"]
+
+
+def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite(tmp_path):
+    _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
+    assert campaign[:3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
+    for name in completion_campaign_report()[-2:]:
+        full_name = name.get("name")
+        assert full_name in campaign[3].split("|")
+        assert re.search(campaign[3], full_name)
+    _, *authority = profile_setup(tmp_path, "authority", dict(os.environ))
+    assert authority == ["@aerodb/sweeper", "test/progressive-cfd-jobs.test.ts", "test/progressive-remote-admission.test.ts",
+                         "test/admission-predicate-transitions.test.ts", "test/closed-progressive-retention.test.ts", "test/progressive-parallel-admission.test.ts"]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -38,7 +39,8 @@ REQUIRED = {
         ("durable-precise-stage", r"opens the precise grid only after bounded fast work closes", 1),
         ("durable-fit-barrier", r"waits for a refreshed fit without starving a different ready campaign", 1),
         ("fast-close-without-prior", r"closes settled fast anchors without a NeuralFoil prior", 2),
-        ("exact-remote-dispatch", r"progressive remote dispatch pins one exact request", 1),
+        ("exact-remote-dispatch", r"progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop$", 1),
+        ("marched-remote-worker-submission", r"composes a sequential stage-2 marched multi-AoA remote execution$", 1),
     ],
     "stage-selection": [
         ("catalog-independent-selection", r"keeps campaign preselection independent of a large evidence catalog while preserving linked-fit priority", 1),
@@ -86,7 +88,9 @@ REQUIRED = {
         ("ordinary-real-reader", r"test_ordinary_restore_authenticates_all_members_and_real_restart_reader_without_changing_originals", 1),
         ("ordinary-identical-replay", r"test_ordinary_restore_replay_retains_exact_existing_archive_and_never_fetches_again", 1),
         ("ordinary-corrupt-archive", r"test_ordinary_restore_rejects_corrupted_or_incomplete_archive_without_publication", 3),
-        ("ordinary-late-owner", r"test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_source", 4),
+        ("ordinary-late-owner", r"test_ordinary_restore_rechecks_late_owner_and_never_overwrites_a_competing_source", 6),
+        ("ordinary-malformed-sidecars", r"\btests\.test_ordinary_original_recovery test_ordinary_restore_rejects_malformed_sidecars\[.*\]$", 66),
+        ("ordinary-malformed-sidecar-fields", r"\btests\.test_ordinary_original_recovery test_ordinary_restore_rejects_malformed_sidecar_fields\[.*\]$", 170),
         ("ordinary-local-only", r"test_local_proof_refuses_missing_archive_without_implicit_download", 1),
         ("ordinary-leased-proof", r"test_nonce_bound_local_proof_holds_native_owner_until_explicit_release", 4),
         ("proof-wire-coalescing", r"test_proof_wire_preserves_coalesced_frames", 1),
@@ -109,6 +113,21 @@ REQUIRED = {
         ("remote-admission", r"progressive-remote-admission", 1),
         ("admission-transitions", r"admission-predicate-transitions", 1),
         ("retention-filter", r"closed-progressive-retention", 1),
+        *[(name, rf"progressive-parallel-admission\.test\.ts {re.escape(test)}$", 1)
+          for name, test in (
+              ("parallel-independent-authorization", "starts independent authorization requests without waiting for the first slow response"),
+              ("parallel-single-concurrency", "honors the existing configured single-request concurrency"),
+              ("parallel-capacity-safety", "retains full-capacity and safety holds before issuing any request"),
+              ("parallel-assignment-capacity", "does not exceed remote capacity while filling assignment batches"),
+              ("parallel-weighted-headroom", "shapes parallel one-slot and four-slot starts to exact headroom at the 96-slot cap"),
+              ("parallel-unaffordable-prefix", "passes unaffordable assignment prefixes without authorizing or resizing them"),
+              ("parallel-invalid-weights", "withholds authorization for invalid slot weights while affordable siblings progress"),
+              ("parallel-overlapping-intake", "shares overlapping intake passes while their exact weighted starts await authorization"),
+              ("parallel-rejected-stop", "queues rejected starts without waiting for a blocked stop endpoint or claiming stop proof"),
+              ("parallel-stale-assignment", "continues past stale assignment cleanup to reach later fresh assignments"),
+              ("parallel-tick-bound", "applies the default per-tick admission bound across assignment batches"),
+              ("parallel-smaller-budget", "respects a smaller per-tick budget before issuing any start requests"),
+          )],
     ],
     "registered-retention": [
         ("registered-volume-readers", r"retires an unstaged native report through its independent hub generation and both registered volume readers", 2),
@@ -137,6 +156,12 @@ REQUIRED = {
                            "missing-archive-member", "changed-hold", "stale-classification", "public-disqualification")],
     ],
     "engine": [
+        ("live-observation-state", r"\btests\.test_continuation test_stage_continuation_copies_state_and_locates_restart$", 1),
+        ("archived-observation-state", r"\btests\.test_continuation test_archived_continuation_preserves_exact_transient_start_marker$", 1),
+        ("full-observation-measured-cost", r"\btests\.test_no_shedding_urans test_full_tentative_period_observes_steady_horizon_with_measured_cost\[.*\]$", 12),
+        ("full-observation-affordability", r"\btests\.test_no_shedding_urans test_full_observation_requires_useful_affordable_progress\[.*\]$", 11),
+        ("full-observation-terminal-guards", r"\btests\.test_no_shedding_urans test_full_observation_preserves_terminal_and_periodic_guards\[.*\]$", 22),
+        ("full-observation-single-chunk", r"\btests\.test_no_shedding_urans test_full_observation_partial_chunk_is_not_retried\[.*\]$", 5),
         ("compressible-live-archives", r"test_compressible_continuation_preserves_original_restart_inputs", 18),
         ("missing-original-inputs", r"test_compressible_continuation_rejects_missing_original_restart_inputs", 34),
         ("incomplete-fields", r"test_compressible_continuation_rejects_incomplete_checkpoint_fields", 6),
@@ -171,7 +196,12 @@ REQUIRED = {
 
 def main() -> int:
     profile, report_name = sys.argv[1:]
-    required = REQUIRED[profile]
+    required = list(REQUIRED[profile])
+    # The engine runner resolves the optional home directory before pytest and
+    # exports it to both consumers. Supplied evidence requires an actual pass.
+    if profile == "engine" and os.environ.get("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR"):
+        required.append(("full-observation-private-replay",
+                         r"\btests\.test_no_shedding_urans test_full_observation_retained_real_prefix$", 1))
     report = Path(report_name)
     passed = set()
     skipped = []
