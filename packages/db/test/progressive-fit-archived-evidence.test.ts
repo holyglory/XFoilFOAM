@@ -476,7 +476,7 @@ it("rebuilds and historically replays a receipt-bearing fitted history across sh
     }
 
     const rollbackScope = new Error("Restore verified fit after scope admission checks");
-    await expect(db.transaction(async tx => {
+    await db.transaction(async tx => {
       const scoped = tx as unknown as typeof db;
       const plans: ClaimPlan[] = [];
       const acquireScoped = (overrides: Partial<Parameters<typeof claimProgressivePolarFit>[1]> = {}) => claimProgressivePolarFit(inspectFitClaims(scoped, plans), {
@@ -487,13 +487,13 @@ it("rebuilds and historically replays a receipt-bearing fitted history across sh
           ('progressive_cfd_evidence'::regclass,'progressive_cfd_evidence_reuses'::regclass) ORDER BY relname`);
       const before = await evidenceScans();
       expect(await acquireScoped()).toBeNull();
-      expect(await evidenceScans()).toEqual(before);
+      expect(await evidenceScans(), "Ready fits must not scan evidence during admission").toEqual(before);
       await tx.execute(sql`UPDATE progressive_polar_fit_work SET model_id=NULL WHERE prediction_id=${predictionId}`);
       const missingModel = await acquireScoped();
       expect(missingModel?.source.signature).toBe(hot.source.signature);
       const leased = await evidenceScans();
       expect(await acquireScoped()).toBeNull();
-      expect(await evidenceScans()).toEqual(leased);
+      expect(await evidenceScans(), "Unexpired fit leases must not scan evidence during admission").toEqual(leased);
       await tx.execute(sql`UPDATE progressive_polar_fit_work SET lease_until=clock_timestamp()-interval '1 second'
         WHERE prediction_id=${predictionId}`);
       expect((await acquireScoped())?.source.signature).toBe(hot.source.signature);
@@ -596,7 +596,14 @@ it("rebuilds and historically replays a receipt-bearing fitted history across sh
       expect(reuseReads.length).toBeGreaterThan(0);
       expect(reuseReads.every(node => node["Actual Loops"] === 1)).toBe(true);
       throw rollbackScope;
-    })).rejects.toBe(rollbackScope);
+    }).then(
+      () => { throw new Error("Expected scope admission checks to roll back"); },
+      (error: unknown) => {
+        // Preserve the original assertion and its diff instead of replacing it
+        // with a failed identity comparison against the rollback sentinel.
+        if (error !== rollbackScope) throw error;
+      },
+    );
 
     vi.spyOn(apiAttemptEvidenceReader, "read").mockImplementation(
       store.read.bind(store),

@@ -437,19 +437,31 @@ export async function claimProgressivePolarFit(
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
+    // Keep evidence admission behind lease eligibility. SQL predicate order alone
+    // does not prevent receipt/reuse scans when every fit is ready or leased.
+    // Recheck the live work row below when locking observes a concurrent lease.
     const [work] = await connection.execute(sql`
-      SELECT work.prediction_id, work.source_version, work.attempts FROM progressive_polar_fit_work work
-      JOIN neuralfoil_predictions prediction ON prediction.id = work.prediction_id
-      WHERE prediction.epoch_id = ${epoch.id}
-        AND (NOT ${input.requireSweeperEnabled ?? false} OR (
-          EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)
-          AND NOT EXISTS (SELECT 1 FROM sync_api_settings WHERE remote_solver_enabled)))
-        AND ${input.predictionId ? sql`prediction.id = ${input.predictionId}` : sql`true`}
-        AND EXISTS (SELECT 1 FROM progressive_generation_targets scope JOIN progressive_generations generation ON generation.id = scope.generation_id
-          WHERE scope.target_id = prediction.target_id AND generation.epoch_id = prediction.epoch_id)
-        AND (work.state = 'pending'
-          OR (work.state = 'leased' AND work.lease_until <= clock_timestamp())
-          OR (work.state = 'ready' AND work.model_id IS NULL))
+      WITH candidates AS MATERIALIZED (
+        SELECT work.prediction_id, prediction.target_id
+        FROM progressive_polar_fit_work work
+        JOIN neuralfoil_predictions prediction ON prediction.id = work.prediction_id
+        WHERE prediction.epoch_id = ${epoch.id}
+          AND (NOT ${input.requireSweeperEnabled ?? false} OR (
+            EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)
+            AND NOT EXISTS (SELECT 1 FROM sync_api_settings WHERE remote_solver_enabled)))
+          AND ${input.predictionId ? sql`prediction.id = ${input.predictionId}` : sql`true`}
+          AND EXISTS (SELECT 1 FROM progressive_generation_targets scope JOIN progressive_generations generation ON generation.id = scope.generation_id
+            WHERE scope.target_id = prediction.target_id AND generation.epoch_id = prediction.epoch_id)
+          AND (work.state = 'pending'
+            OR (work.state = 'leased' AND work.lease_until <= clock_timestamp())
+            OR (work.state = 'ready' AND work.model_id IS NULL))
+      )
+      SELECT work.prediction_id, work.source_version, work.attempts
+      FROM candidates prediction
+      JOIN progressive_polar_fit_work work ON work.prediction_id = prediction.prediction_id
+      WHERE (work.state = 'pending'
+        OR (work.state = 'leased' AND work.lease_until <= clock_timestamp())
+        OR (work.state = 'ready' AND work.model_id IS NULL))
       ${
         input.requireCfdEvidence || input.currentCampaignEvidenceOnly
           ? sql`AND ((
