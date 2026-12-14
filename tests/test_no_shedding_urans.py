@@ -1292,10 +1292,12 @@ def test_full_observation_partial_chunk_is_not_retried(tmp_path, monkeypatch, ou
 def test_full_observation_retained_real_prefix(tmp_path, monkeypatch):
     """Optional private replay: point the governed check at the diagnosis dir.
 
-    XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR holds retained JSONL records, not
-    repository fixtures. The compact transported force windows can size work;
-    they must never become raw acceptance certificates or extrapolated forces.
+    XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR holds retained JSONL records
+    and transient-start-<sha256>.json files from the original trajectories.
+    The compact transported force windows can size work; they must never
+    become raw acceptance certificates or extrapolated forces.
     """
+    import hashlib
     import os
 
     root = os.environ.get("XFOILFOAM_URANS_OBSERVATION_EVIDENCE_DIR")
@@ -1324,7 +1326,16 @@ def test_full_observation_retained_real_prefix(tmp_path, monkeypatch):
         seen.add(key)
         evidence = row["evidence"]
         stored = evidence["force_history"]
-        origin = stored["source_start_time"]
+        # A force trace starts at the first saved timestep. Even that small
+        # offset can select the wrong period-acquisition boundary.
+        marker, = [a for a in evidence["evidence_artifacts"]
+                   if a["path"].endswith("/openfoam/transient/transient_start.json")]
+        digest = marker["sha256"]
+        assert re.fullmatch(r"[a-f0-9]{64}", digest)
+        original = (root / f"transient-start-{digest}.json").read_bytes()
+        assert len(original) == marker["byte_size"] and hashlib.sha256(original).hexdigest() == digest
+        origin = json.loads(original)["transient_start"]
+        assert math.isfinite(origin) and origin <= stored["source_start_time"] < stored["window_end"], key
         chord = request["chord_lengths"][0]
         speed = request["speeds"][0]
         case = _full_observation_case(
@@ -1335,6 +1346,10 @@ def test_full_observation_retained_real_prefix(tmp_path, monkeypatch):
             span=stored["window_end"] - origin,
         )
         history = case.first.force_history
+        # The grader reads the dimensionless shedding frequency from the
+        # attempt, separately from the compact history's period and Hz fields.
+        history.strouhal = evidence["strouhal"]
+        assert history.strouhal == pytest.approx(stored["shedding_freq_hz"] * chord / speed), key
         for name in ("t", "cl", "cd", "cm", "period_s", "window_start", "window_end", "samples", "retained_cycles", "shedding_freq_hz"):
             setattr(history, name, stored[name])
         for channel in ("cl", "cd", "cm"):
@@ -1350,8 +1365,8 @@ def test_full_observation_retained_real_prefix(tmp_path, monkeypatch):
         with monkeypatch.context() as baseline:
             baseline.setattr(pipeline, "_full_observation_chunk", lambda *a, **k: None)
             refused = case.run()
-        assert not case.calls
-        assert pipeline.URANS_BUDGET_STOP_MARKER in refused.quality.reason
+        assert not case.calls, key
+        assert pipeline.URANS_BUDGET_STOP_MARKER in refused.quality.reason, key
         result = case.run()
         assert bool(case.calls) is wanted[key], key
         assert len(case.calls) <= 1
