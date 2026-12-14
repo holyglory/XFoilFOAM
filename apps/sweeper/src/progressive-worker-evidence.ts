@@ -16,6 +16,7 @@ import {
   hasRegisteredWorkerJob,
   progressiveStagingSelectionSql,
   withStagingSelection,
+  workerReportWithoutStagingProof,
 } from "./progressive-staging-selection";
 import { ingestResult } from "./ingest";
 import { coverHistoricalWorkerStagingCopies } from "./progressive-worker-staging-copies";
@@ -75,6 +76,7 @@ async function claimProgressiveWorkerEvidence(
   db: DB,
   executionId: string,
   reportSequence?: number,
+  background = false,
 ) {
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
@@ -90,10 +92,19 @@ async function claimProgressiveWorkerEvidence(
           WHERE conflict.sim_job_id = report.sim_job_id AND conflict.sequence = report.sequence)
         AND NOT EXISTS (SELECT 1 FROM progressive_worker_evidence_receipts receipt
           WHERE receipt.sim_job_id = report.sim_job_id AND receipt.sequence = report.sequence)
+        AND ${background ? workerReportWithoutStagingProof : sql`true`}
         AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at <= clock_timestamp())
       ORDER BY report.sequence LIMIT 1 FOR UPDATE OF job SKIP LOCKED
     `);
     if (!candidate) return null;
+    if (background) {
+      const [uncovered] = await connection.execute(sql`
+        SELECT 1 FROM progressive_worker_reports report
+        WHERE report.sim_job_id=${executionId}::uuid AND report.sequence=${candidate.sequence}
+          AND ${workerReportWithoutStagingProof}
+      `);
+      if (!uncovered) return null;
+    }
     const report = await resolveStoredProgressiveReport(
       connection,
       "worker",
@@ -352,14 +363,10 @@ export async function stageNextProgressiveWorkerEvidence(
             sequence,
           ).catch(() => null);
           if (prepared) {
-            const covered = await db
-              .transaction((tx) =>
-                coverPreparedHistoricalWorkerStagingCopies(
-                  tx as unknown as DB,
-                  prepared,
-                ),
-              )
-              .catch(() => 0);
+            const covered = await coverPreparedHistoricalWorkerStagingCopies(
+              db,
+              prepared,
+            ).catch(() => 0);
             if (covered > 0) return { covered };
           }
         } else {
@@ -379,6 +386,7 @@ export async function stageNextProgressiveWorkerEvidence(
         db,
         pending.sim_job_id,
         pending.sequence,
+        true,
       );
     });
     if (!claimed) return false;

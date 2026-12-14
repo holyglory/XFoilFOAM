@@ -1,4 +1,8 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { CasingCache } from "drizzle-orm/casing";
+import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
+import { createRequire } from "node:module";
+import { Worker, isMainThread, parentPort } from "node:worker_threads";
 import type { DB } from "@aerodb/db/client";
 import {
   parseReportJson,
@@ -25,12 +29,23 @@ import {
   reportTokenIdentity,
   historicalWorkerStagingOwner,
 } from "./progressive-worker-staging-copies";
-import { prepareHistoricalProgressiveReportAttempts } from "./progressive-evidence-reuse";
+import {
+  prepareHistoricalProgressiveReportAttempts,
+  recheckHistoricalProgressiveReportAttempts,
+} from "./progressive-evidence-reuse";
 
 const MAX_MEMBERS = 128;
 const MAX_HEADERS = 2 * 1024 ** 2;
 const MAX_LOGICAL = 256 * 1024 ** 2;
 const PREPARATION_MS = 30_000;
+const COMMIT_MS = 2_000;
+const SQL_MS = 3_000;
+const LOCK_MS = 250;
+const IDLE_MS = 250;
+// Scheduling admission only: the general product reader/CLI keeps its codec
+// limits. A miss or resource refusal always retains ordinary staging.
+const MAX_STORED = 16 * 1024 ** 2;
+const MAX_ORIGINAL = 32 * 1024 ** 2;
 type Row = Record<string, unknown>;
 
 // One target page, plus at most one different source page. Both complete pages
@@ -41,6 +56,7 @@ interface ReadBudget {
   logical: number;
   stored: number;
   headers: number;
+  decoderPasses: number;
 }
 interface Catalog {
   request: LegacyWorkerProductReadRequest;
@@ -162,7 +178,14 @@ async function coldPageCatalog(
     (n, m) => n + m.reportByteSize + m.rowByteSize!,
     0,
   );
-  if (logical > MAX_LOGICAL) return null; // Charge every repeated logical occurrence.
+  if (
+    request.object.byteSize > MAX_STORED ||
+    request.members.some(
+      (m) => m.reportByteSize > MAX_ORIGINAL || m.rowByteSize! > MAX_ORIGINAL,
+    ) ||
+    logical > MAX_LOGICAL
+  )
+    return null; // Charge every repeated logical occurrence.
   return { request, rows, pins: JSON.stringify(rows.map((r) => r.identity)) };
 }
 
@@ -215,7 +238,7 @@ async function authenticatedPage(
   if (
     ++budget.pages > 2 ||
     (budget.logical += logical) > 2 * MAX_LOGICAL ||
-    (budget.stored += catalog.request.object.byteSize) > 512 * 1024 ** 2
+    (budget.stored += catalog.request.object.byteSize) > 2 * MAX_STORED
   )
     throw new Error("Historical preparation exceeds complete-page bounds");
   const { proof, members } = await readLegacyWorkerProductPageMembers(
@@ -223,6 +246,8 @@ async function authenticatedPage(
     catalog.request,
     signal,
   );
+  budget.decoderPasses += proof.decoderPasses;
+  if (!isMainThread) parentPort?.postMessage({ kind: "page-read" });
   if (
     catalog.rows.some(
       (r) => (r.bundle as Row).legacy_local_storage_key !== proof.storageKey,
@@ -292,6 +317,9 @@ async function authenticatedPage(
                 return { sha: identity.sha256, bytes: identity.byteSize };
               })(),
             };
+          // Equal strings have already been checked byte-for-byte. Keep one
+          // result text per run instead of retaining each flattened heartbeat.
+          original.resultText = prior.text;
           original.resultSha = prior.sha;
           original.resultBytes = prior.bytes;
           if (
@@ -320,15 +348,17 @@ async function authenticatedPage(
 function validateOriginal(
   original: Original,
   envelope: ProgressiveRemoteExecutionEnvelope,
+  result?: ProgressiveRemoteReport["result"],
 ): ProgressiveRemoteReport | null {
   if (!original.resultText?.startsWith("{") || original.stable === undefined)
     return null;
   // Decode/validate once for the scientific group. Every other original still
   // has its own token-preserving signature, original-body and header proof.
-  const value = reportValidationValue({
-    ...reportJsonObject(original.header),
-    result: parseReportJson(original.resultText),
-  });
+  const value = {
+    ...(reportValidationValue(original.header) as Record<string, unknown>),
+    result:
+      result ?? reportValidationValue(parseReportJson(original.resultText)),
+  };
   const validated = validateProgressiveRemoteReport(value, envelope);
   if (validated.contentSignature !== original.signature) return null;
   return validated.report;
@@ -400,8 +430,8 @@ async function sourceRows(
 }
 
 interface PreparedGroup {
-  original: Original;
-  source: Original;
+  original: Pick<Original, "resultSha" | "resultBytes">;
+  source: Pick<Original, "sequence" | "signature">;
   sourceIdentity: string;
   targets: { seq: number; sig: string; identity: string }[];
   points: string[];
@@ -415,12 +445,15 @@ interface PreparedPage {
   owner: string;
   groups: PreparedGroup[];
   catalogs: { job: string; sequence: number; catalog: Catalog }[];
-  signal: AbortSignal;
   expires: number;
+  metrics: Readonly<
+    ReadBudget & { preparationMs: number; processMaxRssKiB: number }
+  >;
 }
 export interface HistoricalWorkerStagingPreparation {
   readonly job: string;
   readonly sequence: number;
+  readonly metrics: PreparedPage["metrics"];
 }
 const preparations = new WeakMap<
   HistoricalWorkerStagingPreparation,
@@ -429,13 +462,14 @@ const preparations = new WeakMap<
 
 /** Optional bounded preparation only. No lease, science, receipt or archive
  * writes. Missing/unverifiable/non-equivalent originals retain ordinary work. */
-export async function prepareHistoricalWorkerStagingCopies(
+async function prepareHistoricalWorkerStagingPage(
   db: DB,
   job: string,
   sequence: number,
-): Promise<HistoricalWorkerStagingPreparation | null> {
+  expires: number,
+): Promise<PreparedPage | null> {
   const started = Date.now(),
-    signal = AbortSignal.timeout(PREPARATION_MS);
+    signal = AbortSignal.timeout(Math.max(1, expires - started));
   const owner = await historicalWorkerStagingOwner(
     db,
     job,
@@ -446,7 +480,13 @@ export async function prepareHistoricalWorkerStagingCopies(
   if (!owner) return null;
   const catalog = await coldPageCatalog(db, job, sequence);
   if (!catalog) return null;
-  const budget: ReadBudget = { pages: 0, logical: 0, stored: 0, headers: 0 };
+  const budget: ReadBudget = {
+    pages: 0,
+    logical: 0,
+    stored: 0,
+    headers: 0,
+    decoderPasses: 0,
+  };
   const originals = await authenticatedPage(db, catalog, budget, signal);
   const page = catalog.request.members
     .filter((m) => m.kind === "report" && m.executionId === job)
@@ -529,7 +569,7 @@ export async function prepareHistoricalWorkerStagingCopies(
           SELECT public.resolve_progressive_report(r.report,r.result_payload_hash)::text AS body FROM public.progressive_worker_reports r
           WHERE r.sim_job_id=${job}::uuid AND r.sequence=${srcSeq} AND r.content_signature=${row.sig}
             AND r.archived_at IS NULL AND r.archive_bundle_id IS NULL)
-          SELECT body FROM original WHERE octet_length(body)<=${Math.min(MAX_LOGICAL, 2 * MAX_LOGICAL - budget.logical)}`);
+          SELECT body FROM original WHERE octet_length(body)<=${Math.min(MAX_ORIGINAL, 2 * MAX_LOGICAL - budget.logical)}`);
         if (typeof warm?.body !== "string") continue;
         budget.logical += Buffer.byteLength(warm.body);
         const fields = new Map<string, string>(),
@@ -566,7 +606,7 @@ export async function prepareHistoricalWorkerStagingCopies(
         continue;
       let original: ProgressiveRemoteReport | null;
       try {
-        original = validateOriginal(source, env);
+        original = validateOriginal(source, env, report.result);
       } catch {
         continue;
       }
@@ -580,8 +620,11 @@ export async function prepareHistoricalWorkerStagingCopies(
       );
       if (!reuse) continue;
       prepared.push({
-        original: group.original,
-        source,
+        original: {
+          resultSha: group.original.resultSha,
+          resultBytes: group.original.resultBytes,
+        },
+        source: { sequence: source.sequence, signature: source.signature },
         sourceIdentity: String(row.identity),
         targets: group.targets,
         points,
@@ -591,32 +634,32 @@ export async function prepareHistoricalWorkerStagingCopies(
     }
   }
   signal.throwIfAborted();
-  if (Date.now() >= started + PREPARATION_MS) return null;
+  if (Date.now() >= expires) return null;
   if (!prepared.some((g) => g.targets.some((t) => t.seq === sequence)))
     return null;
-  const token = Object.freeze({ job, sequence });
-  preparations.set(token, {
+  return {
     job,
     sequence,
     owner: String(owner.identity),
     groups: prepared,
     catalogs,
-    signal,
-    expires: started + PREPARATION_MS,
-  });
-  return token;
+    expires,
+    metrics: {
+      ...budget,
+      preparationMs: Date.now() - started,
+      processMaxRssKiB: process.resourceUsage().maxRSS,
+    },
+  };
 }
 
 /** Caller owns a short transaction. Recheck all groups before inserting any
  * scheduling copies; never reopen/decode an original inside this transaction. */
-export async function coverPreparedHistoricalWorkerStagingCopies(
+async function coverPreparedHistoricalWorkerStagingPage(
   db: DB,
-  token: HistoricalWorkerStagingPreparation,
+  page: PreparedPage,
+  signal: AbortSignal,
 ): Promise<number> {
-  const page = preparations.get(token);
-  if (!page) return 0;
-  preparations.delete(token);
-  if (Date.now() >= page.expires || page.signal.aborted) return 0;
+  if (Date.now() >= page.expires || signal.aborted) return 0;
   // Single-use, including a refused commit.
   const { job, sequence } = page;
   const owner = await historicalWorkerStagingOwner(
@@ -656,10 +699,18 @@ export async function coverPreparedHistoricalWorkerStagingCopies(
         AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_report_conflicts c WHERE c.sim_job_id=r.sim_job_id AND c.sequence=r.sequence)
         AND public.worker_report_science_evidence_matches(r.sim_job_id,r.sequence,${JSON.stringify(group.points)}::jsonb)
       FOR SHARE OF r,e SKIP LOCKED`);
-    if (!source || !(await group.reuse.recheck(db))) return 0;
+    if (
+      !source ||
+      !(await recheckHistoricalProgressiveReportAttempts(
+        db,
+        group.reuse,
+        signal,
+      ))
+    )
+      return 0;
   }
   if (Date.now() >= page.expires) return 0;
-  page.signal.throwIfAborted();
+  signal.throwIfAborted();
   let count = 0;
   for (const group of page.groups) {
     const inserted =
@@ -670,9 +721,335 @@ export async function coverPreparedHistoricalWorkerStagingCopies(
       FROM jsonb_to_recordset(${JSON.stringify(group.targets)}::jsonb) m(seq bigint,sig text)
       ON CONFLICT(sim_job_id,sequence) DO NOTHING RETURNING sequence`);
     count += inserted.length;
-    page.signal.throwIfAborted();
+    signal.throwIfAborted();
     if (Date.now() >= page.expires)
       throw new Error("Historical preparation expired before coverage commit");
   }
   return count;
+}
+
+type WireQuery = { text: string; params: unknown[] };
+type SqlReply = { id: number; rows?: Row[]; error?: string };
+
+// Render SQL with impossible-in-PostgreSQL NUL parameter markers, keeping every
+// value separate. Rebinding does not parse $n inside quoted SQL/identifiers or
+// interpolate a value into command text.
+function wireQuery(query: SQL): WireQuery {
+  const dialect = new PgDialect();
+  const built = query.toQuery({
+    casing: new CasingCache(),
+    escapeName: (name) => dialect.escapeName(name),
+    escapeString: (value) => dialect.escapeString(value),
+    escapeParam: (index) => `\0${index}\0`,
+  });
+  return { text: built.sql, params: built.params };
+}
+function localQuery(query: WireQuery): SQL {
+  return sql.join(
+    query.text.split(/(\0\d+\0)/).map((part) => {
+      if (!part.startsWith("\0")) return sql.raw(part);
+      const index = Number(part.slice(1, -1));
+      if (
+        !Number.isSafeInteger(index) ||
+        index < 0 ||
+        index >= query.params.length
+      )
+        throw new Error("Invalid cold preparation SQL parameter");
+      return sql`${query.params[index]}`;
+    }),
+  );
+}
+
+function remaining(expires: number): number {
+  const ms = expires - Date.now();
+  if (ms < 1) throw new Error("Historical preparation deadline exceeded");
+  return ms;
+}
+
+/** Local to this transaction/savepoint. Never change session GUCs, cancel a
+ * backend, or race rollback against a still-running shared-pool query. Every
+ * statement gets a fresh remaining budget, including the SQL-only rechecks. */
+async function withHistoricalSql<T>(
+  db: DB,
+  expires: number,
+  operation: (bounded: DB) => Promise<T>,
+): Promise<T> {
+  const ownsTransaction = !(db instanceof PgTransaction);
+  return db.transaction(async (tx) => {
+    remaining(expires); // Also refuse work that waited for pool admission.
+    const connection = tx as unknown as DB;
+    const settings = await connection.execute(sql`
+      SELECT name, current_setting(name) AS value, setting::integer AS ms
+      FROM pg_settings WHERE name IN ('statement_timeout','lock_timeout','idle_in_transaction_session_timeout')
+    `);
+    const previous = new Map(settings.map((r) => [String(r.name), r]));
+    const limit = async () => {
+      // A root transaction has its own exclusive pool borrower. Its idle
+      // watchdog may close ONLY that cold borrower if the front thread pauses.
+      // A nested caller keeps its connection and idle policy untouched. Reserve
+      // the idle interval so SQL plus idle cleanup fits the remaining deadline.
+      const idle = ownsTransaction
+        ? Math.min(
+            IDLE_MS,
+            Number(previous.get("idle_in_transaction_session_timeout")?.ms) ||
+              IDLE_MS,
+          )
+        : 0;
+      const ms = remaining(expires) - idle;
+      if (ms < 1) throw new Error("Historical preparation deadline exceeded");
+      const statement = Math.max(
+        1,
+        Math.min(
+          ms,
+          SQL_MS,
+          Number(previous.get("statement_timeout")?.ms) || SQL_MS,
+        ),
+      );
+      const lock = Math.max(
+        1,
+        Math.min(
+          ms,
+          LOCK_MS,
+          Number(previous.get("lock_timeout")?.ms) || LOCK_MS,
+        ),
+      );
+      await connection.execute(sql`SELECT
+        set_config('statement_timeout',${`${statement}ms`},true),
+        set_config('lock_timeout',${`${lock}ms`},true)
+        ${ownsTransaction ? sql`,set_config('idle_in_transaction_session_timeout',${`${idle}ms`},true)` : sql``}`);
+      remaining(expires);
+    };
+    const bounded = {
+      async execute(query: SQL) {
+        await limit();
+        const rows = await connection.execute(query);
+        remaining(expires);
+        return rows;
+      },
+    } as unknown as DB;
+    const result = await operation(bounded);
+    remaining(expires);
+    // A successful savepoint release keeps SET LOCAL changes. Restore the
+    // caller's values explicitly; errors roll back both work and local limits.
+    if (!ownsTransaction) {
+      await connection.execute(sql`SELECT
+        set_config('statement_timeout',${String(previous.get("statement_timeout")!.value)},true),
+        set_config('lock_timeout',${String(previous.get("lock_timeout")!.value)},true)`);
+    } // Root transactions keep the limits through COMMIT; SET LOCAL then resets.
+    return result;
+  });
+}
+
+// One optional cold CPU task at a time bounds aggregate heap/decoded buffers in
+// this process. Busy, failed and oversized tasks preserve ordinary ingestion;
+// active/warm selection and explicit recovery never wait for this worker.
+let coldPreparationRunning = false;
+
+export async function prepareHistoricalWorkerStagingCopies(
+  db: DB,
+  job: string,
+  sequence: number,
+  options: { signal?: AbortSignal; onPageRead?: () => void } = {},
+): Promise<HistoricalWorkerStagingPreparation | null> {
+  options.signal?.throwIfAborted();
+  if (coldPreparationRunning) return null;
+  coldPreparationRunning = true;
+  const started = Date.now(),
+    expires = started + PREPARATION_MS;
+  let worker: Worker | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | null = null;
+  let onAbort: (() => void) | undefined;
+  try {
+    // tsImport is the installed runtime's scoped TS loader. SQL runs only on
+    // the caller's connection; workerData/RPC carries no database credentials.
+    worker = new Worker(
+      `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { tsImport } = require(workerData.loader);
+      tsImport(workerData.source, workerData.source)
+        .then(m => m.prepareHistoricalWorkerStagingPageInWorker(workerData.job, workerData.sequence, workerData.expires))
+        .then(page => parentPort.postMessage({kind:'done',page}),
+          error => parentPort.postMessage({kind:'failed',error:String(error?.message ?? error)}));
+    `,
+      {
+        eval: true,
+        execArgv: [],
+        workerData: {
+          source: import.meta.url,
+          loader: createRequire(import.meta.url).resolve("tsx/esm/api"),
+          job,
+          sequence,
+          expires,
+        },
+        resourceLimits: {
+          maxOldGenerationSizeMb: 512,
+          maxYoungGenerationSizeMb: 16,
+          stackSizeMb: 4,
+        },
+      },
+    );
+    const running = worker;
+    const page = await new Promise<PreparedPage | null>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: Error, value: PreparedPage | null = null) => {
+        if (settled) return;
+        settled = true;
+        error ? reject(error) : resolve(value);
+      };
+      onAbort = () => finish(new Error("Historical preparation aborted"));
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(
+        () => finish(new Error("Historical preparation deadline exceeded")),
+        remaining(expires),
+      );
+      running.once("error", (error) => finish(error));
+      running.once("exit", () =>
+        finish(
+          new Error("Historical preparation worker exited before completion"),
+        ),
+      );
+      running.on(
+        "message",
+        (message: {
+          kind: "sql" | "done" | "failed" | "page-read";
+          id?: number;
+          query?: WireQuery;
+          page?: PreparedPage | null;
+          error?: string;
+        }) => {
+          if (settled) return;
+          if (message.kind === "page-read") {
+            try {
+              options.onPageRead?.();
+            } catch (error) {
+              finish(error instanceof Error ? error : new Error(String(error)));
+            }
+            return;
+          }
+          if (message.kind === "done") {
+            finish(undefined, message.page ?? null);
+            return;
+          }
+          if (message.kind === "failed") {
+            finish(new Error(message.error));
+            return;
+          }
+          if (message.kind !== "sql" || !message.query || inFlight) {
+            finish(
+              new Error("Invalid concurrent cold preparation SQL request"),
+            );
+            return;
+          }
+          const query = message.query;
+          inFlight = withHistoricalSql(db, expires, async (connection) => [
+            ...(await connection.execute(localQuery(query))),
+          ])
+            .then(
+              (rows) => {
+                if (!settled) running.postMessage({ id: message.id, rows });
+              },
+              (error) => {
+                if (!settled)
+                  running.postMessage({
+                    id: message.id,
+                    error: String(error?.message ?? error),
+                  });
+              },
+            )
+            .finally(() => {
+              inFlight = null;
+            });
+        },
+      );
+      if (options.signal?.aborted) onAbort();
+    });
+    if (!page) return null;
+    remaining(expires);
+    const metrics = Object.freeze({
+      ...page.metrics,
+      preparationMs: Date.now() - started,
+    });
+    const token = Object.freeze({ job, sequence, metrics });
+    preparations.set(token, { ...page, metrics });
+    return token;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) options.signal?.removeEventListener("abort", onAbort);
+    // The per-statement server timeout drains this exact query before rollback
+    // or returning to ordinary staging. A timer never cancels another borrower.
+    try {
+      await inFlight;
+    } finally {
+      try {
+        await worker?.terminate();
+      } finally {
+        coldPreparationRunning = false;
+      }
+    }
+  }
+}
+
+/** Worker-only adapter. All codecs, lossless parsing, validation, projection
+ * comparisons and hashing run in this cancellable heap. Only parameterized SQL
+ * requests and the small prepared identity set cross the thread boundary. */
+export async function prepareHistoricalWorkerStagingPageInWorker(
+  job: string,
+  sequence: number,
+  expires: number,
+): Promise<PreparedPage | null> {
+  if (isMainThread || !parentPort)
+    throw new Error("Cold preparation requires its isolated worker");
+  const port = parentPort;
+  let id = 0;
+  const pending = new Map<
+    number,
+    { resolve: (rows: Row[]) => void; reject: (error: Error) => void }
+  >();
+  const reply = (message: SqlReply) => {
+    const request = pending.get(message.id);
+    if (!request) return;
+    pending.delete(message.id);
+    message.error
+      ? request.reject(new Error(message.error))
+      : request.resolve(message.rows ?? []);
+  };
+  port.on("message", reply);
+  const db = {
+    execute(query: SQL) {
+      remaining(expires);
+      const requestId = ++id;
+      return new Promise<Row[]>((resolve, reject) => {
+        pending.set(requestId, { resolve, reject });
+        port.postMessage({
+          kind: "sql",
+          id: requestId,
+          query: wireQuery(query),
+        });
+      });
+    },
+  } as unknown as DB;
+  try {
+    return await prepareHistoricalWorkerStagingPage(db, job, sequence, expires);
+  } finally {
+    port.off("message", reply);
+  }
+}
+
+/** Background callers pass the pool DB so this helper owns the complete lock
+ * lifetime. Savepoint callers retain their outer transaction's preexisting
+ * locks/idle policy; success restores their statement/lock limits exactly. */
+export async function coverPreparedHistoricalWorkerStagingCopies(
+  db: DB,
+  token: HistoricalWorkerStagingPreparation,
+): Promise<number> {
+  const page = preparations.get(token);
+  if (!page) return 0;
+  preparations.delete(token);
+  if (Date.now() >= page.expires) return 0;
+  const expires = Math.min(page.expires, Date.now() + COMMIT_MS);
+  const signal = AbortSignal.timeout(Math.max(1, expires - Date.now()));
+  return withHistoricalSql(db, expires, (connection) =>
+    coverPreparedHistoricalWorkerStagingPage(connection, page, signal),
+  );
 }

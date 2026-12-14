@@ -1,4 +1,5 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,6 +18,7 @@ import {
 import { encodeLegacyPage } from "../src/legacy-report-storage-codec";
 import * as legacyPageCodec from "../src/legacy-report-storage-codec";
 import * as productPageReads from "../../../apps/sweeper/src/legacy-worker-report-product-read";
+import * as coldStaging from "../../../apps/sweeper/src/progressive-worker-cold-staging-copies";
 import {
   prepareHistoricalWorkerStagingCopies,
   coverPreparedHistoricalWorkerStagingCopies,
@@ -32,7 +34,10 @@ import {
 } from "../src/progressive-report-reader";
 import { progressiveEvidenceWakeSql } from "../../../apps/sweeper/src/progressive-evidence-wake";
 import { progressiveStagingSelectionSql } from "../../../apps/sweeper/src/progressive-staging-selection";
-import { type ProgressiveRemoteReport } from "../src/progressive-remote-report";
+import {
+  progressiveReportedPointSources,
+  type ProgressiveRemoteReport,
+} from "../src/progressive-remote-report";
 import { type ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import { type LegacyReportMember } from "../src/legacy-report-storage";
 import { type EngineClient } from "../../engine-client/src";
@@ -216,7 +221,9 @@ async function prepare(
   const associations = await db.execute(
     sql`SELECT * FROM progressive_worker_evidence_attempts WHERE sim_job_id=${executionId}::uuid AND sequence=${sourceSequence}`,
   );
-  expect(associations).toHaveLength(1);
+  expect(associations).toHaveLength(
+    progressiveReportedPointSources(result).length,
+  );
   for (const point of associations)
     await db.execute(sql`INSERT INTO progressive_worker_hub_receipts
     (sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
@@ -455,11 +462,7 @@ const commitPrepared = (
 ) =>
   // Match the background boundary: a rejected pin or SQL refusal rolls back
   // the complete optional page and leaves ordinary ingestion available.
-  f.db
-    .transaction((tx) =>
-      coverPreparedHistoricalWorkerStagingCopies(tx as unknown as DB, token),
-    )
-    .catch(() => 0);
+  coverPreparedHistoricalWorkerStagingCopies(f.db, token).catch(() => 0);
 const volumePath = (f: Fixture, p: Awaited<ReturnType<typeof pageFor>>) =>
   join(f.volume, p.object.sha256.slice(0, 2), p.object.sha256 + ".jsonl.gz");
 
@@ -488,11 +491,10 @@ it.each([true, false])(
       }
       const before = await retainedArchiveState(f),
         bytes = await readFile(volumePath(f, p));
-      const pageRead = vi.spyOn(
-        productPageReads,
-        "readLegacyWorkerProductPageMembers",
+      const preparation = vi.spyOn(
+        coldStaging,
+        "prepareHistoricalWorkerStagingCopies",
       );
-      const decode = vi.spyOn(legacyPageCodec, "readLegacyPageMembers");
       const network = vi
         .spyOn(globalThis, "fetch")
         .mockRejectedValue(
@@ -505,8 +507,9 @@ it.each([true, false])(
         }),
       ).toBe(true);
       expect(claimed).not.toHaveBeenCalled();
-      expect(pageRead).toHaveBeenCalledTimes(1);
-      expect(decode).toHaveBeenCalledTimes(1);
+      expect(preparation).toHaveBeenCalledOnce();
+      const token = await preparation.mock.results[0].value;
+      expect(token?.metrics).toMatchObject({ pages: 1, decoderPasses: 1 });
       expect(network).not.toHaveBeenCalled();
       expect((await coveredRows(f)).map((r) => r.sequence)).toEqual(expected);
       expect(await f.db.execute(progressiveStagingSelectionSql(false))).toEqual(
@@ -524,6 +527,206 @@ it.each([true, false])(
       ).toMatchObject({ kind: "staged", sequence: 3473 });
       expect((await retainedArchiveState(f)).result_attempts).toEqual(attempts);
     }, inline);
+  },
+  120000,
+);
+
+it("does not claim an original covered by another lane while cold preparation is paused", async () => {
+  await fixture(async (f) => {
+    await prepareBackground(f);
+    await apply(f, await pageFor(f, range(3473, 3509)));
+    const before = await retainedArchiveState(f),
+      claimed = vi.fn();
+    const realPrepare = coldStaging.prepareHistoricalWorkerStagingCopies;
+    let release!: () => void, entered!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let first = true;
+    let firstToken: Awaited<ReturnType<typeof realPrepare>> | undefined;
+    vi.spyOn(
+      coldStaging,
+      "prepareHistoricalWorkerStagingCopies",
+    ).mockImplementation(async (...args) => {
+      const shouldPause = first;
+      first = false;
+      let token: Awaited<ReturnType<typeof realPrepare>>;
+      try {
+        token = await realPrepare(...args);
+        if (shouldPause) firstToken = token;
+      } finally {
+        if (shouldPause) entered();
+      }
+      if (shouldPause) await paused;
+      return token;
+    });
+    const earlier = stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+      afterEvidenceClaimed: claimed,
+    });
+    void earlier.catch(() => {});
+    // Both lanes use real preparation/commit. The pause holds no DB transaction
+    // or owner lock, so the active-preferring lane can finish independently.
+    try {
+      await ready;
+      expect(firstToken).toBeTruthy();
+      expect(
+        await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+          preferActive: true,
+          afterEvidenceClaimed: claimed,
+        }),
+      ).toBe(true);
+      expect((await coveredRows(f)).length).toBeGreaterThan(0);
+    } finally {
+      release();
+      await earlier.catch(() => {});
+    }
+    expect(await earlier).toBe(false);
+    expect(claimed).not.toHaveBeenCalled();
+    expect(await retainedArchiveState(f)).toEqual(before);
+    expect(
+      await stageProgressiveWorkerEvidence(f.db, noEngine, f.executionId, {
+        reportSequence: 3473,
+      }),
+    ).toMatchObject({ kind: "staged", sequence: 3473 });
+  }, true);
+}, 120000);
+
+// Extend the real archive/DB acceptance boundary. Wrap only its source recheck
+// to make PostgreSQL actually wait after the owner lock; connection refusal or
+// a rejected JS promise cannot demonstrate server cancellation/lock release.
+function interceptColdSql(
+  db: DB,
+  intercept: (connection: DB, query: SQL) => Promise<unknown> | undefined,
+): DB {
+  return new Proxy(db, {
+    get(target, key) {
+      if (key === "transaction")
+        return (run: (tx: DB) => Promise<unknown>) =>
+          target.transaction((tx) =>
+            run(interceptColdSql(tx as unknown as DB, intercept)),
+          );
+      if (key === "execute")
+        return (query: SQL) =>
+          intercept(target, query) ?? target.execute(query);
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+const sqlState = (error: unknown): string | undefined => {
+  if (!error || typeof error !== "object") return undefined;
+  const detail = error as { code?: string; cause?: unknown };
+  return detail.code ?? sqlState(detail.cause);
+};
+
+it.each(["statement", "lock"] as const)(
+  "cancels a slow cold %s recheck, releases its transaction locks and restores caller/pool limits",
+  async (kind) => {
+    const observer = createClient({ max: 1 });
+    try {
+      await fixture(async (f) => {
+        await prepareBackground(f);
+        await apply(f, await pageFor(f, range(3473, 3509)));
+        const prepared = await prepareHistoricalWorkerStagingCopies(
+          f.db,
+          f.executionId,
+          3473,
+        );
+        if (!prepared) throw new Error("Expected a real cold preparation");
+        const before = await retainedArchiveState(f);
+        const limits = sql`SELECT current_setting('statement_timeout') AS statement,current_setting('lock_timeout') AS lock`;
+        const poolLimits = await observer.db.execute(limits);
+        // A shorter caller limit must win and survive a failed nested call.
+        await f.db.execute(
+          sql`SET LOCAL statement_timeout='900ms'; SET LOCAL lock_timeout='700ms'`,
+        );
+        const callerLimits = await f.db.execute(limits);
+        const probe = randomUUID(),
+          blocker = randomUUID();
+        let held!: () => void, observed!: () => void;
+        const ownerLocked = new Promise<void>((resolve) => {
+          held = resolve;
+        });
+        const observerReady = new Promise<void>((resolve) => {
+          observed = resolve;
+        });
+        let injected = false;
+        const delayed = interceptColdSql(f.db, (connection, query) => {
+          const text = new PgDialect().sqlToQuery(query).sql;
+          if (
+            injected ||
+            !text.includes("JOIN public.progressive_worker_evidence_receipts e")
+          )
+            return;
+          injected = true;
+          return (async () => {
+            // This marker is acquired in the SAME savepoint as the owner lock.
+            await connection.execute(
+              sql`SELECT pg_advisory_xact_lock(hashtextextended(${probe},0))`,
+            );
+            held();
+            await observerReady;
+            if (kind === "lock")
+              return connection.execute(
+                sql`SELECT pg_advisory_xact_lock(hashtextextended(${blocker},0))`,
+              );
+            return connection.execute(sql`SELECT pg_sleep(5)`);
+          })();
+        });
+        await observer.db.transaction(async (watch) => {
+          if (kind === "lock")
+            await watch.execute(
+              sql`SELECT pg_advisory_xact_lock(hashtextextended(${blocker},0))`,
+            );
+          const started = performance.now();
+          const result = coverPreparedHistoricalWorkerStagingCopies(
+            delayed,
+            prepared,
+          ).then(
+            () => null,
+            (error: unknown) => error,
+          );
+          try {
+            await Promise.race([
+              ownerLocked,
+              result.then(() => {
+                throw new Error(
+                  "Cold recheck ended before taking the owner lock",
+                );
+              }),
+            ]);
+            const [during] = await watch.execute(
+              sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${probe},0)) AS available`,
+            );
+            expect(during.available).toBe(false);
+          } finally {
+            observed();
+            await result;
+          }
+          expect(sqlState(await result)).toBe(
+            kind === "lock" ? "55P03" : "57014",
+          );
+          expect(performance.now() - started).toBeLessThan(3_000);
+          const [after] = await watch.execute(
+            sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${probe},0)) AS available`,
+          );
+          expect(after.available).toBe(true);
+        });
+        expect(injected).toBe(true);
+        expect(await f.db.execute(limits)).toEqual(callerLimits);
+        expect(await observer.db.execute(limits)).toEqual(poolLimits);
+        expect(await coveredRows(f)).toEqual([]);
+        expect(await retainedArchiveState(f)).toEqual(before);
+        expect(
+          await f.db.execute(progressiveStagingSelectionSql(false)),
+        ).toHaveLength(1);
+      }, true);
+    } finally {
+      await observer.sql.end();
+    }
   },
   120000,
 );
@@ -788,95 +991,171 @@ it.each([
   120000,
 );
 
-it("charges every repeated logical occurrence before returning authenticated page members", async () => {
-  await fixture(async (f) => {
-    const p = await pageFor(f, [f.sourceSequence]),
-      first = p.page.members[0];
-    const chunk = Buffer.alloc(64 * 1024, "a"),
-      chunkHash = hash(chunk),
-      repeats = 33;
-    const body = Buffer.concat(Array<Buffer>(repeats).fill(chunk)),
-      row = first.rowText;
-    const members = Array.from({ length: 128 }, (_, i) => ({
-      ...first,
-      sequence: i + 1,
-      reportSha256: hash(body),
-      reportByteSize: body.length,
-      contentSignature: hash("bounded-logical-fixture-" + i),
-    }));
-    const packed = gzipSync(
-      [
-        {
-          type: "header",
+it.each([
+  { count: 128, bytes: 33 * 64 * 1024, inlineRow: false },
+  { count: 120, bytes: 2_232_358, inlineRow: true },
+])(
+  "charges every logical occurrence in an oversized $count-member page (inline row=$inlineRow)",
+  async ({ count, bytes, inlineRow }) => {
+    await fixture(async (f) => {
+      const p = await pageFor(f, [f.sourceSequence]),
+        first = p.page.members[0];
+      const chunk = Buffer.alloc(64 * 1024, "a"),
+        chunkHash = hash(chunk),
+        repeats = Math.floor(bytes / chunk.length),
+        tail = Buffer.alloc(bytes % chunk.length, "a");
+      const body = Buffer.concat([...Array<Buffer>(repeats).fill(chunk), tail]),
+        bodyHash = hash(body),
+        row = inlineRow ? body.toString("utf8") : first.rowText;
+      const references = [
+        ...Array<string>(repeats).fill(chunkHash),
+        ...(tail.length ? [hash(tail)] : []),
+      ];
+      const members = Array.from({ length: count }, (_, i) => ({
+        ...first,
+        sequence: i + 1,
+        reportSha256: bodyHash,
+        rowSha256: hash(row),
+        reportByteSize: body.length,
+        contentSignature: hash("bounded-logical-fixture-" + i),
+      }));
+      const packed = gzipSync(
+        [
+          {
+            type: "header",
+            version: 1,
+            sourceInstance: f.instanceId,
+            solverId: f.solverId,
+            scopeSha256: p.page.scopeSha256,
+            start: { execution: 0, kind: "report", after: 0, copied: 0 },
+            next: { execution: 1, kind: "report", after: count, copied: count },
+            encoding: "sha256-chunks-v1",
+          },
+          {
+            type: "chunk",
+            sha256: chunkHash,
+            base64: chunk.toString("base64"),
+          },
+          ...(tail.length
+            ? [
+                {
+                  type: "chunk",
+                  sha256: hash(tail),
+                  base64: tail.toString("base64"),
+                },
+              ]
+            : []),
+          ...(!inlineRow
+            ? [
+                {
+                  type: "chunk",
+                  sha256: hash(row),
+                  base64: Buffer.from(row).toString("base64"),
+                },
+              ]
+            : []),
+          ...members.map(({ rowText: _row, reportText: _body, ...m }) => ({
+            ...m,
+            type: "member",
+            rowChunks: inlineRow ? references : [hash(row)],
+            reportChunks: references,
+          })),
+          { type: "end", memberCount: members.length },
+        ]
+          .map((line) => JSON.stringify(line))
+          .join("\n") + "\n",
+      );
+      const crc = new CRC32C();
+      crc.update(packed);
+      const sha = hash(packed),
+        request: productPageReads.LegacyWorkerProductReadRequest = {
           version: 1,
           sourceInstance: f.instanceId,
           solverId: f.solverId,
           scopeSha256: p.page.scopeSha256,
-          start: { execution: 0, kind: "report", after: 0, copied: 0 },
-          next: { execution: 1, kind: "report", after: 128, copied: 128 },
-          encoding: "sha256-chunks-v1",
-        },
-        { type: "chunk", sha256: chunkHash, base64: chunk.toString("base64") },
-        {
-          type: "chunk",
-          sha256: hash(row),
-          base64: Buffer.from(row).toString("base64"),
-        },
-        ...members.map(({ rowText: _row, reportText: _body, ...m }) => ({
-          ...m,
-          type: "member",
-          rowChunks: [hash(row)],
-          reportChunks: Array<string>(repeats).fill(chunkHash),
-        })),
-        { type: "end", memberCount: members.length },
-      ]
-        .map((line) => JSON.stringify(line))
-        .join("\n") + "\n",
-    );
-    const crc = new CRC32C();
-    crc.update(packed);
-    const sha = hash(packed),
-      request: productPageReads.LegacyWorkerProductReadRequest = {
-        version: 1,
-        sourceInstance: f.instanceId,
-        solverId: f.solverId,
-        scopeSha256: p.page.scopeSha256,
-        object: {
-          bucket: p.object.bucket,
-          objectKey: `legacy-worker-reports/v1/${f.instanceId}/${f.solverId}/${p.page.scopeSha256}/${sha}.jsonl.gz`,
-          generation: p.object.generation,
-          sha256: sha,
-          byteSize: packed.length,
-          crc32c: crc.toString(),
-        },
-        members: members.map((m) => ({
-          executionId: m.executionId,
-          sequence: m.sequence,
-          kind: m.kind,
-          contentSignature: m.contentSignature,
-          reportSha256: m.reportSha256,
-          reportByteSize: m.reportByteSize,
-          rowSha256: m.rowSha256,
-          rowByteSize: Buffer.byteLength(row),
-        })),
-      };
-    expect(packed.length).toBeLessThan(1024 * 1024);
-    expect(
-      members.reduce(
-        (n, m) => n + m.reportByteSize + Buffer.byteLength(row),
-        0,
-      ),
-    ).toBeGreaterThan(256 * 1024 ** 2);
-    await storeWorkerReportVolume(Readable.from([packed]), {
-      storedSha256: sha,
-      storedByteSize: packed.length,
+          object: {
+            bucket: p.object.bucket,
+            objectKey: `legacy-worker-reports/v1/${f.instanceId}/${f.solverId}/${p.page.scopeSha256}/${sha}.jsonl.gz`,
+            generation: p.object.generation,
+            sha256: sha,
+            byteSize: packed.length,
+            crc32c: crc.toString(),
+          },
+          members: members.map((m) => ({
+            executionId: m.executionId,
+            sequence: m.sequence,
+            kind: m.kind,
+            contentSignature: m.contentSignature,
+            reportSha256: m.reportSha256,
+            reportByteSize: m.reportByteSize,
+            rowSha256: m.rowSha256,
+            rowByteSize: Buffer.byteLength(row),
+          })),
+        };
+      expect(packed.length).toBeLessThan(1024 * 1024);
+      expect(
+        members.reduce(
+          (n, m) => n + m.reportByteSize + Buffer.byteLength(row),
+          0,
+        ),
+      ).toBeGreaterThan(256 * 1024 ** 2);
+      await storeWorkerReportVolume(Readable.from([packed]), {
+        storedSha256: sha,
+        storedByteSize: packed.length,
+      });
+      await expect(
+        productPageReads.readLegacyWorkerProductPageMembers(f.db, request),
+      ).rejects.toMatchObject({ code: "member_invalid" });
+      expect(await coveredRows(f)).toEqual([]);
     });
-    await expect(
-      productPageReads.readLegacyWorkerProductPageMembers(f.db, request),
-    ).rejects.toMatchObject({ code: "member_invalid" });
-    expect(await coveredRows(f)).toEqual([]);
-  });
-});
+  },
+);
+
+it("cancels real cold authentication without blocking the front thread or retaining a worker", async () => {
+  await fixture(
+    async (f) => {
+      await prepareBackground(f);
+      await apply(f, await pageFor(f, [3473, f.sourceSequence]));
+      const before = await retainedArchiveState(f),
+        stop = new AbortController();
+      const checkpoint = vi.fn(() => {
+        // The worker has fully read/decoded the real page and now parses/hashes
+        // its signed originals. This callback runs on the responsive front thread.
+        stop.abort();
+      });
+      await expect(
+        prepareHistoricalWorkerStagingCopies(f.db, f.executionId, 3473, {
+          signal: stop.signal,
+          onPageRead: checkpoint,
+        }),
+      ).rejects.toThrow("Historical preparation aborted");
+      expect(checkpoint).toHaveBeenCalledOnce();
+      expect(await coveredRows(f)).toEqual([]);
+      expect(await retainedArchiveState(f)).toEqual(before);
+      // Completion awaits termination and releases the single cold heap slot.
+      const fresh = await prepareHistoricalWorkerStagingCopies(
+        f.db,
+        f.executionId,
+        3473,
+      );
+      if (!fresh) throw new Error("Cancellation retained a cold worker slot");
+      expect(await commitPrepared(f, fresh)).toBe(1);
+    },
+    false,
+    [0],
+    {
+      minimalReports: true,
+      scientific(r) {
+        r.result!.polars[0].attempts![0].force_history = {
+          t: Array<number>(250_000).fill(0.125),
+          cl: Array<number>(250_000).fill(0.4200000000000001),
+          cd: Array<number>(250_000).fill(0.0300000000000001),
+          cm: Array<number>(250_000).fill(-0.02),
+        };
+      },
+    },
+  );
+}, 120000);
 
 it("refuses an expired historical preparation without reopening its original", async () => {
   await fixture(async (f) => {
@@ -901,48 +1180,114 @@ it("refuses an expired historical preparation without reopening its original", a
   }, true);
 });
 
-it.each([250_000, 500_000])(
-  "covers archived results with %i repeated history samples under the real logical page limits",
-  async (samples) => {
+it.each([
+  { members: 2, resultBytes: 18_000_000, points: 1, inline: false },
+  { members: 12, resultBytes: 10_793_003, points: 3, inline: true },
+  { members: 120, resultBytes: 2_229_041, points: 1, inline: false },
+])(
+  "covers the complete $members-member archived workload near $resultBytes result bytes ($points points, inline=$inline)",
+  async ({ members, resultBytes, points, inline }) => {
     await fixture(
       async (f) => {
+        const targets = [
+          3473,
+          ...Array.from({ length: members - 2 }, (_, i) => 3330 + i),
+        ];
+        for (const sequence of targets)
+          if (sequence !== 3473) await f.append(sequence);
         await prepareBackground(f);
-        const p = await pageFor(f, [3473, f.sourceSequence]);
-        await apply(f, p);
-        expect(p.page.members[0].reportByteSize).toBeGreaterThan(
-          (samples === 250_000 ? 8 : 16) * 1024 ** 2,
+        const p = await pageFor(f, [...targets, f.sourceSequence]);
+        expect(p.page.members).toHaveLength(members);
+        // Measure the actual PG text without reparsing another full JS copy.
+        const [size] = await f.db
+          .execute(sql`SELECT octet_length((public.resolve_progressive_report(r.report,r.result_payload_hash)->'result')::text)::int AS bytes
+          FROM progressive_worker_reports r WHERE r.sim_job_id=${f.executionId}::uuid AND r.sequence=${f.sourceSequence}`);
+        expect(Number(size.bytes)).toBeGreaterThan(resultBytes * 0.985);
+        expect(Number(size.bytes)).toBeLessThan(resultBytes * 1.005);
+        const logicalPage = p.page.members.reduce(
+          (n, m) => n + m.reportByteSize + Buffer.byteLength(m.rowText),
+          0,
         );
+        expect(logicalPage).toBeLessThanOrEqual(256 * 1024 ** 2);
+        if (members === 120)
+          expect(logicalPage).toBeGreaterThan(250 * 1024 ** 2);
+        await apply(f, p);
         const before = await retainedArchiveState(f),
           claimed = vi.fn();
-        const read = vi.spyOn(
-          productPageReads,
-          "readLegacyWorkerProductPageMembers",
+        const preparation = vi.spyOn(
+          coldStaging,
+          "prepareHistoricalWorkerStagingCopies",
         );
-        const decode = vi.spyOn(legacyPageCodec, "readLegacyPageMembers");
+        const started = performance.now();
         expect(
           await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
             afterEvidenceClaimed: claimed,
           }),
         ).toBe(true);
+        const elapsedMs = performance.now() - started;
         expect(claimed).not.toHaveBeenCalled();
-        expect(read).toHaveBeenCalledTimes(1);
-        expect(decode).toHaveBeenCalledTimes(1);
-        expect((await coveredRows(f)).map((r) => r.sequence)).toEqual([3473]);
+        expect(preparation).toHaveBeenCalledOnce();
+        const token = await preparation.mock.results[0].value;
+        expect(token?.metrics).toMatchObject({
+          pages: 1,
+          decoderPasses: 1,
+          logical: logicalPage,
+        });
+        expect(elapsedMs).toBeLessThan(30_000);
+        expect((await coveredRows(f)).map((r) => r.sequence)).toEqual(
+          [...targets].sort((a, b) => a - b),
+        );
+        expect(
+          (await coveredRows(f)).every(
+            (r) => (r.point_signatures as string[]).length === points,
+          ),
+        ).toBe(true);
         expect(await retainedArchiveState(f)).toEqual(before);
         expect(hash(await readFile(volumePath(f, p)))).toBe(p.object.sha256);
+        // Retained by the parent's governed log. maxRSS is the process peak,
+        // including fixture construction; the worker's heap has a hard cap.
+        console.info(
+          "cold-page-workload",
+          JSON.stringify({
+            members,
+            resultBytes: Number(size.bytes),
+            points,
+            elapsedMs,
+            processMaxRssKiB: process.resourceUsage().maxRSS,
+            preparation: token?.metrics,
+            fallbackClaims: claimed.mock.calls.length,
+          }),
+        );
       },
-      false,
-      [0],
+      inline,
+      Array.from({ length: points }, (_, i) => i),
       {
         minimalReports: true,
         scientific(r) {
-          Object.assign(r.result!.polars[0].attempts![0], {
-            force_history: {
-              t: Array.from({ length: samples }, (_, i) => i / 10000),
-              cl: Array<number>(samples).fill(0.4200000000000001),
-              cd: Array<number>(samples).fill(0.0300000000000001),
-            },
-          });
+          const point = r.result!.polars[0].attempts![0];
+          const values = [0.125, 0.4200000000000001, 0.0300000000000001, -0.02];
+          const bytesPerSample = values.reduce(
+            (n, v) => n + JSON.stringify(v).length + 2,
+            0,
+          );
+          const samples = Math.floor(
+            (resultBytes - 16_384) / (points * bytesPerSample),
+          );
+          r.result!.polars[0].attempts = Array.from(
+            { length: points },
+            (_, i) => ({
+              ...structuredClone(point),
+              aoa_deg: i,
+              case_slug: `isolated-reported-case-${i}`,
+              force_history: {
+                t: Array<number>(samples).fill(values[0]),
+                cl: Array<number>(samples).fill(values[1]),
+                cd: Array<number>(samples).fill(values[2]),
+                cm: Array<number>(samples).fill(values[3]),
+              },
+            }),
+          );
+          r.status.completed_cases = points;
         },
       },
     );
@@ -1158,14 +1503,19 @@ it("uses an authenticated cold 0209 staged original and keeps a reopened promise
     const targets = range(3473, 3508).filter((s) => s !== f.sourceSequence);
     await apply(f, await pageFor(f, targets));
     const claimed = vi.fn(),
-      read = vi.spyOn(productPageReads, "readLegacyWorkerProductPageMembers");
+      preparation = vi.spyOn(
+        coldStaging,
+        "prepareHistoricalWorkerStagingCopies",
+      );
     expect(
       await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
         afterEvidenceClaimed: claimed,
       }),
     ).toBe(true);
     expect(claimed).not.toHaveBeenCalled();
-    expect(read).toHaveBeenCalledTimes(2); // One complete target page and one complete source page.
+    expect(preparation).toHaveBeenCalledOnce();
+    const token = await preparation.mock.results[0].value;
+    expect(token?.metrics).toMatchObject({ pages: 2, decoderPasses: 2 });
     expect((await coveredRows(f)).length).toBeGreaterThan(0);
     await stageNextProgressiveWorkerEvidence(f.db, noEngine);
     expect(

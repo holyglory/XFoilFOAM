@@ -70,7 +70,7 @@ const reuseRowIdentity = sql`encode(sha256(convert_to(jsonb_build_array(
 
 async function progressiveReportReuseRows(
   db: DB,
-  report: ProgressiveRemoteReport,
+  report: Pick<ProgressiveRemoteReport, "executionId" | "sequence" | "result">,
   sourceSequence?: number,
   metadataOnly = false,
   pointSignatures?: readonly string[],
@@ -87,7 +87,7 @@ async function progressiveReportReuseRows(
       : sql`AND (
     SELECT coalesce(sum(octet_length(to_jsonb(bounded_attempt.*)::text)),0)
     FROM chosen bounded_source JOIN result_attempts bounded_attempt ON bounded_attempt.id=bounded_source.result_attempt_id
-  ) <= ${256 * 1024 ** 2}`;
+  ) <= ${64 * 1024 ** 2}`;
   // Bound distinct evidence identities, not the number of heartbeat reports
   // repeating them. Different attempts for one point must remain distinguishable.
   return db.execute(sql`WITH candidates AS MATERIALIZED (
@@ -125,7 +125,7 @@ async function progressiveReportReuseRows(
           : sql`,
       attempt.result_id,attempt.sim_job_id,
       ${columns.attempts ? sql`attempt.evidence_archive_id,attempt.evidence_storage_event_id` : sql`NULL::uuid AS evidence_archive_id,NULL::uuid AS evidence_storage_event_id`},
-      attempt.evidence_payload,attempt.quality_warnings,
+      ${sourceSequence === undefined ? sql`attempt.evidence_payload` : sql`NULL::jsonb AS evidence_payload`},attempt.quality_warnings,
       ${sql.join(
         fields.map(
           (field) =>
@@ -192,60 +192,75 @@ export async function prepareHistoricalProgressiveReportAttempts(
     context,
   );
   if (!ids || !context.rows || !context.evidence) return null;
-  const rows = context.rows,
-    evidence = context.evidence;
+  // Transfer only locked identities out of cold preparation. Retaining full
+  // report/history objects here multiplies memory across equivalent members.
   return {
     ids,
-    async recheck(connection: DB): Promise<boolean> {
-      signal.throwIfAborted();
-      // Match the existing owner -> source receipt -> association/attempt order.
-      const held =
-        await connection.execute(sql`SELECT a.point_content_signature AS point,a.result_attempt_id::text AS id
-        FROM progressive_worker_evidence_receipts e JOIN progressive_worker_reports r
-          ON r.sim_job_id=e.sim_job_id AND r.sequence=e.sequence AND r.content_signature=e.content_signature
-        JOIN progressive_worker_evidence_attempts a ON a.sim_job_id=e.sim_job_id AND a.sequence=e.sequence
-        JOIN result_attempts t ON t.id=a.result_attempt_id
-        JOIN progressive_worker_hub_receipts h ON h.sim_job_id=a.sim_job_id AND h.result_attempt_id=a.result_attempt_id
-          AND h.point_content_signature=a.point_content_signature
-        WHERE e.sim_job_id=${report.executionId}::uuid AND e.sequence=${original.sequence}
-        ORDER BY a.point_content_signature COLLATE "C" FOR SHARE OF e,r,a,t,h SKIP LOCKED`);
-      if (
-        held.length !== rows.length ||
-        held.some(
-          (r) => !rows.some((p) => p.point === r.point && p.attempt === r.id),
-        )
-      )
-        return false;
-      const pins = [...evidence.values()].map((s) => s.pin);
-      const cold = pins.filter((p) => p.archiveId !== null);
-      if (cold.length) {
-        const locked =
-          await connection.execute(sql`SELECT a.id FROM result_attempts a
-          JOIN attempt_evidence_archives ar ON ar.id=a.evidence_archive_id AND ar.result_attempt_id=a.id
-          JOIN attempt_evidence_storage_events ev ON ev.id=a.evidence_storage_event_id AND ev.archive_id=ar.id AND ev.result_attempt_id=a.id
-          JOIN attempt_evidence_history_projections pr ON pr.result_attempt_id=a.id AND pr.archive_id=ar.id
-          WHERE a.id IN (${sql.join(
-            cold.map((p) => sql`${p.attemptId}::uuid`),
-            sql`,`,
-          )})
-          ORDER BY a.id FOR SHARE OF ar,ev,pr NOWAIT`);
-        if (locked.length !== cold.length) return false;
-      }
-      await assertAttemptSourcePins(connection, pins);
-      const current = rowPins(
-        await progressiveReportReuseRows(
-          connection,
-          report,
-          original.sequence,
-          true,
-          rows.map((r) => r.point),
-        ),
-      );
-      // Exact locked identities revalidate every earlier payload/projection
-      // comparison. This path performs SQL only, with no codec or object read.
-      return JSON.stringify(current) === JSON.stringify(rows);
+    scope: {
+      executionId: report.executionId,
+      sequence: report.sequence,
+      result: null,
     },
+    sourceSequence: original.sequence,
+    rows: context.rows,
+    pins: [...context.evidence.values()].map((s) => s.pin),
   };
+}
+
+export async function recheckHistoricalProgressiveReportAttempts(
+  connection: DB,
+  prepared: NonNullable<
+    Awaited<ReturnType<typeof prepareHistoricalProgressiveReportAttempts>>
+  >,
+  signal: AbortSignal,
+): Promise<boolean> {
+  signal.throwIfAborted();
+  const { scope, sourceSequence, rows, pins } = prepared;
+  // Match the existing owner -> source receipt -> association/attempt order.
+  const held =
+    await connection.execute(sql`SELECT a.point_content_signature AS point,a.result_attempt_id::text AS id
+    FROM progressive_worker_evidence_receipts e JOIN progressive_worker_reports r
+      ON r.sim_job_id=e.sim_job_id AND r.sequence=e.sequence AND r.content_signature=e.content_signature
+    JOIN progressive_worker_evidence_attempts a ON a.sim_job_id=e.sim_job_id AND a.sequence=e.sequence
+    JOIN result_attempts t ON t.id=a.result_attempt_id
+    JOIN progressive_worker_hub_receipts h ON h.sim_job_id=a.sim_job_id AND h.result_attempt_id=a.result_attempt_id
+      AND h.point_content_signature=a.point_content_signature
+    WHERE e.sim_job_id=${scope.executionId}::uuid AND e.sequence=${sourceSequence}
+    ORDER BY a.point_content_signature COLLATE "C" FOR SHARE OF e,r,a,t,h SKIP LOCKED`);
+  if (
+    held.length !== rows.length ||
+    held.some(
+      (r) => !rows.some((p) => p.point === r.point && p.attempt === r.id),
+    )
+  )
+    return false;
+  const cold = pins.filter((p) => p.archiveId !== null);
+  if (cold.length) {
+    const locked =
+      await connection.execute(sql`SELECT a.id FROM result_attempts a
+      JOIN attempt_evidence_archives ar ON ar.id=a.evidence_archive_id AND ar.result_attempt_id=a.id
+      JOIN attempt_evidence_storage_events ev ON ev.id=a.evidence_storage_event_id AND ev.archive_id=ar.id AND ev.result_attempt_id=a.id
+      JOIN attempt_evidence_history_projections pr ON pr.result_attempt_id=a.id AND pr.archive_id=ar.id
+      WHERE a.id IN (${sql.join(
+        cold.map((p) => sql`${p.attemptId}::uuid`),
+        sql`,`,
+      )})
+      ORDER BY a.id FOR SHARE OF ar,ev,pr NOWAIT`);
+    if (locked.length !== cold.length) return false;
+  }
+  await assertAttemptSourcePins(connection, pins);
+  const current = rowPins(
+    await progressiveReportReuseRows(
+      connection,
+      scope,
+      sourceSequence,
+      true,
+      rows.map((r) => r.point),
+    ),
+  );
+  // Exact locked identities revalidate every earlier payload/projection
+  // comparison. This path performs SQL only, with no codec or object read.
+  return JSON.stringify(current) === JSON.stringify(rows);
 }
 
 export async function existingProgressiveReportAttempts(
@@ -302,7 +317,7 @@ export async function reusableProgressiveReportAttempts(
     ]);
     if (
       [...pins.values()].reduce((n, p) => n + (p.sourceByteSize ?? 0), 0) >
-      256 * 1024 ** 2
+      64 * 1024 ** 2
     )
       return null;
     preparation.evidence = await prepareAttemptSources(
