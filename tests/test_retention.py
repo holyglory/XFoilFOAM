@@ -1086,11 +1086,11 @@ def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path)
         _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
     segment_alias.unlink()
 
-    _write(solver / "coefficient_01.dat", b"ambiguous generation")
+    _write(solver / "coefficient_012.dat", b"ambiguous generation")
     with pytest.raises(JobRetentionRefused, match="ambiguous force coefficient generations"):
         _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
 
-    (solver / "coefficient_01.dat").unlink()
+    (solver / "coefficient_012.dat").unlink()
     current.write_bytes(b"")
     with pytest.raises(JobRetentionRefused, match="current force coefficient generation is empty"):
         _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
