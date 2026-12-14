@@ -2775,11 +2775,18 @@ def test_continuation_extends_until_min_whole_periods_retained(tmp_path, monkeyp
 
 @pytest.mark.parametrize("timeout", [7200, 21600])
 def test_continuation_budget_stop_grades_retained_periods_honestly(tmp_path, monkeypatch, timeout):
-    # 3000s elapsed + a 16000s continuation (including 0.6 safety cycles).
-    # At 6h the new chunk alone fits the 80% threshold. Only the sum exceeds it.
+    # Both traces cost 3000 wall seconds per simulated second and project
+    # 19000 seconds in total, including the 0.6-cycle continuation margin.
+    # At 6h use a well-resolved trace beyond the raw observation horizon.
+    # A two-cycle trace here could legitimately earn a shorter observation.
+    span, elapsed_s, next_s, retained = (
+        (1.0, 3000.0, 16000.0, 1.2) if timeout == 7200 else (5.0, 15000.0, 4000.0, 6.0)
+    )
     period = 0.5
     calls = _install_continuation_fakes(
-        monkeypatch, period=period, spans=[1.0, 99.0], wall_seconds=3000.0, quality_ok_at_end=False
+        monkeypatch, period=period, spans=[span, 99.0], wall_seconds=elapsed_s,
+        quality_ok_at_end=False,
+        failure_reason="insufficient retained cycles" if timeout == 21600 else None,
     )
 
     result = _run_transient_for_test(tmp_path / "case", SolverParams(), timeout=timeout)
@@ -2788,7 +2795,9 @@ def test_continuation_budget_stop_grades_retained_periods_honestly(tmp_path, mon
     assert result is not None
     assert not result.quality.ok
     assert not result.quality.can_refine  # a refined pass would blow the same budget
-    assert "retained 1.2 of 7 periods (budget)" in result.quality.reason
+    assert f"retained {retained:.1f} of 7 periods (budget)" in result.quality.reason
+    if timeout == 21600:
+        assert "period ambiguous" not in result.quality.reason
     costs = re.search(
         r"([\d.]+)h elapsed plus ([\d.]+)h estimated for the next chunk\. "
         r"The projected total of ([\d.]+)h exceeds the ([\d.]+)h continuation limit",
@@ -2796,8 +2805,9 @@ def test_continuation_budget_stop_grades_retained_periods_honestly(tmp_path, mon
     )
     assert costs is not None, result.quality.reason
     elapsed, additional, total, limit = map(float, costs.groups())
-    assert elapsed == pytest.approx(3000 / 3600, abs=0.005)
-    assert additional == pytest.approx(16000 / 3600, rel=0.02)
+    assert elapsed == pytest.approx(elapsed_s / 3600, abs=0.005)
+    assert additional == pytest.approx(next_s / 3600, rel=0.02)
+    assert elapsed < limit
     assert total == pytest.approx(elapsed + additional, abs=0.015)
     assert limit == pytest.approx(0.8 * timeout / 3600)
     assert total > limit
