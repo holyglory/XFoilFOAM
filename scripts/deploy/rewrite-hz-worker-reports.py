@@ -56,6 +56,20 @@ READBACK_PROPERTIES = (
     "ExecMainExitTimestampMonotonic,ActiveEnterTimestampMonotonic,"
     "InactiveEnterTimestampMonotonic,Triggers,TriggeredBy,OnSuccess,After"
 )
+HISTORY_PAIR = (
+    "airfoils-hz-attempt-history-watch.service",
+    "airfoils-hz-attempt-original-backup.service",
+)
+HISTORY_PROPERTIES = READBACK_PROPERTIES + (
+    ",ControlPID,ExecMainCode,Restart,NRestarts,Requires,Wants,BindsTo,Upholds,"
+    "Type,Slice,KillMode,Delegate,PartOf,OnFailure"
+)
+HISTORY_CONFIG = (
+    "Id", "LoadState", "FragmentPath", "DropInPaths", "UnitFileState",
+    "NeedDaemonReload", "FreezerState", "Restart", "Requires", "Wants",
+    "BindsTo", "Upholds", "After", "Type", "Slice", "KillMode", "Delegate",
+    "PartOf", "OnSuccess", "OnFailure", "Triggers", "TriggeredBy", "definitionSha256",
+)
 spec = importlib.util.spec_from_file_location("hz_rewrite_host", HERE / FILES[1])
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
@@ -686,6 +700,9 @@ def verify_restored_units(state, save, discover, recovered=None):
     while True:
         current = discover(state["extraUnits"])
         waiting = []
+        review = READBACK_CHAIN[1]
+        if (current.get(review, {}).get("ActiveState"), current.get(review, {}).get("SubState")) == ("activating", "start"):
+            waiting.append(review)
         for name, owner in state.get("checkpointedOwners", {}).items():
             if not owner.get("restoredInvocation"):
                 continue
@@ -759,7 +776,7 @@ def verify_restored_units(state, save, discover, recovered=None):
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(
-                "Restored systemd services still retry without a fresh receipt: "
+                "Restored systemd services have not settled with fresh receipts: "
                 + ", ".join(waiting)
             )
         time.sleep(2)
@@ -816,6 +833,291 @@ def restore_units(state, save, discover=None, control=ctl, *, recovered=None):
     if failures:
         raise RuntimeError("Operator recovery incomplete: " + "; ".join(failures))
     verify_restored_units(state, save, discover or inventory, recovered)
+
+
+def fresh_history_receipt(receipt, previous):
+    return bool(
+        isinstance(receipt, dict) and isinstance(previous, dict)
+        and all(
+            re.fullmatch(r"[a-f0-9]{64}", row.get("sha256", ""))
+            and type(row.get("mtimeNs")) is int and row["mtimeNs"] > 0
+            and type(row.get("size")) is int and row["size"] >= 0
+            for row in (receipt, previous)
+        )
+        and receipt["sha256"] != previous["sha256"]
+        and receipt["mtimeNs"] > previous["mtimeNs"]
+    )
+
+
+def retained_history_receipt(receipt, previous):
+    return receipt == previous or fresh_history_receipt(receipt, previous)
+
+
+def history_pair_snapshot(state, discover):
+    current = discover(state["extraUnits"])
+    rows, checkpoints, receipts = {}, {}, {}
+    for name in HISTORY_PAIR:
+        row = dict(
+            line.split("=", 1)
+            for line in ctl("show", name, "--property=" + HISTORY_PROPERTIES).splitlines()
+        )
+        row["definitionSha256"] = definition_digest(name)
+        if name not in current or any(
+            current[name][k] != row.get(k)
+            for k in current[name] if k != "captureRefusal"
+        ) or current[name].get("captureRefusal"):
+            raise RuntimeError("History pair changed during capture: " + name)
+        owner = state["checkpointedOwners"][name]
+        rows[name] = row
+        checkpoints[name] = durable_checkpoint(owner)
+        receipts[name] = file_witness(owner["receipt"])
+    return current, rows, checkpoints, receipts
+
+
+def check_history_context(state, current, recovered):
+    """Apply the ordinary guard to every other unit; grant no stored exception."""
+    if set(current) != set(state["units"]):
+        raise RuntimeError("History recovery inventory changed")
+    review = current.get(READBACK_CHAIN[1], {})
+    if review.get("ActiveState") == "failed" or review.get("Result") not in (None, "success"):
+        raise RuntimeError("Read-only space review is still failed")
+    checked = dict(
+        state,
+        units=dict(state["units"], **{n: current[n] for n in HISTORY_PAIR}),
+        checkpointedOwners={n: o for n, o in state["checkpointedOwners"].items() if n not in HISTORY_PAIR},
+    )
+    readback = READBACK_CHAIN[-1]
+    proof = None
+    if readback in checked["units"] and not same_unit(
+        checked["units"][readback], current[readback], paused=False
+    ):
+        proof = completed_timer_readback(state, current, recovered)
+        if proof:
+            checked["units"][readback] = current[readback]
+    check_units(checked, False, lambda _: current)
+    for name, owner in state["checkpointedOwners"].items():
+        if (
+            not owner.get("stopIntent") or not owner.get("stopped")
+            or not owner.get("restoredInvocation")
+            or owner["restoredInvocation"] == state["units"][name].get("InvocationID")
+            or not (owner.get("restartIntent") or owner.get("restoredViaDependency"))
+            or not fresh_history_receipt(owner.get("advancedReceipt"), owner.get("stoppedReceipt"))
+            or definition_digest(name) != owner.get("definitionSha256")
+        ):
+            raise RuntimeError("Missing prior successful owner recovery proof: " + name)
+        if name not in HISTORY_PAIR and (
+            current[name].get("InvocationID") != owner["restoredInvocation"]
+            or current[name].get("ControlGroup") != state["units"][name].get("ControlGroup")
+        ):
+            raise RuntimeError("Another restored owner changed: " + name)
+    return proof
+
+
+def recover_failed_history_pair(state, save, recovered, discover=None, control=None):
+    """One explicit, journaled restart of the already-restored terminal pair."""
+    discover, control = discover or inventory, control or ctl
+    watcher, backup = HISTORY_PAIR
+    refusal = "Delayed history-pair recovery refused: "
+    if (
+        not state.get("submissionIntent") or state.get("touched") != []
+        or state.get("budget", {}).get("mode") != "toast"
+        or not recovered or not recovered.get("snapshot") or not stopped(recovered)
+        or recovered.get("committed") is not True
+        or not recovery_ok(recovered.get("result"))
+        or any(recovered["result"].get(k) != "0" for k in ("operation_exit", "exit"))
+        or (recovered.get("recovered") and not recovery_ok(recovered["recovered"]))
+        or any(n not in state.get("checkpointedOwners", {}) or n not in state["units"] for n in HISTORY_PAIR)
+    ):
+        raise RuntimeError(refusal + "requires an untouched, successfully restored TOAST run")
+    deadline = time.monotonic() + min(state.get("restoreReserve", 300), 300)
+
+    def capture():
+        while True:
+            current = discover(state["extraUnits"])
+            review = current.get(READBACK_CHAIN[1], {})
+            if (review.get("ActiveState"), review.get("SubState")) != ("activating", "start"):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(refusal + "read-only review did not settle")
+            time.sleep(2)
+        first = history_pair_snapshot(state, discover)
+        second = history_pair_snapshot(state, discover)
+        if first != second:
+            raise RuntimeError(refusal + "pair or checkpoints changed during capture")
+        proof = check_history_context(state, second[0], recovered)
+        return (*second, proof)
+
+    history = state.get("failedHistoryPairRecoveries", [])
+    attempt = history[-1] if history else None
+    if attempt and attempt.get("prior") != {n: state["units"][n] for n in HISTORY_PAIR}:
+        raise RuntimeError(refusal + "captured original pair changed")
+    if attempt and attempt.get("completedAt"):
+        # A saved success is never permission to restart another failed run.
+        _, rows, _, receipts, _ = capture()
+        if any(rows[n].get("InvocationID") != attempt["after"][n]["InvocationID"] for n in HISTORY_PAIR):
+            raise RuntimeError(refusal + "completed recovery invocation changed")
+        validate_history_pair_running(rows, attempt)
+        if any(
+            not retained_history_receipt(receipts[n], attempt["advancedReceipts"][n])
+            for n in HISTORY_PAIR
+        ):
+            raise RuntimeError(refusal + "completed recovery receipt regressed")
+        return
+
+    current, rows, checkpoints, receipts, _ = capture()
+    if attempt and attempt.get("priorOwners") != state["checkpointedOwners"]:
+        raise RuntimeError(refusal + "pending recovery's original proofs changed")
+    if attempt is None:
+        for name in HISTORY_PAIR:
+            prior, row, owner = state["units"][name], rows[name], state["checkpointedOwners"][name]
+            expected = ("failed", "failed", "exit-code", "1") if name == watcher else ("inactive", "dead", "success", "0")
+            if (
+                (prior.get("ActiveState"), prior.get("SubState"), prior.get("FreezerState")) != ("active", "running", "running")
+                or not prior.get("InvocationID") or not prior.get("ControlGroup")
+                or prior.get("MainPID", "0") == "0"
+                or row.get("InvocationID") != owner["restoredInvocation"]
+                or row["InvocationID"] == prior["InvocationID"]
+                or tuple(row.get(k) for k in ("ActiveState", "SubState", "Result", "ExecMainStatus")) != expected
+                or row.get("ExecMainCode") != "1" or row.get("NRestarts") != "0"
+                or row.get("MainPID") != "0" or row.get("ControlPID") != "0"
+                or row.get("ControlGroup") not in ("", prior["ControlGroup"])
+                or row.get("Id") != name or row.get("LoadState") != "loaded"
+                or row.get("NeedDaemonReload") != "no" or row.get("FreezerState") != "running"
+                or row.get("UnitFileState") == "transient"
+                or not Path(row.get("FragmentPath", "")).is_absolute()
+                or Path(row["FragmentPath"]).name != name
+                or any(prior[k] != row.get(k) for k in HISTORY_CONFIG if k in prior)
+                or row["definitionSha256"] != owner["definitionSha256"]
+                or not fresh_history_receipt(receipts[name], owner["stoppedReceipt"])
+                or not retained_history_receipt(receipts[name], owner["advancedReceipt"])
+                or not fresh_history_receipt(checkpoints[name]["main"], owner["stopped"]["main"])
+                or owner.get("automaticRestarts")
+            ):
+                raise RuntimeError(refusal + "unproven terminal invocation or progress: " + name)
+            group = Path("/sys/fs/cgroup") / prior["ControlGroup"].lstrip("/") / "cgroup.events"
+            if group.exists() and "populated 0" not in group.read_text().splitlines():
+                raise RuntimeError(refusal + "terminal owner still has cgroup children: " + name)
+        dependency = state["checkpointedOwners"][watcher].get("restoredViaDependency", {})
+        if (
+            dependency.get("activatedBy") != backup
+            or dependency.get("sourceInvocation") != rows[backup]["InvocationID"]
+            or dependency.get("invocation") != rows[watcher]["InvocationID"]
+            or "BindsTo" not in dependency.get("edges", [])
+            or rows[backup].get("BindsTo", "").split() != [watcher]
+            or watcher not in rows[backup].get("After", "").split()
+            or not state["checkpointedOwners"][backup].get("restartIntent")
+        ):
+            raise RuntimeError(refusal + "missing exact parent dependency proof")
+        for name in HISTORY_PAIR:
+            service_edges = {
+                target for key in ("Requires", "Wants", "BindsTo", "Upholds")
+                for target in rows[name].get(key, "").split() if target.endswith(".service")
+            }
+            if service_edges - ({watcher} if name == backup else set()):
+                raise RuntimeError(refusal + "start would activate another service")
+        try:
+            times = {}
+            for name in HISTORY_PAIR:
+                times[name] = [int(rows[name][k]) for k in (
+                    "ExecMainStartTimestampMonotonic", "ActiveEnterTimestampMonotonic",
+                    "ExecMainExitTimestampMonotonic", "InactiveEnterTimestampMonotonic",
+                )]
+                if not 0 < times[name][0] <= times[name][1] < times[name][2] <= times[name][3] <= time.monotonic_ns() // 1000:
+                    raise ValueError("unordered terminal times")
+                owner = state["checkpointedOwners"][name]
+                if "startRequestUs" in owner and not (
+                    owner["startRequestUs"] <= times[name][0] <= owner["startConfirmedUs"]
+                ):
+                    raise ValueError("terminal invocation is outside its original start request")
+            if (
+                times[watcher][0] != dependency.get("startMonotonicUs")
+                or not 0 <= times[backup][0] - times[watcher][0] <= 20_000_000
+                or not times[watcher][2] <= times[backup][2] <= times[watcher][2] + 90_000_000
+            ):
+                raise ValueError("unrelated dependency lifetime")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(refusal + "unproven terminal times") from exc
+        attempt = json.loads(json.dumps({
+            "prior": {n: state["units"][n] for n in HISTORY_PAIR},
+            "priorOwners": state["checkpointedOwners"], "before": rows,
+            "inventoryBefore": current,
+            "checkpoints": checkpoints, "receipts": receipts,
+            "serverRecovery": recovered, "capturedAt": time.time(), "starts": [],
+        }))
+        state.setdefault("failedHistoryPairRecoveries", []).append(attempt)
+        save()  # Preserve the failure and original proofs before any systemctl start.
+
+    if rows == attempt["before"]:
+        _, rows, checkpoints, receipts, _ = capture()
+        if rows != attempt["before"]:
+            raise RuntimeError(refusal + "terminal invocation changed before start")
+        if checkpoints != attempt["checkpoints"] or receipts != attempt["receipts"]:
+            raise RuntimeError(refusal + "stopped pair changed before the exact start")
+        request = {"requestedUs": time.monotonic_ns() // 1000, "requestedAt": time.time()}
+        attempt["starts"].append(request)
+        save()
+        try:
+            control("start", backup)  # Its verified BindsTo/After starts the captured watcher.
+        except Exception as exc:
+            request.update(error=str(exc), failedAt=time.time())
+            save()
+            raise
+        request["returnedUs"] = time.monotonic_ns() // 1000
+        save()
+
+    while True:
+        current, rows, checkpoints, receipts, proof = capture()
+        validate_history_pair_running(rows, attempt)
+        if all(fresh_history_receipt(receipts[n], attempt["receipts"][n]) for n in HISTORY_PAIR):
+            attempt.update(after=rows, inventoryAfter=current, resumedCheckpoints=checkpoints, advancedReceipts=receipts, completedAt=time.time())
+            for name in HISTORY_PAIR:
+                owner = state["checkpointedOwners"][name]
+                owner["restoredInvocation"] = rows[name]["InvocationID"]
+                owner["advancedReceipt"] = receipts[name]
+            if proof:
+                state.setdefault("completedTimerReadbacks", []).append(proof)
+            save()
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(refusal + "new pair lacks fresh durable receipts")
+        time.sleep(2)
+
+
+def validate_history_pair_running(rows, attempt):
+    if not attempt.get("starts"):
+        raise RuntimeError("History pair has no recorded start intent")
+    request = attempt["starts"][-1]
+    upper = min(
+        request.get("returnedUs", time.monotonic_ns() // 1000),
+        request["requestedUs"] + 20_000_000,
+    )
+    starts = []
+    for name in HISTORY_PAIR:
+        row = rows[name]
+        try:
+            start = int(row["ExecMainStartTimestampMonotonic"])
+            entered = int(row["ActiveEnterTimestampMonotonic"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("History pair lacks new activation times: " + name) from exc
+        if (
+            tuple(row.get(k) for k in ("ActiveState", "SubState", "Result", "ExecMainStatus")) != ("active", "running", "success", "0")
+            or not re.fullmatch(r"[1-9][0-9]*", row.get("MainPID", ""))
+            or row.get("ControlPID") != "0"
+            or row.get("InvocationID") in (None, "", attempt["before"][name]["InvocationID"], attempt["prior"][name]["InvocationID"])
+            or row.get("ControlGroup") != attempt["prior"][name]["ControlGroup"]
+            or row.get("NRestarts") != "0"
+            or any(row.get(k) != attempt["before"][name].get(k) for k in HISTORY_CONFIG)
+            or not request["requestedUs"] <= start <= entered <= upper
+            or row.get("ExecMainExitTimestampMonotonic") != "0"
+        ):
+            raise RuntimeError("Unexpected newly started history pair: " + name)
+        if attempt.get("after") and any(row.get(k) != attempt["after"][name].get(k) for k in ("InvocationID", "MainPID", "ExecMainStartTimestampMonotonic")):
+            raise RuntimeError("Completed history pair was replaced: " + name)
+        starts.append(start)
+    if not 0 <= starts[1] - starts[0] <= 20_000_000:
+        raise RuntimeError("New history pair did not start as the ordered dependency")
+    if rows[HISTORY_PAIR[0]]["InvocationID"] == rows[HISTORY_PAIR[1]]["InvocationID"]:
+        raise RuntimeError("New history pair shares an unrelated invocation identity")
 
 
 PROBE = """
@@ -1177,7 +1479,9 @@ def verify_collection(state, directory):
     host.dump(directory / "authority-after.json", hub)
 
 
-def transaction(state, directory, *, recovery=False):
+def transaction(state, directory, *, recovery=False, restart_failed_history_pair=False):
+    if restart_failed_history_pair and not recovery:
+        raise ValueError("History-pair restart requires recovery of an existing run")
     save = lambda: host.dump(directory / "operator.json", state)
     CONTROL.mkdir(parents=True, mode=0o700, exist_ok=True)
     marker = CONTROL / "active-rewrite.json"
@@ -1192,8 +1496,22 @@ def transaction(state, directory, *, recovery=False):
                 + str(marker)
             )
         if recovery:
+            if not restart_failed_history_pair and any(
+                not attempt.get("completedAt")
+                for attempt in state.get("failedHistoryPairRecoveries", [])
+            ):
+                raise RuntimeError("Interrupted history-pair recovery requires --restart-failed-history-pair")
             recovered = None
-            if state.get("submissionIntent"):
+            if restart_failed_history_pair:
+                recovered = status(state)  # This opt-in never cancels or launches a server rewrite.
+
+                def save_recovery():
+                    save()
+                    if not marker.exists():
+                        host.dump(marker, {"run": state["run"], "directory": str(directory)})
+
+                recover_failed_history_pair(state, save_recovery, recovered)
+            elif state.get("submissionIntent"):
                 recovered = recover_host(state)
             restore_units(state, save, recovered=recovered)
             verify_restarted_checkpoints(state, save)
@@ -1256,6 +1574,10 @@ def main():
     mode.add_argument("--cancel", type=Path, metavar="RUN_DIR")
     mode.add_argument("--status", type=Path, metavar="RUN_DIR")
     parser.add_argument(
+        "--restart-failed-history-pair", action="store_true",
+        help="with --recover only: restart the proven delayed failed attempt-history watcher and its exact stopped backup dependency",
+    )
+    parser.add_argument(
         "--run-dir", type=Path, help="new private directory for an authorized execution"
     )
     parser.add_argument(
@@ -1317,6 +1639,8 @@ def main():
         help="deadline for each full scientific fingerprint",
     )
     args = parser.parse_args()
+    if args.restart_failed_history_pair and not args.recover:
+        parser.error("--restart-failed-history-pair requires --recover RUN_DIR")
     os.umask(0o077)
     if args.cancel or args.recover or args.status:
         path = (args.cancel or args.recover or args.status).resolve()
@@ -1336,7 +1660,7 @@ def main():
             if state.get("submissionIntent"):
                 cancel(state)
         else:
-            transaction(state, path, recovery=True)
+            transaction(state, path, recovery=True, restart_failed_history_pair=args.restart_failed_history_pair)
         return
     if not (
         1 <= args.rewrite_seconds <= 86400

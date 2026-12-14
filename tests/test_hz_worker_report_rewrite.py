@@ -1550,3 +1550,530 @@ def test_recovery_adopts_only_a_bound_systemd_dependency_and_its_progress(
     props[backup]["NRestarts"] = "1"
     recover()
     assert b["automaticRestarts"][-1]["to"] == "new-retry" and not actions
+
+
+@pytest.fixture
+def failed_history_pair(tmp_path, monkeypatch):
+    """The restored watcher later failed; its bound backup then stopped cleanly."""
+    watcher, backup = ops.HISTORY_PAIR
+    names = (*ops.HISTORY_PAIR, "airfoils-hz-point-history-watch.service",
+             "airfoils-hz-registered-report-custody.service", "airfoils-closed-worker-originals.service")
+    state = dict(
+        run=uuid4().hex, units={}, extraUnits=[], touched=[], submissionIntent=True,
+        budget={"mode": "toast"}, checkpointedOwners={}, restoreReserve=0,
+    )
+    live, definitions, actions = {}, {}, []
+    clock = {"us": 10_000_000_000}
+    stamp = time.time_ns() - 10_000_000
+
+    def progress(name, text, step):
+        path = tmp_path / (name + ".json")
+        path.write_text(text)
+        os.utime(path, ns=(stamp + step * 1_000_000, stamp + step * 1_000_000))
+        return ops.file_witness(path)
+
+    for i, name in enumerate(names):
+        definition = "persistent fixture definition " + name
+        definitions[name] = definition
+        prior = dict(
+            Id=name, LoadState="loaded", ActiveState="active", SubState="running",
+            MainPID=str(100 + i), ControlPID="0", ControlGroup="/fixture.slice/" + name,
+            FreezerState="running", FragmentPath=str(tmp_path / name), UnitFileState="enabled",
+            InvocationID="captured-" + name, DropInPaths="", NeedDaemonReload="no",
+            Restart="on-failure", Requires="", Wants="", BindsTo="", Upholds="", After="",
+            Type="simple", Slice="fixture.slice", KillMode="control-group", Delegate="no",
+            PartOf="", OnSuccess="", OnFailure="", Triggers="", TriggeredBy="",
+        )
+        if name == backup:
+            prior.update(BindsTo=watcher, After="app.slice " + watcher)
+        state["units"][name] = prior
+        live[name] = dict(
+            prior, InvocationID="restored-" + name, MainPID=str(200 + i),
+            Result="success", ExecMainCode="0", ExecMainStatus="0", NRestarts="0",
+            ExecMainStartTimestampMonotonic=str(1_000_000 + i * 1_000),
+            ActiveEnterTimestampMonotonic=str(1_000_001 + i * 1_000),
+            ExecMainExitTimestampMonotonic="0", InactiveEnterTimestampMonotonic="0",
+        )
+        first = progress(name, "stopped page 7", 0)
+        advanced = progress(name, "restored page 8", 1)
+        owner = dict(
+            checkpoint=str(tmp_path / (name + ".json")), receipt=str(tmp_path / (name + ".json")),
+            definitionSha256=ops.hashlib.sha256(definition.encode()).hexdigest(),
+            stopIntent=True, stopped={"main": first}, stoppedReceipt=first,
+            restartIntent=True, restoredInvocation=live[name]["InvocationID"], advancedReceipt=advanced,
+        )
+        state["checkpointedOwners"][name] = owner
+        if name in ops.HISTORY_PAIR:
+            progress(name, "later readback page 9", 2)
+            live[name].update(
+                ActiveState="failed" if name == watcher else "inactive",
+                SubState="failed" if name == watcher else "dead", MainPID="0", ControlGroup="",
+                Result="exit-code" if name == watcher else "success", ExecMainCode="1",
+                ExecMainStatus="1" if name == watcher else "0",
+                ExecMainExitTimestampMonotonic=str(9_000_000_000 + i * 15_000_000),
+                InactiveEnterTimestampMonotonic=str(9_000_000_001 + i * 15_000_000),
+            )
+    w, b = (state["checkpointedOwners"][n] for n in ops.HISTORY_PAIR)
+    del w["restartIntent"]
+    w["restoredViaDependency"] = dict(
+        activatedBy=backup, sourceInvocation=b["restoredInvocation"], edges=["BindsTo"],
+        invocation=w["restoredInvocation"], startMonotonicUs=1_000_000,
+    )
+    recovered = dict(
+        ActiveState="inactive", SubState="dead", snapshot=True, committed=True,
+        result=dict(operation_exit="0", exit="0", recovery_failed="false", readiness_failed="false"),
+        recovered=None,
+    )
+    run_dir = tmp_path / "operator-run"
+    run_dir.mkdir()
+    monkeypatch.setattr(ops, "CONTROL", tmp_path / "operator-control")
+    ops.CONTROL.mkdir()
+    marker = ops.CONTROL / "active-rewrite.json"
+    ops.host.dump(marker, {"run": state["run"], "directory": str(run_dir)})
+    monkeypatch.setattr(ops.time, "monotonic_ns", lambda: clock["us"] * 1_000)
+    monkeypatch.setattr(ops, "inventory", lambda _: json.loads(json.dumps(live)))
+    monkeypatch.setattr(ops, "status", lambda _: json.loads(json.dumps(recovered)))
+    monkeypatch.setattr(ops, "recover_host", lambda _: json.loads(json.dumps(recovered)))
+    monkeypatch.setattr(ops, "ssh", lambda *_a, **_kw: pytest.fail("recovery accessed SSH"))
+    monkeypatch.setattr(ops, "launch", lambda *_a, **_kw: pytest.fail("recovery submitted SQL"))
+    monkeypatch.setattr(ops, "cancel", lambda *_a, **_kw: pytest.fail("recovery cancelled server work"))
+    monkeypatch.setattr(ops, "collect", lambda *_: None)
+    monkeypatch.setattr(ops, "verify_collection", lambda *_: None)
+
+    def control(action, name, *args):
+        if action == "cat":
+            return definitions[name]
+        if action == "show":
+            keys = args[0].removeprefix("--property=").split(",")
+            return "\n".join(f"{k}={live[name][k]}" for k in keys if k in live[name])
+        assert (action, name, args) == ("start", backup, ())
+        journal = json.loads((run_dir / "operator.json").read_text())
+        pending = journal["failedHistoryPairRecoveries"][-1]
+        assert pending["starts"] and not pending.get("completedAt")
+        assert pending["before"][watcher]["Result"] == "exit-code"
+        actions.append((action, name))
+        for i, unit in enumerate(ops.HISTORY_PAIR):
+            live[unit].update(
+                ActiveState="active", SubState="running", Result="success", ExecMainStatus="0",
+                ExecMainCode="0", MainPID=str(300 + i), ControlGroup=state["units"][unit]["ControlGroup"],
+                InvocationID="recovered-" + unit, ExecMainExitTimestampMonotonic="0",
+                ExecMainStartTimestampMonotonic=str(clock["us"] + i + 1),
+                ActiveEnterTimestampMonotonic=str(clock["us"] + i + 2),
+            )
+            progress(unit, "resumed page 10", 3)
+        clock["us"] += 100
+        return ""
+
+    monkeypatch.setattr(ops, "ctl", control)
+    ops.host.dump(run_dir / "operator.json", state)
+    return state, live, definitions, recovered, run_dir, actions, clock
+
+
+def run_history_recovery(fixture, monkeypatch, *, opt_in=True):
+    state, _, _, _, run_dir, _, _ = fixture
+    ops.host.dump(run_dir / "operator.json", state)
+    monkeypatch.setattr(sys, "argv", [
+        "rewrite", "--recover", str(run_dir),
+        *(["--restart-failed-history-pair"] if opt_in else []),
+    ])
+    ops.main()
+    return json.loads((run_dir / "operator.json").read_text())
+
+
+def test_recovery_explicitly_restarts_only_the_proven_delayed_history_pair(failed_history_pair, monkeypatch):
+    state, live, _, _, run_dir, actions, _ = failed_history_pair
+    captured = json.loads(json.dumps(state))
+    with pytest.raises(RuntimeError, match="Unexpected restored invocation"):
+        run_history_recovery(failed_history_pair, monkeypatch, opt_in=False)
+    assert actions == []
+    saved = run_history_recovery(failed_history_pair, monkeypatch)
+    proof = saved["failedHistoryPairRecoveries"][-1]
+    assert actions == [("start", ops.HISTORY_PAIR[1])]
+    assert saved["units"] == captured["units"] and saved["touched"] == []
+    assert proof["priorOwners"] == captured["checkpointedOwners"]
+    assert proof["before"][ops.HISTORY_PAIR[0]]["ExecMainStatus"] == "1"
+    assert proof["before"][ops.HISTORY_PAIR[1]]["Result"] == "success"
+    assert set(proof["inventoryBefore"]) == set(proof["inventoryAfter"]) == set(captured["units"])
+    assert proof["starts"][0]["requestedUs"] <= proof["starts"][0]["returnedUs"]
+    for name in ops.HISTORY_PAIR:
+        owner = saved["checkpointedOwners"][name]
+        assert owner["restoredInvocation"] == live[name]["InvocationID"]
+        assert ops.fresh_history_receipt(owner["advancedReceipt"], proof["receipts"][name])
+        assert owner["stopped"] == captured["checkpointedOwners"][name]["stopped"]
+    for name in set(saved["checkpointedOwners"]) - set(ops.HISTORY_PAIR):
+        assert saved["checkpointedOwners"][name] == captured["checkpointedOwners"][name]
+    assert not (ops.CONTROL / "active-rewrite.json").exists()
+    # A repeated verification validates the new pair without another start.
+    state.update(saved)
+    again = run_history_recovery(failed_history_pair, monkeypatch)
+    assert again["failedHistoryPairRecoveries"] == saved["failedHistoryPairRecoveries"]
+    assert len(actions) == 1
+    assert (run_dir / "operator.json").is_file()
+
+
+@pytest.mark.parametrize("fault", [
+    "unsubmitted", "touched", "whole-rewrite", "host-running", "no-snapshot", "uncommitted",
+    "cancelled-rewrite", "failed-readiness", "failed-recovery", "failed-later-recovery",
+    "missing-captured-pair", "missing-owner", "originally-failed", "replacement", "active-watcher",
+    "failed-backup", "clean-watcher", "different-exit", "signal-exit", "live-pid", "live-control-pid",
+    "live-cgroup", "cgroup-children", "reload", "definition", "fragment", "transient", "frozen", "automatic-retry",
+    "missing-prior-receipt", "stale-prior-receipt", "stale-current-receipt", "stale-checkpoint",
+    "missing-dependency-proof", "wrong-parent", "wrong-source-invocation", "wrong-child-invocation",
+    "weak-dependency", "missing-binds-to", "extra-bound-unit", "extra-start-dependency", "missing-ordering", "missing-parent-intent",
+    "missing-start", "human-time", "future-exit", "reversed-exit", "early-backup-exit", "late-backup-exit",
+    "wrong-child-time", "unrelated-starts", "sibling-replacement", "sibling-definition", "sibling-proof",
+    "extra-unit",
+])
+def test_recovery_refuses_unproven_delayed_history_pairs(failed_history_pair, monkeypatch, fault):
+    state, live, definitions, recovered, run_dir, actions, _ = failed_history_pair
+    watcher, backup = ops.HISTORY_PAIR
+    w = state["checkpointedOwners"][watcher]
+    sibling = "airfoils-hz-point-history-watch.service"
+    changes = {
+        "replacement": (watcher, "InvocationID", "another-start"),
+        "active-watcher": (watcher, "ActiveState", "active"),
+        "failed-backup": (backup, "Result", "exit-code"),
+        "clean-watcher": (watcher, "Result", "success"),
+        "different-exit": (watcher, "ExecMainStatus", "2"),
+        "signal-exit": (watcher, "ExecMainCode", "2"),
+        "live-pid": (watcher, "MainPID", "88"),
+        "live-control-pid": (backup, "ControlPID", "89"),
+        "live-cgroup": (watcher, "ControlGroup", "/another.service"),
+        "reload": (watcher, "NeedDaemonReload", "yes"),
+        "fragment": (watcher, "FragmentPath", "/changed.service"),
+        "transient": (backup, "UnitFileState", "transient"),
+        "frozen": (watcher, "FreezerState", "frozen"),
+        "automatic-retry": (watcher, "NRestarts", "1"),
+        "missing-binds-to": (backup, "BindsTo", ""),
+        "extra-bound-unit": (backup, "BindsTo", watcher + " other.service"),
+        "missing-ordering": (backup, "After", "app.slice"),
+        "missing-start": (watcher, "ExecMainStartTimestampMonotonic", "0"),
+        "human-time": (watcher, "ExecMainStartTimestampMonotonic", "1month 1w"),
+        "future-exit": (watcher, "InactiveEnterTimestampMonotonic", "99999999999"),
+        "reversed-exit": (watcher, "ExecMainExitTimestampMonotonic", "1"),
+        "early-backup-exit": (backup, "ExecMainExitTimestampMonotonic", "8000000000"),
+        "late-backup-exit": (backup, "ExecMainExitTimestampMonotonic", "9900000000"),
+        "unrelated-starts": (backup, "ExecMainStartTimestampMonotonic", "1000000000"),
+        "sibling-replacement": (sibling, "InvocationID", "manual-start"),
+    }
+    if fault in changes:
+        name, key, value = changes[fault]
+        live[name][key] = value
+    elif fault == "unsubmitted":
+        state["submissionIntent"] = False
+    elif fault == "touched":
+        state["touched"] = [sibling]
+    elif fault == "whole-rewrite":
+        state["budget"]["mode"] = "whole"
+    elif fault == "host-running":
+        recovered.update(ActiveState="active", SubState="running")
+    elif fault == "no-snapshot":
+        recovered["snapshot"] = False
+    elif fault == "uncommitted":
+        recovered["committed"] = False
+    elif fault == "cancelled-rewrite":
+        recovered["result"]["operation_exit"] = "143"
+    elif fault in ("failed-readiness", "failed-recovery"):
+        recovered["result"]["readiness_failed" if fault == "failed-readiness" else "recovery_failed"] = "true"
+    elif fault == "failed-later-recovery":
+        recovered["recovered"] = dict(recovered["result"], recovery_failed="true")
+    elif fault == "missing-captured-pair":
+        del state["units"][backup]
+    elif fault == "missing-owner":
+        del state["checkpointedOwners"][backup]
+    elif fault == "originally-failed":
+        state["units"][watcher].update(ActiveState="failed", SubState="failed")
+    elif fault in ("definition", "sibling-definition"):
+        definitions[watcher if fault == "definition" else sibling] += " changed"
+    elif fault == "cgroup-children":
+        exists, read_text = Path.exists, Path.read_text
+        target = "/sys/fs/cgroup" + state["units"][watcher]["ControlGroup"] + "/cgroup.events"
+        monkeypatch.setattr(Path, "exists", lambda p: str(p) == target or exists(p))
+        monkeypatch.setattr(Path, "read_text", lambda p, *a, **kw: "populated 1\n" if str(p) == target else read_text(p, *a, **kw))
+    elif fault == "missing-prior-receipt":
+        del w["advancedReceipt"]
+    elif fault == "stale-prior-receipt":
+        w["advancedReceipt"] = w["stoppedReceipt"]
+    elif fault == "stale-current-receipt":
+        w["receipt"] = str(run_dir / "old-receipt")
+        Path(w["receipt"]).write_text("stopped page 7")
+        os.utime(w["receipt"], ns=(w["stoppedReceipt"]["mtimeNs"], w["stoppedReceipt"]["mtimeNs"]))
+    elif fault == "stale-checkpoint":
+        Path(w["checkpoint"]).write_text("stopped page 7")
+    elif fault == "missing-dependency-proof":
+        del w["restoredViaDependency"]
+    elif fault in ("wrong-parent", "wrong-source-invocation", "wrong-child-invocation", "weak-dependency", "wrong-child-time"):
+        key, value = {
+            "wrong-parent": ("activatedBy", sibling),
+            "wrong-source-invocation": ("sourceInvocation", "different"),
+            "wrong-child-invocation": ("invocation", "different"),
+            "weak-dependency": ("edges", ["Wants"]),
+            "wrong-child-time": ("startMonotonicUs", 1),
+        }[fault]
+        w["restoredViaDependency"][key] = value
+    elif fault == "missing-parent-intent":
+        del state["checkpointedOwners"][backup]["restartIntent"]
+    elif fault == "extra-start-dependency":
+        # Older capture omitted extended properties; the current exact parent
+        # still cannot start any third service through a different edge.
+        del state["units"][backup]["Wants"]
+        live[backup]["Wants"] = "airfoils-hz-unrelated.service"
+    elif fault == "sibling-proof":
+        del state["checkpointedOwners"][sibling]["advancedReceipt"]
+    elif fault == "extra-unit":
+        live["airfoils-hz-extra.service"] = dict(live[sibling])
+    else:
+        pytest.fail("unhandled delayed-history fault")
+    with pytest.raises(RuntimeError):
+        run_history_recovery(failed_history_pair, monkeypatch)
+    saved = json.loads((run_dir / "operator.json").read_text())
+    assert actions == [] and "failedHistoryPairRecoveries" not in saved
+    assert (ops.CONTROL / "active-rewrite.json").exists()
+
+
+@pytest.mark.parametrize("after_start", [False, True])
+def test_recovery_resumes_an_interrupted_history_start_without_losing_proofs(failed_history_pair, monkeypatch, after_start):
+    state, _, _, _, run_dir, actions, _ = failed_history_pair
+    control = ops.ctl
+
+    def disconnect(action, name, *args):
+        if action == "start":
+            if after_start:
+                control(action, name, *args)
+            raise RuntimeError("lost exact start reply")
+        return control(action, name, *args)
+
+    monkeypatch.setattr(ops, "ctl", disconnect)
+    with pytest.raises(RuntimeError, match="lost exact start reply"):
+        run_history_recovery(failed_history_pair, monkeypatch)
+    interrupted = json.loads((run_dir / "operator.json").read_text())
+    proof = json.loads(json.dumps(interrupted["failedHistoryPairRecoveries"][0]))
+    assert proof["starts"][0]["error"] == "lost exact start reply"
+    assert not proof.get("completedAt") and (ops.CONTROL / "active-rewrite.json").exists()
+    state.update(interrupted)
+    monkeypatch.setattr(ops, "ctl", control)
+    saved = run_history_recovery(failed_history_pair, monkeypatch)
+    resumed = saved["failedHistoryPairRecoveries"][0]
+    assert resumed["before"] == proof["before"] and resumed["priorOwners"] == proof["priorOwners"]
+    assert resumed["completedAt"] and len(actions) == 1
+    assert len(resumed["starts"]) == (1 if after_start else 2)
+
+
+@pytest.mark.parametrize("fault", ["unchanged-receipts", "one-stale-receipt", "old-activation", "late-activation", "wrong-cgroup", "changed-config", "failed", "replacement-after-success", "receipt-regressed-after-success"])
+def test_recovery_never_accepts_an_unproven_new_history_pair(failed_history_pair, monkeypatch, fault):
+    state, live, _, _, run_dir, actions, clock = failed_history_pair
+    watcher, backup = ops.HISTORY_PAIR
+    control = ops.ctl
+    old_bytes = {n: Path(state["checkpointedOwners"][n]["receipt"]).read_bytes() for n in ops.HISTORY_PAIR}
+    old_times = {n: Path(state["checkpointedOwners"][n]["receipt"]).stat().st_mtime_ns for n in ops.HISTORY_PAIR}
+
+    def unproven(action, name, *args):
+        result = control(action, name, *args)
+        if action == "start":
+            if fault in ("unchanged-receipts", "one-stale-receipt"):
+                for n in (ops.HISTORY_PAIR if fault == "unchanged-receipts" else (backup,)):
+                    path = Path(state["checkpointedOwners"][n]["receipt"])
+                    path.write_bytes(old_bytes[n])
+                    os.utime(path, ns=(old_times[n], old_times[n]))
+            elif fault == "old-activation":
+                live[watcher]["ExecMainStartTimestampMonotonic"] = "1000000"
+            elif fault == "late-activation":
+                for n in ops.HISTORY_PAIR:
+                    live[n]["ExecMainStartTimestampMonotonic"] = str(clock["us"] + 30_000_000)
+                    live[n]["ActiveEnterTimestampMonotonic"] = str(clock["us"] + 30_000_001)
+                clock["us"] += 40_000_000
+            elif fault == "wrong-cgroup":
+                live[backup]["ControlGroup"] = "/different.service"
+            elif fault == "changed-config":
+                live[backup]["BindsTo"] = ""
+            elif fault == "failed":
+                live[watcher].update(ActiveState="failed", SubState="failed", Result="exit-code")
+        return result
+
+    monkeypatch.setattr(ops, "ctl", unproven)
+    completed_first = fault in ("replacement-after-success", "receipt-regressed-after-success")
+    if completed_first:
+        state.update(run_history_recovery(failed_history_pair, monkeypatch))
+        if fault == "replacement-after-success":
+            live[watcher]["InvocationID"] = "later-manual-start"
+        else:
+            path = Path(state["checkpointedOwners"][watcher]["receipt"])
+            path.write_bytes(old_bytes[watcher])
+            os.utime(path, ns=(old_times[watcher], old_times[watcher]))
+    with pytest.raises(RuntimeError):
+        run_history_recovery(failed_history_pair, monkeypatch)
+    assert actions == [("start", backup)]
+    saved = json.loads((run_dir / "operator.json").read_text())
+    if not completed_first:
+        assert not saved["failedHistoryPairRecoveries"][0].get("completedAt")
+        assert saved["checkpointedOwners"] == state["checkpointedOwners"]
+        assert (ops.CONTROL / "active-rewrite.json").exists()
+
+
+@pytest.mark.parametrize("race", ["invocation", "definition", "receipt"])
+def test_history_recovery_refuses_a_pair_that_changes_during_capture(failed_history_pair, monkeypatch, race):
+    state, live, definitions, _, run_dir, actions, _ = failed_history_pair
+    watcher = ops.HISTORY_PAIR[0]
+    control, count = ops.ctl, [0]
+
+    def changing(action, name, *args):
+        if action == "show" and name == watcher:
+            count[0] += 1
+            if count[0] == 2:
+                if race == "invocation":
+                    live[name]["InvocationID"] = "racing-start"
+                elif race == "definition":
+                    definitions[name] += " new config"
+                else:
+                    Path(state["checkpointedOwners"][name]["receipt"]).write_text("racing progress")
+        return control(action, name, *args)
+
+    monkeypatch.setattr(ops, "ctl", changing)
+    with pytest.raises(RuntimeError):
+        run_history_recovery(failed_history_pair, monkeypatch)
+    assert actions == []
+    assert "failedHistoryPairRecoveries" not in json.loads((run_dir / "operator.json").read_text())
+
+
+@pytest.mark.parametrize("fault", ["proof", "checkpoint", "invocation", "delayed-start"])
+def test_interrupted_history_recovery_keeps_refusing_changed_evidence(failed_history_pair, monkeypatch, fault):
+    state, live, _, _, run_dir, actions, clock = failed_history_pair
+    watcher = ops.HISTORY_PAIR[0]
+    control = ops.ctl
+
+    def disconnect(action, name, *args):
+        if action == "start":
+            raise RuntimeError("start request interrupted")
+        return control(action, name, *args)
+
+    monkeypatch.setattr(ops, "ctl", disconnect)
+    with pytest.raises(RuntimeError, match="start request interrupted"):
+        run_history_recovery(failed_history_pair, monkeypatch)
+    state.update(json.loads((run_dir / "operator.json").read_text()))
+    before = json.loads(json.dumps(state["failedHistoryPairRecoveries"]))
+    if fault == "proof":
+        state["checkpointedOwners"][watcher]["restoredViaDependency"]["edges"].append("Wants")
+    elif fault == "checkpoint":
+        Path(state["checkpointedOwners"][watcher]["checkpoint"]).write_text("changed while terminal")
+    elif fault == "invocation":
+        live[watcher]["InvocationID"] = "outside-start"
+    else:
+        # A start hours after an unacknowledged request cannot be adopted.
+        clock["us"] += 7_200_000_000
+        control("start", ops.HISTORY_PAIR[1])
+        actions.clear()
+    monkeypatch.setattr(ops, "ctl", control)
+    with pytest.raises(RuntimeError):
+        run_history_recovery(failed_history_pair, monkeypatch)
+    assert actions == []
+    assert json.loads((run_dir / "operator.json").read_text())["failedHistoryPairRecoveries"] == before
+    assert (ops.CONTROL / "active-rewrite.json").exists()
+
+
+def test_history_recovery_retains_an_interruption_marker_and_waits_for_both_receipts(failed_history_pair, monkeypatch):
+    state, _, _, _, run_dir, actions, _ = failed_history_pair
+    marker = ops.CONTROL / "active-rewrite.json"
+    marker.unlink()
+    control = ops.ctl
+    paths = {n: Path(state["checkpointedOwners"][n]["receipt"]) for n in ops.HISTORY_PAIR}
+    original = {n: (p.read_bytes(), p.stat().st_mtime_ns) for n, p in paths.items()}
+
+    def late_receipts(action, name, *args):
+        result = control(action, name, *args)
+        if action == "start":
+            assert marker.is_file()
+            for n, p in paths.items():
+                data, stamp = original[n]
+                p.write_bytes(data)
+                os.utime(p, ns=(stamp, stamp))
+        return result
+
+    monkeypatch.setattr(ops, "ctl", late_receipts)
+    with pytest.raises(RuntimeError, match="lacks fresh durable receipts"):
+        run_history_recovery(failed_history_pair, monkeypatch)
+    assert marker.exists() and len(actions) == 1
+    state.update(json.loads((run_dir / "operator.json").read_text()))
+    with pytest.raises(RuntimeError, match="requires --restart-failed-history-pair"):
+        run_history_recovery(failed_history_pair, monkeypatch, opt_in=False)
+    for n, p in paths.items():
+        p.write_text("late durable progress from " + n)
+        os.utime(p, ns=(original[n][1] + 1_000_000, original[n][1] + 1_000_000))
+    monkeypatch.setattr(ops, "ctl", control)
+    saved = run_history_recovery(failed_history_pair, monkeypatch)
+    assert saved["failedHistoryPairRecoveries"][0]["completedAt"]
+    assert len(actions) == 1 and not marker.exists()
+
+
+@pytest.mark.parametrize("mode", [[], ["--dry-run"], ["--execute", "--run-dir", "unused"], ["--status", "unused"], ["--cancel", "unused"]])
+def test_history_restart_flag_cannot_authorize_another_mode(monkeypatch, mode):
+    monkeypatch.setattr(sys, "argv", ["rewrite", *mode, "--restart-failed-history-pair"])
+    monkeypatch.setattr(ops, "make_plan", lambda *_: pytest.fail("planned a new rewrite"))
+    with pytest.raises(SystemExit) as exc:
+        ops.main()
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("settled", ["success", "failed", "never"])
+def test_recovery_waits_only_boundedly_for_the_read_only_review_to_settle(monkeypatch, settled):
+    state, live, props, recovered = timed_readback_fixture(monkeypatch)
+    review = ops.READBACK_CHAIN[1]
+    original = dict(live[review])
+    live[review].update(ActiveState="activating", SubState="start", captureRefusal="transient activating/start")
+    ticks, sleeps, saves = [0], [], []
+    state["restoreReserve"] = 3
+    monkeypatch.setattr(ops.time, "monotonic", lambda: ticks[0])
+
+    def settle(seconds):
+        sleeps.append(seconds)
+        ticks[0] += seconds
+        if settled != "never":
+            live[review] = dict(original)
+            if settled == "failed":
+                live[review].update(ActiveState="failed", SubState="failed")
+                props[review].update(ActiveState="failed", SubState="failed", Result="exit-code", ExecMainStatus="1")
+
+    monkeypatch.setattr(ops.time, "sleep", settle)
+    if settled == "success":
+        ops.restore_units(state, lambda: saves.append(True), lambda _: live, recovered=recovered)
+        assert sleeps == [2] and saves == [True]
+    else:
+        with pytest.raises(RuntimeError):
+            ops.restore_units(state, lambda: saves.append(True), lambda _: live, recovered=recovered)
+        assert sleeps and sum(sleeps) <= 4 and saves == []
+        assert "completedTimerReadbacks" not in state
+
+
+@pytest.mark.parametrize("settled", ["success", "failed", "never"])
+def test_history_restart_preflight_waits_for_review_without_accepting_its_failure(failed_history_pair, monkeypatch, settled):
+    state, live, _, _, run_dir, actions, _ = failed_history_pair
+    name = ops.READBACK_CHAIN[1]
+    prior = dict(
+        LoadState="loaded", ActiveState="inactive", SubState="dead", FreezerState="running",
+        FragmentPath=str(run_dir / name), UnitFileState="static", InvocationID="old-review",
+        MainPID="0", ControlGroup="", Result="success",
+    )
+    state["units"][name] = prior
+    live[name] = dict(prior, ActiveState="activating", SubState="start", captureRefusal="transient")
+    ticks, sleeps = [0], []
+    state["restoreReserve"] = 3
+    monkeypatch.setattr(ops.time, "monotonic", lambda: ticks[0])
+
+    def settle(seconds):
+        sleeps.append(seconds)
+        ticks[0] += seconds
+        if settled != "never":
+            live[name] = dict(prior, InvocationID="timer-review")
+            if settled == "failed":
+                live[name].update(ActiveState="failed", SubState="failed", Result="exit-code")
+
+    monkeypatch.setattr(ops.time, "sleep", settle)
+    if settled == "success":
+        saved = run_history_recovery(failed_history_pair, monkeypatch)
+        assert saved["failedHistoryPairRecoveries"][0]["completedAt"]
+        assert len(actions) == 1 and sleeps == [2]
+    else:
+        with pytest.raises(RuntimeError):
+            run_history_recovery(failed_history_pair, monkeypatch)
+        assert not actions and sleeps and sum(sleeps) <= 4
+        assert "failedHistoryPairRecoveries" not in json.loads((run_dir / "operator.json").read_text())
+        assert (ops.CONTROL / "active-rewrite.json").exists()
