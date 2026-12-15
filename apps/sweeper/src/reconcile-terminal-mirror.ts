@@ -1,13 +1,14 @@
 import { createClient } from "@aerodb/db/client";
 import { reconcileTerminalProgressiveMirror } from "./progressive-terminal-mirror";
-const [promiseId, action, ...rest] = process.argv.slice(2);
+const [promiseId, action, diagnosticMode, ...rest] = process.argv.slice(2);
 if (
   !promiseId ||
   (action !== "--apply" && action !== "--preview") ||
+  (diagnosticMode !== undefined && diagnosticMode !== "--long-diagnostic-chain") ||
   rest.length
 ) {
   throw new Error(
-    "Usage: reconcile-terminal-mirror <promise-uuid> --preview|--apply",
+    "Usage: reconcile-terminal-mirror <promise-uuid> --preview|--apply [--long-diagnostic-chain]",
   );
 }
 const { db, sql } = createClient({
@@ -26,6 +27,7 @@ try {
         promiseId,
         preview: action === "--preview",
         waitForCapacity: true,
+        longDiagnosticChain: diagnosticMode === "--long-diagnostic-chain",
       }),
     ),
   );

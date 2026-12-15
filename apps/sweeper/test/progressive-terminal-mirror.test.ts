@@ -6,6 +6,7 @@ import {
   analysisContentHash,
   createClient,
   progressiveReportedPointSources,
+  progressiveRemotePointProjection,
   readProgressiveRemoteAssignment,
   sealProgressiveRemoteExecution,
   simJobs,
@@ -24,6 +25,8 @@ import { verifyDiagnosticMirror, verifyDiagnosticRepeatChain } from "./progressi
 import { verifyCompletedResultMirror } from "./progressive-terminal-result-fixture";
 import { persistClaimedRemotePromise } from "../src/remote-solver";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
+import { readLongTerminalDiagnostics, readTerminalDiagnostics } from "../src/progressive-terminal-diagnostic";
+import { indexProgressiveRemoteReport } from "@aerodb/db/progressive-remote-inventory";
 import { applyProgressiveRemoteProgress } from "../src/progressive-remote-progress";
 import { settleProgressiveRemoteJob } from "../src/progressive-remote-settlement";
 import { acknowledgeLatestProgressiveRemoteStop } from "../src/progressive-remote-stop-receipt";
@@ -1728,9 +1731,9 @@ async function verifyUnstartedCancellation(
  * archive fixture's zero-degree angle. Its template attempt has no result row:
  * only the chain creates canonical rows for this new immutable revision. */
 async function verifyIndependentDiagnosticRepeatChain(
-  ...args: Parameters<typeof verifyDiagnosticRepeatChain>
+  ...args: [...Parameters<typeof verifyDiagnosticRepeatChain>, verify?: typeof verifyDiagnosticRepeatChain]
 ) {
-  const [db, template, templateAttempt, runningText, stoppedText, base, authToken, shape] = args;
+  const [db, template, templateAttempt, runningText, stoppedText, base, authToken, shape, verify = verifyDiagnosticRepeatChain] = args;
   const revisionId = randomUUID(), executionId = randomUUID(), promiseId = randomUUID(), attemptId = randomUUID();
   const units = template.scope.units.map((unit) => ({
     ...unit, unitId: randomUUID(), token: randomUUID(),
@@ -1777,8 +1780,373 @@ async function verifyIndependentDiagnosticRepeatChain(
     if (report.stopProof) report.stopProof.job_id = executionId;
     return JSON.stringify(validateProgressiveRemoteReport(report, envelope).report);
   };
-  await verifyDiagnosticRepeatChain(db, envelope, attemptId, reassign(runningText), reassign(stoppedText),
+  await verify(db, envelope, attemptId, reassign(runningText), reassign(stoppedText),
     base, authToken, shape);
+}
+
+/** Use the existing isolated revision and real database constraints. Each report
+ * is signed once: cumulative failed attempts alternate with empty heartbeats. */
+async function verifyLongDiagnosticRepeatChain(
+  ...args: Parameters<typeof verifyDiagnosticRepeatChain>
+) {
+  const [db, template, templateAttempt, runningText, stoppedText, base, authToken, shape] = args;
+  const executionId = randomUUID(), promiseId = randomUUID();
+  const units = Array.from({ length: shape.points }, (_, alpha) => ({
+    ...template.scope.units[0]!, alpha, unitId: randomUUID(), token: randomUUID(),
+  }));
+  const envelope = sealProgressiveRemoteExecution({
+    solverId: template.solverId, promiseId,
+    scope: { ...template.scope, executionId, generationId: randomUUID(), units, tokens: units.map(unit => unit.token) },
+    request: { ...template.request, execution_id: executionId, aoa: { angles: units.map(unit => unit.alpha) } },
+  });
+  await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
+      aoa_count,status,"expiresAt",source_base_url,request_payload,response_payload)
+    SELECT ${promiseId}::uuid,registered_solver_id,airfoil_id,simulation_preset_revision_id,${shape.points},'active',"expiresAt",
+      source_base_url,request_payload||jsonb_build_object('progressiveExecutionId',${executionId}::text),'{}'::jsonb
+    FROM sync_sweep_promises WHERE id=${template.promiseId}::uuid`);
+  await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,
+      status,engine_state,total_cases,completed_cases,"ingestedAt",request_payload)
+    SELECT ${executionId}::uuid,${executionId},airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,
+      'failed','failed',${shape.points},${shape.points},clock_timestamp(),request_payload||jsonb_build_object(
+        'syncPromiseId',${promiseId}::text,'remoteProgressiveExecution',${JSON.stringify(envelope)}::jsonb,
+        'engineRequest',${JSON.stringify(envelope.request)}::jsonb)
+    FROM sim_jobs WHERE id=${template.scope.executionId}::uuid`);
+  await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
+    VALUES(${executionId}::uuid,gen_random_uuid(),${envelope.contentSignature},jsonb_build_object('kind','authorized',
+      'executionId',${executionId}::text,'contentSignature',${envelope.contentSignature}::text))`);
+  const running = validateProgressiveRemoteReport(JSON.parse(runningText), template).report;
+  const stopped = validateProgressiveRemoteReport(JSON.parse(stoppedText), template).report;
+  const firstPoint = running.result!.polars[0]!.attempts![0]!;
+  const points = units.map(unit => ({ ...firstPoint, aoa_deg: unit.alpha, case_slug: `long-diagnostic-${unit.alpha}` }));
+  const attemptIds: string[] = [];
+  for (const point of points) {
+    const attemptId = randomUUID(), resultId = randomUUID();
+    attemptIds.push(attemptId);
+    await db.execute(sql`INSERT INTO results(id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,sim_job_id,engine_job_id,
+        engine_case_slug,status,source,regime,converged)
+      SELECT ${resultId}::uuid,airfoil_id,bc_id,simulation_preset_revision_id,${point.aoa_deg},${executionId}::uuid,${executionId},
+        ${point.case_slug},'failed','solved','rans',false FROM result_attempts WHERE id=${templateAttempt}::uuid`);
+    await db.execute(sql`INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
+        sim_job_id,engine_job_id,engine_case_slug,status,source,regime,converged,valid_for_polar,error)
+      SELECT ${attemptId}::uuid,${resultId}::uuid,airfoil_id,bc_id,simulation_preset_revision_id,${point.aoa_deg},
+        ${executionId}::uuid,${executionId},${point.case_slug},'failed','solved','rans',false,false,${point.error}
+      FROM result_attempts WHERE id=${templateAttempt}::uuid`);
+    await db.execute(sql`INSERT INTO sync_sweep_promise_points(promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+      SELECT ${promiseId}::uuid,airfoil_id,simulation_preset_revision_id,${point.aoa_deg},'active'
+      FROM result_attempts WHERE id=${attemptId}::uuid`);
+  }
+  const stop = { ...stopped.stopProof!, job_id: executionId };
+  await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+    VALUES(${executionId}::uuid,${executionId},${envelope.scope.epochId}::uuid,${JSON.stringify(stop)}::jsonb,
+      ${analysisContentHash(stop)},${stop.observed_at}::timestamptz)`);
+  // GOE63 repeats eight failures from sequence 8. GOE415 first observes its
+  // three failures separately at 3/4/5, then delivers them together at 8.
+  const originals = points.map((_, index) => shape.first + (shape.points === 3 ? index : 0));
+  const lastSequence = shape.first + shape.gap;
+  const occurrences = new Set([...originals, shape.delivery, lastSequence,
+    ...(shape.first === 8 ? [9, 10, 13, 16, 18] : [8, 10, 12, 15, 16])]);
+  const reports = [];
+  for (let sequence = 1; sequence <= lastSequence; sequence++) {
+    const final = sequence === lastSequence;
+    const count = originals.filter(first => first <= sequence).length;
+    const sealed = validateProgressiveRemoteReport({
+      ...running, executionId, promiseId, assignmentSignature: envelope.contentSignature, sequence,
+      status: { ...running.status, job_id: executionId, total_cases: points.length, completed_cases: count,
+        started_at: "2026-11-10T10:00:00Z", state: final ? "failed" : "running" },
+      result: count && occurrences.has(sequence) ? {
+        ...running.result!, job_id: executionId, state: final ? "failed" : "running",
+        polars: [{ ...running.result!.polars[0]!, points: [], attempts: points.slice(0, count) }],
+      } : null,
+      stopProof: final ? stop : null,
+    }, envelope);
+    reports.push(sealed);
+    await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+      VALUES(${executionId}::uuid,${sequence},${sealed.contentSignature},${JSON.stringify(sealed.report)}::jsonb,clock_timestamp())`);
+    if (!sealed.report.result) continue;
+    await db.execute(sql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+      VALUES(${executionId}::uuid,${sequence},${sealed.contentSignature})`);
+    for (const source of progressiveReportedPointSources(sealed.report.result))
+      await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+        VALUES(${executionId}::uuid,${sequence},${attemptIds[source.point.aoa_deg]}::uuid,${source.contentSignature})`);
+  }
+  const receipts = [];
+  for (const [index, original] of originals.entries()) {
+    const first = reports[original - 1]!;
+    const source = progressiveReportedPointSources(first.report.result!).find(source => source.point.aoa_deg === index)!;
+    const receipt = { kind: "retained-progressive-diagnostic", version: 2, failureKind: "infrastructure",
+      executionId, sequence: original, pointContentSignature: source.contentSignature,
+      reportContentSignature: first.contentSignature, receivedAt: "2026-11-10T10:01:00Z" };
+    receipts.push(receipt);
+    const payload = progressiveRemotePointProjection({ ...source, envelope, report: first.report }).evidencePayload;
+    await db.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(payload)}::jsonb WHERE id=${attemptIds[index]}::uuid`);
+    await db.execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+      VALUES(${executionId}::uuid,${shape.delivery},${attemptIds[index]}::uuid,${source.contentSignature},${JSON.stringify(receipt)}::jsonb)`);
+  }
+  const last = reports.at(-1)!;
+  const terminal = { sequence: lastSequence, signature: last.contentSignature, stopSignature: analysisContentHash(stop) };
+  const rollback = new Error("restore independent long diagnostic snapshot");
+  const fork = async (operation: (connection: DB) => Promise<void>) => {
+    await expect(db.transaction(async transaction => {
+      await operation(transaction as unknown as DB);
+      throw rollback;
+    })).rejects.toBe(rollback);
+  };
+  const snapshot = () => db.execute(sql`SELECT to_jsonb(p) AS promise,to_jsonb(j) AS job,
+    (SELECT jsonb_agg(to_jsonb(i)) FROM progressive_worker_submission_intents i WHERE i.sim_job_id=j.id) AS intent,
+    (SELECT jsonb_agg(to_jsonb(s)) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id=j.id) AS stop,
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id=j.id) AS attempts,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id=j.id) AS results,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_reports r WHERE r.sim_job_id=j.id) AS reports,
+    (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.sequence) FROM progressive_worker_evidence_receipts e WHERE e.sim_job_id=j.id) AS staging,
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.sequence,a.result_attempt_id) FROM progressive_worker_evidence_attempts a WHERE a.sim_job_id=j.id) AS links,
+    (SELECT jsonb_agg(to_jsonb(h) ORDER BY h.point_content_signature) FROM progressive_worker_hub_receipts h WHERE h.sim_job_id=j.id) AS receipts,
+    (SELECT jsonb_agg(to_jsonb(point) ORDER BY point.aoa_deg) FROM sync_sweep_promise_points point WHERE point.promise_id=p.id) AS points
+    FROM sync_sweep_promises p JOIN sim_jobs j ON j.id=${executionId}::uuid WHERE p.id=${promiseId}::uuid`);
+  const before = await snapshot();
+  const unchangedOwnership = async (connection: DB) => {
+    const [current] = await connection.execute(sql`SELECT to_jsonb(p) AS promise,
+      (SELECT jsonb_agg(to_jsonb(point) ORDER BY point.aoa_deg) FROM sync_sweep_promise_points point WHERE point.promise_id=p.id) AS points
+      FROM sync_sweep_promises p WHERE p.id=${promiseId}::uuid`);
+    expect(current).toEqual({ promise: before[0]!.promise, points: before[0]!.points });
+  };
+  const noFetch = async () => { throw new Error("Unproved diagnostics must block before the hub read"); };
+  expect(await readTerminalDiagnostics(db, executionId, envelope, terminal)).toEqual({ pins: [], signature: null });
+  expect((await reconcileTerminalProgressiveMirror(db, { promiseId, fetcher: noFetch })).outcome).toBe("unsettled");
+  if (shape.gap > 16) {
+    let reads = 0;
+    const dialect = new PgDialect();
+    const counted = new Proxy(db, { get(target, property) {
+      if (property === "execute") return (query: SQL) => {
+        if (dialect.sqlToQuery(query).sql.includes(" AS original")) reads++;
+        return target.execute(query);
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    expect(await readLongTerminalDiagnostics(counted, executionId, envelope, terminal, promiseId)).toEqual({ pins: [], signature: null });
+    expect(reads).toBe(shape.delivery - shape.first > 16 ? 0 : originals.length + 1);
+    expect((await reconcileTerminalProgressiveMirror(db, { promiseId, longDiagnosticChain: true, fetcher: noFetch })).outcome).toBe("unsettled");
+    expect(await snapshot()).toEqual(before);
+    return;
+  }
+  let hub!: NonNullable<Awaited<ReturnType<typeof readProgressiveRemoteAssignment>>>;
+  await fork(async connection => {
+    await connection.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
+    await connection.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+      VALUES(${executionId}::uuid,${promiseId}::uuid,${envelope.solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+    for (const sealed of reports) {
+      await connection.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+        VALUES(${executionId}::uuid,${sealed.report.sequence},${sealed.contentSignature},${JSON.stringify(sealed.report)}::jsonb)`);
+      await indexProgressiveRemoteReport(connection, { report: sealed.report, reportContentSignature: sealed.contentSignature });
+    }
+    for (const receipt of receipts)
+      await connection.execute(sql`INSERT INTO progressive_remote_diagnostic_receipts(sim_job_id,sequence,point_content_signature,receipt)
+        VALUES(${executionId}::uuid,${receipt.sequence},${receipt.pointContentSignature},${JSON.stringify(receipt)}::jsonb)`);
+    hub = (await readProgressiveRemoteAssignment(connection, { solverId: envelope.solverId, executionId }))!;
+  });
+  const run = (connection = db, preview = false, remote: unknown = hub, beforeReply?: () => Promise<void>) =>
+    reconcileTerminalProgressiveMirror(connection, { promiseId, longDiagnosticChain: true, preview,
+      fetcher: async (input, init) => {
+        expect(String(input)).toBe(base + "/progressive-executions/" + executionId);
+        expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(authToken);
+        await beforeReply?.();
+        return Response.json({ assignment: remote });
+      } });
+  const dialect = new PgDialect();
+  const sequences = new Set<number>();
+  let proofReads = 0;
+  const counted = new Proxy(db, { get(target, property) {
+    if (property === "execute") return (query: SQL) => {
+      const statement = dialect.sqlToQuery(query);
+      if (statement.sql.includes(" AS original")) {
+        proofReads++;
+        sequences.add(statement.params.find(value => typeof value === "number") as number);
+      }
+      return target.execute(query);
+    };
+    const value = Reflect.get(target, property);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const proved = await readLongTerminalDiagnostics(counted, executionId, envelope, terminal, promiseId);
+  expect(proved.pins).toHaveLength(points.length);
+  expect(proved.signature).toBe(hub.terminalReceipt?.diagnosticReceiptSetSignature);
+  expect(proofReads).toBe(lastSequence - shape.first + 1);
+  expect(proofReads).toBe(sequences.size);
+  expect(proofReads).toBeLessThanOrEqual(64);
+  for (const pin of proved.pins) {
+    const original = (pin.receipt as { sequence: number }).sequence;
+    expect(pin.reports.map(report => report.sequence)).toEqual(Array.from({ length: lastSequence - original + 1 }, (_, index) => original + index));
+  }
+  expect(await run(db, true)).toMatchObject({ outcome: "eligible", reports: lastSequence, diagnosticReceipts: points.length,
+    assignmentSignature: envelope.contentSignature, reportSignature: last.contentSignature, stopProofSignature: terminal.stopSignature });
+  expect(await snapshot()).toEqual(before);
+  if (shape.first === 3 && shape.gap === 13) {
+    // Admission cannot turn either an ordinary or a named background pass into
+    // the operator lane. A mismatched local identity also fails before reads.
+    await expect(reconcileTerminalProgressiveMirror(db, { longDiagnosticChain: true, fetcher: noFetch }))
+      .rejects.toThrow("one explicit maintenance promise ID");
+    await expect(reconcileTerminalProgressiveMirror(db, { promiseId, bounded: true, longDiagnosticChain: true, fetcher: noFetch }))
+      .rejects.toThrow("outside background passes");
+    await expect(readLongTerminalDiagnostics(db, executionId, envelope, terminal, randomUUID()))
+      .rejects.toThrow("exact local promise and execution");
+    await expect(readLongTerminalDiagnostics(db, randomUUID(), envelope, terminal, promiseId))
+      .rejects.toThrow("exact local promise and execution");
+    expect((await reconcileTerminalProgressiveMirror(db, { promiseId: randomUUID(), longDiagnosticChain: true, fetcher: noFetch })).outcome)
+      .toBe("no-candidate");
+    expect((await reconcileTerminalProgressiveMirror(db, { promiseId, bounded: true,
+      fetcher: async () => Response.json({ assignment: hub }) })).outcome).toBe("unsettled");
+    for (const invalid of [
+      { ...terminal, sequence: terminal.sequence + 1 },
+      { ...terminal, signature: "0".repeat(64) },
+      { ...terminal, stopSignature: "0".repeat(64) },
+    ]) expect((await readLongTerminalDiagnostics(db, executionId, envelope, invalid, promiseId)).pins).toHaveLength(0);
+    for (const remote of [
+      { ...hub, executionStopped: false },
+      { ...hub, receivedSequence: hub.receivedSequence + 1 },
+      { ...hub, promise: { ...hub.promise, id: randomUUID() } },
+      { ...hub, terminalReceipt: { ...hub.terminalReceipt, reportSignature: "0".repeat(64) } },
+      { ...hub, terminalReceipt: { ...hub.terminalReceipt, stopProofSignature: "0".repeat(64) } },
+      { ...hub, terminalReceipt: { ...hub.terminalReceipt, diagnosticReceiptSetSignature: "0".repeat(64) } },
+    ]) expect((await run(db, false, remote)).outcome).toBe("no-terminal-proof");
+    for (const status of [403, 404, 503])
+      expect((await reconcileTerminalProgressiveMirror(db, { promiseId, longDiagnosticChain: true,
+        fetcher: async () => new Response(null, { status }) })).outcome).toBe("no-terminal-proof");
+    // Every sequence on both sides of the eight-step boundary must be read and
+    // authenticated. Fault injection changes only returned reads, never the
+    // immutable source rows or constraints used by the acceptance transaction.
+    for (let sequence = shape.first; sequence <= lastSequence; sequence++) {
+      for (const fault of ["missing", "body", "signature", "staging", "progress", "restart"] as const) {
+        if (fault === "progress" && sequence === shape.first) continue;
+        const altered = new Proxy(db, { get(target, property) {
+          if (property === "execute") return async (query: SQL) => {
+            const rows = await target.execute(query);
+            if (!dialect.sqlToQuery(query).sql.includes(" AS original")) return rows;
+            return rows.flatMap(row => {
+              const original = row.original as ProgressiveRemoteReport;
+              if (original.sequence !== sequence) return [row];
+              if (fault === "missing") return [];
+              if (fault === "signature") return [{ ...row, content_signature: "0".repeat(64) }];
+              if (fault === "staging") return [{ ...row, staged_signature: "0".repeat(64) }];
+              const changed = structuredClone(original);
+              if (fault === "body") {
+                changed.status.message = "changed original signed bytes";
+                return [{ ...row, original: changed }];
+              }
+              if (fault === "progress") changed.status.completed_cases = 0;
+              else changed.status.started_at = "2026-11-10T11:00:00Z";
+              const signature = analysisContentHash(changed);
+              return [{ ...row, original: changed, content_signature: signature,
+                staged_signature: row.staged_signature == null ? null : signature }];
+            });
+          };
+          const value = Reflect.get(target, property);
+          return typeof value === "function" ? value.bind(target) : value;
+        } });
+        expect((await reconcileTerminalProgressiveMirror(altered, { promiseId, longDiagnosticChain: true, fetcher: noFetch })).outcome)
+          .toBe("unsettled");
+      }
+      await fork(async connection => {
+        expect((await run(connection, false, hub, async () => {
+          await connection.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=acknowledged_at
+            WHERE sim_job_id=${executionId}::uuid AND sequence=${sequence}`);
+        })).outcome).toBe("changed");
+        await unchangedOwnership(connection);
+      });
+    }
+    // Staging must remain identical in physical generation, including the
+    // unstaged empty heartbeat at the join and the repeat after that join.
+    for (const sequence of [shape.first + 8, shape.first + 9]) {
+      const sealed = reports[sequence - 1]!;
+      if (!sealed.report.result) {
+        await fork(async connection => {
+          expect((await run(connection, false, hub, async () => {
+            await connection.execute(sql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+              VALUES(${executionId}::uuid,${sequence},${sealed.contentSignature})`);
+          })).outcome).toBe("changed");
+          await unchangedOwnership(connection);
+        });
+      } else for (const table of ["progressive_worker_evidence_receipts", "progressive_worker_evidence_attempts"] as const) {
+        await fork(async connection => {
+          const change = async () => {
+            const staging = await connection.execute(sql`SELECT * FROM progressive_worker_evidence_receipts
+              WHERE sim_job_id=${executionId}::uuid AND sequence=${sequence}`);
+            const links = await connection.execute(sql`SELECT * FROM progressive_worker_evidence_attempts
+              WHERE sim_job_id=${executionId}::uuid AND sequence=${sequence}`);
+            await connection.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE sim_job_id=${executionId}::uuid AND sequence=${sequence}`);
+            if (table === "progressive_worker_evidence_receipts")
+              await connection.execute(sql`INSERT INTO progressive_worker_evidence_receipts
+                SELECT * FROM jsonb_populate_recordset(NULL::progressive_worker_evidence_receipts,${JSON.stringify(staging)}::jsonb)`);
+            await connection.execute(sql`INSERT INTO progressive_worker_evidence_attempts
+              SELECT * FROM jsonb_populate_recordset(NULL::progressive_worker_evidence_attempts,${JSON.stringify(links)}::jsonb)`);
+          };
+          expect((await run(connection, false, hub, change)).outcome).toBe("changed");
+          await unchangedOwnership(connection);
+        });
+      }
+    }
+    await fork(async connection => {
+      await connection.execute(sql`DELETE FROM progressive_worker_evidence_attempts WHERE sim_job_id=${executionId}::uuid
+        AND sequence=${lastSequence} AND result_attempt_id=${attemptIds[0]}::uuid`);
+      expect((await run(connection)).outcome).toBe("unsettled");
+      await unchangedOwnership(connection);
+    });
+    await fork(async connection => {
+      expect((await run(connection, false, hub, async () => {
+        await connection.execute(sql`UPDATE progressive_worker_submission_intents SET token=gen_random_uuid() WHERE sim_job_id=${executionId}::uuid`);
+      })).outcome).toBe("changed");
+      await unchangedOwnership(connection);
+    });
+    // The global read budget is shared even when many different anchors are
+    // absent. A null result still consumes one of the 64 unique reads.
+    let reads = 0;
+    const exhausted = new Proxy(db, { get(target, property) {
+      if (property === "execute") return async (query: SQL) => {
+        const text = dialect.sqlToQuery(query).sql;
+        if (text.includes(" AS original")) reads++;
+        const rows = await target.execute(query);
+        if (!text.includes(" AS receipt_sha")) return rows;
+        return Array.from({ length: 65 }, (_, index) => ({ ...rows[0]!, sequence: 1000 + index,
+          receipt: { ...receipts[0], sequence: 1000 + index } }));
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    expect(await readLongTerminalDiagnostics(exhausted, executionId, envelope, terminal, promiseId)).toEqual({ pins: [], signature: null });
+    expect(reads).toBe(64);
+    // Crash between the two ownership updates must roll back both. Retrying
+    // starts from signed sources again; no durable cursor or partial proof.
+    const failure = new Error("interrupted before point ownership update");
+    const interrupted = new Proxy(db, { get(target, property) {
+      if (property === "transaction") return (operation: (transaction: DB) => Promise<unknown>) =>
+        target.transaction(transaction => operation(new Proxy(transaction, { get(tx, key) {
+          if (key === "execute") return (query: SQL) => {
+            if (dialect.sqlToQuery(query).sql.includes("UPDATE sync_sweep_promise_points")) throw failure;
+            return tx.execute(query);
+          };
+          const value = Reflect.get(tx, key);
+          return typeof value === "function" ? value.bind(tx) : value;
+        } }) as unknown as DB));
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await expect(run(interrupted)).rejects.toBe(failure);
+    expect(await snapshot()).toEqual(before);
+  }
+  expect(await snapshot()).toEqual(before);
+  const applied = await run();
+  expect(applied).toMatchObject({ outcome: "reconciled", reports: lastSequence, diagnosticReceipts: points.length });
+  const [after] = await snapshot();
+  const { promise: priorPromise, points: priorPoints, ...priorScience } = before[0]!;
+  const { promise: nextPromise, points: nextPoints, ...nextScience } = after!;
+  expect(nextScience).toEqual(priorScience);
+  expect(nextPromise).toMatchObject({ status: "cancelled", expiresAt: (priorPromise as Record<string, unknown>).expiresAt,
+    lastHeartbeatAt: (priorPromise as Record<string, unknown>).lastHeartbeatAt });
+  expect((nextPoints as Array<Record<string, unknown>>).every(point => point.status === "cancelled")).toBe(true);
+  expect(priorPoints).toHaveLength(points.length);
+  expect((priorScience.attempts as Array<Record<string, unknown>>).every(attempt =>
+    attempt.status === "failed" && attempt.valid_for_polar === false && attempt.converged === false &&
+    attempt.cl === null && attempt.cd === null && attempt.cm === null)).toBe(true);
+  expect((await run()).outcome).toBe("no-candidate");
 }
 
 async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, parentPromiseId: string) {
@@ -2108,6 +2476,17 @@ describe("registered terminal progressive mirror reconciliation", () => {
                 await fork((c) => verifyIndependentDiagnosticRepeatChain(c,
                   envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
                   fixture.reports.at(-1)!.text, url, token, shape));
+            if (normalized && metadataOnlyDiagnostic)
+              for (const shape of [
+                { points: 8, first: 8, delivery: 9, gap: 10 },
+                { points: 3, first: 3, delivery: 8, gap: 13 },
+                { points: 3, first: 3, delivery: 8, gap: 16 },
+                { points: 1, first: 3, delivery: 8, gap: 17 },
+                { points: 1, first: 8, delivery: 25, gap: 17 },
+              ] as const)
+                await fork((c) => verifyIndependentDiagnosticRepeatChain(c,
+                  envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
+                  fixture.reports.at(-1)!.text, url, token, shape, verifyLongDiagnosticRepeatChain));
             if (normalized)
               for (const count of [2, 3] as const)
                 await fork(async (c) => {

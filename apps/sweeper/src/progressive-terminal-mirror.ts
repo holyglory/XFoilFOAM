@@ -14,6 +14,7 @@ import { configuredDeploymentRole } from "./config";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
 import {
   provenTerminalDiagnostic,
+  readLongTerminalDiagnostics,
   readTerminalDiagnostics,
   type TerminalDiagnostics,
 } from "./progressive-terminal-diagnostic";
@@ -429,12 +430,18 @@ async function reconcileTerminalMirror(
     waitForCapacity?: boolean;
     fetcher?: typeof fetch;
     bounded?: boolean;
+    /** Explicit single-promise maintenance only; never used by transfer/intake. */
+    longDiagnosticChain?: boolean;
   } = {},
 ) {
   if (configuredDeploymentRole() !== "remote-solver")
     return { outcome: "inactive-role" } as const;
   if (options.promiseId !== undefined && !uuid.test(options.promiseId))
     throw new Error("Invalid progressive promise ID");
+  if (options.longDiagnosticChain && (!options.promiseId || options.bounded))
+    throw new Error(
+      "Long diagnostic proof requires one explicit maintenance promise ID outside background passes",
+    );
   // The existing single-flight transfer pass advances a bounded page budget.
   // An explicit execution of the same operation can finish one named promise.
   const named = options.bounded && options.promiseId ? options.promiseId : null;
@@ -492,13 +499,27 @@ async function reconcileTerminalMirror(
         httpStatus: remote.httpStatus,
       } as const;
   }
+  const diagnosticStop = {
+    sequence: m.sequence,
+    signature: m.finalSignature,
+    stopSignature: m.stopSignature,
+  };
   const diagnostics = resume
     ? previous.diagnostics
-    : await readTerminalDiagnostics(db, m.execution, m.envelope, {
-        sequence: m.sequence,
-        signature: m.finalSignature,
-        stopSignature: m.stopSignature,
-      });
+    : options.longDiagnosticChain
+      ? await readLongTerminalDiagnostics(
+          db,
+          m.execution,
+          m.envelope,
+          diagnosticStop,
+          m.id,
+        )
+      : await readTerminalDiagnostics(
+          db,
+          m.execution,
+          m.envelope,
+          diagnosticStop,
+        );
   const completed = resume
     ? previous.completed
     : await readTerminalCompletedResults(db, m.execution, m.envelope, m.token);
@@ -565,6 +586,15 @@ async function reconcileTerminalMirror(
     distinctResults: scan.required.size,
     provedResults: scan.verified.size,
     reportBinding: proof,
+    ...(options.longDiagnosticChain
+      ? {
+          solverId: m.solver,
+          engineJobId: m.engineJobId,
+          assignmentSignature: m.signature,
+          reportSignature: m.finalSignature,
+          stopProofSignature: m.stopSignature,
+        }
+      : {}),
     ...(completed.length
       ? {
           completedResultReceipts: completed.length,

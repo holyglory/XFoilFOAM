@@ -58,6 +58,7 @@ const stagedVersion = sql`e.tableoid::text||'/'||e.xmin::text||'/'||e.ctid::text
 const associationVersion = sql`link.tableoid::text||'/'||link.xmin::text||'/'||link.ctid::text`;
 // Count the whole receipt-to-stop span, including intervening heartbeats.
 const maxRepeatGap = 8;
+const maxMaintenanceRepeatGap = 16;
 const maxReportReads = 64;
 
 function matchesFailure(
@@ -96,6 +97,41 @@ export async function readTerminalDiagnostics(
   execution: string,
   envelope: ProgressiveRemoteExecutionEnvelope,
   terminal?: DiagnosticTerminalReport,
+): Promise<TerminalDiagnostics> {
+  return readDiagnostics(db, execution, envelope, terminal, maxRepeatGap);
+}
+
+// Only the explicitly named maintenance operation may prove a longer chain.
+// This does not change the online verifier's eight-sequence limit or read cap.
+export async function readLongTerminalDiagnostics(
+  db: DB,
+  execution: string,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  terminal: DiagnosticTerminalReport,
+  promiseId: string,
+): Promise<TerminalDiagnostics> {
+  if (
+    envelope.promiseId !== promiseId ||
+    envelope.scope.executionId !== execution
+  )
+    throw new Error(
+      "Long diagnostic proof requires the exact local promise and execution",
+    );
+  return readDiagnostics(
+    db,
+    execution,
+    envelope,
+    terminal,
+    maxMaintenanceRepeatGap,
+  );
+}
+
+async function readDiagnostics(
+  db: DB,
+  execution: string,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  terminal: DiagnosticTerminalReport | undefined,
+  maxSequenceDistance: typeof maxRepeatGap | typeof maxMaintenanceRepeatGap,
 ): Promise<TerminalDiagnostics> {
   const rows =
     await db.execute(sql`SELECT h.sequence,h.result_attempt_id,h.point_content_signature,h.receipt,
@@ -175,7 +211,7 @@ export async function readTerminalDiagnostics(
       !Number.isSafeInteger(originalSequence) ||
       originalSequence < 1 ||
       sequence < originalSequence ||
-      sequence - originalSequence > maxRepeatGap
+      sequence - originalSequence > maxSequenceDistance
     )
       continue;
     const anchor = await readReport(originalSequence);
@@ -234,11 +270,13 @@ export async function readTerminalDiagnostics(
     if (sequence !== originalSequence) {
       // The receipt always identifies the first occurrence. Every sequence to
       // the current stop must independently prove a repeat or an empty heartbeat.
+      // Maintenance checks the entire longer span in this same pass, retaining
+      // the adjacent-pair state and one shared read budget across all points.
       if (
         !terminal ||
         !Number.isSafeInteger(terminal.sequence) ||
         terminal.sequence < sequence ||
-        terminal.sequence - originalSequence > maxRepeatGap
+        terminal.sequence - originalSequence > maxSequenceDistance
       )
         continue;
       let previous: VerifiedReport["verified"]["report"] | null = null;
