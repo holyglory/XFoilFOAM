@@ -348,23 +348,36 @@ it("keeps at most 64 outstanding prior conflicts and admits overflow after clean
   }
 });
 
+const priorPromiseBackoffIdentity = {
+  promiseId: "10000000-0000-4000-8000-000000000001",
+  executionId: "original",
+  sequence: 130,
+};
+
 it.each([
-  { outcome: "checking", progressed: false },
+  { ...priorPromiseBackoffIdentity, outcome: "checking", progressed: false },
   { outcome: "busy" },
-  { outcome: "unsettled" },
-  { outcome: "unsettled-reports" },
-  { outcome: "no-terminal-proof", httpStatus: 503 },
-  { outcome: "recently-inspected" },
-  { outcome: "changed" },
-] as const)("keeps prior-promise backoff for $outcome without advancing proof", async outcome => {
+  { ...priorPromiseBackoffIdentity, outcome: "unsettled" },
+  { ...priorPromiseBackoffIdentity, outcome: "unsettled-reports" },
+  { ...priorPromiseBackoffIdentity, outcome: "no-terminal-proof", httpStatus: 503 },
+  { ...priorPromiseBackoffIdentity, outcome: "recently-inspected" },
+  {
+    ...priorPromiseBackoffIdentity,
+    outcome: "changed",
+    reports: 130,
+    distinctResults: 0,
+    provedResults: 0,
+    reportBinding: "a".repeat(64),
+  },
+] satisfies Awaited<ReturnType<typeof reconcileTerminalProgressiveMirror>>[])("keeps prior-promise backoff for $outcome without advancing proof", async report => {
   vi.useFakeTimers();
   vi.spyOn(console, "log").mockImplementation(() => {});
   const db = {} as DB;
   const owner = new AbortController();
-  const promiseId = "10000000-0000-4000-8000-000000000001";
+  const { promiseId } = priorPromiseBackoffIdentity;
   const empty = { seen: 0, mirrored: 0, existing: 0, stopped: 0, cursorAdvanced: false, errors: [] };
   const reconcile = vi.mocked(reconcileTerminalProgressiveMirror);
-  reconcile.mockResolvedValueOnce({ promiseId, executionId: "original", sequence: 130, ...outcome })
+  reconcile.mockResolvedValueOnce(report)
     .mockResolvedValue({ outcome: "no-candidate" });
   vi.mocked(receiveProgressiveCampaignAssignments).mockImplementation(async (_db, _engine, _fetcher, options) => ({
     ...empty,
