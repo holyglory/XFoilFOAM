@@ -1132,6 +1132,9 @@ it.each([8, 48])(
 
 it.each([false, true])("paces only unchanged historical settlement, rotates all 48 jobs and preserves live overlap (pressure=%s)", async (pressured) => {
   await client.db.transaction(async (transaction) => {
+    // Parse/plan against the migrated production types before shadowing any
+    // tables. The narrow projections below must not hide a SQL contract error.
+    await transaction.execute(sql`EXPLAIN (COSTS OFF) ${progressiveSettlementJobsSql(undefined, { automatic: true })}`);
     // Project the real scalar keys/timestamps; the signed-envelope verifier is
     // deliberately left real and rejects these selection-only fixture rows.
     await transaction.execute(sql.raw(`
@@ -1174,6 +1177,16 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
       CREATE TEMP TABLE result_media(id uuid,result_id uuid,result_attempt_id uuid,"createdAt" timestamptz) ON COMMIT DROP;
       CREATE TEMP TABLE result_media_storage_bindings(result_media_id uuid,"updatedAt" timestamptz) ON COMMIT DROP;
       CREATE TEMP TABLE result_media_repairs(result_attempt_id uuid,"updatedAt" timestamptz) ON COMMIT DROP;
+      CREATE TEMP TABLE progressive_historical_raw_archives
+        (LIKE public.progressive_historical_raw_archives INCLUDING ALL) ON COMMIT DROP;
+      CREATE TEMP TABLE registered_remote_solvers(id uuid PRIMARY KEY,instance_id text,revoked_at timestamptz) ON COMMIT DROP;
+      ALTER TABLE sync_sweep_promises ADD source_instance_id text,ADD request_payload jsonb;
+      ALTER TABLE progressive_remote_reports ADD content_signature text DEFAULT repeat('d',64),ADD report jsonb;
+      ALTER TABLE progressive_remote_report_inventories ADD report_content_signature text DEFAULT repeat('d',64);
+      ALTER TABLE progressive_remote_progress_receipts ADD content_signature text DEFAULT repeat('d',64);
+      ALTER TABLE progressive_remote_report_sources ADD aoa_deg double precision DEFAULT 0,ADD case_slug text DEFAULT 'fixture-case';
+      ALTER TABLE progressive_cfd_execution_stops ADD proof_signature text DEFAULT repeat('c',64);
+      ALTER TABLE progressive_cfd_attempts ADD finished_at timestamptz DEFAULT timestamptz '2000-01-01';
     `));
     await transaction.execute(sql`CREATE TEMP TABLE automatic_jobs ON COMMIT DROP AS
       SELECT md5('r38-'||kind||'-'||ordinal)::uuid AS id,kind,ordinal
@@ -1206,7 +1219,7 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
       SELECT id,1,timestamptz '2000-01-01' FROM automatic_jobs WHERE kind IN ('history','closed')`);
     await installReportObligationsFixture(transaction);
     await transaction.execute(sql`INSERT INTO progressive_remote_report_sources
-      SELECT id,1,'physical' FROM automatic_jobs WHERE kind IN ('history','closed')`);
+      SELECT id,1,repeat('a',64) FROM automatic_jobs WHERE kind IN ('history','closed')`);
     await transaction.execute(sql`INSERT INTO progressive_cfd_execution_stops
       SELECT id,id::text,jsonb_build_object('job_id',id,'execution_stopped',true,'producer_stopped',true,
         'namespace_verified',true,'remaining','[]'::jsonb),timestamptz '2000-01-01'
@@ -1228,9 +1241,50 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
       SELECT id,'accepted',timestamptz '2000-01-01' FROM automatic_jobs
       WHERE kind='history' AND (ordinal BETWEEN 28 AND 34 OR ordinal>=40)`);
     await transaction.execute(sql`INSERT INTO progressive_remote_evidence_receipts
-      SELECT id,kind='closed','physical',id,timestamptz '2000-01-01' FROM automatic_jobs WHERE kind IN ('history','closed')`);
+      SELECT id,kind='closed',repeat('a',64),id,timestamptz '2000-01-01' FROM automatic_jobs WHERE kind IN ('history','closed')`);
     await transaction.execute(sql`INSERT INTO solver_evidence_archives
       SELECT id,'current',timestamptz '2000-01-01',NULL FROM automatic_jobs WHERE kind='closed'`);
+    // Two cancelled executions retain ordinary evidence for one point and
+    // historical raw custody for another. Both sources repeat in a later report;
+    // the overlapping ordinary/raw receipt for point a must not cover point b.
+    await transaction.execute(sql`UPDATE sim_jobs SET status='cancelled',"ingestedAt"=NULL
+      WHERE id IN (SELECT id FROM automatic_jobs WHERE kind='history' AND ordinal<=2)`);
+    await transaction.execute(sql`INSERT INTO registered_remote_solvers
+      SELECT id,'r39-'||id,NULL FROM automatic_jobs WHERE kind='history' AND ordinal<=2`);
+    await transaction.execute(sql`UPDATE sync_sweep_promises promise
+      SET source_instance_id=owner.instance_id,request_payload=jsonb_build_object('solverId',owner.id)
+      FROM registered_remote_solvers owner WHERE promise.id=owner.id`);
+    await transaction.execute(sql`UPDATE progressive_remote_dispatches SET envelope=envelope||jsonb_build_object('contentSignature',content_signature)`);
+    await transaction.execute(sql`UPDATE progressive_remote_reports report SET report=jsonb_build_object(
+      'executionId',report.sim_job_id,'sequence',report.sequence,'solverId',dispatch.solver_id,
+      'promiseId',dispatch.promise_id,'assignmentSignature',dispatch.content_signature,
+      'status',jsonb_build_object('job_id',report.sim_job_id))
+      FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id=report.sim_job_id`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_report_sources
+      SELECT id,1,repeat('b',64),1,'historical-case' FROM automatic_jobs WHERE kind='history' AND ordinal<=2`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_reports
+      SELECT report.sim_job_id,2,report.received_at,repeat('e',64),report.report||'{"sequence":2}'::jsonb
+      FROM progressive_remote_reports report JOIN registered_remote_solvers owner ON owner.id=report.sim_job_id WHERE report.sequence=1`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_progress_receipts
+      SELECT id,2,timestamptz '2000-01-01',repeat('e',64) FROM registered_remote_solvers`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_report_inventories
+      SELECT id,2,timestamptz '2000-01-01',repeat('e',64) FROM registered_remote_solvers`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_report_sources
+      SELECT source.sim_job_id,2,source.point_content_signature,source.aoa_deg,source.case_slug
+      FROM progressive_remote_report_sources source JOIN registered_remote_solvers owner ON owner.id=source.sim_job_id
+      WHERE source.sequence=1`);
+    await transaction.execute(sql`INSERT INTO progressive_historical_raw_archives
+      (sim_job_id,sequence,point_content_signature,report_signature,solver_id,source_instance_id,promise_id,
+        assignment_signature,stop_signature,stored_sha256,stored_bytes,tar_sha256,tar_bytes,manifest_sha256,manifest_bytes,
+        manifest_set_sha256,bundled_file_count,zstd_level,bucket,object_key,generation,crc32c,verified_at)
+      SELECT source.sim_job_id,1,source.point_content_signature,repeat('d',64),owner.id,owner.instance_id,owner.id,
+        repeat('a',64),repeat('c',64),repeat('f',64),100,repeat('f',64),200,repeat('f',64),20,
+        repeat('f',64),1,10,'r39-fixture','solver-evidence/v1/sha256/ff/'||repeat('f',64)||'.tar.zst','1','AAAAAA==',timestamptz '2000-01-01'
+      FROM progressive_remote_report_sources source JOIN registered_remote_solvers owner ON owner.id=source.sim_job_id
+      WHERE source.sequence=1`);
+    const historicalRawBefore = await transaction.execute(sql`SELECT * FROM progressive_historical_raw_archives
+      ORDER BY sim_job_id,point_content_signature`);
+    expect(historicalRawBefore).toHaveLength(4);
     const rawBefore = await transaction.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
     const reportsBefore = await transaction.execute(sql`SELECT * FROM progressive_remote_report_obligations ORDER BY sim_job_id,sequence,missing_side`);
     const baseline = await selectSettlementJobs(transaction);
@@ -1367,6 +1421,88 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
         throw restore;
       })).rejects.toBe(restore);
     }
+    const rawProbeId = historyIds[0];
+    const rawCases: Array<[string, ReturnType<typeof sql>[]]> = [
+      ["overlap cannot cover a missing distinct point", [sql`DELETE FROM progressive_historical_raw_archives
+        WHERE sim_job_id=${rawProbeId}::uuid AND point_content_signature=repeat('b',64)`]],
+      ["receipt needs its own exact source sequence", [sql`UPDATE progressive_historical_raw_archives
+        SET sequence=3,report_signature=repeat('e',64) WHERE sim_job_id=${rawProbeId}::uuid AND point_content_signature=repeat('b',64)`]],
+      ["receipt report pin", [sql`UPDATE progressive_historical_raw_archives SET report_signature=repeat('f',64) WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["receipt assignment pin", [sql`UPDATE progressive_historical_raw_archives SET assignment_signature=repeat('f',64) WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["receipt solver pin", [sql`UPDATE progressive_historical_raw_archives SET solver_id=${historyIds[1]}::uuid WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["receipt promise pin", [sql`UPDATE progressive_historical_raw_archives SET promise_id=${historyIds[1]}::uuid WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["receipt instance pin", [sql`UPDATE progressive_historical_raw_archives SET source_instance_id='foreign' WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["receipt stop pin", [sql`UPDATE progressive_historical_raw_archives SET stop_signature=repeat('f',64) WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["acknowledged stop pin", [sql`UPDATE progressive_cfd_execution_stops SET proof_signature=repeat('f',64) WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["dispatch envelope pin", [sql`UPDATE progressive_remote_dispatches SET envelope=jsonb_set(envelope,'{contentSignature}',to_jsonb(repeat('f',64))) WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["promise instance pin", [sql`UPDATE sync_sweep_promises SET source_instance_id='foreign' WHERE id=${rawProbeId}::uuid`]],
+      ["promise solver pin", [sql`UPDATE sync_sweep_promises SET request_payload=jsonb_build_object('solverId',${historyIds[1]}::text) WHERE id=${rawProbeId}::uuid`]],
+      ["registered instance pin", [sql`UPDATE registered_remote_solvers SET instance_id='foreign' WHERE id=${rawProbeId}::uuid`]],
+      ["revoked owner", [sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${rawProbeId}::uuid`]],
+      ["unretired promise", [sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${rawProbeId}::uuid`]],
+      ["different closed scope", [sql`UPDATE sync_sweep_promises SET status='fulfilled' WHERE id=${rawProbeId}::uuid`]],
+      ["running attempt", [sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["live unit lease", [sql`UPDATE progressive_cfd_units SET lease_owner='racing-owner' WHERE id=${rawProbeId}::uuid`]],
+      ["live ingestion lease", [sql`UPDATE sim_jobs SET ingest_lease_token='racing-owner',ingest_lease_expires_at=clock_timestamp()+interval '1 hour' WHERE id=${rawProbeId}::uuid`]],
+      ["new attempt activity", [sql`UPDATE progressive_cfd_attempts SET started_at=clock_timestamp() WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["new attempt finish", [sql`UPDATE progressive_cfd_attempts SET finished_at=clock_timestamp() WHERE sim_job_id=${rawProbeId}::uuid`]],
+      ["new raw custody", [sql`UPDATE progressive_historical_raw_archives SET verified_at=clock_timestamp()
+        WHERE sim_job_id=${rawProbeId}::uuid AND point_content_signature=repeat('b',64)`]],
+      ["new overlapping raw custody", [sql`UPDATE progressive_historical_raw_archives SET verified_at=clock_timestamp()
+        WHERE sim_job_id=${rawProbeId}::uuid AND point_content_signature=repeat('a',64)`]],
+      ["repeated source angle drift", [sql`UPDATE progressive_remote_report_sources SET aoa_deg=99
+        WHERE sim_job_id=${rawProbeId}::uuid AND sequence=2 AND point_content_signature=repeat('b',64)`]],
+      ["repeated source case drift", [sql`UPDATE progressive_remote_report_sources SET case_slug='foreign'
+        WHERE sim_job_id=${rawProbeId}::uuid AND sequence=2 AND point_content_signature=repeat('b',64)`]],
+    ];
+    for (const sequence of [1,2]) {
+      rawCases.push(
+        [`inventory signature at sequence ${sequence}`, [sql`UPDATE progressive_remote_report_inventories
+          SET report_content_signature=repeat('f',64) WHERE sim_job_id=${rawProbeId}::uuid AND sequence=${sequence}`]],
+        [`progress signature at sequence ${sequence}`, [sql`UPDATE progressive_remote_progress_receipts
+          SET content_signature=repeat('f',64) WHERE sim_job_id=${rawProbeId}::uuid AND sequence=${sequence}`]],
+      );
+      for (const field of ["executionId","solverId","promiseId","assignmentSignature","sequence","status"]) {
+        rawCases.push([`report owner ${field} at sequence ${sequence}`, [sql`UPDATE progressive_remote_reports
+          SET report=report||jsonb_build_object(${field}::text,'foreign'::text)
+          WHERE sim_job_id=${rawProbeId}::uuid AND sequence=${sequence}`]]);
+      }
+    }
+    for (const [name, mutations] of rawCases) {
+      const restore = new Error(`Restore historical raw urgency: ${name}`);
+      await expect(transaction.transaction(async (nested) => {
+        for (const mutation of mutations) await nested.execute(mutation);
+        const selected = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
+        expect(selected.terminalJobs.filter((row) => row.sim_job_id===rawProbeId), name)
+          .toMatchObject([{ sim_job_id: rawProbeId,historical_only: false }]);
+        expect(selected.terminalJobs.filter((row) => row.historical_only)).toHaveLength(2);
+        throw restore;
+      })).rejects.toBe(restore);
+    }
+    for (const table of ["progressive_remote_report_inventories","progressive_remote_progress_receipts"]) {
+      const restore = new Error(`Restore missing historical raw acknowledgement: ${table}`);
+      await expect(transaction.transaction(async (nested) => {
+        await nested.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE sim_job_id=${rawProbeId}::uuid AND sequence=1`);
+        const selected = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
+        expect(selected.jobs.slice(0,reportLimit).filter((row) => row.sim_job_id===rawProbeId)).toHaveLength(1);
+        expect(selected.terminalJobs.filter((row) => row.sim_job_id===rawProbeId)).toEqual([]);
+        throw restore;
+      })).rejects.toBe(restore);
+    }
+    const rawRace = new Error("Restore raw custody arriving during a review");
+    await expect(transaction.transaction(async (nested) => {
+      const { terminalJobs: before } = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
+      const reviewed = before.find((row) => row.sim_job_id===rawProbeId)!;
+      expect(reviewed.historical_only).toBe(true);
+      await nested.execute(sql`UPDATE progressive_historical_raw_archives SET verified_at=clock_timestamp()
+        WHERE sim_job_id=${rawProbeId}::uuid AND point_content_signature=repeat('b',64)`);
+      // Reconciliation records the selection's start, not its later finish.
+      // A receipt racing that review must be urgent on the following pass.
+      await nested.execute(sql`UPDATE sim_jobs SET "polledAt"=${reviewed.review_started_at}::timestamptz WHERE id=${rawProbeId}::uuid`);
+      const { terminalJobs: after } = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
+      expect(after.filter((row) => row.sim_job_id===rawProbeId)).toMatchObject([{ sim_job_id: rawProbeId,historical_only: false }]);
+      throw rawRace;
+    })).rejects.toBe(rawRace);
     const newReport = new Error("Restore a new unapplied historical report");
     await expect(transaction.transaction(async (nested) => {
       await nested.execute(sql`INSERT INTO progressive_remote_progress_receipts
@@ -1381,6 +1517,10 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
     })).rejects.toBe(newReport);
     expect(await transaction.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(rawBefore);
     expect(await transaction.execute(sql`SELECT * FROM progressive_remote_report_obligations ORDER BY sim_job_id,sequence,missing_side`)).toEqual(reportsBefore);
+    expect(await transaction.execute(sql`SELECT * FROM progressive_historical_raw_archives
+      ORDER BY sim_job_id,point_content_signature`)).toEqual(historicalRawBefore);
+    expect(await transaction.execute(sql`SELECT "ingestedAt" FROM sim_jobs WHERE id IN (${historyIds[0]}::uuid,${historyIds[1]}::uuid)`))
+      .toEqual([{ ingestedAt: null },{ ingestedAt: null }]);
   });
 },30_000);
 

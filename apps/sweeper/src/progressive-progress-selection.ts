@@ -151,8 +151,11 @@ export function progressiveReportJobsSql(
 }
 
 // Only consult freshness for terminal candidates whose sole obligations are
-// classification/publication. These are keyed probes, never report payload or
-// archive reads. Unknown physical custody and ownership stay in the urgent set.
+// classification/publication. These keyed header/receipt probes never resolve
+// archived report payloads or read archive bytes. Historical raw custody can
+// cover an outstanding point only under its original closed owner; it never
+// becomes a scientific receipt.
+// Unknown physical custody and ownership stay in the urgent set.
 const unchangedHistoricalSettlement = sql`coalesce((
   job."polledAt" IS NOT NULL
   -- Retirement touches a closed promise's updatedAt even on a no-op review.
@@ -182,15 +185,98 @@ const unchangedHistoricalSettlement = sql`coalesce((
     WHERE attempt.sim_job_id = job.id
       AND (unit.state = 'leased' OR unit.lease_token IS NOT NULL
         OR unit.lease_owner IS NOT NULL OR unit.lease_until IS NOT NULL))
-  AND EXISTS (SELECT 1 FROM progressive_remote_report_sources source WHERE source.sim_job_id = job.id)
-  AND NOT EXISTS (SELECT 1 FROM progressive_remote_report_sources source
-    WHERE source.sim_job_id = job.id
-      AND NOT EXISTS (SELECT 1 FROM progressive_remote_diagnostic_receipts diagnostic
-        WHERE diagnostic.sim_job_id = source.sim_job_id
-          AND diagnostic.point_content_signature = source.point_content_signature)
-      AND NOT EXISTS (SELECT 1 FROM progressive_remote_evidence_receipts evidence
-        WHERE evidence.sim_job_id = source.sim_job_id
-          AND evidence.point_content_signature = source.point_content_signature))
+  AND (
+    -- Cumulative reports repeat points. Materialize the exact source rows once,
+    -- then probe custody once per signature and report proof once per sequence.
+    -- OFFSET fences keep full primary-key probes even with skewed statistics.
+    WITH source_rows AS MATERIALIZED (
+      SELECT sequence, point_content_signature, aoa_deg, case_slug
+      FROM progressive_remote_report_sources WHERE sim_job_id = job.id
+    ), point_keys AS MATERIALIZED (
+      SELECT DISTINCT point_content_signature FROM source_rows
+    ), unreceipted_points AS MATERIALIZED (
+      SELECT point.point_content_signature FROM point_keys point
+      WHERE NOT EXISTS (SELECT 1 FROM progressive_remote_diagnostic_receipts diagnostic
+        WHERE diagnostic.sim_job_id = job.id
+          AND diagnostic.point_content_signature = point.point_content_signature OFFSET 0)
+        AND NOT EXISTS (SELECT 1 FROM progressive_remote_evidence_receipts evidence
+          WHERE evidence.sim_job_id = job.id
+            AND evidence.point_content_signature = point.point_content_signature OFFSET 0)
+    ), raw_sources AS MATERIALIZED (
+      SELECT source.* FROM source_rows source
+      JOIN unreceipted_points point USING (point_content_signature)
+    ), raw_owner AS MATERIALIZED (
+      SELECT stopped.proof_signature
+      FROM registered_remote_solvers owner
+      JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = job.id
+        AND stopped.engine_job_id = job.engine_job_id
+      WHERE owner.id = dispatch.solver_id AND owner.revoked_at IS NULL
+        AND owner.instance_id = historical_promise.source_instance_id
+        AND dispatch.envelope->>'contentSignature' = dispatch.content_signature
+        AND historical_promise.request_payload->>'solverId' = dispatch.solver_id::text
+        AND historical_promise.status IN ('expired', 'cancelled')
+        AND job.status = 'cancelled' AND job."ingestedAt" IS NULL
+        AND job.engine_state IN ('completed', 'failed', 'cancelled')
+        AND NOT EXISTS (SELECT 1 FROM progressive_cfd_attempts attempt
+          WHERE attempt.sim_job_id = job.id AND (attempt.outcome = 'running'
+            OR greatest(attempt.started_at, attempt.finished_at) > job."polledAt"))
+    ), historical_keys AS MATERIALIZED (
+      SELECT historical.sequence, historical.point_content_signature, historical.report_signature
+      FROM unreceipted_points point CROSS JOIN raw_owner
+      CROSS JOIN LATERAL (
+        SELECT sequence, point_content_signature, report_signature, solver_id, promise_id,
+          assignment_signature, source_instance_id, stop_signature, verified_at
+        FROM progressive_historical_raw_archives historical
+        WHERE historical.sim_job_id = job.id
+          AND historical.point_content_signature = point.point_content_signature OFFSET 0
+      ) historical
+      WHERE historical.verified_at <= job."polledAt"
+        AND historical.solver_id = dispatch.solver_id AND historical.promise_id = dispatch.promise_id
+        AND historical.assignment_signature = dispatch.content_signature
+        AND historical.source_instance_id = historical_promise.source_instance_id
+        AND historical.stop_signature = raw_owner.proof_signature
+    ), report_keys AS MATERIALIZED (
+      SELECT sequence FROM raw_sources UNION SELECT sequence FROM historical_keys
+    ), report_proofs AS MATERIALIZED (
+      SELECT key.sequence, report.content_signature,
+        coalesce(report.report @> jsonb_build_object('executionId', job.id::text,
+          'sequence', key.sequence, 'solverId', dispatch.solver_id::text,
+          'promiseId', dispatch.promise_id::text, 'assignmentSignature', dispatch.content_signature,
+          'status', jsonb_build_object('job_id', job.engine_job_id)), false) AS owner_matches
+      FROM report_keys key
+      CROSS JOIN LATERAL (
+        SELECT content_signature, report FROM progressive_remote_reports report
+        WHERE report.sim_job_id = job.id AND report.sequence = key.sequence OFFSET 0
+      ) report
+      WHERE EXISTS (SELECT 1 FROM progressive_remote_report_inventories inventory
+        WHERE inventory.sim_job_id = job.id AND inventory.sequence = key.sequence
+          AND inventory.report_content_signature = report.content_signature OFFSET 0)
+        AND EXISTS (SELECT 1 FROM progressive_remote_progress_receipts progress
+          WHERE progress.sim_job_id = job.id AND progress.sequence = key.sequence
+            AND progress.content_signature = report.content_signature OFFSET 0)
+    ), verified_historical AS MATERIALIZED (
+      SELECT historical.point_content_signature, archived_source.aoa_deg, archived_source.case_slug
+      FROM historical_keys historical
+      JOIN source_rows archived_source ON archived_source.sequence = historical.sequence
+        AND archived_source.point_content_signature = historical.point_content_signature
+      JOIN report_proofs report ON report.sequence = historical.sequence
+        AND report.content_signature = historical.report_signature AND report.owner_matches
+      WHERE archived_source.case_slug IS NOT NULL
+    )
+    SELECT EXISTS (SELECT 1 FROM source_rows)
+      AND NOT EXISTS (
+        SELECT 1 FROM raw_sources source
+        LEFT JOIN verified_historical historical
+          ON historical.point_content_signature = source.point_content_signature
+          AND historical.aoa_deg = source.aoa_deg AND historical.case_slug = source.case_slug
+        LEFT JOIN report_proofs report ON report.sequence = source.sequence AND report.owner_matches
+        -- The original source is also checked here: its exact sequence,
+        -- content pin and owner proof cannot be borrowed from a later report.
+        WHERE historical.point_content_signature IS NULL OR report.sequence IS NULL
+      )
+  )
+  AND NOT EXISTS (SELECT 1 FROM progressive_historical_raw_archives historical
+    WHERE historical.sim_job_id = job.id AND historical.verified_at > job."polledAt")
   AND NOT EXISTS (SELECT 1 FROM progressive_remote_reports report
     WHERE report.sim_job_id = job.id AND report.received_at > job."polledAt")
   AND NOT EXISTS (SELECT 1 FROM progressive_remote_progress_receipts receipt
