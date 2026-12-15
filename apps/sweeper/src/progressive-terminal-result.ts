@@ -13,7 +13,31 @@ import { sql, type SQL } from "drizzle-orm";
 // These immutable receipts are written only after the normal signed delivery
 // and physical archive verification. Protect their exact current result from
 // the legacy unaccepted-result requeue. This is custody, not CFD acceptance.
-export function retainedCompletedWorkerResult(result: SQL) {
+export function retainedCompletedWorkerResult(
+  result: SQL,
+  options: { allowProvisionalSteady?: boolean } = {},
+) {
+  // Only terminal mirror settlement may retain a provisional steady point.
+  // The ordinary unaccepted-result release keeps its accepted-only guard.
+  const provisional = options.allowProvisionalSteady === true
+    ? sql`classification.state='needs_urans' AND ${result}.status='stale'
+      AND classification.airfoil_id=a.airfoil_id
+      AND classification.simulation_preset_revision_id=a.simulation_preset_revision_id
+      AND classification.aoa_deg=a.aoa_deg AND classification.regime=a.regime
+      AND (classification.result_id IS NULL OR classification.result_id=${result}.id)
+      AND classification.superseded_by_result_id IS NULL
+      AND a.regime='rans' AND a.unsteady IS FALSE AND ${result}.unsteady IS FALSE
+      AND ${result}.fidelity='rans' AND a.evidence_payload->>'fidelity'='rans'
+      AND NOT EXISTS (SELECT FROM result_classifications other WHERE other.result_id=${result}.id
+        AND other.id<>classification.id AND (
+          other.result_attempt_id IS NULL AND other.state='needs_urans'
+          AND other.airfoil_id=classification.airfoil_id
+          AND other.simulation_preset_revision_id=classification.simulation_preset_revision_id
+          AND other.aoa_deg=classification.aoa_deg AND other.regime=classification.regime
+          AND other.superseded_by_result_id IS NULL
+          AND other.classifier_version=classification.classifier_version AND other.reasons=classification.reasons
+        ) IS NOT TRUE)`
+    : sql`false`;
   return sql`EXISTS (SELECT FROM result_attempts a
     JOIN sim_jobs job ON job.id=a.sim_job_id AND job.engine_job_id=job.id::text
     JOIN sync_sweep_promises owned ON owned.id=CASE WHEN job.request_payload->>'syncPromiseId' ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
@@ -66,7 +90,7 @@ export function retainedCompletedWorkerResult(result: SQL) {
         AND manifest.sha256=ar.receipt#>>'{receipt,remote,manifestSha256}'
         AND manifest.byte_size::text=ar.receipt#>>'{receipt,remote,manifestByteSize}')
       AND NOT EXISTS (SELECT FROM result_classifications classification WHERE classification.result_attempt_id=a.id
-        AND classification.state<>'accepted')
+        AND classification.state<>'accepted' AND (${provisional}) IS NOT TRUE)
       AND NOT EXISTS (SELECT FROM progressive_worker_reports r WHERE r.sim_job_id=job.id AND r.acknowledged_at IS NULL)
       AND NOT EXISTS (SELECT FROM progressive_worker_delivery_failures d WHERE d.sim_job_id=job.id)
       AND NOT EXISTS (SELECT FROM progressive_worker_archive_deliveries d WHERE d.sim_job_id=job.id)
@@ -93,6 +117,8 @@ type CompletedPin = {
   resultVersion: string;
   attemptVersion: string;
   reportVersion: string;
+  classificationVersion: string | null;
+  resultClassificationVersion: string | null;
   receipt: unknown;
   custody: unknown;
 };
@@ -110,12 +136,17 @@ export async function readTerminalCompletedResults(
     await db.execute(sql`SELECT r.id,a.id AS attempt,h.point_content_signature,h.sequence,h.receipt,ar.receipt AS custody,
     ar.brokered_upload_id,a.evidence_payload,a.aoa_deg,a.engine_case_slug,a.regime,r.speed,r.chord,r.mach,r.reynolds,
     r.xmin::text||'/'||r.ctid::text AS result_version,a.xmin::text||'/'||a.ctid::text AS attempt_version,
-    reported.tableoid::text||'/'||reported.xmin::text||'/'||reported.ctid::text AS report_version
+    reported.tableoid::text||'/'||reported.xmin::text||'/'||reported.ctid::text AS report_version,
+    classification.xmin::text||'/'||classification.ctid::text AS classification_version,
+    result_classification.xmin::text||'/'||result_classification.ctid::text AS result_classification_version
     FROM results r JOIN result_attempts a ON a.id=r.current_result_attempt_id
     JOIN progressive_worker_hub_receipts h ON h.sim_job_id=a.sim_job_id AND h.result_attempt_id=a.id
     JOIN progressive_worker_archive_receipts ar ON (ar.sim_job_id,ar.point_content_signature)=(h.sim_job_id,h.point_content_signature)
     JOIN progressive_worker_reports reported ON reported.sim_job_id=h.sim_job_id AND reported.sequence=h.sequence
-    WHERE r.sim_job_id=${execution}::uuid AND r.status='stale' AND ${retainedCompletedWorkerResult(sql`r`)} ORDER BY r.id LIMIT 65`);
+    LEFT JOIN result_classifications classification ON classification.result_attempt_id=a.id
+    LEFT JOIN result_classifications result_classification ON result_classification.result_id=r.id
+    WHERE r.sim_job_id=${execution}::uuid AND r.status='stale'
+      AND ${retainedCompletedWorkerResult(sql`r`, { allowProvisionalSteady: true })} ORDER BY r.id LIMIT 65`);
   if (rows.length > 64) return [];
   const reports = new Map<
     number,
@@ -206,6 +237,8 @@ export async function readTerminalCompletedResults(
       resultVersion: String(row.result_version),
       attemptVersion: String(row.attempt_version),
       reportVersion: String(row.report_version),
+      classificationVersion: row.classification_version == null ? null : String(row.classification_version),
+      resultClassificationVersion: row.result_classification_version == null ? null : String(row.result_classification_version),
       receipt: row.receipt,
       custody: row.custody,
     });
@@ -218,10 +251,12 @@ export function provenTerminalCompletedResult(
   result: SQL,
 ) {
   if (!pins.length) return sql`false`;
-  return sql`${retainedCompletedWorkerResult(result)} AND EXISTS (
+  return sql`${retainedCompletedWorkerResult(result, { allowProvisionalSteady: true })} AND EXISTS (
     SELECT FROM jsonb_to_recordset(${JSON.stringify(pins)}::jsonb) proof(result uuid,attempt uuid,point text,sequence bigint,
-      "resultVersion" text,"attemptVersion" text,"reportVersion" text,receipt jsonb,custody jsonb)
+      "resultVersion" text,"attemptVersion" text,"reportVersion" text,"classificationVersion" text,"resultClassificationVersion" text,receipt jsonb,custody jsonb)
     JOIN result_attempts a ON a.id=proof.attempt
+    LEFT JOIN result_classifications classification ON classification.result_attempt_id=a.id
+    LEFT JOIN result_classifications result_classification ON result_classification.result_id=proof.result
     JOIN progressive_worker_hub_receipts h ON h.sim_job_id=a.sim_job_id AND h.result_attempt_id=a.id
       AND h.point_content_signature=proof.point AND h.sequence=proof.sequence AND h.receipt=proof.receipt
     JOIN progressive_worker_archive_receipts ar ON (ar.sim_job_id,ar.point_content_signature)=(h.sim_job_id,h.point_content_signature) AND ar.receipt=proof.custody
@@ -229,5 +264,7 @@ export function provenTerminalCompletedResult(
     WHERE proof.result=${result}.id AND proof.attempt=${result}.current_result_attempt_id
       AND ${result}.xmin::text||'/'||${result}.ctid::text=proof."resultVersion"
       AND a.xmin::text||'/'||a.ctid::text=proof."attemptVersion"
+      AND (classification.xmin::text||'/'||classification.ctid::text) IS NOT DISTINCT FROM proof."classificationVersion"
+      AND (result_classification.xmin::text||'/'||result_classification.ctid::text) IS NOT DISTINCT FROM proof."resultClassificationVersion"
       AND reported.tableoid::text||'/'||reported.xmin::text||'/'||reported.ctid::text=proof."reportVersion")`;
 }

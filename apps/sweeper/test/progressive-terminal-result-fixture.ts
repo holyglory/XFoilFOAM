@@ -85,6 +85,7 @@ export async function verifyCompletedResultMirror(
     error: null,
     solver_active_seconds: 48,
     fidelity: "rans" as const,
+    unsteady: false,
     evidence_artifacts: [
       {
         kind: "manifest",
@@ -156,14 +157,14 @@ export async function verifyCompletedResultMirror(
     await db.execute(sql`INSERT INTO results
       SELECT (jsonb_populate_record(NULL::results,to_jsonb(r)||jsonb_build_object('id',${result}::text,
         'current_result_attempt_id',NULL,'aoa_deg',${source.point.aoa_deg}::float8,'status','stale','source','queued',
-        'regime','rans','fidelity','rans','cl',${projection.cl}::float8,'cd',${projection.cd}::float8,'cm',${projection.cm}::float8,'converged',true,
+        'regime','rans','fidelity','rans','unsteady',false,'cl',${projection.cl}::float8,'cd',${projection.cd}::float8,'cm',${projection.cm}::float8,'converged',true,
         'reynolds',${Math.round(projection.reynolds)}::bigint,'speed',${projection.speed}::float8,'chord',${projection.chord}::float8,'mach',${projection.mach}::float8,
         'sim_job_id',${id}::text,'engine_job_id',${id}::text,'engine_case_slug',${source.point.case_slug}::text))).*
       FROM results r WHERE r.id=(SELECT result_id FROM result_attempts WHERE id=${fixture.attemptId}::uuid)`);
     await db.execute(sql`INSERT INTO result_attempts
       SELECT (jsonb_populate_record(NULL::result_attempts,to_jsonb(a)||jsonb_build_object('id',${attempt}::text,'result_id',${result}::text,
         'sim_job_id',${id}::text,'engine_job_id',${id}::text,'engine_case_slug',${source.point.case_slug}::text,
-        'aoa_deg',${source.point.aoa_deg}::float8,'status','done','source','solved','valid_for_polar',true,'converged',true,
+        'aoa_deg',${source.point.aoa_deg}::float8,'status','done','source','solved','valid_for_polar',true,'converged',true,'unsteady',false,
         'cl',${projection.cl}::float8,'cd',${projection.cd}::float8,'cm',${projection.cm}::float8,'error',NULL,
         'evidence_payload',${JSON.stringify(projection.evidencePayload)}::jsonb))).*
       FROM result_attempts a WHERE a.id=${fixture.attemptId}::uuid`);
@@ -272,7 +273,7 @@ export async function verifyCompletedResultMirror(
       executionId: id,
     }))!;
   });
-  const run = (c: DB, preview = false, beforeReply?: () => Promise<void>) =>
+  const run = (c: DB, preview = false, beforeReply?: () => Promise<void>, response: unknown = { assignment: hub }) =>
     reconcileTerminalProgressiveMirror(c, {
       promiseId,
       preview,
@@ -282,7 +283,7 @@ export async function verifyCompletedResultMirror(
           token,
         );
         await beforeReply?.();
-        return Response.json({ assignment: hub });
+        return Response.json(response);
       },
     });
   const promise = async (c: DB) =>
@@ -416,8 +417,8 @@ export async function verifyCompletedResultMirror(
     ).toBe("changed");
     expect(await promise(c)).toEqual(prior);
   });
-  const snapshot = () =>
-    db.execute(sql`SELECT
+  const snapshot = (c: DB = db) =>
+    c.execute(sql`SELECT
     (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id=${id}::uuid) AS attempts,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id=${id}::uuid) AS results,
     (SELECT jsonb_agg(to_jsonb(h) ORDER BY h.point_content_signature) FROM progressive_worker_hub_receipts h WHERE h.sim_job_id=${id}::uuid) AS receipts,
@@ -425,7 +426,127 @@ export async function verifyCompletedResultMirror(
     (SELECT jsonb_agg(to_jsonb(artifact) ORDER BY artifact.id) FROM solver_evidence_artifacts artifact WHERE artifact.sim_job_id=${id}::uuid) AS artifacts,
     (SELECT encode(sha256(convert_to(string_agg(to_jsonb(report)::text,chr(10) ORDER BY report.sequence),'UTF8')),'hex')
       FROM progressive_worker_reports report WHERE report.sim_job_id=${id}::uuid) AS reports,
-    (SELECT count(*)::int FROM result_classifications classification JOIN results r ON r.id=classification.result_id WHERE r.sim_job_id=${id}::uuid) AS classifications`);
+    (SELECT jsonb_agg(to_jsonb(classification) ORDER BY classification.id) FROM result_classifications classification
+      WHERE classification.result_id IN (SELECT id FROM results WHERE sim_job_id=${id}::uuid)
+        OR classification.result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${id}::uuid)) AS classifications,
+    (SELECT to_jsonb(job) FROM sim_jobs job WHERE job.id=${id}::uuid) AS job,
+    (SELECT jsonb_agg(to_jsonb(intent) ORDER BY intent.sim_job_id) FROM progressive_worker_submission_intents intent
+      WHERE intent.sim_job_id=${id}::uuid) AS intents`);
+  for (const layout of ["result-owned", "attempt-only", "paired"] as const) await fork(async (c) => {
+    const resultOwner = layout === "result-owned";
+    await c.execute(sql`INSERT INTO result_classifications(result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,
+      aoa_deg,regime,classifier_version,state,reasons)
+      SELECT ${resultOwner ? sql`r.id` : sql`NULL`},r.current_result_attempt_id,r.airfoil_id,r.simulation_preset_revision_id,
+        r.aoa_deg,r.regime,'terminal-provisional-fixture','needs_urans',ARRAY['retained provisional steady fixture']
+      FROM results r WHERE r.sim_job_id=${id}::uuid`);
+    if (layout === "paired") await c.execute(sql`INSERT INTO result_classifications(result_id,airfoil_id,simulation_preset_revision_id,
+      aoa_deg,regime,classifier_version,state,reasons)
+      SELECT r.id,classification.airfoil_id,classification.simulation_preset_revision_id,classification.aoa_deg,
+        classification.regime,classification.classifier_version,classification.state,classification.reasons
+      FROM results r JOIN result_classifications classification ON classification.result_attempt_id=r.current_result_attempt_id
+      WHERE r.sim_job_id=${id}::uuid`);
+    const provisionalBefore = await snapshot(c);
+    expect(provisionalBefore[0]!.classifications).toHaveLength(count * (layout === "paired" ? 2 : 1));
+    expect(await run(c, true)).toMatchObject({ outcome: "eligible", completedResultReceipts: count });
+    expect(await promise(c)).toEqual(prior);
+    const isolated = async (op: (tx: DB) => Promise<void>) => {
+      try {
+        await c.transaction(async (tx) => {
+          await op(tx as unknown as DB);
+          throw rollback;
+        });
+      } catch (error) {
+        if (error !== rollback) throw error;
+      }
+    };
+    const classification = sql`result_attempt_id=${first.attempt}::uuid`;
+    for (const query of [
+      sql`UPDATE result_classifications SET state='rejected' WHERE ${classification}`,
+      sql`UPDATE result_classifications SET state='superseded_by_urans' WHERE ${classification}`,
+      sql`UPDATE result_classifications SET aoa_deg=aoa_deg+1 WHERE ${classification}`,
+      sql`UPDATE result_classifications SET regime='urans' WHERE ${classification}`,
+      sql`UPDATE result_classifications SET regime=NULL WHERE ${classification}`,
+      sql`UPDATE result_classifications SET superseded_by_result_id=${first.result}::uuid WHERE ${classification}`,
+      sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${first.attempt}::uuid`,
+      sql`WITH classified AS (UPDATE result_classifications SET state='accepted' WHERE ${classification} RETURNING id)
+        UPDATE result_attempts SET status='failed' WHERE id=${first.attempt}::uuid`,
+      sql`UPDATE result_attempts SET evidence_payload=evidence_payload||'{"error":"changed"}'::jsonb WHERE id=${first.attempt}::uuid`,
+      sql`DELETE FROM progressive_worker_archive_receipts WHERE sim_job_id=${id}::uuid AND point_content_signature=${first.point}`,
+      sql`DELETE FROM solver_evidence_artifacts WHERE result_attempt_id=${first.attempt}::uuid AND kind='manifest'`,
+      sql`INSERT INTO sim_jobs(id,parent_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,status,request_payload)
+        SELECT gen_random_uuid(),id,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,'pending','{}'::jsonb
+        FROM sim_jobs WHERE id=${id}::uuid`,
+    ]) await isolated(async (tx) => {
+      await tx.execute(query);
+      const changed = await snapshot(tx);
+      expect((await run(tx)).outcome).toBe("unsettled");
+      expect(await snapshot(tx)).toEqual(changed);
+      expect(await promise(tx)).toEqual(prior);
+    });
+    if (layout === "attempt-only") await isolated(async (tx) => {
+      // An accepted result-level row for a different observation cannot excuse
+      // the provisional current attempt's exact classification requirement.
+      await tx.execute(sql`INSERT INTO result_classifications(result_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
+        SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,'conflicting-result-classification','accepted'
+        FROM results WHERE id=${first.result}::uuid`);
+      expect((await run(tx)).outcome).toBe("unsettled");
+      expect(await promise(tx)).toEqual(prior);
+    });
+    if (layout === "paired") {
+      const projection = sql`result_id=${first.result}::uuid AND result_attempt_id IS NULL`;
+      for (const query of [
+        sql`UPDATE result_classifications SET state='accepted' WHERE ${projection}`,
+        sql`UPDATE result_classifications SET state='rejected' WHERE ${projection}`,
+        sql`UPDATE result_classifications SET state='superseded_by_urans' WHERE ${projection}`,
+        sql`UPDATE result_classifications SET reasons=array_append(reasons,'changed projection reason') WHERE ${projection}`,
+        sql`UPDATE result_classifications SET classifier_version=classifier_version||'-changed' WHERE ${projection}`,
+        sql`UPDATE result_classifications SET aoa_deg=aoa_deg+1 WHERE ${projection}`,
+        sql`UPDATE result_classifications SET regime=NULL WHERE ${projection}`,
+        sql`UPDATE result_classifications SET superseded_by_result_id=${first.result}::uuid WHERE ${projection}`,
+      ]) await isolated(async (tx) => {
+        await tx.execute(query);
+        const changed = await snapshot(tx);
+        expect((await run(tx)).outcome).toBe("unsettled");
+        expect(await snapshot(tx)).toEqual(changed);
+        expect(await promise(tx)).toEqual(prior);
+      });
+      for (const query of [
+        sql`UPDATE result_classifications SET state='accepted' WHERE ${projection}`,
+        sql`UPDATE result_classifications SET reasons=array_append(reasons,'changed during verification') WHERE ${projection}`,
+        sql`UPDATE result_classifications SET reasons=reasons WHERE ${projection}`,
+      ]) await isolated(async (tx) => {
+        expect((await run(tx, false, async () => { await tx.execute(query); })).outcome).toBe("changed");
+        expect(await promise(tx)).toEqual(prior);
+      });
+    }
+    await isolated(async (tx) => {
+      await tx.execute(sql`UPDATE results SET status='done',source='solved' WHERE sim_job_id=${id}::uuid`);
+      await releaseUnacceptedPromiseResults(tx, settings!);
+      expect(await tx.execute(sql`SELECT status,source,current_result_attempt_id FROM results WHERE sim_job_id=${id}::uuid ORDER BY id`))
+        .toEqual([...ids].sort((a, b) => a.result.localeCompare(b.result)).map(row => ({
+          status: "stale", source: "queued", current_result_attempt_id: row.attempt,
+        })));
+      expect((await snapshot(tx))[0]!.attempts).toEqual(provisionalBefore[0]!.attempts);
+      expect((await snapshot(tx))[0]!.classifications).toEqual(provisionalBefore[0]!.classifications);
+    });
+    await isolated(async (tx) => {
+      expect((await run(tx, false, undefined, { assignment: { ...hub, executionStopped: false } })).outcome)
+        .toBe("no-terminal-proof");
+      expect(await promise(tx)).toEqual(prior);
+      expect(await snapshot(tx)).toEqual(provisionalBefore);
+    });
+    await isolated(async (tx) => {
+      expect((await run(tx, false, async () => {
+        await tx.execute(sql`UPDATE result_classifications SET state='accepted' WHERE ${classification}`);
+      })).outcome).toBe("changed");
+      expect(await promise(tx)).toEqual(prior);
+    });
+    expect(await run(c)).toMatchObject({ outcome: "reconciled", completedResultReceipts: count });
+    expect(await snapshot(c)).toEqual(provisionalBefore);
+    expect((await promise(c))!.value).toMatchObject({ status: "cancelled" });
+    expect(await c.execute(sql`SELECT status FROM sync_sweep_promise_points WHERE promise_id=${promiseId}::uuid`))
+      .toEqual(Array.from({ length: count }, () => ({ status: "cancelled" })));
+  });
   const before = await snapshot();
   expect(await run(db, true)).toMatchObject({
     outcome: "eligible",
@@ -439,5 +560,5 @@ export async function verifyCompletedResultMirror(
     completedResultReceiptSetSignature: expect.stringMatching(/^[a-f0-9]{64}$/),
   });
   expect(await snapshot()).toEqual(before);
-  expect(before[0]!.classifications).toBe(0);
+  expect(before[0]!.classifications).toBeNull();
 }
