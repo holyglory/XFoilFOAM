@@ -16,6 +16,7 @@ import { releaseResultClaimsForJob } from "@aerodb/db/result-claim-lifecycle";
 import { indexProgressiveRemoteReport } from "@aerodb/db/progressive-remote-inventory";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { settleProgressiveRemoteJob } from "./progressive-remote-settlement";
+import { requestRetainedProgressiveClassification } from "./progressive-retained-classification";
 import { issueProgressiveRemoteDiagnosticReceipts } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeReconcileConcurrency, runWithConcurrency } from "./reconcile";
 import {
@@ -219,12 +220,15 @@ export async function applyProgressiveRemoteProgress(
   db: DB,
   executionId: string,
 ) {
-  return db.transaction(async (transaction) =>
+  const result = await db.transaction(async (transaction) =>
     applyProgressiveRemoteProgressInTransaction(
       transaction as unknown as DB,
       executionId,
     ),
   );
+  if (result.kind === "applied" && result.stopped)
+    await requestRetainedProgressiveClassification(db, executionId);
+  return result;
 }
 
 async function applyProgressiveRemoteProgressBatch(
@@ -265,10 +269,11 @@ async function applyProgressiveRemoteProgressBatch(
           if (await pinsMatch(connection, executionId, page, owner.envelope)) {
             // Preserve every measured budget observation and its ordered receipt.
             for (const verified of page.reports) {
-              await applyVerifiedProgress(connection, executionId, owner.job, verified, {
+              const result = await applyVerifiedProgress(connection, executionId, owner.job, verified, {
                 progress_applied:false, progress_indexed:true,
               });
               chunkReceipt.applied++;
+              if (result.kind === "applied" && result.stopped) chunkReceipt.stopped++;
             }
           }
         }
@@ -314,6 +319,7 @@ async function applyProgressiveRemoteProgressBatch(
       break;
     }
   }
+  if (batchReceipt.stopped > 0) await requestRetainedProgressiveClassification(db, executionId);
   return batchReceipt;
 }
 

@@ -1,16 +1,18 @@
 import { PgDialect } from "drizzle-orm/pg-core";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import type { DB } from "@aerodb/db";
 
 const hooks = vi.hoisted(() => ({
   verify: vi.fn(),
   settle: vi.fn(),
+  settleCfd: vi.fn(),
 }));
 
 vi.mock("@aerodb/db", async (original) => ({
   ...(await original<typeof import("@aerodb/db")>()),
   verifyProgressiveRemoteExecution: hooks.verify,
+  settleProgressiveCfdExecution: hooks.settleCfd,
 }));
 
 vi.mock("../src/progressive-remote-settlement", async (original) => ({
@@ -26,6 +28,46 @@ import { staleRemoteExecutionSql } from "../src/progressive-remote-reconciliatio
 import { selectPendingProgressiveRemoteReport } from "../src/progressive-remote-settlement";
 
 afterEach(() => vi.resetAllMocks());
+
+it("wakes the exact settled job after commit without running classification under ownership locks", async () => {
+  const native = await vi.importActual<typeof import("../src/progressive-remote-settlement")>("../src/progressive-remote-settlement");
+  const executionId = "11111111-1111-4111-8111-111111111111";
+  const scope = { epochId: "22222222-2222-4222-8222-222222222222" };
+  const envelope = { request: {}, scope };
+  hooks.verify.mockReturnValue(envelope);
+  const counts = { complete: 0, retry: 0, gaps: 1, cancelled: 0, waiting: 0 };
+  hooks.settleCfd.mockResolvedValue(counts);
+  const dialect = new PgDialect();
+  let locked = false;
+  const execute = vi.fn(async (query: SQL) => {
+    expect(locked).toBe(false);
+    // Publication has no outstanding candidate; the already-ingested branch
+    // must still issue a wake for retained precise evidence.
+    return [];
+  });
+  const inTransaction = vi.fn(async (query: SQL) => {
+    const text = dialect.sqlToQuery(query).sql;
+    expect(locked).toBe(true);
+    expect(text).not.toContain("pg_notify");
+    if (text.includes("FROM progressive_remote_dispatches"))
+      return [{ envelope, solver_id: "solver", promise_id: "promise", content_signature: "signature" }];
+    if (text.includes("SELECT campaign.id FROM sim_campaigns")) return [{ id: "campaign" }];
+    if (text.includes("SELECT engine_job_id, request_payload")) return [{ engine_job_id: executionId,
+      request_payload: { engineRequest: {}, progressive: scope }, status: "done", ingestedAt: new Date(), ingestion_owned: false }];
+    if (text.includes("SELECT sim_job_id FROM progressive_cfd_execution_stops")) return [{ sim_job_id: executionId }];
+    return [];
+  });
+  const db = { execute, transaction: async (run: (tx: DB) => Promise<unknown>) => {
+    locked = true;
+    try { return await run({ execute: inTransaction } as unknown as DB); }
+    finally { locked = false; }
+  } } as unknown as DB;
+  expect(await native.settleProgressiveRemoteJob(db, executionId)).toEqual({ kind: "settled", counts });
+  const wakes = execute.mock.calls.map(([query]) => dialect.sqlToQuery(query)).filter(query => query.sql.includes("pg_notify"));
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].params).toEqual(["progressive_retained_classification", executionId]);
+  expect(inTransaction.mock.calls.map(([query]) => dialect.sqlToQuery(query).sql).some(text => text.includes("result_classifications"))).toBe(false);
+});
 
 it("checks HZ worker reports when detecting a lost remote execution", () => {
   const query = new PgDialect().sqlToQuery(

@@ -4,6 +4,7 @@ import {
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
+import { requestRetainedProgressiveClassification } from "./progressive-retained-classification";
 import {
   preparePublicationHistories,
   publicationHistoryJoin,
@@ -746,7 +747,12 @@ export async function settleProgressiveRemoteJob(db: DB, executionId: string) {
     return withUnlockedPromotionHistory(db,prepared=>settleWithCurrentOwnership(db,executionId,prepared));
   };
   const reader=progressiveRetentionReader();
-  return reader ? withPreparedProgressiveRemoteRetention(db,executionId,reader,run) : run();
+  const result = await (reader ? withPreparedProgressiveRemoteRetention(db,executionId,reader,run) : run());
+  // Settlement can release a valid attempt into a pointer-less gap before a
+  // late classification. Wake the job verifier only after all ownership locks
+  // and archive preparation contexts have been released; never await it here.
+  if (result.kind === "settled") await requestRetainedProgressiveClassification(db, executionId);
+  return result;
 }
 
 async function publishForSettlement(db: DB, executionId: string) {

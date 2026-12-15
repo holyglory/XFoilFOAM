@@ -1,4 +1,10 @@
-import { expect, it, vi } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { analysisContentHash, createClient, progressiveReportedPointSources, sealProgressiveRemoteExecution, validateProgressiveRemoteReport } from "@aerodb/db";
+import { OPENCFD_2606_ENGINE } from "@aerodb/engine-client";
+import { createMinimalSolverFixture } from "../../../packages/db/test/solver-fixture";
+import { sql } from "drizzle-orm";
+import { classifyRetainedProgressiveEvidence } from "../src/progressive-service";
 import type { DB } from "@aerodb/db";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -186,4 +192,122 @@ it("returns an empty scope without opening a selection transaction", async () =>
   });
   expect(transaction).not.toHaveBeenCalled();
   expect(execute).not.toHaveBeenCalled();
+});
+
+const classificationClient = createClient({ max: 1 });
+afterAll(() => classificationClient.sql.end());
+
+it("classifies a healthy settled precise job through the native verifier after a broken candidate, retaining both raw attempts", async () => {
+  const rollback = new Error("rollback retained classification fixture");
+  await classificationClient.db.transaction(async transaction => {
+    const db = transaction as unknown as DB;
+    const namespace = randomUUID();
+    const setup = await createMinimalSolverFixture(db, `classification-${namespace}`);
+    const [context] = await db.execute(sql`SELECT epoch.id AS epoch_id,airfoil.id AS airfoil_id,airfoil.slug
+      FROM calculation_epochs epoch CROSS JOIN airfoils airfoil WHERE epoch.current LIMIT 1`);
+    if (!context) throw new Error("Retained classification requires seeded geometry and the current epoch");
+    const campaignId = randomUUID(), planId = randomUUID(), generationId = randomUUID(), workId = randomUUID();
+    const targetId = analysisContentHash({ namespace }), recipeId = analysisContentHash({ revision: setup.revisionId });
+    await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,status)
+      VALUES(${campaignId}::uuid,${namespace},'Retained classification regression',${namespace},'active')`);
+    await db.execute(sql`INSERT INTO sim_campaign_plan_revisions(id,campaign_id,revision_number,kind,plan,summary)
+      VALUES(${planId}::uuid,${campaignId}::uuid,1,'initial','{}','{}')`);
+    await db.execute(sql`UPDATE sim_campaigns SET current_plan_revision_id=${planId}::uuid WHERE id=${campaignId}::uuid`);
+    await db.execute(sql`INSERT INTO polar_analysis_targets(id,airfoil_id,physical) VALUES(${targetId},${context.airfoil_id}::uuid,'{}')`);
+    await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,stage)
+      VALUES(${generationId}::uuid,${context.epoch_id}::uuid,${campaignId}::uuid,${planId}::uuid,${namespace},${targetId},3)`);
+    await db.execute(sql`INSERT INTO progressive_generation_targets(generation_id,target_id,revision_id,angles,recipes)
+      VALUES(${generationId}::uuid,${targetId},${setup.revisionId}::uuid,ARRAY[0,5]::float8[],'{}')`);
+    await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+      VALUES(${workId}::uuid,${generationId}::uuid,${targetId},3,'gap')`);
+    await db.execute(sql`INSERT INTO progressive_cfd_execution_recipes(id,source_revision_id,execution_revision_id,recipe)
+      VALUES(${recipeId},${setup.revisionId}::uuid,${setup.revisionId}::uuid,'{}')`);
+    const jobs: Array<{ id: string; rawId: string; resultId: string }> = [];
+    for (const [ordinal, alpha] of [0,5].entries()) {
+      const id = randomUUID(), rawId = randomUUID(), resultId = randomUUID(), solverId = randomUUID(), promiseId = randomUUID();
+      const unitId = randomUUID(), token = randomUUID();
+      jobs.push({ id, rawId, resultId });
+      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId,
+        scope: { executionContract: "progressive-cfd-v1", executionId: id, epochId: String(context.epoch_id), generationId,
+          targetId, stage: 3, recipeId, tokens: [token], units: [{ unitId, token, alpha, activeBudgetSeconds: 900 }] },
+        request: { execution_id: id, airfoil: { name: String(context.slug) }, chord_lengths: [0.987654], speeds: [19.876543],
+          aoa: { angles: [alpha] }, expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "classification-regression",
+          solver: { warm_start: true }, resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+      const runtime = { ...OPENCFD_2606_ENGINE, build_id: "classification-regression", application_source_sha256: analysisContentHash({ namespace }) };
+      const payload = { aoa_deg: alpha, case_slug: `a${alpha}`, fidelity: "rans", rans_hold_certificate: null, cl: 0.6, cd: 0.02, cm: -0.03,
+        engine: runtime, execution_pool: "classification-regression",
+        converged: true, unsteady: false, first_order_fallback: false, solver_active_seconds: 48, mesh_recovery_version: 3,
+        steady_history: { iterations: [200,400,600,800,1000,1200,1400,1600,1800,2000], cl: Array(10).fill(0.6),
+          cd: Array(10).fill(0.02), cm: Array(10).fill(-0.03), window: { start_iter: 1000, end_iter: 2000 }, mean_stable: true } };
+      const proof = { version: 1, job_id: id, execution_stopped: true, producer_stopped: true, namespace_verified: true,
+        remaining: [], observed_at: "2026-12-15T00:00:00Z", error: null, fence: "terminal_result",
+        ownership_basis: "recorded_execution_namespace" };
+      const report = validateProgressiveRemoteReport({ version: 1, solverId, promiseId, executionId: id,
+        assignmentSignature: envelope.contentSignature, sequence: 1, status: { job_id: id, state: "completed", total_cases: 1, completed_cases: 1 },
+        result: { job_id: id, state: "completed", engine: runtime, execution_pool: "classification-regression",
+          polars: [{ chord: 0.987654, speed: 19.876543, reynolds: 1234567, points: [payload] }] }, stopProof: proof }, envelope);
+      const pointSignature = progressiveReportedPointSources(report.report.result!)[0].contentSignature;
+      await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name)
+        VALUES(${solverId}::uuid,${id},'Retained classification fixture')`);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,status,"expiresAt")
+        VALUES(${promiseId}::uuid,${solverId}::uuid,${context.airfoil_id}::uuid,${setup.revisionId}::uuid,1,'cancelled',clock_timestamp())`);
+      await db.execute(sql`INSERT INTO sim_jobs(id,airfoil_id,bc_ids,simulation_preset_revision_id,campaign_id,engine_job_id,status,engine_state,total_cases,completed_cases,
+        request_payload,"ingestedAt") VALUES(${id}::uuid,${context.airfoil_id}::uuid,${JSON.stringify([setup.bcId])}::jsonb,${setup.revisionId}::uuid,
+        ${campaignId}::uuid,${id},'done','completed',1,1,${JSON.stringify({ progressive: envelope.scope, engineRequest: envelope.request })}::jsonb,clock_timestamp())`);
+      await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+        VALUES(${id}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,state,attempts)
+        VALUES(${unitId}::uuid,${workId}::uuid,${alpha},${ordinal},'initial','{}','classification regression','fixture',900,'gap',1)`);
+      await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,sim_job_id,execution_recipe_id,outcome,finished_at)
+        VALUES(${token}::uuid,${unitId}::uuid,'settled-fixture',clock_timestamp(),${id}::uuid,${recipeId},'failed',clock_timestamp())`);
+      await db.execute(sql`INSERT INTO results(id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source)
+        VALUES(${resultId}::uuid,${context.airfoil_id}::uuid,${setup.bcId}::uuid,${setup.revisionId}::uuid,${alpha},'pending','queued')`);
+      await db.execute(sql`INSERT INTO result_attempts(id,result_id,sim_job_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source,regime,
+        valid_for_polar,converged,unsteady,stalled,first_order_fallback,cl,cd,cm,engine_job_id,engine_case_slug,evidence_payload)
+        VALUES(${rawId}::uuid,${resultId}::uuid,${id}::uuid,${context.airfoil_id}::uuid,${setup.bcId}::uuid,${setup.revisionId}::uuid,${alpha},
+        'done','solved','rans',true,true,false,false,false,0.6,0.02,-0.03,${id},${`a${alpha}`},${JSON.stringify(payload)}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
+        VALUES(${token}::uuid,${rawId}::uuid,${analysisContentHash(payload)},48)`);
+      await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+        VALUES(${id}::uuid,${id},${context.epoch_id}::uuid,${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},${proof.observed_at}::timestamptz)`);
+      await db.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+        VALUES(${id}::uuid,1,${report.contentSignature},${JSON.stringify(report.report)}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_remote_evidence_receipts(sim_job_id,sequence,point_content_signature,result_attempt_id,
+        remote_result_id,remote_result_attempt_id,received_at) VALUES(${id}::uuid,1,${pointSignature},${rawId}::uuid,
+        ${randomUUID()}::uuid,${randomUUID()}::uuid,${new Date(ordinal * 1000).toISOString()}::timestamptz)`);
+    }
+    // Scope the background scan to these rollback-only jobs; all production
+    // selector predicates and the native verifier still run against real tables.
+    // View definitions cannot contain query parameters. Both literals below
+    // are UUIDs generated by this fixture, never external input.
+    await db.execute(sql.raw(`CREATE TEMP VIEW progressive_remote_evidence_receipts AS
+      SELECT * FROM public.progressive_remote_evidence_receipts
+      WHERE sim_job_id IN ('${jobs[0].id}'::uuid,'${jobs[1].id}'::uuid)`));
+    const before = await db.execute(sql`SELECT id,evidence_payload FROM result_attempts WHERE id IN (${jobs[0].rawId}::uuid,${jobs[1].rawId}::uuid) ORDER BY id`);
+    let calls = 0;
+    const sourceFailure = new Error("private-source-token-must-not-be-logged");
+    const broken = new Proxy(db, { get(target, property) {
+      if (property === "transaction") return async (...args: Parameters<DB["transaction"]>) => {
+        if (++calls === 1) throw sourceFailure;
+        return target.transaction(...args);
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await classifyRetainedProgressiveEvidence(broken, { cursor: {}, limit: 2 })).toBe(1);
+      const verdicts = await db.execute(sql`SELECT result_attempt_id,state,reasons FROM result_classifications
+        WHERE result_attempt_id IN (${jobs[0].rawId}::uuid,${jobs[1].rawId}::uuid)`);
+      expect(verdicts).toEqual([{ result_attempt_id: jobs[1].rawId, state: "needs_urans", reasons: ["missing-rans-hold-certificate"] }]);
+      expect(diagnostic).toHaveBeenCalledWith(JSON.stringify({ component: "progressive-terminal-evidence-classification",
+        jobId: jobs[0].id, reason: "job-classification-failed" }));
+      expect(JSON.stringify(diagnostic.mock.calls)).not.toContain(sourceFailure.message);
+      await expect(classifyRetainedProgressiveEvidence(broken, { jobIds: [jobs[0].id] })).resolves.toBe(1);
+      expect(await db.execute(sql`SELECT id,evidence_payload FROM result_attempts WHERE id IN (${jobs[0].rawId}::uuid,${jobs[1].rawId}::uuid) ORDER BY id`)).toEqual(before);
+      expect((await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id IN (${jobs[0].resultId}::uuid,${jobs[1].resultId}::uuid)`))
+        .every(row => row.current_result_attempt_id === null)).toBe(true);
+    } finally { diagnostic.mockRestore(); }
+    throw rollback;
+  }).catch(error => { if (error !== rollback) throw error; });
 });
