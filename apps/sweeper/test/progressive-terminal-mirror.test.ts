@@ -1184,6 +1184,93 @@ describe("historical receipted cancellation accounting correction",() => {
     },{ billed,measured,pending });
   });
 
+  it.each((["heartbeat","operational telemetry"] as const).flatMap(kind =>
+    (["after preview","before locked recheck"] as const).map(timing => ({ kind,timing }))))(
+    "allows $kind to advance $timing without changing the approved charge",async ({ kind,timing }) => {
+      await withHistoricalCancelledRuntime(async ({ db,chosen,envelope }) => {
+        const before = await cancelledHistory(db,chosen.executionId);
+        const preview = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+        let registration: unknown;
+        const advance = async () => {
+          const updates = [sql`last_heartbeat_at=coalesce(last_heartbeat_at,clock_timestamp())+interval '30 seconds'`,
+            sql`"updatedAt"="updatedAt"+interval '30 seconds'`];
+          if (kind === "operational telemetry") updates.push(
+            sql`active_promise_count=active_promise_count+1`,sql`active_aoa_count=active_aoa_count+3`,
+            sql`solved_count=solved_count+2`,sql`pushed_count=pushed_count+2`,sql`recent_error='unrelated delivery retry'`,
+            sql`metadata=metadata||jsonb_build_object('health',jsonb_build_object('schemaVersion',1,
+              'sampledAt',clock_timestamp(),'execution',jsonb_build_object('activeJobs',1,'reservedCpuSlots',2)),
+              'progressiveExecutionObservedAt',clock_timestamp())`);
+          const [row] = await db.execute(sql`UPDATE registered_remote_solvers s SET ${sql.join(updates,sql`,`)}
+            WHERE id=${envelope.solverId}::uuid RETURNING to_jsonb(s) AS value`);
+          registration = row.value;
+        };
+        if (timing === "after preview") {
+          await advance();
+          expect(await recoverProgressiveCancelledRuntimeCharge(db,chosen)).toEqual(preview);
+        }
+        let transactions = 0;
+        const connection = { execute:db.execute.bind(db),transaction:async (run: (tx: DB) => Promise<unknown>) => {
+          if (++transactions === 2 && timing === "before locked recheck") await advance();
+          return db.transaction(tx => run(tx as unknown as DB));
+        } } as unknown as DB;
+        const result = await recoverProgressiveCancelledRuntimeCharge(connection,chosen,{ apply:true,manifest:preview.manifest });
+        expect(result).toMatchObject({ outcome:"recorded",manifest:preview.manifest });
+        expect(transactions).toBe(2);
+        const expected = structuredClone(before);
+        expected.attempts.find((a: any) => a.token === chosen.attemptToken).active_seconds = preview.manifest.counters.attemptAfter;
+        expected.units.find((u: any) => u.id === chosen.unitId).active_seconds = preview.manifest.counters.unitAfter;
+        expect(await cancelledHistory(db,chosen.executionId)).toEqual(expected);
+        expect((await db.execute(sql`SELECT to_jsonb(s) AS value FROM registered_remote_solvers s
+          WHERE id=${envelope.solverId}::uuid`))[0].value).toEqual(registration);
+        expect(await db.execute(sql`SELECT preview_signature,proof FROM progressive_cancelled_runtime_charges
+          WHERE attempt_token=${chosen.attemptToken}::uuid`)).toEqual([
+          { preview_signature:preview.manifest.signature,proof:preview.manifest },
+        ]);
+      },{ billed:12.15 });
+    },
+  );
+
+  it.each(([
+    ["instance identity",sql`instance_id=instance_id||':changed'`],
+    ["instance name",sql`instance_name=instance_name||' changed'`],
+    ["public endpoint",sql`public_endpoint='https://changed-public.invalid'`],
+    ["local endpoint",sql`local_endpoint='https://changed-local.invalid'`],
+    ["CPU capacity",sql`cpu_capacity=cpu_capacity+1`],
+    ["CPU budget",sql`cpu_budget=cpu_budget+1`],
+    ["build version",sql`build_version='changed-fixture-build'`],
+    ["credential digest",sql`auth_token_hash=repeat('a',64)`],
+    ["credential version",sql`credential_version=credential_version+1`],
+    ["revocation",sql`revoked_at=clock_timestamp()`],
+    ["status",sql`status='disabled'`],
+    ["lease policy",sql`max_active_polar_promises=max_active_polar_promises+1`],
+    ["registration creation",sql`"createdAt"="createdAt"+interval '1 second'`],
+    ["engine identity",sql`metadata=metadata||'{"engine":{"releaseVersion":"changed"}}'::jsonb`],
+    ["capability version",sql`metadata=metadata||'{"progressiveExecution":{"version":2}}'::jsonb`],
+    ["ownership metadata",sql`metadata=metadata||'{"source":"changed-owner"}'::jsonb`],
+    ["unknown metadata",sql`metadata=metadata||'{"futurePolicy":true}'::jsonb`],
+  ] satisfies [string,SQL][]).flatMap(([pin,update]) =>
+    (["after preview","before locked recheck"] as const).map(timing => ({ pin,update,timing }))))(
+    "refuses registration $pin drift $timing without altering historical accounting",async ({ update,timing }) => {
+      await withHistoricalCancelledRuntime(async ({ db,chosen,envelope }) => {
+        const before = await cancelledHistory(db,chosen.executionId);
+        const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+        const change = () => db.execute(sql`UPDATE registered_remote_solvers SET ${update} WHERE id=${envelope.solverId}::uuid`);
+        if (timing === "after preview") await change();
+        let transactions = 0;
+        const connection = { execute:db.execute.bind(db),transaction:async (run: (tx: DB) => Promise<unknown>) => {
+          if (++transactions === 2 && timing === "before locked recheck") await change();
+          return db.transaction(tx => run(tx as unknown as DB));
+        } } as unknown as DB;
+        await expect(recoverProgressiveCancelledRuntimeCharge(connection,chosen,{ apply:true,manifest }))
+          .rejects.toThrow(/preview pins changed|database or archive pins changed|registered solver/);
+        if (timing === "before locked recheck") expect(transactions).toBe(2);
+        expect(await cancelledHistory(db,chosen.executionId)).toEqual(before);
+        expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges
+          WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(0);
+      },{ billed:12.15 });
+    },
+  );
+
   it("conserves a prior attempt's cumulative charge while correcting the original cancellation",async () => {
     await withHistoricalCancelledRuntime(async ({ db,chosen,envelope }) => {
       const older = randomUUID(),olderJob = randomUUID();

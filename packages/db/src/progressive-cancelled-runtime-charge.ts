@@ -130,7 +130,16 @@ async function state(db: DB, chosen: CancelledRuntimeChargeSelection, lock: bool
   requireCharge(job.status === "cancelled" && job.engine_state === "cancelled" &&
     stop.proof.ownership_basis === "recorded_execution_namespace" && stop.proof.fence === "cancel_marker",
   "original execution lacks a recorded physical cancellation fence");
-  const [dispatch] = await db.execute<Row>(sql`SELECT d.*,to_jsonb(p) AS promise,to_jsonb(s) AS solver
+  // Pin registration identity, credentials and policy, not another job's
+  // heartbeat/progress counters. Keep unknown metadata and capability values;
+  // only the known health sample and capability-observation time are telemetry.
+  const [dispatch] = await db.execute<Row>(sql`SELECT d.*,to_jsonb(p) AS promise,jsonb_build_object(
+      'id',s.id,'instance_id',s.instance_id,'instance_name',s.instance_name,
+      'public_endpoint',s.public_endpoint,'local_endpoint',s.local_endpoint,
+      'cpu_capacity',s.cpu_capacity,'cpu_budget',s.cpu_budget,'build_version',s.build_version,
+      'auth_token_hash',s.auth_token_hash,'credential_version',s.credential_version,'revoked_at',s.revoked_at,
+      'status',s.status,'max_active_polar_promises',s.max_active_polar_promises,'createdAt',s."createdAt",
+      'metadata',s.metadata-ARRAY['health','progressiveExecutionObservedAt']::text[]) AS solver
     FROM progressive_remote_dispatches d JOIN sync_sweep_promises p ON p.id=d.promise_id
     JOIN registered_remote_solvers s ON s.id=d.solver_id WHERE d.sim_job_id=${chosen.executionId}::uuid
     ${lock ? sql`FOR UPDATE OF d,p FOR SHARE OF s` : sql``}`);
