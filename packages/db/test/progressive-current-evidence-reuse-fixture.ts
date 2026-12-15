@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import type { DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
 import { reconcileCurrentPreciseEvidenceReuse, type CurrentPreciseReuseCursor } from "../src/progressive-current-evidence-reuse";
 import { reconcileAcceptedProgressiveCfdEvidence } from "../src/progressive-cfd-reuse";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
-import { withPreparedProgressiveRemoteRetention, readProgressiveRemoteRetention } from "../src/progressive-remote-retention";
+import { withPreparedProgressiveRemoteRetention, readProgressiveRemoteRetention, progressiveRetentionReader } from "../src/progressive-remote-retention";
+import * as reportProtocol from "../src/progressive-remote-report";
 import { claimProgressiveCfdUnit } from "../src/progressive-cfd";
 import { acknowledgeProgressiveCfdExecutionStop } from "../src/progressive-cfd-settlement";
 import { sealProgressiveRemoteExecution, type ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
@@ -53,6 +54,21 @@ function observeLockOrder(db: DB, order: string[]): DB {
       target.transaction((transaction) => run(observeLockOrder(transaction as unknown as DB, order)), config);
     const value = Reflect.get(target, property, target);
     return typeof value === "function" ? value.bind(target) : value;
+  } });
+}
+
+// Exercise the real outer-operation preparation on this rollback fixture's
+// connection. Every statement and nested transaction still reaches PostgreSQL;
+// the facade itself is not a PgTransaction already owned by a product caller.
+function outerOperation(db: DB, beforeTransaction?: () => Promise<void>): DB {
+  return new Proxy({} as DB, { get(_target, property) {
+    if (property === "constructor") return Object;
+    if (property === "transaction") return async (run: (transaction: DB) => Promise<unknown>) => {
+      await beforeTransaction?.();
+      return db.transaction(transaction => run(transaction as unknown as DB));
+    };
+    const value = Reflect.get(db, property, db);
+    return typeof value === "function" ? value.bind(db) : value;
   } });
 }
 
@@ -181,6 +197,64 @@ export async function verifyCurrentPreciseEvidenceReuse(
         expect(await target.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${unitId}::uuid`), label)
           .not.toEqual([{ state: "complete" }]);
       });
+
+      if (successors.length) for (const variant of ["retained", "absent archive", "changed bytes", "changed after preparation"] as const)
+        await rollback(connection, `Archived never-started successors: ${variant}`, async target => {
+          await shadow(target, "progressive_remote_reports");
+          const jobs = [envelope.scope.executionId, ...successors.map(successor => successor.jobId)];
+          const reports = await target.execute(sql`SELECT sim_job_id,sequence FROM progressive_remote_reports
+            WHERE sim_job_id IN (${sql.join(jobs.map(id => sql`${id}::uuid`), sql`,`)}) ORDER BY sim_job_id,sequence`);
+          const texts = new Map<string, string>();
+          for (const row of reports) {
+            const archived = await archiveReportFixture(target, "remote", String(row.sim_job_id), Number(row.sequence));
+            texts.set(`${row.sim_job_id}:${row.sequence}`, archived.text);
+          }
+          const order: string[] = [];
+          const read = vi.fn(async (identity: { executionId: string; sequence: number }) => {
+            expect(order, "no object read may start while this reuse pass holds a campaign lock").not.toContain("campaign");
+            await new Promise<void>(resolve => setImmediate(resolve));
+            if (identity.executionId === successors[0].jobId && variant === "absent archive")
+              throw new Error("Archived cancellation report is absent");
+            const text = texts.get(`${identity.executionId}:${identity.sequence}`);
+            if (!text) throw new Error("Unexpected archived report identity");
+            return identity.executionId === successors[0].jobId && variant === "changed bytes" ? text + " " : text;
+          });
+          const validateOriginal = reportProtocol.validateProgressiveRemoteReport;
+          const validate = vi.spyOn(reportProtocol, "validateProgressiveRemoteReport").mockImplementation((...args) => {
+            expect(order, "full archived report validation must precede the campaign lock").not.toContain("campaign");
+            return validateOriginal(...args);
+          });
+          const sourcesOriginal = reportProtocol.progressiveReportedPointSources;
+          const sources = vi.spyOn(reportProtocol, "progressiveReportedPointSources").mockImplementation((...args) => {
+            expect(order, "report-wide point signatures must precede the campaign lock").not.toContain("campaign");
+            return sourcesOriginal(...args);
+          });
+          installProgressiveReportArchiveReader({ read });
+          try {
+            expect(progressiveRetentionReader()).toBeTruthy();
+            const initial = await preserve(target);
+            const operation = outerOperation(observeLockOrder(target, order), variant === "changed after preparation" ? async () => {
+              await target.execute(sql`UPDATE progressive_remote_reports SET content_signature=${"f".repeat(64)}
+                WHERE sim_job_id=${successors[0].jobId}::uuid`);
+            } : undefined);
+            const outcome = await reconcileCurrentPreciseEvidenceReuse(operation, input);
+            expect(read.mock.calls.map(([identity]) => identity.executionId)).toContain(successors[0].jobId);
+            expect(read.mock.calls.map(([identity]) => identity.executionId)).toContain(successors[1].jobId);
+            expect(order).toContain("campaign");
+            expect(validate).toHaveBeenCalled();
+            if (variant === "retained") expect(outcome).toEqual({ reusedUnitIds: [unitId], replayedUnitIds: [], refused: [] });
+            else {
+              expect(outcome.reusedUnitIds).toEqual([]);
+              expect(outcome.replayedUnitIds).toEqual([]);
+              expect(outcome.refused).toHaveLength(1);
+            }
+            expect(await preserve(target)).toEqual(initial);
+          } finally {
+            sources.mockRestore();
+            validate.mockRestore();
+            installProgressiveReportArchiveReader(null);
+          }
+        });
 
       if (scenario === "latest cancelled") for (const cheapRefusal of [false, true])
         await rollback(connection, `Maintenance must pass a refused prefix (${cheapRefusal})`, async (target) => {

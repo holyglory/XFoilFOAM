@@ -1,4 +1,4 @@
-import { resolveStoredProgressiveReport, withPreparedRemoteReportReads, verifiedProgressiveReportMember, recheckRemoteReportMember } from "./progressive-report-reader";
+import { freezeProgressiveReport, resolveStoredProgressiveReport, withPreparedRemoteReportReads, verifiedProgressiveReportMember, recheckRemoteReportMember } from "./progressive-report-reader";
 import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { DB } from "./client";
@@ -25,9 +25,22 @@ export type ProgressiveDiagnosticFailureKind = "material_domain" | "infrastructu
 interface RetentionPreparation {
   executionId: string;
   selectedAttempts?: ReadonlySet<string>;
+  additionalExecutionIds: ReadonlySet<string>;
+  requirePrepared: boolean;
   preparationFailures: Map<string, Error>;
+  reportFailures: Map<string, Error>;
   deliveries: Map<string, ProgressiveRemoteEvidenceDelivery>;
-  reports: Map<string, { report: ProgressiveRemoteReport; current: (connection: DB) => Promise<boolean> }>;
+  reports: Map<string, {
+    report: ProgressiveRemoteReport;
+    assignment: string;
+    validated: ReturnType<typeof validateProgressiveRemoteReport>;
+    inventory: ReturnType<typeof progressiveRemoteReportInventory>;
+    sources: ReturnType<typeof progressiveReportedPointSources>;
+    finalPointSignatures: ReadonlySet<string>;
+    noPhysicalEvidenceSignatures: ReadonlySet<string>;
+    diagnostics: ReadonlySet<string>;
+    current: (connection: DB) => Promise<boolean>;
+  }>;
 }
 const retentionContext = new AsyncLocalStorage<RetentionPreparation>();
 let retentionReader: AttemptEvidenceArchiveReader | undefined;
@@ -40,6 +53,34 @@ export function progressiveRetentionReader() {
   return retentionReader;
 }
 
+function reportKey(executionId: string, sequence: number) {
+  return `${executionId}:${sequence}`;
+}
+
+function preparedReportEntry(report: ProgressiveRemoteReport) {
+  if (!report || typeof report !== "object") return undefined;
+  const entry = retentionContext.getStore()?.reports.get(reportKey(report.executionId, report.sequence));
+  return entry && (entry.report === report || entry.validated.report === report) ? entry : undefined;
+}
+
+/** Only an exact, deeply frozen prepared body can skip repeated full-body
+ * hashing. The caller first resolves its fresh stored row/member; the current
+ * signed execution envelope is still verified on every use. */
+export function validatePreparedProgressiveRemoteReport(
+  report: ProgressiveRemoteReport,
+  assignment: ProgressiveRemoteExecutionEnvelope,
+) {
+  const entry = preparedReportEntry(report);
+  if (!entry) return validateProgressiveRemoteReport(report, assignment);
+  const envelope = verifyProgressiveRemoteExecution(assignment, {
+    executionId: report.executionId, solverId: report.solverId, promiseId: report.promiseId,
+    contentSignature: report.assignmentSignature,
+  });
+  if (canonicalAnalysisJson(envelope) !== entry.assignment)
+    throw new ProgressiveRemoteEvidenceConflict("Prepared report current execution envelope changed; prepare again");
+  return entry.validated;
+}
+
 /** Do external reads at the outer operation, before taking any scientific
  * locks. The normal retention pass repeats source, receipt and custody checks. */
 export async function withPreparedProgressiveRemoteRetention<T>(
@@ -48,12 +89,17 @@ export async function withPreparedProgressiveRemoteRetention<T>(
   reader: AttemptEvidenceArchiveReader,
   action: () => Promise<T>,
   selectedAttempts?: readonly string[],
+  additionalExecutionIds?: readonly string[],
 ): Promise<T> {
   if (selectedAttempts && (selectedAttempts.length === 0 || selectedAttempts.length > 512))
     throw new Error("Selected retention preparation requires a bounded point scope");
+  if (additionalExecutionIds && (!selectedAttempts || additionalExecutionIds.length > 4096))
+    throw new Error("Additional retention reports require a bounded selected point scope");
   const current = retentionContext.getStore();
   const available = current?.selectedAttempts;
-  if (current?.executionId === executionId && (!available || selectedAttempts?.every(id => available.has(id)))) return action();
+  if (current?.executionId === executionId && (!available || selectedAttempts?.every(id => available.has(id))) &&
+      (additionalExecutionIds === undefined || (current.requirePrepared &&
+        additionalExecutionIds.every(id => current.additionalExecutionIds.has(id))))) return action();
   const attemptPointer=await hasAttemptEvidenceStoragePointer(db);
   const [schema]=await db.execute(sql`SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('progressive_remote_reports')
     AND attname='archived_at' AND NOT attisdropped) AS reports`);
@@ -69,7 +115,7 @@ export async function withPreparedProgressiveRemoteRetention<T>(
       ${selectedAttempts ? sql`AND NOT e.storage_only AND e.result_attempt_id IN
         (${sql.join(selectedAttempts.map(id => sql`${id}::uuid`), sql`,`)})` : sql``}
     ORDER BY e.result_attempt_id LIMIT 2049`);
-  if(!rows.length){
+  if(!rows.length && additionalExecutionIds === undefined){
     if(!schema?.reports)return action();
     const [cold]=await db.execute(sql`SELECT 1 FROM progressive_remote_reports WHERE sim_job_id=${executionId}::uuid AND archive_bundle_id IS NOT NULL LIMIT 1`);
     if(!cold)return action();
@@ -81,9 +127,39 @@ export async function withPreparedProgressiveRemoteRetention<T>(
   const prepared: RetentionPreparation = {
     executionId,
     selectedAttempts: selectedAttempts && new Set(selectedAttempts),
+    additionalExecutionIds: new Set(additionalExecutionIds),
+    requirePrepared: additionalExecutionIds !== undefined,
     preparationFailures: new Map(),
+    reportFailures: new Map(),
     deliveries: new Map(),
     reports: new Map(),
+  };
+  const remember = (report: ProgressiveRemoteReport, assignment: ProgressiveRemoteExecutionEnvelope,
+    signature: string, current: (connection: DB) => Promise<boolean>) => {
+    const key = reportKey(report.executionId, report.sequence);
+    if (prepared.reports.has(key)) {
+      if (prepared.reports.get(key)!.validated.contentSignature !== signature)
+        throw new ProgressiveRemoteEvidenceConflict("Prepared retention report signature changed");
+      return;
+    }
+    const validated = validateProgressiveRemoteReport(report, assignment);
+    if (validated.contentSignature !== signature)
+      throw new Error("Remote retention has changed prepared report bytes");
+    // Keep the original object's verified archive-member pin available to
+    // consumers which prepare another exact source inside the operation.
+    freezeProgressiveReport(report);
+    freezeProgressiveReport(validated.report);
+    Object.freeze(validated);
+    prepared.reports.set(key, { report, validated,
+      assignment: canonicalAnalysisJson(assignment), current,
+      inventory: progressiveRemoteReportInventory(validated.report),
+      sources: validated.report.result ? progressiveReportedPointSources(validated.report.result) : [],
+      finalPointSignatures: new Set(validated.report.result ? progressiveReportedPointSources({
+        ...validated.report.result, polars: validated.report.result.polars.map(polar => ({ ...polar, attempts: [] })),
+      }).map(source => source.contentSignature) : []),
+      noPhysicalEvidenceSignatures: terminalReportNoPhysicalEvidenceSignatures(validated.report),
+      diagnostics: diagnosticSignatures(validated.report),
+    });
   };
   for (const row of rows) {
     const delivery: ProgressiveRemoteEvidenceDelivery = {
@@ -110,8 +186,8 @@ export async function withPreparedProgressiveRemoteRetention<T>(
         if (receipt?.resultAttemptId !== id) throw new Error("Remote retention attempt changed during preparation");
       }
       prepared.deliveries.set(id, delivery);
-      prepared.reports.set(String(row.content_signature), { report: source.report,
-        current: connection => recheckPreparedEvidenceReport(connection, delivery.progressiveEvidence) });
+      remember(source.report, source.envelope, String(row.content_signature),
+        connection => recheckPreparedEvidenceReport(connection, delivery.progressiveEvidence));
     } catch (error) {
       // A damaged selected member refuses its own unit. Whole-job retention
       // and operational database errors still propagate to the caller.
@@ -130,23 +206,52 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     UNION SELECT sequence FROM progressive_remote_diagnostic_receipts WHERE sim_job_id=${executionId}::uuid
     UNION ${latest}`;
   const others = await db.execute(sql`WITH keys AS (${keys})
-    SELECT r.sequence,r.content_signature,r.report FROM keys JOIN progressive_remote_reports r USING(sequence)
+    SELECT r.sim_job_id,r.sequence,r.content_signature,r.report,dispatch.envelope FROM keys JOIN progressive_remote_reports r USING(sequence)
+    JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=r.sim_job_id
     WHERE r.sim_job_id=${executionId}::uuid AND r.archived_at IS NOT NULL`);
+  if (additionalExecutionIds?.length) others.push(...await db.execute(sql`SELECT latest.*,dispatch.envelope
+    FROM progressive_remote_dispatches dispatch JOIN LATERAL (
+      SELECT sim_job_id,sequence,content_signature,report,archived_at FROM progressive_remote_reports
+      WHERE sim_job_id=dispatch.sim_job_id ORDER BY sequence DESC LIMIT 1
+    ) latest ON latest.archived_at IS NOT NULL
+    WHERE dispatch.sim_job_id IN (${sql.join([...prepared.additionalExecutionIds].map(id => sql`${id}::uuid`), sql`,`)})`));
   for (const row of others) {
+    const owner=String(row.sim_job_id);
     const signature=String(row.content_signature);
-    if (prepared.reports.has(signature)) continue;
-    const report=await resolveStoredProgressiveReport(db, "remote", row, executionId);
-    const pin=verifiedProgressiveReportMember(report);
-    if (!pin) throw new Error("Archived retention member lost its verified storage binding");
-    prepared.reports.set(signature,{report,current:connection=>recheckRemoteReportMember(connection,pin)});
+    if (prepared.reports.has(reportKey(owner, Number(row.sequence)))) continue;
+    try {
+      const report=await resolveStoredProgressiveReport(db, "remote", row, owner);
+      const pin=verifiedProgressiveReportMember(report);
+      if (!pin) throw new Error("Archived retention member lost its verified storage binding");
+      remember(report, row.envelope as ProgressiveRemoteExecutionEnvelope, signature,
+        connection=>recheckRemoteReportMember(connection,pin));
+    } catch (error) {
+      if (owner === executionId || !(error instanceof Error) || error.name !== "Error" || "code" in error ||
+          (error.cause instanceof Error && "code" in error.cause)) throw error;
+      prepared.reportFailures.set(owner, error);
+    }
   }
-  const read = async (connection:DB, sequence:number, signature:string) => {
-    const entry=prepared.reports.get(signature);
-    if (!entry || entry.report.sequence!==sequence || entry.report.executionId!==executionId || !await entry.current(connection))
+  const read = async (connection:DB, sequence:number, signature:string, owner:string) => {
+    const failure=prepared.reportFailures.get(owner);
+    if (failure) throw failure;
+    const key=reportKey(owner,sequence);
+    const entry=prepared.reports.get(key);
+    if (!entry || entry.validated.contentSignature!==signature || !await entry.current(connection) ||
+        prepared.reports.get(key)!==entry)
       throw new ProgressiveRemoteEvidenceConflict("Archived retention report changed; prepare again");
     return entry.report;
   };
-  return retentionContext.run(prepared, () => withPreparedRemoteReportReads({executionId,read},action));
+  return retentionContext.run(prepared, async () => {
+    try {
+      return await withPreparedRemoteReportReads({executionId,read,
+        additionalExecutionIds:prepared.additionalExecutionIds,requirePrepared:prepared.requirePrepared},action);
+    } finally {
+      prepared.reports.clear();
+      prepared.deliveries.clear();
+      prepared.preparationFailures.clear();
+      prepared.reportFailures.clear();
+    }
+  });
 }
 
 function retentionReport(
@@ -175,6 +280,8 @@ export function progressiveReportedDiagnosticFailureKind(
 }
 
 function diagnosticSignatures(report: ProgressiveRemoteReport) {
+  const prepared = preparedReportEntry(report);
+  if (prepared) return new Set(prepared.diagnostics);
   if (!report.result) return new Set<string>();
   return new Set(progressiveReportedPointSources({
     ...report.result,
@@ -208,7 +315,7 @@ export async function readProgressiveRemoteSourceClassifications(
   if (canonicalAnalysisJson(payload.engineRequest) !== canonicalAnalysisJson(envelope.request) ||
     canonicalAnalysisJson(payload.progressive) !== canonicalAnalysisJson(envelope.scope))
     throw new ProgressiveRemoteEvidenceConflict("Remote diagnostic history differs from immutable execution ownership");
-  const latest = validateProgressiveRemoteReport(await retentionReport(db, stored, executionId), envelope);
+  const latest = validatePreparedProgressiveRemoteReport(await retentionReport(db, stored, executionId), envelope);
   if (latest.contentSignature !== stored.content_signature)
     throw new Error("Remote diagnostic history changed its final report bytes");
   if (!isFinalProgressiveRemoteReport(latest.report) || !stored.proof) return [];
@@ -249,8 +356,9 @@ export async function readProgressiveRemoteSourceClassifications(
     failureKinds: Map<string, ProgressiveDiagnosticFailureKind | null>;
   }>();
   for (const entry of reports) {
-    const validated = validateProgressiveRemoteReport(await retentionReport(db, entry, executionId), envelope);
-    const inventory = progressiveRemoteReportInventory(validated.report);
+    const validated = validatePreparedProgressiveRemoteReport(await retentionReport(db, entry, executionId), envelope);
+    const prepared = preparedReportEntry(validated.report);
+    const inventory = prepared?.inventory ?? progressiveRemoteReportInventory(validated.report);
     if (validated.contentSignature !== entry.content_signature ||
       inventory.inventorySignature !== entry.inventory_signature ||
       inventory.sources.length !== Number(entry.source_count) ||
@@ -260,7 +368,7 @@ export async function readProgressiveRemoteSourceClassifications(
       signature: validated.contentSignature,
       inventory,
       diagnostics: diagnosticSignatures(validated.report),
-      failureKinds: new Map(validated.report.result ? progressiveReportedPointSources(validated.report.result)
+      failureKinds: new Map(validated.report.result ? (prepared?.sources ?? progressiveReportedPointSources(validated.report.result))
         .map((source) => [source.contentSignature, progressiveReportedDiagnosticFailureKind(source.point)]) : []),
     });
   }
@@ -319,6 +427,8 @@ export function terminalReportHasNoPhysicalEvidence(
 export function terminalReportNoPhysicalEvidenceSignatures(
   report: ProgressiveRemoteReport,
 ) {
+  const prepared = preparedReportEntry(report);
+  if (prepared) return new Set(prepared.noPhysicalEvidenceSignatures);
   if (report.result?.state === "completed" && isFinalProgressiveRemoteReport(report))
     return diagnosticSignatures(report);
   if (!report.result || !["failed", "cancelled"].includes(report.result.state))
@@ -367,9 +477,13 @@ export async function readSelectedPrecisePointSource(db: DB, executionId: string
   if (checked.kind !== "verified_sources" || !checked.report.result || checked.sources.length !== 1) return null;
   const [source] = checked.sources;
   const result = checked.report.result;
+  const prepared = preparedReportEntry(checked.report);
+  const signature = source.delivery.progressiveEvidence.pointContentSignature;
+  const finalPoint = prepared ? prepared.finalPointSignatures.has(signature)
+    : progressiveReportedPointSources({ ...result, polars: result.polars.map(polar => ({ ...polar, attempts: [] })) })
+      .some(point => point.contentSignature === signature);
   if (source.resultAttemptId !== resultAttemptId || source.storageOnly || !source.archived ||
-      !progressiveReportedPointSources({ ...result, polars: result.polars.map(polar => ({ ...polar, attempts: [] })) })
-        .some(point => point.contentSignature === source.delivery.progressiveEvidence.pointContentSignature)) return null;
+      !finalPoint) return null;
   return { source, report: checked.report };
 }
 
@@ -388,7 +502,7 @@ async function inspectRemoteSources(db: DB, executionId: string, allowMissingSib
     WHERE dispatch.sim_job_id = ${executionId}::uuid`);
   if (!latest)
     return { kind: "waiting" as const, reason: "final_report" as const };
-  const { report, contentSignature } = validateProgressiveRemoteReport(
+  const { report, contentSignature } = validatePreparedProgressiveRemoteReport(
     await retentionReport(db, latest, executionId),
     latest.envelope as ProgressiveRemoteExecutionEnvelope,
   );

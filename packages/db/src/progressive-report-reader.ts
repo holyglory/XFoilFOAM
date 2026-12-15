@@ -626,11 +626,24 @@ async function materializeProgressiveReport(
 
 interface PreparedRemoteReads {
   executionId: string;
-  read: (db: DB, sequence: number, signature: string) => Promise<ProgressiveRemoteReport>;
+  additionalExecutionIds?: ReadonlySet<string>;
+  requirePrepared?: boolean;
+  read: (db: DB, sequence: number, signature: string, executionId: string) => Promise<ProgressiveRemoteReport>;
 }
 const preparedRemoteReads = new AsyncLocalStorage<PreparedRemoteReads>();
 export function withPreparedRemoteReportReads<T>(scope: PreparedRemoteReads, action: () => Promise<T>) {
   return preparedRemoteReads.run(scope, action);
+}
+
+/** A caller-owned transaction cannot prepare cold storage after taking locks.
+ * Preserve any outer preparation, but fail closed for every unprepared member. */
+export function withRequiredPreparedRemoteReportReads<T>(action: () => Promise<T>) {
+  const current = preparedRemoteReads.getStore();
+  if (current?.requirePrepared) return action();
+  return withPreparedRemoteReportReads(current ? { ...current, requirePrepared: true } : {
+    executionId: "", requirePrepared: true,
+    read: async () => { throw new Error("Cold remote report must be prepared before locking; prepare again"); },
+  }, action);
 }
 
 /** Existing bounded selectors may already have reconstructed an inline body.
@@ -655,13 +668,19 @@ export async function resolveStoredProgressiveReport(
   if (value?.executionId !== executionId)
     throw new Error("Stored progressive report has a foreign execution identity");
   const scoped = preparedRemoteReads.getStore();
-  if (sourceKind === "remote" && scoped?.executionId === executionId) {
-    const report = await scoped.read(db,Number(value.sequence),String(stored.content_signature));
-    if (preparedOwner && (report.solverId!==preparedOwner.solverId || report.promiseId!==preparedOwner.promiseId ||
-        report.assignmentSignature!==preparedOwner.assignmentSignature))
+  if (sourceKind === "remote" && scoped &&
+      (scoped.executionId === executionId || scoped.additionalExecutionIds?.has(executionId))) {
+    const report = await scoped.read(db,Number(value.sequence),String(stored.content_signature),executionId);
+    if ((value.solverId !== undefined && value.solverId !== report.solverId) ||
+        (value.promiseId !== undefined && value.promiseId !== report.promiseId) ||
+        (value.assignmentSignature !== undefined && value.assignmentSignature !== report.assignmentSignature) ||
+        (preparedOwner && (report.solverId!==preparedOwner.solverId || report.promiseId!==preparedOwner.promiseId ||
+        report.assignmentSignature!==preparedOwner.assignmentSignature)))
       throw new Error("Archived report header belongs to another dispatch");
     return report;
   }
+  if (sourceKind === "remote" && scoped?.requirePrepared)
+    throw new Error("Cold remote report must be prepared before locking; prepare again");
   return readProgressiveReport(db, {
     sourceKind, executionId, sequence: Number(value.sequence), contentSignature: String(stored.content_signature),
   }, preparedOwner);

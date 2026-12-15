@@ -1,5 +1,5 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
-import { resolveStoredProgressiveReport } from "./progressive-report-reader";
+import { resolveStoredProgressiveReport, withRequiredPreparedRemoteReportReads } from "./progressive-report-reader";
 import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { SimulationSetupSnapshot } from "./simulation-setup";
@@ -11,8 +11,8 @@ import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { progressiveEvidencePreservesGeometry } from "./progressive-evidence-geometry";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
-import { isFinalProgressiveRemoteReport, validateProgressiveRemoteReport } from "./progressive-remote-report";
-import { progressiveRetentionReader, readSelectedPrecisePointSource, withPreparedProgressiveRemoteRetention } from "./progressive-remote-retention";
+import { isFinalProgressiveRemoteReport } from "./progressive-remote-report";
+import { progressiveRetentionReader, readSelectedPrecisePointSource, validatePreparedProgressiveRemoteReport, withPreparedProgressiveRemoteRetention } from "./progressive-remote-retention";
 import { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
 import { assertProgressiveRemoteEvidenceAttempt } from "./progressive-remote-evidence-receipts";
 import { assertProgressiveRemotePhysicalCase, precisePointMatchesSignedSolver } from "./progressive-remote-point-projection";
@@ -209,7 +209,7 @@ async function reuseCurrentUnit(db: DB, candidate: Candidate): Promise<"reused" 
         const [reported] = await connection.execute(sql`SELECT resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,content_signature FROM progressive_remote_reports
           WHERE sim_job_id=${row.job_id}::uuid ORDER BY sequence DESC LIMIT 1`);
         requireProof(reported, "successor cancellation report missing");
-        const validated = await authenticate(async () => validateProgressiveRemoteReport(await resolveStoredProgressiveReport(connection, "remote", reported, String(row.job_id)), envelope));
+        const validated = await authenticate(async () => validatePreparedProgressiveRemoteReport(await resolveStoredProgressiveReport(connection, "remote", reported, String(row.job_id)), envelope));
         requireProof(validated.contentSignature === reported.content_signature && isFinalProgressiveRemoteReport(validated.report) &&
           validated.report.stopProof?.ownership_basis === "never_started_cancellation_fence", "successor cancellation was not authenticated");
       }
@@ -351,7 +351,7 @@ export async function reconcileCurrentPreciseEvidenceReuse(
     ORDER BY unit.id,raw.id LIMIT ${limit}`) as unknown as Candidate[];
   const result: CurrentPreciseEvidenceReuseResult = { reusedUnitIds: [], replayedUnitIds: [], refused: [] };
   const reader = progressiveRetentionReader();
-  const visit = async (group: readonly Candidate[]) => {
+  const visit = (group: readonly Candidate[]) => withRequiredPreparedRemoteReportReads(async () => {
     for (const candidate of group) {
       if (cursor) cursor.after = { unitId: candidate.unit_id, resultAttemptId: candidate.result_attempt_id };
       try {
@@ -362,7 +362,7 @@ export async function reconcileCurrentPreciseEvidenceReuse(
         result.refused.push({ unitId: candidate.unit_id, reason: error.message });
       }
     }
-  };
+  });
   // Preserve cursor order and per-unit transactions. Adjacent candidates from
   // the same job share cold source preparation outside admission/cache locks.
   for (let start = 0; start < candidates.length;) {
@@ -371,8 +371,24 @@ export async function reconcileCurrentPreciseEvidenceReuse(
     while (end < candidates.length && candidates[end].sim_job_id === first.sim_job_id) end++;
     const group = candidates.slice(start, end);
     if (cursor) cursor.after = { unitId: first.unit_id, resultAttemptId: first.result_attempt_id };
-    if (reader && !is(db, PgTransaction))
-      await withPreparedProgressiveRemoteRetention(db, first.sim_job_id, reader, () => visit(group), group.map(c => c.result_attempt_id));
+    if (reader && !is(db, PgTransaction)) {
+      // The locked history check may need signed zero-work cancellations from
+      // later executions. Discover their latest reports before admission and
+      // campaign locks; a new/changed cold member must refuse, never read late.
+      // Bound the union by 64 selected units times 64 history entries; each
+      // unit's authoritative history limit is checked again inside its lock.
+      const later = await db.execute(sql`SELECT DISTINCT successor.sim_job_id
+        FROM progressive_cfd_attempts source JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=source.token
+        JOIN progressive_cfd_attempts successor ON successor.unit_id=source.unit_id
+          AND (successor.started_at,successor.token)>(source.started_at,source.token)
+        WHERE source.sim_job_id=${first.sim_job_id}::uuid
+          AND evidence.result_attempt_id IN (${sql.join(group.map(c => sql`${c.result_attempt_id}::uuid`), sql`,`)})
+          AND successor.outcome='cancelled' AND successor.active_seconds=0 AND successor.sim_job_id IS NOT NULL
+        ORDER BY successor.sim_job_id LIMIT 4097`);
+      if (later.length > 4096) throw new Error("Current precise reuse exceeds its bounded successor report inventory");
+      await withPreparedProgressiveRemoteRetention(db, first.sim_job_id, reader, () => visit(group),
+        group.map(c => c.result_attempt_id), later.map(row => String(row.sim_job_id)));
+    }
     else await visit(group);
     start = end;
   }

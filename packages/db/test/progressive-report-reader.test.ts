@@ -8,12 +8,18 @@ import {
   installProgressiveReportArchiveReader,
   readProgressiveReport,
   resolveStoredProgressiveReport,
+  withRequiredPreparedRemoteReportReads,
+  verifiedProgressiveReportMember,
   withWorkerReportPageReads,
   type ProgressiveReportArchiveIdentity,
   type ProgressiveReportSourceKind,
 } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import * as workerOwnership from "../src/registered-worker-archive-owner";
+import { OPENCFD_2606_ENGINE } from "../../engine-client/src/engine-identity";
+import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execution";
+import * as reportProtocol from "../src/progressive-remote-report";
+import { validatePreparedProgressiveRemoteReport, withPreparedProgressiveRemoteRetention } from "../src/progressive-remote-retention";
 import {
   withWorkerReportDeliveryConnection, withWorkerReportDeliveryReads, workerReportArchiveTimeout,
 } from "../src/progressive-report-reader";
@@ -233,6 +239,163 @@ it("shares only concurrent authenticated reads of the same exact remote member a
       await expect(readProgressiveReport(db, reference, owner)).resolves.toEqual(report);
       expect(read).toHaveBeenCalledTimes(2);
     }
+  });
+});
+
+// Reuse the exact report/custody fixture, with a real signed assignment and a
+// terminal zero-work cancellation. Large status text exercises report hashing
+// without inventing calculated points or solver evidence.
+async function retentionFixture(db: DB, messageBytes = 0) {
+  const { report, reference, table } = await fixture(db, "remote", true);
+  const unit = { unitId: randomUUID(), token: randomUUID(), alpha: 0, activeBudgetSeconds: 900 };
+  const envelope = sealProgressiveRemoteExecution({ solverId: report.solverId, promiseId: report.promiseId,
+    scope: { executionContract: "progressive-cfd-v1", executionId: report.executionId, epochId: randomUUID(),
+      generationId: randomUUID(), targetId: "a".repeat(64), recipeId: "b".repeat(64), stage: 3,
+      tokens: [unit.token], units: [unit] },
+    request: { execution_id: report.executionId, expected_engine: { ...OPENCFD_2606_ENGINE },
+      expected_execution_pool: "retention-test", expected_solver_budget_version: 2, expected_mesh_recovery_version: 1,
+      airfoil: { name: "isolated-cancellation" }, chord_lengths: [1], speeds: [30], aoa: { angles: [0] },
+      solver: { warm_start: true }, resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+  const signed: reportProtocol.ProgressiveRemoteReport = { ...report, version: 1, result: null,
+    assignmentSignature: envelope.contentSignature, status: { ...report.status, state: "cancelled", message: "x".repeat(messageBytes) },
+    stopProof: { version: 1, job_id: report.executionId, execution_stopped: true, producer_stopped: true,
+      namespace_verified: true, remaining: [], observed_at: "2026-12-15T00:00:00Z", error: null,
+      fence: "cancel_marker", ownership_basis: "never_started_cancellation_fence" } };
+  reference.contentSignature = reportProtocol.validateProgressiveRemoteReport(signed, envelope).contentSignature;
+  await db.execute(sql`UPDATE ${table} SET report=${JSON.stringify(signed)}::jsonb,content_signature=${reference.contentSignature}`);
+  await db.execute(sql`CREATE TEMP TABLE progressive_remote_dispatches ON COMMIT DROP AS
+    SELECT * FROM public.progressive_remote_dispatches WHERE false`);
+  await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,solver_id,promise_id,content_signature,envelope,cpu_slots)
+    VALUES(${report.executionId}::uuid,${envelope.solverId}::uuid,${envelope.promiseId}::uuid,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb,1)`);
+  const archived = await archiveReportFixture(db, "remote", report.executionId, report.sequence);
+  return { reference, table, envelope, archived };
+}
+
+const noAttemptArchive = { read: async () => { throw new Error("Cancellation has no raw attempt archive"); } };
+
+it("prevalidates a large slow archive before a campaign lock and memoizes only its immutable operation value", async () => {
+  const observer = createClient({ max: 1 });
+  const campaignId = randomUUID();
+  await client.db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key)
+    VALUES(${campaignId}::uuid,${`retention-${campaignId}`},'isolated retention lock',${campaignId})`);
+  try {
+    await isolated(async db => {
+      const { reference, table, envelope, archived } = await retentionFixture(db, 4 * 1024 ** 2);
+      const opened = deferred(), release = deferred();
+      const read = vi.fn(async () => { opened.resolve(); await release.promise; return archived.text; });
+      installProgressiveReportArchiveReader({ read });
+      const validate = vi.spyOn(reportProtocol, "validateProgressiveRemoteReport");
+      let prepared!: reportProtocol.ProgressiveRemoteReport;
+      let entered = false;
+      const operation = withPreparedProgressiveRemoteRetention(db, reference.executionId, noAttemptArchive, async () => {
+        entered = true;
+        const prevalidated = validate.mock.calls.length;
+        expect(prevalidated).toBe(1);
+        await db.transaction(async transaction => {
+          const connection = transaction as unknown as DB;
+          await connection.execute(sql`SELECT id FROM sim_campaigns WHERE id=${campaignId}::uuid FOR UPDATE`);
+          for (let point = 0; point < 5; point++) {
+            const [stored] = await connection.execute(sql`SELECT report,content_signature FROM ${table}`);
+            const restored = await resolveStoredProgressiveReport(connection, "remote", stored, reference.executionId);
+            const first = validatePreparedProgressiveRemoteReport(restored, envelope);
+            expect(validatePreparedProgressiveRemoteReport(restored, structuredClone(envelope))).toBe(first);
+            expect(verifiedProgressiveReportMember(restored)).toBeDefined();
+            expect(validatePreparedProgressiveRemoteReport(first.report, envelope)).toBe(first);
+            expect(Object.isFrozen(first)).toBe(true);
+            expect(Reflect.set(first.report.status, "message", "changed")).toBe(false);
+            const changed = structuredClone(envelope);
+            changed.request.speeds![0] += 1;
+            expect(() => validatePreparedProgressiveRemoteReport(restored, changed)).toThrow();
+            prepared = restored;
+          }
+        });
+        expect(validate).toHaveBeenCalledTimes(prevalidated);
+      });
+      // Observe rejection immediately too, so a failed preflight cannot leave
+      // the deliberately stalled read unhandled while we check the other lock.
+      const outcome = operation.then(() => ({ ok: true as const }), error => ({ ok: false as const, error }));
+      try {
+        try {
+          await Promise.race([opened.promise, outcome.then(result => {
+            if (!result.ok) throw result.error;
+            throw new Error("Retention ended before opening its archive");
+          })]);
+          expect(entered).toBe(false);
+          await observer.db.transaction(async transaction => {
+            await transaction.execute(sql`SET LOCAL lock_timeout='500ms'`);
+            expect(await transaction.execute(sql`SELECT id FROM sim_campaigns WHERE id=${campaignId}::uuid FOR UPDATE NOWAIT`))
+              .toEqual([{ id: campaignId }]);
+          });
+        } finally { release.resolve(); await outcome; }
+        const settled = await outcome;
+        if (!settled.ok) throw settled.error;
+        expect(read).toHaveBeenCalledOnce();
+        const after = validatePreparedProgressiveRemoteReport(prepared, envelope);
+        expect(after.report).not.toBe(prepared);
+        expect(validate).toHaveBeenCalledTimes(2);
+        await withPreparedProgressiveRemoteRetention(db, reference.executionId, noAttemptArchive, async () => {
+          const [stored] = await db.execute(sql`SELECT report,content_signature FROM ${table}`);
+          const next = await resolveStoredProgressiveReport(db, "remote", stored, reference.executionId);
+          expect(next).not.toBe(prepared);
+          expect(validatePreparedProgressiveRemoteReport(next, envelope).contentSignature).toBe(reference.contentSignature);
+        });
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(validate).toHaveBeenCalledTimes(3);
+      } finally { validate.mockRestore(); }
+    });
+  } finally {
+    await observer.sql.end();
+    await client.db.execute(sql`DELETE FROM sim_campaigns WHERE id=${campaignId}::uuid`);
+  }
+}, 30_000);
+
+it.each(["signature", "archive bytes", "header owner", "absent"] as const)(
+  "refuses changed prepared report %s without another cold read", async change => {
+    await isolated(async db => {
+      const { reference, table, envelope, archived } = await retentionFixture(db);
+      const read = vi.fn(async () => archived.text);
+      installProgressiveReportArchiveReader({ read });
+      await withPreparedProgressiveRemoteRetention(db, reference.executionId, noAttemptArchive, async () => {
+        const [before] = await db.execute(sql`SELECT report,content_signature FROM ${table}`);
+        const restored = await resolveStoredProgressiveReport(db, "remote", before, reference.executionId);
+        expect(validatePreparedProgressiveRemoteReport(restored, envelope).contentSignature).toBe(reference.contentSignature);
+        if (change === "signature") await db.execute(sql`UPDATE ${table} SET content_signature=${"f".repeat(64)}`);
+        if (change === "archive bytes") await db.execute(sql`UPDATE ${table} SET archive_bundle_id=${randomUUID()}::uuid`);
+        if (change === "header owner") await db.execute(sql`UPDATE ${table} SET report=jsonb_set(report,'{promiseId}',${JSON.stringify(randomUUID())}::jsonb)`);
+        if (change === "absent") await db.execute(sql`DELETE FROM ${table}`);
+        const [current] = await db.execute(sql`SELECT report,content_signature FROM ${table}`);
+        await expect(resolveStoredProgressiveReport(db, "remote", current ?? before, reference.executionId)).rejects.toThrow(/changed|another dispatch/);
+      });
+      expect(read).toHaveBeenCalledOnce();
+    });
+  },
+);
+
+it("does not fall back to cold storage for an execution discovered after strict preparation", async () => {
+  await isolated(async db => {
+    const { reference, table, archived } = await retentionFixture(db);
+    const read = vi.fn(async () => archived.text);
+    installProgressiveReportArchiveReader({ read });
+    await withPreparedProgressiveRemoteRetention(db, reference.executionId, noAttemptArchive, async () => {
+      const [stored] = await db.execute(sql`SELECT report,content_signature FROM ${table}`);
+      const executionId = randomUUID();
+      await expect(resolveStoredProgressiveReport(db, "remote", {
+        ...stored, report: { ...(stored.report as object), executionId },
+      }, executionId)).rejects.toThrow("prepared before locking");
+    }, [randomUUID()], []);
+    expect(read).toHaveBeenCalledOnce();
+  });
+});
+
+it("requires outer preparation when a locked caller has no report scope", async () => {
+  await isolated(async db => {
+    const { reference, table, archived } = await retentionFixture(db);
+    const read = vi.fn(async () => archived.text);
+    installProgressiveReportArchiveReader({ read });
+    const [stored] = await db.execute(sql`SELECT report,content_signature FROM ${table}`);
+    await expect(withRequiredPreparedRemoteReportReads(() =>
+      resolveStoredProgressiveReport(db, "remote", stored, reference.executionId))).rejects.toThrow("prepared before locking");
+    expect(read).not.toHaveBeenCalled();
   });
 });
 
