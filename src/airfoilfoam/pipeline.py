@@ -3674,6 +3674,7 @@ def stage_continuation_case(
     aoa_deg: float | None = None,
     expected_engine: EngineIdentity | None = None,
     corrective_tail_periods: int | None = None,
+    staged_archive: Path | None = None,
 ) -> ContinuationSource:
     """Stage a prior trajectory from live state or exact immutable evidence.
 
@@ -3802,6 +3803,7 @@ def stage_continuation_case(
             expected_archive_name=evidence_location.archive_name,
             expected_archive_sha256=evidence_location.archive_sha256,
             expected_archive_size=evidence_location.archive_size,
+            staged_archive=staged_archive,
         )
         if transient_subdir is None:  # pragma: no cover - validation contract
             raise InfrastructureError(

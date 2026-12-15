@@ -109,6 +109,17 @@ it.each([
   },
 );
 
+it.each([undefined, 0, 1, 2])("advertises only the supported staged checkpoint reader (%s)", async version => {
+  const fixture = serviceFixture();
+  const health = await fixture.healthDetails();
+  fixture.healthDetails.mockResolvedValue({ ...health, checkpoint_archive_version: version });
+  await refreshProgressiveWorkerCapabilities(fixture.db, fixture.engine);
+  const metadata = progressiveWorkerCapabilityMetadata(fixture.db);
+  const capabilities = parseProgressiveRemoteCapabilities(metadata.progressiveExecution);
+  expect(capabilities).toBeTruthy();
+  expect(capabilities?.checkpointArchiveVersion).toBe(version === 1 ? 1 : undefined);
+});
+
 it("refreshes remote eligibility beyond sixty seconds without a controller tick and stops cleanly", async () => {
   vi.useFakeTimers();
   vi.spyOn(performance, "now").mockImplementation(() => Date.now());

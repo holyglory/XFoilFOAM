@@ -870,6 +870,57 @@ def test_stage_continuation_restores_stripped_case_from_verified_local_archive(
     assert not (dst / "evidence").exists()
 
 
+@pytest.mark.parametrize("drift", [None, "bytes", "signature", "missing-manifest", "other-execution"])
+def test_registered_continuation_consumes_only_this_jobs_verified_copy(tmp_path, drift):
+    settings = get_settings().model_copy(update={"data_dir": tmp_path})
+    src = tmp_path / "jobs" / ("7" * 32) / "cases" / "modern"
+    _make_saved_case(src)
+    archive, _ = _build_continuation_evidence(
+        src, archive_kind="canonical", engine_identity=OPENCFD_2606_IDENTITY,
+    )
+    _write_source_job_metadata(src, engine_identity=OPENCFD_2606_IDENTITY)
+    result_path = src.parents[1] / "result.json"
+    result = json.loads(result_path.read_bytes())
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    result["polars"][0]["attempts"][0]["evidence_artifacts"] = [{
+        "kind": "engine_bundle",
+        "path": archive.relative_to(src).as_posix(),
+        "sha256": "0" * 64 if drift == "signature" else digest,
+        "byte_size": archive.stat().st_size,
+    }]
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+    execution = "44a27580-03aa-41e6-b755-b49ad705c694"
+    child = "9810c4e0-fd1f-48c6-803f-63bc1fcfe68b" if drift == "other-execution" else execution
+    staged = tmp_path / ".continuation-inputs" / child / EVIDENCE_ARCHIVE_NAME
+    staged.parent.mkdir(parents=True)
+    archive.rename(staged)
+    manifest = src / "evidence" / "evidence_manifest.json"
+    if drift == "missing-manifest":
+        manifest.unlink()
+    if drift == "bytes":
+        staged.write_bytes(b"!" + staged.read_bytes()[1:])
+    before = {path.name: path.read_bytes() for path in archive.parent.iterdir() if path.is_file()}
+    dst = tmp_path / "jobs" / execution / "cases" / "modern"
+
+    def resume():
+        with evidence_runtime.staged_continuation_input(settings, execution) as staged_archive:
+            return stage_continuation_case(
+                src, dst, settings=settings, aoa_deg=SPEC.aoa_deg,
+                staged_archive=staged_archive, expected_engine=OPENCFD_2606_IDENTITY,
+            )
+
+    if drift:
+        with pytest.raises(OpenFOAMError):
+            resume()
+        assert not dst.exists()
+    else:
+        assert resume().resume_from == pytest.approx(0.1)
+        assert (dst / "transient" / "0.1" / "U").read_text() == "saved U at 0.1"
+    assert staged.exists() == (drift == "other-execution")
+    assert before == {path.name: path.read_bytes() for path in archive.parent.iterdir() if path.is_file()}
+    assert not archive.exists()
+
+
 def test_modern_archive_requires_matching_source_engine_and_exact_aoa(tmp_path):
     src = tmp_path / "jobs" / ("7" * 32) / "cases" / "modern"
     _make_saved_case(src)

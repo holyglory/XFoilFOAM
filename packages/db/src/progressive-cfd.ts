@@ -254,6 +254,7 @@ export async function claimProgressiveCfdUnit(
     localTimeStepVersion?: number | null;
     remoteSolverId?: string;
     checkpointContinuationsOnly?: boolean;
+    allowCheckpointContinuations?: boolean;
     campaignLockMode?: "skip" | "wait";
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;
@@ -334,8 +335,10 @@ export async function claimProgressiveCfdUnit(
               AND NOT EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch
                 WHERE dispatch.sim_job_id = parent.id))) )`
       : sql`(${recoveryParent} IS NULL OR NOT EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = ${recoveryParent}))`;
+    const checkpointOwner = input.allowCheckpointContinuations === false
+      ? sql`false` : progressiveCheckpointOwnerSql(input.remoteSolverId);
     const recoveryOwner = sql`(${remoteOwner} AND CASE WHEN ${pendingBudgetExtension}
-      THEN ${progressiveCheckpointOwnerSql(input.remoteSolverId)} ELSE ${recoveryPlanOwner} END
+      THEN ${checkpointOwner} ELSE ${recoveryPlanOwner} END
       ${input.checkpointContinuationsOnly ? sql`AND ${pendingBudgetExtension}` : sql``})`;
     const publicationRecovery = sql`EXISTS(SELECT 1 FROM progressive_publication_recoveries recovery
       WHERE recovery.unit_id=unit.id AND recovery.attempts_before=unit.attempts AND unit.active_seconds>=recovery.active_seconds
@@ -962,6 +965,7 @@ export async function claimProgressiveCfdBatch(
     localTimeStepVersion?: number | null;
     remoteSolverId?: string;
     checkpointContinuationsOnly?: boolean;
+    allowCheckpointContinuations?: boolean;
     campaignLockMode?: "skip" | "wait";
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;

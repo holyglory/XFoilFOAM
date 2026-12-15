@@ -788,7 +788,10 @@ describe("reviewed precise same-owner source-reader recovery", () => {
       const input = { owner: "isolated-precise-source-reader", leaseSeconds: 120, solverBudgetVersion: 2, localTimeStepVersion: 1 };
       expect(await claimProgressiveCfdUnit(db, input)).toBeNull();
       expect(await claimProgressiveCfdUnit(db, { ...input, remoteSolverId: id.otherSolver })).toBeNull();
-      const lease = await claimProgressiveCfdUnit(db, { ...input, remoteSolverId: id.solver });
+      expect(await claimProgressiveCfdUnit(db, { ...input, remoteSolverId: id.solver,
+        allowCheckpointContinuations: false })).toBeNull();
+      const lease = await claimProgressiveCfdUnit(db, { ...input, remoteSolverId: id.solver,
+        allowCheckpointContinuations: true });
       expect(lease).toMatchObject({ id: id.unit, remainingActiveSeconds: f.remaining,
         budgetExtension: { sourceResultAttemptId: id.raw, engineJobId: id.sourceJob, engineCaseSlug: "c0p1_u166", extensionSeconds: 43200 } });
       expect(lease!.token).not.toBe(id.failed);

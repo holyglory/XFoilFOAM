@@ -402,6 +402,8 @@ export interface EngineHealth {
   /** Durable cross-job URANS recovery contract. Missing means legacy version
    * zero and must not authorize continuation or corrective final recovery. */
   urans_recovery_version?: number;
+  /** Per-execution staging of registered immutable restart archives. */
+  checkpoint_archive_version?: number;
   urans_initialization_version?: number;
   local_time_step_version?: number;
   solver_budget_version?: number;

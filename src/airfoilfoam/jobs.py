@@ -14,6 +14,8 @@ from .cache import EngineCache
 from .cancellation import JobCancelled
 from .capabilities import LOCAL_TIME_STEP_VERSION, MESH_RECOVERY_VERSION, SOLVER_BUDGET_VERSION, URANS_INITIALIZATION_VERSION, URANS_RECOVERY_VERSION
 from .config import Settings, get_settings
+from .evidence_runtime import staged_continuation_input
+from .evidence_store import EvidenceIntegrityError
 from .meshing.base import Mesher, get_mesher
 from .models import (
     CaseSpec,
@@ -34,6 +36,7 @@ from .openfoam.dialects import OPENCFD_2606_IDENTITY, get_openfoam_dialect
 from .pipeline import (
     CaseOutcome,
     ContinuationPermanentError,
+    ContinuationTransientError,
     PolarMarchResult,
     StoredCaseOutcome,
     TransientResume,
@@ -626,14 +629,21 @@ def execute_job(
             phase=JobPhase.waiting_cpu,
         )
         try:
-            source = stage_continuation_case(
-                src_case,
-                dst_case,
-                settings=settings,
-                aoa_deg=spec.aoa_deg,
-                expected_engine=expected_engine,
-                corrective_tail_periods=request.corrective_tail_periods,
-            )
+            try:
+                with staged_continuation_input(settings, job_id) as staged_archive:
+                    source = stage_continuation_case(
+                        src_case,
+                        dst_case,
+                        settings=settings,
+                        aoa_deg=spec.aoa_deg,
+                        expected_engine=expected_engine,
+                        corrective_tail_periods=request.corrective_tail_periods,
+                        **({"staged_archive": staged_archive} if staged_archive is not None else {}),
+                    )
+            except EvidenceIntegrityError as exc:
+                raise ContinuationPermanentError(f"unsafe continuation input: {exc}") from exc
+            except OSError as exc:
+                raise ContinuationTransientError(f"cannot access continuation input: {exc}") from exc
         except OpenFOAMError as exc:
             permanent = isinstance(exc, ContinuationPermanentError)
             failure_disposition = (

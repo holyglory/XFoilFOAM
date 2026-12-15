@@ -12,6 +12,7 @@ import errno
 import gzip
 import hashlib
 import json
+import logging
 import os
 import shutil
 import stat
@@ -252,6 +253,48 @@ def evidence_archive_path(evidence_dir: Path) -> Path:
     return Path(evidence_dir) / EVIDENCE_ARCHIVE_NAME
 
 
+@contextmanager
+def staged_continuation_input(settings: Settings, execution: str) -> Iterator[Path | None]:
+    """Consume only the registered worker's private copy for this child job.
+
+    The producer directory stays untouched, including its reclaim receipts.
+    No path comes from a submission and the worker has no hub credentials.
+    """
+    try:
+        identity = uuid.UUID(execution)
+    except ValueError:
+        identity = None
+    if identity is None or str(identity) != execution:
+        yield None
+        return
+    folder = settings.data_dir / ".continuation-inputs" / execution
+    path = folder / EVIDENCE_ARCHIVE_NAME
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        yield None
+        return
+    if (
+        folder.resolve(strict=True) != folder
+        or not stat.S_ISREG(original.st_mode)
+        or original.st_nlink != 1
+        or original.st_size <= 0
+        or original.st_size > 1024**3
+    ):
+        raise EvidenceIntegrityError("unsafe staged continuation input")
+    try:
+        yield path
+    finally:
+        try:
+            if folder.resolve(strict=True) == folder and os.path.samestat(original, path.lstat()):
+                path.unlink()
+                folder.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logging.getLogger(__name__).warning("Could not release staged input for %s", execution)
+
+
 def restore_verified_continuation_evidence(
     evidence_dir: Path,
     destination: Path,
@@ -261,6 +304,7 @@ def restore_verified_continuation_evidence(
     expected_archive_name: str | None = None,
     expected_archive_sha256: str | None = None,
     expected_archive_size: int | None = None,
+    staged_archive: Path | None = None,
 ) -> str:
     """Restore exact restart inputs from a local, remote, or legacy bundle.
 
@@ -398,6 +442,33 @@ def restore_verified_continuation_evidence(
                 f"restored archive is not restartable: {exc}"
             ) from exc
         return label
+
+    if staged_archive is not None:
+        # A registered download never establishes its own authority. Require
+        # the original job's recorded byte identity AND its surviving manifest.
+        if (
+            expected_manifest is None
+            or expected_archive_name != EVIDENCE_ARCHIVE_NAME
+            or expected_archive_sha256 is None
+            or expected_archive_size is None
+            or not staged_archive.is_file()
+            or staged_archive.is_symlink()
+            or not archive_is_recorded(staged_archive)
+        ):
+            raise EvidenceIntegrityError("staged input lacks its exact source archive identity")
+        try:
+            extract_verified_evidence_archive(
+                staged_archive,
+                destination,
+                compression="zstd",
+                include_prefixes=CONTINUATION_EVIDENCE_PREFIXES,
+                pointer=pointer,
+                expected_manifest=expected_manifest,
+            )
+            return accept_candidate("registered checkpoint archive")
+        except EvidenceStoreError:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise
 
     local_archive = evidence_archive_path(evidence_dir)
     if (

@@ -98,6 +98,7 @@ export async function refreshProgressiveWorkerCapabilities(
         capabilities = parseProgressiveRemoteCapabilities({
           version: 1,
           solverBudgetVersion: 2,
+          ...(health.checkpoint_archive_version === 1 ? { checkpointArchiveVersion: 1 } : {}),
           ...(health.local_time_step_version === 1 &&
           inventory.local_time_step_version === 1
             ? { localTimeStepVersion: 1 }

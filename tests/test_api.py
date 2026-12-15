@@ -78,6 +78,7 @@ def test_health_and_capabilities(client):
     assert health["status"] == "ok"
     assert health["mesh_recovery_version"] == 3
     assert health["urans_recovery_version"] == URANS_RECOVERY_VERSION
+    assert health["checkpoint_archive_version"] == 1
     assert health["solver_budget_version"] == SOLVER_BUDGET_VERSION == 2
     assert health["evidence_storage"]["backend"] == "volume"
     assert health["evidence_storage"]["bucket"] is None

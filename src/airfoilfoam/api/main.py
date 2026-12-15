@@ -931,6 +931,7 @@ def create_app() -> FastAPI:
             "build_id": settings.build_id,
             "mesh_recovery_version": MESH_RECOVERY_VERSION,
             "urans_recovery_version": URANS_RECOVERY_VERSION,
+            "checkpoint_archive_version": 1,
             "urans_initialization_version": URANS_INITIALIZATION_VERSION,
             "solver_budget_version": SOLVER_BUDGET_VERSION,
             "local_time_step_version": LOCAL_TIME_STEP_VERSION,

@@ -281,6 +281,9 @@ async function prepareRemoteDispatch(
         requireSweeperEnabled: true,
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
+        // A registered worker must be able to stage its own archived inputs
+        // before spending the single continuation claim. Keep normal work flowing.
+        allowCheckpointContinuations: capabilities.checkpointArchiveVersion === 1,
         allowPhysicalTime:
           capabilities.uransRecoveryVersion ===
           REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION,

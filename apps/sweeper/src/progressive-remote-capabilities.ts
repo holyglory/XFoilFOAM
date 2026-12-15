@@ -1,6 +1,7 @@
 import { isEngineIdentity, type EngineIdentity } from "@aerodb/engine-client";
 
 export interface ProgressiveRemoteCapabilities {
+  checkpointArchiveVersion?: 1;
   localTimeStepVersion?: number | null;
   version: 1;
   solverBudgetVersion: 2;
@@ -41,6 +42,7 @@ export function parseProgressiveRemoteCapabilities(
   return {
     version: 1,
     solverBudgetVersion: 2,
+    ...(raw.checkpointArchiveVersion === 1 ? { checkpointArchiveVersion: 1 as const } : {}),
     ...(raw.localTimeStepVersion != null
       ? { localTimeStepVersion: Number(raw.localTimeStepVersion) }
       : {}),
