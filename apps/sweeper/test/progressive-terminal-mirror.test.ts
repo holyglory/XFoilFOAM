@@ -650,7 +650,7 @@ async function retainCanonicalRevisions(fixture: CancellationFixture & { chosen:
     INSERT INTO simulation_preset_revisions
     SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(source)||jsonb_build_object(
       'id',gen_random_uuid(),'revision_number',latest.number+ordinal.n,'signature_hash',${prefix}::text||ordinal.n,
-      'method_compatibility_hash_version',${METHOD_COMPATIBILITY_HASH_VERSION},'method_compatibility_hash',${hash}::text,
+      'method_compatibility_hash_version',${METHOD_COMPATIBILITY_HASH_VERSION}::int,'method_compatibility_hash',${hash}::text,
       'is_canonical_method',false,'is_canonical_physics',false,
       'snapshot',${JSON.stringify(snapshot)}::jsonb||jsonb_build_object('output',jsonb_build_object('name',${prefix}::text||ordinal.n))))).*
     FROM source CROSS JOIN latest CROSS JOIN generate_series(1,${count}::int) ordinal(n) RETURNING id`);

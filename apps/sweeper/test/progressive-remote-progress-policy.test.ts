@@ -1,8 +1,11 @@
 import { afterAll, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { analysisContentHash, createClient, progressiveReportedPointSources, sealProgressiveRemoteExecution, validateProgressiveRemoteReport } from "@aerodb/db";
+import { readFileSync } from "node:fs";
+import { parseCoordinates } from "@aerodb/core";
+import { airfoils, analysisContentHash, categories, createClient, mediums, progressiveReportedPointSources, sealProgressiveRemoteExecution, validateProgressiveRemoteReport } from "@aerodb/db";
 import { OPENCFD_2606_ENGINE } from "@aerodb/engine-client";
 import { createMinimalSolverFixture } from "../../../packages/db/test/solver-fixture";
+import { seedRuntimeProfiles } from "../../../packages/db/seed/runtime-profiles";
 import { sql } from "drizzle-orm";
 import { classifyRetainedProgressiveEvidence } from "../src/progressive-service";
 import type { DB } from "@aerodb/db";
@@ -202,9 +205,28 @@ it("classifies a healthy settled precise job through the native verifier after a
   await classificationClient.db.transaction(async transaction => {
     const db = transaction as unknown as DB;
     const namespace = randomUUID();
-    const setup = await createMinimalSolverFixture(db, `classification-${namespace}`);
+    const prefix = `classification-${namespace}`,mediumSlug = `${prefix}-air`;
+    // This check requires only migrations. Seed its prerequisites in the same
+    // rollback-only transaction rather than borrowing another suite's setup.
+    await seedRuntimeProfiles(db);
+    await db.insert(mediums).values({
+      slug:mediumSlug,name:`${prefix} air`,phase:"gas",density:1.225,
+      viscosityModel:"constant",constantDynamicViscosity:1.8375e-5,
+      dynamicViscosity:1.8375e-5,kinematicViscosity:1.5e-5,speedOfSound:340.3,
+    });
+    const [category] = await db.insert(categories).values({
+      slug:prefix,name:prefix,path:prefix,depth:0,
+    }).returning();
+    const geometry = parseCoordinates(readFileSync(
+      new URL("../../../packages/db/seed/selig-database/ag24.dat",import.meta.url),"utf8",
+    ));
+    const [airfoil] = await db.insert(airfoils).values({
+      slug:prefix,name:`${prefix} AG24`,categoryId:category.id,
+      points:geometry.points,pointFormat:geometry.format,source:"selig-database",
+    }).returning();
+    const setup = await createMinimalSolverFixture(db, prefix, mediumSlug);
     const [context] = await db.execute(sql`SELECT epoch.id AS epoch_id,airfoil.id AS airfoil_id,airfoil.slug
-      FROM calculation_epochs epoch CROSS JOIN airfoils airfoil WHERE epoch.current LIMIT 1`);
+      FROM calculation_epochs epoch CROSS JOIN airfoils airfoil WHERE epoch.current AND airfoil.id=${airfoil.id}::uuid LIMIT 1`);
     if (!context) throw new Error("Retained classification requires seeded geometry and the current epoch");
     const campaignId = randomUUID(), planId = randomUUID(), generationId = randomUUID(), workId = randomUUID();
     const targetId = analysisContentHash({ namespace }), recipeId = analysisContentHash({ revision: setup.revisionId });
