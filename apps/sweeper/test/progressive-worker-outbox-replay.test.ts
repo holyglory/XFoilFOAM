@@ -1789,7 +1789,11 @@ it("keeps normal running observations on the validated route without extra proof
       requested_engine: envelope.request.expected_engine,
       requested_execution_pool: envelope.request.expected_execution_pool,
       execution_pool: envelope.request.expected_execution_pool,
-      engine: { ...envelope.request.expected_engine!, build_id: "observation-fixture" },
+      engine: {
+        ...envelope.request.expected_engine!,
+        build_id: "observation-fixture",
+        application_source_sha256: "c".repeat(64),
+      },
     };
     const calls: string[] = [];
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (url, init) => {
