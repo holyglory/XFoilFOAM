@@ -639,8 +639,9 @@ async function retainCanonicalRevisions(fixture: CancellationFixture & { chosen:
   const [source] = await db.execute(sql`SELECT r.snapshot FROM simulation_preset_revisions r
     JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id WHERE j.id=${chosen.executionId}::uuid`);
   const snapshot = structuredClone(source.snapshot) as SimulationSetupSnapshot;
-  if (differentMesh) snapshot.mesh = { ...snapshot.mesh,cells:999 };
+  if (differentMesh) snapshot.mesh = { ...snapshot.mesh,nSurface:999 };
   const hash = methodCompatibilityHashForSnapshot(snapshot),prefix = randomUUID();
+  if (differentMesh) expect(hash).not.toBe(methodCompatibilityHashForSnapshot(source.snapshot as SimulationSetupSnapshot));
   const revisions = await db.execute<{ id: string }>(sql`WITH source AS (
       SELECT r.* FROM simulation_preset_revisions r JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id
       WHERE j.id=${chosen.executionId}::uuid
@@ -866,6 +867,8 @@ describe("historical receipted cancellation accounting correction",() => {
         const { db,chosen } = fixture;
         let revisionId: string | undefined;
         if (kind === "same values" || kind === "different mesh") {
+          const meshPatch: Partial<SimulationSetupSnapshot["mesh"]> = kind === "different mesh"
+            ? { nSurface:999 } : { id:randomUUID(),name:"same mesh values" };
           const [revision] = await db.execute(sql`INSERT INTO simulation_preset_revisions
             SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(r)||jsonb_build_object(
               'id',gen_random_uuid(),'revision_number',3,'signature_hash',${randomUUID()}::text,
@@ -873,7 +876,7 @@ describe("historical receipted cancellation accounting correction",() => {
               'is_canonical_method',false,'is_canonical_physics',false,
               'snapshot',r.snapshot||jsonb_build_object('scheduling',jsonb_build_object('cpuSlots',7),
                 'output',jsonb_build_object('name','other presentation'),
-                'mesh',(r.snapshot->'mesh')||${JSON.stringify(kind === "different mesh" ? { cells:999 } : { id:randomUUID(),name:"same mesh values" })}::jsonb)))).*
+                'mesh',(r.snapshot->'mesh')||${JSON.stringify(meshPatch)}::jsonb)))).*
             FROM simulation_preset_revisions r JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id
             WHERE j.id=${chosen.executionId}::uuid RETURNING id`);
           revisionId = String(revision.id);
