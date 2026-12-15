@@ -244,6 +244,7 @@ it("classifies a healthy settled precise job through the native verifier after a
       VALUES(${workId}::uuid,${generationId}::uuid,${targetId},3,'gap')`);
     await db.execute(sql`INSERT INTO progressive_cfd_execution_recipes(id,source_revision_id,execution_revision_id,recipe)
       VALUES(${recipeId},${setup.revisionId}::uuid,${setup.revisionId}::uuid,'{}')`);
+    const chord = 0.987654;
     const jobs: Array<{ id: string; rawId: string; resultId: string }> = [];
     for (const [ordinal, alpha] of [0,5].entries()) {
       const id = randomUUID(), rawId = randomUUID(), resultId = randomUUID(), solverId = randomUUID(), promiseId = randomUUID();
@@ -252,7 +253,7 @@ it("classifies a healthy settled precise job through the native verifier after a
       const envelope = sealProgressiveRemoteExecution({ solverId, promiseId,
         scope: { executionContract: "progressive-cfd-v1", executionId: id, epochId: String(context.epoch_id), generationId,
           targetId, stage: 3, recipeId, tokens: [token], units: [{ unitId, token, alpha, activeBudgetSeconds: 900 }] },
-        request: { execution_id: id, airfoil: { name: String(context.slug) }, chord_lengths: [0.987654], speeds: [19.876543],
+        request: { execution_id: id, airfoil: { name: String(context.slug) }, chord_lengths: [chord], speeds: [19.876543],
           aoa: { angles: [alpha] }, expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "classification-regression",
           expected_solver_budget_version: 2, expected_mesh_recovery_version: 3,
           solver: { warm_start: true }, resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
@@ -268,19 +269,19 @@ it("classifies a healthy settled precise job through the native verifier after a
       const report = validateProgressiveRemoteReport({ version: 1, solverId, promiseId, executionId: id,
         assignmentSignature: envelope.contentSignature, sequence: 1, status: { job_id: id, state: "completed", total_cases: 1, completed_cases: 1 },
         result: { job_id: id, state: "completed", engine: runtime, execution_pool: "classification-regression",
-          polars: [{ chord: 0.987654, speed: 19.876543, reynolds: 1234567, points: [payload] }] }, stopProof: proof }, envelope);
+          polars: [{ chord, speed: 19.876543, reynolds: 1234567, points: [payload] }] }, stopProof: proof }, envelope);
       const pointSignature = progressiveReportedPointSources(report.report.result!)[0].contentSignature;
       await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name)
         VALUES(${solverId}::uuid,${id},'Retained classification fixture')`);
       await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,status,"expiresAt")
         VALUES(${promiseId}::uuid,${solverId}::uuid,${context.airfoil_id}::uuid,${setup.revisionId}::uuid,1,'cancelled',clock_timestamp())`);
-      await db.execute(sql`INSERT INTO sim_jobs(id,airfoil_id,bc_ids,simulation_preset_revision_id,campaign_id,engine_job_id,status,engine_state,total_cases,completed_cases,
-        request_payload,"ingestedAt") VALUES(${id}::uuid,${context.airfoil_id}::uuid,${JSON.stringify([setup.bcId])}::jsonb,${setup.revisionId}::uuid,
+      await db.execute(sql`INSERT INTO sim_jobs(id,airfoil_id,bc_ids,reference_chord_m,simulation_preset_revision_id,campaign_id,engine_job_id,status,engine_state,total_cases,completed_cases,
+        request_payload,"ingestedAt") VALUES(${id}::uuid,${context.airfoil_id}::uuid,${JSON.stringify([setup.bcId])}::jsonb,${chord},${setup.revisionId}::uuid,
         ${campaignId}::uuid,${id},'done','completed',1,1,${JSON.stringify({ progressive: envelope.scope, engineRequest: envelope.request })}::jsonb,clock_timestamp())`);
       await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
         VALUES(${id}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
       await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,state,attempts)
-        VALUES(${unitId}::uuid,${workId}::uuid,${alpha},${ordinal},'initial','{}','classification regression','fixture',900,'gap',1)`);
+        VALUES(${unitId}::uuid,${workId}::uuid,${alpha},${ordinal},'precise','{}','classification regression','fixture',900,'gap',1)`);
       await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,sim_job_id,execution_recipe_id,outcome,finished_at)
         VALUES(${token}::uuid,${unitId}::uuid,'settled-fixture',clock_timestamp(),${id}::uuid,${recipeId},'failed',clock_timestamp())`);
       await db.execute(sql`INSERT INTO results(id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source)
