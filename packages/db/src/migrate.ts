@@ -10,6 +10,7 @@ import {
   preparePreciseCandidateIndex,
   prepareProgressiveArchiveSelectionIndexes,
   prepareProgressiveUnresolvedPreciseIndex,
+  prepareRetentionDirectoryIndexes,
 } from "./online-partial-indexes";
 import { prepareReportPayloadReferenceIndexes } from "./report-payload-reference-indexes";
 
@@ -32,7 +33,10 @@ try {
     console.log(
       JSON.stringify(await prepareProgressiveUnresolvedPreciseIndex(sql)),
     );
+  } else if (process.argv.includes("--prepare-retention-directory-indexes")) {
+    console.log(JSON.stringify(await prepareRetentionDirectoryIndexes(sql)));
   } else {
+    await prepareRetentionDirectoryIndexes(sql);
     await prepareProgressiveUnresolvedPreciseIndex(sql);
     // A pre-0198 installation may already have populated reports. Commit
     // their ordinary versioned column/FK migration before concurrent DDL.

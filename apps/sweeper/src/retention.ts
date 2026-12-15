@@ -164,6 +164,9 @@ function extraProgressiveOwner(job: string) {
 
 /** Recheck stable database IDs as well as path-only and historical owners immediately before file maintenance. */
 async function protectedDirectory(db: DB, key: string, managedId: string | null, discard: boolean) {
+  // The indexed path component is one directory, never a nested path. Keep
+  // malformed maintenance identities rather than miss one of their owners.
+  if (key.includes("/")) return true;
   const prefix = `jobs/${key}/`;
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(key) ? key : null;
   const [state] = await db.execute(sql`SELECT
@@ -177,10 +180,19 @@ async function protectedDirectory(db: DB, key: string, managedId: string | null,
     OR (${managedId}::uuid IS NULL AND EXISTS(SELECT FROM result_attempts a WHERE a.engine_job_id=${key}))
     OR EXISTS(SELECT FROM solver_evidence_incomplete_quarantines q WHERE q.engine_job_id=${key})
     OR EXISTS(SELECT FROM solver_evidence_orphan_quarantines q WHERE q.engine_job_id=${key})
-    ${discard ? sql`OR EXISTS(SELECT FROM solver_evidence_artifacts a WHERE a.engine_job_id=${key} OR starts_with(a.storage_key,${prefix}))
-      OR EXISTS(SELECT FROM result_media m WHERE starts_with(m.storage_key,${prefix}))
-      OR EXISTS(SELECT FROM field_render_cache c WHERE starts_with(c.storage_key,${prefix}))
-      OR EXISTS(SELECT FROM remote_asset_references a WHERE starts_with(a.local_storage_key,${prefix}) OR starts_with(a.cached_storage_key,${prefix}))` : sql``}
+    ${discard ? sql`OR EXISTS(SELECT FROM solver_evidence_artifacts a WHERE a.engine_job_id=${key})
+      OR EXISTS(SELECT FROM solver_evidence_artifacts a
+        WHERE starts_with(a.storage_key,'jobs/')
+          AND a.engine_job_id IS DISTINCT FROM split_part(a.storage_key,'/',2)
+          AND split_part(a.storage_key,'/',2)=${key} AND starts_with(a.storage_key,${prefix}))
+      OR EXISTS(SELECT FROM result_media m WHERE starts_with(m.storage_key,'jobs/')
+        AND split_part(m.storage_key,'/',2)=${key} AND starts_with(m.storage_key,${prefix}))
+      OR EXISTS(SELECT FROM field_render_cache c WHERE starts_with(c.storage_key,'jobs/')
+        AND split_part(c.storage_key,'/',2)=${key} AND starts_with(c.storage_key,${prefix}))
+      OR EXISTS(SELECT FROM remote_asset_references a WHERE starts_with(a.local_storage_key,'jobs/')
+        AND split_part(a.local_storage_key,'/',2)=${key} AND starts_with(a.local_storage_key,${prefix}))
+      OR EXISTS(SELECT FROM remote_asset_references a WHERE starts_with(a.cached_storage_key,'jobs/')
+        AND split_part(a.cached_storage_key,'/',2)=${key} AND starts_with(a.cached_storage_key,${prefix}))` : sql``}
     AS protected`);
   return state?.protected !== false;
 }

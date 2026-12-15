@@ -1765,6 +1765,13 @@
       "when": 1797455700000,
       "tag": "0251_progressive_unresolved_precise_index",
       "breakpoints": true
+    },
+    {
+      "idx": 252,
+      "version": "7",
+      "when": 1797464400000,
+      "tag": "0252_retention_directory_indexes",
+      "breakpoints": true
     }
   ]
 }

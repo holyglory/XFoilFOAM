@@ -5,12 +5,14 @@ import {
   categories,
   createClient,
   type DB,
+  fieldRenderCache,
   flowConditions,
   materializeCampaignLaunch,
   mediums,
   meshProfiles,
   outputProfiles,
   referenceGeometryProfiles,
+  remoteAssetReferences,
   RESULT_MEDIA_LOCAL_BYTES_UNAVAILABLE_MARKER,
   resultClassifications,
   resultAttempts,
@@ -34,7 +36,8 @@ import {
 } from "@aerodb/db";
 import { cleanupCampaignFixtures } from "@aerodb/db/test-cleanup";
 import { EngineError, type EngineClient } from "@aerodb/engine-client";
-import { and, eq, inArray, like, sql as dsql } from "drizzle-orm";
+import { and, eq, inArray, like, sql as dsql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -1123,6 +1126,69 @@ describe("media upload discovery", () => {
 });
 
 describe("terminal strip reaper", () => {
+  it("rechecks late engine, generated-media and remote path owners after selecting disposable terminal jobs", async () => {
+    const [promise] = await db.insert(syncSweepPromises).values({ sourceInstanceId: `${PREFIX}-late-owner-upstream`,
+      sourceInstanceName: "Late owner fixture", sourceBaseUrl: "https://hub.invalid/api/sync/v1", airfoilId,
+      simulationPresetRevisionId: revisionId, aoaCount: 1, status: "cancelled", cancelledAt: OLD,
+      expiresAt: OLD, lastHeartbeatAt: OLD, requestPayload: { fixture: PREFIX } }).returning();
+    const sources = ["engine", "null-path", "different-path", "media", "render", "remote-local", "remote-cached"] as const;
+    const jobs = await Promise.all(sources.map(source => insertTerminalJob(`${PREFIX}-late-${source}`, {
+      requestPayload: { remoteSolver: true, syncPromiseId: promise.id },
+    })));
+    const owner = await insertTerminalJob(`${PREFIX}-late-reference-owner`);
+    const result = await insertClassifiedResult(owner, { state: "accepted", fidelity: "urans_full" });
+    const targets = new Map(jobs.map((job, i) => [job.id, { job, source: sources[i]! }]));
+    const rechecked = new Set<string>();
+    const inspect = {
+      execute: db.execute.bind(db),
+      transaction: async (callback: (transaction: DB) => Promise<unknown>) => db.transaction(async raw => {
+        const transaction = raw as unknown as DB;
+        let executions = 0, selectedId: string | undefined;
+        const wrapped = new Proxy(transaction, { get(target, property) {
+          if (property === "execute") return async (query: Parameters<DB["execute"]>[0]) => {
+            // SET LOCAL, then the locked owner read, then protectedDirectory.
+            // Introduce each reference only after the owner has been selected.
+            const candidate = executions === 2 && selectedId ? targets.get(selectedId) : undefined;
+            if (candidate) {
+              const { job, source } = candidate, storageKey = `jobs/${job.engineJobId}/late-original.bin`;
+              if (source === "engine" || source === "null-path" || source === "different-path") {
+                await transaction.insert(solverEvidenceArtifacts).values({ airfoilId, resultId: result.id, simJobId: owner.id,
+                  engineJobId: source === "engine" ? job.engineJobId : source === "different-path" ? owner.engineJobId : null,
+                  kind: "manifest", storageKey: source === "engine" ? `sync-imports/${job.engineJobId}/original` : storageKey,
+                  mimeType: "application/json", sha256: "c".repeat(64), byteSize: 1 });
+              } else if (source === "media") {
+                await transaction.insert(resultMedia).values({ resultId: result.id, kind: "image", role: "instantaneous",
+                  field: "pressure", storageKey, mimeType: "image/png" });
+              } else if (source === "render") {
+                await transaction.insert(fieldRenderCache).values({ resultId: result.id, field: "pressure", paramsHash: job.id,
+                  params: {}, storageKey, mimeType: "image/png", sha256: "d".repeat(64), byteSize: 1 });
+              } else {
+                await transaction.insert(remoteAssetReferences).values({ localKind: "result_media", resultId: result.id,
+                  localStorageKey: source === "remote-local" ? storageKey : `sync-imports/${job.engineJobId}/remote`,
+                  cachedStorageKey: source === "remote-cached" ? storageKey : null,
+                  remoteDownloadUrl: "https://hub.invalid/immutable-original", mimeType: "image/png" });
+              }
+              rechecked.add(source);
+            }
+            const rows = await transaction.execute(query);
+            if (executions++ === 1 && typeof rows[0]?.id === "string") selectedId = rows[0].id;
+            return rows;
+          };
+          const value = Reflect.get(target, property);
+          return typeof value === "function" ? value.bind(target) : value;
+        } });
+        return callback(wrapped);
+      }),
+    } as unknown as DB;
+    const engine = fakeEngine();
+    await stripTerminalJobs(inspect, engine, { now: NOW, stripMinAgeMs: THIRTY_MIN, stripMaxPerTick: 500 });
+    expect([...rechecked].sort()).toEqual([...sources].sort());
+    const keys = new Set(jobs.map(job => job.engineJobId));
+    expect(engine.deleteCalls.filter(key => keys.has(key))).toEqual([]);
+    expect(engine.stripCalls.filter(call => keys.has(call.jobId))).toEqual([]);
+    for (const job of jobs) expect((await readJob(job.id)).strippedAt).toBeNull();
+  });
+
   it("MUST-CATCH: waits for exact result media to bind before normal terminal stripping", async () => {
     const job = await insertTerminalJob(`${PREFIX}-unbound-media-strip`);
     const result = await insertClassifiedResult(job, {
@@ -1921,6 +1987,165 @@ describe("terminal strip reaper", () => {
 });
 
 describe("orphan sweep", () => {
+  it("preserves every exact engine and path owner without protecting neighboring or malformed storage prefixes", async () => {
+    const owner = await insertTerminalJob(`${PREFIX}-path-reference-owner`);
+    const result = await insertClassifiedResult(owner, { state: "accepted", fidelity: "urans_full" });
+    const artifacts: string[] = [], media: string[] = [], renders: string[] = [], remotes: string[] = [];
+    const protectedKeys = new Set<string>(), disposableKeys = new Set<string>();
+    type Source = "artifact" | "media" | "render" | "remote-local" | "remote-cached";
+    const add = async (source: Source, storageKey: string, engineJobId: string | null = null) => {
+      if (source === "artifact") {
+        const [row] = await db.insert(solverEvidenceArtifacts).values({ airfoilId, resultId: result.id,
+          simJobId: owner.id, engineJobId, kind: "manifest", storageKey, mimeType: "application/json",
+          sha256: "a".repeat(64), byteSize: 1 }).returning({ id: solverEvidenceArtifacts.id });
+        artifacts.push(row.id);
+      } else if (source === "media") {
+        const [row] = await db.insert(resultMedia).values({ resultId: result.id, kind: "image", role: "instantaneous",
+          field: "pressure", storageKey, mimeType: "image/png" }).returning({ id: resultMedia.id });
+        media.push(row.id);
+      } else if (source === "render") {
+        const [row] = await db.insert(fieldRenderCache).values({ resultId: result.id, field: "pressure",
+          paramsHash: createHash("sha256").update(storageKey).digest("hex"), params: {}, storageKey,
+          mimeType: "image/png", sha256: "b".repeat(64), byteSize: 1 }).returning({ id: fieldRenderCache.id });
+        renders.push(row.id);
+      } else {
+        const [row] = await db.insert(remoteAssetReferences).values({ localKind: "result_media", resultId: result.id,
+          localStorageKey: source === "remote-local" ? storageKey : `sync-imports/${PREFIX}/${remotes.length}`,
+          cachedStorageKey: source === "remote-cached" ? storageKey : null,
+          sourceInstanceId: `${PREFIX}-remote`, remoteDownloadUrl: "https://hub.invalid/immutable-artifact",
+          mimeType: "image/png" }).returning({ id: remoteAssetReferences.id });
+        remotes.push(row.id);
+      }
+    };
+    try {
+      for (const source of ["artifact", "media", "render", "remote-local", "remote-cached"] as const) {
+        // These are intentionally text identities, including wildcard-looking
+        // and non-UUID names. Neither LIKE nor a UUID cast may change ownership.
+        for (const suffix of ["plain", "percent%_é", "..", "not-a-uuid"]) {
+          const key = `${PREFIX}-${source}-${suffix}`;
+          protectedKeys.add(key);
+          await add(source, `jobs/${key}/nested/../original.bin`);
+        }
+        for (const shape of ["neighbor", "no-slash", "other-root", "leading-slash", "upper-root", "embedded-root"] as const) {
+          const key = `${PREFIX}-${source}-${shape}`;
+          disposableKeys.add(key);
+          const storageKey = {
+            neighbor: `jobs/${key}-other/file`, "no-slash": `jobs/${key}`,
+            "other-root": `jobs-other/${key}/file`, "leading-slash": `/jobs/${key}/file`,
+            "upper-root": `JOBS/${key}/file`, "embedded-root": `elsewhere/jobs/${key}/file`,
+          }[shape]!;
+          await add(source, storageKey);
+        }
+      }
+      const matching = `${PREFIX}-matching-engine`, pathOwner = `${PREFIX}-disagreeing-path`,
+        engineOwner = `${PREFIX}-disagreeing-engine`, nonJobPath = `${PREFIX}-engine-only`;
+      for (const key of [matching, pathOwner, engineOwner, nonJobPath]) protectedKeys.add(key);
+      await add("artifact", `jobs/${matching}/original.bin`, matching);
+      // One artifact protects BOTH identities even when a different sim_job
+      // owns the result and the artifact's path and engine identity disagree.
+      await add("artifact", `jobs/${pathOwner}/original.bin`, engineOwner);
+      await add("artifact", `sync-imports/${PREFIX}/original.bin`, nonJobPath);
+      const nestedIdentity = `${PREFIX}/malformed-nested-identity`;
+      protectedKeys.add(nestedIdentity);
+      const keys = [...protectedKeys, ...disposableKeys];
+      const engine = fakeEngine({ maintenanceJobs: { items: keys.map(job_id => ({ job_id,
+        mtime_epoch: OLD.getTime() / 1000, bytes: 1 })) } });
+      expect(await runOrphanSweep(db, engine, { now: NOW, orphanMinAgeMs: THIRTY_MIN })).toBe(disposableKeys.size);
+      expect(engine.deleteCalls.sort()).toEqual([...disposableKeys].sort());
+      expect(await db.select({ id: solverEvidenceArtifacts.id }).from(solverEvidenceArtifacts)
+        .where(inArray(solverEvidenceArtifacts.id, artifacts))).toHaveLength(artifacts.length);
+      expect(await db.select({ id: resultMedia.id }).from(resultMedia).where(inArray(resultMedia.id, media))).toHaveLength(media.length);
+      expect(await db.select({ id: fieldRenderCache.id }).from(fieldRenderCache).where(inArray(fieldRenderCache.id, renders))).toHaveLength(renders.length);
+      expect(await db.select({ id: remoteAssetReferences.id }).from(remoteAssetReferences)
+        .where(inArray(remoteAssetReferences.id, remotes))).toHaveLength(remotes.length);
+    } finally {
+      if (remotes.length) await db.delete(remoteAssetReferences).where(inArray(remoteAssetReferences.id, remotes));
+      if (renders.length) await db.delete(fieldRenderCache).where(inArray(fieldRenderCache.id, renders));
+      if (media.length) await db.delete(resultMedia).where(inArray(resultMedia.id, media));
+      if (artifacts.length) await db.delete(solverEvidenceArtifacts).where(inArray(solverEvidenceArtifacts.id, artifacts));
+    }
+  });
+
+  it("uses each directory index for the actual immediate discard guard", async () => {
+    const queries: Parameters<DB["execute"]>[0][] = [];
+    const inspect = { execute: async (query: Parameters<DB["execute"]>[0]) => {
+      queries.push(query);
+      return queries.length === 1 ? [] : [{ protected: true }];
+    } } as unknown as DB;
+    const engine = fakeEngine({ maintenanceJobs: { items: [{ job_id: `${PREFIX}-indexed-absent`,
+      mtime_epoch: OLD.getTime() / 1000, bytes: 1 }] } });
+    await runOrphanSweep(inspect, engine, { now: NOW, orphanMinAgeMs: THIRTY_MIN });
+    expect(queries).toHaveLength(2);
+    expect(engine.deleteCalls).toEqual([]);
+    const compiled = new PgDialect().sqlToQuery(queries[1] as SQL);
+    // PREPARE the actual application query, including all its parameters.
+    // A generic plan must admit the partial indexes without knowing the key.
+    const argumentsSql = compiled.params.map(value => {
+      if (value === null) return "NULL";
+      if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+      if (typeof value === "number" && Number.isFinite(value)) return String(value);
+      if (typeof value === "string") return "'" + value.replaceAll("'", "''") + "'";
+      throw new Error("Unexpected directory guard parameter");
+    }).join(",");
+    await sql.begin(async transaction => {
+      // The eligibility check does not claim production latency or cost-based
+      // choice. Planner flags are transaction-local and restored on exit.
+      await transaction.unsafe("SET LOCAL enable_seqscan=off");
+      await transaction.unsafe("SET LOCAL plan_cache_mode=force_generic_plan");
+      await transaction.unsafe("PREPARE retention_directory_guard AS " + compiled.sql);
+      try {
+        const execute = "EXECUTE retention_directory_guard(" + argumentsSql + ")";
+        const plan = JSON.stringify(await transaction.unsafe("EXPLAIN(FORMAT JSON) " + execute));
+        for (const index of ["solver_evidence_artifacts_engine_job_idx", "solver_evidence_artifacts_path_job_idx",
+          "result_media_path_job_idx", "field_render_cache_path_job_idx", "remote_asset_references_local_path_job_idx",
+          "remote_asset_references_cached_path_job_idx"]) expect(plan).toContain(index);
+        expect(await transaction.unsafe(execute)).toMatchObject([{ protected: false }]);
+      } finally {
+        await transaction.unsafe("DEALLOCATE retention_directory_guard");
+      }
+    });
+  });
+
+  it("rechecks cached remote ownership that appears after the known-job snapshot", async () => {
+    const key = `${PREFIX}-late-orphan-cache`;
+    let remoteId: string | undefined, queries = 0;
+    const inspect = { execute: async (query: Parameters<DB["execute"]>[0]) => {
+      const rows = await db.execute(query);
+      if (queries++ === 0) {
+        const [reference] = await db.insert(remoteAssetReferences).values({ localKind: "result_media",
+          localStorageKey: `sync-imports/${key}/remote`, cachedStorageKey: `jobs/${key}/original`,
+          remoteDownloadUrl: "https://hub.invalid/immutable-original", mimeType: "image/png" })
+          .returning({ id: remoteAssetReferences.id });
+        remoteId = reference.id;
+      }
+      return rows;
+    } } as unknown as DB;
+    const engine = fakeEngine({ maintenanceJobs: { items: [{ job_id: key, mtime_epoch: OLD.getTime() / 1000, bytes: 1 }] } });
+    try {
+      expect(await runOrphanSweep(inspect, engine, { now: NOW, orphanMinAgeMs: THIRTY_MIN })).toBe(0);
+      expect(queries).toBe(2);
+      expect(engine.deleteCalls).toEqual([]);
+    } finally {
+      if (remoteId) await db.delete(remoteAssetReferences).where(eq(remoteAssetReferences.id, remoteId));
+    }
+  });
+
+  it("keeps an orphan unless the immediate ownership lookup definitively returns false", async () => {
+    for (const outcome of [[], [{ protected: null }], [{ protected: true }], new Error("ownership lookup unavailable")]) {
+      let queries = 0;
+      const inspect = { execute: async () => {
+        if (queries++ === 0) return [];
+        if (outcome instanceof Error) throw outcome;
+        return outcome;
+      } } as unknown as DB;
+      const engine = fakeEngine({ maintenanceJobs: { items: [{ job_id: `${PREFIX}-unconfirmed-owner`,
+        mtime_epoch: OLD.getTime() / 1000, bytes: 1 }] } });
+      expect(await runOrphanSweep(inspect, engine, { now: NOW, orphanMinAgeMs: THIRTY_MIN })).toBe(0);
+      expect(queries).toBe(2);
+      expect(engine.deleteCalls).toEqual([]);
+    }
+  });
+
   it("deletes old unknown engine dirs, keeps young unknown dirs, and never deletes known sim_jobs dirs", async () => {
     await insertTerminalJob(`${PREFIX}-known-engine-dir`);
     const engine = fakeEngine({

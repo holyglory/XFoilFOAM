@@ -4,6 +4,7 @@ import { prepareReportPayloadReferenceIndexes } from "../src/report-payload-refe
 import {
   prepareProgressiveArchiveSelectionIndexes,
   prepareProgressiveUnresolvedPreciseIndex,
+  prepareRetentionDirectoryIndexes,
 } from "../src/online-partial-indexes";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { sql as drizzleSql } from "drizzle-orm";
@@ -1005,6 +1006,130 @@ it("prepares 0251 online with the exact unresolved unleased predicate and preser
   }
 }, 120_000);
 
+it("prepares 0252 online, retains all path owners, refuses drift and repairs only its interrupted indexes", async () => {
+  const name = dbName + "_retention_paths", url = new URL(targetUrl);
+  url.pathname = "/" + name;
+  await admin!.unsafe(`CREATE DATABASE "${name}"`);
+  const db = postgres(url.toString(), { max: 5 });
+  const migration = readFileSync(join(migrations, "0252_retention_directory_indexes.sql"), "utf8");
+  const indexes = ["solver_evidence_artifacts_path_job_idx", "result_media_path_job_idx", "field_render_cache_path_job_idx",
+    "remote_asset_references_local_path_job_idx", "remote_asset_references_cached_path_job_idx"];
+  const definitions = () => db`SELECT indexname,indexdef FROM pg_indexes WHERE schemaname='public'
+    AND indexname=ANY(${indexes}::text[]) ORDER BY indexname`;
+  try {
+    expect(await prepareRetentionDirectoryIndexes(db)).toEqual({ tablePresent: false, indexes: [] });
+    await db`CREATE TABLE solver_evidence_artifacts(id text PRIMARY KEY,engine_job_id text,storage_key text NOT NULL)`;
+    await db`CREATE TABLE result_media(id text PRIMARY KEY,storage_key text NOT NULL)`;
+    await db`CREATE TABLE field_render_cache(id text PRIMARY KEY,storage_key text NOT NULL)`;
+    await db`CREATE TABLE remote_asset_references(id text PRIMARY KEY,local_storage_key text NOT NULL,cached_storage_key text)`;
+    await db`INSERT INTO solver_evidence_artifacts
+      SELECT i::text,'engine-'||i,'jobs/engine-'||i||'/manifest.json' FROM generate_series(1,4096) i`;
+    await db`INSERT INTO solver_evidence_artifacts VALUES
+      ('null-owner',NULL,'jobs/non-uuid%_é/raw'),('different-owner','elsewhere','jobs/non-uuid%_é/raw'),
+      ('no-final-slash',NULL,'jobs/no-final-slash'),('empty-component',NULL,'jobs//raw'),
+      ('dot-component',NULL,'jobs/../raw'),('wrong-root',NULL,'jobs-other/non-uuid%_é/raw'),
+      ('upper-root',NULL,'JOBS/non-uuid%_é/raw'),('leading-root',NULL,'/jobs/non-uuid%_é/raw'),
+      ('engine-only','non-job-owner','sync-imports/original'),('no-path-owner',NULL,'sync-imports/other')`;
+    await db`INSERT INTO result_media SELECT id,storage_key FROM solver_evidence_artifacts`;
+    await db`INSERT INTO field_render_cache SELECT id,storage_key FROM solver_evidence_artifacts`;
+    await db`INSERT INTO remote_asset_references SELECT id,storage_key,
+      CASE WHEN id='engine-only' THEN NULL ELSE 'jobs/cached-'||id||'/original' END FROM solver_evidence_artifacts`;
+    const snapshot = async () => Promise.all([
+      db`SELECT to_jsonb(a) value FROM solver_evidence_artifacts a ORDER BY id`,
+      db`SELECT to_jsonb(m) value FROM result_media m ORDER BY id`,
+      db`SELECT to_jsonb(c) value FROM field_render_cache c ORDER BY id`,
+      db`SELECT to_jsonb(r) value FROM remote_asset_references r ORDER BY id`,
+    ]);
+    const before = await snapshot();
+    await db.begin(transaction => transaction.unsafe(migration));
+    const canonical = await definitions();
+    expect(canonical).toHaveLength(indexes.length);
+    expect(canonical.find(row => row.indexname === indexes[0])?.indexdef).toContain(
+      "WHERE (starts_with(storage_key, 'jobs/'::text) AND (engine_job_id IS DISTINCT FROM split_part(storage_key, '/'::text, 2)))");
+    for (const index of indexes) await db.unsafe("DROP INDEX public." + index);
+    expect(await prepareRetentionDirectoryIndexes(db)).toEqual({ tablePresent: true,
+      indexes: indexes.map(name => ({ name, action: "created" })) });
+    expect(await definitions()).toEqual(canonical);
+    expect((await prepareRetentionDirectoryIndexes(db)).indexes).toEqual(indexes.map(name => ({ name, action: "existing" })));
+    const prepared = await promisify(execFile)(process.execPath,
+      ["--import", "tsx", resolve(here, "../src/migrate.ts"), "--prepare-retention-directory-indexes"],
+      { cwd: resolve(here, "../../.."), env: { ...process.env, DATABASE_URL: url.toString() }, timeout: 30_000 });
+    expect(JSON.parse(prepared.stdout)).toEqual({ tablePresent: true,
+      indexes: indexes.map(name => ({ name, action: "existing" })) });
+    expect((await db`SELECT to_regclass('drizzle.__drizzle_migrations') journal`)[0].journal).toBeNull();
+
+    // The tiny artifact index excludes the 4096 ordinary matching-engine rows,
+    // but retains inherited NULLs and disagreements, including malformed paths.
+    expect(await db`SELECT id FROM solver_evidence_artifacts WHERE starts_with(storage_key,'jobs/')
+      AND engine_job_id IS DISTINCT FROM split_part(storage_key,'/',2) ORDER BY id`).toEqual(
+      ["different-owner", "dot-component", "empty-component", "no-final-slash", "null-owner"].map(id => ({ id })));
+    for (const key of ["engine-1", "non-uuid%_é", "elsewhere", "no-final-slash", "", "..", "non-job-owner", "missing"]) {
+      const prefix = `jobs/${key}/`;
+      const [owners] = await db`SELECT ARRAY(SELECT id FROM solver_evidence_artifacts
+        WHERE engine_job_id=${key} OR starts_with(storage_key,${prefix}) ORDER BY id) legacy,
+        ARRAY(SELECT id FROM solver_evidence_artifacts
+        WHERE engine_job_id=${key} OR (starts_with(storage_key,'jobs/')
+          AND engine_job_id IS DISTINCT FROM split_part(storage_key,'/',2)
+          AND split_part(storage_key,'/',2)=${key} AND starts_with(storage_key,${prefix})) ORDER BY id) indexed`;
+      expect(owners.indexed).toEqual(owners.legacy);
+    }
+    // Deliberately wrong definitions must be preserved and rejected for EVERY
+    // member, rather than silently accepting a same-name but broader index.
+    for (const index of indexes) {
+      const table = index.startsWith("solver_") ? "solver_evidence_artifacts" :
+        index.startsWith("result_") ? "result_media" : index.startsWith("field_") ? "field_render_cache" : "remote_asset_references";
+      await db.unsafe("DROP INDEX public." + index);
+      await db.unsafe(`CREATE INDEX ${index} ON public.${table}(id)`);
+      const collision = await definitions();
+      await expect(prepareRetentionDirectoryIndexes(db)).rejects.toThrow(/differs/);
+      expect(await definitions()).toEqual(collision);
+      await db.unsafe("DROP INDEX public." + index);
+      expect((await prepareRetentionDirectoryIndexes(db)).indexes.find(row => row.name === index)?.action).toBe("created");
+    }
+
+    const index = indexes[0]!;
+    await db.unsafe("DROP INDEX public." + index);
+    const writer = await db.reserve();
+    let building: Promise<unknown> | undefined;
+    try {
+      await writer.unsafe("BEGIN");
+      await writer.unsafe("LOCK TABLE solver_evidence_artifacts IN ROW EXCLUSIVE MODE");
+      building = db.unsafe(`CREATE INDEX CONCURRENTLY ${index} ON public.solver_evidence_artifacts
+        (split_part(storage_key,'/',2)) WHERE starts_with(storage_key,'jobs/')
+          AND engine_job_id IS DISTINCT FROM split_part(storage_key,'/',2)`).execute().catch(error => error);
+      let pid: number | undefined;
+      for (let i = 0; i < 250 && pid === undefined; i++) {
+        const [progress] = await db`SELECT p.pid FROM pg_stat_progress_create_index p JOIN pg_index i ON i.indexrelid=p.index_relid
+          WHERE p.datid=(SELECT oid FROM pg_database WHERE datname=current_database())
+            AND p.index_relid=to_regclass(${"public." + index}) AND NOT i.indisvalid`;
+        pid = progress?.pid;
+        if (pid === undefined) await delay(20);
+      }
+      expect(pid).toBeDefined();
+      await expect(prepareRetentionDirectoryIndexes(db)).rejects.toThrow(/still active/);
+      await db.begin(async transaction => {
+        await transaction.unsafe("SET LOCAL lock_timeout='1s'");
+        expect(await transaction`UPDATE solver_evidence_artifacts SET storage_key=storage_key WHERE id='null-owner' RETURNING id`).toHaveLength(1);
+      });
+      expect((await db`SELECT pg_cancel_backend(${pid!}) cancelled`)[0].cancelled).toBe(true);
+    } finally {
+      await writer.unsafe("ROLLBACK");
+      writer.release();
+      await building;
+    }
+    expect(await building).toMatchObject({ code: "57014" });
+    expect((await db`SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(${"public." + index})`)[0].indisvalid).toBe(false);
+    expect((await prepareRetentionDirectoryIndexes(db)).indexes).toEqual(indexes.map(name => ({ name,
+      action: name === index ? "rebuilt" : "existing" })));
+    await db.begin(transaction => transaction.unsafe(migration));
+    expect(await definitions()).toEqual(canonical);
+    expect(await snapshot()).toEqual(before);
+  } finally {
+    await db.end();
+    await admin!.unsafe(`DROP DATABASE "${name}"`);
+  }
+}, 120_000);
+
 it("normal migrate prepares 0223 online, recovers an interrupted build and preserves real FK protection", async () => {
   const name = dbName + "_payloads",
     url = new URL(targetUrl);
@@ -1133,6 +1258,13 @@ it("normal migrate prepares 0223 online, recovers an interrupted build and prese
     });
     expect((await prepareProgressiveUnresolvedPreciseIndex(db)).indexes).toEqual([
       { name: "progressive_cfd_units_unresolved_precise_idx", action: "existing" },
+    ]);
+    expect((await prepareRetentionDirectoryIndexes(db)).indexes).toEqual([
+      { name: "solver_evidence_artifacts_path_job_idx", action: "existing" },
+      { name: "result_media_path_job_idx", action: "existing" },
+      { name: "field_render_cache_path_job_idx", action: "existing" },
+      { name: "remote_asset_references_local_path_job_idx", action: "existing" },
+      { name: "remote_asset_references_cached_path_job_idx", action: "existing" },
     ]);
     const installedJournal = await readJournal();
     expect(installedJournal.length).toBeGreaterThan(n);

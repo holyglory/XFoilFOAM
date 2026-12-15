@@ -30,7 +30,7 @@ async function inspect(
 type PartialIndex = {
   table: string;
   name: string;
-  columns: readonly string[];
+  columns: readonly (string | { jobDirectory: string })[];
   include?: readonly string[];
   predicate?: string;
 };
@@ -92,6 +92,43 @@ export function prepareProgressiveUnresolvedPreciseIndex(sql: Sql) {
   ]);
 }
 
+export function prepareRetentionDirectoryIndexes(sql: Sql) {
+  return preparePartialIndexes(sql, 252, [
+    {
+      table: "solver_evidence_artifacts",
+      name: "solver_evidence_artifacts_path_job_idx",
+      columns: [{ jobDirectory: "storage_key" }],
+      predicate:
+        "(starts_with(storage_key, 'jobs/'::text) AND " +
+        "(engine_job_id IS DISTINCT FROM split_part(storage_key, '/'::text, 2)))",
+    },
+    {
+      table: "result_media",
+      name: "result_media_path_job_idx",
+      columns: [{ jobDirectory: "storage_key" }],
+      predicate: "starts_with(storage_key, 'jobs/'::text)",
+    },
+    {
+      table: "field_render_cache",
+      name: "field_render_cache_path_job_idx",
+      columns: [{ jobDirectory: "storage_key" }],
+      predicate: "starts_with(storage_key, 'jobs/'::text)",
+    },
+    {
+      table: "remote_asset_references",
+      name: "remote_asset_references_local_path_job_idx",
+      columns: [{ jobDirectory: "local_storage_key" }],
+      predicate: "starts_with(local_storage_key, 'jobs/'::text)",
+    },
+    {
+      table: "remote_asset_references",
+      name: "remote_asset_references_cached_path_job_idx",
+      columns: [{ jobDirectory: "cached_storage_key" }],
+      predicate: "starts_with(cached_storage_key, 'jobs/'::text)",
+    },
+  ]);
+}
+
 /** Use one autocommit backend, including the family lock. Only repair an
  * invalid index whose complete catalog definition belongs to this family. */
 async function preparePartialIndexes(
@@ -107,8 +144,11 @@ async function preparePartialIndexes(
     await session`SELECT pg_advisory_lock(${migration}::int,1)`;
     locked = true;
     for (const { table, columns, name, predicate, include = [] } of specs) {
+      const identifiers = columns.map((column) =>
+        typeof column === "string" ? column : column.jobDirectory,
+      );
       if (
-        ![table, ...columns, ...include, name].every((s) =>
+        ![table, ...identifiers, ...include, name].every((s) =>
           /^[a-z][a-z0-9_]{0,62}$/.test(s),
         )
       )
@@ -118,8 +158,15 @@ async function preparePartialIndexes(
         await session`SELECT to_regclass(${target}) IS NOT NULL AS present`;
       if (!catalog.present) continue;
       tablePresent = true;
+      // Only this fixed expression is supported; its column still passes the
+      // identifier guard above. Never accept arbitrary expression SQL.
+      const keys = columns.map((column) =>
+        typeof column === "string"
+          ? column
+          : `split_part(${column.jobDirectory}, '/'::text, 2)`,
+      );
       const suffix =
-        ` ON ${target} USING btree (${columns.join(", ")})` +
+        ` ON ${target} USING btree (${keys.join(", ")})` +
         (include.length ? ` INCLUDE (${include.join(", ")})` : "") +
         (predicate === undefined ? "" : ` WHERE ${predicate}`);
       const expected = "CREATE INDEX " + name + suffix;
