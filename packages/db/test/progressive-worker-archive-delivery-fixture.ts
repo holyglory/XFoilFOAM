@@ -227,6 +227,9 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       let brokerRequest: Record<string, unknown>;
       let brokerVerified = false;
       let rejectReceipt = true;
+      let custodyStatus = 409;
+      let custodyRequests = 0;
+      let uploads = 0;
       const canonical = {
         resultId: (source.receipt as { resultId: string }).resultId,
         resultAttemptId: (source.receipt as { resultAttemptId: string })
@@ -267,6 +270,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
           );
         }
         if (url === capability) {
+          uploads++;
           expect(init?.method).toBe("PUT");
           expect(
             new Headers(init?.headers).has("x-xfoilfoam-solver-token"),
@@ -285,6 +289,8 @@ export async function verifyProgressiveWorkerArchiveDelivery(
           expect(init?.method).toBe("POST");
           expect(JSON.parse(String(init?.body))).toEqual({});
           expect(rejectReceipt).toBe(true);
+          custodyRequests++;
+          if (custodyStatus === 200) return Response.json({});
           return Response.json(
             { error: "exact bound progressive custody is unavailable" },
             { status: 409 },
@@ -346,30 +352,44 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         });
       });
       const engine = {} as EngineClient;
-      expect(
-        await deliverNextProgressiveWorkerArchive(connection, engine),
-      ).toBe(false);
-      const [failed] =
-        await connection.execute(sql`SELECT attempt_count, claim_token, retry_after > clock_timestamp() AS delayed,
-        last_error FROM progressive_worker_archive_deliveries WHERE sim_job_id = ${executionId}::uuid`);
-      expect(failed).toMatchObject({
-        attempt_count: 2,
-        claim_token: null,
-        delayed: true,
-        last_error: "Progressive archive import did not return exact custody",
-      });
-      const calls = fetcher.mock.calls.length;
-      expect(
-        await deliverNextProgressiveWorkerArchive(connection, engine),
-      ).toBe(false);
-      expect(fetcher).toHaveBeenCalledTimes(calls);
-      await makeDue();
+      // Both a refused request and a successful response without a receipt
+      // must retain the original bundle until the next due delivery.
+      for (const [status, attempts, error] of [
+        [409, 2, "Progressive archive broker custody failed (409)"],
+        [200, 3, "Progressive archive import did not return exact custody"],
+      ] as const) {
+        custodyStatus = status;
+        expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        const [failed] = await connection.execute(sql`SELECT attempt_count, claim_token,
+          retry_after > clock_timestamp() AS delayed, last_error
+          FROM progressive_worker_archive_deliveries WHERE sim_job_id = ${executionId}::uuid`);
+        expect(failed).toMatchObject({
+          attempt_count: attempts,
+          claim_token: null,
+          delayed: true,
+          last_error: error,
+        });
+        expect(custodyRequests).toBe(attempts - 1);
+        expect(uploads).toBe(1);
+        expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+          WHERE sim_job_id = ${executionId}::uuid AND point_content_signature = ${source.point_content_signature}`)).toHaveLength(0);
+        expect(await readFile(join(root, bundleKey))).toEqual(bundleBytes);
+        const calls = fetcher.mock.calls.length;
+        expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        expect(fetcher).toHaveBeenCalledTimes(calls);
+        await makeDue();
+      }
       rejectReceipt = false;
       expect(
         await deliverNextProgressiveWorkerArchive(connection, engine),
       ).toBe(true);
-      expect(brokerRequests).toHaveLength(2);
+      expect(brokerRequests).toHaveLength(3);
       expect(brokerRequests[0]).toEqual(brokerRequests[1]);
+      expect(brokerRequests[0]).toEqual(brokerRequests[2]);
+      expect(custodyRequests).toBe(2);
+      expect(uploads).toBe(1);
+      expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+        WHERE sim_job_id = ${executionId}::uuid AND point_content_signature = ${source.point_content_signature}`)).toHaveLength(1);
       expect(await claimProgressiveWorkerArchive(connection)).toBeNull();
       expect(
         await connection.execute(
