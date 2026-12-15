@@ -254,6 +254,7 @@ it("classifies a healthy settled precise job through the native verifier after a
           targetId, stage: 3, recipeId, tokens: [token], units: [{ unitId, token, alpha, activeBudgetSeconds: 900 }] },
         request: { execution_id: id, airfoil: { name: String(context.slug) }, chord_lengths: [0.987654], speeds: [19.876543],
           aoa: { angles: [alpha] }, expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "classification-regression",
+          expected_solver_budget_version: 2, expected_mesh_recovery_version: 3,
           solver: { warm_start: true }, resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
       const runtime = { ...OPENCFD_2606_ENGINE, build_id: "classification-regression", application_source_sha256: analysisContentHash({ namespace }) };
       const payload = { aoa_deg: alpha, case_slug: `a${alpha}`, fidelity: "rans", rans_hold_certificate: null, cl: 0.6, cd: 0.02, cm: -0.03,
