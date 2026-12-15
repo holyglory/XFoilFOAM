@@ -3729,6 +3729,17 @@ async function rebalanceRepairFieldScales(
       sourceMode: opts.sourceMode,
       remote: opts.remote,
     });
+    // Validate the entire response before activating any new scale or
+    // registering any field. Per-row checks alone let parallel siblings
+    // publish a partial presentation when a later artifact was corrupt.
+    const artifacts = rendered.flatMap(row => row.media);
+    for (let offset = 0; offset < artifacts.length; offset += 4) {
+      const verified = await Promise.allSettled(artifacts.slice(offset, offset + 4).map(media =>
+        verifyRenderedMediaBytes(storageKeyOf(media.url), media.sha256, media.byte_size),
+      ));
+      const failure = verified.find((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+      if (failure) throw failure.reason;
+    }
     for (const plan of plans) {
       renderedByField.set(
         plan.group.field,

@@ -107,6 +107,12 @@ export const RESULT_MEDIA_REPAIR_STORAGE_RETRY_MS = 2 * 60_000;
 export const RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR =
   "render returned but complete media could not be proven and the repair obligation did not settle";
 
+/** Frozen before R27 shipped. Never advance this cutoff: apply, claims,
+ * failures and later completed-to-reclaimed cycles write a newer updatedAt,
+ * so none can receive a second refund. The server clock must also have passed
+ * the cutoff before apply may write its one remaining existing slot. */
+export const RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF = "2026-12-15T05:29:06.000Z";
+
 export interface ReclaimedRansScaleMediaIdentity {
   mediaId: string;
   colorScaleId: string;
@@ -143,8 +149,9 @@ export interface ReclaimedRansScaleRepairTarget {
 
 /** Opt-in recovery of the old silent registration failure. Never called by
  * discovery. Both modes revalidate the complete pinned scope under locks; apply
- * grants attempt 4 without erasing the three failures or changing any evidence.
- * Requiring max_attempts=3 and reclaim AFTER the block makes replay impossible. */
+ * refunds one existing presentation slot without changing the max-3 policy or
+ * any evidence. Only blocks predating the frozen R27 cutoff can qualify;
+ * post-apply failures and fresh reclaim cycles can never qualify again. */
 export async function requeueReclaimedRansScaleRepairs(db: DB, opts: {
   mode: "dry-run" | "apply";
   targets: readonly ReclaimedRansScaleRepairTarget[];
@@ -290,6 +297,8 @@ export async function requeueReclaimedRansScaleRepairs(db: DB, opts: {
           AND repair.max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS} AND repair.claim_token IS NULL AND repair.claim_expires_at IS NULL
           AND repair.claimed_at IS NULL AND repair.completed_at IS NULL AND repair.downstream_finalized_at IS NULL
           AND repair.last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR} AND repair."updatedAt"=${target.blockedAt}::timestamptz
+          AND repair."updatedAt"<${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
+          AND clock_timestamp()>=${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
           AND repair.evidence_signature=concat_ws(':',attempt.engine_job_id,attempt.engine_case_slug,manifest.sha256)
           AND attempt.status='done' AND attempt.source='solved' AND attempt.regime='rans'
           AND attempt.evidence_payload->>'fidelity'='rans' AND attempt.valid_for_polar AND attempt.converged
@@ -401,10 +410,12 @@ export async function requeueReclaimedRansScaleRepairs(db: DB, opts: {
     }
     if (opts.mode === 'apply') {
       const changed = await tx.execute(sql`UPDATE result_media_repairs SET state='pending',
-        max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS + 1}, last_error=NULL,
+        attempt_count=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS - 1}, last_error=NULL,
         next_attempt_at=clock_timestamp(), completed_at=NULL, downstream_finalized_at=NULL,"updatedAt"=clock_timestamp()
         WHERE result_id IN (${ids}) AND state='blocked' AND attempt_count=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS}
           AND max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS} AND last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR}
+          AND "updatedAt"<${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
+          AND clock_timestamp()>=${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
         RETURNING id`);
       if (changed.length !== opts.expectedCount) throw new Error("Pinned reclaimed RANS scale repair changed during recovery");
     }
