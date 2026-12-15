@@ -916,7 +916,7 @@ async function withSelectedMediaRecovery(label:string, unsteady:boolean,
   const restore=new Error(`rollback selected media ${label}`);
   const configured=scopedMediaObjectStore(null);
   try {
-    await expect(db.transaction(async rawTx=>{
+    await db.transaction(async rawTx=>{
       const connection=rawTx as unknown as DB;
       const fixture=await createSolvedResult(`selected-${label}`,{connection,unsteady,
         // A selected operator correction owns settled evidence. PRECALC media
@@ -939,7 +939,12 @@ async function withSelectedMediaRecovery(label:string, unsteady:boolean,
         eq(simUransVerifyQueue.revisionId,revisionId),inArray(simUransVerifyQueue.state,['pending','running'])))).toEqual([]);
       await verify(connection,fixture,engine,configured.setStore);
       throw restore;
-    })).rejects.toBe(restore);
+    });
+    throw new Error("Selected media fixture committed instead of rolling back");
+  } catch (error) {
+    // Swallow only the intentional rollback. Keep the actual assertion or
+    // database error, including its original stack and comparison.
+    if (error !== restore) throw error;
   } finally {configured.restore();}
 }
 
@@ -5788,7 +5793,7 @@ describe("durable result media repair", () => {
     });
 
     it('fences expired renderers and refuses to restore a selection that drifts during rendering',async()=>{
-      await withSelectedMediaRecovery('renderer-fences',false,async(connection,fixture)=>{
+      await withSelectedMediaRecovery('renderer-fences',false,async(connection,fixture,engine)=>{
         await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),eq(resultMedia.field,'pressure')));
         const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
         const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
@@ -5809,11 +5814,15 @@ describe("durable result media repair", () => {
         const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
         const before=await selectedMediaScientificState(connection,fixture);
         const mediaBefore=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
-        const engine=engineWith({render:async(job,request)=>{
+        const render=vi.spyOn(engine,'renderDefaultMedia').mockImplementation(async(job,request)=>{
           await connection.update(results).set({currentResultAttemptId:null}).where(eq(results.id,fixture.resultId));
           return completeMediaResponse(job,request);
-        }});
-        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,blocked:1,completed:0});
+        });
+        const outcome=await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]});
+        expect(render).toHaveBeenCalled();
+        expect(outcome,outcome.refused.map(item=>item.reason).join(', ')).toMatchObject({claimed:1,blocked:1,completed:0});
+        const [stopped]=await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id));
+        expect(stopped).toMatchObject({state:'blocked',claimToken:null,attemptCount:3,selectedRecoveryReceiptId:receiptId});
         const after=await selectedMediaScientificState(connection,fixture);
         expect(after.attempts).toEqual(before.attempts);
         expect(after.classifications).toEqual(before.classifications);
