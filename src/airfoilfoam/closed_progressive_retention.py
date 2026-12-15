@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from .evidence_runtime import EvidenceCleanupError, _atomic_create_json
 from .evidence_store import MAX_EVIDENCE_MANIFEST_BYTES, _size_and_sha256
-from .openfoam.dialects import force_coefficient_file_generation
+from .force_coefficient_files import force_coefficient_file_generation
 from .retention import JobRetentionRefused, _job_retention_guard
 
 

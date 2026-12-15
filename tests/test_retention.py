@@ -1057,6 +1057,79 @@ def test_api_running_guard_and_delete_status_codes(tmp_path):
     assert client.delete("/jobs/retention-api-missing").status_code == 404
 
 
+@pytest.mark.parametrize("first_import", ["automatic_retention", "closed_progressive_retention"])
+def test_sweeper_retention_imports_only_docker_copy_sources(tmp_path, first_import):
+    import shlex
+    import subprocess
+    import sys
+    import textwrap
+
+    from airfoilfoam.force_coefficient_files import FORCE_COEFFICIENT_FILENAMES, force_coefficient_file_generation
+    from airfoilfoam.openfoam import dialects
+
+    assert dialects.force_coefficient_file_generation is force_coefficient_file_generation
+    assert tuple(dict.fromkeys(d.coefficient_filename for d in dialects._DIALECTS)) == FORCE_COEFFICIENT_FILENAMES
+    repo = Path(__file__).resolve().parents[1]
+    image = tmp_path / "image"
+    stage = None
+    # Derive membership from the real Dockerfile rather than a second file list.
+    for line in (repo / "docker/Dockerfile.node").read_text().replace("\\\n", " ").splitlines():
+        parts = shlex.split(line, comments=True)
+        if not parts:
+            continue
+        if parts[0] == "FROM":
+            stage = parts[-1]
+        if stage == "sweeper" and parts[0] == "COPY" and any(p.startswith("src/airfoilfoam/") for p in parts[1:-1]):
+            destination = image / Path(parts[-1]).relative_to("/")
+            destination.mkdir(parents=True, exist_ok=True)
+            for source in parts[1:-1]:
+                assert source.startswith("src/airfoilfoam/") and (repo / source).is_file()
+                shutil.copyfile(repo / source, destination / Path(source).name)
+    source_root = image / "app/src"
+    assert (source_root / "airfoilfoam/__init__.py").is_file()
+    assert not (source_root / "airfoilfoam/openfoam").exists()
+    assert not (source_root / "airfoilfoam/models.py").exists()
+    probe = textwrap.dedent("""\
+        import importlib
+        from importlib.machinery import PathFinder
+        from pathlib import Path
+        import sys
+
+        root = Path(sys.argv[1]).resolve()
+        class ShippedPackageFinder:
+            @staticmethod
+            def find_spec(fullname, path=None, target=None):
+                if fullname == "airfoilfoam" or fullname.startswith("airfoilfoam."):
+                    spec = PathFinder.find_spec(fullname, [str(root)] if path is None else path)
+                    if spec is None or spec.origin is None or not Path(spec.origin).resolve().is_relative_to(root):
+                        raise ModuleNotFoundError(fullname + " is absent from the Docker COPY files")
+                    return spec
+        # Refuse editable installs and other full-tree fallbacks, even in this venv.
+        sys.meta_path.insert(0, ShippedPackageFinder())
+        importlib.import_module("airfoilfoam." + sys.argv[2])
+        from airfoilfoam.automatic_retention import main
+        from airfoilfoam.closed_progressive_retention import reclaim_closed_progressive_files
+        from airfoilfoam.working_file_recovery import recover
+        from airfoilfoam.force_coefficient_files import FORCE_COEFFICIENT_FILENAMES, force_coefficient_file_generation
+
+        assert all(callable(f) for f in (main, reclaim_closed_progressive_files, recover))
+        assert "airfoilfoam.openfoam" not in sys.modules and "numpy" not in sys.modules
+        for filename in FORCE_COEFFICIENT_FILENAMES:
+            stem = Path(filename).stem
+            assert force_coefficient_file_generation(filename) == (filename, -1)
+            for digits in ("0", "12", "012"):
+                assert force_coefficient_file_generation(stem + "_" + digits + ".dat") == (filename, int(digits))
+            for digits in ("-1", "1.5", "١", ""):
+                assert force_coefficient_file_generation(stem + "_" + digits + ".dat") is None
+        assert force_coefficient_file_generation("unrelated.dat") is None
+    """)
+    result = subprocess.run(
+        [sys.executable, "-IB", "-c", probe, str(source_root), first_import],
+        cwd=image, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path):
     from airfoilfoam.closed_progressive_retention import _preserved_solver_tree
 

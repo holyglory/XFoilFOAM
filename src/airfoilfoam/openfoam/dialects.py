@@ -12,6 +12,12 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..force_coefficient_files import (
+    FORCE_COEFFICIENT_FILENAMES,
+    FOUNDATION_COEFFICIENT_FILENAME,
+    OPENCFD_COEFFICIENT_FILENAME,
+    force_coefficient_file_generation,
+)
 from ..models import (
     ALL_IMAGE_FIELDS,
     EngineCapabilities,
@@ -183,7 +189,7 @@ FOUNDATION_14_IDENTITY = EngineIdentity(
 OPENCFD_2606 = OpenCfdDialect(
     identity=OPENCFD_2606_IDENTITY,
     queue_name="openfoam-opencfd-2606-numerics-2",
-    coefficient_filename="coefficient.dat",
+    coefficient_filename=OPENCFD_COEFFICIENT_FILENAME,
     force_libraries=("forces",),
     force_interval_key="writeInterval",
     steady_solver_command="simpleFoam",
@@ -200,7 +206,7 @@ OPENCFD_2606 = OpenCfdDialect(
 FOUNDATION_14 = Foundation14Dialect(
     identity=FOUNDATION_14_IDENTITY,
     queue_name="openfoam-foundation-14",
-    coefficient_filename="forceCoeffs.dat",
+    coefficient_filename=FOUNDATION_COEFFICIENT_FILENAME,
     force_libraries=('"libforces.so"',),
     force_interval_key="timeInterval",
     steady_solver_command="foamRun -solver incompressibleFluid",
@@ -244,31 +250,6 @@ def dialect_for_runner(runner) -> OpenFoamDialect:
             raise UnsupportedEngineIdentity("Request-scoped flow dialect differs from the worker engine")
         return scoped
     return base
-
-
-FORCE_COEFFICIENT_FILENAMES: tuple[str, ...] = tuple(
-    dict.fromkeys(dialect.coefficient_filename for dialect in _DIALECTS)
-)
-
-
-def force_coefficient_file_generation(name: str) -> tuple[str, int] | None:
-    """Return (dialect filename, generation), or None for an unrelated name.
-
-    The classic filename is generation -1. OpenFOAM restart output uses
-    ``<stem>_<nonnegative decimal integer>.dat``; only ASCII digits count.
-    """
-    for filename in FORCE_COEFFICIENT_FILENAMES:
-        if name == filename:
-            return filename, -1
-        stem = Path(filename).stem
-        match = re.fullmatch(rf"{re.escape(stem)}_([0-9]+)\.dat", name)
-        if match is not None:
-            try:
-                return filename, int(match.group(1))
-            except ValueError:
-                # An unbounded digit string is not a usable generation name.
-                return None
-    return None
 
 
 def current_force_coefficient_file(directory: Path, filename: str) -> Path | None:

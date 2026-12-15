@@ -35,7 +35,7 @@ HISTORICAL_NODE_READERS = ("apps/api/src/historical-worker-restore.ts", "apps/ap
                           "packages/core/src/registered-archive-read.ts")
 HISTORICAL_GATEWAY_MODULES = {"api.main": "src/airfoilfoam/api/main.py",
                               "historical_raw_restore": "src/airfoilfoam/historical_raw_restore.py"}
-ENGINE_MODULES = ("retention", "evidence_store", "evidence_runtime", "config", "jobs", "tasks")
+ENGINE_MODULES = ("retention", "evidence_store", "evidence_runtime", "config", "jobs", "tasks", "force_coefficient_files")
 NODE_FILES = ("apps/sweeper/src/progressive-archive-reclaim.ts", "apps/sweeper/src/config.ts",
               "packages/core/src/remote-hub-url.ts", "packages/db/src/progressive-evidence-custody.ts",
               "packages/db/src/client.ts", "apps/sweeper/src/retention.ts", "pnpm-lock.yaml", "package.json",
@@ -311,7 +311,9 @@ def source_package(repo):
             "historicalNodeHashes": {p: digest(source(revision, p)) for p in HISTORICAL_NODE_READERS},
             "historicalGatewayHashes": {n: digest(source(revision, p)) for n,p in HISTORICAL_GATEWAY_MODULES.items()},
             "nodeHashes": {p: sorted({digest(source(ref, p)) for ref in (RUNTIME_BASE, revision)}) for p in NODE_FILES},
-            "engineHashes": {n: digest(source(RUNTIME_BASE, f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
+            # The extracted parser is new source; keep the existing engine primitives pinned.
+            "engineHashes": {n: digest(source(revision if n == "force_coefficient_files" else RUNTIME_BASE,
+                                              f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
 
 
 def run_remote(package, target):
