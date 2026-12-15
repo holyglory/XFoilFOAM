@@ -1,7 +1,7 @@
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, expect, it, vi } from "vitest";
 import type { DB } from "@aerodb/db";
-import { OPENCFD_2606_ENGINE } from "@aerodb/engine-client";
+import { OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
 
 const hooks = vi.hoisted(() => ({
   bind: vi.fn(),
@@ -9,6 +9,8 @@ const hooks = vi.hoisted(() => ({
   compose: vi.fn(),
   reserved: vi.fn(),
   active: vi.fn(),
+  pressure: vi.fn(),
+  phase: vi.fn(),
 }));
 
 vi.mock("@aerodb/db", async () => {
@@ -26,8 +28,23 @@ vi.mock("@aerodb/db", async () => {
 vi.mock("../src/progressive-cfd-jobs", () => ({
   composeProgressiveCfdJob: hooks.compose,
 }));
+vi.mock("../src/submit-lifecycle", async () => {
+  const actual = await vi.importActual<typeof import("../src/submit-lifecycle")>("../src/submit-lifecycle");
+  return { ...actual, solverQueuePressure: hooks.pressure };
+});
+vi.mock("../src/progressive-phase-diagnostics", async () => {
+  const actual = await vi.importActual<typeof import("../src/progressive-phase-diagnostics")>("../src/progressive-phase-diagnostics");
+  return {
+    ...actual,
+    observeSweeperPhase: <T>(phase: Parameters<typeof actual.observeSweeperPhase>[0], work: () => Promise<T>) => {
+      hooks.phase(phase);
+      return actual.observeSweeperPhase(phase, work);
+    },
+  };
+});
 
 import { prepareProgressiveRemoteDispatch } from "../src/progressive-remote-admission";
+import { admitProgressiveCfdBatch } from "../src/progressive-admission";
 
 afterEach(() => vi.resetAllMocks());
 
@@ -147,6 +164,9 @@ it("does not hold the solver row lock while a candidate claim is running", async
     expect.anything(),
     expect.objectContaining({ campaignLockMode: "skip" }),
   );
+  expect(hooks.phase.mock.calls.map(([phase]) => phase)).toEqual([
+    "remote_admission", "remote_claim", "remote_compose", "remote_bind",
+  ]);
 });
 
 it("keeps the transaction bounds when a nonblocking campaign claim skips a busy row", async () => {
@@ -224,6 +244,34 @@ it("keeps the transaction bounds when a nonblocking campaign claim skips a busy 
   const timeouts = execute.mock.calls.map(([statement]) => new PgDialect().sqlToQuery(statement).sql)
     .filter((statement) => /lock_timeout|statement_timeout/.test(statement));
   expect(timeouts).toEqual(["SET LOCAL lock_timeout = '10s'; SET LOCAL statement_timeout = '15s'; SET LOCAL jit = off"]);
+  expect(hooks.phase.mock.calls.map(([phase]) => phase)).toEqual([
+    "remote_admission", "remote_claim", "remote_claim", "remote_compose", "remote_bind",
+  ]);
+});
+
+it.each([false, true])("observes the local unit claim without changing its outcome (failed=%s)", async (failed) => {
+  const execute = vi.fn()
+    .mockResolvedValueOnce([{ remote_solver_enabled: false }])
+    .mockResolvedValueOnce([{ id: "epoch" }])
+    .mockResolvedValueOnce([{ enabled: true, cpu_slots: 4, max_concurrent_jobs: 4, admission_jit: "off" }])
+    .mockResolvedValue([]);
+  const db = {
+    transaction: (run: (connection: DB) => Promise<unknown>) => run({ execute } as unknown as DB),
+  } as unknown as DB;
+  const error = new Error("exact local claim error");
+  hooks.pressure.mockResolvedValue(0);
+  if (failed) hooks.claim.mockRejectedValue(error);
+  else hooks.claim.mockResolvedValue([]);
+  const work = admitProgressiveCfdBatch(db, {} as EngineClient, { meshRecoveryVersion: 1, solverBudgetVersion: 2 });
+  if (failed) await expect(work).rejects.toBe(error);
+  else await expect(work).resolves.toEqual({ kind: "idle" });
+  expect(hooks.phase.mock.calls.map(([phase]) => phase)).toEqual(["local_admission", "local_claim"]);
+  expect(hooks.claim).toHaveBeenCalledOnce();
+  expect(hooks.claim).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    campaignLockMode: "skip", requireSweeperEnabled: true, solverBudgetVersion: 2,
+    checkpointContinuationsOnly: false, leaseSeconds: 120,
+  }));
+  expect(hooks.compose).not.toHaveBeenCalled();
 });
 
 it("defers exact cells owned by another active promise before inserting a successor", async () => {

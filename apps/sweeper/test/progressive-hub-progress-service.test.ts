@@ -1,9 +1,22 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { DB, Sql } from "@aerodb/db";
 import { acknowledgeProgressiveRemoteStops } from "../src/progressive-remote-stop-receipt";
 import { reconcileProgressiveRemoteProgress } from "../src/progressive-remote-progress";
 import { runProgressiveHubProgressService } from "../src/progressive-hub-progress-service";
 import { prepareProgressiveRemoteFleet } from "../src/progressive-remote-admission";
+import { createSweeperPhaseDiagnostics } from "../src/progressive-phase-diagnostics";
+const phaseDiagnostics = vi.hoisted(() => ({
+  observe: undefined as typeof import("../src/progressive-phase-diagnostics").observeSweeperPhase | undefined,
+}));
+vi.mock("../src/progressive-phase-diagnostics", async () => {
+  const actual = await vi.importActual<typeof import("../src/progressive-phase-diagnostics")>("../src/progressive-phase-diagnostics");
+  return {
+    ...actual,
+    observeSweeperPhase: <T>(phase: Parameters<typeof actual.observeSweeperPhase>[0], work: () => Promise<T>) =>
+      (phaseDiagnostics.observe ?? actual.observeSweeperPhase)(phase, work),
+  };
+});
 vi.mock("../src/progressive-remote-admission", () => ({
   prepareProgressiveRemoteFleet: vi.fn(),
 }));
@@ -15,6 +28,7 @@ vi.mock("../src/progressive-remote-progress", () => ({
   reconcileProgressiveRemoteProgress: vi.fn(),
 }));
 afterEach(() => {
+  phaseDiagnostics.observe = undefined;
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.useRealTimers();
@@ -341,4 +355,226 @@ it("applies new reports while an assignment refill is still pending and waits fo
     await running;
   }
   expect(finished).toBe(true);
+});
+
+function diagnosticFixture(now = () => Date.now()) {
+  vi.useFakeTimers();
+  const histogram = {
+    count: 1, max: 250_000_000,
+    enable: vi.fn(), disable: vi.fn(), reset: vi.fn(),
+  };
+  const delay = vi.fn(() => histogram as unknown as ReturnType<typeof monitorEventLoopDelay>);
+  const utilization = vi.fn((previous?: ReturnType<typeof performance.eventLoopUtilization>) =>
+    previous
+      ? { active: 1200, idle: 300, utilization: 0.8 }
+      : { active: 0, idle: 0, utilization: 0 });
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  return {
+    observe: createSweeperPhaseDiagnostics({ now, delay, utilization }),
+    histogram, delay, utilization, log,
+    events: () => log.mock.calls.map(([line]) => JSON.parse(String(line))),
+  };
+}
+
+describe("slow sweeper phase diagnostics", () => {
+  it.each([false, true])("times the real progress-service batch through a slow reconciliation (failed=%s)", async (failed) => {
+    const service = fixture();
+    const scope = diagnosticFixture();
+    phaseDiagnostics.observe = scope.observe;
+    const error = new Error("report reconciliation failed");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    let finish!: () => void;
+    vi.mocked(reconcileProgressiveRemoteProgress).mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => failed ? reject(error) : resolve({
+        applied: 0, indexed: 0, stopped: 0, settled: 0, waiting: 1, errors: [],
+      });
+    }));
+    const owner = new AbortController();
+    const running = runProgressiveHubProgressService(service.db, service.notifications, owner.signal);
+    try {
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(scope.events()).toEqual([
+        expect.objectContaining({ phase: "hub_progress_batch", active: 1, completed: 0 }),
+        expect.objectContaining({ phase: "report_reconciliation", active: 1, completed: 0 }),
+      ]);
+      expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledOnce();
+    } finally {
+      owner.abort();
+      finish();
+      await running;
+    }
+    expect(service.unlisten).toHaveBeenCalledOnce();
+    expect(prepareProgressiveRemoteFleet).not.toHaveBeenCalled();
+    if (failed) {
+      expect(errors).toHaveBeenCalledOnce();
+      expect(errors).toHaveBeenCalledWith("[sweeper] progressive hub progress failed:", error.message);
+    } else expect(errors).not.toHaveBeenCalled();
+    expect(scope.histogram.disable).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(29_900);
+    expect(scope.events().slice(2)).toEqual([
+      expect.objectContaining({ phase: "hub_progress_batch", active: 0, completed: 1, failed: Number(failed), slowCompleted: 1 }),
+      expect.objectContaining({ phase: "report_reconciliation", active: 0, completed: 1, failed: Number(failed), slowCompleted: 1 }),
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps fast success and synchronous failure quiet and releases the sampler", async () => {
+    const scope = diagnosticFixture();
+    const result = { payload: "private-result" };
+    const error = new Error("private-driver-error");
+    await expect(scope.observe("local_claim", async () => result)).resolves.toBe(result);
+    await expect(scope.observe("remote_claim", () => { throw error; })).rejects.toBe(error);
+    expect(scope.log).not.toHaveBeenCalled();
+    expect(scope.delay.mock.calls).toEqual([[{ resolution: 100 }], [{ resolution: 100 }]]);
+    expect(scope.histogram.enable).toHaveBeenCalledTimes(2);
+    expect(scope.histogram.disable).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([false, true])("reports a slow settled phase with monotonic time (failed=%s)", async (failed) => {
+    let elapsed = 0;
+    const scope = diagnosticFixture(() => elapsed);
+    const result = { id: "private-result-id", payload: "private-result-body" };
+    const error = new Error("private-SQL-and-bound-values");
+    const work = scope.observe("remote_claim", async () => {
+      elapsed = 2500;
+      vi.setSystemTime(Date.now() - 60_000);
+      if (failed) throw error;
+      return result;
+    });
+    if (failed) await expect(work).rejects.toBe(error);
+    else await expect(work).resolves.toBe(result);
+    expect(scope.events()).toEqual([expect.objectContaining({
+      component: "sweeper-slow-phase", phase: "remote_claim", sampleIntervalMs: 100,
+      active: 0, completed: 1, failed: Number(failed), slowCompleted: 1,
+      elapsedMaxMs: 2500, oldestActiveMs: 0,
+      sample: expect.objectContaining({
+        elapsedMs: 2500, eventLoopDelayMaxMs: 250, samplerDelayMaxMs: 2400,
+        eventLoopUtilization: 0.8, eventLoopActiveMs: 1200, eventLoopIdleMs: 300,
+        processCpuUserMs: expect.any(Number), processCpuSystemMs: expect.any(Number),
+        rssBytes: expect.any(Number), heapUsedBytes: expect.any(Number), externalBytes: expect.any(Number),
+      }),
+    })]);
+    const [event] = scope.events();
+    expect(Date.parse(event.timestamp)).toBe(Date.now());
+    expect(Date.parse(event.sample.startedAt) - Date.parse(event.timestamp)).toBe(60_000);
+    expect(JSON.stringify(scope.events())).not.toContain("private-");
+    expect(scope.histogram.disable).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("shares one sampler across overlapping phases and retains rate-limited completion counts", async () => {
+    const scope = diagnosticFixture();
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    let failProgress!: (error: Error) => void;
+    const first = scope.observe("remote_claim", () => new Promise<void>((resolve) => { finishFirst = resolve; }));
+    const second = scope.observe("remote_claim", () => new Promise<void>((resolve) => { finishSecond = resolve; }));
+    const progress = scope.observe("report_reconciliation", () => new Promise<void>((_resolve, reject) => { failProgress = reject; }));
+    const error = new Error("private-report-payload");
+    const rejected = expect(progress).rejects.toBe(error);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(scope.log).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(scope.events()).toEqual([
+      expect.objectContaining({ phase: "remote_claim", active: 2, completed: 0, oldestActiveMs: 2000 }),
+      expect.objectContaining({ phase: "report_reconciliation", active: 1, completed: 0, oldestActiveMs: 2000 }),
+    ]);
+    expect(scope.delay).toHaveBeenCalledOnce();
+    expect(scope.histogram.enable).toHaveBeenCalledOnce();
+    finishFirst();
+    await first;
+    expect(scope.histogram.disable).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    finishSecond();
+    failProgress(error);
+    await Promise.all([second, rejected]);
+    expect(scope.histogram.disable).toHaveBeenCalledOnce();
+    expect(scope.log).toHaveBeenCalledTimes(2);
+    // Only the unreferenced trailing report remains after all application work.
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(29_900);
+    expect(scope.events().slice(2)).toEqual([
+      expect.objectContaining({ phase: "remote_claim", active: 0, completed: 2, failed: 0, slowCompleted: 2, elapsedMaxMs: 2100 }),
+      expect.objectContaining({ phase: "report_reconciliation", active: 0, completed: 1, failed: 1, slowCompleted: 1, elapsedMaxMs: 2100 }),
+    ]);
+    expect(JSON.stringify(scope.events())).not.toContain("private-");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["setup", "sample", "completion", "logging"] as const)(
+    "preserves the application error when diagnostic %s fails", async (stage) => {
+      let elapsed = 0;
+      const scope = diagnosticFixture(() => elapsed);
+      const error = new Error("original-application-error");
+      if (stage === "setup") scope.histogram.enable.mockImplementation(() => { throw new Error("diagnostic"); });
+      if (stage === "sample") scope.histogram.reset.mockImplementation(() => { throw new Error("diagnostic"); });
+      if (stage === "logging") scope.log.mockImplementation(() => { throw new Error("diagnostic"); });
+      let reject!: (reason: Error) => void;
+      const work = scope.observe("local_claim", () => new Promise<void>((_resolve, fail) => { reject = fail; }));
+      const rejected = expect(work).rejects.toBe(error);
+      elapsed = 2500;
+      if (stage === "sample") await vi.advanceTimersByTimeAsync(100);
+      if (stage === "completion") scope.utilization.mockImplementation(() => { throw new Error("diagnostic"); });
+      reject(error);
+      await rejected;
+      expect(scope.histogram.disable).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("preserves successful results when logging throws and reports missing delay samples as unavailable", async () => {
+    let elapsed = 0;
+    const scope = diagnosticFixture(() => elapsed);
+    scope.histogram.count = 0;
+    const result = { payload: "private-success" };
+    await expect(scope.observe("local_claim", async () => {
+      elapsed = 2500;
+      return result;
+    })).resolves.toBe(result);
+    expect(scope.events()[0].sample.eventLoopDelayMaxMs).toBeNull();
+    scope.log.mockImplementation(() => { throw new Error("logging failed"); });
+    await expect(scope.observe("remote_claim", async () => {
+      elapsed += 2500;
+      return result;
+    })).resolves.toBe(result);
+    expect(scope.log).toHaveBeenCalledTimes(2);
+    expect(scope.histogram.disable).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("records a real event-loop stall with the native low-frequency histogram", async () => {
+    vi.useRealTimers();
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let thresholdClock = 0;
+    const histograms: ReturnType<typeof monitorEventLoopDelay>[] = [];
+    const delay = vi.fn((options: Parameters<typeof monitorEventLoopDelay>[0]) => {
+      const histogram = monitorEventLoopDelay(options);
+      vi.spyOn(histogram, "disable");
+      histograms.push(histogram);
+      return histogram;
+    });
+    const observe = createSweeperPhaseDiagnostics({
+      now: () => thresholdClock,
+      utilization: (previous) => performance.eventLoopUtilization(previous), delay,
+    });
+    await observe("local_claim", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const until = performance.now() + 180;
+      while (performance.now() < until) { /* deliberate bounded event-loop stall */ }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      // Accelerate only the reporting threshold; the histogram and CPU/ELU
+      // readings above remain real, including their measured blocking delay.
+      thresholdClock = 2500;
+    });
+    const event = JSON.parse(String(log.mock.calls[0][0]));
+    expect(event.sample.eventLoopDelayMaxMs).toBeGreaterThan(150);
+    expect(event.sample.eventLoopUtilization).toBeGreaterThan(0);
+    expect(event.sample.processCpuUserMs + event.sample.processCpuSystemMs).toBeGreaterThan(20);
+    expect(event.sample.rssBytes).toBeGreaterThan(0);
+    expect(log).toHaveBeenCalledOnce();
+    expect(delay).toHaveBeenCalledWith({ resolution: 100 });
+    expect(histograms[0].disable).toHaveBeenCalledOnce();
+  });
 });

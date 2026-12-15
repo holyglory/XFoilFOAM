@@ -11,6 +11,7 @@ import {
   REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION,
 } from "./build-request";
 import { composeProgressiveCfdJob } from "./progressive-cfd-jobs";
+import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 import { effectiveMaxConcurrentJobs } from "./solver-capacity";
 import {
   deferProgressiveClaim,
@@ -48,7 +49,7 @@ export async function admitProgressiveCfdBatch(
       capability: "solver_budget_v2" as const,
     };
   try {
-    prepared = await db.transaction(async (raw) => {
+    prepared = await observeSweeperPhase("local_admission", () => db.transaction(async (raw) => {
       const connection = raw as unknown as DB;
       const [role] = await connection.execute(
         sql`SELECT remote_solver_enabled FROM sync_api_settings LIMIT 1`,
@@ -101,7 +102,7 @@ export async function admitProgressiveCfdBatch(
       // lookup. As on the registered worker path, keep this off the claim lock.
       // On error the enclosing transaction (or savepoint) rolls the setting back.
       if (state.admission_jit === "on") await connection.execute(sql`SET LOCAL jit = off`);
-      const leases = await claimProgressiveCfdBatch(connection, {
+      const leases = await observeSweeperPhase("local_claim", () => claimProgressiveCfdBatch(connection, {
         owner: input.owner ?? `progressive-cfd-${randomUUID()}`,
         leaseSeconds: 120,
         requireSweeperEnabled: true,
@@ -112,16 +113,16 @@ export async function admitProgressiveCfdBatch(
           input.uransRecoveryVersion ===
           REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION,
         campaignLockMode: "skip",
-      });
+      }));
       if (state.admission_jit === "on") await connection.execute(sql`SET LOCAL jit = on`);
       if (!leases.length) return null;
-      const composed = await composeProgressiveCfdJob(connection, leases, {
+      const composed = await observeSweeperPhase("local_compose", () => composeProgressiveCfdJob(connection, leases, {
         cpuSlots: available,
         meshRecoveryVersion: input.meshRecoveryVersion,
         uransRecoveryVersion: input.uransRecoveryVersion,
         solverBudgetVersion: input.solverBudgetVersion,
         localTimeStepVersion: input.localTimeStepVersion,
-      });
+      }));
       if (admissionCpuSlotsForRequest(composed.request) > available)
         throw new ProgressiveCapacityUnavailable(
           "The next immutable solver allocation exceeds the available CPU slots",
@@ -131,7 +132,7 @@ export async function admitProgressiveCfdBatch(
         campaignId: leases[0].campaignId,
         stage: leases[0].stage,
       };
-    });
+    }));
   } catch (error) {
     if (error instanceof ProgressiveEvidenceCellOwned)
       return {

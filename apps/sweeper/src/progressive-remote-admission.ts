@@ -29,6 +29,7 @@ export {
   type ProgressiveRemoteCapabilities,
 } from "./progressive-remote-capabilities";
 import { composeProgressiveCfdJob } from "./progressive-cfd-jobs";
+import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 import {
   deferProgressiveClaim,
   ProgressiveEvidenceCellOwned,
@@ -176,7 +177,7 @@ async function prepareRemoteDispatch(
   let claimedLeases: ProgressiveCfdLease[] = [];
   let attemptedWindow: string | undefined;
   try {
-    return await db.transaction(async (transaction) => {
+    return await observeSweeperPhase("remote_admission", () => db.transaction(async (transaction) => {
       const connection = transaction as unknown as DB;
       admissionPhase = "transaction setup";
       await connection.execute(
@@ -292,15 +293,15 @@ async function prepareRemoteDispatch(
         acquireAdmissionAfterCampaign: !solver.short_window_id,
       } as const;
       lockMode = "skip";
-      let leases = await claimProgressiveCfdBatch(connection, claimInput);
+      let leases = await observeSweeperPhase("remote_claim", () => claimProgressiveCfdBatch(connection, claimInput));
       if (!leases.length) {
         // Keep the transaction's 10s lock bound: normal scoped settlement can
         // hold the campaign mutex longer than a subsecond fallback would allow.
         lockMode = "wait";
-        leases = await claimProgressiveCfdBatch(connection, {
+        leases = await observeSweeperPhase("remote_claim", () => claimProgressiveCfdBatch(connection, {
           ...claimInput,
           campaignLockMode: "wait",
-        });
+        }));
       }
       // An empty SKIP LOCKED read may only mean the winning campaign is
       // settling another job. Give this same preference the ordinary bounded
@@ -321,14 +322,14 @@ async function prepareRemoteDispatch(
         );
       claimedLeases = leases;
       admissionPhase = "compose";
-      const composed = await composeProgressiveCfdJob(connection, leases, {
+      const composed = await observeSweeperPhase("remote_compose", () => composeProgressiveCfdJob(connection, leases, {
         remoteSolverId: solverId,
         cpuSlots: available,
         meshRecoveryVersion: capabilities.meshRecoveryVersion,
         uransRecoveryVersion: capabilities.uransRecoveryVersion,
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
-      });
+      }));
       if (
         canonicalAnalysisJson(composed.request.expected_engine) !==
           canonicalAnalysisJson(capabilities.engine) ||
@@ -396,15 +397,15 @@ async function prepareRemoteDispatch(
           VALUES (${promiseId}::uuid, ${job.airfoil_id}::uuid, ${job.simulation_preset_revision_id}::uuid, ${lease.alpha})
         `);
       admissionPhase = "bind";
-      const bound = await bindProgressiveRemoteDispatch(connection, {
+      const bound = await observeSweeperPhase("remote_bind", () => bindProgressiveRemoteDispatch(connection, {
         simJobId: composed.jobId,
         promiseId,
         solverId,
-      });
+      }));
       if (choice.kind === "prefer")
         await recordShortWorkOffer(connection, choice.windowId, composed.jobId);
       return { kind: "prepared" as const, envelope: bound.envelope };
-    });
+    }));
   } catch (error) {
     if (
       attemptedWindow &&

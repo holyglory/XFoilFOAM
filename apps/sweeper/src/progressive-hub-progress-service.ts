@@ -3,6 +3,7 @@ import { acknowledgeProgressiveRemoteStops } from "./progressive-remote-stop-rec
 import { reconcileProgressiveRemoteProgress } from "./progressive-remote-progress";
 import { runNotificationDrain } from "./notification-drain";
 import { prepareProgressiveRemoteFleet } from "./progressive-remote-admission";
+import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 
 export async function runProgressiveHubProgressService(
   db: DB,
@@ -53,9 +54,10 @@ export async function runProgressiveHubProgressService(
     "progressive_remote_report_changed",
     signal,
     {
-      drain: async () => {
+      drain: () => observeSweeperPhase("hub_progress_batch", async () => {
         const stops = await acknowledgeProgressiveRemoteStops(db);
-        const progress = await reconcileProgressiveRemoteProgress(db, { automatic: true });
+        const progress = await observeSweeperPhase("report_reconciliation", () =>
+          reconcileProgressiveRemoteProgress(db, { automatic: true }));
         startAdmission();
         if (
           stops.acknowledged ||
@@ -81,7 +83,7 @@ export async function runProgressiveHubProgressService(
             progress.settled - (progress.historicalSettled ?? 0) >
           0
         );
-      },
+      }),
       nextWakeAt: async () => new Date(Date.now() + 5000),
       reportError: (error) =>
         console.error(
