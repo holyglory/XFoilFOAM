@@ -8307,9 +8307,12 @@ describe("progressive execution stop and settlement", () => {
       try {
         await transaction;
       } catch (error) {
-        // Preserve the original guard/PG/assertion error, including its cause.
         // Only this exact intentional rollback counts as a successful probe.
-        if (error !== sentinel) throw error;
+        // Name the variant while retaining the original PG/assertion cause.
+        if (error !== sentinel) throw new Error(
+          `Fixture ${sentinel.message}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
         return;
       }
       throw new Error(`Fixture committed instead of rolling back: ${sentinel.message}`);
@@ -8407,11 +8410,17 @@ describe("progressive execution stop and settlement", () => {
         // finally; the real catalog and all post-preview claims roll back.
         db = transaction as unknown as DB;
         try {
-          // Only deliberately invalid replacements need writable copies. The
-          // happy path, custody triggers, late publication and receipt use the
-          // real tables for this one execution, all inside the rollback.
+          // Only the post-read custody-race probe needs a disposable copy.
+          // Signed payload variants are new rollback-only INSERTs, so the real
+          // report guards and archive custody checks still apply to them.
           const writableCopy = (tx: DB) => tx.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS
             SELECT * FROM public.progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid`);
+          const replaceReports = async (tx: DB, reports: ProgressiveRemoteReport[]) => {
+            await tx.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid`);
+            for (const report of reports) await tx.execute(sql`INSERT INTO progressive_remote_reports
+              (sim_job_id,sequence,content_signature,report)
+              VALUES(${chosen.executionId}::uuid,${report.sequence},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb)`);
+          };
           const objects = new Map<string, Buffer>();
           const archiveRows = async (tx: DB, format: "jsonl" | "shared-result-v1" = "jsonl", executionId = chosen.executionId) => {
             const sources = await tx.execute<{ sequence: number; content_signature: string; text: string }>(sql`
@@ -8483,12 +8492,9 @@ describe("progressive execution stop and settlement", () => {
             const refused = new Error(label);
             await expectFixtureRollback(db.transaction(async rawTx => {
               const tx = rawTx as unknown as DB;
-              await writableCopy(tx);
               const altered = structuredClone(sequence === 2 ? terminal : running);
               change(altered);
-              for (const report of [sequence === 1 ? altered : running, sequence === 2 ? altered : terminal])
-                await tx.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(report)}::jsonb,
-                  content_signature=${analysisContentHash(report)},archive_bundle_id=NULL,archived_at=NULL,result_payload_hash=NULL WHERE sequence=${report.sequence}`);
+              await replaceReports(tx, [sequence === 1 ? altered : running, sequence === 2 ? altered : terminal]);
               await archiveRows(tx);
               await expect(recover(tx, chosen), `${label}: preview`).rejects.toThrow(expected);
               await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${label}: apply`).rejects.toThrow(expected);
@@ -8545,16 +8551,21 @@ describe("progressive execution stop and settlement", () => {
           const drift = new Error("rollback changed report pin");
           await expectFixtureRollback(db.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
-            await writableCopy(tx);
             const altered = { ...terminal, status: { ...terminal.status, message: "same zero work, new signed bytes" } };
-            for (const report of [running, altered]) await tx.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(report)}::jsonb,
-              content_signature=${analysisContentHash(report)},archive_bundle_id=NULL,archived_at=NULL,result_payload_hash=NULL WHERE sequence=${report.sequence}`);
+            await replaceReports(tx, [running, altered]);
             await archiveRows(tx);
             expect(await recover(tx, chosen)).toMatchObject({ outcome: "eligible" });
             await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("preview pins changed");
             throw drift;
           }), drift);
-          const addUnusedSibling = async (tx: DB, changeReport?: (report: ProgressiveRemoteReport) => void) => {
+          type SiblingOptions = {
+            changeAssignment?: (assignment: typeof envelope) => void;
+            changeReport?: (report: ProgressiveRemoteReport) => void;
+            changeStopProof?: (proof: NonNullable<ProgressiveRemoteReport['stopProof']>) => void;
+            omitReport?: boolean;
+            omitStop?: boolean;
+          };
+          const addUnusedSibling = async (tx: DB, options: SiblingOptions = {}) => {
             const id = randomUUID(), token = randomUUID(), promiseId = randomUUID();
             const [existing] = await tx.execute(sql`SELECT * FROM progressive_cfd_budget_extensions WHERE unit_id=${exhausted.id}::uuid`);
             if (existing) expect(existing).toMatchObject({ source_attempt_token: exhausted.token,
@@ -8571,11 +8582,16 @@ describe("progressive execution stop and settlement", () => {
               continue_from: { engine_job_id: fallback.engineJobId, case_slug: point.case_slug }, budget_override_s: seconds,
               expected_urans_recovery_version: 2, resources: { ...resources,
                 case_solver_allocations: [{ chord: polar.chord, speed: polar.speed, aoa_deg: exhausted.alpha, limit_seconds: seconds }] } };
-            const assigned = sealProgressiveRemoteExecution({ solverId, promiseId, scope, request });
+            // Build each signed variant before its first immutable INSERT.
+            // Clone inherited nested request fields so variants cannot alter
+            // the producer or another sibling's physical/numerical request.
+            const draft = structuredClone({ ...envelope, solverId, promiseId, scope, request });
+            options.changeAssignment?.(draft);
+            const assigned = sealProgressiveRemoteExecution(draft);
             await tx.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,parent_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,
               campaign_id,reference_chord_m,status,engine_state,total_cases,completed_cases,request_payload,"ingestedAt")
               SELECT ${id}::uuid,${id},id,airfoil_id,bc_ids,simulation_preset_revision_id,campaign_id,reference_chord_m,
-                'cancelled','cancelled',1,0,request_payload||${JSON.stringify({ engineRequest: request, progressive: assigned.scope })}::jsonb,
+                'cancelled','cancelled',1,0,request_payload||${JSON.stringify({ engineRequest: assigned.request, progressive: assigned.scope })}::jsonb,
                 clock_timestamp() FROM sim_jobs WHERE id=${fallback.composed.jobId}::uuid`);
             await tx.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,sim_job_id,lease_until,
               outcome,active_seconds,finished_at,error) VALUES(${token}::uuid,${exhausted.id}::uuid,'never-started sibling fixture',
@@ -8601,9 +8617,19 @@ describe("progressive execution stop and settlement", () => {
             const report: ProgressiveRemoteReport = { version: 1, solverId, promiseId, executionId: id,
               assignmentSignature: assigned.contentSignature, sequence: 1,
               status: { job_id: id, state: 'cancelled', completed_cases: 0, total_cases: 0 }, result: null, stopProof: proof };
-            changeReport?.(report);
-            await storeProgressiveRemoteReport(tx, { solverId, promiseId, executionId: id, report });
-            await acknowledgeProgressiveCfdExecutionStop(tx, { simJobId: id, proof });
+            options.changeReport?.(report);
+            if (!options.omitReport) await storeProgressiveRemoteReport(tx, { solverId, promiseId, executionId: id, report });
+            const independentProof = structuredClone(proof);
+            options.changeStopProof?.(independentProof);
+            if (!options.omitStop && options.changeAssignment) {
+              // Keep the independent proof bound to the actual physical epoch.
+              // The separately sealed assignment is this fixture's deliberate
+              // scope mismatch, which recovery must inspect and reject.
+              await tx.execute(sql`INSERT INTO progressive_cfd_execution_stops
+                (sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+                VALUES(${id}::uuid,${id},${envelope.scope.epochId}::uuid,${JSON.stringify(independentProof)}::jsonb,
+                  ${analysisContentHash(independentProof)},${independentProof.observed_at}::timestamptz)`);
+            } else if (!options.omitStop) await acknowledgeProgressiveCfdExecutionStop(tx, { simJobId: id, proof: independentProof });
             await tx.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
             await archiveRows(tx, 'jsonl', id);
             return { id, token, promiseId, assigned, report };
@@ -8708,8 +8734,6 @@ describe("progressive execution stop and settlement", () => {
                 WHERE unit_id=${exhausted.id}::uuid`],
               ['sibling reacquired lease', sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${randomUUID()}::uuid,
                 lease_owner='new sibling owner',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${exhausted.id}::uuid`],
-              ['missing independent stop', sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${sibling.id}::uuid`],
-              ['missing independent report', sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${sibling.id}::uuid`],
               ['child has a stored attempt', sql`INSERT INTO result_attempts
                 SELECT (jsonb_populate_record(NULL::result_attempts,to_jsonb(original)||jsonb_build_object('id',${randomUUID()}::uuid,
                   'sim_job_id',${sibling.id}::uuid,'engine_job_id',${sibling.id}::text))).*
@@ -8721,24 +8745,6 @@ describe("progressive execution stop and settlement", () => {
                 SELECT ${randomUUID()}::uuid,${sibling.id}::uuid,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,'cancelled'
                 FROM sim_jobs WHERE id=${sibling.id}::uuid`],
             ] as const) await refuseSibling(name, mutation);
-            for (const [name, change] of [
-              ['another epoch', (s: typeof sibling.assigned) => { s.scope.epochId = randomUUID(); }],
-              ['another generation', (s: typeof sibling.assigned) => { s.scope.generationId = randomUUID(); }],
-              ['another target', (s: typeof sibling.assigned) => { s.scope.targetId = 'f'.repeat(64); }],
-              ['the omitted angle', (s: typeof sibling.assigned) => {
-                s.scope.units[0].alpha = target.alpha; s.request.aoa = { angles: [target.alpha] };
-                s.request.resources!.case_solver_allocations![0].aoa_deg = target.alpha;
-              }],
-              ['another stage', (s: typeof sibling.assigned) => { s.scope.stage = 2; s.request.solver!.urans_fidelity = 'precalc'; }],
-            ] as const) await refuseSibling(`signed sibling scope: ${name}`, async bad => {
-              const next = structuredClone(sibling.assigned);
-              change(next);
-              const assigned = sealProgressiveRemoteExecution(next);
-              await bad.execute(sql`UPDATE progressive_remote_dispatches SET envelope=${JSON.stringify(assigned)}::jsonb,
-                content_signature=${assigned.contentSignature} WHERE sim_job_id=${sibling.id}::uuid`);
-              await bad.execute(sql`UPDATE sim_jobs SET request_payload=request_payload||
-                ${JSON.stringify({ engineRequest: assigned.request, progressive: assigned.scope })}::jsonb WHERE id=${sibling.id}::uuid`);
-            });
             await refuseSibling('a second cancelled child claim', async bad => {
               const extra = randomUUID();
               await bad.execute(sql`INSERT INTO progressive_cfd_units
@@ -8753,13 +8759,6 @@ describe("progressive execution stop and settlement", () => {
               await storeProgressiveRemoteReport(bad, { solverId, promiseId: sibling.promiseId, executionId: sibling.id,
                 report: { ...sibling.report, sequence: 2 } });
               await archiveRows(bad, 'jsonl', sibling.id);
-            });
-            await refuseSibling('independent stop has another ownership basis', async bad => {
-              const proof = { ...sibling.report.stopProof!, ownership_basis: 'recorded_execution_namespace' };
-              await bad.execute(sql`WITH removed AS (DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${sibling.id}::uuid RETURNING *)
-                INSERT INTO progressive_cfd_execution_stops SELECT (jsonb_populate_record(NULL::progressive_cfd_execution_stops,
-                  to_jsonb(removed)||jsonb_build_object('proof',${JSON.stringify(proof)}::jsonb,'proof_signature',${analysisContentHash(proof)}))).*
-                FROM removed`);
             });
             installProgressiveReportArchiveReader({ read, visitRemoteJsonl: async (...args) =>
               args[0].executionId === sibling.id ? false : visit(...args) });
@@ -8788,20 +8787,50 @@ describe("progressive execution stop and settlement", () => {
             expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${exhausted.id}::uuid`)).toEqual([]);
             throw siblingCase;
           }), siblingCase);
-          for (const [name, change] of [
-            ['signed child declares one case', (r: ProgressiveRemoteReport) => { r.status.total_cases = 1; }],
-            ['signed child has a result', (r: ProgressiveRemoteReport) => { r.result = { job_id: r.executionId, state: 'cancelled', polars: [] }; }],
-          ] as const) {
+          const refuseSiblingFixture = async (name: string, options: SiblingOptions, expected: string) => {
             const refused = new Error(name);
             await expectFixtureRollback(db.transaction(async rawTx => {
               const tx = rawTx as unknown as DB;
               await archiveRows(tx);
-              await addUnusedSibling(tx, change);
-              await expect(recover(tx, chosen), name).rejects.toThrow('independently prove');
+              await addUnusedSibling(tx, options);
+              await expect(recover(tx, chosen), `${name}: preview`).rejects.toThrow(expected);
+              await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${name}: apply`).rejects.toThrow(expected);
               expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
               throw refused;
             }), refused);
-          }
+            expect(await retained(), `${name}: producer evidence retained`).toEqual(before);
+          };
+          for (const [name, changeAssignment] of [
+            ['another epoch', (s: typeof envelope) => { s.scope.epochId = randomUUID(); }],
+            ['another generation', (s: typeof envelope) => { s.scope.generationId = randomUUID(); }],
+            ['another target', (s: typeof envelope) => { s.scope.targetId = 'f'.repeat(64); }],
+            ['the omitted angle', (s: typeof envelope) => {
+              s.scope.units[0].alpha = target.alpha; s.request.aoa = { angles: [target.alpha] };
+              s.request.resources!.case_solver_allocations![0].aoa_deg = target.alpha;
+            }],
+            ['another stage', (s: typeof envelope) => {
+              s.scope.stage = 2; s.request.solver!.urans_fidelity = 'precalc';
+              // Keep the altered envelope valid under the FAST-stage cap, so
+              // recovery rejects its scope rather than fixture sealing failing.
+              const seconds = Math.min(s.scope.units[0].activeBudgetSeconds, PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds);
+              s.scope.units[0].activeBudgetSeconds = seconds;
+              s.scope.continuation!.extensionSeconds = seconds;
+              s.request.budget_override_s = seconds;
+              s.request.resources!.case_solver_allocations![0].limit_seconds = seconds;
+            }],
+          ] as const) await refuseSiblingFixture(`signed sibling scope: ${name}`, { changeAssignment },
+            'sibling continuation changed its single-angle signed assignment or exact saved source');
+          await refuseSiblingFixture('independent stop has another ownership basis', {
+            changeStopProof: proof => { proof.ownership_basis = 'recorded_execution_namespace'; },
+          }, 'sibling continuation lacks its exact authenticated never-started cancellation fence');
+          await refuseSiblingFixture('missing independent stop', { omitStop: true },
+            'sibling continuation requires one independent stopped assignment');
+          await refuseSiblingFixture('missing independent report', { omitReport: true },
+            'sibling continuation requires exactly one archived cancellation report');
+          for (const [name, changeReport] of [
+            ['signed child declares one case', (r: ProgressiveRemoteReport) => { r.status.total_cases = 1; }],
+            ['signed child has a result', (r: ProgressiveRemoteReport) => { r.result = { job_id: r.executionId, state: 'cancelled', polars: [] }; }],
+          ] as const) await refuseSiblingFixture(name, { changeReport }, 'independently prove');
           // Reproduce the measured largest history: 4345 reports across 34
           // roots, with a member near 6,462,700 bytes and about 53 MiB in all.
           // Report variants and immutable catalog rows roll back together.
@@ -8960,15 +8989,15 @@ describe("progressive execution stop and settlement", () => {
             expect(await retry(db)).toBe(0);
             expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${target.id}::uuid`)).toEqual([{ state: "gap" }]);
           });
-          for (const change of [
-            sql`UPDATE progressive_cfd_runtime_progress SET active_seconds=1e-9 WHERE attempt_token=${target.token}::uuid`,
-            sql`UPDATE progressive_cfd_runtime_progress SET solver_running=true WHERE attempt_token=${target.token}::uuid`,
-            sql`UPDATE progressive_cfd_runtime_progress SET observed_at=observed_at+interval '1 microsecond' WHERE attempt_token=${target.token}::uuid`,
-            sql`UPDATE progressive_cfd_runtime_progress SET observation=jsonb_set(observation,'{case,solver_active_seconds}','0.000000001')
-              WHERE attempt_token=${target.token}::uuid`,
-            sql`DELETE FROM progressive_cfd_runtime_progress WHERE attempt_token=${target.token}::uuid`,
-            sql`UPDATE progressive_cfd_attempts SET active_seconds=1e-9 WHERE token=${target.token}::uuid`,
-          ]) await isolated("original runtime or attempt changed after permit", async () => {
+          for (const [label, change] of [
+            ['positive runtime', sql`UPDATE progressive_cfd_runtime_progress SET active_seconds=1e-9 WHERE attempt_token=${target.token}::uuid`],
+            ['running solver', sql`UPDATE progressive_cfd_runtime_progress SET solver_running=true WHERE attempt_token=${target.token}::uuid`],
+            ['observation timestamp drift', sql`UPDATE progressive_cfd_runtime_progress SET observed_at=observed_at+interval '1 microsecond' WHERE attempt_token=${target.token}::uuid`],
+            ['positive signed observation', sql`UPDATE progressive_cfd_runtime_progress SET observation=jsonb_set(observation,'{case,solver_active_seconds}','0.000000001')
+              WHERE attempt_token=${target.token}::uuid`],
+            ['missing runtime', sql`DELETE FROM progressive_cfd_runtime_progress WHERE attempt_token=${target.token}::uuid`],
+            ['positive attempt time', sql`UPDATE progressive_cfd_attempts SET active_seconds=1e-9 WHERE token=${target.token}::uuid`],
+          ] as const) await isolated(`after permit: ${label}`, async () => {
             await db.execute(change);
             await expectPermission(false);
             await expectPermission(false, target.token);
