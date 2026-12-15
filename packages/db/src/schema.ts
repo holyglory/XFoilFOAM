@@ -1897,6 +1897,10 @@ export const resultMediaRepairs = pgTable(
     backgroundOwner: boolean("background_owner").notNull().default(false),
     attemptCount: integer("attempt_count").notNull().default(0),
     maxAttempts: integer("max_attempts").notNull().default(3),
+    /** Explicit operator grant. The coordinated migration adds the composite
+     * owner FK to resultMediaSelectedRecoveryGrants separately, avoiding a
+     * circular table inference. Ordinary repair workers exclude these rows. */
+    selectedRecoveryReceiptId: uuid("selected_recovery_receipt_id"),
     /** Per-lease fencing token; stale renderers cannot settle a newer claim. */
     claimToken: uuid("claim_token"),
     claimedAt: timestamp("claimed_at", { withTimezone: true }),
@@ -1924,6 +1928,8 @@ export const resultMediaRepairs = pgTable(
       name: "result_media_repairs_attempt_owner_fk",
     }).onDelete("cascade"),
     resultUq: uniqueIndex("result_media_repairs_result_uq").on(t.resultId),
+    selectedRecoveryUq: uniqueIndex("result_media_repairs_selected_recovery_uq").on(t.selectedRecoveryReceiptId)
+      .where(sql`${t.selectedRecoveryReceiptId} IS NOT NULL`),
     attemptIdx: index("result_media_repairs_attempt_idx").on(t.resultAttemptId),
     readyIdx: index("result_media_repairs_ready_idx").on(
       t.state,
@@ -1943,6 +1949,73 @@ export const resultMediaRepairs = pgTable(
     ),
   }),
 );
+
+/** Append-only operator media correction receipts, separate from scientific
+ * evidence and solver-work accounting. The coordinated migration must reject
+ * UPDATE/DELETE, add the repair's composite grant-owner FK, and a composite
+ * self owner FK from (recoveryReceiptId,repairId,resultId,resultAttemptId) to
+ * (id,repairId,resultId,resultAttemptId). Before receipts have no parent.
+ * A before receipt authorizes exactly one extra presentation attempt; queued
+ * and terminal receipts retain the actual database state after each action. */
+export const resultMediaRecoveryReceipts = pgTable(
+  "result_media_recovery_receipts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    recoveryReceiptId: uuid("recovery_receipt_id"),
+    /** Historical queue identity; receipts survive normal queue retirement. */
+    repairId: uuid("repair_id").notNull(),
+    resultId: uuid("result_id").notNull().references(() => results.id),
+    resultAttemptId: uuid("result_attempt_id").notNull(),
+    event: text("event").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    signature: text("signature").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    attemptOwnerFk: foreignKey({
+      columns: [t.resultAttemptId, t.resultId],
+      foreignColumns: [resultAttempts.id, resultAttempts.resultId],
+      name: "result_media_recovery_receipts_attempt_owner_fk",
+    }),
+    grantUq: uniqueIndex("result_media_recovery_receipts_grant_uq")
+      .on(t.resultAttemptId).where(sql`${t.event} = 'before'`),
+    ownerUq: unique("result_media_recovery_receipts_owner_uq").on(t.id,t.repairId,t.resultId,t.resultAttemptId),
+    repairIdx: index("result_media_recovery_receipts_repair_idx").on(t.repairId,t.createdAt),
+    eventUq: uniqueIndex("result_media_recovery_receipts_event_uq")
+      .on(t.recoveryReceiptId, t.event).where(sql`${t.event} IN ('queued','completed','blocked')`),
+    eventCheck: check("result_media_recovery_receipts_event_check",
+      sql`${t.event} IN ('before', 'queued', 'started', 'completed', 'blocked', 'storage_wait')`),
+    ownerCheck: check("result_media_recovery_receipts_owner_check",
+      sql`(${t.event} = 'before') = (${t.recoveryReceiptId} IS NULL)`),
+    payloadCheck: check("result_media_recovery_receipts_payload_check", sql`jsonb_typeof(${t.payload}) = 'object'`),
+    signatureCheck: check("result_media_recovery_receipts_signature_check", sql`${t.signature} ~ '^[0-9a-f]{64}$'`),
+  }),
+);
+
+/** One mutable extra-attempt budget backed by an immutable before receipt.
+ * It never changes the ordinary queue's original three spent attempts. The
+ * unique attempt key survives queue retirement; repairId is historical, not
+ * a foreign key to a queue row that normal remote delivery may retire.
+ *
+ * The coordinated migration must make grant identity columns immutable, require
+ * its parent receipt's event='before', and permit only attemptCount/updatedAt
+ * updates. It must leave the existing max-3 repair constraint unchanged. */
+export const resultMediaSelectedRecoveryGrants = pgTable("result_media_selected_recovery_grants", {
+  id: uuid("id").primaryKey(),
+  repairId: uuid("repair_id").notNull(),
+  resultId: uuid("result_id").notNull(),
+  resultAttemptId: uuid("result_attempt_id").notNull(),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at",{withTimezone:true}).notNull().defaultNow(),
+}, t=>({
+  receiptOwnerFk: foreignKey({columns:[t.id,t.repairId,t.resultId,t.resultAttemptId],
+    foreignColumns:[resultMediaRecoveryReceipts.id,resultMediaRecoveryReceipts.repairId,resultMediaRecoveryReceipts.resultId,resultMediaRecoveryReceipts.resultAttemptId],
+    name:"result_media_selected_recovery_grants_receipt_owner_fk"}),
+  ownerUq: unique("result_media_selected_recovery_grants_owner_uq").on(t.id,t.repairId,t.resultId,t.resultAttemptId),
+  attemptUq: unique("result_media_selected_recovery_grants_attempt_uq").on(t.resultAttemptId),
+  attemptsCheck: check("result_media_selected_recovery_grants_attempts_check",sql`${t.attemptCount} BETWEEN 0 AND 1`),
+}));
 
 // ---------------------------------------------------------------------------
 // 8. Solver evidence artifacts and custom field render cache.

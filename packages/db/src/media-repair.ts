@@ -26,7 +26,7 @@ import {
   solverIncidentReason,
   URANS_RECOVERY_REMEDIATION_VERSION,
 } from "./solver-incidents";
-import { ALL_IMAGE_FIELDS, resultMediaRepairs } from "./schema";
+import { ALL_IMAGE_FIELDS, resultMediaRecoveryReceipts, resultMediaSelectedRecoveryGrants, resultMediaRepairs } from "./schema";
 import { refreshFullUransRequestsForVerifyQueueInTransaction } from "./urans-ladder";
 
 export const MAX_RESULT_MEDIA_REPAIR_ATTEMPTS = 3;
@@ -64,7 +64,7 @@ export async function requeueRestoredProgressiveMediaRepair(
         AND bundle.metadata->>'manifestSha256'=manifest.sha256 AND bundle.metadata->>'manifestByteSize'=manifest.byte_size::text
         AND coalesce(bundle.metadata->>'evidenceBase','')<>''
       WHERE repair.result_id=${resultId}::uuid AND repair.result_attempt_id=${attemptId}::uuid
-        AND repair.state='blocked' AND repair.claim_token IS NULL AND repair.claim_expires_at IS NULL
+        AND repair.selected_recovery_receipt_id IS NULL AND repair.state='blocked' AND repair.claim_token IS NULL AND repair.claim_expires_at IS NULL
         AND repair.attempt_count=repair.max_attempts
         AND repair.last_error='media-repair result '||cell.id::text||' has no usable stored evidence manifest'
         AND repair.evidence_signature=concat_ws(':',raw.engine_job_id,raw.engine_case_slug,manifest.sha256)
@@ -297,6 +297,9 @@ export async function requeueReclaimedRansScaleRepairs(db: DB, opts: {
           AND repair.max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS} AND repair.claim_token IS NULL AND repair.claim_expires_at IS NULL
           AND repair.claimed_at IS NULL AND repair.completed_at IS NULL AND repair.downstream_finalized_at IS NULL
           AND repair.last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR} AND repair."updatedAt"=${target.blockedAt}::timestamptz
+          AND repair.selected_recovery_receipt_id IS NULL
+          AND NOT EXISTS (SELECT FROM result_media_selected_recovery_grants prior_grant
+            WHERE prior_grant.result_attempt_id=repair.result_attempt_id)
           AND repair."updatedAt"<${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
           AND clock_timestamp()>=${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
           AND repair.evidence_signature=concat_ws(':',attempt.engine_job_id,attempt.engine_case_slug,manifest.sha256)
@@ -414,6 +417,9 @@ export async function requeueReclaimedRansScaleRepairs(db: DB, opts: {
         next_attempt_at=clock_timestamp(), completed_at=NULL, downstream_finalized_at=NULL,"updatedAt"=clock_timestamp()
         WHERE result_id IN (${ids}) AND state='blocked' AND attempt_count=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS}
           AND max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS} AND last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR}
+          AND selected_recovery_receipt_id IS NULL
+          AND NOT EXISTS (SELECT FROM result_media_selected_recovery_grants prior_grant
+            WHERE prior_grant.result_attempt_id=result_media_repairs.result_attempt_id)
           AND "updatedAt"<${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
           AND clock_timestamp()>=${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
         RETURNING id`);
@@ -430,6 +436,377 @@ export const LEGACY_RESULT_MEDIA_RENDER_TIMEOUT_MARKER =
 
 export type ResultMediaRepair = typeof resultMediaRepairs.$inferSelect;
 
+const SELECTED_MEDIA_RECOVERY_KIND = "selected-result-media-only-v1";
+const SELECTED_MEDIA_RECOVERY_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+export interface SelectedResultMediaRecoveryTarget {
+  resultId: string;
+  resultAttemptId: string;
+  /** Literal observed failure, never an error class or a LIKE expression. */
+  expectedError: string;
+}
+
+interface SelectedMediaContext {
+  resultId: string;
+  resultAttemptId: string;
+  repairId: string;
+  evidenceSignature: string;
+  identity: Record<string, unknown>;
+  snapshot: Partial<SimulationSetupSnapshot>;
+  chord: number | null;
+  speed: number | null;
+  unsteady: boolean;
+  repair: Record<string, unknown>;
+}
+
+/** Locks only the selected cells. No renderer/network I/O belongs in these
+ * short transactions. This same proof is repeated at every media write. */
+async function selectedMediaContext(db: DB, target: Pick<SelectedResultMediaRecoveryTarget, "resultId" | "resultAttemptId">): Promise<SelectedMediaContext> {
+  await db.execute(sql`SET LOCAL lock_timeout='2s'`);
+  await db.execute(sql`SET LOCAL statement_timeout='15s'`);
+  await acquireResultEvidenceLock(db, target.resultId);
+  await db.execute(sql`SELECT id FROM results WHERE id=${target.resultId}::uuid FOR UPDATE`);
+  const [row] = await db.execute(sql`
+    SELECT r.id AS "resultId", raw.id AS "resultAttemptId", repair.id AS "repairId",
+      repair.evidence_signature AS "evidenceSignature", to_jsonb(repair) AS repair,
+      revision.snapshot,r.chord,r.speed,raw.unsteady,
+      jsonb_build_object(
+        'result',encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex'),
+        'attempt',encode(sha256(convert_to(to_jsonb(raw)::text,'UTF8')),'hex'),
+        'classification',to_jsonb(quality),
+        'geometry',encode(sha256(convert_to(foil.points::text,'UTF8')),'hex'),
+        'reviews',(SELECT coalesce(jsonb_agg(to_jsonb(review) ORDER BY review.id),'[]'::jsonb)
+          FROM result_review_verdicts review WHERE review.result_id=r.id AND review."revokedAt" IS NULL),
+        'setup',encode(sha256(convert_to(to_jsonb(revision)::text,'UTF8')),'hex'),
+        'archive',to_jsonb(archive),
+        'blob',jsonb_build_object('id',blob.id,'backend',blob.backend,'bucket',blob.bucket,'objectKey',blob.object_key,
+          'generation',blob.generation,'sha256',blob.sha256,'byteSize',blob.byte_size,'mimeType',blob.mime_type,
+          'compression',blob.compression,'crc32c',blob.crc32c,'tarSha256',blob.uncompressed_tar_sha256,
+          'tarByteSize',blob.uncompressed_tar_byte_size,'verifiedAt',blob."verifiedAt",
+          'metadataSha256',encode(sha256(convert_to(blob.metadata::text,'UTF8')),'hex')),
+        'bundle',encode(sha256(convert_to(to_jsonb(bundle)::text,'UTF8')),'hex'),'manifest',to_jsonb(manifest),
+        'members',(SELECT encode(sha256(convert_to(coalesce(jsonb_agg(jsonb_build_object(
+          'member',to_jsonb(member),'artifact',to_jsonb(artifact)) ORDER BY member.member_path),'[]'::jsonb)::text,'UTF8')),'hex')
+          FROM solver_evidence_artifact_members member JOIN solver_evidence_artifacts artifact ON artifact.id=member.artifact_id
+          WHERE member.archive_id=archive.id)
+      ) AS identity
+    FROM results r
+    JOIN airfoils foil ON foil.id=r.airfoil_id
+    JOIN result_media_repairs repair ON repair.result_id=r.id AND repair.result_attempt_id=${target.resultAttemptId}::uuid
+    JOIN result_attempts raw ON raw.id=repair.result_attempt_id AND raw.result_id=r.id
+      AND raw.airfoil_id=r.airfoil_id AND raw.bc_id=r.bc_id AND raw.aoa_deg=r.aoa_deg
+      AND raw.simulation_preset_revision_id=r.simulation_preset_revision_id
+    JOIN simulation_preset_revisions revision ON revision.id=r.simulation_preset_revision_id
+    JOIN result_classifications quality ON quality.result_attempt_id=raw.id AND (quality.result_id IS NULL OR quality.result_id=r.id)
+      AND quality.airfoil_id=r.airfoil_id AND quality.simulation_preset_revision_id=r.simulation_preset_revision_id
+      AND quality.aoa_deg=r.aoa_deg AND quality.regime=raw.regime
+    JOIN solver_evidence_archives archive ON archive.result_id=r.id AND archive.result_attempt_id=raw.id AND archive.state='current'
+    JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id AND blob.backend='gcs' AND blob.compression='zstd'
+      AND blob.mime_type='application/zstd' AND btrim(blob.bucket)<>'' AND btrim(blob.object_key)<>''
+      AND blob."verifiedAt" IS NOT NULL AND blob.generation ~ '^[1-9][0-9]{0,19}$'
+      AND blob.sha256 ~ '^[0-9a-f]{64}$' AND blob.byte_size>0 AND blob.uncompressed_tar_byte_size>0
+      AND blob.uncompressed_tar_sha256 ~ '^[0-9a-f]{64}$'
+    JOIN solver_evidence_artifacts bundle ON bundle.id=archive.source_artifact_id AND bundle.result_id=r.id
+      AND bundle.result_attempt_id=raw.id AND bundle.kind IN ('engine_bundle','openfoam_bundle')
+      AND bundle.airfoil_id=raw.airfoil_id AND bundle.aoa_deg=raw.aoa_deg
+      AND bundle.engine_job_id=raw.engine_job_id AND bundle.engine_case_slug=raw.engine_case_slug
+      AND bundle.sim_job_id IS NOT DISTINCT FROM raw.sim_job_id
+    JOIN solver_evidence_artifact_members manifest_member ON manifest_member.archive_id=archive.id
+      AND manifest_member.member_path='evidence_manifest.json'
+    JOIN solver_evidence_artifacts manifest ON manifest.id=manifest_member.artifact_id AND manifest.result_id=r.id
+      AND manifest.result_attempt_id=raw.id AND manifest.kind='manifest'
+    LEFT JOIN sim_jobs job ON job.id=raw.sim_job_id
+    WHERE r.id=${target.resultId}::uuid AND r.current_result_attempt_id=raw.id AND r.status='done' AND r.source='solved'
+      AND r.regime=raw.regime AND r.unsteady=raw.unsteady AND (r.sim_job_id IS NULL OR r.sim_job_id=raw.sim_job_id)
+      AND raw.status='done' AND raw.source='solved' AND raw.engine_job_id<>'' AND raw.engine_case_slug<>''
+      AND raw.cl>'-Infinity'::float8 AND raw.cl<'Infinity'::float8 AND raw.cd>'-Infinity'::float8 AND raw.cd<'Infinity'::float8
+      AND raw.cm>'-Infinity'::float8 AND raw.cm<'Infinity'::float8
+      AND (quality.state='accepted' OR (quality.state='needs_urans' AND raw.regime='rans'))
+      AND (job.id IS NULL OR (job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL
+        AND job.ingest_lease_token IS NULL AND job.ingest_lease_expires_at IS NULL AND job.ingest_lease_claimed_at IS NULL))
+      AND repair.evidence_signature=concat_ws(':',raw.engine_job_id,raw.engine_case_slug,manifest.sha256)
+      AND ${exactValidSolverManifestSql(sql`r.id`, sql`raw.id`)}
+      AND (bundle.metadata->>'manifestSha256' IS NULL OR bundle.metadata->>'manifestSha256'=manifest.sha256)
+      AND (bundle.metadata->>'manifestByteSize' IS NULL OR bundle.metadata->>'manifestByteSize'=manifest.byte_size::text)
+      AND NOT EXISTS (SELECT FROM result_review_verdicts review WHERE review.result_id=r.id AND review."revokedAt" IS NULL AND review.verdict IN ('exclude','defer'))
+      AND NOT EXISTS (SELECT FROM sim_jobs owned WHERE owned.airfoil_id=r.airfoil_id
+        AND owned.simulation_preset_revision_id=r.simulation_preset_revision_id AND owned.status NOT IN ('done','failed','cancelled'))
+      AND NOT EXISTS (SELECT FROM progressive_cfd_evidence evidence
+        JOIN progressive_cfd_attempts source ON source.token=evidence.attempt_token
+        JOIN progressive_cfd_units unit ON unit.id=source.unit_id
+        WHERE evidence.result_attempt_id=raw.id AND (source.outcome='running' OR source.finished_at IS NULL
+          OR unit.lease_token IS NOT NULL OR unit.lease_owner IS NOT NULL OR unit.lease_until IS NOT NULL))
+      AND NOT EXISTS (SELECT FROM sync_sweep_promise_points point JOIN sync_sweep_promises promise ON promise.id=point.promise_id
+        WHERE point.airfoil_id=r.airfoil_id AND point.simulation_preset_revision_id=r.simulation_preset_revision_id
+          AND point.aoa_deg=r.aoa_deg AND point.status='active' AND promise.status='active' AND promise."expiresAt">clock_timestamp())
+      AND NOT EXISTS (SELECT FROM sim_urans_verify_queue owned WHERE owned.airfoil_id=r.airfoil_id
+        AND owned.revision_id=r.simulation_preset_revision_id AND owned.aoa_deg=r.aoa_deg AND owned.state IN ('pending','running'))
+      AND NOT EXISTS (SELECT FROM sim_precalc_obligations owned WHERE owned.airfoil_id=r.airfoil_id
+        AND owned.revision_id=r.simulation_preset_revision_id AND owned.aoa_deg=r.aoa_deg AND owned.state IN ('pending','running'))
+      AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries delivered WHERE delivered.result_id=r.id
+        AND delivered.result_attempt_id=raw.id AND delivered.state IN ('delivered','superseded'))
+      AND NOT EXISTS (SELECT FROM result_media_repairs active JOIN results owner ON owner.id=active.result_id
+        WHERE active.state='running' AND active.id<>repair.id AND owner.airfoil_id=r.airfoil_id
+          AND owner.simulation_preset_revision_id=r.simulation_preset_revision_id)
+      AND NOT EXISTS (SELECT FROM solver_evidence_orphan_quarantines quarantine WHERE quarantine.engine_job_id=raw.engine_job_id AND quarantine.engine_case_slug=raw.engine_case_slug)
+      AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines quarantine WHERE quarantine.engine_job_id=raw.engine_job_id AND quarantine.engine_case_slug=raw.engine_case_slug)
+    FOR UPDATE OF repair FOR SHARE OF raw,quality,revision,archive,blob,bundle,manifest,foil
+  `) as unknown as SelectedMediaContext[];
+  if (!row) throw new Error("Selected media recovery refused: selected point, verdict, archive or settled ownership changed");
+  const chord = row.snapshot?.referenceGeometry?.referenceLengthM, speed = row.snapshot?.flowState?.speedMps;
+  if (row.snapshot?.referenceGeometry?.referenceLengthKind !== 'chord' || typeof chord !== 'number' || !Number.isFinite(chord) || chord<=0 ||
+      typeof speed !== 'number' || !Number.isFinite(speed) || speed<=0 ||
+      (row.chord!==null && row.chord!==chord) || (row.speed!==null && row.speed!==speed))
+    throw new Error("Selected media recovery refused: immutable physical context is invalid or conflicts with the projection");
+  return row;
+}
+
+async function selectedMediaScales(db: DB, context: SelectedMediaContext) {
+  const scales=await db.execute(sql`SELECT scale.id,scale.field,scale.version,scale.vmin,scale.vmax,scale.scale_policy,scale.evidence_signature,scale.status
+    FROM field_color_scales scale JOIN results r ON r.airfoil_id=scale.airfoil_id
+      AND r.simulation_preset_revision_id=scale.simulation_preset_revision_id
+    WHERE r.id=${context.resultId}::uuid AND scale.render_profile_key='default:v1:zoom2' AND scale.active
+      ORDER BY scale.field FOR SHARE OF scale`);
+  if (scales.length>ALL_IMAGE_FIELDS.length || scales.some(scale=>scale.status!=='active' ||
+      !Number.isFinite(scale.vmin) || !Number.isFinite(scale.vmax) || Number(scale.vmin)>Number(scale.vmax)))
+    throw new Error("Selected media recovery refused: active scale proof is invalid");
+  return scales;
+}
+
+async function appendSelectedMediaReceipt(db: DB, context: Pick<SelectedMediaContext, "repairId" | "resultId" | "resultAttemptId">,
+  event: "before" | "queued" | "started" | "completed" | "blocked" | "storage_wait", recoveryReceiptId: string | null, payload: Record<string, unknown>) {
+  const document=JSON.parse(JSON.stringify(payload)) as Record<string,unknown>;
+  const [receipt] = await db.insert(resultMediaRecoveryReceipts).values({ repairId:context.repairId,
+    resultId:context.resultId,resultAttemptId:context.resultAttemptId,event,recoveryReceiptId,payload:document,
+    signature: analysisContentHash(document) }).returning({ id: resultMediaRecoveryReceipts.id });
+  if (!receipt) throw new Error("Selected media recovery receipt was not retained");
+  return receipt.id;
+}
+
+/** Server-derived preview. Apply accepts only the same small stable-id/error
+ * selection plus the preview hash, never client-authored archive/media proof.
+ * Every requested member must still match or the entire batch rolls back. */
+export async function requeueSelectedResultMediaRepairs(db: DB, opts: {
+  mode: "dry-run" | "apply";
+  targets: readonly SelectedResultMediaRecoveryTarget[];
+  expectedSignature?: string;
+}) {
+  if (!opts || !['dry-run','apply'].includes(opts.mode) || !Array.isArray(opts.targets) || !opts.targets.length || opts.targets.length>8 ||
+      new Set(opts.targets.map(target => target?.resultId)).size!==opts.targets.length || opts.targets.some(target => !target ||
+      Object.keys(target).sort().join(',')!=='expectedError,resultAttemptId,resultId' ||
+      ![target.resultId,target.resultAttemptId].every(id => typeof id==='string' && SELECTED_MEDIA_RECOVERY_UUID.test(id)) ||
+        ![RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR,`media-repair result ${target.resultId} has no valid reference chord`].includes(target.expectedError)) ||
+      (opts.mode==='apply' && (typeof opts.expectedSignature!=='string' || !/^[a-f0-9]{64}$/.test(opts.expectedSignature))))
+    throw new Error("Invalid selected media recovery scope; require 1–8 distinct exact result/attempt/error targets");
+  return db.transaction(async rawTx => {
+    const tx=rawTx as unknown as DB;
+    await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
+    if (!(await tryProgressiveAdmissionLock(tx))) throw new Error("Selected media recovery refused: solver admission is busy");
+    await acquireResultEvidenceLocks(tx,opts.targets.map(target=>target.resultId));
+    const manifest=[];
+    for (const target of [...opts.targets].sort((a,b)=>a.resultId.localeCompare(b.resultId))) {
+      const context=await selectedMediaContext(tx,target);
+      const repair=context.repair;
+      if (repair.state!=='blocked' || repair.attempt_count!==3 || repair.max_attempts!==3 || repair.selected_recovery_receipt_id!==null ||
+          repair.last_error!==target.expectedError || repair.claim_token!==null || repair.claimed_at!==null || repair.claim_expires_at!==null ||
+          repair.completed_at!==null || repair.downstream_finalized_at!==null)
+        throw new Error("Selected media recovery refused: exact exhausted repair changed");
+      const [legacy]=await tx.execute(sql`SELECT id FROM result_media_repairs
+        WHERE id=${context.repairId}::uuid AND "updatedAt"<${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
+          AND clock_timestamp()>=${RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF}::timestamptz
+          AND NOT EXISTS (SELECT FROM result_media_recovery_receipts receipt
+            WHERE receipt.result_attempt_id=${context.resultAttemptId}::uuid AND receipt.event='before')`);
+      if (!legacy) throw new Error("Selected media recovery refused: legacy cutoff or previous grant prevents replay");
+      const scales=await selectedMediaScales(tx,context);
+      const media=await tx.execute(sql`SELECT to_jsonb(media) AS media,to_jsonb(prior) AS prior,
+          to_jsonb(binding) AS binding,to_jsonb(blob) AS blob,active.id AS active_id,
+          binding.reclaimed_at>repair."updatedAt" AS reclaimed_after_failure
+        FROM result_media media JOIN result_media_repairs repair ON repair.result_id=media.result_id
+        LEFT JOIN field_color_scales prior ON prior.id=media.color_scale_id
+        LEFT JOIN field_color_scales active ON active.airfoil_id=prior.airfoil_id
+          AND active.simulation_preset_revision_id=prior.simulation_preset_revision_id
+          AND active.field=media.field AND active.render_profile_key=media.render_profile_key AND active.active AND active.status='active'
+        LEFT JOIN result_media_storage_bindings binding ON binding.result_media_id=media.id
+        LEFT JOIN result_media_blobs blob ON blob.id=binding.blob_id
+        WHERE media.result_id=${target.resultId}::uuid AND media.result_attempt_id=${target.resultAttemptId}::uuid
+          AND media.render_profile_key='default:v1:zoom2' ORDER BY media.id LIMIT ${ALL_IMAGE_FIELDS.length*3+1}`);
+      const extents=await tx.execute(sql`SELECT to_jsonb(extent) AS extent,
+          extent.airfoil_id=r.airfoil_id AND extent.simulation_preset_revision_id=r.simulation_preset_revision_id AS owns_setup
+        FROM result_field_extents extent JOIN results r ON r.id=extent.result_id
+        WHERE extent.result_id=${target.resultId}::uuid AND extent.result_attempt_id=${target.resultAttemptId}::uuid
+          AND extent.render_profile_key='default:v1:zoom2' ORDER BY extent.field LIMIT ${ALL_IMAGE_FIELDS.length+1}`);
+      if (media.length>ALL_IMAGE_FIELDS.length*3 || extents.length>ALL_IMAGE_FIELDS.length || extents.some(row=>row.owns_setup!==true))
+        throw new Error("Selected media recovery refused: unexpected media/extent scope");
+      if (target.expectedError===RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR) {
+        const roles=context.unsteady ? ['image:instantaneous','image:mean','video:instantaneous'] : ['image:instantaneous'];
+        const stale=media.filter(row=>row.active_id!==null && (row.media as Record<string,unknown>).color_scale_id!==row.active_id);
+        if (!stale.length || media.length!==ALL_IMAGE_FIELDS.length*roles.length || extents.length!==ALL_IMAGE_FIELDS.length ||
+            !ALL_IMAGE_FIELDS.every(field=>roles.every(role=>media.some(row=>{
+              const item=row.media as Record<string,unknown>;
+              return item.field===field && `${item.kind}:${item.role}`===role;
+            }))) || media.some(row=>{
+              const item=row.media as Record<string,unknown>,prior=row.prior as Record<string,unknown>|null;
+              const binding=row.binding as Record<string,unknown>|null,blob=row.blob as Record<string,unknown>|null;
+              return !prior || !binding || !blob || !row.active_id || prior.field!==item.field || item.color_scale_version!==prior.version ||
+                item.scale_vmin!==prior.vmin || item.scale_vmax!==prior.vmax || item.scale_policy!==prior.scale_policy ||
+                item.evidence_sha256!==context.evidenceSignature.slice(-64) ||
+                !scales.some(scale=>scale.id===row.active_id && scale.field===item.field) ||
+                !/^[a-f0-9]{64}$/.test(String(item.sha256)) || !Number.isSafeInteger(Number(item.byte_size)) || !(Number(item.byte_size)>0) ||
+                blob.sha256!==item.sha256 || blob.byte_size!==item.byte_size || blob.mime_type!==item.mime_type ||
+                !blob.verifiedAt || !/^[1-9][0-9]{0,19}$/.test(String(blob.generation)) || binding.local_storage_key!==item.storage_key ||
+                binding.state!=='reclaimed' || binding.claim_token!==null || binding.claim_expires_at!==null || binding.error!==null ||
+                (item.color_scale_id!==row.active_id && row.reclaimed_after_failure!==true);
+            }) || extents.some(row=>{
+              const extent=row.extent as Record<string,unknown>;
+              return extent.evidence_sha256!==context.evidenceSignature.slice(-64) || !ALL_IMAGE_FIELDS.includes(extent.field as typeof ALL_IMAGE_FIELDS[number]) ||
+                !(Number(extent.finite_count)>0) || !Number.isFinite(extent.vmin) || !Number.isFinite(extent.vmax) || Number(extent.vmin)>Number(extent.vmax);
+            })) throw new Error("Selected media recovery refused: stale scale or post-failure storage proof is incomplete");
+      }
+      manifest.push({ ...target, repairId:context.repairId, evidenceSignature:context.evidenceSignature,
+        identity:context.identity, scales, repair, media, extents });
+    }
+    const scopeSignature=analysisContentHash({kind:SELECTED_MEDIA_RECOVERY_KIND,manifest});
+    if (opts.mode==='apply' && scopeSignature!==opts.expectedSignature)
+      throw new Error("Selected media recovery refused: preview changed; no repairs changed");
+    const recoveryReceiptIds:string[]=[];
+    if (opts.mode==='apply') for (const member of manifest) {
+      const context={...member};
+      const receiptId=await appendSelectedMediaReceipt(tx,context,'before',null,{kind:SELECTED_MEDIA_RECOVERY_KIND,scopeSignature,manifest:member});
+      await tx.insert(resultMediaSelectedRecoveryGrants).values({id:receiptId,repairId:member.repairId,
+        resultId:member.resultId,resultAttemptId:member.resultAttemptId});
+      const [after]=await tx.execute(sql`UPDATE result_media_repairs SET state='pending',
+        selected_recovery_receipt_id=${receiptId}::uuid,last_error=NULL,next_attempt_at=clock_timestamp(),"updatedAt"=clock_timestamp()
+        WHERE id=${member.repairId}::uuid AND state='blocked' AND attempt_count=3 AND max_attempts=3
+          AND selected_recovery_receipt_id IS NULL RETURNING to_jsonb(result_media_repairs) AS repair`);
+      if (!after) throw new Error("Selected media recovery refused: repair changed before apply");
+      await appendSelectedMediaReceipt(tx,context,'queued',receiptId,{kind:SELECTED_MEDIA_RECOVERY_KIND,repair:after.repair});
+      recoveryReceiptIds.push(receiptId);
+    }
+    return {mode:opts.mode,eligible:manifest.length,requeued:recoveryReceiptIds.length,scopeSignature,manifest,recoveryReceiptIds};
+  });
+}
+
+/** Called under the result/repair transaction locks, including after upload
+ * readback. A changed selected point is a refusal, never publication authority. */
+export async function assertSelectedResultMediaRepairFence(db: DB, opts: {
+  resultId:string; resultAttemptId:string; recoveryReceiptId:string;
+}): Promise<void> {
+  if (!(await tryProgressiveAdmissionLock(db))) throw new Error("Selected media recovery refused: solver admission is busy");
+  const context=await selectedMediaContext(db,opts);
+  const [receipt]=await db.execute(sql`SELECT receipt.payload,receipt.signature FROM result_media_recovery_receipts receipt
+    JOIN result_media_selected_recovery_grants grant_row ON grant_row.id=receipt.id AND grant_row.repair_id=receipt.repair_id
+      AND grant_row.result_id=receipt.result_id AND grant_row.result_attempt_id=receipt.result_attempt_id
+    WHERE receipt.id=${opts.recoveryReceiptId}::uuid AND receipt.event='before' AND receipt.repair_id=${context.repairId}::uuid
+      AND receipt.result_id=${opts.resultId}::uuid AND receipt.result_attempt_id=${opts.resultAttemptId}::uuid FOR SHARE OF receipt`);
+  const payload=receipt?.payload as {kind?:string;manifest?:{identity?:Record<string,unknown>;scales?:Record<string,unknown>[]}}|undefined;
+  if (!receipt || analysisContentHash(receipt.payload)!==receipt.signature || payload?.kind!==SELECTED_MEDIA_RECOVERY_KIND ||
+      context.repair.selected_recovery_receipt_id!==opts.recoveryReceiptId || context.repair.max_attempts!==3 || context.repair.attempt_count!==3 ||
+      analysisContentHash(context.identity)!==analysisContentHash(payload.manifest?.identity ?? null))
+    throw new Error("Selected media recovery refused: selected identity or receipt changed");
+  const scales=await selectedMediaScales(db,context);
+  if (!payload.manifest?.scales?.every(prior=>scales.some(current=>analysisContentHash(current)===analysisContentHash(prior))))
+    throw new Error("Selected media recovery refused: pinned color scale changed");
+}
+
+/** Claim exactly one reviewed grant. The normal queue retains its original
+ * 3/3 count; only the separate 0/1 operator allowance is consumed. */
+export async function claimSelectedResultMediaRepair(db:DB,recoveryReceiptId:string):Promise<ResultMediaRepair|null> {
+  if (!SELECTED_MEDIA_RECOVERY_UUID.test(recoveryReceiptId)) throw new Error("Invalid selected media receipt id");
+  return db.transaction(async rawTx=>{
+    const tx=rawTx as unknown as DB;
+    await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
+    const [owner]=await tx.execute(sql`SELECT result_id AS "resultId",result_attempt_id AS "resultAttemptId"
+      FROM result_media_repairs WHERE selected_recovery_receipt_id=${recoveryReceiptId}::uuid`);
+    if (!owner) return null;
+    await assertSelectedResultMediaRepairFence(tx,{resultId:String(owner.resultId),resultAttemptId:String(owner.resultAttemptId),recoveryReceiptId});
+    const [repair]=await tx.update(resultMediaRepairs).set({state:'running',claimToken:sql`gen_random_uuid()`,
+      claimedAt:sql`clock_timestamp()`,claimExpiresAt:sql`clock_timestamp()+${RESULT_MEDIA_REPAIR_LEASE_MS}*interval '1 millisecond'`,
+      lastError:null,updatedAt:sql`clock_timestamp()`}).where(sql`selected_recovery_receipt_id=${recoveryReceiptId}::uuid
+        AND state IN ('pending','retry_wait') AND next_attempt_at<=clock_timestamp() AND claim_token IS NULL
+        AND claimed_at IS NULL AND claim_expires_at IS NULL AND attempt_count=3 AND max_attempts=3
+        AND EXISTS (SELECT FROM result_media_selected_recovery_grants grant_row
+          WHERE grant_row.id=${recoveryReceiptId}::uuid AND grant_row.attempt_count=0)`).returning();
+    if (!repair) return null;
+    const granted=await tx.update(resultMediaSelectedRecoveryGrants).set({attemptCount:1,updatedAt:sql`clock_timestamp()`})
+      .where(sql`id=${recoveryReceiptId}::uuid AND attempt_count=0`).returning({id:resultMediaSelectedRecoveryGrants.id});
+    if (granted.length!==1) throw new Error("Selected media recovery lost its single operator allowance");
+    await appendSelectedMediaReceipt(tx,{repairId:repair.id,resultId:repair.resultId,resultAttemptId:repair.resultAttemptId},
+      'started',recoveryReceiptId,{repair,additionalAttemptsSpent:1});
+    return repair;
+  });
+}
+
+/** Only a proven storage dependency refunds this grant. Every real failure
+ * or expired renderer exhausts it without changing solver-work accounting. */
+export async function failSelectedResultMediaRepair(db:DB,claim:ResultMediaRepair,error:string,
+  opts:{storagePending?:boolean;expired?:boolean}={}):Promise<'retry_wait'|'blocked'|null> {
+  if (!claim.selectedRecoveryReceiptId || !claim.claimToken) return null;
+  return db.transaction(async rawTx=>{
+    const tx=rawTx as unknown as DB;
+    await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
+    await acquireResultEvidenceLock(tx,claim.resultId);
+    await tx.execute(sql`SELECT id FROM results WHERE id=${claim.resultId}::uuid FOR UPDATE`);
+    const [owner]=await tx.execute(sql`SELECT repair.id AS "repairId",repair.result_id AS "resultId",repair.result_attempt_id AS "resultAttemptId"
+      FROM result_media_repairs repair JOIN result_media_selected_recovery_grants grant_row
+        ON grant_row.id=repair.selected_recovery_receipt_id AND grant_row.repair_id=repair.id AND grant_row.attempt_count=1
+      WHERE repair.id=${claim.id}::uuid AND repair.result_id=${claim.resultId}::uuid AND repair.result_attempt_id=${claim.resultAttemptId}::uuid
+        AND repair.evidence_signature=${claim.evidenceSignature} AND repair.selected_recovery_receipt_id=${claim.selectedRecoveryReceiptId}::uuid
+        AND repair.state='running' AND repair.claim_token=${claim.claimToken}::uuid AND repair.attempt_count=3 AND repair.max_attempts=3
+        AND ${opts.expired?sql`repair.claim_expires_at<=clock_timestamp()`:sql`repair.claim_expires_at>clock_timestamp()`}
+      FOR UPDATE OF repair,grant_row`);
+    if (!owner) return null;
+    const waiting=opts.storagePending && !opts.expired ? await tx.execute(sql`SELECT binding.result_media_id
+      FROM result_media_storage_bindings binding JOIN result_media media ON media.id=binding.result_media_id
+      JOIN result_media_repairs repair ON repair.result_id=media.result_id AND repair.result_attempt_id=media.result_attempt_id
+      WHERE repair.id=${claim.id}::uuid AND media.render_profile_key='default:v1:zoom2'
+        AND (binding.state<>'reclaimed' OR binding.reclaimed_at>=repair.claimed_at) LIMIT 1 FOR SHARE OF binding`) : [];
+    const storageWait=waiting.length>0;
+    const reason=storageWait?'result-media-storage-dependency-pending: waiting for prior media local reclaim'
+      :error.trim().slice(0,2000)||'selected media correction failed';
+    if (storageWait) await tx.update(resultMediaSelectedRecoveryGrants).set({attemptCount:0,updatedAt:sql`clock_timestamp()`})
+      .where(sql`id=${claim.selectedRecoveryReceiptId}::uuid AND attempt_count=1`);
+    const [after]=await tx.execute(sql`UPDATE result_media_repairs repair SET state=${storageWait?'retry_wait':'blocked'},
+      claim_token=NULL,claimed_at=NULL,claim_expires_at=NULL,last_error=${reason},
+      next_attempt_at=clock_timestamp()+${storageWait?RESULT_MEDIA_REPAIR_STORAGE_RETRY_MS:0}*interval '1 millisecond',"updatedAt"=clock_timestamp()
+      WHERE id=${claim.id}::uuid RETURNING to_jsonb(repair) AS repair`);
+    await appendSelectedMediaReceipt(tx,{repairId:String(owner.repairId),resultId:String(owner.resultId),resultAttemptId:String(owner.resultAttemptId)},
+      storageWait?'storage_wait':'blocked',claim.selectedRecoveryReceiptId,{repair:after.repair,additionalAttemptsSpent:storageWait?0:1});
+    return storageWait?'retry_wait':'blocked';
+  });
+}
+
+/** Media-only completion, including crash-after-media-commit recovery. The
+ * sweeper must verify real bytes first. No classifier, polar or solver hook is
+ * called; the original projection and every solver-work counter stay intact. */
+export async function completeSelectedResultMediaRepair(db: DB, recoveryReceiptId:string, claimToken?:string):Promise<boolean> {
+  return db.transaction(async rawTx=>{
+    const tx=rawTx as unknown as DB;
+    const [owner]=await tx.execute(sql`SELECT result_id AS "resultId",result_attempt_id AS "resultAttemptId"
+      FROM result_media_repairs WHERE selected_recovery_receipt_id=${recoveryReceiptId}::uuid`);
+    if (!owner) return false;
+    await assertSelectedResultMediaRepairFence(tx,{resultId:String(owner.resultId),resultAttemptId:String(owner.resultAttemptId),recoveryReceiptId});
+    const [after]=await tx.execute(sql`UPDATE result_media_repairs repair SET state='done',claim_token=NULL,claimed_at=NULL,
+      claim_expires_at=NULL,last_error=NULL,completed_at=clock_timestamp(),downstream_finalized_at=clock_timestamp(),"updatedAt"=clock_timestamp()
+      WHERE repair.selected_recovery_receipt_id=${recoveryReceiptId}::uuid AND repair.state<>'done'
+        AND (${claimToken??null}::uuid IS NOT NULL AND repair.claim_token=${claimToken??null}::uuid AND repair.claim_expires_at>clock_timestamp()
+          OR ${claimToken??null}::uuid IS NULL AND (repair.claim_token IS NULL OR repair.claim_expires_at<=clock_timestamp()))
+        AND ${exactAttemptMediaComplete}
+      RETURNING repair.id AS "repairId",repair.result_id AS "resultId",repair.result_attempt_id AS "resultAttemptId",to_jsonb(repair) AS repair`);
+    if (!after) return false;
+    const media=await tx.execute(sql`SELECT to_jsonb(media) AS media FROM result_media media WHERE media.result_id=${owner.resultId}::uuid
+      AND media.result_attempt_id=${owner.resultAttemptId}::uuid AND media.render_profile_key='default:v1:zoom2' ORDER BY media.id`);
+    const [allowance]=await tx.select({attemptCount:resultMediaSelectedRecoveryGrants.attemptCount}).from(resultMediaSelectedRecoveryGrants)
+      .where(sql`id=${recoveryReceiptId}::uuid`);
+    if (!allowance) throw new Error("Selected media completion lost its operator allowance");
+    await appendSelectedMediaReceipt(tx,{repairId:String(after.repairId),resultId:String(after.resultId),resultAttemptId:String(after.resultAttemptId)},
+      'completed',recoveryReceiptId,{repair:after.repair,media,additionalAttemptsSpent:allowance.attemptCount});
+    return true;
+  });
+}
+
 /** One-time policy supersession for repairs exhausted by the former two-minute
  * default-media deadline. The new renderer uses the authenticated 15-minute
  * evidence budget; every other blocked cause remains terminal and unchanged. */
@@ -444,6 +821,7 @@ export async function requeueLegacyResultMediaRenderTimeouts(
       SELECT repair.id
       FROM result_media_repairs repair
       WHERE repair.state = 'blocked'
+        AND repair.selected_recovery_receipt_id IS NULL
         AND repair.last_error LIKE ${`%${LEGACY_RESULT_MEDIA_RENDER_TIMEOUT_MARKER}%`}
       ORDER BY repair."updatedAt", repair.id
       FOR UPDATE OF repair SKIP LOCKED
@@ -945,6 +1323,7 @@ export async function discoverMissingResultMediaRepairs(
       AND delivery.result_attempt_id = repair.result_attempt_id
       AND delivery.state IN ('delivered', 'superseded')
       AND repair.state <> 'running'
+      AND repair.selected_recovery_receipt_id IS NULL
       ${pageIds ? sql`AND repair.result_id IN (${pageKeys})` : sql``}
   `);
   const rows = (await db.execute(sql`
@@ -1353,6 +1732,8 @@ export async function discoverMissingResultMediaRepairs(
            NULL, NULL, ${nowIso}::timestamptz
     FROM candidate
     ON CONFLICT (result_id) DO UPDATE SET
+      selected_recovery_receipt_id = CASE WHEN result_media_repairs.result_attempt_id IS DISTINCT FROM EXCLUDED.result_attempt_id
+        THEN NULL ELSE result_media_repairs.selected_recovery_receipt_id END,
       result_attempt_id = EXCLUDED.result_attempt_id,
       state = CASE WHEN result_media_repairs.result_attempt_id IS DISTINCT FROM EXCLUDED.result_attempt_id
                          OR result_media_repairs.evidence_signature IS DISTINCT FROM EXCLUDED.evidence_signature
@@ -1397,7 +1778,11 @@ export async function discoverMissingResultMediaRepairs(
                                           OR result_media_repairs.state = 'done'
                                      THEN NULL ELSE result_media_repairs.downstream_finalized_at END,
       "updatedAt" = ${nowIso}::timestamptz
-    WHERE (result_media_repairs.result_attempt_id IS DISTINCT FROM EXCLUDED.result_attempt_id
+    WHERE (result_media_repairs.selected_recovery_receipt_id IS NULL OR (
+      result_media_repairs.result_attempt_id IS DISTINCT FROM EXCLUDED.result_attempt_id
+      AND result_media_repairs.state<>'running' AND result_media_repairs.claim_token IS NULL
+      AND result_media_repairs.claim_expires_at IS NULL))
+      AND (result_media_repairs.result_attempt_id IS DISTINCT FROM EXCLUDED.result_attempt_id
        OR result_media_repairs.evidence_signature IS DISTINCT FROM EXCLUDED.evidence_signature
        OR result_media_repairs.state = 'done'
        OR (result_media_repairs.background_owner = false AND EXCLUDED.background_owner))
@@ -1469,6 +1854,7 @@ export async function claimNextResultMediaRepair(
           AND campaign.status IN ('active', 'attention', 'paused')
       ) live_campaign ON true
       WHERE repair.state IN ('pending', 'retry_wait')
+        AND repair.selected_recovery_receipt_id IS NULL
         AND (${opts.resultId ?? null}::uuid IS NULL OR repair.result_id = ${opts.resultId ?? null}::uuid)
         AND ${resultFilter}
         AND (
@@ -1591,6 +1977,7 @@ export async function healExpiredResultMediaRepairClaims(
           END,
           "updatedAt" = ${nowIso}::timestamptz
       WHERE repair.state = 'running'
+        AND repair.selected_recovery_receipt_id IS NULL
         AND repair.claim_expires_at IS NOT NULL
         AND repair.claim_expires_at <= ${nowIso}::timestamptz
       RETURNING state, result_attempt_id, last_error
@@ -1668,6 +2055,7 @@ export async function deferClaimedResultMediaRepairForStorage(
     WHERE id = ${repair.id}::uuid AND state = 'running' AND claim_token = ${repair.claimToken}::uuid
       AND claim_expires_at > clock_timestamp() AND result_attempt_id = ${repair.resultAttemptId}::uuid
       AND evidence_signature = ${repair.evidenceSignature}
+      AND selected_recovery_receipt_id IS NULL
       AND attempt_count = ${repair.attemptCount} AND attempt_count > 0
       AND EXISTS (SELECT FROM result_media media
         JOIN result_media_storage_bindings binding ON binding.result_media_id=media.id
@@ -1712,6 +2100,7 @@ export async function failClaimedResultMediaRepair(
           "updatedAt" = ${nowIso}::timestamptz
       WHERE id = ${repair.id}
         AND state = 'running'
+        AND selected_recovery_receipt_id IS NULL
         AND claim_token = ${repair.claimToken}::uuid
       RETURNING state, result_attempt_id
     `)) as unknown as Array<{
@@ -1753,6 +2142,7 @@ export async function reconcileBlockedFinalMediaRepairVerifications(
        AND queue.state = 'pending'
        AND queue.last_outcome = ${FINAL_MEDIA_REPAIR_PENDING_OUTCOME}
       WHERE repair.state = 'blocked'
+        AND repair.selected_recovery_receipt_id IS NULL
         AND (
           ${opts.resultId ?? null}::uuid IS NULL
           OR repair.result_id = ${opts.resultId ?? null}::uuid
@@ -1840,6 +2230,7 @@ export async function satisfiedResultMediaRepairs(
       ON attempt.id = repair.result_attempt_id
      AND attempt.result_id = r.id
     WHERE (repair.state <> 'done' OR repair.downstream_finalized_at IS NULL)
+      AND repair.selected_recovery_receipt_id IS NULL
       AND (${opts.resultId ?? null}::uuid IS NULL OR repair.result_id = ${opts.resultId ?? null}::uuid)
       ${resultScope}
       AND ${exactAttemptMediaComplete}
@@ -1866,6 +2257,7 @@ export async function completeClaimedResultMediaRepair(
         "updatedAt" = ${nowIso}::timestamptz
     WHERE id = ${repair.id}
       AND state = 'running'
+      AND selected_recovery_receipt_id IS NULL
       AND claim_token = ${repair.claimToken}::uuid
     RETURNING id
   `)) as unknown as Array<{ id: string }>;
@@ -1908,6 +2300,7 @@ export async function completeSatisfiedResultMediaRepair(
           completed_at = COALESCE(repair.completed_at, ${nowIso}::timestamptz),
           "updatedAt" = ${nowIso}::timestamptz
       WHERE repair.id = ${repairId}
+        AND repair.selected_recovery_receipt_id IS NULL
         AND repair.result_attempt_id = ${resultAttemptId}
         AND repair.evidence_signature = ${evidenceSignature}
         AND ${exactAttemptMediaComplete}
@@ -1935,6 +2328,7 @@ export async function completeResultMediaRepairFinalization(
     WHERE id = ${repairId}
       AND result_attempt_id = ${resultAttemptId}
       AND state = 'done'
+      AND selected_recovery_receipt_id IS NULL
       AND evidence_signature = ${evidenceSignature}
       AND downstream_finalized_at IS NULL
     RETURNING id
@@ -1973,6 +2367,7 @@ export async function invalidateSatisfiedResultMediaRepair(
       WHERE id = ${repairId}
         AND result_attempt_id = ${resultAttemptId}
         AND evidence_signature = ${evidenceSignature}
+        AND selected_recovery_receipt_id IS NULL
         AND downstream_finalized_at IS NULL
       RETURNING state
     `)) as unknown as Array<{ state: "retry_wait" | "blocked" }>;

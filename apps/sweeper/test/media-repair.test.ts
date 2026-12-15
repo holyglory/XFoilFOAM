@@ -29,6 +29,7 @@ import {
   resultMedia,
   resultMediaBlobs,
   resultMediaRepairs,
+  resultMediaRecoveryReceipts,
   resultMediaStorageBindings,
   resultMediaStorageUploads,
   resultReviewVerdicts,
@@ -65,6 +66,11 @@ import {
   requeueLegacyResultMediaRenderTimeouts,
   requeueLegacyResultMediaPhysicalContext,
   requeueReclaimedRansScaleRepairs,
+  requeueSelectedResultMediaRepairs,
+  completeSelectedResultMediaRepair,
+  claimSelectedResultMediaRepair,
+  failSelectedResultMediaRepair,
+  resultMediaSelectedRecoveryGrants,
   satisfyPrecalcObligationFromAcceptedResult,
   satisfiedResultMediaRepairs,
   withEvidenceArtifactWriteLocks,
@@ -114,9 +120,10 @@ import { classifyRetainedProgressiveEvidence, type RetainedProgressiveClassifica
 import {
   finalizeSatisfiedResultMediaRepairs,
   repairNextResultMediaClaim,
+  repairSelectedResultMediaRepairs,
   resultMediaRepairTick,
 } from "../src/media-repair";
-import { publishRepairedResultAttempt, repairDefaultMediaForStoredResult } from "../src/ingest";
+import { publishRepairedResultAttempt, repairDefaultMediaForStoredResult, verifyStoredDefaultMediaForResult } from "../src/ingest";
 import { buildPolarRequest } from "../src/build-request";
 import { bindResultMediaObject, processResultMediaLocalReclaims,
   type ResultMediaObjectInput, type StoredResultMediaObject, type ResultMediaObjectStore } from "../src/media-object-store";
@@ -877,6 +884,55 @@ function pinnedScaleRepair(targets: ReclaimedRansScaleRepairTarget[]) {
   return { targets, expectedCount: targets.length, expectedSignature: analysisContentHash({
     version: 1, kind: "reclaimed-rans-scale-repair", targets, expectedCount: targets.length,
   }) };
+}
+
+/** Extend the real stored-media journey. Synthetic solver evidence stays in
+ * one rollback transaction; render responses create actual checksummed files. */
+async function withSelectedMediaRecovery(label:string, unsteady:boolean,
+  verify:(connection:DB,fixture:Fixture,engine:EngineClient)=>Promise<void>) {
+  const restore=new Error(`rollback selected media ${label}`);
+  const configured=vi.spyOn(mediaObjectStorage,'configuredResultMediaObjectStore').mockReturnValue(null);
+  try {
+    await expect(db.transaction(async rawTx=>{
+      const connection=rawTx as unknown as DB;
+      const fixture=await createSolvedResult(`selected-${label}`,{connection,unsteady,
+        fidelity:unsteady?'urans_precalc':'rans',ransHoldCertificate:steadyRecoveryHold()});
+      if (!unsteady) await createVerifiedRestartArchiveFixture(connection,{resultId:fixture.resultId,resultAttemptId:fixture.resultAttemptId});
+      const engine=engineWith({extents:async()=>({fields:Object.fromEntries(ALL_IMAGE_FIELDS.map(field=>[
+        field,{min:field==='pressure'?-3:0,max:field==='velocity_magnitude'?44:2,finite_count:500},
+      ])),window_start:1,window_end:2})});
+      expect(await resultMediaRepairTick(connection,engine,{resultId:fixture.resultId})).toMatchObject({finalized:1});
+      expect((await connection.select().from(results).where(eq(results.id,fixture.resultId)))[0].currentResultAttemptId).toBe(fixture.resultAttemptId);
+      await verify(connection,fixture,engine);
+      throw restore;
+    })).rejects.toBe(restore);
+  } finally {configured.mockRestore();}
+}
+
+async function selectedMediaScientificState(connection:DB, fixture:Fixture) {
+  const rows=await connection.select().from(results).where(eq(results.id,fixture.resultId));
+  const attempts=await connection.select().from(resultAttempts).where(eq(resultAttempts.resultId,fixture.resultId)).orderBy(resultAttempts.id);
+  const classifications=await connection.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId));
+  const reviews=await connection.select().from(resultReviewVerdicts).where(eq(resultReviewVerdicts.resultId,fixture.resultId)).orderBy(resultReviewVerdicts.id);
+  const [work]=await connection.execute(querySql`SELECT
+    (SELECT jsonb_agg(to_jsonb(point) ORDER BY point.campaign_id,point.condition_id,point.airfoil_id,point.aoa_deg)
+      FROM sim_campaign_points point WHERE point.result_id=${fixture.resultId}::uuid) AS points,
+    (SELECT jsonb_agg(to_jsonb(unit) ORDER BY unit.id) FROM progressive_cfd_units unit JOIN progressive_cfd_attempts source ON source.unit_id=unit.id
+      JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=source.token WHERE evidence.result_attempt_id=${fixture.resultAttemptId}::uuid) AS units,
+    (SELECT jsonb_agg(to_jsonb(item) ORDER BY item.id) FROM sim_urans_verify_queue item WHERE item.precalc_result_id=${fixture.resultId}::uuid) AS verification,
+    (SELECT jsonb_agg(to_jsonb(item) ORDER BY item.id) FROM result_canonical_selections item WHERE item.result_id=${fixture.resultId}::uuid) AS selections,
+    (SELECT jsonb_agg(to_jsonb(item) ORDER BY item.id) FROM result_interpretations item WHERE item.result_id=${fixture.resultId}::uuid) AS interpretations`);
+  return {rows,attempts,classifications,reviews,work};
+}
+
+async function blockSelectedMediaRecovery(connection:DB,fixture:Fixture,error=`media-repair result ${fixture.resultId} has no valid reference chord`) {
+  await connection.update(results).set({chord:null,speed:null}).where(eq(results.id,fixture.resultId));
+  const [repair]=await connection.update(resultMediaRepairs).set({state:'blocked',attemptCount:3,maxAttempts:3,
+    lastError:error,claimToken:null,claimedAt:null,claimExpiresAt:null,completedAt:null,downstreamFinalizedAt:null,
+    createdAt:new Date(Date.parse(RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF)-2000),
+    updatedAt:new Date(Date.parse(RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF)-1000)})
+    .where(eq(resultMediaRepairs.resultId,fixture.resultId)).returning();
+  return {repair,targets:[{resultId:fixture.resultId,resultAttemptId:fixture.resultAttemptId,expectedError:error}]};
 }
 
 function steadyRecoveryHold(cl = 0.81) {
@@ -5387,6 +5443,350 @@ describe("durable result media repair", () => {
     expect(retiredCompatibility.isCurrent).toBe(false);
   });
 
+  describe("selected-only operator media correction", () => {
+    it.each(["accepted-rans","provisional-rans","accepted-urans"])("repairs %s without publication or coefficient/selection changes",async kind=>{
+      await withSelectedMediaRecovery(kind,kind==='accepted-urans',async(connection,fixture,engine)=>{
+        if (kind==='provisional-rans') await connection.update(resultClassifications).set({state:'needs_urans',reasons:['steady-flow-unreliable']})
+          .where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId));
+        await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),
+          eq(resultMedia.field,'pressure'),eq(resultMedia.kind,'image'),eq(resultMedia.role,'instantaneous')));
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const before=await selectedMediaScientificState(connection,fixture);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        expect(preview).toMatchObject({eligible:1,requeued:0,recoveryReceiptIds:[]});
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0]).toEqual(repair);
+        await expect(requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:'0'.repeat(64)})).rejects.toThrow('preview changed');
+        const applied=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+        const [receiptId]=applied.recoveryReceiptIds;
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0])
+          .toMatchObject({state:'pending',attemptCount:3,maxAttempts:3,selectedRecoveryReceiptId:receiptId});
+        expect(await claimNextResultMediaRepair(connection,{resultId:fixture.resultId})).toBeNull();
+        expect(await finalizeSatisfiedResultMediaRepairs(connection,{resultId:fixture.resultId})).toMatchObject({finalized:0,dirtyLanes:[]});
+        await expect(publishRepairedResultAttempt({db:connection,resultId:fixture.resultId,resultAttemptId:fixture.resultAttemptId,
+          repairId:repair.id,evidenceSignature:repair.evidenceSignature})).rejects.toThrow('cannot publish or classify');
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]}))
+          .toMatchObject({claimed:1,completed:1,blocked:0,refused:[]});
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(before);
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0])
+          .toMatchObject({state:'done',attemptCount:3,maxAttempts:3});
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
+        const receipts=await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id));
+        expect(receipts.map(row=>row.event).sort()).toEqual(['before','completed','queued','started']);
+        expect(receipts.every(row=>analysisContentHash(row.payload)===row.signature)).toBe(true);
+        await expect(connection.transaction(async tx=>{ await tx.update(resultMediaRecoveryReceipts).set({signature:'f'.repeat(64)})
+          .where(eq(resultMediaRecoveryReceipts.id,receiptId)); })).rejects.toThrow();
+        if (kind === 'accepted-rans') {
+          const queued = receipts.find(row => row.event === 'queued')!;
+          await expect(connection.transaction(async tx => {
+            await tx.delete(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.id, queued.id));
+          })).rejects.toThrow('recovery history is immutable');
+          await expect(connection.transaction(async tx => {
+            await tx.update(resultMediaSelectedRecoveryGrants).set({repairId: randomUUID()})
+              .where(eq(resultMediaSelectedRecoveryGrants.id, receiptId));
+          })).rejects.toThrow('grant identity is immutable');
+          for (const [parent, owner] of [[queued.id, repair.id], [receiptId, randomUUID()]]) {
+            await expect(connection.transaction(async tx => {
+              await tx.execute(querySql`INSERT INTO result_media_recovery_receipts(
+                recovery_receipt_id, repair_id, result_id, result_attempt_id, event, payload, signature)
+                SELECT ${parent}::uuid, ${owner}::uuid, result_id, result_attempt_id, 'started', payload, signature
+                FROM result_media_recovery_receipts WHERE id = ${queued.id}::uuid`);
+            })).rejects.toThrow('exact before receipt');
+          }
+          // Check both enabled BEFORE TRUNCATE guards without locking or
+          // attempting to truncate the shared fixture's tables.
+          const guards = await connection.execute(querySql`SELECT tgname FROM pg_trigger
+            WHERE tgrelid IN ('public.result_media_recovery_receipts'::regclass,
+              'public.result_media_selected_recovery_grants'::regclass)
+              AND tgfoid = 'public.reject_result_media_recovery_history_mutation()'::regprocedure
+              AND tgtype = 34 AND tgenabled IN ('O','A') ORDER BY tgname`);
+          expect(guards.map(row => row.tgname)).toEqual([
+            'result_media_recovery_receipts_no_truncate',
+            'result_media_selected_recovery_grants_no_truncate',
+          ]);
+        }
+        const render=vi.spyOn(engine,'renderDefaultMedia');
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:0,completed:0});
+        expect(render).not.toHaveBeenCalled();
+        await expect(requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature})).rejects.toThrow('refused');
+      });
+    });
+
+    it('pins every member before apply and refuses selection, verdict, physical, archive or ownership drift',async()=>{
+      await withSelectedMediaRecovery('refusals',false,async(connection,fixture)=>{
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        for (const invalid of [[],[targets[0],targets[0]],Array.from({length:9},()=>({...targets[0],resultId:randomUUID()})),
+          [{...targets[0],expectedError:'media-repair result '+fixture.resultId+' has no valid flow speed'}],
+          [{...targets[0],archiveId:randomUUID()}]])
+          await expect(requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets:invalid})).rejects.toThrow('Invalid selected');
+        const restore=new Error('rollback selected recovery refusal');
+        for (const scenario of ['selection','angle','verdict','setup','archive','signature','live-claim','spent-count','live-job','scale']) {
+          await expect(connection.transaction(async rawTx=>{
+            const tx=rawTx as unknown as DB;
+            if (scenario==='selection') await tx.update(results).set({currentResultAttemptId:null}).where(eq(results.id,fixture.resultId));
+            else if (scenario==='angle') await tx.update(results).set({aoaDeg:6.25}).where(eq(results.id,fixture.resultId));
+            else if (scenario==='verdict') await tx.insert(resultReviewVerdicts).values({resultId:fixture.resultId,verdict:'exclude',reviewer:'test'});
+            else if (scenario==='setup') await tx.update(simulationPresetRevisions).set({snapshot:{}}).where(eq(simulationPresetRevisions.id,revisionId));
+            else if (scenario==='archive') await tx.update(solverEvidenceArchives).set({state:'superseded',supersededAt:new Date()})
+              .where(eq(solverEvidenceArchives.resultAttemptId,fixture.resultAttemptId));
+            else if (scenario==='signature') await tx.update(resultMediaRepairs).set({evidenceSignature:'changed'}).where(eq(resultMediaRepairs.id,repair.id));
+            else if (scenario==='live-claim') await tx.update(resultMediaRepairs).set({state:'running',claimToken:randomUUID(),claimExpiresAt:new Date(Date.now()+60_000)})
+              .where(eq(resultMediaRepairs.id,repair.id));
+            else if (scenario==='spent-count') await tx.update(resultMediaRepairs).set({attemptCount:2}).where(eq(resultMediaRepairs.id,repair.id));
+            else if (scenario==='live-job') await tx.insert(simJobs).values({airfoilId:fixture.airfoilId,bcIds:[bcId],simulationPresetRevisionId:revisionId,
+              referenceChordM:0.15,status:'running',engineJobId:randomUUID()});
+            else await tx.update(fieldColorScales).set({vmax:100}).where(eq(fieldColorScales.airfoilId,fixture.airfoilId));
+            const unchanged=await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id));
+            await expect(requeueSelectedResultMediaRepairs(tx,{mode:'apply',targets,expectedSignature:preview.scopeSignature}),scenario).rejects.toThrow('refused');
+            expect(await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id))).toEqual(unchanged);
+            expect(await tx.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id))).toEqual([]);
+            throw restore;
+          })).rejects.toBe(restore);
+        }
+        const other={...targets[0],resultId:randomUUID(),resultAttemptId:randomUUID()};
+        await expect(requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets:[targets[0],other],expectedSignature:preview.scopeSignature})).rejects.toThrow('refused');
+        expect(await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id))).toEqual([]);
+      });
+    });
+
+    it('keeps the original 3/3 count and prevents re-grants across old, cutoff and future times',async()=>{
+      await withSelectedMediaRecovery('replay-times',false,async(connection,fixture)=>{
+        await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),eq(resultMedia.field,'pressure')));
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const cutoff=Date.parse(RECLAIMED_RANS_SCALE_REPAIR_LEGACY_CUTOFF);
+        const times=['2000-01-01T00:00:00Z',new Date(cutoff-1).toISOString(),new Date(cutoff).toISOString(),
+          new Date(cutoff+1).toISOString(),'2099-01-01T00:00:00Z'];
+        const restore=new Error('rollback selected timestamp case');
+        for (const blockedAt of times) await expect(connection.transaction(async rawTx=>{
+          const tx=rawTx as unknown as DB;
+          await tx.execute(querySql`UPDATE result_media_repairs SET "updatedAt"=${blockedAt}::timestamptz WHERE id=${repair.id}::uuid`);
+          if (Date.parse(blockedAt)>=cutoff) {
+            await expect(requeueSelectedResultMediaRepairs(tx,{mode:'dry-run',targets})).rejects.toThrow('cutoff');
+          } else {
+            const preview=await requeueSelectedResultMediaRepairs(tx,{mode:'dry-run',targets});
+            const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(tx,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+            const engine=engineWith({render:async()=>{throw new Error('one bounded operator render failed');}});
+            expect(await repairSelectedResultMediaRepairs(tx,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,blocked:1,completed:0});
+            expect((await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0])
+              .toMatchObject({state:'blocked',attemptCount:3,maxAttempts:3});
+            for (const replayAt of times) {
+              // Even restoring old mutable queue fields cannot erase the
+              // durable before receipt or create another operator allowance.
+              await tx.execute(querySql`UPDATE result_media_repairs SET selected_recovery_receipt_id=NULL,
+                last_error=${targets[0].expectedError},"updatedAt"=${replayAt}::timestamptz WHERE id=${repair.id}::uuid`);
+              await expect(requeueSelectedResultMediaRepairs(tx,{mode:'dry-run',targets})).rejects.toThrow('cutoff or previous grant');
+              expect((await tx.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
+            }
+            // Normal queue retirement/recreation cannot reset the immutable
+            // attempt's allowance, even when the new queue id is different.
+            await tx.delete(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id));
+            await tx.insert(resultMediaRepairs).values({...repair,id:randomUUID(),selectedRecoveryReceiptId:null,
+              updatedAt:new Date(cutoff-1),lastError:targets[0].expectedError});
+            await expect(requeueSelectedResultMediaRepairs(tx,{mode:'dry-run',targets})).rejects.toThrow('previous grant');
+          }
+          throw restore;
+        })).rejects.toBe(restore);
+      });
+    });
+
+    it('refunds only a proven storage wait and never spends the original three attempts',async()=>{
+      await withSelectedMediaRecovery('storage-wait',false,async(connection,fixture,engine)=>{
+        await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),eq(resultMedia.field,'pressure')));
+        const media=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
+        const store={putFile:vi.fn(async(input:ResultMediaObjectInput)=>storedMediaObject(input))} as unknown as ResultMediaObjectStore;
+        vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue(store);
+        for (const row of media) {
+          const input={resultMediaId:row.id,localStorageKey:row.storageKey,localPath:resolve(MEDIA_ROOT,row.storageKey),
+            mimeType:row.mimeType,sha256:row.sha256!,byteSize:row.byteSize!};
+          await bindResultMediaObject(connection,input,storedMediaObject(input));
+        }
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const before=await selectedMediaScientificState(connection,fixture);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+        const render=vi.spyOn(engine,'renderDefaultMedia');
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,retrying:1,blocked:0});
+        expect(render).not.toHaveBeenCalled();
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(0);
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0])
+          .toMatchObject({state:'retry_wait',attemptCount:3,maxAttempts:3});
+        await connection.execute(querySql`UPDATE result_media_storage_bindings SET state='reclaimed',reclaimed_at=clock_timestamp()
+          WHERE result_media_id IN (${querySql.join(media.map(row=>querySql`${row.id}::uuid`),querySql`,`)})`);
+        await connection.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.id,repair.id));
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,completed:1,blocked:0});
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(before);
+      });
+    });
+
+    it.each([false,true])('replaces only verified selected stale-scale media (unsteady: %s)',async unsteady=>{
+      await withSelectedMediaRecovery(`stale-${unsteady}`,unsteady,async(connection,fixture)=>{
+        const store={putFile:vi.fn(async(input:ResultMediaObjectInput)=>storedMediaObject(input))} as unknown as ResultMediaObjectStore;
+        vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue(store);
+        const oldMedia=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        for (const row of oldMedia) {
+          const input={resultMediaId:row.id,localStorageKey:row.storageKey,localPath:resolve(MEDIA_ROOT,row.storageKey),
+            mimeType:row.mimeType,sha256:row.sha256!,byteSize:row.byteSize!};
+          await bindResultMediaObject(connection,input,storedMediaObject(input));
+        }
+        const second=await createSolvedResult(`selected-scale-sibling-${unsteady}`,{connection,airfoilId:fixture.airfoilId,aoa:7,
+          unsteady:false,fidelity:'rans',ransHoldCertificate:steadyRecoveryHold()});
+        const engine=engineWith({extents:async()=>({fields:Object.fromEntries(ALL_IMAGE_FIELDS.map(field=>[
+          field,{min:field==='pressure'?-8:0,max:field==='velocity_magnitude'?60:12,finite_count:500},
+        ])),window_start:1,window_end:2})});
+        expect(await resultMediaRepairTick(connection,engine,{resultId:second.resultId})).toMatchObject({finalized:1});
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture,RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR);
+        await expect(requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets})).rejects.toThrow('storage proof');
+        await connection.execute(querySql`UPDATE result_media_storage_bindings SET state='reclaimed',reclaimed_at=clock_timestamp()
+          WHERE result_media_id IN (${querySql.join(oldMedia.map(row=>querySql`${row.id}::uuid`),querySql`,`)})`);
+        const before=await selectedMediaScientificState(connection,fixture);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        const restore=new Error('rollback failed selected upload');
+        await expect(connection.transaction(async rawTx=>{
+          const tx=rawTx as unknown as DB;
+          const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(tx,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+          vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue({putFile:async()=>{throw new Error('replacement upload failed');}} as unknown as ResultMediaObjectStore);
+          try {
+            expect(await repairSelectedResultMediaRepairs(tx,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,blocked:1,completed:0});
+            expect(await tx.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(oldMedia);
+            expect(await selectedMediaScientificState(tx,fixture)).toEqual(before);
+          } finally {vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue(store);}
+          throw restore;
+        })).rejects.toBe(restore);
+        const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,completed:1,blocked:0});
+        const active=await connection.select().from(fieldColorScales).where(and(eq(fieldColorScales.airfoilId,fixture.airfoilId),eq(fieldColorScales.active,true)));
+        const media=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
+        expect(media).toHaveLength(ALL_IMAGE_FIELDS.length*(unsteady?3:1));
+        expect(media.every(row=>row.colorScaleId===active.find(scale=>scale.field===row.field)?.id)).toBe(true);
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(before);
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0]).toMatchObject({attemptCount:3,maxAttempts:3,state:'done'});
+      });
+    });
+
+    it('preserves selected presentation and verdicts when explicit byte verification fails',async()=>{
+      await withSelectedMediaRecovery('corrupt-selected',false,async(connection,fixture)=>{
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const before=await selectedMediaScientificState(connection,fixture);
+        const media=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+        writeFileSync(resolve(MEDIA_ROOT,media[0].storageKey),'corrupt selected presentation');
+        await expect(verifyStoredDefaultMediaForResult(connection,fixture.resultId,fixture.resultAttemptId,{selectedRecoveryReceiptId:receiptId})).rejects.toThrow();
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(media);
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(before);
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0]).toMatchObject({state:'pending',attemptCount:3,maxAttempts:3});
+      });
+    });
+
+    it('releases ordinary media repair for a later selected attempt while retaining the old grant',async()=>{
+      await withSelectedMediaRecovery('next-generation',false,async(connection,fixture,engine)=>{
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({completed:1});
+        const [raw]=await connection.select().from(resultAttempts).where(eq(resultAttempts.id,fixture.resultAttemptId));
+        const nextId=randomUUID(),nextEngine=`${raw.engineJobId}-next`;
+        await connection.insert(resultAttempts).values({...raw,id:nextId,engineJobId:nextEngine,createdAt:new Date()});
+        const [manifest]=await connection.select().from(solverEvidenceArtifacts).where(and(
+          eq(solverEvidenceArtifacts.resultAttemptId,fixture.resultAttemptId),eq(solverEvidenceArtifacts.kind,'manifest')));
+        await connection.insert(solverEvidenceArtifacts).values({...manifest,id:randomUUID(),resultAttemptId:nextId,engineJobId:nextEngine});
+        const [quality]=await connection.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId));
+        await connection.insert(resultClassifications).values({...quality,id:randomUUID(),resultAttemptId:nextId});
+        await connection.update(results).set({currentResultAttemptId:nextId,engineJobId:nextEngine}).where(eq(results.id,fixture.resultId));
+        expect(await discoverMissingResultMediaRepairs(connection,{resultId:fixture.resultId})).toBe(1);
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0])
+          .toMatchObject({resultAttemptId:nextId,selectedRecoveryReceiptId:null,attemptCount:0,maxAttempts:3,state:'pending'});
+        expect(await claimNextResultMediaRepair(connection,{resultId:fixture.resultId})).toMatchObject({resultAttemptId:nextId,attemptCount:1});
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:0,completed:0});
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0])
+          .toMatchObject({resultAttemptId:fixture.resultAttemptId,attemptCount:0});
+        expect((await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.id,receiptId)))[0].event).toBe('before');
+      });
+    });
+
+    it('preserves real solver-work attempts, active-time budgets, signed evidence and public identity',async()=>{
+      const configured=vi.spyOn(mediaObjectStorage,'configuredResultMediaObjectStore').mockReturnValue(null);
+      try {
+        await withUnclassifiedSteadyRecovery('selected-operator-budget',async(connection,{fixtures:[fixture],jobId,scope})=>{
+          await classifyRetainedProgressiveEvidence(connection,{jobIds:[jobId]});
+          const engine=engineWith({extents:async()=>({fields:Object.fromEntries(ALL_IMAGE_FIELDS.map(field=>[
+            field,{min:field==='pressure'?-3:0,max:field==='velocity_magnitude'?44:2,finite_count:500},
+          ]))})});
+          expect(await resultMediaRepairTick(connection,engine,{resultId:fixture.resultId})).toMatchObject({finalized:1});
+          await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),eq(resultMedia.field,'pressure')));
+          const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+          const before=await steadyRecoverySnapshot(connection,jobId,scope.generationId);
+          const scientific=await selectedMediaScientificState(connection,fixture);
+          const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+          const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+          expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,completed:1,blocked:0});
+          expect(await steadyRecoverySnapshot(connection,jobId,scope.generationId)).toEqual(before);
+          expect(await selectedMediaScientificState(connection,fixture)).toEqual(scientific);
+          expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0]).toMatchObject({attemptCount:3,maxAttempts:3});
+          await expectSteadyRecoveryPublicResult(connection,fixture);
+        });
+      } finally {configured.mockRestore();}
+    });
+
+    it('finishes a crash after media commit without another render or publication',async()=>{
+      await withSelectedMediaRecovery('crash-after-media',false,async(connection,fixture,engine)=>{
+        await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),eq(resultMedia.field,'pressure')));
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const before=await selectedMediaScientificState(connection,fixture);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+        const claim=(await claimSelectedResultMediaRepair(connection,receiptId))!;
+        await repairDefaultMediaForStoredResult({db:connection,engine,resultId:fixture.resultId,resultAttemptId:fixture.resultAttemptId,
+          heartbeat:async()=>undefined,repairFence:{repairId:repair.id,resultAttemptId:fixture.resultAttemptId,claimToken:claim.claimToken!,
+            evidenceSignature:claim.evidenceSignature,selectedRecoveryReceiptId:receiptId}});
+        await connection.update(resultMediaRepairs).set({claimExpiresAt:new Date(0)}).where(eq(resultMediaRepairs.id,repair.id));
+        expect(await finalizeSatisfiedResultMediaRepairs(connection,{resultId:fixture.resultId})).toMatchObject({finalized:0});
+        const render=vi.spyOn(engine,'renderDefaultMedia');
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:0,completed:1,blocked:0});
+        expect(render).not.toHaveBeenCalled();
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(before);
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
+      });
+    });
+
+    it('fences expired renderers and refuses to restore a selection that drifts during rendering',async()=>{
+      await withSelectedMediaRecovery('renderer-fences',false,async(connection,fixture)=>{
+        await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),eq(resultMedia.field,'pressure')));
+        const {targets,repair}=await blockSelectedMediaRecovery(connection,fixture);
+        const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
+        const restore=new Error('rollback expired selected renderer');
+        await expect(connection.transaction(async rawTx=>{
+          const tx=rawTx as unknown as DB;
+          const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(tx,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+          const claim=(await claimSelectedResultMediaRepair(tx,receiptId))!;
+          expect(await failSelectedResultMediaRepair(tx,{...claim,claimToken:randomUUID()},'wrong owner')).toBeNull();
+          await tx.update(resultMediaRepairs).set({claimExpiresAt:new Date(0)}).where(eq(resultMediaRepairs.id,repair.id));
+          const engine=engineWith(),render=vi.spyOn(engine,'renderDefaultMedia');
+          expect(await repairSelectedResultMediaRepairs(tx,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:0,blocked:1});
+          expect(render).not.toHaveBeenCalled();
+          expect(await claimSelectedResultMediaRepair(tx,receiptId)).toBeNull();
+          expect(await completeSelectedResultMediaRepair(tx,receiptId,claim.claimToken!)).toBe(false);
+          throw restore;
+        })).rejects.toBe(restore);
+        const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+        const before=await selectedMediaScientificState(connection,fixture);
+        const mediaBefore=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        const engine=engineWith({render:async(job,request)=>{
+          await connection.update(results).set({currentResultAttemptId:null}).where(eq(results.id,fixture.resultId));
+          return completeMediaResponse(job,request);
+        }});
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,blocked:1,completed:0});
+        const after=await selectedMediaScientificState(connection,fixture);
+        expect(after.attempts).toEqual(before.attempts);
+        expect(after.classifications).toEqual(before.classifications);
+        expect(after.rows[0].currentResultAttemptId).toBeNull();
+        expect(after.rows[0].cl).toBe(before.rows[0].cl);
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(mediaBefore);
+      });
+    });
+  });
+
   it("fences concurrent and stale owners, then blocks after three attempts without rediscovery", async () => {
     const fixture = await createSolvedResult("claim-fencing");
     const t0 = new Date("2026-07-11T00:00:00.000Z");
@@ -6514,6 +6914,25 @@ describe("durable result media repair", () => {
         expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId))).toEqual(beforeApply);
 
         const restore = new Error("rollback scale recovery refusal");
+        if (selected) await expect(connection.transaction(async rawTx=>{
+          const tx=rawTx as unknown as DB;
+          const targets=[{resultId:first.resultId,resultAttemptId:first.resultAttemptId,expectedError:RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR}];
+          const preview=await requeueSelectedResultMediaRepairs(tx,{mode:'dry-run',targets});
+          await requeueSelectedResultMediaRepairs(tx,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
+          for (const blockedAt of [target.blockedAt,'2000-01-01T00:00:00Z']) {
+            // Restore every legacy mutable gate. Its otherwise-valid signed
+            // source and reclaim proof still cannot spend a second allowance.
+            await tx.execute(querySql`UPDATE result_media_repairs SET state='blocked',selected_recovery_receipt_id=NULL,
+              attempt_count=3,max_attempts=3,last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR},"updatedAt"=${blockedAt}::timestamptz
+              WHERE id=${target.repairId}::uuid`);
+            const legacyPins=pinnedScaleRepair([await pinReclaimedScaleRepair(tx,first)]);
+            const unchanged=await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,target.repairId));
+            await expect(requeueReclaimedRansScaleRepairs(tx,{...legacyPins,mode:'apply'})).rejects.toThrow('source refused');
+            await expect(requeueSelectedResultMediaRepairs(tx,{mode:'dry-run',targets})).rejects.toThrow('previous grant');
+            expect(await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,target.repairId))).toEqual(unchanged);
+          }
+          throw restore;
+        })).rejects.toBe(restore);
         const refusals: Array<{ name: string; mutate: (tx: DB) => Promise<unknown> }> = [
           { name: "different failure", mutate: tx => tx.update(resultMediaRepairs).set({ lastError: "raw archive corrupt" }).where(eq(resultMediaRepairs.id, target.repairId)) },
           { name: "remaining slot already granted", mutate: tx => tx.update(resultMediaRepairs).set({ attemptCount: 2 }).where(eq(resultMediaRepairs.id, target.repairId)) },

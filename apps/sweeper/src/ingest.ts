@@ -2,6 +2,7 @@ import {
   acquireEvidenceArtifactKeyLocks,
   acquireResultEvidenceLock,
   acquireResultEvidenceLocks,
+  assertSelectedResultMediaRepairFence,
   completeSatisfiedResultMediaRepair,
   assertProgressiveCfdEvidenceJob,
   recordProgressiveCfdEvidence,
@@ -230,6 +231,7 @@ interface MediaRepairWriteFence {
   resultAttemptId: string;
   claimToken: string;
   evidenceSignature: string;
+  selectedRecoveryReceiptId?: string;
 }
 
 interface MediaRegistrationEvidence {
@@ -779,7 +781,7 @@ async function requireMediaRepairWriteFence(
     );
   }
   const [owned] = await db
-    .select({ id: resultMediaRepairs.id })
+    .select({ id: resultMediaRepairs.id, selectedRecoveryReceiptId: resultMediaRepairs.selectedRecoveryReceiptId })
     .from(resultMediaRepairs)
     .where(
       sql`
@@ -799,6 +801,11 @@ async function requireMediaRepairWriteFence(
       `result media repair lease/evidence fence lost for result ${resultId}`,
     );
   }
+  if ((owned.selectedRecoveryReceiptId ?? undefined) !== fence.selectedRecoveryReceiptId)
+    throw new Error("selected media correction requires its explicit operator fence");
+  if (fence.selectedRecoveryReceiptId) await assertSelectedResultMediaRepairFence(db, {
+    resultId, resultAttemptId:fence.resultAttemptId, recoveryReceiptId:fence.selectedRecoveryReceiptId,
+  });
 }
 
 async function registerMedia(
@@ -3632,8 +3639,9 @@ async function rebalanceRepairFieldScales(
       .limit(1);
     if (
       active &&
-      nearlyEqual(active.vmin, normalized.vmin) &&
-      nearlyEqual(active.vmax, normalized.vmax)
+      (opts.repairFence.selectedRecoveryReceiptId || (
+        nearlyEqual(active.vmin, normalized.vmin) &&
+        nearlyEqual(active.vmax, normalized.vmax)))
     ) {
       plans.push({
         group,
@@ -4197,7 +4205,7 @@ export async function repairDefaultMediaForStoredResult(opts: {
   if (
     !result.simulationPresetRevisionId ||
     attempt.simulationPresetRevisionId !== result.simulationPresetRevisionId ||
-    attempt.airfoilId !== result.airfoilId
+    attempt.airfoilId !== result.airfoilId || attempt.bcId !== result.bcId || attempt.aoaDeg !== result.aoaDeg
   ) {
     throw new Error(
       `media-repair attempt ${opts.resultAttemptId} does not own the result's immutable setup`,
@@ -4620,7 +4628,13 @@ export async function verifyStoredDefaultMediaForResult(
   db: DB,
   resultId: string,
   resultAttemptId: string,
+  opts: { selectedRecoveryReceiptId?: string } = {},
 ): Promise<number> {
+  if (opts.selectedRecoveryReceiptId) await db.transaction(async rawTx=>{
+    await assertSelectedResultMediaRepairFence(rawTx as unknown as DB, {
+      resultId,resultAttemptId,recoveryReceiptId:opts.selectedRecoveryReceiptId!,
+    });
+  });
   const [result] = await db
     .select()
     .from(results)
@@ -4762,6 +4776,10 @@ export async function verifyStoredDefaultMediaForResult(
           );
         }
       } catch (error) {
+        // The operator's media-only grant cannot withdraw a selected point or
+        // change its verdict. Keep the prior presentation for investigation;
+        // the bounded correction fails without entering the classifier.
+        if (opts.selectedRecoveryReceiptId) throw error;
         // Mutable presentation metadata must not keep pointing at corrupt or
         // absent bytes. Delete this exact observed media identity inside the
         // revision refresh transaction: attempt/result reclassification,
@@ -6038,6 +6056,9 @@ export async function publishRepairedResultAttempt(opts: {
   repairId: string;
   evidenceSignature: string;
 }): Promise<RepairedResultPublication> {
+  const [mediaOnly] = await opts.db.select({id:resultMediaRepairs.id}).from(resultMediaRepairs)
+    .where(and(eq(resultMediaRepairs.id,opts.repairId),sql`${resultMediaRepairs.selectedRecoveryReceiptId} IS NOT NULL`)).limit(1);
+  if (mediaOnly) throw new Error("selected media correction cannot publish or classify solver evidence");
   const [scope] = await opts.db
     .select({
       airfoilId: results.airfoilId,

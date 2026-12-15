@@ -1,6 +1,10 @@
 import {
   type CampaignLaneKey,
   claimNextResultMediaRepair,
+  assertSelectedResultMediaRepairFence,
+  completeSelectedResultMediaRepair,
+  claimSelectedResultMediaRepair,
+  failSelectedResultMediaRepair,
   completeResultMediaRepairFinalization,
   completeSatisfiedResultMediaRepair,
   type DB,
@@ -92,6 +96,79 @@ export async function runBoundedClaimBatch<Claim, Outcome>(opts: {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Explicit operator continuation of reviewed selected-result grants. This
+ * path never discovers, claims, finalizes or publishes unrelated work. A
+ * restart repeats it with the same receipt ids; only storage waits refund the
+ * separate operator allowance. Completed media can settle after a renderer crash. */
+export async function repairSelectedResultMediaRepairs(
+  db: DB,
+  engine: EngineClient,
+  opts: { recoveryReceiptIds: readonly string[]; heartbeat?: () => Promise<void> },
+) {
+  const ids=opts?.recoveryReceiptIds;
+  if (!Array.isArray(ids) || !ids.length || ids.length>8 || new Set(ids).size!==ids.length ||
+      !ids.every(id=>typeof id==='string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)))
+    throw new Error("Selected media correction requires 1–8 distinct recovery receipt ids");
+  const outcome={claimed:0,completed:0,repairedMedia:0,retrying:0,blocked:0,refused:[] as Array<{recoveryReceiptId:string;reason:string}>};
+  for (const recoveryReceiptId of ids) {
+    const [repair]=await db.select().from(resultMediaRepairs)
+      .where(eq(resultMediaRepairs.selectedRecoveryReceiptId,recoveryReceiptId)).limit(1);
+    if (!repair) {
+      outcome.refused.push({recoveryReceiptId,reason:"selected correction grant no longer owns a repair"});
+      continue;
+    }
+    if (repair.state==='done' || (repair.claimToken && repair.claimExpiresAt && repair.claimExpiresAt>new Date())) continue;
+    try {
+      await db.transaction(async rawTx=>assertSelectedResultMediaRepairFence(rawTx as unknown as DB,{
+        resultId:repair.resultId,resultAttemptId:repair.resultAttemptId,recoveryReceiptId,
+      }));
+      let verified=false;
+      try {
+        verified=(await verifyStoredDefaultMediaForResult(db,repair.resultId,repair.resultAttemptId,{selectedRecoveryReceiptId:recoveryReceiptId}))>0;
+      } catch {
+        // Old incomplete/corrupt presentation is retained. The renderer below
+        // still needs its live bounded claim before replacing any artifact.
+      }
+      if (verified && await completeSelectedResultMediaRepair(db,recoveryReceiptId)) {
+        outcome.completed++;
+        continue;
+      }
+      if (repair.state==='running' && repair.claimToken &&
+          await failSelectedResultMediaRepair(db,repair,'selected media renderer claim expired',{expired:true})==='blocked') outcome.blocked++;
+      const claim=await claimSelectedResultMediaRepair(db,recoveryReceiptId);
+      if (!claim) continue;
+      outcome.claimed++;
+      try {
+        const heartbeat=async()=>{
+          await opts.heartbeat?.();
+          if (!await renewResultMediaRepairClaim(db,claim)) throw new Error("selected media correction lost its renderer lease");
+          await db.transaction(async rawTx=>assertSelectedResultMediaRepairFence(rawTx as unknown as DB,{
+            resultId:claim.resultId,resultAttemptId:claim.resultAttemptId,recoveryReceiptId,
+          }));
+        };
+        await heartbeat();
+        const rendered=await repairDefaultMediaForStoredResult({db,engine,resultId:claim.resultId,resultAttemptId:claim.resultAttemptId,heartbeat,
+          repairFence:{repairId:claim.id,resultAttemptId:claim.resultAttemptId,claimToken:claim.claimToken!,
+            evidenceSignature:claim.evidenceSignature,selectedRecoveryReceiptId:recoveryReceiptId}});
+        outcome.repairedMedia+=rendered.mediaCount;
+        await verifyStoredDefaultMediaForResult(db,claim.resultId,claim.resultAttemptId,{selectedRecoveryReceiptId:recoveryReceiptId});
+        if (!await completeSelectedResultMediaRepair(db,recoveryReceiptId,claim.claimToken!)) throw new Error(RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR);
+        outcome.completed++;
+      } catch(error) {
+        const state=await failSelectedResultMediaRepair(db,claim,errorMessage(error),{
+          storagePending:error instanceof ResultMediaStorageDependencyPendingError,
+        });
+        if (state==='retry_wait') outcome.retrying++;
+        if (state==='blocked') outcome.blocked++;
+        outcome.refused.push({recoveryReceiptId,reason:errorMessage(error)});
+      }
+    } catch(error) {
+      outcome.refused.push({recoveryReceiptId,reason:errorMessage(error)});
+    }
+  }
+  return outcome;
 }
 
 async function campaignOwnersForResult(
