@@ -1,4 +1,5 @@
 import { randomUUID, createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { verifyLegacyCheckpointRecovery, legacyScenarios, readCheckpointRearmSettings } from "./progressive-legacy-checkpoint-rearm-fixture";
@@ -57,6 +58,7 @@ const tables = [
   "progressive_remote_evidence_receipts",
   "solver_evidence_incomplete_quarantines", "solver_evidence_orphan_quarantines",
   "progressive_worker_report_conflicts", "progressive_report_archive_members",
+  "progressive_unused_material_claims",
 ] as const;
 const id = Object.fromEntries(["campaign", "plan", "epoch", "generation", "work", "unit", "revision",
   "executionRevision", "airfoil", "older", "source", "failed", "sourceJob", "failedJob", "raw", "solver", "otherSolver", "promise"]
@@ -110,7 +112,8 @@ async function insert(table: string, row: Record<string, unknown>, db: DB = clie
 }
 async function snapshot() {
   return Promise.all(["progressive_cfd_attempts", "sim_jobs", "progressive_cfd_evidence", "result_attempts",
-    "progressive_remote_dispatches", "progressive_remote_reports", "progressive_cfd_execution_stops", "progressive_cfd_execution_recipes"]
+    "progressive_remote_dispatches", "progressive_remote_reports", "progressive_cfd_execution_stops", "progressive_cfd_execution_recipes",
+    "progressive_unused_material_claims"]
     .map(table => client.db.execute(sql`SELECT to_jsonb(fixture_row) AS row FROM ${sql.identifier(table)} fixture_row ORDER BY to_jsonb(fixture_row)::text`)));
 }
 async function fixture() {
@@ -171,6 +174,7 @@ async function fixture() {
 beforeAll(async () => {
   await admin.db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
   for (const table of tables) {
+    if (table === "progressive_unused_material_claims") continue;
     // Clone current column types. The allocation also carries the real pending /
     // claimed / exhausted constraints and uniqueness from the migrated DB.
     await admin.db.execute(table === "progressive_cfd_budget_extensions"
@@ -178,6 +182,26 @@ beforeAll(async () => {
           (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES)`
       : sql`CREATE TABLE ${sql.identifier(schema)}.${sql.identifier(table)} AS
           SELECT * FROM public.${sql.identifier(table)} WITH NO DATA`);
+  }
+  // Install the real receipt validation and admission guards in this schema.
+  // Its foreign keys need the parent keys omitted by the column-only clones.
+  for (const [table, columns] of [
+    ["progressive_cfd_units", ["id"]],
+    ["progressive_cfd_recovery_claims", ["attempt_token"]],
+    ["progressive_cfd_recovery_plans", ["id"]],
+    ["sim_jobs", ["id"]],
+    ["progressive_remote_reports", ["sim_job_id", "sequence"]],
+  ] as const) {
+    await client.db.execute(sql`ALTER TABLE ${sql.identifier(table)}
+      ADD PRIMARY KEY (${sql.join(columns.map(column => sql.identifier(column)), sql`,`)})`);
+  }
+  const unusedMaterialMigration = readFileSync(
+    new URL("../migrations/0245_progressive_unused_material_claim.sql", import.meta.url), "utf8",
+  );
+  for (const statement of unusedMaterialMigration.split("--> statement-breakpoint")) {
+    await client.db.execute(sql.raw(statement
+      .replaceAll("public.", `"${schema}".`)
+      .replaceAll("search_path = pg_catalog, public", `search_path = pg_catalog, "${schema}"`)));
   }
   await client.db.execute(sql`ALTER TABLE progressive_cfd_attempts
     ALTER COLUMN outcome SET DEFAULT 'running', ALTER COLUMN active_seconds SET DEFAULT 0,

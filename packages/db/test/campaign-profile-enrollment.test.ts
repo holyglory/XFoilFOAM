@@ -17423,21 +17423,27 @@ describe("subsonic through precise priority", () => {
       await completionRollback(async connection => {
         await configure(connection);
         const before = await preciseState(connection);
-        // The oldest deadline has the later ordinal and formerly lost to both
-        // undated work and the newer deadline at the other target.
-        for (const expected of [oldest!, newer!, undated!]) {
+        // Claiming a deferred retry clears its deadline and error. The undated
+        // retry has no deferral to clear and must retain its original reason.
+        for (const [expected, expectedError] of [[oldest!, null], [newer!, null], [undated!, reason]] as const) {
           await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET last_stage=3 WHERE campaign_id=${fixture.campaignId}::uuid`);
-          expect(await probe(connection, forceEmpty)).toMatchObject({ id: expected.id, stage: 2,
+          const lease = await probe(connection, forceEmpty);
+          expect(lease).toMatchObject({ id: expected.id, targetId: expected.target_id, stage: 2,
             recipe: expected.recipe, budgetExtension: null,
             remainingActiveSeconds: Number(expected.active_budget_seconds) - Number(expected.active_seconds) });
-          expect(await connection.execute(sql`SELECT attempts,active_seconds,active_budget_seconds,recipe,error,retry_after
-            FROM progressive_cfd_units WHERE id=${expected.id}::uuid`)).toEqual([{
+          expect(await connection.execute(sql`SELECT unit.state,unit.lease_token,unit.lease_owner,attempt.outcome,
+              unit.attempts,unit.active_seconds,unit.active_budget_seconds,unit.recipe,unit.error,unit.retry_after
+            FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt
+              ON attempt.unit_id=unit.id AND attempt.token=unit.lease_token
+            WHERE unit.id=${expected.id}::uuid`)).toEqual([{
+            state: "leased", lease_token: lease.token, lease_owner: options.owner, outcome: "running",
             attempts: 2, active_seconds: expected.active_seconds, active_budget_seconds: expected.active_budget_seconds,
-            recipe: expected.recipe, error: null, retry_after: null,
+            recipe: expected.recipe, error: expectedError, retry_after: null,
           }]);
         }
-        expect(await connection.execute(sql`SELECT state,retry_after>clock_timestamp() AS deferred
-          FROM progressive_cfd_units WHERE id=${future!.id}::uuid`)).toEqual([{ state: "pending", deferred: true }]);
+        expect(await connection.execute(sql`SELECT state,attempts,error,retry_after>clock_timestamp() AS deferred
+          FROM progressive_cfd_units WHERE id=${future!.id}::uuid`))
+          .toEqual([{ state: "pending", attempts: 1, error: reason, deferred: true }]);
         expect(await preciseState(connection)).toEqual(before);
       });
       for (const guard of ["different-error", "future", "attempt-cap", "spent"] as const) {
