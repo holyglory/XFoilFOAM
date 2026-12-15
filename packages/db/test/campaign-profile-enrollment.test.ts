@@ -8293,7 +8293,41 @@ describe("progressive execution stop and settlement", () => {
     ).toMatchObject({ inspected: 1, stopRequests: 1, waiting: 1, errors: [] });
   });
 
-  it("reconciles budget stops without releasing work until an omitted material sibling has immutable exact zero-work proof", async () => {
+  it("reconciles budget stops without releasing work until an omitted material sibling has immutable exact zero-work proof", async ({ onTestFailed }) => {
+    const started = Date.now();
+    const activePhases: { name: string; started: number }[] = [];
+    const completedPhases: { name: string; elapsedMs: number }[] = [];
+    const failedPhases: { name: string; message: string }[] = [];
+    const phase = async <T>(name: string, run: () => Promise<T>): Promise<T> => {
+      const current = { name, started: Date.now() };
+      activePhases.push(current);
+      try { return await run(); } catch (error) {
+        failedPhases.push({ name, message: compactError(error).message });
+        throw error;
+      } finally {
+        completedPhases.push({ name, elapsedMs: Date.now() - current.started });
+        activePhases.splice(activePhases.indexOf(current), 1);
+      }
+    };
+    onTestFailed(() => {
+      const now = Date.now();
+      console.error("unused material proof phases", JSON.stringify({ elapsedMs: now - started,
+        active: activePhases.map(p => ({ name: p.name, elapsedMs: now - p.started })),
+        failed: failedPhases.slice(0, 12),
+        slowest: [...completedPhases].sort((a, b) => b.elapsedMs - a.elapsedMs).slice(0, 12) }));
+    });
+    // Keep driver SQL parameters, DB connections, streams and assertion graphs
+    // out of Vitest's formatter. Preserve the actual error messages/SQLSTATEs
+    // and source frames, including a bounded chain of underlying causes.
+    const compactError = (error: unknown, depth = 0): Error => {
+      const source = error as { name?: string; message?: string; code?: string; cause?: unknown; stack?: string } | null;
+      const failure = new Error(`${source?.code ? `[${source.code}] ` : ""}${String(source?.message ?? error).slice(0, 2000)}`,
+        source?.cause && depth < 3 ? { cause: compactError(source.cause, depth + 1) } : undefined);
+      failure.name = source?.name ?? "Error";
+      failure.stack = `${failure.name}: ${failure.message}\n${source?.stack?.split("\n")
+        .filter(line => /^\s+at /.test(line)).slice(0, 8).join("\n") ?? ""}`;
+      return failure;
+    };
     const { recoverUnusedProgressiveMaterialClaim: recover } = await import("../src/progressive-unused-material-claim");
     const { retryTerminalProgressiveNoEvidenceGaps: retry } = await import("../src/progressive-cfd-recovery");
     const { progressiveCfdMaterialDomainRecoveryAvailableSql: available,
@@ -8304,21 +8338,23 @@ describe("progressive execution stop and settlement", () => {
     const { gzipSync } = await import("node:zlib");
     const { crc32c } = await import("../../core/src/result-history-storage");
     const expectFixtureRollback = async (transaction: Promise<unknown>, sentinel: Error) => {
-      try {
-        await transaction;
-      } catch (error) {
-        // Only this exact intentional rollback counts as a successful probe.
-        // Name the variant while retaining the original PG/assertion cause.
-        if (error !== sentinel) throw new Error(
-          `Fixture ${sentinel.message}: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        );
-        return;
-      }
-      throw new Error(`Fixture committed instead of rolling back: ${sentinel.message}`);
+      await phase(sentinel.message, async () => {
+        try {
+          await transaction;
+        } catch (error) {
+          // Only this exact intentional rollback counts as a successful probe.
+          // Name the variant and preserve compact PG/assertion causes.
+          if (error !== sentinel) {
+            const cause = compactError(error);
+            throw new Error(`Fixture ${sentinel.message}: ${cause.message}`, { cause });
+          }
+          return;
+        }
+        throw new Error(`Fixture committed instead of rolling back: ${sentinel.message}`);
+      });
     };
-    const first = await cfdEvidenceFixture(166.03729, 3, [], [0, 2], false,
-      undefined, { chordM: 0.837291 }, 2, true, true);
+    const first = await phase("create material-failure producer", () => cfdEvidenceFixture(166.03729, 3, [], [0, 2], false,
+      undefined, { chordM: 0.837291 }, 2, true, true));
     expect(first.leases).toHaveLength(2);
     const solverId = randomUUID(), promiseIds: string[] = [];
     const [priorState] = await db.execute(sql`SELECT enabled,admission_fence_active,disk_admission_blocked FROM sweeper_state WHERE id=1`);
@@ -8410,6 +8446,10 @@ describe("progressive execution stop and settlement", () => {
         // finally; the real catalog and all post-preview claims roll back.
         db = transaction as unknown as DB;
         try {
+          // Repeated fixture/admission queries must not recompile JIT plans.
+          // This is local to this existing rollback transaction; PostgreSQL
+          // restores the connection's prior setting when the scope rolls back.
+          await db.execute(sql`SET LOCAL jit=off`);
           // Only the post-read custody-race probe needs a disposable copy.
           // Signed payload variants are new rollback-only INSERTs, so the real
           // report guards and archive custody checks still apply to them.
@@ -8451,11 +8491,18 @@ describe("progressive execution stop and settlement", () => {
             }
             return roots;
           };
-          const read = vi.fn(async (identity: Parameters<typeof readProgressiveReportArchiveText>[1]) =>
-            readProgressiveReportArchiveText(Readable.from([objects.get(identity.objectKey)!]), identity));
-          const visit = vi.fn(async (...[root, owner, visitor, signal]: Parameters<NonNullable<import("../src/progressive-report-reader").ProgressiveReportArchiveReader["visitRemoteJsonl"]>>) =>
-            visitVerifiedSignedReportArchive("remote", Readable.from([objects.get(root.objectKey)!]), root, owner, visitor,
-              { maxMembers: 5120, maxReportBytes: 8 * 1024 * 1024, maxDecodedBytes: 64 * 1024 * 1024 }, signal));
+          // Count calls without retaining visitors, abort signals or connections
+          // that can make a failed spy assertion serialize the entire fixture.
+          let readCount = 0, visitCount = 0;
+          const read = async (identity: Parameters<typeof readProgressiveReportArchiveText>[1]) => {
+            readCount++;
+            return readProgressiveReportArchiveText(Readable.from([objects.get(identity.objectKey)!]), identity);
+          };
+          const visit = async (...[root, owner, visitor, signal]: Parameters<NonNullable<import("../src/progressive-report-reader").ProgressiveReportArchiveReader["visitRemoteJsonl"]>>) => {
+            visitCount++;
+            return visitVerifiedSignedReportArchive("remote", Readable.from([objects.get(root.objectKey)!]), root, owner, visitor,
+              { maxMembers: 5120, maxReportBytes: 8 * 1024 * 1024, maxDecodedBytes: 64 * 1024 * 1024 }, signal);
+          };
           installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit });
           const retained = () => db.execute(sql`SELECT
             (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.unit_id=${target.id}::uuid) AS attempts,
@@ -8466,6 +8513,15 @@ describe("progressive execution stop and settlement", () => {
             (SELECT attempts FROM progressive_cfd_units WHERE id=${target.id}::uuid) AS attempt_count,
             (SELECT active_seconds FROM progressive_cfd_units WHERE id=${target.id}::uuid) AS active_seconds`);
           const before = await retained();
+          // State-only variants share one genuine producer archive. Each
+          // mutation still gets its own rollback, with sealed catalogs intact.
+          const withProducerArchive = async (label: string, run: () => Promise<void>) => {
+            const parent = db, done = new Error(label);
+            await expectFixtureRollback(parent.transaction(async nested => {
+              db = nested as unknown as DB;
+              try { await archiveRows(db); await run(); throw done; } finally { db = parent; }
+            }), done);
+          };
           let preview!: Awaited<ReturnType<typeof recover>>;
           const previewOnly = new Error("rollback preview catalog before independent proof variants");
           await expectFixtureRollback(db.transaction(async rawTx => {
@@ -8475,8 +8531,8 @@ describe("progressive execution stop and settlement", () => {
             expect(preview).toMatchObject({ outcome: "eligible", requeued: false });
             throw previewOnly;
           }), previewOnly);
-          expect(read).not.toHaveBeenCalled();
-          expect(visit).toHaveBeenCalledTimes(1);
+          expect(readCount, "preview must stream roots without per-report reads").toBe(0);
+          expect(visitCount, "preview streams exactly one root").toBe(1);
           expect(await retained()).toEqual(before);
           const otherFormat = new Error("rollback unsupported archive catalog");
           await expectFixtureRollback(db.transaction(async rawTx => {
@@ -8484,7 +8540,7 @@ describe("progressive execution stop and settlement", () => {
             await archiveRows(tx, "shared-result-v1");
             await expect(recover(tx, chosen)).rejects.toThrow("unsupported report archive format");
             await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("unsupported report archive format");
-            expect(visit).toHaveBeenCalledTimes(1);
+            expect(visitCount, "unsupported formats must not start another stream").toBe(1);
             throw otherFormat;
           }), otherFormat);
           const rejectReport = async (label: string, change: (r: ProgressiveRemoteReport) => void, sequence = 2,
@@ -8523,30 +8579,31 @@ describe("progressive execution stop and settlement", () => {
           });
           await rejectReport("reported attempt for target", r => { r.result!.polars[0].attempts!.push({ ...point, aoa_deg: target.alpha, solver_active_seconds: 0 }); });
           await rejectReport("different stop namespace", r => { r.stopProof!.ownership_basis = "never_started_cancellation_fence"; });
-          const rejectState = async (label: string, mutation: SQL) => {
-            const refused = new Error(label);
-            await expectFixtureRollback(db.transaction(async rawTx => {
-              const tx = rawTx as unknown as DB;
-              await archiveRows(tx);
-              await tx.execute(mutation);
-              await expect(recover(tx, chosen), `${label}: preview`).rejects.toThrow();
-              await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${label}: apply`).rejects.toThrow();
-              throw refused;
-            }), refused);
-          };
-          await rejectState("historical promise active", sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseIds[0]}::uuid`);
-          await rejectState("historical promise point active", sql`UPDATE sync_sweep_promise_points SET status='active' WHERE promise_id=${promiseIds[0]}::uuid`);
-          await rejectState("target acquired a lease", sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${randomUUID()}::uuid,
-            lease_owner='newer-owner',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${target.id}::uuid`);
-          await rejectState("fast stage unsettled", sql`UPDATE progressive_cfd_units SET state='pending' WHERE work_id IN
-            (SELECT id FROM progressive_work WHERE generation_id=${envelope.scope.generationId}::uuid AND stage=2)`);
-          await rejectState("time budget exhausted", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${target.id}::uuid`);
-          await rejectState("claim count drift", sql`UPDATE progressive_cfd_units SET attempts=3 WHERE id=${target.id}::uuid`);
-          await rejectState("foreign raw guard job", sql`UPDATE result_attempts SET engine_job_id=${randomUUID()} WHERE id=${raw.id}::uuid`);
-          await rejectState("missing exhausted guard", sql`WITH removed AS (
-            DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${raw.id}::uuid RETURNING *
-          ) INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,created_at,budget_guard_exhausted)
-            SELECT attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,created_at,false FROM removed`);
+          await withProducerArchive("rollback shared producer archive for state refusals", async () => {
+            const rejectState = async (label: string, mutation: SQL) => {
+              const refused = new Error(label);
+              await expectFixtureRollback(db.transaction(async rawTx => {
+                const tx = rawTx as unknown as DB;
+                await tx.execute(mutation);
+                await expect(recover(tx, chosen), `${label}: preview`).rejects.toThrow();
+                await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${label}: apply`).rejects.toThrow();
+                throw refused;
+              }), refused);
+            };
+            await rejectState("historical promise active", sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseIds[0]}::uuid`);
+            await rejectState("historical promise point active", sql`UPDATE sync_sweep_promise_points SET status='active' WHERE promise_id=${promiseIds[0]}::uuid`);
+            await rejectState("target acquired a lease", sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${randomUUID()}::uuid,
+              lease_owner='newer-owner',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${target.id}::uuid`);
+            await rejectState("fast stage unsettled", sql`UPDATE progressive_cfd_units SET state='pending' WHERE work_id IN
+              (SELECT id FROM progressive_work WHERE generation_id=${envelope.scope.generationId}::uuid AND stage=2)`);
+            await rejectState("time budget exhausted", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${target.id}::uuid`);
+            await rejectState("claim count drift", sql`UPDATE progressive_cfd_units SET attempts=3 WHERE id=${target.id}::uuid`);
+            await rejectState("foreign raw guard job", sql`UPDATE result_attempts SET engine_job_id=${randomUUID()} WHERE id=${raw.id}::uuid`);
+            await rejectState("missing exhausted guard", sql`WITH removed AS (
+              DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${raw.id}::uuid RETURNING *
+            ) INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,created_at,budget_guard_exhausted)
+              SELECT attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,created_at,false FROM removed`);
+          });
           // A semantically valid new pin still requires a new preview.
           const drift = new Error("rollback changed report pin");
           await expectFixtureRollback(db.transaction(async rawTx => {
@@ -8565,12 +8622,14 @@ describe("progressive execution stop and settlement", () => {
             omitReport?: boolean;
             omitStop?: boolean;
           };
+          // The source is unchanged across rollback-only sibling variants.
+          const [existingExtension] = await db.execute(sql`SELECT * FROM progressive_cfd_budget_extensions WHERE unit_id=${exhausted.id}::uuid`);
+          if (existingExtension) expect(existingExtension).toMatchObject({ source_attempt_token: exhausted.token,
+            source_result_attempt_id: raw.id, source_engine_job_id: fallback.engineJobId, source_engine_case_slug: point.case_slug });
+          const extensionSeconds = Number(existingExtension?.extension_seconds ?? 60);
           const addUnusedSibling = async (tx: DB, options: SiblingOptions = {}) => {
             const id = randomUUID(), token = randomUUID(), promiseId = randomUUID();
-            const [existing] = await tx.execute(sql`SELECT * FROM progressive_cfd_budget_extensions WHERE unit_id=${exhausted.id}::uuid`);
-            if (existing) expect(existing).toMatchObject({ source_attempt_token: exhausted.token,
-              source_result_attempt_id: raw.id, source_engine_job_id: fallback.engineJobId, source_engine_case_slug: point.case_slug });
-            const seconds = Number(existing?.extension_seconds ?? 60);
+            const seconds = extensionSeconds;
             const owned = envelope.scope.units.find(unit => unit.token === exhausted.token)!;
             const scope = { ...envelope.scope, executionId: id, tokens: [token], units: [{ ...owned, token, activeBudgetSeconds: seconds }],
               continuation: { extensionId: exhausted.id, sourceResultAttemptId: raw.id, engineJobId: fallback.engineJobId,
@@ -8787,50 +8846,51 @@ describe("progressive execution stop and settlement", () => {
             expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${exhausted.id}::uuid`)).toEqual([]);
             throw siblingCase;
           }), siblingCase);
-          const refuseSiblingFixture = async (name: string, options: SiblingOptions, expected: string) => {
-            const refused = new Error(name);
-            await expectFixtureRollback(db.transaction(async rawTx => {
-              const tx = rawTx as unknown as DB;
-              await archiveRows(tx);
-              await addUnusedSibling(tx, options);
-              await expect(recover(tx, chosen), `${name}: preview`).rejects.toThrow(expected);
-              await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${name}: apply`).rejects.toThrow(expected);
-              expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
-              throw refused;
-            }), refused);
-            expect(await retained(), `${name}: producer evidence retained`).toEqual(before);
-          };
-          for (const [name, changeAssignment] of [
-            ['another epoch', (s: typeof envelope) => { s.scope.epochId = randomUUID(); }],
-            ['another generation', (s: typeof envelope) => { s.scope.generationId = randomUUID(); }],
-            ['another target', (s: typeof envelope) => { s.scope.targetId = 'f'.repeat(64); }],
-            ['the omitted angle', (s: typeof envelope) => {
-              s.scope.units[0].alpha = target.alpha; s.request.aoa = { angles: [target.alpha] };
-              s.request.resources!.case_solver_allocations![0].aoa_deg = target.alpha;
-            }],
-            ['another stage', (s: typeof envelope) => {
-              s.scope.stage = 2; s.request.solver!.urans_fidelity = 'precalc';
-              // Keep the altered envelope valid under the FAST-stage cap, so
-              // recovery rejects its scope rather than fixture sealing failing.
-              const seconds = Math.min(s.scope.units[0].activeBudgetSeconds, PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds);
-              s.scope.units[0].activeBudgetSeconds = seconds;
-              s.scope.continuation!.extensionSeconds = seconds;
-              s.request.budget_override_s = seconds;
-              s.request.resources!.case_solver_allocations![0].limit_seconds = seconds;
-            }],
-          ] as const) await refuseSiblingFixture(`signed sibling scope: ${name}`, { changeAssignment },
-            'sibling continuation changed its single-angle signed assignment or exact saved source');
-          await refuseSiblingFixture('independent stop has another ownership basis', {
-            changeStopProof: proof => { proof.ownership_basis = 'recorded_execution_namespace'; },
-          }, 'sibling continuation lacks its exact authenticated never-started cancellation fence');
-          await refuseSiblingFixture('missing independent stop', { omitStop: true },
-            'sibling continuation requires one independent stopped assignment');
-          await refuseSiblingFixture('missing independent report', { omitReport: true },
-            'sibling continuation requires exactly one archived cancellation report');
-          for (const [name, changeReport] of [
-            ['signed child declares one case', (r: ProgressiveRemoteReport) => { r.status.total_cases = 1; }],
-            ['signed child has a result', (r: ProgressiveRemoteReport) => { r.result = { job_id: r.executionId, state: 'cancelled', polars: [] }; }],
-          ] as const) await refuseSiblingFixture(name, { changeReport }, 'independently prove');
+          await withProducerArchive("rollback shared producer archive for signed sibling variants", async () => {
+            const refuseSiblingFixture = async (name: string, options: SiblingOptions, expected: string) => {
+              const refused = new Error(name);
+              await expectFixtureRollback(db.transaction(async rawTx => {
+                const tx = rawTx as unknown as DB;
+                await addUnusedSibling(tx, options);
+                await expect(recover(tx, chosen), `${name}: preview`).rejects.toThrow(expected);
+                await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${name}: apply`).rejects.toThrow(expected);
+                expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
+                throw refused;
+              }), refused);
+              expect(await retained(), `${name}: producer evidence retained`).toEqual(before);
+            };
+            for (const [name, changeAssignment] of [
+              ['another epoch', (s: typeof envelope) => { s.scope.epochId = randomUUID(); }],
+              ['another generation', (s: typeof envelope) => { s.scope.generationId = randomUUID(); }],
+              ['another target', (s: typeof envelope) => { s.scope.targetId = 'f'.repeat(64); }],
+              ['the omitted angle', (s: typeof envelope) => {
+                s.scope.units[0].alpha = target.alpha; s.request.aoa = { angles: [target.alpha] };
+                s.request.resources!.case_solver_allocations![0].aoa_deg = target.alpha;
+              }],
+              ['another stage', (s: typeof envelope) => {
+                s.scope.stage = 2; s.request.solver!.urans_fidelity = 'precalc';
+                // Keep the altered envelope valid under the FAST-stage cap, so
+                // recovery rejects its scope rather than fixture sealing failing.
+                const seconds = Math.min(s.scope.units[0].activeBudgetSeconds, PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds);
+                s.scope.units[0].activeBudgetSeconds = seconds;
+                s.scope.continuation!.extensionSeconds = seconds;
+                s.request.budget_override_s = seconds;
+                s.request.resources!.case_solver_allocations![0].limit_seconds = seconds;
+              }],
+            ] as const) await refuseSiblingFixture(`signed sibling scope: ${name}`, { changeAssignment },
+              'sibling continuation changed its single-angle signed assignment or exact saved source');
+            await refuseSiblingFixture('independent stop has another ownership basis', {
+              changeStopProof: proof => { proof.ownership_basis = 'recorded_execution_namespace'; },
+            }, 'sibling continuation lacks its exact authenticated never-started cancellation fence');
+            await refuseSiblingFixture('missing independent stop', { omitStop: true },
+              'sibling continuation requires one independent stopped assignment');
+            await refuseSiblingFixture('missing independent report', { omitReport: true },
+              'sibling continuation requires exactly one archived cancellation report');
+            for (const [name, changeReport] of [
+              ['signed child declares one case', (r: ProgressiveRemoteReport) => { r.status.total_cases = 1; }],
+              ['signed child has a result', (r: ProgressiveRemoteReport) => { r.result = { job_id: r.executionId, state: 'cancelled', polars: [] }; }],
+            ] as const) await refuseSiblingFixture(name, { changeReport }, 'independently prove');
+          });
           // Reproduce the measured largest history: 4345 reports across 34
           // roots, with a member near 6,462,700 bytes and about 53 MiB in all.
           // Report variants and immutable catalog rows roll back together.
@@ -8846,16 +8906,26 @@ describe("progressive execution stop and settlement", () => {
                   message: "x".repeat(sequence === 4344 ? 6_461_600 : 10_000) } };
                 return sql`(${fallback.composed.jobId}::uuid,${sequence},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb)`;
               });
-              await tx.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report) VALUES ${sql.join(rows, sql`,`)}`);
+              await phase(`production history: insert reports ${offset}..${offset + rows.length - 1}`, () =>
+                tx.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report) VALUES ${sql.join(rows, sql`,`)}`));
             }
-            const roots = await archiveRows(tx);
-            expect(roots).toHaveLength(34);
-            const count = visit.mock.calls.length;
-            const maximum = await recover(tx, chosen);
-            expect(visit.mock.calls.length - count).toBe(34);
-            expect(read).not.toHaveBeenCalled();
-            expect(maximum.manifest.source.history).toMatchObject({ reportCount: 4345, bundleCount: 34 });
-            expect(Buffer.byteLength(JSON.stringify(maximum.manifest))).toBeLessThan(12_000);
+            const roots = await phase("production history: archive 4345 reports", () => archiveRows(tx));
+            expect(roots.length, "production history archive root count").toBe(34);
+            const count = visitCount;
+            const maximum = await phase("production history: preview all 34 roots", () => recover(tx, chosen));
+            expect(visitCount - count, "production history preview streams each root once").toBe(34);
+            expect(readCount, "production history must not read individual reports").toBe(0);
+            const history = maximum.manifest.source.history as { reportCount: number; bundleCount: number };
+            expect(history.reportCount, "production history report count").toBe(4345);
+            expect(history.bundleCount, "production history bundle count").toBe(34);
+            expect(Buffer.byteLength(JSON.stringify(maximum.manifest)), "production history preview stays compact").toBeLessThan(12_000);
+            const expectHistoryRefusal = async (label: string, operation: () => Promise<unknown>, reason: string) => {
+              let failure: Error | undefined;
+              try { await operation(); } catch (error) { failure = compactError(error); }
+              // Never hand the raw rejection (possibly a driver error carrying
+              // megabytes of query parameters) to a promise matcher/formatter.
+              expect(failure?.message ?? null, label).toContain(reason);
+            };
             for (const [label, lost, reason] of [
               ["first report", sql`sequence=1`, "contiguous from sequence 1"],
               ["intermediate report", sql`sequence=173`, "contiguous from sequence 1"],
@@ -8867,14 +8937,16 @@ describe("progressive execution stop and settlement", () => {
               await expectFixtureRollback(tx.transaction(async child => {
                 const incomplete = child as unknown as DB;
                 await incomplete.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid AND ${lost}`);
-                await expect(recover(incomplete, chosen), label).rejects.toThrow(reason);
-                await expect(recover(incomplete, chosen, { apply: true, manifest: maximum.manifest }), label).rejects.toThrow(reason);
+                await expectHistoryRefusal(`${label}: preview`, () => recover(incomplete, chosen), reason);
+                await expectHistoryRefusal(`${label}: apply`, () => recover(incomplete, chosen, { apply: true, manifest: maximum.manifest }), reason);
                 throw missing;
               }), missing);
             }
-            expect(visit.mock.calls.length - count).toBe(34);
-            expect(await recover(tx, chosen, { apply: true, manifest: maximum.manifest })).toMatchObject({ outcome: "recorded" });
-            expect(visit.mock.calls.length - count).toBe(68);
+            expect(visitCount - count, "incomplete histories must fail before streaming").toBe(34);
+            const recorded = await phase("production history: apply all 34 roots", () =>
+              recover(tx, chosen, { apply: true, manifest: maximum.manifest }));
+            expect(recorded.outcome, "production history receipt is recorded").toBe("recorded");
+            expect(visitCount - count, "production history apply streams each root once again").toBe(68);
             expect(await tx.execute(sql`SELECT octet_length(proof::text)<16000 AS compact FROM progressive_unused_material_claims
               WHERE unit_id=${target.id}::uuid`)).toEqual([{ compact: true }]);
             throw large;
@@ -9078,7 +9150,10 @@ describe("progressive execution stop and settlement", () => {
       await db.execute(sql`UPDATE sweeper_state SET enabled=${priorState.enabled},admission_fence_active=${priorState.admission_fence_active},
         disk_admission_blocked=${priorState.disk_admission_blocked} WHERE id=1`);
     }
-  }, 120_000);
+    // One aggregate proof includes 4345 real signed reports and both preview
+    // and apply streams of all 34 roots. Leave the 1200s outer watchdog and all
+    // product statement/lock/archive deadlines unchanged on a loaded host.
+  }, 600_000);
 
   it.each(([2, 3] as const).flatMap(stage =>
     (["siblings", "only", "last"] as const).map(mode => ({ stage, mode })),
