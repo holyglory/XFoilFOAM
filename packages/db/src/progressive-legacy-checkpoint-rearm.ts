@@ -25,6 +25,15 @@ function requireLegacy(value: unknown, detail: string): asserts value {
 const json = (v: unknown) => JSON.parse(JSON.stringify(v));
 const same = (a: unknown, b: unknown) => canonicalAnalysisJson(json(a)) === canonicalAnalysisJson(json(b));
 
+function hasMeasuredCoefficientHistory(value: unknown, coordinate: "iterations" | "t") {
+  const history = value as Row | null | undefined;
+  const samples = history?.[coordinate];
+  return Array.isArray(samples) && samples.length >= 2 &&
+    samples.every((n, i) => Number.isFinite(n) && (i === 0 || n > samples[i - 1])) &&
+    ["cl", "cd", "cm"].every(key => Array.isArray(history![key]) &&
+      history![key].length === samples.length && history![key].every(Number.isFinite));
+}
+
 /** These exact-identity checks do not benefit from compiling their expanded
  * custody expressions or searching permutations of every joined relation.
  * Keep the limits local to this operation, including when it is a savepoint:
@@ -186,7 +195,6 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
       AND NOT EXISTS(SELECT 1 FROM progressive_cfd_units sibling WHERE sibling.work_id=u.work_id
         AND sibling.aoa_deg=u.aoa_deg AND sibling.id<>u.id AND (sibling.state='leased' OR sibling.lease_token IS NOT NULL))`);
   requireLegacy(available, "unit is active, completed, superseded or no longer the exact unused legacy attempt");
-  if (sameOwner) requireLegacy(available.aoa_deg === -5, "source-reader recovery is limited to the reviewed precise -5 degree cell");
   const history = await db.execute<Row>(sql`SELECT to_jsonb(a) AS attempt,to_jsonb(j) AS job,
     d.envelope,d.solver_id,d.promise_id,d.content_signature,p.status AS promise_status,
     s.revoked_at,s.instance_id,stop.epoch_id AS stop_epoch_id,stop.proof,stop.proof_signature
@@ -200,10 +208,16 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
     history[2].attempt.token === chosen.failedAttemptToken && history[2].job.id === chosen.failedJobId,
   "requires exactly the original attempt, its one saved URANS recovery and its one unused continuation");
   const [first, source, failed] = history;
+  // The failed-source exception is independent of the older cancelled shape.
+  // Authenticate its complete request/report pair below before using it.
+  const failedSource = sameOwner && source.job.status === "failed";
+  const sourceState = failedSource ? "failed" : "cancelled";
+  if (sameOwner) requireLegacy(available.aoa_deg === -5 || failedSource && available.aoa_deg === -4,
+    "source-reader recovery is limited to the reviewed precise source angles");
   requireLegacy(history.every(h => h.solver_id === first.solver_id && h.revoked_at === null &&
     ["cancelled", "expired", "fulfilled"].includes(h.promise_status) && h.attempt.outcome === "failed" &&
     h.attempt.finished_at !== null && h.job.campaign_id === chosen.campaignId && h.job.ingestedAt !== null &&
-    (sameOwner ? h.job.status === (h === first ? "done" : h === source ? "cancelled" : "failed")
+    (sameOwner ? h.job.status === (h === first ? "done" : h === source ? sourceState : "failed")
       : ["done", "failed"].includes(h.job.status)) && h.job.ingest_lease_token === null &&
     (!sameOwner || h.job.ingest_lease_expires_at === null || new Date(h.job.ingest_lease_expires_at).getTime() <= Date.now())) &&
     first.attempt.active_seconds > 0 && source.attempt.active_seconds > 0 && failed.attempt.active_seconds === 0 &&
@@ -215,7 +229,7 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
   for (const [index,h] of history.entries()) {
     assertProgressiveExecutionIdentity(h.job.id, h.job.engine_job_id, h.job.request_payload);
     validateProgressiveExecutionStopProof(h.proof);
-    requireLegacy(h.proof.job_id === h.job.id && h.proof.fence === (sameOwner && index === 1 ? "cancel_marker" : "terminal_result") &&
+    requireLegacy(h.proof.job_id === h.job.id && h.proof.fence === (sameOwner && !failedSource && index === 1 ? "cancel_marker" : "terminal_result") &&
       h.proof.ownership_basis === "recorded_execution_namespace" && analysisContentHash(h.proof) === h.proof_signature,
     "original terminal stop differs");
     const envelope = verifyProgressiveRemoteExecution(h.envelope, { executionId: h.job.id,
@@ -244,7 +258,7 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
     if (cached) requireLegacy(cachedReport && same(cachedReport.header, header), "report custody drifted");
     requireLegacy(verified.contentSignature === header.content_signature &&
       analysisContentHash(verified.report.stopProof) === h.proof_signature && verified.report.result &&
-      (sameOwner ? verified.report.status.state === ["completed", "cancelled", "failed"][index]
+      (sameOwner ? verified.report.status.state === ["completed", sourceState, "failed"][index]
         : ["completed", "failed"].includes(verified.report.status.state)) &&
       h.job.engine_state === verified.report.status.state &&
       h.job.completed_cases === verified.report.status.completed_cases, "signed terminal report, counters or stop differs");
@@ -254,11 +268,30 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
       scope.targetId === source.envelope.scope.targetId && scope.epochId === source.envelope.scope.epochId,
     "original scope or attempt token changed");
     if (sameOwner) {
-      requireLegacy(unit.alpha === -5 && scope.units.length === [8, 3, 1][index] &&
-        verified.report.status.total_cases === [8, 3, 1][index] &&
-        verified.report.status.completed_cases === [8, 1, 0][index] &&
-        verified.report.result!.state === ["completed", "cancelled", "failed"][index],
+      const sourceCount = failedSource ? source.envelope.scope.units.length : 3;
+      const total = [8, sourceCount, 1][index], completed = [8, failedSource ? sourceCount : 1, 0][index];
+      requireLegacy(unit.alpha === available.aoa_deg && scope.units.length === total &&
+        verified.report.status.total_cases === total && verified.report.status.completed_cases === completed &&
+        verified.report.result!.state === ["completed", sourceState, "failed"][index],
       "reviewed precise execution shape, terminal state or counters changed");
+      if (failedSource) {
+        requireLegacy(h.job.total_cases === total, "failed-source stored total differs from its signed request and status");
+        const angles = scope.units.map(u => u.alpha).sort((a, b) => a - b);
+        requireLegacy(index === 0 ? same(angles, [-5, -4, -3, -2, -1, 0, 1, 2]) : index === 1
+          ? same(angles, [-5]) || same(angles, [-5, -4]) : same(angles, [available.aoa_deg]),
+        "failed source changed its complete reviewed angle set");
+        requireLegacy(same(envelope.request.chord_lengths, source.envelope.request.chord_lengths) &&
+          same(envelope.request.speeds, source.envelope.request.speeds) &&
+          scope.units.every(u => first.envelope.scope.units.some((original: Row) => original.unitId === u.unitId && original.alpha === u.alpha)),
+        "failed source changed original physical coordinates or angle ownership");
+        // Validate the entire signed report above, including every historical
+        // sibling attempt. Count physical angles, preserving genuine retry
+        // history; the selected point still requires one exact generation.
+        const reportedAngles = new Set(verified.report.result!.polars.flatMap(polar =>
+          [...polar.points, ...(polar.attempts ?? [])].map(point => point.aoa_deg)));
+        requireLegacy(reportedAngles.size === completed && (index === 2 || scope.units.every(u => reportedAngles.has(u.alpha))),
+        "failed-source signed sibling evidence differs from its completed counter");
+      }
       if (index === 2) {
         const report = verified.report, polar = report.result!.polars[0];
         const progress = report.status.solver_budget_progress;
@@ -349,9 +382,14 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
     requireLegacy(point.error == null && raw.error === null && raw.budget_guard_exhausted === false &&
       ((raw.valid_for_polar === false && raw.classification === "rejected" &&
         point.failure_disposition === "hard_solver" && plan.reason === "hard_solver") ||
-       (raw.valid_for_polar === true && raw.classification === "needs_urans" &&
+       (!failedSource && raw.valid_for_polar === true && raw.classification === "needs_urans" &&
         point.failure_disposition === "none" && plan.reason === "needs_urans")),
     "completed RANS point does not match its reviewed classification and recovery plan");
+    if (failedSource) requireLegacy(point.converged === false && point.unsteady === false &&
+      point.solver_budget?.exhausted === false &&
+      hasMeasuredCoefficientHistory(point.steady_history, "iterations") &&
+      hasMeasuredCoefficientHistory(checkpoint.point.force_history, "t"),
+    "failed-source recovery requires real RANS diagnostics and saved URANS history");
     const solver = source.envelope.request.solver;
     const budget = checkpoint.point.solver_budget;
     const selected = source.envelope.scope.units.find((u: Row) => u.unitId === chosen.unitId)!;

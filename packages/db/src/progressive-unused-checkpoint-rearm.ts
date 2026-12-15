@@ -186,7 +186,7 @@ export async function rearmUnusedProgressiveCheckpoint(
       ORDER BY id ${options.apply ? sql`FOR UPDATE` : sql``}`);
     const sourceJob = jobs.find(j => j.id === source.sim_job_id), failedJob = jobs.find(j => j.id === chosen.failedJobId);
     requireProof(sourceJob && failedJob && [sourceJob, failedJob].every(j =>
-      (sameOwner && j.id === sourceJob.id ? j.status === "cancelled" && j.engine_state === "cancelled"
+      (sameOwner && j.id === sourceJob.id ? j.status === preparedLegacy!.history[1].job.status && j.engine_state === j.status
         : j.status === "failed" && j.engine_state === "failed") &&
       j.ingestedAt !== null && j.campaign_id === chosen.campaignId &&
       j.ingest_lease_token === null),
@@ -242,7 +242,7 @@ export async function rearmUnusedProgressiveCheckpoint(
     for (const job of [sourceJob, failedJob]) {
       const proof = stops.find(s => s.sim_job_id === job.id);
       requireProof(proof && proof.epoch_id === epoch.id && proof.engine_job_id === job.id, "Exact terminal stop is missing");
-      if (sameOwner && job.id === sourceJob.id) {
+      if (sameOwner && job.id === sourceJob.id && sourceJob.status === "cancelled") {
         validateProgressiveExecutionStopProof(proof.proof);
         requireProof(proof.proof.job_id === job.id && proof.proof.fence === "cancel_marker" &&
           proof.proof.ownership_basis === "recorded_execution_namespace" &&
