@@ -898,12 +898,12 @@ describe("historical receipted cancellation accounting correction",() => {
       const before = await cancelledHistory(db,report.executionId);
       const failure = new Error("post-insert transaction failure");
       const dialect = new PgDialect();
-      const connection = { execute:db.execute.bind(db),transaction:(run: (tx: DB) => Promise<unknown>) => db.transaction(tx => run({
+      const connection = { execute:db.execute.bind(db),select:db.select.bind(db),transaction:(run: (tx: DB) => Promise<unknown>) => db.transaction(tx => run({
         execute:async (statement: SQL) => {
           const value = await tx.execute(statement);
           if (dialect.sqlToQuery(statement).sql.trim().startsWith("INSERT INTO progressive_cancelled_runtime_charges")) throw failure;
           return value;
-        },transaction:tx.transaction.bind(tx),
+        },select:tx.select.bind(tx),transaction:tx.transaction.bind(tx),
       } as unknown as DB)) } as unknown as DB;
       await expect(recoverProgressiveCancelledRuntimeCharge(connection,chosen,{ apply:true,manifest })).rejects.toBe(failure);
       expect(await cancelledHistory(db,report.executionId)).toEqual(before);
