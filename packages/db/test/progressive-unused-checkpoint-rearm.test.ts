@@ -47,6 +47,8 @@ const tables = [
   "calculation_epochs", "sim_campaigns", "progressive_generations", "progressive_work",
   "progressive_cfd_units", "progressive_cfd_attempts", "sim_jobs", "progressive_cfd_budget_extensions",
   "progressive_remote_dispatches", "sync_sweep_promises", "registered_remote_solvers",
+  // Registered claims read this policy even when no short-work-only window is active.
+  "registered_short_work_only_windows",
   "progressive_cfd_execution_stops", "progressive_remote_reports", "result_attempts",
   "progressive_cfd_evidence", "progressive_cfd_execution_recipes", "progressive_generation_targets",
   "progressive_cfd_runtime_progress", "result_classifications", "result_review_verdicts", "results",
