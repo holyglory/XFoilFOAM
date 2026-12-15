@@ -12,6 +12,7 @@ import { previousProgressiveSettlementJobsSql } from "../test-support/progressiv
 import { selectProgressiveRemoteProgressJobs } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { progressiveDeliverySelectionSql } from "../../../apps/sweeper/src/progressive-delivery-selection";
 import {
+  progressiveAdmissionReportPressureSql,
   progressiveReportJobsSql,
   progressiveReportPressureSql,
   progressiveSettlementJobsSql,
@@ -27,6 +28,386 @@ import { reconcileCompletedProgressiveArchiveReclaims } from "../../../apps/swee
 
 const client = createClient({ max: 1 });
 afterAll(() => client.sql.end());
+
+const reportObligationsMigration = readFileSync(
+  new URL("../migrations/0247_progressive_report_obligations.sql", import.meta.url),
+  "utf8",
+);
+
+async function installReportObligationsFixture(connection: Pick<DB, "execute">) {
+  // Keep the existing eligibility fixtures, but install the actual versioned
+  // projection on their temporary sources instead of hand-maintaining a copy.
+  for (const table of [
+    "progressive_remote_reports",
+    "progressive_remote_progress_receipts",
+    "progressive_remote_report_inventories",
+  ]) {
+    const [key] = await connection.execute(sql`SELECT EXISTS (SELECT FROM pg_index
+      WHERE indrelid=${`pg_temp.${table}`}::regclass AND indisprimary) AS present`);
+    if (!key.present)
+      await connection.execute(sql`ALTER TABLE ${sql.identifier("pg_temp")}.${sql.identifier(table)}
+        ADD PRIMARY KEY (sim_job_id,sequence)`);
+  }
+  const settings = () => connection.execute(sql`SELECT current_setting('jit') AS jit,
+    current_setting('enable_seqscan') AS scans,current_setting('enable_nestloop') AS loops,
+    current_setting('enable_hashjoin') AS hashes,current_setting('max_parallel_workers_per_gather') AS parallel`);
+  const before = await settings();
+  for (const statement of reportObligationsMigration.split("--> statement-breakpoint")) {
+    let local = statement
+      .replaceAll("public.", "pg_temp.")
+      .replaceAll("search_path=pg_catalog,public", "search_path=pg_catalog,pg_temp")
+      .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION");
+    if (local.includes("CREATE TABLE pg_temp."))
+      local = local.replace(/\);\s*$/, ") ON COMMIT DROP;");
+    await connection.execute(sql.raw(local));
+  }
+  expect(await settings()).toEqual(before);
+}
+
+// Only the scalar columns consumed by selection, with the production key types
+// and cascading report/receipt relationships. No solver evidence is fabricated.
+const reportSelectionSources = `
+  CREATE TABLE sim_jobs(id uuid PRIMARY KEY,campaign_id uuid,status text NOT NULL,engine_job_id text,
+    "updatedAt" timestamptz NOT NULL DEFAULT clock_timestamp(),"polledAt" timestamptz);
+  CREATE TABLE progressive_remote_dispatches(sim_job_id uuid PRIMARY KEY REFERENCES sim_jobs ON DELETE CASCADE);
+  CREATE TABLE progressive_remote_reports(sim_job_id uuid NOT NULL REFERENCES progressive_remote_dispatches ON DELETE CASCADE,
+    sequence bigint NOT NULL,received_at timestamptz NOT NULL DEFAULT clock_timestamp(),archived_at timestamptz,
+    PRIMARY KEY(sim_job_id,sequence));
+  CREATE TABLE progressive_remote_progress_receipts(sim_job_id uuid NOT NULL,sequence bigint NOT NULL,
+    PRIMARY KEY(sim_job_id,sequence),FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_reports ON DELETE CASCADE);
+  CREATE TABLE progressive_remote_report_inventories(sim_job_id uuid NOT NULL,sequence bigint NOT NULL,
+    PRIMARY KEY(sim_job_id,sequence),FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_reports ON DELETE CASCADE);
+  CREATE TABLE progressive_remote_report_sources(sim_job_id uuid NOT NULL,sequence bigint NOT NULL,
+    FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_report_inventories ON DELETE CASCADE);
+  CREATE TABLE progressive_cfd_execution_stops(sim_job_id uuid PRIMARY KEY,engine_job_id text);
+`;
+
+it("selects sparse historical progress and indexed unassigned jobs without scanning completed report history", async () => {
+  await client.db.transaction(async (transaction) => {
+    await transaction.execute(sql.raw(reportSelectionSources
+      .replaceAll("CREATE TABLE", "CREATE TEMP TABLE")
+      .replaceAll(");", ") ON COMMIT DROP;")));
+    const history = randomUUID(), unassigned = randomUUID(), empty = randomUUID();
+    const historySize = 1_852_000;
+    await transaction.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id)
+      VALUES (${history}::uuid,'cancelled',${history}),(${unassigned}::uuid,'pending',NULL),(${empty}::uuid,'pending',NULL)`);
+    await transaction.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id)
+      SELECT md5('settled-report-job-'||n)::uuid,'done',n::text FROM generate_series(1,20000) n`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_dispatches
+      VALUES (${history}::uuid),(${unassigned}::uuid),(${empty}::uuid)`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_reports
+      SELECT ${history}::uuid,n,timestamptz '2020-01-01'+n*interval '1 second',
+        CASE WHEN n<=${historySize / 2} THEN timestamptz '2021-01-01' END
+      FROM generate_series(1,${historySize}) n
+      UNION ALL SELECT ${unassigned}::uuid,1,clock_timestamp(),NULL`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_progress_receipts
+      SELECT sim_job_id,sequence FROM progressive_remote_reports
+      WHERE sim_job_id<>${history}::uuid OR sequence>150`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_report_inventories
+      SELECT sim_job_id,sequence FROM progressive_remote_reports
+      WHERE sim_job_id<>${history}::uuid OR sequence NOT BETWEEN 76 AND 225`);
+    await installReportObligationsFixture(transaction);
+    await analyzeSelectionFixture(transaction);
+    const expected = await transaction.execute(sql`SELECT ${history}::uuid AS sim_job_id,n::text AS sequence,side AS missing_side
+      FROM (SELECT n,'applied' AS side FROM generate_series(1,150) n
+        UNION ALL SELECT n,'inventory' FROM generate_series(76,225) n) missing ORDER BY n,side`);
+    expect(await transaction.execute(sql`SELECT sim_job_id,sequence::text,missing_side
+      FROM progressive_remote_report_obligations ORDER BY sequence,missing_side`)).toEqual(expected);
+    // Inspect the installed restore body under its actual function-local GUCs.
+    // Polling plans alone cannot catch a per-report bootstrap probe regression.
+    const [restore] = await transaction.execute(sql`SELECT prosrc,proconfig FROM pg_proc
+      WHERE oid='pg_temp.restore_progressive_report_obligations(text)'::regprocedure`);
+    await transaction.transaction(async (planning) => {
+      const previous: Array<[string, string]> = [];
+      for (const setting of restore.proconfig as string[]) {
+        const separator = setting.indexOf("=");
+        const name = setting.slice(0, separator), value = setting.slice(separator + 1);
+        const [prior] = await planning.execute(sql`SELECT current_setting(${name}) AS value`);
+        previous.push([name, String(prior.value)]);
+        await planning.execute(sql`SELECT set_config(${name},${value},true)`);
+      }
+      const [row] = await planning.execute(sql`EXPLAIN (FORMAT JSON) ${sql.raw(
+        String(restore.prosrc).replaceAll(/\bp_side\b/g, "NULL::text"),
+      )}`);
+      const plan = (row["QUERY PLAN"] as Array<Record<string, unknown>>)[0];
+      const nodes: Array<Record<string, unknown>> = [];
+      const visit = (node: Record<string, unknown>) => {
+        nodes.push(node);
+        for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) visit(child);
+      };
+      visit(plan.Plan as Record<string, unknown>);
+      expect(nodes.filter((node) => node["Node Type"] === "Merge Join")).toHaveLength(2);
+      expect(nodes.filter((node) => ["Nested Loop", "Hash Join", "Seq Scan"]
+        .includes(String(node["Node Type"])))).toEqual([]);
+      for (const table of ["progressive_remote_reports", "progressive_remote_progress_receipts",
+        "progressive_remote_report_inventories"]) {
+        const scans = nodes.filter((node) => node["Relation Name"] === table);
+        expect(scans).toHaveLength(1);
+        expect(scans[0]["Node Type"]).toBe("Index Only Scan");
+      }
+      expect(nodes.filter((node) => node["CTE Name"] === "missing")).toHaveLength(2);
+      // A failure rolls this savepoint back, including every local setting.
+      for (const [name, value] of previous)
+        await planning.execute(sql`SELECT set_config(${name},${value},true)`);
+    });
+    expect((await transaction.execute(progressiveAdmissionReportPressureSql(225)))[0].throttled).toBe(true);
+    expect((await transaction.execute(progressiveAdmissionReportPressureSql(226)))[0].throttled).toBe(false);
+    expect((await transaction.execute(progressiveReportPressureSql()))[0]).toMatchObject({
+      pending_reports: 225, pending_terminal_jobs: 1,
+    });
+    expect((await transaction.execute(progressiveReportPressureSql([unassigned])))[0]).toMatchObject({
+      pending_reports: 0, pending_terminal_jobs: 0, oldest_terminal_age_ms: 0,
+    });
+    // The existing active head precedes the reserved terminal head, even when
+    // the active job only owes its initial projection and has no engine ID.
+    expect((await transaction.execute(progressiveReportJobsSql())).map((row) => row.sim_job_id))
+      .toEqual([unassigned, history]);
+    expect(await transaction.execute(progressiveReportJobsSql([empty]))).toEqual([]);
+    expect(await transaction.execute(progressiveReportJobsSql([]))).toEqual([]);
+
+    for (const [name, statement] of [
+      ["admission", progressiveAdmissionReportPressureSql(2000)],
+      ["pressure", progressiveReportPressureSql()],
+      ["jobs", progressiveReportJobsSql()],
+    ] as const) {
+      const [row] = await transaction.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${statement}`);
+      const plan = (row["QUERY PLAN"] as Array<Record<string, unknown>>)[0];
+      const nodes: Array<Record<string, unknown>> = [];
+      const visit = (node: Record<string, unknown>) => {
+        nodes.push(node);
+        for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) visit(child);
+      };
+      visit(plan.Plan as Record<string, unknown>);
+      const reportScans = nodes.filter((node) => node["Relation Name"] === "progressive_remote_reports");
+      expect(nodes.filter((node) => ["progressive_remote_progress_receipts", "progressive_remote_report_inventories"]
+        .includes(String(node["Relation Name"])))).toEqual([]);
+      if (name === "admission") expect(reportScans).toEqual([]);
+      else {
+        expect(reportScans.length).toBeGreaterThan(0);
+        for (const scan of reportScans) {
+          expect(scan["Node Type"]).not.toBe("Seq Scan");
+          expect(Number(scan["Actual Rows"]) * Number(scan["Actual Loops"])).toBeLessThanOrEqual(227);
+          expect(Number(scan["Rows Removed by Filter"] ?? 0)).toBe(0);
+        }
+      }
+      if (name === "jobs") expect(nodes.some((node) =>
+        node["Index Name"] === "sim_jobs_progressive_unassigned_pending_idx")).toBe(true);
+      console.info(JSON.stringify({ component: "sparse-progress-selection", name, historySize,
+        pendingReports: 225, executionMs: plan["Execution Time"] }));
+    }
+    await transaction.execute(sql`INSERT INTO progressive_remote_progress_receipts
+      SELECT ${history}::uuid,n FROM generate_series(1,150) n`);
+    await transaction.execute(sql`INSERT INTO progressive_remote_report_inventories
+      SELECT ${history}::uuid,n FROM generate_series(76,225) n`);
+    expect(await transaction.execute(sql`SELECT * FROM progressive_remote_report_obligations`)).toEqual([]);
+    expect((await transaction.execute(progressiveAdmissionReportPressureSql(1)))[0].throttled).toBe(false);
+    expect((await transaction.execute(progressiveReportJobsSql())).map((row) => row.sim_job_id)).toEqual([unassigned]);
+    const [retained] = await transaction.execute(sql`SELECT count(*)::int AS reports,
+      count(*) FILTER(WHERE archived_at IS NOT NULL)::int AS archived FROM progressive_remote_reports`);
+    expect(retained).toEqual({ reports: historySize + 1, archived: historySize / 2 });
+  });
+}, 120_000);
+
+it("keeps report obligations transactional across writer fences, independent sides, retries and truncation", async () => {
+  const schema = "report_obligation_race_" + randomUUID().replaceAll("-", "");
+  await client.sql.unsafe(`CREATE SCHEMA ${schema}`);
+  const peers = createClient({ max: 5, connection: { search_path: schema + ",public", statement_timeout: "10s" } });
+  const job = randomUUID();
+  const writers: Promise<unknown>[] = [];
+  const sides = async () => Array.from(await peers.sql`SELECT sequence::int AS n,missing_side AS side
+    FROM progressive_remote_report_obligations ORDER BY sequence,missing_side`);
+  const consistent = async () => {
+    expect(await sides()).toEqual(Array.from(await peers.sql`SELECT r.sequence::int AS n,missing.side
+      FROM progressive_remote_reports r CROSS JOIN LATERAL (
+        SELECT 'applied' AS side WHERE NOT EXISTS (SELECT FROM progressive_remote_progress_receipts p
+          WHERE (p.sim_job_id,p.sequence)=(r.sim_job_id,r.sequence))
+        UNION ALL SELECT 'inventory' WHERE NOT EXISTS (SELECT FROM progressive_remote_report_inventories i
+          WHERE (i.sim_job_id,i.sequence)=(r.sim_job_id,r.sequence))
+      ) missing ORDER BY r.sequence,missing.side`));
+  };
+  try {
+    await peers.sql.unsafe(reportSelectionSources);
+    await peers.sql`INSERT INTO sim_jobs(id,status,engine_job_id) VALUES(${job},'running',${job})`;
+    await peers.sql`INSERT INTO progressive_remote_dispatches VALUES(${job})`;
+    await peers.sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence) VALUES(${job},1)`;
+    const statements = reportObligationsMigration.split("--> statement-breakpoint").map((statement) =>
+      statement.replaceAll("public.", schema + ".")
+        .replaceAll("search_path=pg_catalog,public", "search_path=pg_catalog," + schema));
+    try {
+      await peers.sql.begin(async (bootstrap) => {
+        await bootstrap.unsafe(statements[0]);
+        const [owner] = await bootstrap`SELECT pg_backend_pid() AS pid`;
+        const commands = [
+          `WITH report AS (
+            INSERT INTO progressive_remote_reports(sim_job_id,sequence) VALUES($1,2) RETURNING *
+          ), applied AS (
+            INSERT INTO progressive_remote_progress_receipts SELECT sim_job_id,sequence FROM report
+          ) INSERT INTO progressive_remote_report_inventories SELECT sim_job_id,sequence FROM report`,
+          "INSERT INTO progressive_remote_progress_receipts VALUES($1,1)",
+          "INSERT INTO progressive_remote_report_inventories VALUES($1,1)",
+        ];
+        const waitingPids = commands.map((command) => {
+          let started!: (pid: number) => void;
+          const pending = new Promise<number>((resolve) => { started = resolve; });
+          writers.push(peers.sql.begin(async (waiting) => {
+            const [session] = await waiting`SELECT pg_backend_pid() AS pid`;
+            started(session.pid);
+            await waiting.unsafe(command, [job]);
+          }));
+          return pending;
+        });
+        for (const pid of await Promise.all(waitingPids)) {
+          let blocked = false;
+          for (let n = 0; n < 100 && !blocked; n++) {
+            const [state] = await client.sql`SELECT ${owner.pid}::int=ANY(pg_blocking_pids(${pid})) AS waiting`;
+            blocked = state.waiting;
+            if (!blocked) await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          expect(blocked).toBe(true);
+        }
+        // The same fence must allow readers of existing reports to finish.
+        expect((await peers.sql`SELECT sequence::int AS n FROM progressive_remote_reports`)[0].n).toBe(1);
+        for (const statement of statements.slice(1)) await bootstrap.unsafe(statement);
+        expect(await bootstrap`SELECT missing_side FROM progressive_remote_report_obligations`).toHaveLength(2);
+      });
+    } finally { await Promise.all(writers); }
+    await consistent();
+    expect(await sides()).toEqual([]);
+    await peers.sql`DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id=${job} AND sequence=1`;
+    await peers.sql`DELETE FROM progressive_remote_report_inventories WHERE sim_job_id=${job} AND sequence=1`;
+    expect(await sides()).toEqual([{ n: 1, side: "applied" }, { n: 1, side: "inventory" }]);
+    await expect(peers.sql`INSERT INTO progressive_remote_report_obligations VALUES(${job},1,'unknown')`)
+      .rejects.toMatchObject({ code: "23514" });
+    await expect(peers.sql`INSERT INTO progressive_remote_report_obligations VALUES(${job},99,'applied')`)
+      .rejects.toMatchObject({ code: "23503" });
+
+    // Parent and both marker inserts are siblings in one statement, in either
+    // dependency order. A trigger must observe their final statement state.
+    await peers.sql`WITH applied AS (
+      INSERT INTO progressive_remote_progress_receipts VALUES(${job},3)
+    ), inventory AS (
+      INSERT INTO progressive_remote_report_inventories VALUES(${job},3)
+    ) INSERT INTO progressive_remote_reports(sim_job_id,sequence) VALUES(${job},3)`;
+    await peers.sql`WITH applied AS (
+      DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id=${job} AND sequence=3
+    ) DELETE FROM progressive_remote_report_inventories WHERE sim_job_id=${job} AND sequence=3`;
+    await consistent();
+    expect((await sides()).filter((row) => row.n === 3)).toHaveLength(2);
+
+    const markers = ["progressive_remote_progress_receipts", "progressive_remote_report_inventories"] as const;
+    for (const isolation of ["read committed", "repeatable read"])
+      for (const insert of [[true, true], [false, false], [true, false], [false, true]]) {
+        for (const [n, table] of markers.entries()) {
+          await peers.sql.unsafe(`DELETE FROM ${table} WHERE sim_job_id=$1 AND sequence=2`, [job]);
+          if (!insert[n]) await peers.sql.unsafe(`INSERT INTO ${table} VALUES($1,2)`, [job]);
+        }
+        await peers.sql.begin("isolation level " + isolation, async (first) => {
+          const command = (n: number) => insert[n]
+            ? `INSERT INTO ${markers[n]} VALUES($1,2)`
+            : `DELETE FROM ${markers[n]} WHERE sim_job_id=$1 AND sequence=2`;
+          await first.unsafe(command(0), [job]);
+          // Both source transactions overlap. The second side must commit
+          // while the first side still holds its uncommitted obligation row.
+          await peers.sql.begin("isolation level " + isolation, (second) => second.unsafe(command(1), [job]));
+        });
+        await consistent();
+        expect((await sides()).filter((row) => row.n === 2).map((row) => row.side))
+          .toEqual([...(insert[0] ? [] : ["applied"]), ...(insert[1] ? [] : ["inventory"])]);
+      }
+
+    // A same-side reinsert can wait behind a delete after taking its snapshot.
+    // Read committed must reconcile it; repeatable read must serialize/retry.
+    for (const table of markers) for (const isolation of ["read committed", "repeatable read"]) {
+      await peers.sql.unsafe(`INSERT INTO ${table} VALUES($1,2) ON CONFLICT DO NOTHING`, [job]);
+      let replay: Promise<string | undefined> | undefined;
+      try {
+        await peers.sql.begin(async (removing) => {
+          const [owner] = await removing`SELECT pg_backend_pid() AS pid`;
+          await removing.unsafe(`DELETE FROM ${table} WHERE sim_job_id=$1 AND sequence=2`, [job]);
+          let started!: (pid: number) => void;
+          const pending = new Promise<number>((resolve) => { started = resolve; });
+          replay = peers.sql.begin("isolation level " + isolation, async (inserting) => {
+            const [session] = await inserting`SELECT pg_backend_pid() AS pid`;
+            started(session.pid);
+            await inserting.unsafe(`INSERT INTO ${table} VALUES($1,2)`, [job]);
+            return undefined;
+          }).catch((error: { code?: string }) => {
+            if (error.code !== "40001") throw error;
+            return error.code;
+          });
+          const pid = await pending;
+          let blocked = false;
+          for (let n = 0; n < 100 && !blocked; n++) {
+            const [state] = await client.sql`SELECT ${owner.pid}::int=ANY(pg_blocking_pids(${pid})) AS waiting`;
+            blocked = state.waiting;
+            if (!blocked) await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          expect(blocked).toBe(true);
+        });
+      } finally {
+        expect(await replay).toBe(isolation === "repeatable read" ? "40001" : undefined);
+      }
+      if (isolation === "repeatable read") await peers.sql.unsafe(`INSERT INTO ${table} VALUES($1,2)`, [job]);
+      await consistent();
+    }
+
+    const beforeRollback = await sides();
+    const rollback = new Error("rollback source and projection together");
+    await expect(peers.sql.begin(async (transaction) => {
+      await transaction`DELETE FROM progressive_remote_report_inventories WHERE sim_job_id=${job} AND sequence=2`;
+      throw rollback;
+    })).rejects.toBe(rollback);
+    expect(await sides()).toEqual(beforeRollback);
+    await peers.sql`INSERT INTO progressive_remote_report_sources VALUES(${job},2)`;
+    await peers.sql`DELETE FROM progressive_remote_report_inventories WHERE sim_job_id=${job} AND sequence=2`;
+    expect(await peers.sql`SELECT * FROM progressive_remote_report_sources`).toHaveLength(0);
+    await consistent();
+    await peers.sql`INSERT INTO progressive_remote_report_inventories VALUES(${job},2)`;
+    await peers.sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${job} AND sequence=2`;
+    expect(await peers.sql`SELECT * FROM progressive_remote_report_sources`).toHaveLength(0);
+    await consistent();
+
+    // Bulk restore through ordinary source inserts in the reverse marker order.
+    await peers.sql`INSERT INTO progressive_remote_report_inventories
+      SELECT sim_job_id,sequence FROM progressive_remote_reports ON CONFLICT DO NOTHING`;
+    await peers.sql`INSERT INTO progressive_remote_progress_receipts
+      SELECT sim_job_id,sequence FROM progressive_remote_reports ON CONFLICT DO NOTHING`;
+    expect(await sides()).toEqual([]);
+    await expect(peers.sql.begin("isolation level repeatable read", async (transaction) => {
+      await transaction`SELECT count(*) FROM progressive_remote_reports`;
+      await transaction`TRUNCATE progressive_remote_progress_receipts`;
+    })).rejects.toMatchObject({ code: "0A000" });
+    await consistent();
+    expect(await sides()).toEqual([]);
+    await peers.sql`TRUNCATE progressive_remote_report_obligations`;
+    expect(await sides()).toEqual([]);
+    await peers.sql`TRUNCATE progressive_remote_progress_receipts`;
+    await consistent();
+    expect((await sides()).map((row) => row.side)).toEqual(["applied", "applied"]);
+    await peers.sql`TRUNCATE progressive_remote_report_inventories CASCADE`;
+    await consistent();
+    expect(await sides()).toHaveLength(4);
+    await peers.sql`TRUNCATE progressive_remote_report_obligations`;
+    await consistent();
+    expect(await sides()).toHaveLength(4);
+    await peers.sql`TRUNCATE progressive_remote_progress_receipts,progressive_remote_report_inventories CASCADE`;
+    await consistent();
+    await peers.sql`TRUNCATE progressive_remote_reports CASCADE`;
+    expect(await sides()).toEqual([]);
+    await peers.sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence) VALUES(${job},4)`;
+    expect(await sides()).toHaveLength(2);
+    await peers.sql`DELETE FROM progressive_remote_dispatches WHERE sim_job_id=${job}`;
+    expect(await sides()).toEqual([]);
+    await peers.sql`INSERT INTO progressive_remote_dispatches VALUES(${job})`;
+    await peers.sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence) VALUES(${job},5)`;
+    await peers.sql`TRUNCATE sim_jobs CASCADE`;
+    expect(await sides()).toEqual([]);
+    expect(await peers.sql`SELECT * FROM progressive_remote_reports`).toHaveLength(0);
+  } finally {
+    await peers.sql.end({ timeout: 5 });
+    await client.sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+  }
+}, 60_000);
 
 async function selectSettlementJobs(
   connection: Pick<DB, "execute" | "transaction">,
@@ -183,6 +564,7 @@ it("keeps the oldest multi-report backlog selected after a bounded pass", async 
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
       sim_job_id uuid,sequence bigint
     ) ON COMMIT DROP`);
+    await installReportObligationsFixture(transaction);
     const [oldJob] = await transaction.execute(
       sql`SELECT id FROM sim_jobs WHERE id=md5('old-backlog')::uuid`,
     );
@@ -238,6 +620,7 @@ it("prioritizes current unsubmitted remote reports before older running backlog"
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
       sim_job_id uuid,sequence bigint
     ) ON COMMIT DROP`);
+    await installReportObligationsFixture(transaction);
     await transaction.execute(sql`INSERT INTO progressive_remote_progress_receipts
       VALUES (md5('retained')::uuid,1)`);
     await transaction.execute(sql`INSERT INTO progressive_remote_report_inventories
@@ -281,6 +664,7 @@ it("prioritizes pending remote jobs with an assigned engine before running jobs"
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
       sim_job_id uuid,sequence bigint
     ) ON COMMIT DROP`);
+    await installReportObligationsFixture(transaction);
 
     const selected = await transaction.execute(progressiveReportJobsSql());
 
@@ -320,6 +704,7 @@ it("prioritizes active remote reports before terminal ingestion backlog", async 
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
       sim_job_id uuid,sequence bigint
     ) ON COMMIT DROP`);
+    await installReportObligationsFixture(transaction);
 
     const selected = await transaction.execute(progressiveReportJobsSql());
 
@@ -365,6 +750,7 @@ it.each([
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
       sim_job_id uuid, sequence bigint
     ) ON COMMIT DROP`);
+    await installReportObligationsFixture(transaction);
 
     const selected = await transaction.execute(progressiveReportJobsSql());
     const activeIds = new Set(
@@ -434,6 +820,7 @@ it.each([
       SELECT id sim_job_id,1::bigint sequence FROM terminal_pressure_cases WHERE kind='already-applied'`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories ON COMMIT DROP AS
       SELECT * FROM progressive_remote_progress_receipts`);
+    await installReportObligationsFixture(transaction);
     const terminalIds = new Set((await transaction.execute(sql`SELECT id FROM terminal_pressure_cases WHERE kind='terminal'`)).map((row) => String(row.id)));
     const before = await transaction.execute(sql`SELECT * FROM sim_jobs ORDER BY id`);
     const [pressure] = await transaction.execute(progressiveReportPressureSql());
@@ -496,6 +883,7 @@ it.each(["live", "terminal"] as const)(
         sim_job_id uuid,sequence bigint,PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP`);
       await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
         sim_job_id uuid,sequence bigint,PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP`);
+      await installReportObligationsFixture(transaction);
       const originals = await transaction.execute(sql`SELECT * FROM progressive_remote_reports ORDER BY sim_job_id`);
       const originalIds = new Set(originals.map((row) => String(row.sim_job_id)));
       const visited = new Set<string>();
@@ -607,6 +995,7 @@ it.each([8, 48])(
       await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
       sim_job_id uuid,sequence bigint,PRIMARY KEY(sim_job_id,sequence)
     ) ON COMMIT DROP`);
+      await installReportObligationsFixture(transaction);
       await transaction.execute(
         sql`INSERT INTO progressive_remote_progress_receipts SELECT id,1 FROM report_lane_cases`,
       );
@@ -757,6 +1146,7 @@ it("selects closed terminal jobs with retained evidence for classification settl
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories (
       sim_job_id uuid,sequence bigint
     ) ON COMMIT DROP`);
+    await installReportObligationsFixture(transaction);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_evidence_receipts (
       sim_job_id uuid,storage_only boolean,point_content_signature text,result_attempt_id uuid
     ) ON COMMIT DROP`);
@@ -1100,6 +1490,7 @@ it("settles fulfilled and active jobs fairly while expired work keeps arriving",
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_report_inventories ON COMMIT DROP AS
       SELECT id AS sim_job_id,1 AS sequence FROM fixture_settlement_jobs
       WHERE variant<>'unindexed' AND variant NOT LIKE 'report-unindexed-%'`);
+    await installReportObligationsFixture(transaction);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_evidence_receipts (
       sim_job_id uuid,sequence bigint,point_content_signature text,result_attempt_id uuid,
       remote_result_id uuid,remote_result_attempt_id uuid,received_at timestamptz,storage_only boolean
@@ -1696,6 +2087,30 @@ it("installs the full ordered journal and the real pending-delivery projection o
       ('public.progressive_worker_hub_receipts'::regclass,'worker_delivery_receipt_removed'),
       ('public.progressive_worker_hub_receipts'::regclass,'worker_delivery_receipts_truncated'))`,
   ).toEqual([{ n: 7 }]);
+  expect(Array.from(await client.sql`SELECT attname AS name,format_type(atttypid,atttypmod) AS type
+    FROM pg_attribute WHERE attrelid='public.progressive_remote_report_obligations'::regclass
+      AND attnum>0 AND NOT attisdropped ORDER BY attnum`)).toEqual([
+    { name: "sim_job_id", type: "uuid" },
+    { name: "sequence", type: "bigint" },
+    { name: "missing_side", type: "text" },
+  ]);
+  expect(Array.from(await client.sql`SELECT count(*)::int AS n FROM pg_trigger WHERE tgenabled='O'
+    AND (tgrelid,tgname::text) IN (
+      ('public.progressive_remote_reports'::regclass,'progressive_report_obligations_created'),
+      ('public.progressive_remote_progress_receipts'::regclass,'progressive_report_applied_obligation'),
+      ('public.progressive_remote_report_inventories'::regclass,'progressive_report_inventory_obligation'),
+      ('public.progressive_remote_progress_receipts'::regclass,'progressive_report_applied_truncated'),
+      ('public.progressive_remote_report_inventories'::regclass,'progressive_report_inventory_truncated'),
+      ('public.progressive_remote_report_obligations'::regclass,'progressive_report_obligations_truncated'))`))
+    .toEqual([{ n: 6 }]);
+  expect(Array.from(await client.sql`SELECT count(*)::int AS n FROM pg_constraint
+    WHERE conrelid='public.progressive_remote_report_obligations'::regclass AND contype='f'
+      AND confrelid='public.progressive_remote_reports'::regclass AND confdeltype='c'`))
+    .toEqual([{ n: 1 }]);
+  expect(Array.from(await client.sql`SELECT proconfig @> ARRAY['jit=off','enable_seqscan=off',
+      'enable_nestloop=off','enable_hashjoin=off','max_parallel_workers_per_gather=0']::text[] AS enforced
+    FROM pg_proc WHERE oid='public.restore_progressive_report_obligations(text)'::regprocedure`))
+    .toEqual([{ enforced: true }]);
   console.info(
     JSON.stringify({
       component: "fresh-delivery-migration",

@@ -8,12 +8,23 @@ const PROGRESSIVE_NORMAL_SETTLEMENT_JOB_HEADROOM = 6;
 const PROGRESSIVE_CLOSED_SETTLEMENT_JOB_RESERVE = 2;
 
 const unappliedReports = sql`EXISTS (
-  SELECT 1 FROM progressive_remote_reports report
-  WHERE report.sim_job_id = job.id AND (
-    NOT EXISTS (SELECT 1 FROM progressive_remote_progress_receipts receipt
-      WHERE receipt.sim_job_id = report.sim_job_id AND receipt.sequence = report.sequence)
-    OR NOT EXISTS (SELECT 1 FROM progressive_remote_report_inventories inventory
-      WHERE inventory.sim_job_id = report.sim_job_id AND inventory.sequence = report.sequence)))`;
+  SELECT 1 FROM progressive_remote_report_obligations obligation
+  WHERE obligation.sim_job_id = job.id)`;
+
+// Each report can owe both sides. Count it once, and fetch timestamps only for
+// those sparse keys. OFFSET keeps the report lookup on its existing primary key
+// even before the planner has current statistics for the new work list.
+const pendingReportKeys = sql`SELECT sim_job_id, sequence
+  FROM progressive_remote_report_obligations GROUP BY sim_job_id, sequence`;
+const pendingReportState = sql`SELECT pending.sim_job_id,
+    count(*)::integer AS reports, min(report.received_at) AS oldest
+  FROM (${pendingReportKeys}) pending
+  CROSS JOIN LATERAL (
+    SELECT received_at FROM progressive_remote_reports report
+    WHERE report.sim_job_id = pending.sim_job_id AND report.sequence = pending.sequence
+    OFFSET 0
+  ) report
+  GROUP BY pending.sim_job_id`;
 
 function executionScope(jobIds?: string[]) {
   return jobIds
@@ -32,38 +43,19 @@ const terminalReportJob = sql`(job.status NOT IN ('pending', 'submitted', 'runni
       AND stopped.engine_job_id = job.engine_job_id
       AND stopped.engine_job_id = job.id::text))`;
 
-/** Admission needs a threshold, not the identities of the oldest missing rows.
- * Recent arrivals can prove pressure cheaply. A miss always checks the whole
- * history, including old receipts whose point inventory is still absent. */
+/** Migration 0247 must commit before these readers roll out. Old writers are
+ * covered by its triggers; an absent projection fails rather than admitting
+ * work from an incomplete sample of historical reports. */
 export function progressiveAdmissionReportPressureSql(limit: number) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid admission report threshold");
-  return sql`WITH recent AS MATERIALIZED (
-    SELECT r.sim_job_id,r.sequence FROM progressive_remote_reports r
-    ORDER BY r.received_at DESC,r.sim_job_id DESC,r.sequence DESC LIMIT ${limit * 4}
-  ) SELECT CASE WHEN EXISTS (
-    SELECT 1 FROM recent r CROSS JOIN LATERAL (
-      SELECT EXISTS(SELECT FROM progressive_remote_progress_receipts p WHERE p.sim_job_id=r.sim_job_id AND p.sequence=r.sequence) AS applied,
-        EXISTS(SELECT FROM progressive_remote_report_inventories i WHERE i.sim_job_id=r.sim_job_id AND i.sequence=r.sequence) AS indexed
-      OFFSET 0
-    ) seen WHERE NOT seen.applied OR NOT seen.indexed OFFSET ${limit-1}
-  ) THEN true ELSE EXISTS (
-    SELECT 1 FROM progressive_remote_reports r
-    LEFT JOIN progressive_remote_progress_receipts p ON p.sim_job_id=r.sim_job_id AND p.sequence=r.sequence
-    LEFT JOIN progressive_remote_report_inventories i ON i.sim_job_id=r.sim_job_id AND i.sequence=r.sequence
-    WHERE p.sequence IS NULL OR i.sequence IS NULL OFFSET ${limit-1}
-  ) END AS throttled`;
+  return sql`SELECT EXISTS (
+    SELECT 1 FROM (${pendingReportKeys}) pending OFFSET ${limit - 1}
+  ) AS throttled`;
 }
 
 export function progressiveReportPressureSql(jobIds?: string[]) {
   return sql`WITH pending AS MATERIALIZED (
-    SELECT report.sim_job_id, count(*)::integer AS reports, min(report.received_at) AS oldest
-    FROM progressive_remote_reports report
-    LEFT JOIN progressive_remote_progress_receipts receipt
-      ON receipt.sim_job_id = report.sim_job_id AND receipt.sequence = report.sequence
-    LEFT JOIN progressive_remote_report_inventories inventory
-      ON inventory.sim_job_id = report.sim_job_id AND inventory.sequence = report.sequence
-    WHERE receipt.sim_job_id IS NULL OR inventory.sim_job_id IS NULL
-    GROUP BY report.sim_job_id
+    ${pendingReportState}
   ), eligible AS (
     SELECT pending.*, ${terminalReportJob} AS terminal_job
     FROM pending JOIN sim_jobs job ON job.id = pending.sim_job_id
@@ -81,21 +73,21 @@ export function progressiveReportJobsSql(jobIds?: string[], reportBudget = 8) {
   if (!Number.isSafeInteger(reportBudget) || reportBudget < 8 || reportBudget > PROGRESSIVE_REPORT_JOB_LIMIT)
     throw new Error("Report drain budget must preserve live headroom within its selection bound");
   return sql`WITH report_state AS MATERIALIZED (
-      SELECT report.sim_job_id,
-        min(report.received_at) FILTER (
-          WHERE receipt.sim_job_id IS NULL OR inventory.sim_job_id IS NULL
-        ) AS oldest_unapplied_report,
-        bool_or(receipt.sim_job_id IS NULL OR inventory.sim_job_id IS NULL) AS has_unapplied,
-        bool_or(receipt.sim_job_id IS NOT NULL AND inventory.sim_job_id IS NOT NULL) AS has_indexed
-      FROM progressive_remote_reports report
-      LEFT JOIN progressive_remote_progress_receipts receipt
-        ON receipt.sim_job_id = report.sim_job_id AND receipt.sequence = report.sequence
-      LEFT JOIN progressive_remote_report_inventories inventory
-        ON inventory.sim_job_id = report.sim_job_id AND inventory.sequence = report.sequence
-      GROUP BY report.sim_job_id
+      SELECT pending.sim_job_id, pending.oldest AS oldest_unapplied_report, true AS has_unapplied
+      FROM (${pendingReportState}) pending
+      UNION ALL
+      -- Fully indexed reports can still owe the first job projection. Discover
+      -- those jobs through the small partial index, then probe one report key.
+      SELECT job.id, NULL::timestamptz, false
+      FROM sim_jobs job
+      WHERE ${executionScope(jobIds)} AND job.status = 'pending' AND job.engine_job_id IS NULL
+        AND NOT ${unappliedReports}
+        AND EXISTS (SELECT 1 FROM progressive_remote_reports report
+          WHERE report.sim_job_id = job.id OFFSET 0)
+        AND EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = job.id)
     ), eligible AS MATERIALIZED (
       SELECT job.id AS sim_job_id, job.campaign_id,
-        state.has_unapplied, state.has_indexed, state.oldest_unapplied_report,
+        state.has_unapplied, state.oldest_unapplied_report,
         -- An authenticated stop can arrive before its final report is applied.
         -- Keep that report in the reserved lane even while job.status lags.
         ${terminalReportJob} AS terminal_job,
@@ -108,9 +100,6 @@ export function progressiveReportJobsSql(jobIds?: string[], reportBudget = 8) {
       FROM report_state state
       JOIN sim_jobs job ON job.id = state.sim_job_id
       WHERE ${executionScope(jobIds)}
-        AND (state.has_unapplied OR (
-          job.engine_job_id IS NULL AND job.status = 'pending' AND state.has_indexed
-        ))
         AND EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = job.id)
     ), active_head AS MATERIALIZED (
       SELECT eligible.*
