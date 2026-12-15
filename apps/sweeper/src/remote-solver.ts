@@ -70,7 +70,6 @@ import type { EngineClient } from "@aerodb/engine-client";
 import { observeProgressiveRemoteJob } from "./progressive-remote-observation";
 import { ProgressiveAssignmentDeferred, receiveProgressiveAssignmentPage } from "./progressive-remote-intake";
 import { recordProgressiveWorkerArchiveCustody } from "./progressive-worker-archive-custody";
-import { recordProgressiveWorkerEvidenceReceipt } from "./progressive-worker-evidence-delivery";
 import { reopenResolvedProgressiveConflicts } from "./progressive-conflict-recovery";
 import {
   reclaimProgressiveArchives,
@@ -382,6 +381,22 @@ function remotePromiseOwnerSql(
     OR (
       ${alias}.registered_solver_id IS NULL
       AND ${alias}.request_payload ->> 'solverId' = ${settings.remoteSolverRegisteredId}
+    )
+  )`;
+}
+
+// Cache reuse can pair an unrelated legacy result with this promise. Check
+// the destination independently of the source job, including the interval
+// between mirroring the contract and creating its job, and older job-only mirrors.
+function legacyPromiseDestinationSql(tableAlias = "sync_sweep_promises") {
+  const promise = sql.raw(tableAlias);
+  return sql`(
+    ${promise}.request_payload->>'executionContract' IS DISTINCT FROM 'progressive-cfd-v1'
+    AND ${promise}.request_payload->>'progressiveExecutionId' IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM sim_jobs assigned_job
+      WHERE assigned_job.request_payload->>'syncPromiseId' = ${promise}.id::text
+        AND assigned_job.request_payload ? 'remoteProgressiveExecution'
     )
   )`;
 }
@@ -1564,10 +1579,7 @@ async function mirroredRemotePromiseIds(
         eq(syncSweepPromises.sourceBaseUrl, syncBase(settings)),
         sql`${syncSweepPromises.expiresAt} > now()`,
         sql`${syncSweepPromises.requestPayload} ->> 'remoteSolver' = 'true'`,
-        sql`${syncSweepPromises.requestPayload}->>'executionContract' IS DISTINCT FROM 'progressive-cfd-v1'`,
-        sql`NOT EXISTS (SELECT 1 FROM sim_jobs assigned_job
-          WHERE assigned_job.request_payload->>'syncPromiseId' = ${syncSweepPromises.id}::text
-            AND assigned_job.request_payload ? 'remoteProgressiveExecution')`,
+        legacyPromiseDestinationSql(),
         remotePromiseOwnerSql(settings),
       ),
     )
@@ -2082,6 +2094,9 @@ async function cancelMirroredRemotePromise(
         and(
           eq(syncSweepPromises.id, promiseId),
           inArray(syncSweepPromises.status, ["active", "expired"]),
+          disposition === "operator_release"
+            ? undefined
+            : legacyPromiseDestinationSql(),
         ),
       )
       .returning({ id: syncSweepPromises.id });
@@ -2173,6 +2188,7 @@ async function releaseSourceUnavailableRemotePromises(
       AND promise.request_payload ->> 'remoteSolver' = 'true'
       AND promise.source_base_url = ${syncBase(settings)}
       AND ${remotePromiseOwnerSql(settings, "promise")}
+      AND ${legacyPromiseDestinationSql("promise")}
       AND NOT EXISTS (
         SELECT 1
         FROM sim_jobs live_job
@@ -2440,6 +2456,7 @@ async function composeRemotePromiseJob(
         AND remote_promise.source_base_url = ${syncBase(settings)}
         AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
         AND ${remotePromiseOwnerSql(settings, "remote_promise")}
+        AND ${legacyPromiseDestinationSql("remote_promise")}
       FOR UPDATE OF remote_promise
     `)) as unknown as Array<{ id: string }>;
     if (!locked[0]) return { kind: "stopped" as const };
@@ -3592,21 +3609,28 @@ export async function claimResultDelivery(
   result: typeof results.$inferSelect,
   attempt: typeof resultAttempts.$inferSelect,
 ): Promise<DeliveryClaim | null> {
-  const assignment = (job.requestPayload as Record<string, unknown> | null)
-    ?.remoteProgressiveExecution as
-    | { promiseId?: string; scope?: { executionId?: string } }
-    | undefined;
-  if (
-    assignment &&
-    (assignment.promiseId !== promiseId ||
-      assignment.scope?.executionId !== job.id)
-  )
+  // Assigned progressive executions have their own retained-report and archive
+  // outboxes. Local acceptance must not start a second canonical publication
+  // while the hub is still waiting for the execution's sibling evidence.
+  // Even an invalid/empty assignment must fail closed instead of using legacy.
+  if (Object.hasOwn(job.requestPayload ?? {}, "remoteProgressiveExecution"))
     return null;
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DB;
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtextextended(${`remote-delivery:${promiseId}:${result.id}`}, 0))`,
     );
+    // Discovery may predate assignment intake. Serialize with the promise
+    // upsert before creating a row or resetting a prior generation.
+    const [promiseState] = await tx
+      .select({ status: syncSweepPromises.status })
+      .from(syncSweepPromises)
+      .where(
+        and(eq(syncSweepPromises.id, promiseId), legacyPromiseDestinationSql()),
+      )
+      .for("share")
+      .limit(1);
+    if (!promiseState) return null;
     if (job.wave === 1 && job.simulationPresetRevisionId) {
       const [promotion] = await tx
         .select({ id: simRansPolarPromotions.id })
@@ -3635,6 +3659,12 @@ export async function claimResultDelivery(
       )
       .for("update")
       .limit(1);
+    if (
+      delivery?.state === "pushing" &&
+      delivery.claimExpiresAt &&
+      delivery.claimExpiresAt.getTime() > Date.now()
+    )
+      return null;
     if (!delivery) {
       [delivery] = await tx
         .insert(syncRemoteResultDeliveries)
@@ -3675,18 +3705,10 @@ export async function claimResultDelivery(
     if (
       ["delivered", "superseded", "blocked"].includes(delivery.state) ||
       (delivery.state === "retry_wait" &&
-        delivery.nextAttemptAt.getTime() > now) ||
-      (delivery.state === "pushing" &&
-        delivery.claimExpiresAt &&
-        delivery.claimExpiresAt.getTime() > now)
+        delivery.nextAttemptAt.getTime() > now)
     ) {
       return null;
     }
-    const [promiseState] = await tx
-      .select({ status: syncSweepPromises.status })
-      .from(syncSweepPromises)
-      .where(eq(syncSweepPromises.id, promiseId))
-      .limit(1);
     const [fulfilledReplay] = job.simulationPresetRevisionId
       ? await tx
           .select({ id: syncSweepPromisePoints.id })
@@ -3741,11 +3763,19 @@ export async function claimResultDelivery(
           token,
           fulfilledReplay: Boolean(fulfilledReplay),
           promiseClosed: ["fulfilled", "cancelled", "expired"].includes(
-            promiseState?.status ?? "",
+            promiseState.status,
           ),
         }
       : null;
   });
+}
+
+function legacyDeliveryDestinationSql() {
+  return sql`EXISTS (
+    SELECT 1 FROM sync_sweep_promises destination
+    WHERE destination.id = ${syncRemoteResultDeliveries.promiseId}
+      AND ${legacyPromiseDestinationSql("destination")}
+  )`;
 }
 
 export async function renewResultDeliveryClaim(
@@ -3765,6 +3795,7 @@ export async function renewResultDeliveryClaim(
         eq(syncRemoteResultDeliveries.state, "pushing"),
         eq(syncRemoteResultDeliveries.claimToken, claim.token),
         gt(syncRemoteResultDeliveries.claimExpiresAt, now),
+        legacyDeliveryDestinationSql(),
       ),
     )
     .returning({ id: syncRemoteResultDeliveries.id });
@@ -3823,6 +3854,7 @@ export async function settleResultDelivery(
           eq(syncRemoteResultDeliveries.state, "pushing"),
           eq(syncRemoteResultDeliveries.claimToken, claim.token),
           gt(syncRemoteResultDeliveries.claimExpiresAt, now),
+          legacyDeliveryDestinationSql(),
         ),
       )
       .returning({ id: syncRemoteResultDeliveries.id });
@@ -3856,6 +3888,7 @@ export async function settleResultDelivery(
         eq(syncRemoteResultDeliveries.state, "pushing"),
         eq(syncRemoteResultDeliveries.claimToken, claim.token),
         gt(syncRemoteResultDeliveries.claimExpiresAt, now),
+        input.kind === "blocked" ? legacyDeliveryDestinationSql() : undefined,
       ),
     )
     .returning({ id: syncRemoteResultDeliveries.id });
@@ -3918,6 +3951,7 @@ async function settleCancelledRemoteJobDeliveries(
       FROM sim_jobs
       WHERE status IN ('done', 'failed', 'cancelled')
         AND request_payload->>'remoteSolver' = 'true'
+        AND NOT (request_payload ? 'remoteProgressiveExecution')
     )
     SELECT
       job.id AS job_id,
@@ -3933,6 +3967,7 @@ async function settleCancelledRemoteJobDeliveries(
      AND promise.source_base_url = ${syncBase(settings)}
      AND promise.request_payload ->> 'remoteSolver' = 'true'
      AND ${remotePromiseOwnerSql(settings, "promise")}
+     AND ${legacyPromiseDestinationSql("promise")}
     WHERE NOT EXISTS (
         SELECT 1
         FROM sync_remote_result_deliveries terminal_delivery
@@ -3994,9 +4029,11 @@ async function settlePromotedRemoteParentDeliveries(
      AND remote_promise.source_base_url = ${syncBase(settings)}
      AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
      AND ${remotePromiseOwnerSql(settings, "remote_promise")}
+     AND ${legacyPromiseDestinationSql("remote_promise")}
     WHERE parent.wave = 1
       AND parent.status IN ('done', 'failed', 'cancelled')
       AND COALESCE(parent.request_payload, '{}'::jsonb) ->> 'remoteSolver' = 'true'
+      AND NOT (parent.request_payload ? 'remoteProgressiveExecution')
       AND EXISTS (
         SELECT 1
         FROM sim_rans_polar_promotion_points promotion_point
@@ -4078,6 +4115,7 @@ async function settleSuccessfulRemoteResultDelivery(
       JOIN sync_sweep_promise_points promise_point
         ON promise_point.promise_id = promise.id
       WHERE promise.id = ${promiseId}
+        AND ${legacyPromiseDestinationSql("promise")}
         AND promise_point.airfoil_id = ${job.airfoilId}
         AND promise_point.simulation_preset_revision_id = ${revisionId}
         AND promise_point.aoa_deg = ${result.aoaDeg}
@@ -4338,6 +4376,7 @@ async function completeMirroredPromiseIfReady(
       AND remote_promise.source_base_url = ${syncBase(settings)}
       AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
       AND ${remotePromiseOwnerSql(settings, "remote_promise")}
+      AND ${legacyPromiseDestinationSql("remote_promise")}
     GROUP BY remote_promise.id, remote_promise.status, remote_promise.aoa_count
   `)) as unknown as Array<{
     id: string;
@@ -4378,14 +4417,21 @@ async function completeMirroredPromiseIfReady(
       ) {
         await db.transaction(async (rawTx) => {
           const tx = rawTx as unknown as DB;
-          await tx
+          const [cancelled] = await tx
             .update(syncSweepPromises)
             .set({
               status: "cancelled",
               cancelledAt: new Date(),
               updatedAt: new Date(),
             })
-            .where(eq(syncSweepPromises.id, promiseId));
+            .where(
+              and(
+                eq(syncSweepPromises.id, promiseId),
+                legacyPromiseDestinationSql(),
+              ),
+            )
+            .returning({ id: syncSweepPromises.id });
+          if (!cancelled) return;
           await tx
             .update(syncSweepPromisePoints)
             .set({ status: "cancelled", updatedAt: new Date() })
@@ -4402,7 +4448,7 @@ async function completeMirroredPromiseIfReady(
     throw new Error(`remote promise completion failed (${response.status})`);
   }
   const fulfilledAt = new Date();
-  await db
+  const [fulfilled] = await db
     .update(syncSweepPromises)
     .set({
       status: "fulfilled",
@@ -4412,10 +4458,12 @@ async function completeMirroredPromiseIfReady(
     .where(
       and(
         eq(syncSweepPromises.id, promiseId),
+        legacyPromiseDestinationSql(),
         inArray(syncSweepPromises.status, ["active", "expired", "fulfilled"]),
       ),
-    );
-  return true;
+    )
+    .returning({ id: syncSweepPromises.id });
+  return Boolean(fulfilled);
 }
 
 const MAX_READY_PROMISE_COMPLETIONS_PER_TICK = 16;
@@ -4432,6 +4480,7 @@ async function readyMirroredPromiseIds(
       AND remote_promise.source_base_url = ${syncBase(settings)}
       AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
       AND ${remotePromiseOwnerSql(settings, "remote_promise")}
+      AND ${legacyPromiseDestinationSql("remote_promise")}
       AND remote_promise.aoa_count > 0
       AND (
         SELECT count(*)::int
@@ -5258,12 +5307,9 @@ async function pushOneRemoteResult(
   job: typeof simJobs.$inferSelect,
   result: typeof results.$inferSelect,
 ): Promise<boolean> {
+  if (Object.hasOwn(job.requestPayload ?? {}, "remoteProgressiveExecution"))
+    return false;
   const attempt = await currentAttemptForResult(db, job, result);
-  const progressiveEvidence = (
-    job.requestPayload as Record<string, unknown> | null
-  )?.remoteProgressiveExecution
-    ? await progressiveWorkerEvidenceReference(db, job.id, attempt.id)
-    : undefined;
   const [runtime] = attempt.solverRuntimeBuildId
     ? await db
         .select({
@@ -5465,7 +5511,6 @@ async function pushOneRemoteResult(
       // broker request. The deterministic UUID preserves both properties.
       idempotencyKey: brokeredEvidenceIdempotencyKey(promiseId, attempt.id),
       promiseId,
-      progressiveEvidence,
       remoteResultId: result.id,
       remoteResultAttemptId: attempt.id,
       aoaDeg: attempt.aoaDeg,
@@ -5728,7 +5773,6 @@ async function pushOneRemoteResult(
       remoteResultId: result.id,
       remoteResultAttemptId: attempt.id,
       evidencePayload: attempt.evidencePayload,
-      progressiveEvidence,
       forceHistory: attemptForceHistory(attempt),
       // A fulfilled replay is a storage-container upgrade, not a second
       // publication pass. Keep the accepted media/extents immutable on the
@@ -5750,6 +5794,9 @@ async function pushOneRemoteResult(
       results: [point],
     };
     await preflightMultipartUploads(uploads);
+    // Archive upload can outlast the candidate snapshot. Recheck both the
+    // live claim and its destination before publishing the point.
+    await renewResultDeliveryClaim(db, claim);
     const boundary = `xfoilfoam-${randomBytes(18).toString("hex")}`;
     const manifestJson = JSON.stringify(manifest);
     const contentLength = multipartPolarContentLength(
@@ -5793,8 +5840,6 @@ async function pushOneRemoteResult(
       fulfilledAoas?: unknown[];
       unfulfilledAoas?: unknown[];
       bindingReceipts?: unknown[];
-      progressiveArchiveReceipts?: unknown[];
-      progressiveEvidenceReceipts?: unknown[];
       error?: unknown;
     } | null;
     try {
@@ -5871,57 +5916,6 @@ async function pushOneRemoteResult(
         conflictIds,
       });
       throw new Error(error);
-    }
-    if (progressiveEvidence) {
-      if (responsePayload?.progressiveEvidenceReceipts?.length !== 1)
-        throw new Error(
-          "Progressive result delivery omitted its retained source receipt",
-        );
-      await recordProgressiveWorkerEvidenceReceipt(
-        db,
-        responsePayload.progressiveEvidenceReceipts[0],
-        {
-          executionId: job.id,
-          pointContentSignature: progressiveEvidence.pointContentSignature,
-          resultId: result.id,
-          resultAttemptId: attempt.id,
-        },
-      );
-      if (responsePayload?.progressiveArchiveReceipts?.length !== 1)
-        throw new Error(
-          "Progressive archive delivery omitted its exact custody receipt",
-        );
-      await recordProgressiveWorkerArchiveCustody(
-        db,
-        responsePayload.progressiveArchiveReceipts[0],
-        {
-          source: {
-            solverId: settings.remoteSolverRegisteredId!,
-            promiseId,
-            engineJobId: job.id,
-            aoaDeg: attempt.aoaDeg,
-            engineCaseSlug: attempt.engineCaseSlug,
-            remoteResultId: result.id,
-            remoteResultAttemptId: attempt.id,
-            progressiveEvidence,
-          },
-          brokeredUploadId: remoteEvidenceUploadId,
-          remote: {
-            bucket: String(remotePointer.bucket),
-            objectKey: String(remotePointer.objectKey),
-            generation: String(remotePointer.generation),
-            crc32c: String(remotePointer.crc32c),
-            storedSha256: brokerRequest.storedSha256,
-            storedByteSize: brokerRequest.storedByteSize,
-            tarSha256: brokerRequest.tarSha256,
-            tarByteSize: brokerRequest.tarByteSize,
-            manifestSha256: brokerRequest.manifestSha256,
-            manifestByteSize: brokerRequest.manifestByteSize,
-            zstdLevel: brokerRequest.zstdLevel,
-            bundledFileCount: brokerRequest.bundledFileCount,
-          },
-        },
-      );
     }
     const exactFulfilled = responsePayload?.fulfilledAoas?.some(
       (aoa) => typeof aoa === "number" && aoa === result.aoaDeg,
@@ -6533,26 +6527,46 @@ export async function processBrokeredRemoteEvidenceReclaims(
   return completed.reduce((sum, value) => sum + value, 0);
 }
 
-export async function settleForeignProgressiveDeliveries(
+/** Retire only duplicate legacy transport; progressive custody still gates cleanup. */
+export async function settleLegacyProgressiveDeliveries(
   db: DB,
   settings: Settings,
 ): Promise<number> {
+  if (!settings.remoteSolverRegisteredId) return 0;
   const settled = await db.execute(sql`
     WITH candidates AS (
       SELECT delivery.id FROM sync_remote_result_deliveries delivery
-      JOIN sim_jobs job ON job.id=delivery.sim_job_id
       JOIN sync_sweep_promises remote_promise ON remote_promise.id=delivery.promise_id
-      WHERE remote_promise.source_base_url=${syncBase(settings)}
+      WHERE delivery.result_id IS NOT NULL
+        AND remote_promise.source_base_url=${syncBase(settings)}
+        AND remote_promise.request_payload->>'remoteSolver'='true'
         AND ${remotePromiseOwnerSql(settings, "remote_promise")}
-        AND delivery.state IN ('pending','retry_wait') AND delivery.claim_token IS NULL
-        AND jsonb_typeof(job.request_payload->'remoteProgressiveExecution')='object'
-        AND job.request_payload#>>'{remoteProgressiveExecution,scope,executionId}'=job.id::text
-        AND job.request_payload#>>'{remoteProgressiveExecution,promiseId}'=job.request_payload->>'syncPromiseId'
-        AND job.request_payload#>>'{remoteProgressiveExecution,solverId}'=${settings.remoteSolverRegisteredId}::text
-        AND delivery.promise_id::text<>job.request_payload->>'syncPromiseId'
+        AND ((delivery.state IN ('pending','retry_wait') AND delivery.claim_token IS NULL)
+          OR (delivery.state='pushing' AND delivery.claim_expires_at<=clock_timestamp()))
+        AND delivery.remote_conflict_ids='[]'::jsonb
+        AND (
+          -- The destination owns the outbox even when the cached source
+          -- predates this promise and has no remote assignment of its own.
+          remote_promise.request_payload->>'executionContract'='progressive-cfd-v1'
+          OR EXISTS (
+            SELECT 1 FROM sim_jobs job
+            JOIN sync_sweep_promises assigned_promise
+              ON assigned_promise.id::text=job.request_payload->>'syncPromiseId'
+            WHERE (job.id=delivery.sim_job_id OR job.request_payload->>'syncPromiseId'=delivery.promise_id::text)
+              AND assigned_promise.source_base_url=${syncBase(settings)}
+              AND ${remotePromiseOwnerSql(settings, "assigned_promise")}
+              AND job.request_payload->>'remoteSolver'='true'
+              AND job.request_payload->>'upstreamBaseUrl'=${syncBase(settings)}
+              AND jsonb_typeof(job.request_payload->'remoteProgressiveExecution')='object'
+              AND job.request_payload#>>'{remoteProgressiveExecution,scope,executionId}'=job.id::text
+              AND job.request_payload#>>'{remoteProgressiveExecution,promiseId}'=job.request_payload->>'syncPromiseId'
+              AND job.request_payload#>>'{remoteProgressiveExecution,solverId}'=${settings.remoteSolverRegisteredId}::text
+          )
+        )
       ORDER BY delivery."updatedAt",delivery.id LIMIT 50 FOR UPDATE OF delivery SKIP LOCKED
     ) UPDATE sync_remote_result_deliveries delivery SET state='superseded',
-      last_error='progressive evidence belongs to another immutable promise; original evidence retained',
+      claim_token=NULL,claimed_at=NULL,claim_expires_at=NULL,
+      last_error='legacy delivery excluded for a progressive source or destination; original evidence retained',
       "updatedAt"=clock_timestamp()
     FROM candidates WHERE delivery.id=candidates.id RETURNING delivery.id
   `);
@@ -6564,7 +6578,6 @@ async function processReusablePromiseEvidence(
   engine: EngineClient,
   settings: Settings,
 ): Promise<boolean> {
-  await settleForeignProgressiveDeliveries(db, settings);
   const candidates = (await db.execute(sql`
     SELECT DISTINCT
       remote_promise.id AS promise_id,
@@ -6591,11 +6604,8 @@ async function processReusablePromiseEvidence(
       AND remote_promise.source_base_url = ${syncBase(settings)}
       AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
       AND ${remotePromiseOwnerSql(settings, "remote_promise")}
-      AND (
-        NOT (solved_job.request_payload ? 'remoteProgressiveExecution')
-        OR (solved_job.request_payload#>>'{remoteProgressiveExecution,promiseId}'=remote_promise.id::text
-          AND solved_job.request_payload#>>'{remoteProgressiveExecution,scope,executionId}'=solved_job.id::text)
-      )
+      AND ${legacyPromiseDestinationSql("remote_promise")}
+      AND NOT (solved_job.request_payload ? 'remoteProgressiveExecution')
       AND NOT (
         solved_job.wave = 1
         AND EXISTS (
@@ -6740,6 +6750,7 @@ async function processFulfilledEvidenceUpgrades(
       ON solved_job.id = delivery.sim_job_id
      AND solved_job.status IN ('submitted', 'running', 'ingesting', 'done')
      AND solved_job.request_payload ->> 'remoteSolver' = 'true'
+     AND NOT (solved_job.request_payload ? 'remoteProgressiveExecution')
      AND (solved_job.request_payload ->> 'syncPromiseId')::uuid = delivery.promise_id
     JOIN results solved_result
       ON solved_result.id = delivery.result_id
@@ -6755,6 +6766,7 @@ async function processFulfilledEvidenceUpgrades(
     WHERE remote_promise.source_base_url = ${syncBase(settings)}
       AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
       AND ${remotePromiseOwnerSql(settings, "remote_promise")}
+      AND ${legacyPromiseDestinationSql("remote_promise")}
       AND promise_point.airfoil_id = solved_result.airfoil_id
       AND promise_point.simulation_preset_revision_id = solved_result.simulation_preset_revision_id
       AND promise_point.aoa_deg = solved_result.aoa_deg
@@ -6857,6 +6869,7 @@ export async function readyLegacyRemoteResultJobs(db: DB, settings: Settings) {
             AND remote_promise.source_base_url = ${syncBase(settings)}
             AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
             AND ${remotePromiseOwnerSql(settings, "remote_promise")}
+            AND ${legacyPromiseDestinationSql("remote_promise")}
             AND remote_promise.status IN ('active', 'expired', 'fulfilled')
         )`,
         sql`NOT (
@@ -7300,6 +7313,7 @@ async function reopenResolvedConflictDeliveries(
     .where(
       and(
         eq(syncRemoteResultDeliveries.state, "blocked"),
+        legacyDeliveryDestinationSql(),
         sql`jsonb_array_length(${syncRemoteResultDeliveries.remoteConflictIds}) > 0`,
         sql`${syncRemoteResultDeliveries.nextAttemptAt} <= now()`,
       ),
@@ -7372,6 +7386,7 @@ async function reopenResolvedConflictDeliveries(
         and(
           inArray(syncRemoteResultDeliveries.id, unresolvedIds),
           eq(syncRemoteResultDeliveries.state, "blocked"),
+          legacyDeliveryDestinationSql(),
         ),
       );
   }
@@ -7390,13 +7405,14 @@ async function reopenResolvedConflictDeliveries(
         and(
           inArray(syncRemoteResultDeliveries.id, reopenIds),
           eq(syncRemoteResultDeliveries.state, "blocked"),
+          legacyDeliveryDestinationSql(),
         ),
       );
   }
   for (const delivery of archived) {
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as DB;
-      await tx
+      const [retired] = await tx
         .update(syncRemoteResultDeliveries)
         .set({
           state: "superseded",
@@ -7412,9 +7428,11 @@ async function reopenResolvedConflictDeliveries(
           and(
             eq(syncRemoteResultDeliveries.id, delivery.id),
             eq(syncRemoteResultDeliveries.state, "blocked"),
+            legacyDeliveryDestinationSql(),
           ),
-        );
-      if (delivery.aoaDeg != null) {
+        )
+        .returning({ id: syncRemoteResultDeliveries.id });
+      if (retired && delivery.aoaDeg != null) {
         await tx
           .update(syncSweepPromisePoints)
           .set({ status: "cancelled", updatedAt: new Date() })
@@ -7546,6 +7564,13 @@ export async function transferRemoteSolverTick(
     // pass keeps its exact claim and completes normally, while no later pass
     // may claim another delivery, cancellation, or reclaim row.
     if (settings?.remoteSolverTransferPaused) return false;
+    // Retire abandoned legacy duplicates before source-unavailable handling or
+    // terminal reconciliation sees them. Dedicated progressive receipts still
+    // own completion and reclaim; superseding transport grants neither.
+    const retiredProgressiveDeliveries =
+      settings?.upstreamBaseUrl && settings.remoteSolverAuthToken
+        ? await settleLegacyProgressiveDeliveries(db, settings)
+        : 0;
     // Cancellation is an authority-release outbox, not solver work. Drain it
     // even while solving is disabled; a local pause must never strand an
     // upstream lease.
@@ -7591,6 +7616,7 @@ export async function transferRemoteSolverTick(
       },
     ]);
     const processedDurableDelivery =
+      Boolean(retiredProgressiveDeliveries) ||
       Boolean(releasedUnavailablePromises) ||
       Boolean(repairedCancelledJobs) ||
       transfer.processed;

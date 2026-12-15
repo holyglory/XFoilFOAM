@@ -9,6 +9,7 @@ import {
   EngineError,
   OPENCFD_2606_NUMERICS2_ENGINE,
   type EngineClient,
+  type JobResult,
   type JobStatus,
   type PolarRequest,
 } from "@aerodb/engine-client";
@@ -17,6 +18,7 @@ import {
   URANS_CONTINUATION_REQUIRED_MARKER,
 } from "@aerodb/core";
 import type { SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
+import type { ProgressiveEvidenceCustodyReceipt, ProgressiveRemoteReport } from "@aerodb/db";
 import { and, eq, inArray, or, sql as dsql } from "drizzle-orm";
 import {
   afterAll,
@@ -47,7 +49,9 @@ const {
   admitRemoteSolverTick,
   brokeredEvidenceIdempotencyKey,
   claimResultDelivery,
-  settleForeignProgressiveDeliveries,
+  deliverNextProgressiveWorkerArchive,
+  readyLegacyRemoteResultJobs,
+  settleLegacyProgressiveDeliveries,
   createProgressAwareAbort,
   persistClaimedRemotePromise,
   processBrokeredRemoteEvidenceReclaims,
@@ -62,6 +66,8 @@ const {
   transferRemoteSolverTick,
 } = await import("../src/remote-solver");
 const { registerEvidenceArtifacts } = await import("../src/ingest");
+const { deliverNextProgressiveWorkerEvidence } =
+  await import("../src/progressive-worker-evidence-delivery");
 const { backfillLegacyBrokeredEvidence } =
   await import("../src/legacy-brokered-evidence-backfill");
 const { resetEngineBackoffForTests } = await import("../src/engine-backoff");
@@ -88,11 +94,15 @@ const {
   mediums,
   meshProfiles,
   outputProfiles,
+  progressiveRemotePointProjection,
+  progressiveReportedPointSources,
   polarFitSets,
   precalcContinuationsForObligations,
   recordPrecalcObligationSubmission,
   recordRansPolarPromotion,
   referenceGeometryProfiles,
+  sealProgressiveRemoteExecution,
+  signProgressiveEvidenceCustodyReceipt,
   registeredRemoteSolvers,
   remoteAssetReferences,
   resultAttempts,
@@ -126,6 +136,7 @@ const {
   syncRemoteHubBindingReceipts,
   syncSweepPromisePoints,
   syncSweepPromises,
+  validateProgressiveRemoteReport,
   sweepDefinitions,
 } = dbSchema;
 
@@ -5052,6 +5063,81 @@ describe("remote solver push validation regressions", () => {
     ]);
   });
 
+  it.each([
+    "missing-angle",
+    "missing-receipt",
+    "altered-signature",
+    "wrong-attempt",
+    "explicit-rejection",
+  ] as const)(
+    "rejects foreign progressive promise reuse while guarding a %s legacy acknowledgement",
+    async (defect) => {
+      const aoa = 813.003;
+      const job = await seedDoneRemoteJob(`ack-${defect}`, [aoa]);
+      const promiseId = (job.requestPayload as { syncPromiseId: string })
+        .syncPromiseId;
+      await seedMirroredPromise(`ack-${defect}`, [aoa], promiseId);
+      const { fetchMock } = stubFetch();
+      const original = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input, init) => {
+        const response = await original(input, init);
+        if (!String(input).endsWith("/polars")) return response;
+        const payload = (await response.json()) as {
+          fulfilledAoas: number[];
+          unfulfilledAoas: number[];
+          bindingReceipts: Array<ReturnType<typeof fixtureBindingReceipt>>;
+        };
+        if (defect === "missing-angle") payload.fulfilledAoas = [];
+        else if (defect === "explicit-rejection") {
+          payload.fulfilledAoas = [];
+          payload.unfulfilledAoas = [aoa];
+          payload.bindingReceipts = [];
+        } else if (defect === "missing-receipt") payload.bindingReceipts = [];
+        else if (defect === "altered-signature")
+          payload.bindingReceipts[0]!.receiptHmac = "0".repeat(64);
+        else {
+          const signed = payload.bindingReceipts[0]!;
+          signed.receipt.remoteResultAttemptId = randomUUID();
+          signed.receiptHmac = createHmac("sha256", `${PREFIX}-solver-token`)
+            .update("xfoilfoam-hub-canonical-evidence-binding-v1\n")
+            .update(canonicalJson(signed.receipt))
+            .digest("hex");
+        }
+        return Response.json(payload);
+      });
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(requests(fetchMock, "/polars")).toHaveLength(1);
+      const rejected = defect === "explicit-rejection";
+      expect(
+        (await deliveriesForJob(job.id)).filter((delivery) => delivery.resultId),
+      ).toMatchObject([
+        {
+          state: rejected ? "superseded" : "retry_wait",
+          claimToken: null,
+          deliveredAt: null,
+        },
+      ]);
+      expect((await readPromise(promiseId)).points).toMatchObject([
+        { status: rejected ? "cancelled" : "active", resultId: null },
+      ]);
+      expect((await readPromise(promiseId)).promise.status).toBe(
+        rejected ? "cancelled" : "active",
+      );
+      expect(
+        await db
+          .select()
+          .from(syncRemoteHubBindingReceipts)
+          .where(eq(syncRemoteHubBindingReceipts.simJobId, job.id)),
+      ).toHaveLength(0);
+      expect(requests(fetchMock, `/sweeps/${promiseId}/cancel`)).toHaveLength(
+        rejected ? 1 : 0,
+      );
+      expect(requests(fetchMock, `/sweeps/${promiseId}/complete`)).toHaveLength(
+        0,
+      );
+    },
+  );
+
   it("persists a failed point delivery and retries only undelivered results", async () => {
     const job = await seedDoneRemoteJob(
       "chunk-retry",
@@ -6493,7 +6579,624 @@ describe("remote solver push validation regressions", () => {
     );
   });
 
-  it("rejects foreign progressive promise reuse and settles only unclaimed erroneous deliveries", async () => {
+  // These names retain the existing registered ownership check's selector.
+  it("rejects foreign progressive promise reuse while delivering a deferred point and its later rejected sibling", async () => {
+    const aoas = [-4, 0];
+    const job = await seedDoneRemoteJob("progressive-deferred", aoas);
+    const promiseId = (job.requestPayload as { syncPromiseId: string })
+      .syncPromiseId;
+    await seedMirroredPromise("progressive-deferred", aoas, promiseId);
+    const [settings] = await db
+      .select()
+      .from(syncApiSettings)
+      .where(eq(syncApiSettings.id, 1));
+    const units = aoas.map((alpha) => ({
+      alpha,
+      token: randomUUID(),
+      unitId: randomUUID(),
+      activeBudgetSeconds: 720,
+    }));
+    const envelope = sealProgressiveRemoteExecution({
+      solverId: settings.remoteSolverRegisteredId!,
+      promiseId,
+      scope: {
+        executionContract: "progressive-cfd-v1",
+        executionId: job.id,
+        epochId: randomUUID(),
+        generationId: randomUUID(),
+        targetId: "a".repeat(64),
+        recipeId: "b".repeat(64),
+        stage: 3,
+        tokens: units.map((unit) => unit.token),
+        units,
+      },
+      request: {
+        execution_id: job.id,
+        expected_engine: OPENCFD_2606_NUMERICS2_ENGINE,
+        expected_execution_pool: "progressive-delivery-fixture",
+        expected_mesh_recovery_version: 3,
+        expected_solver_budget_version: 2,
+        airfoil: { name: airfoilSlug },
+        chord_lengths: [CHORD],
+        speeds: [SPEED],
+        aoa: { angles: aoas },
+        solver: { warm_start: true, flow_solver_family: "simpleFoam" },
+        resources: {
+          case_concurrency: 1,
+          cpu_budget: 1,
+          case_solver_budget_seconds: 720,
+        },
+      },
+    });
+    await db
+      .update(simJobs)
+      .set({
+        engineJobId: job.id,
+        status: "running",
+        engineState: "running",
+        ingestedAt: null,
+        requestPayload: {
+          ...(job.requestPayload as Record<string, unknown>),
+          remoteProgressiveExecution: envelope,
+          engineRequest: envelope.request,
+        },
+      })
+      .where(eq(simJobs.id, job.id));
+    await db.execute(dsql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,authorization)
+          VALUES (${job.id}::uuid,${randomUUID()}::uuid,${envelope.contentSignature},
+            ${JSON.stringify({ kind: "authorized", executionId: job.id, contentSignature: envelope.contentSignature })}::jsonb)`);
+    try {
+      const rows = await db
+        .select()
+        .from(results)
+        .where(eq(results.simJobId, job.id))
+        .orderBy(results.aoaDeg);
+      const attempts = await db
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.simJobId, job.id))
+        .orderBy(resultAttempts.aoaDeg);
+      await db
+        .update(results)
+        .set({ engineJobId: job.id })
+        .where(eq(results.simJobId, job.id));
+      await db
+        .update(resultAttempts)
+        .set({ engineJobId: job.id })
+        .where(eq(resultAttempts.simJobId, job.id));
+      await db
+        .update(solverEvidenceArtifacts)
+        .set({ engineJobId: job.id })
+        .where(eq(solverEvidenceArtifacts.simJobId, job.id));
+      await db
+        .update(resultClassifications)
+        .set({ state: "rejected", reasons: ["non-converged sibling"] })
+        .where(eq(resultClassifications.resultAttemptId, attempts[1].id));
+      await db
+        .update(resultAttempts)
+        .set({ status: "failed", converged: false, validForPolar: false })
+        .where(eq(resultAttempts.id, attempts[1].id));
+      const runtime = {
+        ...OPENCFD_2606_NUMERICS2_ENGINE,
+        build_id: "progressive-delivery-fixture",
+        application_source_sha256: "c".repeat(64),
+      };
+      const points = await Promise.all(
+        rows.map(async (row, index) => {
+          const artifacts = await db
+            .select()
+            .from(solverEvidenceArtifacts)
+            .where(
+              eq(solverEvidenceArtifacts.resultAttemptId, attempts[index].id),
+            );
+          return {
+            aoa_deg: row.aoaDeg,
+            case_slug: row.engineCaseSlug!,
+            engine: runtime,
+            cl: row.cl,
+            cd: row.cd,
+            cm: row.cm,
+            converged: index === 0,
+            unsteady: false,
+            first_order_fallback: false,
+            images: {},
+            solver_active_seconds: 1,
+            error: index === 0 ? null : "non-converged sibling",
+            evidence_artifacts: artifacts.map((artifact) => ({
+              kind: artifact.kind,
+              path: artifact.storageKey,
+              mime_type: artifact.mimeType,
+              sha256: artifact.sha256,
+              byte_size: artifact.byteSize,
+              metadata: artifact.metadata ?? {},
+            })),
+          };
+        }),
+      );
+      const stage = async (index: number) => {
+        const result: JobResult = {
+          job_id: job.id,
+          state: "running",
+          engine: runtime,
+          polars: [
+            {
+              chord: CHORD,
+              speed: SPEED,
+              reynolds,
+              points: [points[0]],
+              attempts: index ? [points[1]] : [],
+            },
+          ],
+        };
+        const report: ProgressiveRemoteReport = {
+          version: 1,
+          solverId: envelope.solverId,
+          promiseId,
+          executionId: job.id,
+          assignmentSignature: envelope.contentSignature,
+          sequence: index + 1,
+          status: {
+            job_id: job.id,
+            state: "running",
+            total_cases: 2,
+            completed_cases: index + 1,
+          },
+          result,
+          stopProof: null,
+        };
+        const validated = validateProgressiveRemoteReport(report, envelope);
+        const source = progressiveReportedPointSources(result).find(
+          (item) => item.point.aoa_deg === aoas[index],
+        )!;
+        const projection = progressiveRemotePointProjection({
+          ...source,
+          envelope,
+          report,
+        });
+        await db
+          .update(resultAttempts)
+          .set({ evidencePayload: projection.evidencePayload })
+          .where(eq(resultAttempts.id, attempts[index].id));
+        await db.execute(dsql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+            VALUES (${job.id}::uuid,${report.sequence},${validated.contentSignature},${JSON.stringify(validated.report)}::jsonb,clock_timestamp())`);
+        await db.execute(dsql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+            VALUES (${job.id}::uuid,${report.sequence},${validated.contentSignature})`);
+        await db.execute(dsql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+            VALUES (${job.id}::uuid,${report.sequence},${attempts[index].id}::uuid,${source.contentSignature})`);
+      };
+      const retained = new Map<
+        string,
+        { resultId: string; resultAttemptId: string }
+      >();
+      const deliveredArchives: ProgressiveEvidenceCustodyReceipt[] = [];
+      let archiveReply: "missing" | "altered" | "valid" = "missing";
+      const fetchMock = vi.fn(
+        async (input: string | URL, init?: RequestInit): Promise<Response> => {
+          const broker = await brokerFixtureResponse(input, init);
+          if (broker) return broker;
+          if (String(input).endsWith("/polars")) {
+            const body = (await parsedRequestBody(init)) as any;
+            const point = body.results[0];
+            if (!point.progressiveArchiveOnly) {
+              const canonical = {
+                resultId: randomUUID(),
+                resultAttemptId: randomUUID(),
+              };
+              retained.set(point.remoteResultAttemptId, canonical);
+              return Response.json({
+                conflictIds: [],
+                fulfilledAoas: [],
+                unfulfilledAoas: [point.aoaDeg],
+                bindingReceipts: [],
+                progressiveEvidenceReceipts: [
+                  {
+                    version: 1,
+                    kind: "retained-progressive-attempt",
+                    executionId: job.id,
+                    sequence: point.progressiveEvidence.sequence,
+                    pointContentSignature:
+                      point.progressiveEvidence.pointContentSignature,
+                    remoteResultId: point.remoteResultId,
+                    remoteResultAttemptId: point.remoteResultAttemptId,
+                    ...canonical,
+                    storageOnly: false,
+                    receivedAt: new Date().toISOString(),
+                  },
+                ],
+              });
+            }
+            const binding = fixtureBindingReceipt(body).receipt;
+            const receipt: ProgressiveEvidenceCustodyReceipt = {
+              schemaVersion: 1,
+              kind: "hub-progressive-evidence-custody",
+              source: {
+                solverId: envelope.solverId,
+                promiseId,
+                engineJobId: job.id,
+                aoaDeg: point.aoaDeg,
+                engineCaseSlug: point.engineCaseSlug,
+                remoteResultId: point.remoteResultId,
+                remoteResultAttemptId: point.remoteResultAttemptId,
+                progressiveEvidence: point.progressiveEvidence,
+              },
+              brokeredUploadId: binding.brokeredUploadId as string,
+              remote:
+                binding.remote as ProgressiveEvidenceCustodyReceipt["remote"],
+              canonical: {
+                ...retained.get(point.remoteResultAttemptId)!,
+                artifactId: randomUUID(),
+                archiveId: randomUUID(),
+              },
+              boundAt: new Date().toISOString(),
+            };
+            // Replays must use the same immutable hub archive/canonical identity.
+            const previous = deliveredArchives.find(
+              (item) =>
+                item.source.remoteResultAttemptId === point.remoteResultAttemptId,
+            );
+            const original = previous ?? receipt;
+            if (!previous) deliveredArchives.push(original);
+            const signed = signProgressiveEvidenceCustodyReceipt(
+              original,
+              settings.remoteSolverAuthToken!,
+            );
+            if (archiveReply === "altered") signed.receiptHmac = "0".repeat(64);
+            return Response.json({
+              conflictIds: [],
+              fulfilledAoas: [],
+              unfulfilledAoas: [point.aoaDeg],
+              bindingReceipts: [],
+              progressiveArchiveReceipts:
+                archiveReply === "missing" ? [] : [signed],
+            });
+          }
+          if (String(input).endsWith("/custody"))
+            return Response.json(
+              { error: "custody unavailable" },
+              { status: 409 },
+            );
+          if (String(input).endsWith("/conflicts/status"))
+            return Response.json({ conflicts: [] });
+          throw new Error(
+            `Unexpected progressive delivery request: ${String(input)}`,
+          );
+        },
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      await stage(0);
+      await db.insert(syncRemoteResultDeliveries).values({
+        promiseId,
+        simJobId: job.id,
+        resultId: rows[0].id,
+        resultAttemptId: attempts[0].id,
+        aoaDeg: aoas[0],
+        generationKey: attempts[0].id,
+        state: "retry_wait",
+      });
+      expect(await deliverNextProgressiveWorkerEvidence(db)).toBe(true);
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(requests(fetchMock, "/polars")).toHaveLength(1);
+      expect(await deliveriesForJob(job.id)).toMatchObject([
+        { state: "superseded", deliveredAt: null },
+      ]);
+      expect(
+        (await readPromise(promiseId)).points.map((point) => point.status),
+      ).toEqual(["active", "active"]);
+      for (const reply of ["missing", "altered", "valid"] as const) {
+        archiveReply = reply;
+        await db.execute(dsql`UPDATE progressive_worker_archive_deliveries SET retry_after=clock_timestamp()-interval '1 second'
+            WHERE sim_job_id=${job.id}::uuid`);
+        expect(
+          await deliverNextProgressiveWorkerArchive(db, {} as EngineClient),
+        ).toBe(reply === "valid");
+        expect(
+          await db.execute(
+            dsql`SELECT 1 FROM progressive_worker_archive_receipts WHERE sim_job_id=${job.id}::uuid`,
+          ),
+        ).toHaveLength(reply === "valid" ? 1 : 0);
+        expect((await readPromise(promiseId)).promise.status).toBe("active");
+      }
+      expect(
+        await deliverNextProgressiveWorkerArchive(db, {} as EngineClient),
+      ).toBe(false);
+      await stage(1);
+      expect(await deliverNextProgressiveWorkerEvidence(db)).toBe(true);
+      expect(
+        await deliverNextProgressiveWorkerArchive(db, {} as EngineClient),
+      ).toBe(true);
+      expect(await deliverNextProgressiveWorkerEvidence(db)).toBe(false);
+      expect(
+        await deliverNextProgressiveWorkerArchive(db, {} as EngineClient),
+      ).toBe(false);
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(requests(fetchMock, "/polars")).toHaveLength(6); // two reports, three first-archive tries, then its sibling
+      expect(requests(fetchMock, `/sweeps/${promiseId}/cancel`)).toHaveLength(0);
+      expect(
+        await db.execute(
+          dsql`SELECT 1 FROM progressive_worker_hub_receipts WHERE sim_job_id=${job.id}::uuid`,
+        ),
+      ).toHaveLength(2);
+      expect(
+        await db.execute(
+          dsql`SELECT 1 FROM progressive_worker_archive_receipts WHERE sim_job_id=${job.id}::uuid`,
+        ),
+      ).toHaveLength(2);
+      expect(
+        await db.execute(
+          dsql`SELECT 1 FROM progressive_worker_archive_deliveries WHERE sim_job_id=${job.id}::uuid`,
+        ),
+      ).toHaveLength(0);
+      expect(
+        await db.execute(
+          dsql`SELECT 1 FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=${job.id}::uuid`,
+        ),
+      ).toHaveLength(0);
+      expect(
+        await db.execute(
+          dsql`SELECT 1 FROM progressive_worker_delivery_failures WHERE sim_job_id=${job.id}::uuid`,
+        ),
+      ).toHaveLength(0);
+      expect(
+        await db
+          .select()
+          .from(syncRemoteHubBindingReceipts)
+          .where(eq(syncRemoteHubBindingReceipts.simJobId, job.id)),
+      ).toHaveLength(0);
+      expect(
+        await db
+          .select({ state: resultClassifications.state })
+          .from(resultClassifications)
+          .where(
+            inArray(
+              resultClassifications.resultAttemptId,
+              attempts.map((attempt) => attempt.id),
+            ),
+          )
+          .orderBy(resultClassifications.aoaDeg),
+      ).toEqual([{ state: "accepted" }, { state: "rejected" }]);
+      expect(
+        (await readPromise(promiseId)).points.map((point) => ({
+          status: point.status,
+          resultId: point.resultId,
+        })),
+      ).toEqual([
+        { status: "active", resultId: null },
+        { status: "active", resultId: null },
+      ]);
+      for (const receipt of deliveredArchives) {
+        const archive = brokerArchives.get(receipt.brokeredUploadId)!;
+        expect(archive.bytes.byteLength).toBe(receipt.remote.storedByteSize);
+        expect(sha256(archive.bytes)).toBe(receipt.remote.storedSha256);
+      }
+    } finally {
+      // The intent restricts job deletion; report/custody rows cascade with
+      // their job/attempt in this suite's existing cleanup, even after failure.
+      await db.execute(
+        dsql`DELETE FROM progressive_worker_submission_intents WHERE sim_job_id=${job.id}::uuid`,
+      );
+    }
+  });
+
+  it.each([
+    ["contract before job", "retry_wait"],
+    ["linked job only", "pending"],
+    ["contract and job", "pushing"],
+  ] as const)(
+    "rejects foreign progressive promise reuse from a prior legacy result into a progressive destination (%s, %s)",
+    async (mirror, state) => {
+      const aoa = -4;
+      const source = await seedDoneRemoteJob("prior-legacy-cache", [aoa]);
+      const priorId = (source.requestPayload as { syncPromiseId: string })
+        .syncPromiseId;
+      await seedMirroredPromise("prior-legacy-cache", [aoa], priorId);
+      const [result] = await db
+        .select()
+        .from(results)
+        .where(eq(results.simJobId, source.id));
+      const [attempt] = await db
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, result.currentResultAttemptId!));
+      await db
+        .update(syncSweepPromisePoints)
+        .set({
+          status: "fulfilled",
+          resultId: result.id,
+          resultAttemptId: attempt.id,
+        })
+        .where(eq(syncSweepPromisePoints.promiseId, priorId));
+      await db
+        .update(syncSweepPromises)
+        .set({ status: "fulfilled", fulfilledAt: new Date() })
+        .where(eq(syncSweepPromises.id, priorId));
+      // The exact same cached result still has a legitimate storage replay.
+      const original = await claimResultDelivery(
+        db,
+        priorId,
+        source,
+        result,
+        attempt,
+      );
+      expect(original?.fulfilledReplay).toBe(true);
+      const [live] = await deliveriesForJob(source.id);
+
+      const target = await seedMirroredPromise("progressive-destination", [aoa]);
+      const executionId = randomUUID();
+      if (mirror !== "linked job only") {
+        await db
+          .update(syncSweepPromises)
+          .set({
+            requestPayload: {
+              ...target.requestPayload,
+              executionContract: "progressive-cfd-v1",
+              progressiveExecutionId: executionId,
+            },
+          })
+          .where(eq(syncSweepPromises.id, target.id));
+      }
+      if (mirror !== "contract before job") {
+        await db.insert(simJobs).values({
+          id: executionId,
+          airfoilId,
+          bcIds: [bcId],
+          simulationPresetRevisionId: revisionId,
+          referenceChordM: CHORD,
+          wave: 1,
+          status: "pending",
+          totalCases: 1,
+          requestPayload: {
+            remoteSolver: true,
+            upstreamBaseUrl: UPSTREAM,
+            syncPromiseId: target.id,
+            remoteProgressiveExecution: {
+              promiseId: target.id,
+              solverId: target.registeredSolverId,
+              scope: { executionId },
+            },
+          },
+        });
+      }
+      const before = await readPromise(target.id);
+      const { fetchMock } = stubFetch({ unfulfilledPolarIndex: 1 });
+      // The cache scan and a caller holding a stale candidate must both stop
+      // before inserting a delivery or contacting the hub.
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(
+        await claimResultDelivery(db, target.id, source, result, attempt),
+      ).toBeNull();
+      expect(await deliveriesForJob(source.id)).toEqual([live]);
+
+      const [duplicate] = await db
+        .insert(syncRemoteResultDeliveries)
+        .values({
+          promiseId: target.id,
+          simJobId: source.id,
+          resultId: result.id,
+          resultAttemptId: attempt.id,
+          aoaDeg: aoa,
+          generationKey: attempt.id,
+          state,
+          ...(state === "pushing"
+            ? {
+                claimToken: randomUUID(),
+                claimedAt: new Date(),
+                claimExpiresAt: new Date(Date.now() + 60_000),
+              }
+            : {}),
+          lastError:
+            state === "retry_wait"
+              ? "remote local delivery source unavailable: old cache"
+              : null,
+        })
+        .returning();
+      if (state === "pushing") {
+        await transferRemoteSolverTick(db, {} as EngineClient);
+        expect(await deliveriesForJob(source.id)).toEqual(
+          expect.arrayContaining([live, duplicate]),
+        );
+        await db
+          .update(syncRemoteResultDeliveries)
+          .set({ claimExpiresAt: new Date(Date.now() - 1_000) })
+          .where(eq(syncRemoteResultDeliveries.id, duplicate.id));
+      }
+      expect(
+        await claimResultDelivery(db, target.id, source, result, attempt),
+      ).toBeNull();
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(await deliveriesForJob(source.id)).toEqual(
+        expect.arrayContaining([
+          live,
+          expect.objectContaining({
+            id: duplicate.id,
+            state: "superseded",
+            claimToken: null,
+            claimExpiresAt: null,
+            deliveredAt: null,
+          }),
+        ]),
+      );
+      expect(await readPromise(target.id)).toEqual(before);
+      expect(requests(fetchMock, "/evidence-uploads")).toHaveLength(0);
+      expect(requests(fetchMock, "/polars")).toHaveLength(0);
+      expect(requests(fetchMock, "/cancel")).toHaveLength(0);
+      expect(requests(fetchMock, "/heartbeat")).toHaveLength(0);
+
+      // Let the original owner release its claim and replay that result only
+      // to the original legacy promise, with an authenticated binding.
+      await settleResultDelivery(db, original!, {
+        kind: "retry",
+        error: "storage replay interrupted",
+      });
+      await db
+        .update(syncRemoteResultDeliveries)
+        .set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+        .where(eq(syncRemoteResultDeliveries.id, original!.id));
+      const replay = stubFetch();
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(
+        requests(replay.fetchMock, "/polars").map((post) => post.body.promiseId),
+      ).toEqual([priorId]);
+      expect(
+        await db
+          .select({ promiseId: syncRemoteHubBindingReceipts.promiseId })
+          .from(syncRemoteHubBindingReceipts)
+          .where(eq(syncRemoteHubBindingReceipts.resultId, result.id)),
+      ).toEqual([{ promiseId: priorId }]);
+      expect(await readPromise(target.id)).toEqual(before);
+    },
+  );
+
+  it.each(["archive verification", "unfulfilled reply", "signed binding"])(
+    "rejects foreign progressive promise reuse when assignment arrives during %s",
+    async (stage) => {
+      const source = await seedDoneRemoteJob("legacy-in-flight", [-4]);
+      const target = await seedMirroredPromise("assigned-in-flight", [-4]);
+      const { fetchMock } = stubFetch({
+        unfulfilledPolarIndex: stage === "unfulfilled reply" ? 1 : undefined,
+      });
+      const original = fetchMock.getMockImplementation()!;
+      const atBroker = stage === "archive verification";
+      fetchMock.mockImplementation(async (input, init) => {
+        const response = await original(input, init);
+        if (String(input).endsWith(atBroker ? "/verify" : "/polars")) {
+          await db
+            .update(syncSweepPromises)
+            .set({
+              requestPayload: {
+                ...target.requestPayload,
+                executionContract: "progressive-cfd-v1",
+                progressiveExecutionId: randomUUID(),
+              },
+            })
+            .where(eq(syncSweepPromises.id, target.id));
+        }
+        return response;
+      });
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(await deliveriesForJob(source.id)).toMatchObject([
+        { promiseId: target.id, state: "retry_wait", claimToken: null },
+      ]);
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(requests(fetchMock, "/verify")).toHaveLength(1);
+      expect(requests(fetchMock, "/polars")).toHaveLength(atBroker ? 0 : 1);
+      expect(requests(fetchMock, "/cancel")).toHaveLength(0);
+      expect(await deliveriesForJob(source.id)).toMatchObject([
+        { promiseId: target.id, state: "superseded", deliveredAt: null },
+      ]);
+      expect(await readPromise(target.id)).toMatchObject({
+        promise: { status: "active" },
+        points: [{ status: "active", resultId: null, resultAttemptId: null }],
+      });
+      expect(
+        await db
+          .select({ id: syncRemoteHubBindingReceipts.id })
+          .from(syncRemoteHubBindingReceipts)
+          .where(eq(syncRemoteHubBindingReceipts.promiseId, target.id)),
+      ).toEqual([]);
+    },
+  );
+
+  it("rejects foreign progressive promise reuse and own legacy duplicates without touching live claims", async () => {
     const job = await seedDoneRemoteJob("foreign-progressive", [849.001]);
     const sourceId = (job.requestPayload as { syncPromiseId: string })
       .syncPromiseId;
@@ -6503,10 +7206,7 @@ describe("remote solver push validation regressions", () => {
       .set({ status: "cancelled" })
       .where(eq(syncSweepPromisePoints.promiseId, sourceId));
     const foreign = await seedMirroredPromise("foreign-progressive", [849.001]);
-    const inFlight = await seedMirroredPromise(
-      "inflight-progressive",
-      [849.003],
-    );
+    const inFlight = await seedMirroredPromise("inflight-progressive", [849.003]);
     const [settings] = await db
       .select()
       .from(syncApiSettings)
@@ -6533,13 +7233,7 @@ describe("remote solver push validation regressions", () => {
       .where(eq(simJobs.id, job.id));
     const progressiveJob = { ...job, requestPayload: payload };
     expect(
-      await claimResultDelivery(
-        db,
-        foreign.id,
-        progressiveJob,
-        result,
-        attempt,
-      ),
+      await claimResultDelivery(db, foreign.id, progressiveJob, result, attempt),
     ).toBeNull();
     const sourceClaim = await claimResultDelivery(
       db,
@@ -6548,7 +7242,42 @@ describe("remote solver push validation regressions", () => {
       result,
       attempt,
     );
-    expect(sourceClaim).not.toBeNull();
+    expect(sourceClaim).toBeNull();
+    for (const assignment of [
+      null,
+      false,
+      {},
+      { promiseId: sourceId, scope: { executionId: randomUUID() } },
+    ]) {
+      expect(
+        await claimResultDelivery(
+          db,
+          sourceId,
+          {
+            ...progressiveJob,
+            requestPayload: {
+              ...payload,
+              remoteProgressiveExecution: assignment,
+            },
+          },
+          result,
+          attempt,
+        ),
+      ).toBeNull();
+    }
+    expect(await deliveriesForJob(job.id)).toHaveLength(0);
+    const [duplicate] = await db
+      .insert(syncRemoteResultDeliveries)
+      .values({
+        promiseId: sourceId,
+        simJobId: job.id,
+        resultId: result.id,
+        resultAttemptId: attempt.id,
+        aoaDeg: result.aoaDeg,
+        generationKey: attempt.id,
+        state: "pending",
+      })
+      .returning();
     const [wrong] = await db
       .insert(syncRemoteResultDeliveries)
       .values({
@@ -6576,8 +7305,19 @@ describe("remote solver push validation regressions", () => {
         claimExpiresAt: new Date(Date.now() + 60000),
       })
       .returning();
-    expect(await settleForeignProgressiveDeliveries(db, settings)).toBe(1);
-    expect(await settleForeignProgressiveDeliveries(db, settings)).toBe(0);
+    expect(await readyLegacyRemoteResultJobs(db, settings)).toEqual([]);
+    expect(await settleLegacyProgressiveDeliveries(db, settings)).toBe(2);
+    expect(await settleLegacyProgressiveDeliveries(db, settings)).toBe(0);
+    const [retiredDuplicate] = await db
+      .select()
+      .from(syncRemoteResultDeliveries)
+      .where(eq(syncRemoteResultDeliveries.id, duplicate.id));
+    expect(retiredDuplicate).toMatchObject({
+      state: "superseded",
+      deliveredAt: null,
+      claimToken: null,
+      claimExpiresAt: null,
+    });
     const [settled] = await db
       .select()
       .from(syncRemoteResultDeliveries)
@@ -6588,6 +7328,37 @@ describe("remote solver push validation regressions", () => {
       .from(syncRemoteResultDeliveries)
       .where(eq(syncRemoteResultDeliveries.id, busy.id));
     expect(preserved).toEqual(busy);
+    await db
+      .update(syncRemoteResultDeliveries)
+      .set({ claimExpiresAt: new Date(Date.now() - 1_000) })
+      .where(eq(syncRemoteResultDeliveries.id, busy.id));
+    expect(await settleLegacyProgressiveDeliveries(db, settings)).toBe(1);
+    const [retiredClaim] = await db
+      .select()
+      .from(syncRemoteResultDeliveries)
+      .where(eq(syncRemoteResultDeliveries.id, busy.id));
+    expect(retiredClaim).toMatchObject({
+      state: "superseded",
+      claimToken: null,
+      claimedAt: null,
+      claimExpiresAt: null,
+      deliveredAt: null,
+    });
+    await db
+      .update(syncRemoteResultDeliveries)
+      .set({ state: "blocked", remoteConflictIds: [randomUUID()] })
+      .where(eq(syncRemoteResultDeliveries.id, busy.id));
+    const [conflicted] = await db
+      .select()
+      .from(syncRemoteResultDeliveries)
+      .where(eq(syncRemoteResultDeliveries.id, busy.id));
+    expect(await settleLegacyProgressiveDeliveries(db, settings)).toBe(0);
+    expect(
+      await db
+        .select()
+        .from(syncRemoteResultDeliveries)
+        .where(eq(syncRemoteResultDeliveries.id, busy.id)),
+    ).toEqual([conflicted]);
     expect(
       await db
         .select()
@@ -6607,16 +7378,113 @@ describe("remote solver push validation regressions", () => {
       .select()
       .from(resultAttempts)
       .where(eq(resultAttempts.resultId, legacyResult.id));
+    const legacyClaim = await claimResultDelivery(
+      db,
+      legacyPromise.id,
+      legacy,
+      legacyResult,
+      legacyAttempt,
+    );
+    expect(legacyClaim).not.toBeNull();
+    const [laterAttempt] = await db
+      .insert(resultAttempts)
+      .values({
+        ...legacyAttempt,
+        id: randomUUID(),
+        regime: "urans",
+        unsteady: true,
+        validForPolar: false,
+      })
+      .returning();
     expect(
       await claimResultDelivery(
         db,
         legacyPromise.id,
         legacy,
         legacyResult,
-        legacyAttempt,
+        laterAttempt,
       ),
-    ).not.toBeNull();
+    ).toBeNull();
+    expect(await deliveriesForJob(legacy.id)).toMatchObject([
+      {
+        state: "pushing",
+        claimToken: legacyClaim!.token,
+        generationKey: legacyAttempt.id,
+      },
+    ]);
   });
+
+  it.each(["fulfilled", "cancelled", "expired"] as const)(
+    "rejects foreign progressive promise reuse and legacy replays of a %s scope",
+    async (status) => {
+      const aoa = 849.011;
+      const job = await seedDoneRemoteJob(`closed-progressive-${status}`, [aoa]);
+      const promiseId = (job.requestPayload as { syncPromiseId: string })
+        .syncPromiseId;
+      await seedMirroredPromise(`closed-progressive-${status}`, [aoa], promiseId);
+      const [settings] = await db
+        .select()
+        .from(syncApiSettings)
+        .where(eq(syncApiSettings.id, 1));
+      const [result] = await db
+        .select()
+        .from(results)
+        .where(eq(results.simJobId, job.id));
+      const [attempt] = await db
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.resultId, result.id));
+      await db
+        .update(simJobs)
+        .set({
+          requestPayload: {
+            ...(job.requestPayload as Record<string, unknown>),
+            remoteProgressiveExecution: {
+              promiseId,
+              solverId: settings.remoteSolverRegisteredId,
+              scope: { executionId: job.id },
+            },
+          },
+        })
+        .where(eq(simJobs.id, job.id));
+      await db
+        .update(syncSweepPromises)
+        .set({ status, expiresAt: new Date(Date.now() - 1_000) })
+        .where(eq(syncSweepPromises.id, promiseId));
+      await db
+        .update(syncSweepPromisePoints)
+        .set({
+          status: "fulfilled",
+          resultId: result.id,
+          resultAttemptId: attempt.id,
+        })
+        .where(eq(syncSweepPromisePoints.promiseId, promiseId));
+      await db.insert(syncRemoteResultDeliveries).values({
+        promiseId,
+        simJobId: job.id,
+        resultId: result.id,
+        resultAttemptId: attempt.id,
+        aoaDeg: aoa,
+        generationKey: attempt.id,
+        state: "pending",
+      });
+      const before = await readPromise(promiseId);
+      const { fetchMock } = stubFetch();
+      await transferRemoteSolverTick(db, {} as EngineClient);
+      expect(await readPromise(promiseId)).toEqual(before);
+      expect(await deliveriesForJob(job.id)).toMatchObject([
+        { state: "superseded", deliveredAt: null, claimToken: null },
+      ]);
+      expect(requests(fetchMock, "/polars")).toHaveLength(0);
+      expect(requests(fetchMock, "/evidence-uploads")).toHaveLength(0);
+      expect(requests(fetchMock, `/sweeps/${promiseId}/heartbeat`)).toHaveLength(
+        0,
+      );
+      expect(requests(fetchMock, `/sweeps/${promiseId}/complete`)).toHaveLength(
+        0,
+      );
+    },
+  );
 
   it("renews a delivery claim that has streamed for more than 30 minutes and rejects a stale settlement token", async () => {
     const job = await seedDoneRemoteJob("long-claim", [850.001]);
