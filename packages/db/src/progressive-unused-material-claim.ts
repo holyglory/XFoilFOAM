@@ -123,14 +123,21 @@ async function unrelatedCancelledContinuation(db: DB, context: {
     ${lock ? sql`FOR SHARE OF source,receipt,raw` : sql``}`);
   requireUnused(sources.length === 1, "sibling continuation lacks its own exact source attempt and receipt");
   const source = sources[0];
-  requireUnused(source.unit_id === unit.id && source.aoa_deg === unit.aoa_deg && source.engine_job_id === producer.id &&
-    source.engine_case_slug === extension.source_engine_case_slug && source.regime === "urans" &&
-    source.execution_recipe_id === context.dispatch.envelope.scope.recipeId &&
-    source.simulation_preset_revision_id === producer.simulation_preset_revision_id &&
-    ["failed", "complete"].includes(source.attempt.outcome) && source.attempt.finished_at !== null &&
-    source.budget_guard_exhausted === true && source.evidence_signature === extension.source_evidence_signature &&
+  requireUnused(source.unit_id === unit.id && source.aoa_deg === unit.aoa_deg,
+    "sibling continuation changed its source unit or angle");
+  requireUnused(source.engine_job_id === producer.id && source.engine_case_slug === extension.source_engine_case_slug,
+    "sibling continuation changed its source execution or case");
+  requireUnused(source.regime === "urans", "sibling continuation requires a URANS source");
+  requireUnused(source.execution_recipe_id === context.dispatch.envelope.scope.recipeId,
+    "sibling source recipe differs from the signed dispatch");
+  requireUnused(source.simulation_preset_revision_id === producer.simulation_preset_revision_id,
+    "sibling source revision differs from its producer");
+  requireUnused(["failed", "complete"].includes(source.attempt.outcome) && source.attempt.finished_at !== null,
+    "sibling source attempt lacks a finished failure or completion");
+  requireUnused(source.budget_guard_exhausted === true, "sibling source did not exhaust its case budget");
+  requireUnused(source.evidence_signature === extension.source_evidence_signature &&
     matchesOriginalAttemptDigest(source, extension.source_evidence_signature),
-  "sibling continuation changed its source unit, attempt, immutable evidence or producer");
+    "sibling source evidence differs from its immutable receipt or extension");
   const [disarmed] = await db.execute(sql`SELECT
     NOT EXISTS(SELECT 1 FROM sim_jobs descendant WHERE descendant.parent_job_id=${job.id}::uuid) AND
     NOT EXISTS(SELECT 1 FROM result_attempts raw WHERE raw.sim_job_id=${job.id}::uuid OR raw.engine_job_id=${job.id}) AND
