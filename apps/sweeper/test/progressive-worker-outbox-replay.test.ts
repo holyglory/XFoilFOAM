@@ -12,7 +12,11 @@ import {
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
 import {
+  ENGINE_IDENTITY_MISMATCH_CODE,
+  EngineClient,
   OPENCFD_2606_ENGINE,
+  type EngineExecutionStopProof,
+  type JobStatus,
   type ProgressiveExecutionScope,
 } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
@@ -40,6 +44,7 @@ import { fixtureStagingCandidateView } from "../../../packages/db/test-support/s
 import { progressiveStoppedStorageEligible } from "../src/progressive-stopped-storage";
 import { requeueExpiredProgressiveDeliveries } from "../src/progressive-expired-evidence-retry";
 import { reconcileProgressiveRemoteWorker } from "../src/progressive-remote-reconciliation";
+import { observeProgressiveRemoteJob } from "../src/progressive-remote-observation";
 import { publishProgressiveWorkerReport } from "../src/progressive-remote-publication";
 import { deliverNextProgressiveWorkerEvidence } from "../src/progressive-worker-evidence-delivery";
 import {
@@ -52,6 +57,7 @@ afterAll(() => client.sql.end());
 beforeEach(() => vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver"));
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   installProgressiveReportArchiveReader(null);
 });
 
@@ -90,6 +96,7 @@ async function withFixture(
   run: (fixture: {
     connection: DB;
     input: ProgressiveWorkerOutboxReplayInput;
+    envelope: ReturnType<typeof sealProgressiveRemoteExecution>;
     stopProof: NonNullable<ProgressiveRemoteReport["stopProof"]>;
     receipt: (
       point: ProgressiveWorkerOutboxReplayInput["points"][number],
@@ -108,6 +115,7 @@ async function withFixture(
     tinyHistory = false,
     steadySamples = 1100,
     singleUncertifiedPeriod = false,
+    unsubmitted = false,
   }: {
     pendingCount?: number;
     runningDiagnostics?: boolean;
@@ -121,6 +129,7 @@ async function withFixture(
     tinyHistory?: boolean;
     steadySamples?: number;
     singleUncertifiedPeriod?: boolean;
+    unsubmitted?: boolean;
   } = {},
 ) {
   await client.db.transaction(async (transaction) => {
@@ -416,7 +425,7 @@ async function withFixture(
       },
     };
     const stopProof = report.stopProof!;
-    const reportedAngles = runningDiagnostics ? angles.slice(0, 4) : angles;
+    const reportedAngles = unsubmitted ? [] : runningDiagnostics ? angles.slice(0, 4) : angles;
     if (runningDiagnostics) {
       report.status.state = "running";
       report.status.completed_cases = reportedAngles.length;
@@ -439,8 +448,8 @@ async function withFixture(
     await connection.execute(sql`INSERT INTO sim_jobs
       (id,engine_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,job_kind,reference_chord_m,status,
        request_payload,total_cases,completed_cases,ingest_lease_token,ingest_lease_expires_at)
-      VALUES (${executionId}::uuid,${executionId},${airfoilId}::uuid,jsonb_build_array(${bcId}::uuid),
-      ${revisionId}::uuid,'sweep',1,${runningDiagnostics ? "running" : "done"},${JSON.stringify({
+      VALUES (${executionId}::uuid,${unsubmitted ? null : executionId},${airfoilId}::uuid,jsonb_build_array(${bcId}::uuid),
+      ${revisionId}::uuid,'sweep',1,${unsubmitted ? "pending" : runningDiagnostics ? "running" : "done"},${JSON.stringify({
         remoteSolver: true,
         syncPromiseId: promiseId,
         upstreamBaseUrl: upstream,
@@ -453,10 +462,12 @@ async function withFixture(
         'active',clock_timestamp()+interval '1 day','{}'::jsonb)`);
     await connection.execute(sql`INSERT INTO progressive_worker_submission_intents VALUES (${executionId}::uuid,
       ${envelope.contentSignature},${JSON.stringify({ kind: "authorized", executionId, contentSignature: envelope.contentSignature })}::jsonb)`);
-    await connection.execute(sql`INSERT INTO progressive_worker_reports (sim_job_id,sequence,content_signature,report,acknowledged_at)
-      VALUES (${executionId}::uuid,${report.sequence},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb,clock_timestamp())`);
-    await connection.execute(sql`INSERT INTO progressive_worker_evidence_receipts VALUES
-      (${executionId}::uuid,${report.sequence},${analysisContentHash(report)})`);
+    if (!unsubmitted) {
+      await connection.execute(sql`INSERT INTO progressive_worker_reports (sim_job_id,sequence,content_signature,report,acknowledged_at)
+        VALUES (${executionId}::uuid,${report.sequence},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb,clock_timestamp())`);
+      await connection.execute(sql`INSERT INTO progressive_worker_evidence_receipts VALUES
+        (${executionId}::uuid,${report.sequence},${analysisContentHash(report)})`);
+    }
     const points: ProgressiveWorkerOutboxReplayInput["points"] = [];
     const resultIds = new Map<string, string>();
     const receipt = (
@@ -528,6 +539,7 @@ async function withFixture(
       await run({
         connection,
         input: { executionId, points, expectedCount: points.length },
+        envelope,
         stopProof,
         receipt,
       });
@@ -1566,6 +1578,235 @@ it("releases an expired terminal worker scope only after every evidence point is
     expect(job.ingest_lease_token).toBeNull();
     expect(await settleProgressiveWorkerExpiredFinalReport(connection, input.executionId)).toBe(false);
   });
+});
+
+function neverStartedObservation(envelope: ReturnType<typeof sealProgressiveRemoteExecution>) {
+  const status: JobStatus = {
+    job_id: envelope.scope.executionId,
+    state: "cancelled",
+    total_cases: 0,
+    completed_cases: 0,
+    requested_engine: envelope.request.expected_engine,
+    engine: null,
+    started_at: null,
+    updated_at: "2026-09-09T00:00:00Z",
+  };
+  const proof: EngineExecutionStopProof = {
+    version: 1,
+    job_id: envelope.scope.executionId,
+    execution_stopped: true,
+    producer_stopped: true,
+    namespace_verified: true,
+    remaining: [],
+    observed_at: "2026-09-09T00:00:00Z",
+    error: null,
+    fence: "cancel_marker",
+    ownership_basis: "never_started_cancellation_fence",
+  };
+  return { status, proof };
+}
+
+it.each([false, true])("recovers an interrupted unregistered cancellation through real EngineClient validation without stopping again (pool acknowledged: %s)", async (poolAcknowledged) => {
+  await withFixture(async ({ connection, input, envelope }) => {
+    const { status, proof } = neverStartedObservation(envelope);
+    if (poolAcknowledged) {
+      status.requested_execution_pool = envelope.request.expected_execution_pool;
+      status.execution_pool = envelope.request.expected_execution_pool;
+    }
+    const jobPath = `/jobs/${input.executionId}`;
+    const calls: string[] = [];
+    let fenced = false;
+    let interrupted = false;
+    let cancellations = 0;
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      calls.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === `${jobPath}/execution-stop-proof` && init?.method === "POST")
+        return Response.json(fenced ? proof : { detail: "Job not found" }, { status: fenced ? 200 : 404 });
+      if (path === `${jobPath}/cancel` && init?.method === "POST") {
+        expect(JSON.parse(String(init.body))).toEqual({
+          expected_engine: envelope.request.expected_engine,
+          expected_execution_pool: envelope.request.expected_execution_pool,
+        });
+        cancellations += 1;
+        fenced = true;
+        return Response.json({ job_id: input.executionId, cancelled: true });
+      }
+      if (path === jobPath && !init?.method) {
+        if (!interrupted) {
+          interrupted = true;
+          return Response.json({ detail: "Collector interrupted before reading status" }, { status: 503 });
+        }
+        return Response.json(status);
+      }
+      throw new Error(`Unexpected engine call: ${path}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const engine = new EngineClient("http://observation.invalid");
+    const before = await snapshot(connection);
+    await expect(observeProgressiveRemoteJob(connection, engine, input.executionId, { stop: true }))
+      .rejects.toMatchObject({ status: 503 });
+    expect(await snapshot(connection)).toEqual(before);
+    await expect(engine.getJob(input.executionId, {
+      expectedEngine: envelope.request.expected_engine,
+      expectedExecutionPool: envelope.request.expected_execution_pool,
+    })).rejects.toMatchObject({
+      code: ENGINE_IDENTITY_MISMATCH_CODE,
+      message: expect.stringContaining(poolAcknowledged
+        ? "did not acknowledge runtime"
+        : "did not acknowledge requested execution pool"),
+    });
+    calls.length = 0;
+
+    const recovered = await observeProgressiveRemoteJob(connection, engine, input.executionId);
+    expect(recovered).toMatchObject({ sequence: 1, replayed: false, stopped: true, completedCases: 0 });
+    expect(calls).toEqual([`GET ${jobPath}`, `POST ${jobPath}/execution-stop-proof`, `GET ${jobPath}`]);
+    const [stored] = await connection.execute(sql`SELECT report,content_signature,acknowledged_at
+      FROM progressive_worker_reports WHERE sim_job_id=${input.executionId}::uuid`);
+    expect(stored.report).toEqual({
+      version: 1, executionId: input.executionId, solverId: envelope.solverId,
+      promiseId: envelope.promiseId, assignmentSignature: envelope.contentSignature,
+      sequence: 1, status, result: null, stopProof: proof,
+    });
+    expect(stored.content_signature).toBe(analysisContentHash(stored.report));
+    expect(stored.acknowledged_at).toBeNull();
+    const [job] = await connection.execute(sql`SELECT status,engine_state,engine_job_id,completed_cases
+      FROM sim_jobs WHERE id=${input.executionId}::uuid`);
+    expect(job).toEqual({ status: "cancelled", engine_state: "cancelled", engine_job_id: null, completed_cases: 0 });
+    const after = await snapshot(connection);
+    for (const table of TABLES.filter((name) => name !== "sim_jobs" && name !== "progressive_worker_reports"))
+      expect(after[table]).toEqual(before[table]);
+
+    expect(await observeProgressiveRemoteJob(connection, engine, input.executionId))
+      .toEqual({ ...recovered, replayed: true });
+    expect(await snapshot(connection, TABLES.filter((name) => name !== "sim_jobs")))
+      .toEqual(Object.fromEntries(Object.entries(after).filter(([name]) => name !== "sim_jobs")));
+    const [replayedJob] = await connection.execute(sql`SELECT status,engine_state,engine_job_id,completed_cases
+      FROM sim_jobs WHERE id=${input.executionId}::uuid`);
+    expect(replayedJob).toEqual(job);
+    expect(cancellations).toBe(1);
+  }, { unsubmitted: true });
+}, 120000);
+
+it("refuses identity recovery without an exact never-started proof and zero-work cancelled status", async () => {
+  await withFixture(async ({ connection, input, envelope }) => {
+    const { status, proof } = neverStartedObservation(envelope);
+    const runtime = { ...envelope.request.expected_engine!, build_id: "observation-fixture" };
+    const scenarios: Array<{
+      name: string;
+      status?: Partial<JobStatus>;
+      proof?: Partial<EngineExecutionStopProof>;
+      proofHttpStatus?: number;
+      statusHttpStatus?: number;
+      bound?: boolean;
+      calls: number;
+    }> = [
+      { name: "registered job", bound: true, calls: 1 },
+      { name: "missing proof", proofHttpStatus: 404, calls: 2 },
+      { name: "proof endpoint unavailable", proofHttpStatus: 503, calls: 2 },
+      { name: "not stopped", proof: { execution_stopped: false }, calls: 2 },
+      { name: "recorded runtime namespace", proof: { ownership_basis: "recorded_execution_namespace" }, calls: 2 },
+      { name: "missing ownership basis", proof: { ownership_basis: null }, calls: 2 },
+      { name: "partial proof", proof: { producer_stopped: undefined, namespace_verified: undefined }, calls: 2 },
+      { name: "foreign proof", proof: { job_id: randomUUID() }, calls: 2 },
+      { name: "producer still active", proof: { producer_stopped: false }, calls: 2 },
+      { name: "unverified namespace", proof: { namespace_verified: false }, calls: 2 },
+      { name: "remaining process", proof: { remaining: [123] }, calls: 2 },
+      { name: "missing process inventory", proof: { remaining: null }, calls: 2 },
+      { name: "proof error", proof: { error: "Cannot verify namespace" }, calls: 2 },
+      { name: "wrong fence", proof: { fence: "terminal_result" }, calls: 2 },
+      { name: "invalid proof timestamp", proof: { observed_at: "invalid" }, calls: 2 },
+      { name: "foreign status", status: { job_id: randomUUID() }, calls: 3 },
+      { name: "missing engine acknowledgement", status: { requested_engine: null }, calls: 3 },
+      { name: "foreign engine", status: { requested_engine: { ...runtime, version: "other" } }, calls: 3 },
+      { name: "foreign numerics", status: { requested_engine: { ...runtime, numerics_revision: "other" } }, calls: 3 },
+      { name: "foreign adapter", status: { requested_engine: { ...runtime, adapter_contract_version: runtime.adapter_contract_version + 1 } }, calls: 3 },
+      { name: "conflicting requested pool", status: { requested_execution_pool: "other-pool" }, calls: 3 },
+      { name: "conflicting execution pool", status: { execution_pool: "other-pool" }, calls: 3 },
+      { name: "runtime already present", status: { engine: runtime }, calls: 3 },
+      { name: "execution already started", status: { started_at: status.updated_at }, calls: 3 },
+      { name: "completed case", status: { completed_cases: 1 }, calls: 3 },
+      { name: "missing case count", status: { completed_cases: undefined }, calls: 3 },
+      { name: "pending status", status: { state: "pending" }, calls: 3 },
+      { name: "running status", status: { state: "running" }, calls: 3 },
+      { name: "failed status", status: { state: "failed" }, calls: 3 },
+      { name: "completed status", status: { state: "completed" }, calls: 3 },
+      { name: "unavailable job", statusHttpStatus: 503, calls: 1 },
+      { name: "missing job", statusHttpStatus: 404, calls: 1 },
+    ];
+    for (const scenario of scenarios) {
+      await connection.execute(sql`UPDATE sim_jobs SET engine_job_id=${scenario.bound ? input.executionId : null}
+        WHERE id=${input.executionId}::uuid`);
+      const before = await snapshot(connection);
+      const jobPath = `/jobs/${input.executionId}`;
+      const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path === jobPath && !init?.method)
+          return Response.json({ ...status, ...scenario.status }, { status: scenario.statusHttpStatus ?? 200 });
+        if (path === `${jobPath}/execution-stop-proof` && init?.method === "POST")
+          return Response.json({ ...proof, ...scenario.proof }, { status: scenario.proofHttpStatus ?? 200 });
+        throw new Error(`Unexpected engine call: ${path}`);
+      });
+      vi.stubGlobal("fetch", fetcher);
+      await expect(observeProgressiveRemoteJob(connection, new EngineClient("http://observation.invalid"), input.executionId), scenario.name)
+        .rejects.toThrow();
+      expect(fetcher.mock.calls.map(([url, init]) => `${init?.method ?? "GET"} ${new URL(String(url)).pathname}`), scenario.name)
+        .toEqual([`GET ${jobPath}`, `POST ${jobPath}/execution-stop-proof`, `GET ${jobPath}`].slice(0, scenario.calls));
+      expect(await snapshot(connection), scenario.name).toEqual(before);
+    }
+  }, { unsubmitted: true });
+}, 120000);
+
+it.each(["missing intent", "changed assignment", "changed request", "foreign engine binding"] as const)("refuses never-started recovery with %s before contacting the engine", async (kind) => {
+  await withFixture(async ({ connection, input }) => {
+    if (kind === "missing intent")
+      await connection.execute(sql`DELETE FROM progressive_worker_submission_intents WHERE sim_job_id=${input.executionId}::uuid`);
+    else if (kind === "changed assignment")
+      await connection.execute(sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${"0".repeat(64)}
+        WHERE sim_job_id=${input.executionId}::uuid`);
+    else if (kind === "changed request")
+      await connection.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
+        '{engineRequest,expected_execution_pool}', '"other-pool"'::jsonb) WHERE id=${input.executionId}::uuid`);
+    else
+      await connection.execute(sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${input.executionId}::uuid`);
+    const before = await snapshot(connection);
+    const fetcher = vi.fn<typeof fetch>(async () => { throw new Error("Engine must not be contacted"); });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(observeProgressiveRemoteJob(connection, new EngineClient("http://observation.invalid"), input.executionId))
+      .rejects.toThrow();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(await snapshot(connection)).toEqual(before);
+  }, { unsubmitted: true });
+});
+
+it("keeps normal running observations on the validated route without extra proof requests", async () => {
+  await withFixture(async ({ connection, input, envelope }) => {
+    await connection.execute(sql`UPDATE sim_jobs SET engine_job_id=${input.executionId},status='running',engine_state='running'
+      WHERE id=${input.executionId}::uuid`);
+    const status: JobStatus = {
+      job_id: input.executionId, state: "running", completed_cases: 0,
+      total_cases: envelope.scope.units.length,
+      requested_engine: envelope.request.expected_engine,
+      requested_execution_pool: envelope.request.expected_execution_pool,
+      execution_pool: envelope.request.expected_execution_pool,
+      engine: { ...envelope.request.expected_engine!, build_id: "observation-fixture" },
+    };
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      calls.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === `/jobs/${input.executionId}` && !init?.method) return Response.json(status);
+      if (path === `/jobs/${input.executionId}/result` && !init?.method)
+        return Response.json({ detail: "No cases completed yet" }, { status: 404 });
+      throw new Error(`Unexpected engine call: ${path}`);
+    }));
+    expect(await observeProgressiveRemoteJob(connection, new EngineClient("http://observation.invalid"), input.executionId))
+      .toMatchObject({ sequence: 1, stopped: false, completedCases: 0 });
+    expect(calls).toEqual([`GET /jobs/${input.executionId}`, `GET /jobs/${input.executionId}/result`]);
+    const [stored] = await connection.execute(sql`SELECT report FROM progressive_worker_reports
+      WHERE sim_job_id=${input.executionId}::uuid`);
+    expect(stored.report).toMatchObject({ status, result: null, stopProof: null });
+  }, { unsubmitted: true });
 });
 
 it("reconciliation reaches terminal worker mirrors after final projection", async () => {

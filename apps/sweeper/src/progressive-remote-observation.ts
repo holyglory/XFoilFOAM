@@ -9,7 +9,10 @@ import {
   type DB,
 } from "@aerodb/db";
 import {
+  ENGINE_IDENTITY_MISMATCH_CODE,
   EngineError,
+  isEngineIdentity,
+  sameEngineIdentity,
   type EngineClient,
   type JobResult,
   type JobStatus,
@@ -146,7 +149,7 @@ export async function observeProgressiveRemoteJob(
   }
   if (measuredStop && measuredStop.job_id !== executionId)
     throw new Error("Engine returned a foreign execution-stop proof");
-  const neverStarted =
+  let neverStarted =
     measuredStop?.ownership_basis === "never_started_cancellation_fence" &&
     measuredStop.execution_stopped;
   if (neverStarted) validateProgressiveExecutionStopProof(measuredStop!);
@@ -159,7 +162,42 @@ export async function observeProgressiveRemoteJob(
   } catch (error) {
     if (error instanceof EngineError && error.status === 404)
       throw new ProgressiveRemoteJobMissingError(executionId);
-    throw error;
+    if (
+      options.stop ||
+      owned.engine_job_id !== null ||
+      !(error instanceof EngineError) ||
+      error.code !== ENGINE_IDENTITY_MISMATCH_CODE
+    )
+      throw error;
+
+    // Cancellation may have fenced an unregistered submission before its
+    // report was saved. Recover that measured stop without cancelling again
+    // or relaxing runtime identity checks for registered executions.
+    const proof = await engine.getExecutionStopProof(executionId, route);
+    if (proof.job_id !== executionId)
+      throw new Error("Engine returned a foreign execution-stop proof");
+    if (
+      proof.ownership_basis !== "never_started_cancellation_fence" ||
+      proof.execution_stopped !== true
+    )
+      throw error;
+    validateProgressiveExecutionStopProof(proof);
+    status = await engine.getJob(executionId, { timeoutMs: route.timeoutMs });
+    if (
+      status.state !== "cancelled" ||
+      status.completed_cases !== 0 ||
+      status.engine != null ||
+      status.started_at != null ||
+      !isEngineIdentity(status.requested_engine) ||
+      !sameEngineIdentity(status.requested_engine, route.expectedEngine) ||
+      (status.requested_execution_pool != null &&
+        status.requested_execution_pool !== route.expectedExecutionPool) ||
+      (status.execution_pool != null &&
+        status.execution_pool !== route.expectedExecutionPool)
+    )
+      throw error;
+    measuredStop = proof;
+    neverStarted = true;
   }
   if (status.job_id !== executionId)
     throw new Error("Engine returned a foreign job observation");
