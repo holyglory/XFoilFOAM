@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sql, type SQL } from "drizzle-orm";
+import { sql, type SQLWrapper } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { verifyProgressiveRemoteEvidenceReceipt } from "./progressive-remote-evidence-receipt-fixture";
 import { verifyProgressivePolarImport } from "../../../apps/api/test/progressive-polar-import-fixture";
@@ -128,8 +128,10 @@ export async function verifyProgressiveRemoteEvidenceSource(
         JOIN sim_jobs job ON job.campaign_id=campaign.id WHERE job.id=${input.engineJobId}::uuid FOR UPDATE OF campaign`);
       const execute = connection.execute.bind(connection);
       const dialect = new PgDialect();
-      const reads = vi.spyOn(connection, "execute").mockImplementation((query: SQL) => {
-        expect(dialect.sqlToQuery(query).sql).not.toContain("resolve_progressive_report");
+      const statement = (query: string | SQLWrapper) =>
+        typeof query === "string" ? query : dialect.sqlToQuery(query.getSQL()).sql;
+      const reads = vi.spyOn(connection, "execute").mockImplementation((query) => {
+        expect(statement(query)).not.toContain("resolve_progressive_report");
         return execute(query);
       });
       try {
@@ -152,7 +154,7 @@ export async function verifyProgressiveRemoteEvidenceSource(
         await expect(resolveProgressiveRemoteEvidence(connection, {
           ...input, progressiveEvidence: { ...input.progressiveEvidence },
         })).rejects.toThrow("prepare again");
-        expect(reads.mock.calls.some(([query]) => dialect.sqlToQuery(query).sql.includes("FOR SHARE"))).toBe(true);
+        expect(reads.mock.calls.some(([query]) => statement(query).includes("FOR SHARE"))).toBe(true);
       } finally { reads.mockRestore(); }
       throw rollback;
     })).rejects.toBe(rollback);
