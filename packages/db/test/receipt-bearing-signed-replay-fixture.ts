@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { expect, vi } from "vitest";
 import type { DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
@@ -268,6 +269,19 @@ export async function verifyReceiptBearingSignedTransition(
       consumerContractVersion: 1,
     });
     if (shortReceipt) await setShortAttemptProofPolicy(db, true, id, "tiny-history");
+    // Keep the receipt on its original report and a separate final snapshot so
+    // read-only retention checks both prepared evidence and report-only pins.
+    const source = await prepareProgressiveRemoteEvidence(db, {
+      ...delivery,
+      progressiveEvidence: { ...delivery.progressiveEvidence },
+    });
+    if (!source) throw new Error("Signed transition fixture has no source report");
+    await storeProgressiveRemoteReport(db, {
+      solverId: delivery.solverId,
+      promiseId: delivery.promiseId,
+      executionId: delivery.engineJobId,
+      report: { ...source.report, sequence: source.report.sequence + 1 },
+    });
     const before = await readProgressiveRemoteRetention(
       db,
       delivery.engineJobId,
@@ -290,13 +304,25 @@ export async function verifyReceiptBearingSignedTransition(
     await db.transaction(async (tx) => {
       await tx.execute(sql`SET TRANSACTION READ ONLY`);
       const view = tx as unknown as DB;
-      const observed = await withPreparedProgressiveRemoteRetention(
-        view,
-        delivery.engineJobId,
-        store,
-        () => readProgressiveRemoteRetention(view, delivery.engineJobId),
-      );
-      expect(observed).toEqual(before);
+      const execute = view.execute.bind(view);
+      const dialect = new PgDialect();
+      const reads = vi.spyOn(view, "execute").mockImplementation((query: SQL) => {
+        expect(dialect.sqlToQuery(query).sql).not.toMatch(/FOR (SHARE|UPDATE)/i);
+        return execute(query);
+      });
+      try {
+        const observed = await withPreparedProgressiveRemoteRetention(
+          view,
+          delivery.engineJobId,
+          store,
+          () => readProgressiveRemoteRetention(view, delivery.engineJobId),
+        );
+        expect(observed).toEqual(before);
+        expect(await view.execute(sql`SELECT current_setting('transaction_read_only') AS read_only`))
+          .toEqual([{ read_only: "on" }]);
+      } finally {
+        reads.mockRestore();
+      }
     });
     expect(
       await readProgressiveRemoteRetention(db, delivery.engineJobId),

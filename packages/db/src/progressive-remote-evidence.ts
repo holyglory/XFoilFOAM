@@ -56,7 +56,7 @@ const preparedReports = new WeakMap<
 // prepare again. A normalized result is itself immutable and content-addressed.
 const rowVersion = sql`concat(tableoid::text, '/', xmin::text, '/', ctid::text)`;
 
-/** Pin the small storage identity, never the report/result body, until commit. */
+/** Recheck the small storage identity; writable settlement pins it until commit. */
 export async function pinPreparedProgressiveRemoteReport(
   db: DB,
   report: ProgressiveRemoteReport,
@@ -64,12 +64,16 @@ export async function pinPreparedProgressiveRemoteReport(
   version: string,
   member?: VerifiedMember,
 ) {
+  // Retention also authenticates sources in read-only preflight transactions.
+  // Keep the exact row/member checks there, and retain locks for writable use.
+  const [access] = await db.execute(sql`SELECT current_setting('transaction_read_only') AS read_only`);
   const [row] = await db.execute(sql`SELECT 1 FROM progressive_remote_reports
     WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}
-      AND content_signature=${signature} AND ${rowVersion}=${version} FOR SHARE`);
+      AND content_signature=${signature} AND ${rowVersion}=${version}
+      ${access?.read_only === "on" ? sql`` : sql`FOR SHARE`}`);
   if (!row) return false;
   if (!member) return true;
-  // The locked report pins its archive pointer; the catalog's immutable
+  // In writable use the locked report pins its archive pointer; the immutable
   // bundle/member rows supply the exact generation and byte identity.
   return recheckRemoteReportMember(db, member);
 }
