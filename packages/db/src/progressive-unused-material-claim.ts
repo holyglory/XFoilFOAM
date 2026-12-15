@@ -112,7 +112,9 @@ async function unrelatedCancelledContinuation(db: DB, context: {
   requireUnused(extension && extension.state === "exhausted" && extension.claim_attempt_token === claim.token &&
     extension.claimed_at !== null && extension.consumed_at !== null && extension.source_engine_job_id === producer.id,
   "sibling continuation has no exact exhausted extension owned by its cancelled claim");
-  const sources = await db.execute<Row>(sql`SELECT to_jsonb(source) AS attempt,source.unit_id,source.execution_recipe_id,
+  // raw.source is a column, so source.* must explicitly select the attempt row.
+  const sources = await db.execute<Row>(sql`SELECT to_jsonb(source.*) AS attempt,source.unit_id,source.execution_recipe_id,
+      source.outcome AS source_outcome,source.finished_at IS NOT NULL AS source_finished,
       receipt.result_attempt_id,receipt.attempt_token,receipt.evidence_signature,receipt.solver_active_seconds,
       receipt.budget_guard_exhausted,raw.aoa_deg,raw.engine_job_id,raw.engine_case_slug,raw.simulation_preset_revision_id,
       raw.regime,${attemptDigestColumns(sql`raw`, true)}
@@ -122,7 +124,7 @@ async function unrelatedCancelledContinuation(db: DB, context: {
       AND source.sim_job_id=${producer.id}::uuid ORDER BY receipt.result_attempt_id LIMIT 2
     ${lock ? sql`FOR SHARE OF source,receipt,raw` : sql``}`);
   requireUnused(sources.length === 1, "sibling continuation lacks its own exact source attempt and receipt");
-  const source = sources[0];
+  const { source_outcome: sourceOutcome, source_finished: sourceFinished, ...source } = sources[0];
   requireUnused(source.unit_id === unit.id && source.aoa_deg === unit.aoa_deg,
     "sibling continuation changed its source unit or angle");
   requireUnused(source.engine_job_id === producer.id && source.engine_case_slug === extension.source_engine_case_slug,
@@ -132,7 +134,7 @@ async function unrelatedCancelledContinuation(db: DB, context: {
     "sibling source recipe differs from the signed dispatch");
   requireUnused(source.simulation_preset_revision_id === producer.simulation_preset_revision_id,
     "sibling source revision differs from its producer");
-  requireUnused(["failed", "complete"].includes(source.attempt.outcome) && source.attempt.finished_at !== null,
+  requireUnused(["failed", "complete"].includes(sourceOutcome) && sourceFinished === true,
     "sibling source attempt lacks a finished failure or completion");
   requireUnused(source.budget_guard_exhausted === true, "sibling source did not exhaust its case budget");
   requireUnused(source.evidence_signature === extension.source_evidence_signature &&

@@ -6827,7 +6827,9 @@ describe("progressive CPU admission", () => {
     ).rejects.toThrow("remote admission rollback");
   });
 
-  it("retains transient cases without spending attempts until the exact engine contract is available", async () => {
+  it.each(["on", "off"])("retains transient cases without spending attempts until the exact engine contract is available (JIT %s)", async (jit) => {
+    // Supersonic FAST work is already transient. Precise work additionally
+    // requires settled FAST CFD units, which ready(..., 3) does not create.
     await ready(
       async ({ generationId }) => {
         const engine = new EngineClient("http://unused.invalid");
@@ -6843,7 +6845,6 @@ describe("progressive CPU admission", () => {
         await db.transaction(async (transaction) => {
           const connection = transaction as unknown as DB;
           for (const uransRecoveryVersion of [undefined, null, 13, 15]) {
-            const jit = uransRecoveryVersion == null ? "on" : "off";
             await connection.execute(sql`SELECT set_config('jit', ${jit}, true)`);
             expect(
               await admitProgressiveCfdBatch(connection, engine, {
@@ -6859,33 +6860,41 @@ describe("progressive CPU admission", () => {
         expect(submit).not.toHaveBeenCalled();
         // At 500 m/s the current supersonic policy selects physical-time rhoPimpleFoam.
         const waiting =
-          await db.execute(sql`SELECT unit.attempts, unit.state, unit.recipe->'selection'->>'solver' AS family
+          await db.execute(sql`SELECT work.stage, unit.attempts, unit.state, unit.recipe->'selection'->>'solver' AS family
         FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id WHERE work.generation_id = ${generationId}`);
         expect(waiting.length).toBeGreaterThan(0);
         for (const unit of waiting)
           expect(unit).toMatchObject({
+            stage: 2,
             state: "pending",
             attempts: 0,
             family: "rhoPimpleFoam",
           });
-        expect(
-          await admitProgressiveCfdBatch(db, engine, {
-            solverBudgetVersion: 2,
-            meshRecoveryVersion: 1,
-            uransRecoveryVersion: 14,
-          }),
-        ).toMatchObject({ kind: "attempted", outcome: { kind: "submitted" } });
+        await db.transaction(async (transaction) => {
+          const connection = transaction as unknown as DB;
+          await connection.execute(sql`SELECT set_config('jit', ${jit}, true)`);
+          expect(
+            await admitProgressiveCfdBatch(connection, engine, {
+              solverBudgetVersion: 2,
+              meshRecoveryVersion: 1,
+              uransRecoveryVersion: 14,
+            }),
+          ).toMatchObject({ kind: "attempted", stage: 2, outcome: { kind: "submitted" } });
+          const [settings] = await connection.execute(sql`SELECT current_setting('jit') AS jit`);
+          expect(settings.jit).toBe(jit);
+        });
         expect(submit).toHaveBeenCalledTimes(1);
         expect(submit.mock.calls[0][0]).toMatchObject({
           expected_urans_recovery_version: 14,
           solver: {
             force_transient: true,
             flow_solver_family: "rhoPimpleFoam",
+            urans_fidelity: "precalc",
           },
         });
       },
       [500],
-      3,
+      2,
     );
   });
 
@@ -6908,18 +6917,19 @@ describe("progressive CPU admission", () => {
             meshRecoveryVersion: 1,
             uransRecoveryVersion: null,
           }),
-        ).toMatchObject({ kind: "attempted", outcome: { kind: "submitted" } });
+        ).toMatchObject({ kind: "attempted", stage: 2, outcome: { kind: "submitted" } });
+        expect(submit).toHaveBeenCalledTimes(1);
         expect(submit.mock.calls[0][0].solver?.force_transient).toBe(false);
         const waiting =
           await db.execute(sql`SELECT unit.state, unit.attempts FROM progressive_cfd_units unit
         JOIN progressive_work work ON work.id = unit.work_id WHERE work.generation_id = ${generationId}
-        AND unit.recipe->'selection'->>'solver' = 'rhoCentralFoam'`);
+        AND unit.recipe->'selection'->>'solver' = 'rhoPimpleFoam'`);
         expect(waiting.length).toBeGreaterThan(0);
         for (const unit of waiting)
           expect(unit).toMatchObject({ state: "pending", attempts: 0 });
       },
       [500, 32.173],
-      3,
+      2,
     );
   });
 
@@ -8652,18 +8662,30 @@ describe("progressive execution stop and settlement", () => {
               (SELECT to_jsonb(u) FROM progressive_cfd_units u WHERE u.id=${exhausted.id}::uuid) AS unit,
               (SELECT to_jsonb(e) FROM progressive_cfd_budget_extensions e WHERE e.unit_id=${exhausted.id}::uuid) AS extension`);
             const unchangedSibling = await siblingState();
-            const refuseSibling = async (name: string, mutation: SQL | ((connection: DB) => Promise<void>)) => {
+            const refuseSibling = async (name: string, mutation: SQL | ((connection: DB) => Promise<void>), expected?: string) => {
               const refused = new Error(name);
               await expectFixtureRollback(tx.transaction(async nested => {
                 const bad = nested as unknown as DB;
                 if (typeof mutation === 'function') await mutation(bad);
                 else await bad.execute(mutation);
-                await expect(recover(bad, chosen), `${name}: preview`).rejects.toThrow();
-                await expect(recover(bad, chosen, { apply: true, manifest: reviewed.manifest }), `${name}: apply`).rejects.toThrow();
+                await expect(recover(bad, chosen), `${name}: preview`).rejects.toThrow(expected);
+                await expect(recover(bad, chosen, { apply: true, manifest: reviewed.manifest }), `${name}: apply`).rejects.toThrow(expected);
                 expect(await bad.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
                 throw refused;
               }), refused);
             };
+            for (const outcome of ['failed', 'complete', 'cancelled'] as const)
+              await refuseSibling(`ineligible source: ${outcome}`, sql`UPDATE progressive_cfd_attempts
+                SET outcome=${outcome},finished_at=CASE WHEN ${outcome}='cancelled' THEN finished_at ELSE NULL END
+                WHERE token=${exhausted.token}::uuid`, 'sibling source attempt lacks a finished failure or completion');
+            const completeSource = new Error('rollback finished complete source');
+            await expectFixtureRollback(tx.transaction(async nested => {
+              const completed = nested as unknown as DB;
+              await completed.execute(sql`UPDATE progressive_cfd_attempts SET outcome='complete' WHERE token=${exhausted.token}::uuid`);
+              expect(await recover(completed, chosen)).toMatchObject({ outcome: 'eligible', requeued: false });
+              await expect(recover(completed, chosen, { apply: true, manifest: reviewed.manifest })).rejects.toThrow('preview pins changed');
+              throw completeSource;
+            }), completeSource);
             for (const [name, mutation] of [
               ['running child', sql`UPDATE sim_jobs SET status='running' WHERE id=${sibling.id}::uuid`],
               ['child completed a case', sql`UPDATE sim_jobs SET completed_cases=1 WHERE id=${sibling.id}::uuid`],
