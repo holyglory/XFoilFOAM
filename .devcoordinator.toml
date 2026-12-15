@@ -1361,8 +1361,7 @@ timeout_seconds = 900
 timeout_seconds = 900
 
 [test.cfd-selection]
-# Shared capacity waits count against the suite clock before each phase.
-# Keep the per-test limits and allow time for admission and Postgres cleanup.
+# Includes queue and database cleanup time.
 timeout_seconds = 10800
 
 [test.cfd-selection.postgres]
@@ -5078,7 +5077,7 @@ command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typechec
 timeout_seconds = 1800
 
 [test.stored-media-recovery]
-# Includes admission between schema, seed, integration and cleanup phases.
+# Includes admission between phases.
 timeout_seconds = 10800
 
 [test.quarantine-schema-recovery]
@@ -5329,7 +5328,7 @@ command = [".venv/bin/python", "-m", "scripts.materials.checkpoint_placement_con
 retained_artifacts = [{ name = "placement-receipt", path = ".codex-artifacts/checkpoint-placement/receipt", max_bytes = 16777216 }]
 
 
-# Combined frozen-snapshot proof. Parent starts only after the lock commit is integrated.
+# Test the integrated frozen snapshot.
 [test.ingestion-recovery-final]
 timeout_seconds = 10800
 
@@ -5508,7 +5507,7 @@ port = false
 route = false
 timeout_seconds = 300
 
-# Lossless transport representation: isolated DB, no production access.
+# Lossless transport in an isolated DB.
 [test.progressive-report-payloads]
 timeout_seconds = 3600
 
@@ -5567,8 +5566,7 @@ timeout_seconds = 600
 requires = ["schema"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
 
-# Mutates only this test graph's isolated storage switch after legacy and mixed
-# fixtures finish. Serialized by the actual singleton/fixture state dependency.
+# Serialize the isolated switch after both legacy and mixed fixtures.
 [[test.progressive-report-payloads.check]]
 name = "activate-normalized-writes"
 tier = "development"
@@ -5921,8 +5919,7 @@ requires=["workspace"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","terminal evidence inventory preserves exact ownership|recovers an authenticated mixed RANS promotion from a fresh stage-2 execution|progressive remote dispatch pins one exact request|progressive remote dispatch composes only after authenticated capabilities"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
-# Exact per-attempt shortening boundary: disposable schema, real 0207/0208,
-# verified compressed object transport and the installed app/consumer contracts.
+# Disposable 0207/0208 schema with verified objects and installed consumers.
 [test.attempt-history-settlement]
 timeout_seconds = 1200
 
@@ -6461,9 +6458,7 @@ tier = "development"
 timeout_seconds = 1800
 command = ["/bin/bash", "scripts/dev/verify-sweeper-retention-image.sh"]
 
-# One focused candidate graph for the shared stalled-campaign recovery batch.
-# Every database case owns its own PostgreSQL fixture. Existing release graphs
-# remain independent; this block creates no delivery target or publication step.
+# Separate Postgres per case. No deployment or publication step.
 [test.stalled-campaign-recovery]
 timeout_seconds=28800
 
