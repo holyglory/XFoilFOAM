@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -25,6 +26,7 @@ from airfoilfoam import evidence_store
 from airfoilfoam.evidence_store import (
     ARCHIVE_FORMAT,
     ArchiveRecord,
+    EvidenceCapacityError,
     EvidenceHydrationError,
     EvidenceObjectStore,
     EvidenceStoreError,
@@ -55,6 +57,43 @@ from airfoilfoam.evidence_runtime import (
     hydrated_volume_render_source,
     verify_remote_evidence_restore,
 )
+
+
+@pytest.fixture(autouse=True)
+def _toy_archive_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep toy restores independent of unrelated usage on a large host disk."""
+    disk_usage = shutil.disk_usage
+    root = tmp_path.resolve()
+    write_budget = 16 * 1024**2
+
+    def fixture_disk_usage(path):
+        usage = disk_usage(path)
+        if not Path(path).resolve().is_relative_to(root):
+            return usage
+        # Check physical space before fixture writes, and again for every
+        # restore. Never invent free bytes or intercept filesystem write errors.
+        if usage.free < 4 * 1024**3 + write_budget:
+            raise EvidenceCapacityError(
+                "toy evidence fixture needs 4 GiB physical reserve plus "
+                f"{write_budget} bytes for writes; actual free: {usage.free}"
+            )
+        if usage.free - max(4 * 1024**3, int(usage.total * 0.10)) >= write_budget:
+            return usage
+        # If tmp_path shares a pressured large disk, model a small dedicated
+        # volume only for this test's paths; production still
+        # computes its unchanged 4 GiB / 10% reserve and extraction limit.
+        total = min(usage.total, 16 * 1024**3)
+        free = min(usage.free, 8 * 1024**3, total)
+        return type(usage)(total, total - free, free)
+
+    fixture_disk_usage(root)
+    # shutil is a shared module: replace only evidence_store's view so sibling
+    # suites and the physical preflight continue to see the real filesystem.
+    monkeypatch.setattr(
+        evidence_store,
+        "shutil",
+        SimpleNamespace(**{**vars(shutil), "disk_usage": fixture_disk_usage}),
+    )
 
 
 class FakePreconditionFailed(Exception):
@@ -1379,9 +1418,45 @@ def test_verified_archive_extractor_rejects_manifest_excluded_member_even_if_lis
     assert not destination.exists()
 
 
+@pytest.mark.parametrize(
+    ("total", "free", "expected"),
+    [
+        pytest.param(32 * 1024**3, 4 * 1024**3 - 1, 0, id="below-4gib"),
+        pytest.param(32 * 1024**3, 4 * 1024**3, 0, id="at-4gib"),
+        pytest.param(32 * 1024**3, 4 * 1024**3 + 123, 123, id="above-4gib"),
+        pytest.param(100 * 1024**3, 9 * 1024**3, 0, id="below-ten-percent"),
+        pytest.param(100 * 1024**3, 10 * 1024**3, 0, id="at-ten-percent"),
+        pytest.param(100 * 1024**3, 10 * 1024**3 + 123, 123, id="above-ten-percent"),
+        pytest.param(4096 * 1024**3, 1024 * 1024**3, 256 * 1024**3, id="extraction-cap"),
+    ],
+)
+def test_safe_extraction_capacity_preserves_production_reserves_and_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: int, free: int, expected: int
+) -> None:
+    inspected = []
+
+    def disk_usage(path):
+        inspected.append(path)
+        return SimpleNamespace(total=total, used=total - free, free=free)
+
+    monkeypatch.setattr(evidence_store.shutil, "disk_usage", disk_usage)
+
+    assert evidence_store._safe_extraction_capacity(tmp_path / "absent" / "restored") == expected
+    assert inspected == [tmp_path]
+
+
+@pytest.mark.parametrize(
+    ("total", "reserve"),
+    [(32 * 1024**3, 4 * 1024**3), (100 * 1024**3, 10 * 1024**3)],
+    ids=["4gib", "ten-percent"],
+)
+@pytest.mark.parametrize("headroom", [-1, 0, 1], ids=["one-byte-short", "exact-fit", "spare-byte"])
 def test_verified_archive_extractor_reserves_free_space_before_selected_write(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    total: int,
+    reserve: int,
+    headroom: int,
 ) -> None:
     payload = b"x" * 128
     manifest = _valid_manifest({"openfoam/system/controlDict": payload})
@@ -1395,25 +1470,94 @@ def test_verified_archive_extractor_reserves_free_space_before_selected_write(
             ]
         ),
     )
+    archive_bytes = archive.read_bytes()
+    available = len(manifest) + len(payload) + headroom
+    free = reserve + available
     monkeypatch.setattr(
-        evidence_store,
-        "_safe_extraction_capacity",
-        lambda _destination: len(manifest) + 32,
+        evidence_store.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(total=total, used=total - free, free=free),
     )
     destination = tmp_path / "capacity-restored"
 
-    with pytest.raises(
-        EvidenceHydrationError,
-        match="exceed safe local restore capacity",
-    ):
-        extract_verified_evidence_archive(
+    if headroom < 0:
+        with pytest.raises(EvidenceCapacityError, match="exceed safe local restore capacity"):
+            extract_verified_evidence_archive(
+                archive,
+                destination,
+                compression="zstd",
+                include_prefixes=("openfoam",),
+            )
+        assert not destination.exists()
+    else:
+        assert extract_verified_evidence_archive(
             archive,
             destination,
             compression="zstd",
             include_prefixes=("openfoam",),
-        )
+        ) == 1
+        assert (destination / "evidence_manifest.json").read_bytes() == manifest
+        assert (destination / "openfoam/system/controlDict").read_bytes() == payload
+
+    assert archive.read_bytes() == archive_bytes
+
+
+@pytest.mark.parametrize(
+    ("total", "free"),
+    [(32 * 1024**3, 4 * 1024**3 - 1), (100 * 1024**3, 9 * 1024**3)],
+    ids=["4gib", "ten-percent"],
+)
+def test_remote_archive_capacity_refusal_preserves_source_before_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: int, free: int
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_source_tree(source)
+    record = create_tar_zst(source, tmp_path / "evidence.tar.zst")
+    client = _FakeStorageClient()
+    store, pointer = _publish_record(tmp_path, record, client)
+    archive_bytes = record.path.read_bytes()
+    monkeypatch.setattr(
+        evidence_store.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(total=total, used=total - free, free=free),
+    )
+    destination = tmp_path / "refused.tar.zst"
+
+    with pytest.raises(EvidenceCapacityError, match="insufficient safe free space"):
+        store.materialize_remote_archive(pointer, destination)
 
     assert not destination.exists()
+    assert not list(tmp_path.glob(".refused.tar.zst*"))
+    assert client.downloads == 0
+    assert record.path.read_bytes() == archive_bytes
+    assert read_remote_pointer(tmp_path / "pointer.json") == pointer
+
+
+def test_remote_archive_enospc_removes_partial_download_and_preserves_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_source_tree(source)
+    record = create_tar_zst(source, tmp_path / "evidence.tar.zst")
+    client = _FakeStorageClient()
+    store, pointer = _publish_record(tmp_path, record, client)
+    archive_bytes = record.path.read_bytes()
+
+    def exhausted_download(_blob, filename, **_kwargs):
+        Path(filename).write_bytes(b"partial archive")
+        raise OSError(errno.ENOSPC, "disk filled during download")
+
+    monkeypatch.setattr(_FakeBlob, "download_to_filename", exhausted_download)
+    destination = tmp_path / "full.tar.zst"
+
+    with pytest.raises(EvidenceCapacityError, match="download exhausted safe local storage") as error:
+        store.materialize_remote_archive(pointer, destination)
+
+    assert error.value.__cause__.errno == errno.ENOSPC
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".full.tar.zst*"))
+    assert record.path.read_bytes() == archive_bytes
+    assert read_remote_pointer(tmp_path / "pointer.json") == pointer
 
 
 def test_verified_archive_extractor_rejects_unbounded_remote_pointer(
