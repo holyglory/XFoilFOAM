@@ -5,11 +5,13 @@ import {
   verifiedProgressiveReportMember,
 } from "./progressive-report-reader";
 import { sql } from "drizzle-orm";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { DB } from "./client";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import {
   resolveProgressiveReportedPoint,
   resolveValidatedProgressivePoint,
+  type progressiveReportedPointSources,
   validateStoredProgressiveReport,
   type ProgressiveRemoteReport,
 } from "./progressive-remote-report";
@@ -43,7 +45,7 @@ type VerifiedMember = NonNullable<
 interface PreparedSource {
   source: PointSource;
   signature: string;
-  storage: { member: VerifiedMember } | { version: string };
+  storage: { member?: VerifiedMember; version: string };
 }
 const preparedReports = new WeakMap<
   ProgressiveRemoteEvidenceReference,
@@ -54,14 +56,38 @@ const preparedReports = new WeakMap<
 // prepare again. A normalized result is itself immutable and content-addressed.
 const rowVersion = sql`concat(tableoid::text, '/', xmin::text, '/', ctid::text)`;
 
-async function stillStored(db: DB, prepared: PreparedSource) {
-  if ("member" in prepared.storage)
-    return recheckRemoteReportMember(db, prepared.storage.member);
-  const report = prepared.source.report;
+/** Pin the small storage identity, never the report/result body, until commit. */
+export async function pinPreparedProgressiveRemoteReport(
+  db: DB,
+  report: ProgressiveRemoteReport,
+  signature: string,
+  version: string,
+  member?: VerifiedMember,
+) {
   const [row] = await db.execute(sql`SELECT 1 FROM progressive_remote_reports
     WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}
-      AND content_signature=${prepared.signature} AND ${rowVersion}=${prepared.storage.version}`);
-  return Boolean(row);
+      AND content_signature=${signature} AND ${rowVersion}=${version} FOR SHARE`);
+  if (!row) return false;
+  if (!member) return true;
+  // The locked report pins its archive pointer; the catalog's immutable
+  // bundle/member rows supply the exact generation and byte identity.
+  return recheckRemoteReportMember(db, member);
+}
+
+async function stillStored(db: DB, prepared: PreparedSource) {
+  return pinPreparedProgressiveRemoteReport(db, prepared.source.report, prepared.signature,
+    prepared.storage.version, prepared.storage.member);
+}
+
+type PreparedReportRead = (db: DB, executionId: string, reference: ProgressiveRemoteEvidenceReference) => Promise<{
+  report: ProgressiveRemoteReport;
+  sources: ReturnType<typeof progressiveReportedPointSources>;
+} | undefined>;
+const preparedReportReads = new AsyncLocalStorage<PreparedReportRead>();
+
+/** Only an outer server operation supplies already authenticated frozen bodies. */
+export function withPreparedProgressiveRemoteEvidenceReports<T>(read: PreparedReportRead, action: () => Promise<T>) {
+  return preparedReportReads.run(read, action);
 }
 
 export function recheckPreparedEvidenceReport(db: DB, reference: ProgressiveRemoteEvidenceReference) {
@@ -147,6 +173,21 @@ async function resolveEvidence(
       );
     return { ...source, envelope };
   }
+  const operation = !prepare && await preparedReportReads.getStore()?.(db, input.engineJobId, reference);
+  if (operation) {
+    const report = operation.report;
+    const candidates = operation.sources.filter(({ polar, point }) =>
+      polar.speed === envelope.request.speeds![0] && polar.chord === envelope.request.chord_lengths![0] &&
+      point.aoa_deg === input.aoaDeg && (point.case_slug ?? null) === input.engineCaseSlug);
+    if (candidates.length !== 1)
+      throw new ProgressiveRemoteEvidenceConflict("Reported point is missing or has competing source generations");
+    const [source] = candidates;
+    if (report.assignmentSignature !== envelope.contentSignature || report.solverId !== input.solverId ||
+        report.promiseId !== input.promiseId || report.executionId !== input.engineJobId ||
+        report.sequence !== reference.sequence || source.contentSignature !== reference.pointContentSignature)
+      throw new ProgressiveRemoteEvidenceConflict("Prepared point owner or exact signed report source changed");
+    return { ...source, envelope, report };
+  }
   const [stored] =
     await db.execute(sql`SELECT resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,
     content_signature, ${rowVersion} AS source_version FROM progressive_remote_reports
@@ -201,7 +242,7 @@ async function resolveEvidence(
     const candidate: PreparedSource = {
       source: { ...selected },
       signature: validated.contentSignature,
-      storage: member ? { member } : { version: String(stored.source_version) },
+      storage: { member, version: String(stored.source_version) },
     };
     if (!(await stillStored(db, candidate)))
       throw new ProgressiveRemoteEvidenceConflict(

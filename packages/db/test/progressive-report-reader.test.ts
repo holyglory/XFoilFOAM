@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { analysisContentHash } from "../src/analysis-target";
 import { canonicalReportJson, parseReportJson, reportTextIdentity, reportValidationValue } from "../src/progressive-report-archive";
@@ -19,7 +20,7 @@ import * as workerOwnership from "../src/registered-worker-archive-owner";
 import { OPENCFD_2606_ENGINE } from "../../engine-client/src/engine-identity";
 import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execution";
 import * as reportProtocol from "../src/progressive-remote-report";
-import { validatePreparedProgressiveRemoteReport, withPreparedProgressiveRemoteRetention } from "../src/progressive-remote-retention";
+import { readProgressiveRemoteRetention, validatePreparedProgressiveRemoteReport, withPreparedProgressiveRemoteRetention } from "../src/progressive-remote-retention";
 import {
   withWorkerReportDeliveryConnection, withWorkerReportDeliveryReads, workerReportArchiveTimeout,
 } from "../src/progressive-report-reader";
@@ -272,6 +273,54 @@ async function retentionFixture(db: DB, messageBytes = 0) {
 }
 
 const noAttemptArchive = { read: async () => { throw new Error("Cancellation has no raw attempt archive"); } };
+
+it.each(["body", "signature", "relation", "successor", "absent"] as const)(
+  "pins warm retention bytes without a reader and refuses changed %s without another body read", async change => {
+    await isolated(async db => {
+      const { reference, table, archived } = await retentionFixture(db);
+      await db.execute(sql`UPDATE ${table} SET report=${archived.text}::jsonb,archive_bundle_id=NULL,archived_at=NULL`);
+      const validate = vi.spyOn(reportProtocol, "validateProgressiveRemoteReport");
+      try {
+        await withPreparedProgressiveRemoteRetention(db, reference.executionId, undefined, async () => {
+          expect(validate).toHaveBeenCalledOnce();
+          const execute = db.execute.bind(db);
+          const dialect = new PgDialect();
+          const reads = vi.spyOn(db, "execute").mockImplementation((query: SQL) => {
+            expect(dialect.sqlToQuery(query).sql).not.toContain("resolve_progressive_report");
+            return execute(query);
+          });
+          try {
+            // This isolated report intentionally has no inventory rows. The
+            // report proof still runs before the existing inventory gate.
+            expect(await readProgressiveRemoteRetention(db, reference.executionId)).toEqual({
+              kind: "waiting", reason: "source_inventory",
+            });
+            if (change === "body") await db.execute(sql`UPDATE ${table}
+              SET report=jsonb_set(report,'{status,message}','"changed without changing signature"'::jsonb)`);
+            if (change === "signature") await db.execute(sql`UPDATE ${table} SET content_signature=${"f".repeat(64)}`);
+            if (change === "relation") {
+              await db.execute(sql`ALTER TABLE ${table} RENAME TO previous_remote_reports`);
+              await db.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS SELECT * FROM previous_remote_reports`);
+            }
+            if (change === "successor") {
+              const next = { ...JSON.parse(archived.text), sequence: reference.sequence + 1 };
+              await db.execute(sql`INSERT INTO ${table}(sim_job_id,sequence,content_signature,report)
+                VALUES(${reference.executionId}::uuid,${next.sequence},${analysisContentHash(next)},${JSON.stringify(next)}::jsonb)`);
+            }
+            if (change === "absent") {
+              await db.execute(sql`DELETE FROM ${table}`);
+              expect(await readProgressiveRemoteRetention(db, reference.executionId)).toEqual({ kind: "waiting", reason: "final_report" });
+            } else {
+              await expect(readProgressiveRemoteRetention(db, reference.executionId)).rejects.toThrow("prepare again");
+            }
+            expect(validate).toHaveBeenCalledOnce();
+            expect(reads.mock.calls.some(([query]) => dialect.sqlToQuery(query).sql.includes("FOR SHARE"))).toBe(true);
+          } finally { reads.mockRestore(); }
+        });
+      } finally { validate.mockRestore(); }
+    });
+  },
+);
 
 it("prevalidates a large slow archive before a campaign lock and memoizes only its immutable operation value", async () => {
   const observer = createClient({ max: 1 });

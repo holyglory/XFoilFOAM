@@ -1,10 +1,10 @@
-import { freezeProgressiveReport, resolveStoredProgressiveReport, withPreparedRemoteReportReads, verifiedProgressiveReportMember, recheckRemoteReportMember } from "./progressive-report-reader";
+import { freezeProgressiveReport, resolveStoredProgressiveReport, withPreparedRemoteReportReads, verifiedProgressiveReportMember } from "./progressive-report-reader";
 import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { DB } from "./client";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import { readProgressiveEvidenceCustodyReceipt } from "./progressive-evidence-custody";
-import { recheckPreparedEvidenceReport, prepareProgressiveRemoteEvidence, resolveProgressiveRemoteEvidence, ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
+import { pinPreparedProgressiveRemoteReport, withPreparedProgressiveRemoteEvidenceReports, recheckPreparedEvidenceReport, prepareProgressiveRemoteEvidence, resolveProgressiveRemoteEvidence, ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
 import { prepareProgressiveRemoteReceiptReplay, readProgressiveRemoteEvidenceReceipt, type ProgressiveRemoteEvidenceDelivery } from "./progressive-remote-evidence-receipts";
 import type { AttemptEvidenceArchiveReader } from "./attempt-evidence-reader";
 import { hasAttemptEvidenceStoragePointer } from "./attempt-evidence-storage";
@@ -86,7 +86,7 @@ export function validatePreparedProgressiveRemoteReport(
 export async function withPreparedProgressiveRemoteRetention<T>(
   db: DB,
   executionId: string,
-  reader: AttemptEvidenceArchiveReader,
+  reader: AttemptEvidenceArchiveReader | undefined,
   action: () => Promise<T>,
   selectedAttempts?: readonly string[],
   additionalExecutionIds?: readonly string[],
@@ -101,25 +101,16 @@ export async function withPreparedProgressiveRemoteRetention<T>(
       (additionalExecutionIds === undefined || (current.requirePrepared &&
         additionalExecutionIds.every(id => current.additionalExecutionIds.has(id))))) return action();
   const attemptPointer=await hasAttemptEvidenceStoragePointer(db);
-  const [schema]=await db.execute(sql`SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('progressive_remote_reports')
-    AND attname='archived_at' AND NOT attisdropped) AS reports`);
-  if(!attemptPointer&&!schema?.reports)return action();
   const archivedAttempt=attemptPointer?sql`a.evidence_archive_id`:sql`NULL::uuid`;
-  const archivedReport=schema?.reports?sql`r.archived_at IS NOT NULL`:sql`false`;
   const rows=await db.execute(sql`SELECT e.result_attempt_id,e.remote_result_id,e.remote_result_attempt_id,e.point_content_signature,
     e.sequence,r.content_signature,a.aoa_deg,a.engine_case_slug,d.solver_id,d.promise_id,${archivedAttempt} AS archived_attempt
     FROM progressive_remote_evidence_receipts e JOIN result_attempts a ON a.id=e.result_attempt_id
     JOIN progressive_remote_reports r ON r.sim_job_id=e.sim_job_id AND r.sequence=e.sequence
     JOIN progressive_remote_dispatches d ON d.sim_job_id=e.sim_job_id
-    WHERE e.sim_job_id=${executionId}::uuid AND (${archivedAttempt} IS NOT NULL OR ${archivedReport})
+    WHERE e.sim_job_id=${executionId}::uuid
       ${selectedAttempts ? sql`AND NOT e.storage_only AND e.result_attempt_id IN
         (${sql.join(selectedAttempts.map(id => sql`${id}::uuid`), sql`,`)})` : sql``}
     ORDER BY e.result_attempt_id LIMIT 2049`);
-  if(!rows.length && additionalExecutionIds === undefined){
-    if(!schema?.reports)return action();
-    const [cold]=await db.execute(sql`SELECT 1 FROM progressive_remote_reports WHERE sim_job_id=${executionId}::uuid AND archive_bundle_id IS NOT NULL LIMIT 1`);
-    if(!cold)return action();
-  }
   if (rows.length > 2048)
     throw new Error(
       "Remote retention exceeds the bounded source-attempt inventory",
@@ -182,6 +173,7 @@ export async function withPreparedProgressiveRemoteRetention<T>(
       const source = await prepareProgressiveRemoteEvidence(db, delivery);
       if (!source) throw new Error("Remote retention source changed during preparation");
       if (row.archived_attempt) {
+        if (!reader) throw new Error("Original attempt reader is unavailable for retention preparation");
         const receipt = await prepareProgressiveRemoteReceiptReplay(db, delivery, reader);
         if (receipt?.resultAttemptId !== id) throw new Error("Remote retention attempt changed during preparation");
       }
@@ -204,16 +196,26 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     (SELECT DISTINCT ON(point_content_signature) sequence FROM progressive_remote_report_sources
       WHERE sim_job_id=${executionId}::uuid ORDER BY point_content_signature,sequence LIMIT 2049)
     UNION SELECT sequence FROM progressive_remote_diagnostic_receipts WHERE sim_job_id=${executionId}::uuid
+    UNION SELECT sequence FROM progressive_remote_evidence_receipts WHERE sim_job_id=${executionId}::uuid
     UNION ${latest}`;
   const others = await db.execute(sql`WITH keys AS (${keys})
-    SELECT r.sim_job_id,r.sequence,r.content_signature,r.report,dispatch.envelope FROM keys JOIN progressive_remote_reports r USING(sequence)
+    SELECT r.sim_job_id,r.sequence,r.content_signature,resolve_progressive_report(to_jsonb(r.*)) AS report,
+      concat(r.tableoid::text,'/',r.xmin::text,'/',r.ctid::text) AS source_version,dispatch.envelope
+    FROM keys JOIN progressive_remote_reports r USING(sequence)
     JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=r.sim_job_id
-    WHERE r.sim_job_id=${executionId}::uuid AND r.archived_at IS NOT NULL`);
+    WHERE r.sim_job_id=${executionId}::uuid
+      ${prepared.reports.size ? sql`AND r.sequence NOT IN (${sql.join([...prepared.reports.values()]
+        .map(entry => sql`${entry.report.sequence}`), sql`,`)})` : sql``}
+    LIMIT 4098`);
+  // Up to 2048 first-source reports, 2048 receipt anchors and one final report.
+  if (prepared.reports.size + others.length > 4097)
+    throw new Error("Remote retention exceeds the bounded report inventory");
   if (additionalExecutionIds?.length) others.push(...await db.execute(sql`SELECT latest.*,dispatch.envelope
     FROM progressive_remote_dispatches dispatch JOIN LATERAL (
-      SELECT sim_job_id,sequence,content_signature,report,archived_at FROM progressive_remote_reports
+      SELECT sim_job_id,sequence,content_signature,resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,
+        concat(tableoid::text,'/',xmin::text,'/',ctid::text) AS source_version FROM progressive_remote_reports
       WHERE sim_job_id=dispatch.sim_job_id ORDER BY sequence DESC LIMIT 1
-    ) latest ON latest.archived_at IS NOT NULL
+    ) latest ON true
     WHERE dispatch.sim_job_id IN (${sql.join([...prepared.additionalExecutionIds].map(id => sql`${id}::uuid`), sql`,`)})`));
   for (const row of others) {
     const owner=String(row.sim_job_id);
@@ -222,9 +224,9 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     try {
       const report=await resolveStoredProgressiveReport(db, "remote", row, owner);
       const pin=verifiedProgressiveReportMember(report);
-      if (!pin) throw new Error("Archived retention member lost its verified storage binding");
+      const version=String(row.source_version);
       remember(report, row.envelope as ProgressiveRemoteExecutionEnvelope, signature,
-        connection=>recheckRemoteReportMember(connection,pin));
+        connection=>pinPreparedProgressiveRemoteReport(connection,report,signature,version,pin));
     } catch (error) {
       if (owner === executionId || !(error instanceof Error) || error.name !== "Error" || "code" in error ||
           (error.cause instanceof Error && "code" in error.cause)) throw error;
@@ -238,13 +240,17 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     const entry=prepared.reports.get(key);
     if (!entry || entry.validated.contentSignature!==signature || !await entry.current(connection) ||
         prepared.reports.get(key)!==entry)
-      throw new ProgressiveRemoteEvidenceConflict("Archived retention report changed; prepare again");
+      throw new ProgressiveRemoteEvidenceConflict("Prepared retention report changed; prepare again");
     return entry.report;
   };
   return retentionContext.run(prepared, async () => {
     try {
-      return await withPreparedRemoteReportReads({executionId,read,
-        additionalExecutionIds:prepared.additionalExecutionIds,requirePrepared:prepared.requirePrepared},action);
+      return await withPreparedProgressiveRemoteEvidenceReports(async (connection, owner, reference) => {
+        if (owner !== executionId && !prepared.additionalExecutionIds.has(owner)) return undefined;
+        const report = await read(connection, reference.sequence, reference.reportContentSignature, owner);
+        return { report, sources: prepared.reports.get(reportKey(owner, reference.sequence))!.sources };
+      }, () => withPreparedRemoteReportReads({executionId,read,
+        additionalExecutionIds:prepared.additionalExecutionIds,requirePrepared:prepared.requirePrepared},action));
     } finally {
       prepared.reports.clear();
       prepared.deliveries.clear();
@@ -254,12 +260,25 @@ export async function withPreparedProgressiveRemoteRetention<T>(
   });
 }
 
-function retentionReport(
+async function retentionReport(
   db: DB,
-  row: { report?: unknown; content_signature?: unknown },
+  row: { report?: unknown; content_signature?: unknown; sequence?: unknown },
   executionId: string,
 ) {
+  const prepared = retentionContext.getStore();
+  if (prepared && (prepared.executionId === executionId || prepared.additionalExecutionIds.has(executionId))) {
+    const key = reportKey(executionId, Number(row.sequence));
+    const entry = prepared.reports.get(key);
+    if (!entry || entry.validated.contentSignature !== row.content_signature || !await entry.current(db))
+      throw new ProgressiveRemoteEvidenceConflict("Prepared retention report changed; prepare again");
+    return entry.report;
+  }
   return resolveStoredProgressiveReport(db, "remote", row, executionId);
+}
+
+function hasPreparedRetention(executionId: string) {
+  const prepared = retentionContext.getStore();
+  return prepared && (prepared.executionId === executionId || prepared.additionalExecutionIds.has(executionId));
 }
 
 export function progressivePointHasRetainedHistory(point: ReturnType<typeof progressiveReportedPointSources>[number]["point"]) {
@@ -300,7 +319,7 @@ export async function readProgressiveRemoteSourceClassifications(
     latest.report,latest.content_signature,latest.sequence,
     stopped.proof,stopped.proof_signature,stopped.engine_job_id AS stopped_engine_job_id
     FROM progressive_remote_dispatches dispatch JOIN sim_jobs job ON job.id=dispatch.sim_job_id
-    JOIN LATERAL (SELECT resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,content_signature,sequence FROM progressive_remote_reports
+    JOIN LATERAL (SELECT ${hasPreparedRetention(executionId) ? sql`NULL::jsonb` : sql`resolve_progressive_report(to_jsonb(progressive_remote_reports.*))`} AS report,content_signature,sequence FROM progressive_remote_reports
       WHERE sim_job_id=dispatch.sim_job_id ORDER BY sequence DESC LIMIT 1) latest ON true
     LEFT JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=dispatch.sim_job_id
     WHERE dispatch.sim_job_id=${executionId}::uuid`);
@@ -344,7 +363,7 @@ export async function readProgressiveRemoteSourceClassifications(
   if (sources.length > 2048) throw new Error("Remote diagnostic history exceeds its bounded source inventory");
   if (!sources.length) return [];
   const sequences = [...new Set(sources.map((source) => Number(source.sequence)))];
-  const reports = await db.execute(sql`SELECT report.sequence,resolve_progressive_report(to_jsonb(report.*)) AS report,report.content_signature,
+  const reports = await db.execute(sql`SELECT report.sequence,${hasPreparedRetention(executionId) ? sql`NULL::jsonb` : sql`resolve_progressive_report(to_jsonb(report.*))`} AS report,report.content_signature,
     inventory.inventory_signature,inventory.source_count
     FROM progressive_remote_reports report JOIN progressive_remote_report_inventories inventory USING (sim_job_id,sequence)
     WHERE report.sim_job_id=${executionId}::uuid AND report.sequence IN (
@@ -497,7 +516,7 @@ async function inspectRemoteSources(db: DB, executionId: string, allowMissingSib
   const [latest] =
     await db.execute(sql`SELECT report.report, report.sequence, report.content_signature,
       dispatch.envelope FROM progressive_remote_dispatches dispatch
-    JOIN LATERAL (SELECT resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report, sequence, content_signature FROM progressive_remote_reports
+    JOIN LATERAL (SELECT ${hasPreparedRetention(executionId) ? sql`NULL::jsonb` : sql`resolve_progressive_report(to_jsonb(progressive_remote_reports.*))`} AS report, sequence, content_signature FROM progressive_remote_reports
       WHERE sim_job_id = dispatch.sim_job_id ORDER BY sequence DESC LIMIT 1) report ON true
     WHERE dispatch.sim_job_id = ${executionId}::uuid`);
   if (!latest)

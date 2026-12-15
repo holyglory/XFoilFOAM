@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { verifyProgressiveRemoteEvidenceReceipt } from "./progressive-remote-evidence-receipt-fixture";
 import { verifyProgressivePolarImport } from "../../../apps/api/test/progressive-polar-import-fixture";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import type { JobResult } from "../../engine-client/src";
 import type { DB, Sql } from "../src/client";
 import {
@@ -10,6 +11,7 @@ import {
   progressiveArchiveManifestSha256,
 } from "./progressive-archive-data";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
+import { withPreparedProgressiveRemoteRetention } from "../src/progressive-remote-retention";
 import {
   assertProgressiveReportedManifest,
   prepareProgressiveRemoteEvidence,
@@ -115,6 +117,46 @@ export async function verifyProgressiveRemoteEvidenceSource(
   await expect(
     resolveProgressiveRemoteEvidence(db, { ...preparing, solverId: randomUUID() }),
   ).rejects.toThrow();
+  // Normal warm settlement constructs new delivery objects for each consumer.
+  // They must share the authenticated body, while pinning its current storage
+  // row under the campaign lock on every use.
+  await withPreparedProgressiveRemoteRetention(db, input.engineJobId, undefined, async () => {
+    const rollback = new Error("Restore prepared warm evidence lock fixture");
+    await expect(db.transaction(async (tx) => {
+      const connection = tx as unknown as DB;
+      await connection.execute(sql`SELECT campaign.id FROM sim_campaigns campaign
+        JOIN sim_jobs job ON job.campaign_id=campaign.id WHERE job.id=${input.engineJobId}::uuid FOR UPDATE OF campaign`);
+      const execute = connection.execute.bind(connection);
+      const dialect = new PgDialect();
+      const reads = vi.spyOn(connection, "execute").mockImplementation((query: SQL) => {
+        expect(dialect.sqlToQuery(query).sql).not.toContain("resolve_progressive_report");
+        return execute(query);
+      });
+      try {
+        let point: unknown;
+        for (let replay = 0; replay < 3; replay++) {
+          const checked = await resolveProgressiveRemoteEvidence(connection, {
+            ...input, progressiveEvidence: { ...input.progressiveEvidence },
+          });
+          expect(checked?.point).toEqual(source.point);
+          expect(Object.isFrozen(checked!.point)).toBe(true);
+          if (replay) expect(checked!.point).toBe(point);
+          point = checked!.point;
+        }
+        await expect(resolveProgressiveRemoteEvidence(connection, {
+          ...input, progressiveEvidence: { ...input.progressiveEvidence, pointContentSignature: "0".repeat(64) },
+        })).rejects.toThrow("source changed");
+        await connection.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS
+          SELECT * FROM public.progressive_remote_reports WHERE sim_job_id=${input.engineJobId}::uuid`);
+        // Same signed identifiers in a replacement relation are insufficient.
+        await expect(resolveProgressiveRemoteEvidence(connection, {
+          ...input, progressiveEvidence: { ...input.progressiveEvidence },
+        })).rejects.toThrow("prepare again");
+        expect(reads.mock.calls.some(([query]) => dialect.sqlToQuery(query).sql.includes("FOR SHARE"))).toBe(true);
+      } finally { reads.mockRestore(); }
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
   await db.transaction(async (tx) => {
     const connection = tx as unknown as DB;
     // A copy with the same identifiers and a changed body must invalidate

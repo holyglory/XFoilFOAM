@@ -24,6 +24,44 @@ import { verifyPublicationRecovery } from "./progressive-publication-recovery-fi
 import { verifyRetainedReports } from "./retained-report-fixture";
 import * as ingestion from "../../../apps/sweeper/src/ingest";
 
+// Exercise the real terminal settlement journey, including nested diagnostic
+// receipt transactions. Body reconstruction belongs before the campaign lock;
+// locked consumers must still pin the exact report row rather than skip proof.
+async function settleWithPreparedSourceReads(db: DB, executionId: string) {
+  const dialect = new PgDialect();
+  let preparedReads = 0;
+  let lockedPins = 0;
+  const observe = (connection: DB, inheritedLock = false): DB => {
+    let campaignLocked = inheritedLock;
+    return new Proxy(connection, {
+      get(target, key) {
+        if (key === "transaction") return (run: (tx: DB) => Promise<unknown>) =>
+          target.transaction(tx => run(observe(tx as unknown as DB, campaignLocked)));
+        if (key === "execute") return (query: SQL) => {
+          const text = dialect.sqlToQuery(query).sql.replace(/\s+/g, " ");
+          if (text.includes("FOR UPDATE OF campaign")) campaignLocked = true;
+          if (text.includes("resolve_progressive_report")) {
+            if (!campaignLocked) preparedReads++;
+            // These are the two production head blockers: the diagnostic
+            // inventory report read and the exact per-point source read.
+            if (/SELECT report\.sequence,.*resolve_progressive_report/.test(text) ||
+                text.includes("AS source_version FROM progressive_remote_reports"))
+              expect(campaignLocked, "Full source report read held the campaign lock").toBe(false);
+          }
+          if (campaignLocked && text.includes("FROM progressive_remote_reports") &&
+              text.includes("FOR SHARE") && text.includes("ctid::text")) lockedPins++;
+          return target.execute(query);
+        };
+        return Reflect.get(target, key);
+      },
+    });
+  };
+  const result = await settleProgressiveRemoteJob(observe(db), executionId);
+  expect(preparedReads).toBeGreaterThan(0);
+  expect(lockedPins).toBeGreaterThan(0);
+  return result;
+}
+
 async function verifyPhysicalHistoryBeforeTerminalDiagnostic(db: DB, terminal: ProgressiveRemoteReport) {
   const restore = new Error("Restore physical history before terminal diagnostic");
   await expect(db.transaction(async (transaction) => {
@@ -176,7 +214,7 @@ export async function verifyTerminalRemoteMaterialFailureIngest(
       const restoreSuccess = new Error("Restore material ingest success");
       await expect(connection.transaction(async (nested) => {
         const scoped = nested as unknown as DB;
-        expect(await settleProgressiveRemoteJob(scoped, executionId)).toMatchObject({
+        expect(await settleWithPreparedSourceReads(scoped, executionId)).toMatchObject({
           kind: "settled", counts: { complete: 0 },
         });
         const attempts = await scoped.execute(sql`SELECT id,status,valid_for_polar,evidence_payload

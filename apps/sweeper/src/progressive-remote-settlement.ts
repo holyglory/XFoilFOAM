@@ -747,7 +747,7 @@ export async function settleProgressiveRemoteJob(db: DB, executionId: string) {
     return withUnlockedPromotionHistory(db,prepared=>settleWithCurrentOwnership(db,executionId,prepared));
   };
   const reader=progressiveRetentionReader();
-  const result = await (reader ? withPreparedProgressiveRemoteRetention(db,executionId,reader,run) : run());
+  const result = await withPreparedProgressiveRemoteRetention(db,executionId,reader,run);
   // Settlement can release a valid attempt into a pointer-less gap before a
   // late classification. Wake the job verifier only after all ownership locks
   // and archive preparation contexts have been released; never await it here.
