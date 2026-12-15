@@ -1589,6 +1589,112 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     assert copies[0].is_file()
 
 
+_CLOSED_JOB_ENGINE_MODULES = (
+    "retention", "evidence_store", "evidence_runtime", "config", "jobs", "tasks", "force_coefficient_files",
+)
+
+
+def test_closed_maintenance_pins_every_engine_module_to_the_current_candidate(monkeypatch):
+    import runpy
+
+    repo = Path(__file__).resolve().parents[1]
+    operator = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-maintenance.py"))
+    source_package = operator["source_package"]
+    revision = "f" * 40
+    reads = []
+
+    def git_source(argv):
+        # Model Git's immutable reads so this also runs in sealed exports without .git.
+        assert argv[:3] == ["git", "-C", str(repo)]
+        if argv[3:] == ["rev-parse", "HEAD"]:
+            return revision.encode()
+        assert len(argv) == 5 and argv[3] == "show"
+        ref, path = argv[4].split(":", 1)
+        assert ref in (revision, operator["RUNTIME_BASE"])
+        reads.append((ref, path))
+        data = (repo / path).read_bytes()
+        return data if ref == revision else b"legacy source\n" + data
+
+    monkeypatch.setitem(source_package.__globals__, "command", git_source)
+    package = source_package(repo)
+    assert tuple(operator["ENGINE_MODULES"]) == _CLOSED_JOB_ENGINE_MODULES
+    paths = {name: f"src/airfoilfoam/{name}.py" for name in _CLOSED_JOB_ENGINE_MODULES}
+    assert package["revision"] == revision
+    assert package["engineHashes"] == {
+        name: hashlib.sha256((repo / path).read_bytes()).hexdigest() for name, path in paths.items()
+    }
+    assert {(ref, path) for ref, path in reads if path in paths.values()} == {
+        (revision, path) for path in paths.values()
+    }
+    fingerprint = operator["validate_sources"](package)
+    for name in _CLOSED_JOB_ENGINE_MODULES:
+        legacy = hashlib.sha256(b"legacy source\n" + (repo / paths[name]).read_bytes()).hexdigest()
+        assert operator["validate_sources"]({
+            **package, "engineHashes": {**package["engineHashes"], name: legacy},
+        }) != fingerprint
+        incomplete = {key: value for key, value in package["engineHashes"].items() if key != name}
+        with pytest.raises(ValueError, match="incomplete runtime dependency identity"):
+            operator["validate_sources"]({**package, "engineHashes": incomplete})
+    with pytest.raises(ValueError, match="incomplete runtime dependency identity"):
+        operator["validate_sources"]({
+            **package, "engineHashes": {**package["engineHashes"], "unexpected": "a" * 64},
+        })
+
+
+@pytest.mark.parametrize("module_name,fault", [
+    (None, None),
+    *((name, fault) for name in _CLOSED_JOB_ENGINE_MODULES for fault in ("missing", "no-origin", "changed")),
+])
+def test_closed_worker_probe_requires_every_exact_installed_engine_module(tmp_path, monkeypatch, module_name, fault):
+    import importlib.util
+    import runpy
+    import sys
+    from types import SimpleNamespace
+
+    import airfoilfoam.config as config
+
+    operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))
+    files = {name: _write(tmp_path / (name + ".py"), ("current " + name).encode()) for name in _CLOSED_JOB_ENGINE_MODULES}
+    hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
+    if fault == "changed":
+        files[module_name].write_bytes(b"old or modified installed source")
+    real_find_spec = importlib.util.find_spec
+    looked_up = []
+    settings_calls = []
+
+    def installed_module(fullname):
+        name = fullname.removeprefix("airfoilfoam.")
+        if name not in files:
+            return real_find_spec(fullname)
+        looked_up.append(name)
+        if name == module_name and fault == "missing":
+            return None
+        return SimpleNamespace(origin=None if name == module_name and fault == "no-origin" else str(files[name]))
+
+    class ModulesVerified(Exception):
+        pass
+
+    def runtime_settings():
+        settings_calls.append(True)
+        # Stop at the next boundary; never inspect a real worker job or installed wheels.
+        raise ModulesVerified
+
+    monkeypatch.setattr(importlib.util, "find_spec", installed_module)
+    monkeypatch.setattr(config, "get_settings", runtime_settings)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(operator["encoded"]({"engineHashes": hashes}).decode()))
+    if fault is None:
+        with pytest.raises(ModulesVerified):
+            exec(operator["WORKER_PROBE"], {})
+        assert looked_up == sorted(_CLOSED_JOB_ENGINE_MODULES)
+        assert settings_calls == [True]
+    else:
+        with pytest.raises(SystemExit) as refused:
+            exec(operator["WORKER_PROBE"], {})
+        reason = "source mismatch" if fault == "changed" else "module missing"
+        assert str(refused.value) == f"worker retention {reason}: {module_name}"
+        assert settings_calls == []
+
+
 def test_completed_sibling_replay_binds_both_the_original_stop_and_all_continuation_links():
     import runpy
     operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))

@@ -60,7 +60,9 @@ from pathlib import Path
 from airfoilfoam.config import get_settings
 req=json.load(sys.stdin)
 for name,sha in req["engineHashes"].items():
- p=Path(importlib.util.find_spec("airfoilfoam."+name).origin)
+ spec=importlib.util.find_spec("airfoilfoam."+name)
+ if spec is None or not spec.origin:raise SystemExit("worker retention module missing: "+name)
+ p=Path(spec.origin)
  if hashlib.sha256(p.read_bytes()).hexdigest()!=sha:raise SystemExit("worker retention source mismatch: "+name)
 s=get_settings()
 job=s.job_dir(req["id"])
@@ -311,9 +313,7 @@ def source_package(repo):
             "historicalNodeHashes": {p: digest(source(revision, p)) for p in HISTORICAL_NODE_READERS},
             "historicalGatewayHashes": {n: digest(source(revision, p)) for n,p in HISTORICAL_GATEWAY_MODULES.items()},
             "nodeHashes": {p: sorted({digest(source(ref, p)) for ref in (RUNTIME_BASE, revision)}) for p in NODE_FILES},
-            # The extracted parser is new source; keep the existing engine primitives pinned.
-            "engineHashes": {n: digest(source(revision if n == "force_coefficient_files" else RUNTIME_BASE,
-                                              f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
+            "engineHashes": {n: digest(source(revision, f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
 
 
 def run_remote(package, target):
