@@ -8603,6 +8603,42 @@ describe("progressive execution stop and settlement", () => {
             const tx = rawTx as unknown as DB;
             await archiveRows(tx);
             const sibling = await addUnusedSibling(tx);
+            // The producer job was cancelled after doing physical work. Its
+            // exhausted source attempt must be a finished failure, unlike the
+            // never-started cancelled child. Pin these fixture preconditions
+            // separately so a source mismatch survives the rollback probe.
+            const sources = await tx.execute(sql`SELECT source.token,source.unit_id,source.outcome,
+              source.finished_at IS NOT NULL AS finished,source.sim_job_id,source.execution_recipe_id,
+              receipt.result_attempt_id,receipt.evidence_signature,receipt.budget_guard_exhausted,
+              raw.aoa_deg,raw.engine_job_id,raw.engine_case_slug,raw.simulation_preset_revision_id,
+              raw.regime,raw.evidence_payload,raw.evidence_archive_id,child.parent_job_id,
+              child_claim.execution_recipe_id AS child_recipe_id,
+              dispatch.envelope->'scope'->>'recipeId' AS dispatch_recipe_id,
+              extension.source_evidence_signature AS extension_signature
+              FROM progressive_cfd_attempts source
+              JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=source.token
+              JOIN result_attempts raw ON raw.id=receipt.result_attempt_id AND raw.sim_job_id=source.sim_job_id
+              JOIN progressive_cfd_budget_extensions extension ON extension.source_attempt_token=source.token
+                AND extension.source_result_attempt_id=raw.id
+              JOIN progressive_cfd_attempts child_claim ON child_claim.token=extension.claim_attempt_token
+              JOIN sim_jobs child ON child.id=child_claim.sim_job_id
+              JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=source.sim_job_id
+              WHERE source.token=${exhausted.token}::uuid AND child.id=${sibling.id}::uuid`);
+            expect(sources, 'synthetic sibling has one exact source receipt').toHaveLength(1);
+            const [source] = sources;
+            expect(source, 'synthetic source matches the finished failed URANS producer').toMatchObject({
+              token: exhausted.token, unit_id: exhausted.id, outcome: 'failed', finished: true,
+              sim_job_id: fallback.composed.jobId, execution_recipe_id: envelope.scope.recipeId,
+              result_attempt_id: raw.id, budget_guard_exhausted: true, aoa_deg: exhausted.alpha,
+              engine_job_id: fallback.engineJobId, engine_case_slug: point.case_slug,
+              simulation_preset_revision_id: cell.simulationPresetRevisionId, regime: 'urans',
+              evidence_archive_id: null, parent_job_id: fallback.composed.jobId,
+              child_recipe_id: envelope.scope.recipeId, dispatch_recipe_id: envelope.scope.recipeId,
+            });
+            expect(source.evidence_signature, 'source receipt uses the application digest format').toMatch(/^[a-f0-9]{64}$/);
+            expect(source.evidence_signature, 'source receipt authenticates the unchanged raw payload')
+              .toBe(analysisContentHash(source.evidence_payload));
+            expect(source.extension_signature, 'sibling extension pins the source receipt digest').toBe(source.evidence_signature);
             const reviewed = await recover(tx, chosen);
             expect(reviewed).toMatchObject({ outcome: 'eligible', requeued: false });
             expect(reviewed.manifest.source.siblingContinuation).toMatchObject({ executionId: sibling.id, unitId: exhausted.id,
