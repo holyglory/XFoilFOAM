@@ -6857,6 +6857,7 @@ describe("progressive CPU admission", () => {
           }
         });
         expect(submit).not.toHaveBeenCalled();
+        // At 500 m/s the current supersonic policy selects physical-time rhoPimpleFoam.
         const waiting =
           await db.execute(sql`SELECT unit.attempts, unit.state, unit.recipe->'selection'->>'solver' AS family
         FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id WHERE work.generation_id = ${generationId}`);
@@ -6865,7 +6866,7 @@ describe("progressive CPU admission", () => {
           expect(unit).toMatchObject({
             state: "pending",
             attempts: 0,
-            family: "rhoCentralFoam",
+            family: "rhoPimpleFoam",
           });
         expect(
           await admitProgressiveCfdBatch(db, engine, {
@@ -6879,7 +6880,7 @@ describe("progressive CPU admission", () => {
           expected_urans_recovery_version: 14,
           solver: {
             force_transient: true,
-            flow_solver_family: "rhoCentralFoam",
+            flow_solver_family: "rhoPimpleFoam",
           },
         });
       },
