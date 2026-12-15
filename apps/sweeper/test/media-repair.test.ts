@@ -909,6 +909,25 @@ function scopedMediaObjectStore(initial:ResultMediaObjectStore|null) {
   }};
 }
 
+// Pool transactions use separate connections; this rollback fixture has one.
+// Parallel media registration must not open sibling savepoints together: one
+// refused write would roll back the later siblings' savepoints as well. Keep
+// every real transaction/fence, but queue siblings independently at each level
+// so nested transactions can finish without waiting on their own parent.
+function serializeRollbackSavepoints(connection:DB):DB {
+  let settled=Promise.resolve();
+  return new Proxy(connection,{get(target,property){
+    if (property==='transaction') return <T>(run:(tx:DB)=>Promise<T>,config?:Parameters<DB['transaction']>[1]):Promise<T>=>{
+      const pending=settled.then(()=>target.transaction(rawTx=>run(serializeRollbackSavepoints(rawTx as unknown as DB)),config));
+      // Only the queue tail recovers; callers still receive the real rejection.
+      settled=pending.then(()=>undefined,()=>undefined);
+      return pending;
+    };
+    const value=Reflect.get(target,property,target);
+    return typeof value==='function' && property!=='constructor'?value.bind(target):value;
+  }});
+}
+
 /** Extend the real stored-media journey. Synthetic solver evidence stays in
  * one rollback transaction; render responses create actual checksummed files. */
 async function withSelectedMediaRecovery(label:string, unsteady:boolean,
@@ -917,7 +936,7 @@ async function withSelectedMediaRecovery(label:string, unsteady:boolean,
   const configured=scopedMediaObjectStore(null);
   try {
     await db.transaction(async rawTx=>{
-      const connection=rawTx as unknown as DB;
+      const connection=serializeRollbackSavepoints(rawTx as unknown as DB);
       const fixture=await createSolvedResult(`selected-${label}`,{connection,unsteady,
         // A selected operator correction owns settled evidence. PRECALC media
         // publication can still enqueue FULL verification and is not settled.
@@ -5821,13 +5840,15 @@ describe("durable result media repair", () => {
         const outcome=await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]});
         expect(render).toHaveBeenCalled();
         expect(outcome,outcome.refused.map(item=>item.reason).join(', ')).toMatchObject({claimed:1,blocked:1,completed:0});
+        const reason='Selected media recovery refused: selected point, verdict, archive or settled ownership changed';
+        expect(outcome.refused).toEqual([{recoveryReceiptId:receiptId,reason}]);
         const [stopped]=await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id));
-        expect(stopped).toMatchObject({state:'blocked',claimToken:null,attemptCount:3,selectedRecoveryReceiptId:receiptId});
+        expect(stopped).toMatchObject({state:'blocked',claimToken:null,attemptCount:3,maxAttempts:3,
+          selectedRecoveryReceiptId:receiptId,lastError:reason});
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants)
+          .where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
         const after=await selectedMediaScientificState(connection,fixture);
-        expect(after.attempts).toEqual(before.attempts);
-        expect(after.classifications).toEqual(before.classifications);
-        expect(after.rows[0].currentResultAttemptId).toBeNull();
-        expect(after.rows[0].cl).toBe(before.rows[0].cl);
+        expect(after).toEqual({...before,rows:[{...before.rows[0],currentResultAttemptId:null}]});
         expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(mediaBefore);
       });
     });
