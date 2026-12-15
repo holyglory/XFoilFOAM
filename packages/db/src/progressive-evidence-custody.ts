@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { DB } from "./client";
 import {
   solverEvidenceArchives,
@@ -248,41 +248,37 @@ export async function readBoundProgressiveRawArchive(
     manifestSha256: upload.manifestSha256,
     manifestByteSize: upload.manifestByteSize,
   });
-  const members = await db
-    .select({
-      member: { memberPath: solverEvidenceArtifactMembers.memberPath },
-      artifact: {
-        resultId: solverEvidenceArtifacts.resultId,
-        resultAttemptId: solverEvidenceArtifacts.resultAttemptId,
-        kind: solverEvidenceArtifacts.kind,
-        sha256: solverEvidenceArtifacts.sha256,
-        byteSize: solverEvidenceArtifacts.byteSize,
-      },
-    })
-    .from(solverEvidenceArtifactMembers)
-    .innerJoin(
-      solverEvidenceArtifacts,
-      eq(solverEvidenceArtifacts.id, solverEvidenceArtifactMembers.artifactId),
-    )
-    .where(eq(solverEvidenceArtifactMembers.archiveId, archive.id));
-  const manifests = members.filter(
-    ({ member }) => member.memberPath === "evidence_manifest.json",
-  );
+  // Read this attempt's artifacts once, and summarize every archive link.
+  // A LEFT JOIN keeps missing or foreign-attempt artifacts in the rejection set.
+  const [members] = await db.execute<{
+    member_count_matches: boolean;
+    manifest_count_matches: boolean;
+    manifest_matches: boolean;
+    members_valid: boolean;
+  }>(sql`WITH artifacts AS MATERIALIZED (
+    SELECT id,result_id,result_attempt_id,kind,sha256,byte_size
+    FROM ${solverEvidenceArtifacts}
+    WHERE result_attempt_id=${retained.resultAttemptId}
+  ) SELECT count(*)=${upload.bundledFileCount + 1} AS member_count_matches,
+    count(*) FILTER (WHERE m.member_path='evidence_manifest.json')=1 AS manifest_count_matches,
+    count(*) FILTER (WHERE m.member_path='evidence_manifest.json'
+      AND a.kind='manifest' AND a.sha256=${upload.manifestSha256}
+      AND a.byte_size=${upload.manifestByteSize})=1 AS manifest_matches,
+    count(*) FILTER (WHERE a.result_id IS DISTINCT FROM ${retained.resultId}
+      OR a.result_attempt_id IS DISTINCT FROM ${retained.resultAttemptId}
+      OR a.sha256 IS NULL OR octet_length(a.sha256)<>64
+      OR translate(a.sha256,'0123456789abcdefABCDEF','')<>''
+      OR a.byte_size IS NULL OR a.byte_size<0
+      OR a.byte_size>${Number.MAX_SAFE_INTEGER})=0 AS members_valid
+    FROM ${solverEvidenceArtifactMembers} m
+    LEFT JOIN artifacts a ON a.id=m.artifact_id
+    WHERE m.archive_id=${archive.id}`);
   if (
-    members.length !== upload.bundledFileCount + 1 ||
-    manifests.length !== 1 ||
-    manifests[0]!.artifact.kind !== "manifest" ||
-    manifests[0]!.artifact.sha256 !== upload.manifestSha256 ||
-    manifests[0]!.artifact.byteSize !== upload.manifestByteSize ||
-    members.some(
-      ({ artifact: member }) =>
-        member.resultId !== retained.resultId ||
-        member.resultAttemptId !== retained.resultAttemptId ||
-        !member.sha256 ||
-        !/^[a-f0-9]{64}$/i.test(member.sha256) ||
-        !Number.isSafeInteger(member.byteSize) ||
-        Number(member.byteSize) < 0,
-    )
+    !members ||
+    members.member_count_matches !== true ||
+    members.manifest_count_matches !== true ||
+    members.manifest_matches !== true ||
+    members.members_valid !== true
   )
     throw new Error(
       "Archive custody requires every authenticated manifest member",

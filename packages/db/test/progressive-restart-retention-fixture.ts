@@ -1,10 +1,21 @@
 import { sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { expect, vi } from "vitest";
 import type { DB } from "../src/client";
 import { EngineClient } from "../../engine-client/src";
-import type { ProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
+import {
+  readBoundProgressiveRawArchive,
+  type ProgressiveEvidenceCustodyReceipt,
+} from "../src/progressive-evidence-custody";
+import {
+  solverEvidenceArchives,
+  solverEvidenceArtifactMembers,
+  solverEvidenceArtifacts,
+  solverEvidenceBlobs,
+  syncBrokeredEvidenceUploads,
+} from "../src/schema";
 import type { ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import { reclaimProgressiveRestartState } from "../../../apps/sweeper/src/progressive-restart-retention";
 import { registeredWorkerArchiveOwner } from "../src/registered-worker-archive-owner";
@@ -43,6 +54,92 @@ print(json.dumps({name:json.dumps(value, sort_keys=True, indent=2)+'\\n' for nam
       },
     ),
   );
+}
+
+export async function rawArchiveMemberFixture(
+  db: DB,
+  receipt: ProgressiveEvidenceCustodyReceipt,
+) {
+  // Transaction-local copies permit corrupt historical shapes without disabling
+  // canonical ownership/immutability guards or changing persistent evidence.
+  for (const name of [
+    "solver_evidence_artifacts",
+    "solver_evidence_artifact_members",
+    "solver_evidence_archives",
+    "solver_evidence_blobs",
+    "sync_brokered_evidence_uploads",
+  ]) {
+    await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} ON COMMIT DROP
+      AS TABLE public.${sql.identifier(name)} WITH NO DATA`);
+  }
+  const canonical = {
+    resultId: randomUUID(),
+    resultAttemptId: randomUUID(),
+    artifactId: randomUUID(),
+    archiveId: randomUUID(),
+  };
+  const manifestId = randomUUID();
+  const fileId = randomUUID();
+  const blobId = randomUUID();
+  const boundAt = new Date(receipt.boundAt);
+  const { source, remote, brokeredUploadId } = receipt;
+  const owner = {
+    resultId: canonical.resultId,
+    resultAttemptId: canonical.resultAttemptId,
+    airfoilId: randomUUID(),
+  };
+  await db.insert(solverEvidenceArtifacts).values([
+    { ...owner, id: canonical.artifactId, kind: "engine_bundle",
+      storageKey: remote.objectKey, mimeType: "application/zstd",
+      sha256: remote.storedSha256, byteSize: remote.storedByteSize },
+    { ...owner, id: manifestId, kind: "manifest",
+      storageKey: `${remote.objectKey}.manifest`, mimeType: "application/json",
+      sha256: remote.manifestSha256, byteSize: remote.manifestByteSize },
+    { ...owner, id: fileId, kind: "log",
+      storageKey: `${remote.objectKey}.log`, mimeType: "text/plain",
+      sha256: "a".repeat(64), byteSize: 64 },
+  ]);
+  await db.insert(solverEvidenceBlobs).values({
+    id: blobId, backend: "gcs", compression: "zstd", mimeType: "application/zstd",
+    bucket: remote.bucket, objectKey: remote.objectKey, generation: remote.generation,
+    crc32c: remote.crc32c, sha256: remote.storedSha256, byteSize: remote.storedByteSize,
+    uncompressedTarSha256: remote.tarSha256, uncompressedTarByteSize: remote.tarByteSize,
+    verifiedAt: boundAt,
+  });
+  await db.insert(solverEvidenceArchives).values({
+    id: canonical.archiveId, resultId: canonical.resultId,
+    resultAttemptId: canonical.resultAttemptId, sourceArtifactId: canonical.artifactId,
+    blobId, state: "current",
+  });
+  await db.insert(syncBrokeredEvidenceUploads).values({
+    ...remote, id: brokeredUploadId, idempotencyKey: randomUUID(),
+    promiseId: source.promiseId, promisePointId: randomUUID(), solverId: source.solverId,
+    sourceInstanceId: "restart-retention-fixture", remoteResultId: source.remoteResultId,
+    remoteResultAttemptId: source.remoteResultAttemptId, engineJobId: source.engineJobId,
+    engineCaseSlug: source.engineCaseSlug, aoaDeg: source.aoaDeg,
+    canonicalResultId: canonical.resultId, canonicalResultAttemptId: canonical.resultAttemptId,
+    canonicalArtifactId: canonical.artifactId, state: "bound", boundAt, verifiedAt: boundAt,
+  });
+  await db.insert(solverEvidenceArtifactMembers).values([
+    { archiveId: canonical.archiveId, artifactId: manifestId, memberPath: "evidence_manifest.json" },
+    { archiveId: canonical.archiveId, artifactId: fileId, memberPath: "solver.log" },
+  ]);
+  const checkManifest = vi.fn((manifest: Pick<
+    ProgressiveEvidenceCustodyReceipt["remote"],
+    "manifestSha256" | "manifestByteSize"
+  >) => {
+    expect(manifest).toEqual({
+      manifestSha256: remote.manifestSha256,
+      manifestByteSize: remote.manifestByteSize,
+    });
+  });
+  return {
+    fileId, manifestId, canonical, checkManifest,
+    expected: { remote, canonical, boundAt: boundAt.toISOString() },
+    read: (connection: DB = db) => readBoundProgressiveRawArchive(
+      connection, source, canonical, brokeredUploadId, checkManifest,
+    ),
+  };
 }
 
 export async function verifyProgressiveRestartRetention(

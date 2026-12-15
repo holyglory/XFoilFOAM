@@ -1,8 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
+import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { DB, ProgressiveEvidenceCustodyReceipt } from "@aerodb/db";
-import { canonicalAnalysisJson } from "@aerodb/db";
-import { brokeredRetentionMetadata } from "../../../packages/db/test/progressive-restart-retention-fixture";
+import { canonicalAnalysisJson, createClient } from "@aerodb/db";
+import {
+  brokeredRetentionMetadata,
+  rawArchiveMemberFixture,
+} from "../../../packages/db/test/progressive-restart-retention-fixture";
 import type { EngineStripJobResponse } from "@aerodb/engine-client";
 import * as ownership from "../src/progressive-remote-jobs";
 import * as checkpointRetention from "../src/registered-retention-owner";
@@ -349,6 +354,109 @@ it.each([
     ).toContain("stripped_at=NULL");
   },
 );
+
+it("validates every linked raw archive member before restart retention", async () => {
+  const { signed } = fixture();
+  const client = createClient({ max: 1 });
+  try {
+    await client.db.transaction(async (transaction) => {
+      const connection = transaction as unknown as DB;
+      const archive = await rawArchiveMemberFixture(connection, signed.receipt);
+      const execute = vi.spyOn(connection, "execute");
+      expect(await archive.read()).toEqual(archive.expected);
+      expect(archive.checkManifest).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledOnce();
+      const compiled = new PgDialect().sqlToQuery(execute.mock.calls[0][0] as SQL);
+      expect(compiled.sql).toContain("WITH artifacts AS MATERIALIZED");
+      expect(compiled.sql).toContain("LEFT JOIN artifacts");
+      expect(compiled.params).toContain(archive.canonical.resultAttemptId);
+      const summary = await execute.mock.results[0].value;
+      expect([...summary]).toEqual([{
+        member_count_matches: true, manifest_count_matches: true,
+        manifest_matches: true, members_valid: true,
+      }]);
+      execute.mockRestore();
+
+      const updateFile = (change: SQL) => sql`UPDATE solver_evidence_artifacts
+        SET ${change} WHERE id=${archive.fileId}::uuid`;
+      const updateManifest = (change: SQL) => sql`UPDATE solver_evidence_artifacts
+        SET ${change} WHERE id=${archive.manifestId}::uuid`;
+      const foreignId = randomUUID();
+      const foreignAttemptId = randomUUID();
+      const invalid: Array<[string, SQL]> = [
+        ["empty archive", sql`DELETE FROM solver_evidence_artifact_members`],
+        ["missing file", sql`DELETE FROM solver_evidence_artifact_members WHERE artifact_id=${archive.fileId}::uuid`],
+        ["extra file", sql`INSERT INTO solver_evidence_artifact_members (archive_id,artifact_id,member_path)
+          VALUES (${archive.canonical.archiveId}::uuid,${archive.fileId}::uuid,'extra.log')`],
+        ["missing artifact", sql`UPDATE solver_evidence_artifact_members SET artifact_id=${foreignId}::uuid
+          WHERE artifact_id=${archive.fileId}::uuid`],
+        ["extra missing artifact", sql`INSERT INTO solver_evidence_artifact_members (archive_id,artifact_id,member_path)
+          VALUES (${archive.canonical.archiveId}::uuid,${foreignId}::uuid,'missing.log')`],
+        ["wrong result", updateFile(sql`result_id=${randomUUID()}::uuid`)],
+        ["null result", updateFile(sql`result_id=NULL`)],
+        ["wrong attempt", updateFile(sql`result_attempt_id=${foreignAttemptId}::uuid`)],
+        ["null attempt", updateFile(sql`result_attempt_id=NULL`)],
+        // An inner join to the attempt-filtered set would hide this extra link
+        // and incorrectly accept the two remaining, otherwise valid members.
+        ["extra misbound wrong-attempt row", sql`WITH foreign_artifact AS (
+          INSERT INTO solver_evidence_artifacts (id,result_id,result_attempt_id,kind,sha256,byte_size)
+          SELECT ${foreignId}::uuid,result_id,${foreignAttemptId}::uuid,kind,sha256,byte_size
+          FROM solver_evidence_artifacts WHERE id=${archive.fileId}::uuid RETURNING id
+        ) INSERT INTO solver_evidence_artifact_members (archive_id,artifact_id,member_path)
+          SELECT ${archive.canonical.archiveId}::uuid,id,'foreign.log' FROM foreign_artifact`],
+        ["missing manifest", sql`UPDATE solver_evidence_artifact_members SET member_path='renamed.json'
+          WHERE artifact_id=${archive.manifestId}::uuid`],
+        ["duplicate manifest", sql`UPDATE solver_evidence_artifact_members SET member_path='evidence_manifest.json'
+          WHERE artifact_id=${archive.fileId}::uuid`],
+        ["wrong manifest kind", updateManifest(sql`kind='log'`)],
+        ["null manifest kind", updateManifest(sql`kind=NULL`)],
+        ["wrong manifest checksum", updateManifest(sql`sha256=${"b".repeat(64)}`)],
+        ["manifest checksum case differs", updateManifest(sql`sha256=${signed.receipt.remote.manifestSha256.toUpperCase()}`)],
+        ["wrong manifest size", updateManifest(sql`byte_size=${signed.receipt.remote.manifestByteSize + 1}`)],
+        ["wrong manifest result", updateManifest(sql`result_id=${randomUUID()}::uuid`)],
+        ["wrong manifest attempt", updateManifest(sql`result_attempt_id=${foreignAttemptId}::uuid`)],
+      ];
+      for (const digest of [null, "", "a".repeat(63), "a".repeat(65),
+        `${"a".repeat(63)}g`, `${"a".repeat(63)}\n`, `${"a".repeat(63)}é`, "é".repeat(32)]) {
+        invalid.push([`invalid checksum ${JSON.stringify(digest)}`, updateFile(sql`sha256=${digest}`)]);
+      }
+      for (const size of [null, "-1", "9007199254740992", "9223372036854775807"]) {
+        invalid.push([`invalid byte size ${size}`, updateFile(sql`byte_size=${size}::bigint`)]);
+      }
+      const verifyChange = async (label: string, change: SQL, valid: boolean) => {
+        const restore = new Error(`Restore raw archive fixture: ${label}`);
+        await expect(connection.transaction(async (nested) => {
+          const isolated = nested as unknown as DB;
+          await isolated.execute(change);
+          if (valid) expect(await archive.read(isolated), label).toEqual(archive.expected);
+          else await expect(archive.read(isolated), label).rejects.toThrow("every authenticated manifest member");
+          throw restore;
+        })).rejects.toBe(restore);
+      };
+      for (const [label, change] of invalid) await verifyChange(label, change, false);
+      for (const [label, change] of [
+        ["uppercase checksum", updateFile(sql`sha256=${"ABCDEF01".repeat(8)}`)],
+        ["zero byte size", updateFile(sql`byte_size=0`)],
+        ["maximum safe byte size", updateFile(sql`byte_size=${Number.MAX_SAFE_INTEGER}`)],
+        ["unlinked malformed artifact", sql`INSERT INTO solver_evidence_artifacts (id,result_id,result_attempt_id,kind,sha256,byte_size)
+          VALUES (${foreignId}::uuid,${archive.canonical.resultId}::uuid,${archive.canonical.resultAttemptId}::uuid,'log',NULL,-1)`],
+        ["another archive's malformed member", sql`WITH unrelated_artifact AS (
+          INSERT INTO solver_evidence_artifacts (id,result_id,result_attempt_id,kind,sha256,byte_size)
+          VALUES (${foreignId}::uuid,${archive.canonical.resultId}::uuid,${archive.canonical.resultAttemptId}::uuid,'log',NULL,-1)
+          RETURNING id
+        ) INSERT INTO solver_evidence_artifact_members (archive_id,artifact_id,member_path)
+          SELECT ${randomUUID()}::uuid,id,'other.log' FROM unrelated_artifact`],
+      ] satisfies Array<[string, SQL]>) await verifyChange(label, change, true);
+
+      const manifestError = new Error("Original reported manifest differs");
+      archive.checkManifest.mockImplementationOnce(() => { throw manifestError; });
+      await expect(archive.read()).rejects.toBe(manifestError);
+      expect(await archive.read()).toEqual(archive.expected);
+    });
+  } finally {
+    await client.sql.end();
+  }
+}, 120_000);
 
 const metadataEntries = [
   "brokered_hub_binding.database.json",
