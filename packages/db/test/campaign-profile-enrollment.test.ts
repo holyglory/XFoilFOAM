@@ -8534,9 +8534,12 @@ describe("progressive execution stop and settlement", () => {
             const scope = { ...envelope.scope, executionId: id, tokens: [token], units: [{ ...owned, token, activeBudgetSeconds: seconds }],
               continuation: { extensionId: exhausted.id, sourceResultAttemptId: raw.id, engineJobId: fallback.engineJobId,
                 engineCaseSlug: point.case_slug, extensionSeconds: seconds } };
+            const resources = { ...envelope.request.resources };
+            // Exact per-case allocations must exclude the inherited shared budget.
+            delete resources.case_solver_budget_seconds;
             const request: PolarRequest = { ...envelope.request, execution_id: id, aoa: { angles: [exhausted.alpha] },
               continue_from: { engine_job_id: fallback.engineJobId, case_slug: point.case_slug }, budget_override_s: seconds,
-              expected_urans_recovery_version: 2, resources: { ...envelope.request.resources, case_solver_budget_seconds: seconds,
+              expected_urans_recovery_version: 2, resources: { ...resources,
                 case_solver_allocations: [{ chord: polar.chord, speed: polar.speed, aoa_deg: exhausted.alpha, limit_seconds: seconds }] } };
             const assigned = sealProgressiveRemoteExecution({ solverId, promiseId, scope, request });
             await tx.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,parent_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,
@@ -9147,17 +9150,32 @@ describe("progressive execution stop and settlement", () => {
         if (earlier.length) {
           // A finished label alone is not proof: its exact original evidence
           // remains necessary after its lease and running outcome are gone.
-          for (const unit of earlier) {
-            await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp() WHERE token=${unit.token}::uuid`);
-            await db.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${unit.id}::uuid`);
+          try {
+            for (const unit of earlier) {
+              await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp() WHERE token=${unit.token}::uuid`);
+              await db.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${unit.id}::uuid`);
+            }
+            expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "continue" });
+            await rejectChange("finished sibling without exact proof",
+              sql`UPDATE result_attempts SET engine_job_id=${randomUUID()} WHERE id=${earlierEvidence[0]}::uuid`,
+              sql`UPDATE result_attempts SET engine_job_id=${job.id} WHERE id=${earlierEvidence[0]}::uuid`);
+            await rejectChange("unfinished sibling without ownership",
+              sql`UPDATE progressive_cfd_units SET state='pending' WHERE id=${earlier[0].id}::uuid`,
+              sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${earlier[0].id}::uuid`);
+            await expect(assertProgressiveCfdEvidenceJob(db, job.id, job.id, [{
+              alpha: exhausted.alpha, chord: envelope.request.chord_lengths![0], speed: envelope.request.speeds![0],
+              solverActiveSeconds: seconds,
+            }])).rejects.toThrow("Obsolete or settled progressive CFD execution scope");
+          } finally {
+            // These terminal phases are synthetic continuation probes. Real
+            // exhaustion leaves attempts running and units blocked until the
+            // whole execution has a persisted stop and reaches settlement.
+            for (const unit of earlier) {
+              await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL WHERE token=${unit.token}::uuid`);
+              await db.execute(sql`UPDATE progressive_cfd_units SET state='blocked' WHERE id=${unit.id}::uuid`);
+            }
           }
           expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "continue" });
-          await rejectChange("finished sibling without exact proof",
-            sql`UPDATE result_attempts SET engine_job_id=${randomUUID()} WHERE id=${earlierEvidence[0]}::uuid`,
-            sql`UPDATE result_attempts SET engine_job_id=${job.id} WHERE id=${earlierEvidence[0]}::uuid`);
-          await rejectChange("unfinished sibling without ownership",
-            sql`UPDATE progressive_cfd_units SET state='pending' WHERE id=${earlier[0].id}::uuid`,
-            sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${earlier[0].id}::uuid`);
         }
         const saved = await fixture.save(seconds, "urans", exhausted.alpha, {
           solver_budget: { version: 1, scope: "physical_case_v1", limit_seconds: allocation, exhausted: true },
