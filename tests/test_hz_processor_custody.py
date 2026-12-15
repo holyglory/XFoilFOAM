@@ -9,6 +9,7 @@ No database, solver fixtures, credentials, live cloud or source cleanup.
 from __future__ import annotations
 
 from copy import deepcopy
+import fcntl
 import hashlib
 import importlib
 import io
@@ -685,3 +686,325 @@ def test_verify_existing_cli_uses_only_read_operations(pilot, capsys):
     assert json.loads(capsys.readouterr().out)["state"] == "verified-existing-processor-copy"
     assert pilot.client.upload_attempts == uploads and pilot.client.downloads == 8
     _originals_unchanged(pilot)
+
+
+def _closed_source(pilot, tmp_path, monkeypatch):
+    """Native-shaped closed files plus real on-disk fields; no shared fixtures."""
+    entry = importlib.import_module("hz_processor_stage")
+    jobs = tmp_path / "hz-data/jobs"
+    root = jobs / pilot.source["engineJobId"]
+    root.mkdir(parents=True)
+    stage_root = tmp_path / "hz-private-stage"
+    stage_root.mkdir(mode=0o700)
+    monkeypatch.setattr(entry, "JOBS_ROOT", jobs)
+    monkeypatch.setattr(entry, "STAGING_ROOT", stage_root)
+    # Share the existing physically checked toy-volume view with native IO;
+    # keep the actual reserve, byte caps and write errors intact.
+    monkeypatch.setattr(entry.processor, "shutil", native.shutil)
+    source = dict(pilot.source)
+    case = root / source["casePath"]
+    for row in pilot.manifest["files"]:
+        path = root / row["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(pilot.members[row["path"]])
+        path.chmod(row["mode"])
+        os.utime(path, ns=(row["mtimeNs"], row["mtimeNs"]))
+    # Completed ordinary removal kept the old reconstructed directories, and
+    # excluded processor partitions. The latest restart fields stay live.
+    for time in ("0.125", "0.25"):
+        (case / time).mkdir()
+    for prefix in (case, case / "processor0", case / "processor1"):
+        for time in ("0", "0.5"):
+            for field in ("U", "p"):
+                path = prefix / time / field
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(f"untouched {prefix.name} {time} {field}\n".encode())
+    rows = [[f"{source['casePath']}/0.125/U", _sha(b"retired canonical copy\n"), 23]]
+    records = {
+        entry.INTENT: {"job_id": source["engineJobId"], "plan": source["planSha256"],
+                       "files": rows, "allocationBaseline": {}},
+        entry.COMPLETE: {"job_id": source["engineJobId"], "plan": source["planSha256"], "files": 1, "bytes": 23},
+        "request.json": {"execution_id": source["engineJobId"]},
+        "status.json": {"job_id": source["engineJobId"], "state": "cancelled", "phase": "cancelled",
+                        "active_pids": [], "cpu_tokens_held": 4},
+        "runtime.json": {"job_id": source["engineJobId"], "process_count": 0, "processes": [],
+                         "phase": "cancelled", "cpu_tokens_held": 4},
+        "result.json": {"job_id": source["engineJobId"], "state": "cancelled", "polars": []},
+    }
+    for name in (".execute.lock", ".publication.lock", "cancelled"):
+        (root / name).write_bytes(b"existing native marker\n")
+    for name, value in records.items():
+        (root / name).write_bytes(json.dumps(value, indent=2).encode())
+    pins = {name: _sha((root / name).read_bytes()) for name in entry.MARKERS}
+    return SimpleNamespace(entry=entry, root=root, source=source, records=records, pins=pins,
+                           staging=stage_root / ("1" * 32), case=case)
+
+
+def _source_snapshot(state):
+    return {path.relative_to(state.root).as_posix(): (
+        state.entry.processor._identity(path.lstat()),
+        path.read_bytes() if path.is_file() else os.readlink(path) if path.is_symlink() else None,
+    ) for path in [state.root, *sorted(state.root.rglob("*"))]}
+
+
+def _rewrite_marker(state, name, value, *, repin=False):
+    (state.root / name).write_bytes(json.dumps(value, indent=2).encode())
+    if repin and name in state.pins:
+        state.pins[name] = _sha((state.root / name).read_bytes())
+
+
+def _stage_argv(state):
+    return ["--instance-id", state.source["instanceId"], "--solver-id", state.source["solverId"],
+            "--engine-job-id", state.source["engineJobId"], "--plan-sha256", state.source["planSha256"],
+            "--readback-sha256", state.source["readbackSha256"],
+            "--scientific-sha256", state.source["scientificSha256"], "--case-path", state.source["casePath"],
+            "--nonce", state.staging.name, "--intent-sha256", state.pins[state.entry.INTENT],
+            "--complete-sha256", state.pins[state.entry.COMPLETE],
+            "--status-sha256", state.pins["status.json"], "--request-sha256", state.pins["request.json"]]
+
+
+def test_hz_stage_real_prepare_to_hub_backup_scratch_and_pinned_verify(pilot, tmp_path, monkeypatch, capsys):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    before = _source_snapshot(state)
+    prepare = state.entry.processor.prepare
+    held_during_prepare = []
+
+    def checked_prepare(*args):
+        for name in (".execute.lock", ".publication.lock"):
+            with (state.root / name).open("rb") as check:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(check, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held_during_prepare.append(name)
+        return prepare(*args)
+
+    monkeypatch.setattr(state.entry.processor, "prepare", checked_prepare)
+    assert state.entry.main(_stage_argv(state)) == 0
+    assert held_during_prepare == [".execute.lock", ".publication.lock"]
+    for name in held_during_prepare:
+        with (state.root / name).open("rb") as check:
+            fcntl.flock(check, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert not output.err and output.out.encode() == state.entry.processor._canonical(result)
+    scope = result["scope"]
+    scope_raw = state.entry.processor._canonical(scope)
+    assert result["scopeSha256"] == _sha(scope_raw) and result["scopeByteSize"] == len(scope_raw)
+    assert pilot.hub.validate_scope(scope_raw, result["scopeSha256"], state.source) == scope
+    assert not result["authorizesCleanup"] and not result["authorizesRegistration"]
+    assert set(p.name for p in state.staging.iterdir()) == {"payload", "processor.tar.zst", "evidence_manifest.json"}
+    raw = (state.staging / pilot.hub.MANIFEST).read_bytes()
+    manifest = state.entry.processor.validate_manifest(raw, state.source)
+    assert manifest["files"] == pilot.manifest["files"]
+    assert manifest["latestTime"] == "0.5" and manifest["rankCount"] == 2
+    for row in manifest["files"]:
+        original, mirror = state.root / row["path"], state.staging / "payload" / row["path"]
+        assert original.read_bytes() == mirror.read_bytes() == pilot.members[row["path"]]
+        info = mirror.stat()
+        assert (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, info.st_mtime_ns) == (
+            row["mode"], row["uid"], row["gid"], row["mtimeNs"])
+    # Transport independent immutable copies to the hub. No test fabricates or
+    # repacks the HZ archive/manifest or recomputes scope pins from those copies.
+    pilot.scope = scope
+    record = native.inspect_tar_zst(state.staging / pilot.hub.ARCHIVE, level=10)
+    _stage(pilot, raw, record.path.read_bytes(), record)
+    assert pilot.scope_raw == scope_raw and pilot.digest == result["scopeSha256"]
+    restores = []
+    extract = native.extract_verified_evidence_archive
+
+    def checked_extract(path, destination, **kwargs):
+        assert destination.resolve().is_relative_to((pilot.root / "work").resolve())
+        assert not kwargs.get("include_prefixes")
+        count = extract(path, destination, **kwargs)
+        actual = {p.relative_to(destination).as_posix(): p for p in destination.rglob("*") if p.is_file()}
+        assert set(actual) == set(pilot.members) | {pilot.hub.MANIFEST}
+        for name, expected in {**pilot.members, pilot.hub.MANIFEST: raw}.items():
+            assert actual[name].read_bytes() == expected
+            assert stat.S_IMODE(actual[name].stat().st_mode) == 0o600
+        restores.append(kwargs["pointer"].generation)
+        return count
+
+    monkeypatch.setattr(native, "extract_verified_evidence_archive", checked_extract)
+    local = _backup(pilot, backup=False)
+    assert local["state"] == "verified-local-only" and not pilot.client.objects
+    first = _backup(pilot)
+    uploads = pilot.client.upload_attempts
+    verified = _verify(pilot, first)
+    assert first["state"] == "verified-processor-copy" and verified["state"] == "verified-existing-processor-copy"
+    assert verified["receiptSha256"] == first["receiptSha256"]
+    assert pilot.client.upload_attempts == uploads and pilot.client.downloads == 8
+    assert restores == [int(first["generation"])] * 2
+    receipt = json.loads(Path(first["localProof"]).read_bytes())
+    assert receipt["scope"] == scope and receipt["verification"]["fullScratchRestore"]
+    assert receipt["verification"]["closedMemberCount"] == len(pilot.members) + 1
+    assert _source_snapshot(state) == before
+    _originals_unchanged(pilot)
+
+
+@pytest.mark.parametrize("name", ["closed_progressive_duplicate_files.intent.json",
+                                 "closed_progressive_duplicate_files.complete.json", "status.json", "request.json"])
+def test_hz_stage_rejects_each_changed_operator_marker(pilot, tmp_path, monkeypatch, name):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    (state.root / name).write_bytes((state.root / name).read_bytes() + b"\n")
+    before = _source_snapshot(state)
+    with pytest.raises(state.entry.StageRefused, match="\\[markers\\]"):
+        state.entry.stage(state.source, state.staging, state.pins)
+    assert not state.staging.exists() and not pilot.client.objects
+    assert _source_snapshot(state) == before
+
+
+def test_hz_stage_does_not_interpret_an_opaque_case_slug_as_a_writer_marker(pilot, tmp_path, monkeypatch):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    old_case = state.source["casePath"]
+    target = state.case.parent.with_name("archive-partial-stale")
+    state.case.parent.rename(target)
+    state.case = target / state.case.name
+    state.source["casePath"] = "cases/" + target.name + "/" + state.case.name
+    intent = deepcopy(state.records[state.entry.INTENT])
+    intent["files"][0][0] = intent["files"][0][0].replace(old_case + "/", state.source["casePath"] + "/", 1)
+    _rewrite_marker(state, state.entry.INTENT, intent, repin=True)
+    before = _source_snapshot(state)
+    result = state.entry.stage(state.source, state.staging, state.pins)
+    assert result["scope"]["source"]["casePath"] == state.source["casePath"]
+    assert _source_snapshot(state) == before and not pilot.client.objects
+
+
+@pytest.mark.parametrize("fault", ["wrong-plan", "wrong-request", "wrong-status", "wrong-runtime", "wrong-result",
+                                  "running", "wrong-phase", "runtime-phase", "process", "boolean-process", "partial",
+                                  "wrong-count", "wrong-bytes", "foreign-case", "processor-plan", "duplicate-row"])
+def test_hz_stage_rejects_ineligible_source_even_with_matching_byte_pins(pilot, tmp_path, monkeypatch, fault):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    records = deepcopy(state.records)
+    if fault == "wrong-plan":
+        state.source["planSha256"] = "d" * 64
+    elif fault == "wrong-request":
+        records["request.json"]["execution_id"] = pilot.source["solverId"]
+    elif fault.startswith("wrong-") and fault[6:] in {"status", "runtime", "result"}:
+        records[fault[6:] + ".json"]["job_id"] = pilot.source["solverId"]
+    elif fault == "running":
+        records["status.json"]["state"] = "running"
+    elif fault == "wrong-phase":
+        records["status.json"]["phase"] = "running"
+    elif fault == "runtime-phase":
+        records["runtime.json"]["phase"] = "running"
+    elif fault in {"process", "boolean-process"}:
+        records["runtime.json"]["process_count"] = 1 if fault == "process" else False
+    elif fault == "partial":
+        records["result.json"]["partial"] = True
+    elif fault == "wrong-count":
+        records[state.entry.COMPLETE]["files"] = 2
+    elif fault == "wrong-bytes":
+        records[state.entry.COMPLETE]["bytes"] = 24
+    elif fault in {"foreign-case", "processor-plan"}:
+        records[state.entry.INTENT]["files"][0][0] = (
+            "cases/another/transient_a0/0.125/U" if fault == "foreign-case"
+            else state.source["casePath"] + "/processor0/0.125/U")
+    elif fault == "duplicate-row":
+        records[state.entry.INTENT]["files"] *= 2
+        records[state.entry.COMPLETE].update(files=2, bytes=46)
+    for name, record in records.items():
+        _rewrite_marker(state, name, record, repin=True)
+    before = _source_snapshot(state)
+    with pytest.raises(state.entry.StageRefused):
+        state.entry.stage(state.source, state.staging, state.pins)
+    assert not state.staging.exists() and _source_snapshot(state) == before
+    assert not pilot.client.objects
+
+
+@pytest.mark.parametrize("name", [".execute.lock", ".publication.lock"])
+@pytest.mark.parametrize("fault", ["held", "missing", "symlink"])
+def test_hz_stage_requires_both_original_exclusive_nonblocking_locks(pilot, tmp_path, monkeypatch, name, fault):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    lock = state.root / name
+    held = None
+    if fault == "held":
+        held = lock.open("rb")
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        lock.rename(tmp_path / "displaced-lock")
+        if fault == "symlink":
+            lock.symlink_to(tmp_path / "displaced-lock")
+    before = _source_snapshot(state)
+    try:
+        with pytest.raises(state.entry.StageRefused, match="\\[locks\\]"):
+            state.entry.stage(state.source, state.staging, state.pins)
+        assert not state.staging.exists() and _source_snapshot(state) == before
+        # Refusal while acquiring publication must release execution too.
+        if name != ".execute.lock":
+            with (state.root / ".execute.lock").open("rb") as check:
+                fcntl.flock(check, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        if held is not None:
+            held.close()
+
+
+@pytest.mark.parametrize("fault", ["latest-alias", "latest-missing", "old-missing-p", "partial-marker", "stale-marker",
+                                  "reused-nonce", "outside-root", "linked-case", "linked-stage-root"])
+def test_hz_stage_preserves_originals_on_partition_and_staging_refusal(pilot, tmp_path, monkeypatch, fault):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    if fault == "latest-alias":
+        (state.case / "0.50").mkdir()
+    elif fault in {"latest-missing", "old-missing-p"}:
+        field = state.case / ("processor0/0.5/U" if fault == "latest-missing" else "processor0/0.125/p")
+        field.rename(tmp_path / "displaced-field")
+    elif fault in {"partial-marker", "stale-marker"}:
+        (state.case / ("result.partial.json" if fault == "partial-marker" else ".stale")).write_bytes(b"hold\n")
+    elif fault == "reused-nonce":
+        state.staging.mkdir(mode=0o700)
+    elif fault == "outside-root":
+        state.staging = tmp_path / ("2" * 32)
+    elif fault == "linked-case":
+        state.case.rename(tmp_path / "displaced-case")
+        state.case.symlink_to(tmp_path / "displaced-case", target_is_directory=True)
+    elif fault == "linked-stage-root":
+        parent = state.staging.parent
+        parent.rename(tmp_path / "displaced-stage")
+        parent.symlink_to(tmp_path / "displaced-stage", target_is_directory=True)
+    before = _source_snapshot(state)
+    with pytest.raises(state.entry.StageRefused):
+        state.entry.stage(state.source, state.staging, state.pins)
+    assert _source_snapshot(state) == before and not pilot.client.objects
+    if state.staging.exists():
+        assert not list(state.staging.iterdir())
+
+
+def test_hz_stage_rechecks_markers_after_genuine_prepare_and_retains_partial_stage(pilot, tmp_path, monkeypatch):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    before = _source_snapshot(state)
+    prepare = state.entry.processor.prepare
+    changed = {}
+
+    def drift(*args):
+        result = prepare(*args)
+        _rewrite_marker(state, "status.json", {**state.records["status.json"], "message": "changed"})
+        changed.update(_source_snapshot(state))
+        return result
+
+    monkeypatch.setattr(state.entry.processor, "prepare", drift)
+    with pytest.raises(state.entry.StageRefused, match="\\[markers\\]"):
+        state.entry.stage(state.source, state.staging, state.pins)
+    assert changed and _source_snapshot(state) == changed
+    assert {name: value for name, value in changed.items() if name != "status.json"} == {
+        name: value for name, value in before.items() if name != "status.json"}
+    assert (state.staging / "processor.tar.zst").is_file()
+    assert not pilot.client.objects
+
+
+@pytest.mark.parametrize("fault", ["source", "unknown-argument", "native-error"])
+def test_hz_stage_cli_refusals_never_echo_untrusted_contents(pilot, tmp_path, monkeypatch, capsys, fault):
+    state = _closed_source(pilot, tmp_path, monkeypatch)
+    secret = "untrusted-private-value\nINJECTED"
+    argv = _stage_argv(state)
+    if fault == "source":
+        argv[1] = secret
+    elif fault == "unknown-argument":
+        argv += ["--unknown", secret]
+    else:
+        def fail(*args):
+            raise RuntimeError(secret)
+        monkeypatch.setattr(state.entry.processor, "prepare", fail)
+    before = _source_snapshot(state)
+    assert state.entry.main(argv) == 1
+    output = capsys.readouterr()
+    assert not output.out and secret not in output.err and "INJECTED" not in output.err
+    assert output.err.startswith("Processor staging refused [") and len(output.err) < 256
+    assert _source_snapshot(state) == before and not pilot.client.objects

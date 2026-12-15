@@ -195,6 +195,91 @@ Preview uses a read-only database connection. Registration replays the actual co
 
 One cold download at a time is admitted per gateway process. It verifies the compressed size, SHA-256 and CRC32C, the original tar identity, the entire signed manifest and the selected member. An unavailable generation, changed receipt or ambiguous source fails closed. Missing worker state stays visible until a registered source can serve it. Earlier out-of-window fields and processor partitions require independent exact custody before they can be retired. The historical raw-file gateway retains its separate ownership of original evidence paths.
 
+### Copy and verify one closed MPI partition
+
+`scripts/deploy/hz_processor_stage.py` stages exactly one named
+`cases/<slug>/transient_a<N>` from `/data/airfoilfoam/jobs/<engineJobId>`.
+It copies old processor fields and verifies the native level-10 archive, leaving
+every original, restart field, solver result and completed ordinary plan intact.
+This pilot grants no deletion, registration, scheduling or publication rights.
+It performs no network, SQL, configuration lookup or service operation.
+
+The operator must first pin the operative registered DB receipt, exact native
+`--preview`, readback SHA-256 and scientific SHA-256 for that source. Hold the
+existing shared deployment lock and independently recheck that custody and
+preview immediately before and after staging. Choose a verified source without
+unresolved continuation ownership. This script checks the local completed plan's
+job, digest, ordered unique file identities, counts, byte total and exact case;
+the caller's native preview authenticates the full plan preimage and eligibility.
+Local markers alone do not prove registered ownership or a fresh cloud read.
+
+Supply exact hashes of the existing
+`closed_progressive_duplicate_files.intent.json`,
+`closed_progressive_duplicate_files.complete.json`, `status.json` and
+`request.json`. The script takes exclusive nonblocking locks on the preexisting
+`.execute.lock` and then `.publication.lock`, matching the worker's execution
+before publication order. It never creates or replaces either lock. A refusal
+releases both. It checks matching `request.execution_id`, terminal status and
+phase, matching terminal runtime with zero processes, and a terminal result when
+present. Historical CPU token counts and cancellation files are allowed. Active,
+partial or stale markers refuse staging. File, directory, lock and marker
+identities are checked again after the genuine native `prepare` call.
+The current worker opens its execution lock for writing before attempting its
+flock. A concurrent redelivery can therefore change that file's metadata even
+while this script holds the lock; the identity recheck refuses that candidate.
+
+The operator must provision the plain directory
+`/var/tmp/xfoilfoam-closed-hz-processor-stage`, owned by the operator with mode
+0700. Select one fresh 32-character lowercase hexadecimal nonce. The entry point
+creates exactly that child with exclusive creation; even an existing empty child
+is refused. Run the reviewed HEAD entry point and matching HEAD companion in
+the existing authorized HZ process, with bytecode writes disabled. The caller
+coordinates execution and transport; the script has no SSH or installation path.
+
+```sh
+python3 -B scripts/deploy/hz_processor_stage.py \
+  --instance-id "$instance" --solver-id "$solver" --engine-job-id "$job" \
+  --plan-sha256 "$plan" --readback-sha256 "$readback_sha" \
+  --scientific-sha256 "$science_sha" --case-path "$exact_case" --nonce "$nonce" \
+  --intent-sha256 "$intent_sha" --complete-sha256 "$complete_sha" \
+  --status-sha256 "$status_sha" --request-sha256 "$request_sha"
+```
+
+The importable equivalent is `stage(source, staging, expected_markers)`, where
+`source` is the seven-key operator-verified manifest source, `staging` is the
+fixed root plus nonce, and `expected_markers` maps those four exact filenames
+to their SHA-256 hashes. The native packer enforces the unchanged strict member
+allowlist, complete 2–16-rank coverage, common numeric times, U/p at every old
+rank/time, no aliases or links, at most 50,000 files and 12 GiB per case. Time zero
+and latest fields remain outside the copy. A refusal retains all partial staging
+for operator inspection; there is no cleanup or retry into the same nonce.
+
+On success stdout is canonical JSON with `scope`, `scopeSha256`, `scopeByteSize`
+and the native archive/manifest metadata. Encode `scope` as UTF-8 JSON with sorted
+keys, compact separators and a trailing newline; verify its SHA-256 against
+`scopeSha256`. This is the exact independent scope accepted by
+`hz_processor_custody.py`. The nonce directory retains `processor.tar.zst`, its
+byte-identical native `evidence_manifest.json` sidecar and the `payload` mirror.
+No scope metadata is added to the manifest or canonical CFD evidence.
+
+For the HZ → VPS handoff, the operator transfers independent mode-0400 copies
+of the pair to the custody helper's private `staging/<manifestSha256>/`, and pins
+the returned canonical scope at `scopes/<scopeSha256>.json` with mode 0400. Use
+the same independently verified seven source values with that helper: local
+verification first, then explicit `--backup` for a fresh complete scratch restore,
+then `--verify-existing` with its separately retained receipt SHA and exact
+generation. The helper uses the separate `solver-working-hz-processor-times/v1`
+namespace. A successful copy or receipt still grants no cleanup authority.
+
+Verification to run on the exact integrated candidate: the existing
+`check-closed-retention.sh engine` includes `tests/test_hz_processor_custody.py`.
+Its added operator integration uses genuine native `prepare` through this entry
+point, the actual custody helper and fake GCS transport, checking both full scratch
+restores and unchanged originals. It also covers marker drift before and after
+packing, wrong plans/jobs, held/missing/linked locks, active runtime, latest-time
+aliases, incomplete partitions, staging reuse and redacted CLI refusals. An actual
+registered-source HZ → VPS roundtrip remains the operator's separate live proof.
+
 ### Reopening one working file while the pool is busy
 
 The installed HZ sweeper can restore a registered ordinary member to its original location on the shared results volume while numerical jobs continue. Use this when an existing client needs a particular missing path before the native gateway can switch. First preview and register the completed plan as described above. Use the real stored job ID, literal relative path, completed plan SHA, original member SHA and size, and exact decimal GCS generation.
