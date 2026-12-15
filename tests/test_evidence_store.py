@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import fcntl
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
+import os
 import shutil
 import tarfile
 import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import google_crc32c
 import pytest
@@ -1480,3 +1484,462 @@ def test_verified_archive_extractor_bounds_local_tar_and_manifest(
             compression="zstd",
         )
     assert not (tmp_path / "manifest-limit").exists()
+
+
+def _stage_held_hz_scope(pair, scope=None):
+    scope = deepcopy(scope if scope is not None else pair.scope)
+    raw = json.dumps(scope, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+    digest = _sha(raw)
+    stage = pair.root / "staging" / digest
+    stage.mkdir(mode=0o700)
+    for name, payload in ((pair.module.ARCHIVE, pair.archive_bytes), (pair.module.MANIFEST, pair.manifest_bytes)):
+        path = stage / name
+        path.write_bytes(payload)
+        path.chmod(0o400)
+    scope_path = pair.root / "scopes" / (digest + ".json")
+    scope_path.write_bytes(raw)
+    scope_path.chmod(0o400)
+    pair.scope, pair.raw, pair.digest, pair.stage, pair.scope_path = scope, raw, digest, stage, scope_path
+    return pair
+
+
+def _held_hz_pair(tmp_path, monkeypatch):
+    # Exercise the operator wrapper through the real native archive reader and
+    # existing fake GCS transport; no jobs, database fixtures or credentials.
+    path = Path(__file__).resolve().parents[1] / "scripts/deploy/backup-held-hz-evidence.py"
+    spec = importlib.util.spec_from_file_location("held_hz_forensic_backup", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    root = tmp_path / "operator"
+    root.mkdir(mode=0o700)
+    for name in ("scopes", "staging", "work", "proofs"):
+        (root / name).mkdir(mode=0o700)
+    monkeypatch.setattr(module, "OPERATOR_ROOT", root)
+    tree = tmp_path / "original"
+    _write_source_tree(tree)
+    record = create_tar_zst(tree, tmp_path / "original.tar.zst")
+    manifest = (tree / module.MANIFEST).read_bytes()
+    count, member_set = manifest_bundle_member_set_sha256(manifest)
+    instance = "hz-solver2"
+    solver, job, unit, token = (f"{n:08d}-1111-4111-8111-111111111111" for n in range(2, 6))
+    scope = {
+        "schemaVersion": 1,
+        "purpose": module.PURPOSE,
+        "source": {"instanceId": instance, "solverId": solver, "engineJobId": job, "unitId": unit,
+                   "token": token, "evidencePath": "cases/c23_u17/a0/evidence", "alpha": -2.5},
+        "archive": {"sha256": record.stored_sha256, "byteSize": record.stored_size,
+                    "tarSha256": record.tar_sha256, "tarByteSize": record.tar_size},
+        "manifest": {"sha256": _sha(manifest), "byteSize": len(manifest),
+                     "closedMemberCount": count, "closedMemberSetSha256": member_set},
+        "report": {"simJobId": job, "assignmentSignature": "a" * 64, "sequence": 4, "contentSignature": "b" * 64},
+        "stop": {"simJobId": job, "assignmentSignature": "a" * 64, "sequence": 5,
+                 "contentSignature": "c" * 64, "stoppedEngineJobId": job},
+    }
+    client = _FakeStorageClient()
+    configure_store = module._configured_store
+    monkeypatch.setattr(module, "_configured_store", lambda work: EvidenceObjectStore(
+        "test-bucket", work / "cache", client=client, object_prefix=module.FORENSIC_PREFIX,
+    ))
+    pair = SimpleNamespace(module=module, root=root, scope=scope, client=client,
+                           archive_bytes=record.path.read_bytes(), manifest_bytes=manifest,
+                           expected=(instance, solver, job), configure_store=configure_store)
+    return _stage_held_hz_scope(pair)
+
+
+def _held_hz_call(pair, *, apply=True):
+    return pair.module.backup_pair(pair.digest, *pair.expected, apply=apply)
+
+
+def _assert_held_hz_sources(pair):
+    assert {p.name for p in pair.stage.iterdir()} == {pair.module.ARCHIVE, pair.module.MANIFEST}
+    assert (pair.stage / pair.module.ARCHIVE).read_bytes() == pair.archive_bytes
+    assert (pair.stage / pair.module.MANIFEST).read_bytes() == pair.manifest_bytes
+    assert pair.scope_path.read_bytes() == pair.raw
+
+
+def test_held_hz_cli_defaults_to_local_verification_without_storage_or_proofs(tmp_path, monkeypatch, capsys):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+
+    def forbidden(work):
+        pytest.fail("dry-run must not initialize a GCS client")
+
+    monkeypatch.setattr(pair.module, "_configured_store", forbidden)
+    assert pair.module.main([
+        "--scope-sha256", pair.digest, "--expected-instance-id", pair.expected[0],
+        "--expected-solver-id", pair.expected[1], "--expected-engine-job-id", pair.expected[2],
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "verified-local-only"
+    assert result["closedMemberCount"] == pair.scope["manifest"]["closedMemberCount"]
+    assert not list((pair.root / "proofs").iterdir())
+    assert not list((pair.root / "work").iterdir())
+    assert not pair.client.objects
+    _assert_held_hz_sources(pair)
+
+
+def test_held_hz_destination_uses_existing_bucket_and_fixed_forensic_prefix_only(tmp_path, monkeypatch):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    calls = []
+
+    def store(bucket, cache, **kwargs):
+        calls.append((bucket, cache, kwargs))
+
+    monkeypatch.setattr(evidence_store, "EvidenceObjectStore", store)
+    monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_BUCKET", "configured-private-bucket")
+    monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_OBJECT_PREFIX", "solver-evidence/v1")
+    monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_GCS_TIMEOUT_SECONDS", "900")
+    pair.configure_store(tmp_path / "private-work")
+    assert calls == [("configured-private-bucket", tmp_path / "private-work/cache", {
+        "object_prefix": pair.module.FORENSIC_PREFIX, "timeout_seconds": 900,
+    })]
+    for bad in ("", "gs://configured-private-bucket", "https://different.example/bucket", "bucket/prefix"):
+        monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_BUCKET", bad)
+        with pytest.raises(ValueError, match="bucket name only"):
+            pair.configure_store(tmp_path / "private-work")
+    assert len(calls) == 1
+
+
+def test_held_hz_apply_keeps_exact_pair_and_provenance_and_reverifies_replay(tmp_path, monkeypatch):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    verifications = []
+    original = EvidenceObjectStore.verify_all_manifest_members
+
+    def verify(store, pointer, *, expected_manifest=None, fresh_download=False):
+        verifications.append((pointer.generation, expected_manifest, fresh_download))
+        return original(store, pointer, expected_manifest=expected_manifest, fresh_download=fresh_download)
+
+    monkeypatch.setattr(EvidenceObjectStore, "verify_all_manifest_members", verify)
+    first = _held_hz_call(pair)
+    proof_path = Path(first["localProof"])
+    before_bytes, before_stat = proof_path.read_bytes(), proof_path.stat()
+    proof = json.loads(before_bytes)
+    assert first["state"] == "verified-forensic-copy"
+    assert proof["scope"] == pair.scope
+    assert proof["authorizesRegistration"] is False and proof["authorizesCleanup"] is False
+    assert proof["verification"] == {
+        "freshGenerationPinnedDownload": True, "exactSidecarBytes": True,
+        "closedMemberCount": pair.scope["manifest"]["closedMemberCount"],
+        "closedMemberSetSha256": pair.scope["manifest"]["closedMemberSetSha256"],
+    }
+    archive_key = (proof["archive"]["bucket"], proof["archive"]["objectKey"])
+    assert pair.client.objects[archive_key].data == pair.archive_bytes
+    cloud_proof = pair.module._json_bytes({key: value for key, value in proof.items() if key != "proofObject"})
+    assert proof["proofObject"] == first["proof"]
+    for field, payload in (("manifest", pair.manifest_bytes), ("scopeObject", pair.raw), (None, cloud_proof)):
+        ref = proof[field] if field else first["proof"]
+        obj = pair.client.objects[(ref["bucket"], ref["objectKey"])]
+        assert obj.data == payload
+        assert obj.generation == int(ref["generation"])
+        assert obj.crc32c == ref["crc32c"]
+        assert ref["byteSize"] == len(payload) and ref["sha256"] == _sha(payload)
+    generations = {key: obj.generation for key, obj in pair.client.objects.items()}
+    assert len(generations) == 4 and pair.client.downloads == 4
+    replay = _held_hz_call(pair)
+    assert replay["proof"] == first["proof"]
+    assert proof_path.read_bytes() == before_bytes
+    assert proof_path.stat().st_ino == before_stat.st_ino
+    assert {key: obj.generation for key, obj in pair.client.objects.items()} == generations
+    assert pair.client.downloads == 8 and pair.client.upload_attempts == 8
+    assert verifications == [(int(proof["archive"]["generation"]), pair.manifest_bytes, True)] * 2
+    assert not list((pair.root / "work").iterdir())
+    _assert_held_hz_sources(pair)
+    # A forensic pointer cannot be used through the ordinary native prefix.
+    canonical = EvidenceObjectStore("test-bucket", tmp_path / "canonical-cache", client=pair.client)
+    pointer = RemoteEvidencePointer.from_dict({**proof["archive"], "createdAt": "2026-12-15T00:00:00+00:00"})
+    with pytest.raises(EvidenceHydrationError, match="configured content-addressed evidence prefix"):
+        canonical.verify_remote_pointer(pointer)
+
+
+def test_held_hz_identical_bytes_retain_distinct_cases_and_sibling_report_provenance(tmp_path, monkeypatch):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    first = _held_hz_call(pair)
+    other = deepcopy(pair.scope)
+    other["source"].update(unitId="99999999-1111-4111-8111-111111111111", evidencePath="cases/c23_u18/a0/evidence")
+    other["report"]["simJobId"] = "88888888-1111-4111-8111-111111111111"
+    _stage_held_hz_scope(pair, other)
+    second = _held_hz_call(pair)
+    assert first["proof"]["objectKey"] != second["proof"]["objectKey"]
+    assert len(pair.client.objects) == 7  # one archive, two scope/sidecar/proof associations
+    one, two = (json.loads(Path(result["localProof"]).read_bytes()) for result in (first, second))
+    assert one["archive"] == two["archive"]
+    assert one["scope"]["source"] != two["scope"]["source"]
+    assert two["scope"]["report"] == other["report"]
+    assert two["scope"]["stop"]["stoppedEngineJobId"] == pair.expected[2]
+    assert len(list((pair.root / "proofs").iterdir())) == 2
+    _assert_held_hz_sources(pair)
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("source.instanceId", "99999999-1111-4111-8111-111111111111", "expected registered identity"),
+    ("source.instanceId", "https://untrusted.example", "source instance pin"),
+    ("source.solverId", "99999999-1111-4111-8111-111111111111", "expected registered identity"),
+    ("source.engineJobId", "99999999-1111-4111-8111-111111111111", "expected registered identity"),
+    ("source.unitId", "not-a-uuid", "UUID pin"),
+    ("source.token", "not-a-uuid", "UUID pin"),
+    ("source.evidencePath", "cases/c23_u17/../a0/evidence", "unsafe original evidence path"),
+    ("source.evidencePath", "/cases/c23_u17/a0/evidence", "unsafe original evidence path"),
+    ("source.evidencePath", "cases/c23_u17/a0/evidence\n", "unsafe original evidence path"),
+    ("source.alpha", True, "alpha pin"),
+    ("archive.byteSize", True, "integer pin"),
+    ("archive.tarByteSize", -1, "integer pin"),
+    ("manifest.sha256", "A" * 64, "SHA-256 pin"),
+    ("manifest.closedMemberCount", 1, "closed manifest membership differs"),
+    ("manifest.closedMemberSetSha256", "0" * 64, "closed manifest membership differs"),
+    ("report.assignmentSignature", "bad", "SHA-256 pin"),
+    ("report.contentSignature", "bad", "SHA-256 pin"),
+    ("report.sequence", 0, "integer pin"),
+    ("stop.stoppedEngineJobId", "99999999-1111-4111-8111-111111111111", "another engine job"),
+    ("stop.sequence", 3, "inconsistent stopped report"),
+    ("stop.assignmentSignature", "d" * 64, "inconsistent stopped report"),
+])
+def test_held_hz_rejects_changed_or_invalid_exact_scope_before_upload(tmp_path, monkeypatch, field, value, message):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    scope = deepcopy(pair.scope)
+    owner, key = field.split(".")
+    scope[owner][key] = value
+    _stage_held_hz_scope(pair, scope)
+    with pytest.raises(ValueError, match=message):
+        _held_hz_call(pair)
+    assert not pair.client.objects and pair.client.upload_attempts == 0
+    assert not list((pair.root / "proofs").iterdir())
+    _assert_held_hz_sources(pair)
+
+
+@pytest.mark.parametrize("failure", ["digest", "duplicate", "extra-field", "schema", "nan", "scope-limit"])
+def test_held_hz_scope_json_is_digest_pinned_strict_and_bounded(tmp_path, monkeypatch, failure):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    raw = pair.raw
+    if failure == "digest":
+        raw += b" "
+    elif failure == "duplicate":
+        raw = b'{"schemaVersion":1,' + raw[1:]
+    elif failure == "extra-field":
+        raw = b'{"bucket":"different-bucket",' + raw[1:]
+    elif failure == "schema":
+        raw = raw.replace(b'"schemaVersion":1', b'"schemaVersion":true')
+    elif failure == "nan":
+        raw = raw.replace(b'"alpha":-2.5', b'"alpha":NaN')
+    else:
+        raw = b" " * (pair.module.MAX_SCOPE_BYTES + 1)
+    digest = pair.digest if failure == "digest" else _sha(raw)
+    with pytest.raises(ValueError):
+        pair.module.validate_scope(raw, digest, *pair.expected)
+    assert pair.client.upload_attempts == 0
+
+
+@pytest.mark.parametrize("name", ["engine_evidence.tar.zst", "evidence_manifest.json"])
+def test_held_hz_rejects_staged_digest_drift_without_rewriting_source(tmp_path, monkeypatch, name):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    path = pair.stage / name
+    before = path.read_bytes()
+    changed = bytes([before[0] ^ 1]) + before[1:]
+    path.chmod(0o600)
+    path.write_bytes(changed)
+    path.chmod(0o400)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        _held_hz_call(pair)
+    assert path.read_bytes() == changed
+    assert pair.client.upload_attempts == 0 and not pair.client.objects
+    assert not list((pair.root / "proofs").iterdir())
+
+
+@pytest.mark.parametrize("failure", ["extra-file", "extra-directory", "symlink", "hardlink", "fifo", "writable", "scope-symlink", "parent-symlink"])
+def test_held_hz_refuses_unsafe_or_nonexclusive_staging_without_any_cloud_copy(tmp_path, monkeypatch, failure):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    archive = pair.stage / pair.module.ARCHIVE
+    outside = tmp_path / "outside-original"
+    outside.write_bytes(pair.archive_bytes)
+    outside.chmod(0o400)
+    if failure == "extra-file":
+        (pair.stage / "engine_evidence.remote.json").write_text("{}")
+    elif failure == "extra-directory":
+        (pair.stage / "another-case").mkdir()
+    elif failure == "symlink":
+        archive.unlink()
+        archive.symlink_to(outside)
+    elif failure == "hardlink":
+        archive.unlink()
+        os.link(outside, archive)
+    elif failure == "fifo":
+        archive.unlink()
+        os.mkfifo(archive, 0o400)
+    elif failure == "writable":
+        archive.chmod(0o600)
+    elif failure == "scope-symlink":
+        copy = tmp_path / "scope-copy.json"
+        copy.write_bytes(pair.raw)
+        copy.chmod(0o400)
+        pair.scope_path.unlink()
+        pair.scope_path.symlink_to(copy)
+    else:
+        moved = tmp_path / "moved-operator"
+        pair.root.rename(moved)
+        pair.root.symlink_to(moved, target_is_directory=True)
+    with pytest.raises((ValueError, OSError)):
+        _held_hz_call(pair)
+    assert outside.read_bytes() == pair.archive_bytes
+    assert pair.client.upload_attempts == 0 and not pair.client.objects
+    assert not list((pair.root / "proofs").iterdir())
+
+
+@pytest.mark.parametrize("kind", ["stored", "tar", "manifest"])
+def test_held_hz_honors_native_limits_before_archive_verification(tmp_path, monkeypatch, kind):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    limit = {"stored": "_MAX_REMOTE_EVIDENCE_STORED_BYTES", "tar": "_MAX_LOCAL_EVIDENCE_TAR_BYTES",
+             "manifest": "MAX_EVIDENCE_MANIFEST_BYTES"}[kind]
+    monkeypatch.setattr(evidence_store, limit, 1)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("native limits must be checked before decompressing")
+
+    monkeypatch.setattr(evidence_store, "_verify_archive_manifest_members", forbidden)
+    with pytest.raises((ValueError, evidence_store.EvidenceIntegrityError), match="limit"):
+        _held_hz_call(pair)
+    assert not pair.client.objects
+    _assert_held_hz_sources(pair)
+
+
+@pytest.mark.parametrize("failure", ["wrong-log", "missing-log", "unlisted", "symlink", "traversal", "duplicate", "sidecar", "tar-digest", "trailing-frame"])
+def test_held_hz_authenticates_all_members_exact_sidecar_and_tar_before_copy(tmp_path, monkeypatch, failure):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    tree = tmp_path / "original"
+    files = {str(p.relative_to(tree)): p.read_bytes() for p in tree.rglob("*") if p.is_file()}
+    members = [(tarfile.TarInfo(name), payload) for name, payload in sorted(files.items())]
+    log = "openfoam/logs/log.simpleFoam"
+    if failure == "wrong-log":
+        members = [(info, b"corrupt log" if info.name == log else payload) for info, payload in members]
+    elif failure == "missing-log":
+        members = [(info, payload) for info, payload in members if info.name != log]
+    elif failure == "unlisted":
+        members.append((tarfile.TarInfo("outside-manifest.txt"), b"unexpected"))
+    elif failure == "symlink":
+        link = tarfile.TarInfo("other/link")
+        link.type, link.linkname = tarfile.SYMTYPE, "/outside"
+        members.append((link, None))
+    elif failure == "traversal":
+        members.append((tarfile.TarInfo("../escape"), b"escape"))
+    elif failure == "duplicate":
+        members.append((tarfile.TarInfo(log), files[log]))
+    elif failure == "sidecar":
+        members = [(info, payload + b"\n" if info.name == pair.module.MANIFEST else payload) for info, payload in members]
+    tar_bytes = _tar_with_members(members)
+    record = _record_from_tar_bytes(tmp_path / "candidate.tar.zst", tar_bytes)
+    pair.archive_bytes = record.path.read_bytes()
+    scope = deepcopy(pair.scope)
+    scope["archive"] = {"sha256": record.stored_sha256, "byteSize": record.stored_size,
+                        "tarSha256": record.tar_sha256, "tarByteSize": record.tar_size}
+    if failure == "tar-digest":
+        scope["archive"]["tarSha256"] = "0" * 64
+    elif failure == "trailing-frame":
+        pair.archive_bytes += zstandard.ZstdCompressor().compress(b"unapproved trailing bytes")
+        scope["archive"].update(sha256=_sha(pair.archive_bytes), byteSize=len(pair.archive_bytes))
+    _stage_held_hz_scope(pair, scope)
+    with pytest.raises(EvidenceHydrationError):
+        _held_hz_call(pair)
+    assert pair.client.upload_attempts == 0 and not pair.client.objects
+    assert not list((pair.root / "proofs").iterdir())
+    _assert_held_hz_sources(pair)
+
+
+@pytest.mark.parametrize("failure", ["archive-bytes", "archive-crc", "archive-generation", "manifest-bytes", "scope-metadata", "proof-bytes", "proof-generation"])
+def test_held_hz_replay_rejects_changed_remote_custody_and_preserves_old_proof(tmp_path, monkeypatch, failure):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    result = _held_hz_call(pair)
+    proof_path = Path(result["localProof"])
+    original = proof_path.read_bytes()
+    proof = json.loads(original)
+    field, change = failure.split("-")
+    ref = {"archive": proof["archive"], "manifest": proof["manifest"],
+           "scope": proof["scopeObject"], "proof": result["proof"]}[field]
+    obj = pair.client.objects[(ref["bucket"], ref["objectKey"])]
+    if change == "bytes":
+        obj.data = bytes([obj.data[0] ^ 1]) + obj.data[1:]
+    elif change == "crc":
+        obj.crc32c = "AAAAAA=="
+    elif change == "generation":
+        obj.generation += 100
+    else:
+        obj.metadata["scope-sha256"] = "0" * 64
+    with pytest.raises((ValueError, EvidenceStoreError)):
+        _held_hz_call(pair)
+    assert proof_path.read_bytes() == original
+    assert not list((pair.root / "work").iterdir())
+    _assert_held_hz_sources(pair)
+
+
+def test_held_hz_generation_race_during_download_cannot_publish_proof(tmp_path, monkeypatch):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    download = _FakeBlob.download_to_filename
+
+    def race(blob, filename, **kwargs):
+        pair.client.objects[blob._identity].generation += 100
+        return download(blob, filename, **kwargs)
+
+    monkeypatch.setattr(_FakeBlob, "download_to_filename", race)
+    with pytest.raises(EvidenceHydrationError, match="materialize"):
+        _held_hz_call(pair)
+    assert not list((pair.root / "proofs").iterdir())
+    assert all("/associations/" not in key for _, key in pair.client.objects)
+    _assert_held_hz_sources(pair)
+
+
+def test_held_hz_staging_change_during_fresh_verification_prevents_success_proof(tmp_path, monkeypatch):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    original = EvidenceObjectStore.verify_all_manifest_members
+
+    def change(store, pointer, **kwargs):
+        count = original(store, pointer, **kwargs)
+        (pair.stage / "new-unapproved-file").write_bytes(b"retained")
+        return count
+
+    monkeypatch.setattr(EvidenceObjectStore, "verify_all_manifest_members", change)
+    with pytest.raises(ValueError, match="staging entries changed"):
+        _held_hz_call(pair)
+    assert not list((pair.root / "proofs").iterdir())
+    assert all("/associations/" not in key for _, key in pair.client.objects)
+    assert (pair.stage / pair.module.ARCHIVE).read_bytes() == pair.archive_bytes
+    assert (pair.stage / "new-unapproved-file").read_bytes() == b"retained"
+
+
+def test_held_hz_interrupted_proof_upload_recovers_only_after_fresh_reverification(tmp_path, monkeypatch):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    original = pair.module._put_json
+
+    def interrupt(store, digest, name, payload, work):
+        if name == "proof.json":
+            raise EvidenceUploadError("simulated interruption")
+        return original(store, digest, name, payload, work)
+
+    monkeypatch.setattr(pair.module, "_put_json", interrupt)
+    with pytest.raises(EvidenceUploadError, match="interruption"):
+        _held_hz_call(pair)
+    assert len(pair.client.objects) == 3 and pair.client.downloads == 3
+    assert not list((pair.root / "proofs").iterdir())
+    monkeypatch.setattr(pair.module, "_put_json", original)
+    result = _held_hz_call(pair)
+    assert result["state"] == "verified-forensic-copy"
+    assert pair.client.downloads == 7
+    _assert_held_hz_sources(pair)
+
+
+def test_held_hz_local_proof_is_never_overwritten_and_cli_hides_provider_details(tmp_path, monkeypatch, capsys):
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    proof = pair.root / "proofs" / (pair.digest + ".json")
+    proof.write_bytes(b"retain unrelated proof")
+    proof.chmod(0o400)
+    with pytest.raises(ValueError, match="pinned size"):
+        _held_hz_call(pair)
+    assert proof.read_bytes() == b"retain unrelated proof"
+
+    def fail(work):
+        raise RuntimeError("provider-private-details-must-not-be-printed")
+
+    monkeypatch.setattr(pair.module, "_configured_store", fail)
+    assert pair.module.main([
+        "--scope-sha256", pair.digest, "--expected-instance-id", pair.expected[0],
+        "--expected-solver-id", pair.expected[1], "--expected-engine-job-id", pair.expected[2], "--apply",
+    ]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and "source remains held" in captured.err
+    assert "provider-private-details" not in captured.err
+    _assert_held_hz_sources(pair)
