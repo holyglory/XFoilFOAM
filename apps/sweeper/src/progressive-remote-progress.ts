@@ -327,7 +327,7 @@ type ProgressiveProgressJob = {
   sim_job_id: string;
   campaign_id: string;
   historical_only?: boolean;
-  review_started_at?: string | Date;
+  review_started_at?: string;
 };
 
 type ProgressiveProgressReceipt = {
@@ -389,7 +389,8 @@ async function reconcileProgressiveRemoteCampaign(
       // timestamp so repeated closed-settlement errors do not pin that lane.
       try {
         // Automatic selection records its snapshot time, so evidence arriving
-        // during a slow review remains fresh on the next pass.
+        // during a slow review remains fresh on the next pass. Selection returns
+        // PG text, retaining microseconds without a driver-dependent Date.
         await db.execute(sql`UPDATE sim_jobs SET "polledAt" = ${job.review_started_at
           ? sql`${job.review_started_at}::timestamptz`
           : sql`clock_timestamp()`} WHERE id = ${executionId}::uuid`);

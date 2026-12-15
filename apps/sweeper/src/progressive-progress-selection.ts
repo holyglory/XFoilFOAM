@@ -139,7 +139,7 @@ export function progressiveReportJobsSql(
       )
     )
     SELECT sim_job_id, campaign_id
-      ${options.automatic === true && jobIds === undefined ? sql`, statement_timestamp() AS review_started_at` : sql``}
+      ${options.automatic === true && jobIds === undefined ? sql`, statement_timestamp()::text AS review_started_at` : sql``}
     FROM ordered
     -- Guaranteed heads retain their existing order. The shared remainder ages
     -- live and terminal reports together, ahead of lifecycle priority.
@@ -478,7 +478,7 @@ export function progressiveSettlementJobsSql(
         AND NOT EXISTS (SELECT 1 FROM closed_head selected WHERE selected.sim_job_id = eligible.sim_job_id)
         ${automatic ? sql`AND NOT eligible.historical_only` : sql``}
     )
-    SELECT sim_job_id, campaign_id ${automatic ? sql`, historical_only, statement_timestamp() AS review_started_at` : sql``} FROM ordered
+    SELECT sim_job_id, campaign_id ${automatic ? sql`, historical_only, statement_timestamp()::text AS review_started_at` : sql``} FROM ordered
     ORDER BY ${automatic ? sql`lane, CASE WHEN historical_only THEN last_polled_at END,` : sql``}
       cohort_priority, campaign_priority, ${automatic ? sql`` : sql`lane,`} lifecycle_priority, last_polled_at, sim_job_id
     LIMIT ${PROGRESSIVE_SETTLEMENT_JOB_LIMIT}`;

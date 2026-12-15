@@ -25,6 +25,7 @@ import {
 } from "../../../apps/sweeper/src/progressive-worker-archive-delivery";
 import type { DB } from "../src/client";
 import { reconcileCompletedProgressiveArchiveReclaims } from "../../../apps/sweeper/src/progressive-archive-reclaim";
+import { activeReconcileConcurrency } from "../../../apps/sweeper/src/reconcile";
 
 const client = createClient({ max: 1 });
 afterAll(() => client.sql.end());
@@ -34,18 +35,18 @@ const reportObligationsMigration = readFileSync(
   "utf8",
 );
 
-async function installReportObligationsFixture(connection: Pick<DB, "execute">) {
+async function installReportObligationsFixture(connection: Pick<DB, "execute">, namespace = "pg_temp") {
   // Keep the existing eligibility fixtures, but install the actual versioned
-  // projection on their temporary sources instead of hand-maintaining a copy.
+  // projection on their isolated sources instead of hand-maintaining a copy.
   for (const table of [
     "progressive_remote_reports",
     "progressive_remote_progress_receipts",
     "progressive_remote_report_inventories",
   ]) {
     const [key] = await connection.execute(sql`SELECT EXISTS (SELECT FROM pg_index
-      WHERE indrelid=${`pg_temp.${table}`}::regclass AND indisprimary) AS present`);
+      WHERE indrelid=${`${namespace}.${table}`}::regclass AND indisprimary) AS present`);
     if (!key.present)
-      await connection.execute(sql`ALTER TABLE ${sql.identifier("pg_temp")}.${sql.identifier(table)}
+      await connection.execute(sql`ALTER TABLE ${sql.identifier(namespace)}.${sql.identifier(table)}
         ADD PRIMARY KEY (sim_job_id,sequence)`);
   }
   const settings = () => connection.execute(sql`SELECT current_setting('jit') AS jit,
@@ -54,10 +55,10 @@ async function installReportObligationsFixture(connection: Pick<DB, "execute">) 
   const before = await settings();
   for (const statement of reportObligationsMigration.split("--> statement-breakpoint")) {
     let local = statement
-      .replaceAll("public.", "pg_temp.")
-      .replaceAll("search_path=pg_catalog,public", "search_path=pg_catalog,pg_temp")
+      .replaceAll("public.", `${namespace}.`)
+      .replaceAll("search_path=pg_catalog,public", `search_path=pg_catalog,${namespace}`)
       .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION");
-    if (local.includes("CREATE TABLE pg_temp."))
+    if (namespace === "pg_temp" && local.includes("CREATE TABLE pg_temp."))
       local = local.replace(/\);\s*$/, ") ON COMMIT DROP;");
     await connection.execute(sql.raw(local));
   }
@@ -1131,55 +1132,64 @@ it.each([8, 48])(
 );
 
 it.each([false, true])("paces only unchanged historical settlement, rotates all 48 jobs and preserves live overlap (pressure=%s)", async (pressured) => {
-  await client.db.transaction(async (transaction) => {
-    // Parse/plan against the migrated production types before shadowing any
-    // tables. The narrow projections below must not hide a SQL contract error.
-    await transaction.execute(sql`EXPLAIN (COSTS OFF) ${progressiveSettlementJobsSql(undefined, { automatic: true })}`);
+  // Parse/plan against the migrated production types before shadowing any
+  // tables. The narrow projections below must not hide a SQL contract error.
+  await client.db.execute(sql`EXPLAIN (COSTS OFF) ${progressiveSettlementJobsSql(undefined, { automatic: true })}`);
+  // Campaign workers need independent transactions. Concurrent savepoints on
+  // one fixture transaction can roll each other back after a rejected proof.
+  const namespace = `progressive_pacing_${randomUUID().replaceAll("-", "")}`;
+  await client.db.execute(sql`CREATE SCHEMA ${sql.identifier(namespace)}`);
+  const pooled = createClient({ max: 4, connection: { search_path: `${namespace},public` } });
+  try {
+    const transaction = pooled.db;
+    const [scope] = await transaction.execute(sql`SELECT current_setting('search_path') AS search_path,
+      current_schema() AS fixture_schema,pg_my_temp_schema() AS temp_schema`);
+    expect(scope).toMatchObject({ search_path: `${namespace},public`,fixture_schema: namespace,temp_schema: 0 });
     // Project the real scalar keys/timestamps; the signed-envelope verifier is
     // deliberately left real and rejects these selection-only fixture rows.
     await transaction.execute(sql.raw(`
-      CREATE TEMP TABLE sim_campaigns(id uuid PRIMARY KEY,status text) ON COMMIT DROP;
-      CREATE TEMP TABLE sim_jobs(id uuid PRIMARY KEY,campaign_id uuid,engine_job_id text,status text,engine_state text,
+      CREATE TABLE sim_campaigns(id uuid PRIMARY KEY,status text);
+      CREATE TABLE sim_jobs(id uuid PRIMARY KEY,campaign_id uuid,engine_job_id text,status text,engine_state text,
         "ingestedAt" timestamptz,"finishedAt" timestamptz,"updatedAt" timestamptz,"polledAt" timestamptz,
-        ingest_lease_token text,ingest_lease_expires_at timestamptz,request_payload jsonb) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_remote_dispatches(sim_job_id uuid PRIMARY KEY,promise_id uuid,solver_id uuid,
-        content_signature text,envelope jsonb,created_at timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE sync_sweep_promises(id uuid PRIMARY KEY,status text,"updatedAt" timestamptz,
-        "fulfilledAt" timestamptz,"cancelledAt" timestamptz,"expiredAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_remote_reports(sim_job_id uuid,sequence bigint,received_at timestamptz,
-        PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_remote_progress_receipts(sim_job_id uuid,sequence bigint,applied_at timestamptz,
-        PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_remote_report_inventories(sim_job_id uuid,sequence bigint,created_at timestamptz,
-        PRIMARY KEY(sim_job_id,sequence)) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_remote_report_sources(sim_job_id uuid,sequence bigint,point_content_signature text,
-        PRIMARY KEY(sim_job_id,sequence,point_content_signature)) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_remote_evidence_receipts(sim_job_id uuid,storage_only boolean,
+        ingest_lease_token text,ingest_lease_expires_at timestamptz,request_payload jsonb);
+      CREATE TABLE progressive_remote_dispatches(sim_job_id uuid PRIMARY KEY,promise_id uuid,solver_id uuid,
+        content_signature text,envelope jsonb,created_at timestamptz);
+      CREATE TABLE sync_sweep_promises(id uuid PRIMARY KEY,status text,"updatedAt" timestamptz,
+        "fulfilledAt" timestamptz,"cancelledAt" timestamptz,"expiredAt" timestamptz);
+      CREATE TABLE progressive_remote_reports(sim_job_id uuid,sequence bigint,received_at timestamptz,
+        PRIMARY KEY(sim_job_id,sequence));
+      CREATE TABLE progressive_remote_progress_receipts(sim_job_id uuid,sequence bigint,applied_at timestamptz,
+        PRIMARY KEY(sim_job_id,sequence));
+      CREATE TABLE progressive_remote_report_inventories(sim_job_id uuid,sequence bigint,created_at timestamptz,
+        PRIMARY KEY(sim_job_id,sequence));
+      CREATE TABLE progressive_remote_report_sources(sim_job_id uuid,sequence bigint,point_content_signature text,
+        PRIMARY KEY(sim_job_id,sequence,point_content_signature));
+      CREATE TABLE progressive_remote_evidence_receipts(sim_job_id uuid,storage_only boolean,
         point_content_signature text,result_attempt_id uuid,received_at timestamptz,
-        PRIMARY KEY(sim_job_id,point_content_signature)) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_remote_diagnostic_receipts(sim_job_id uuid,point_content_signature text,received_at timestamptz,
-        PRIMARY KEY(sim_job_id,point_content_signature)) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_cfd_execution_stops(sim_job_id uuid PRIMARY KEY,engine_job_id text,proof jsonb,
-        acknowledged_at timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_cfd_units(id uuid PRIMARY KEY,work_id uuid,state text,lease_token uuid,lease_owner text,lease_until timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_cfd_attempts(token uuid PRIMARY KEY,sim_job_id uuid,outcome text,unit_id uuid,started_at timestamptz) ON COMMIT DROP;
+        PRIMARY KEY(sim_job_id,point_content_signature));
+      CREATE TABLE progressive_remote_diagnostic_receipts(sim_job_id uuid,point_content_signature text,received_at timestamptz,
+        PRIMARY KEY(sim_job_id,point_content_signature));
+      CREATE TABLE progressive_cfd_execution_stops(sim_job_id uuid PRIMARY KEY,engine_job_id text,proof jsonb,
+        acknowledged_at timestamptz);
+      CREATE TABLE progressive_cfd_units(id uuid PRIMARY KEY,work_id uuid,state text,lease_token uuid,lease_owner text,lease_until timestamptz);
+      CREATE TABLE progressive_cfd_attempts(token uuid PRIMARY KEY,sim_job_id uuid,outcome text,unit_id uuid,started_at timestamptz);
       CREATE INDEX ON progressive_cfd_attempts(sim_job_id);
-      CREATE TEMP TABLE progressive_work(id uuid PRIMARY KEY,generation_id uuid,target_id uuid) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_generation_cohort_targets(generation_id uuid,target_id uuid,cohort text,
-        PRIMARY KEY(generation_id,target_id)) ON COMMIT DROP;
-      CREATE TEMP TABLE result_attempts(id uuid PRIMARY KEY,result_id uuid,sim_job_id uuid,status text,valid_for_polar boolean,"createdAt" timestamptz) ON COMMIT DROP;
+      CREATE TABLE progressive_work(id uuid PRIMARY KEY,generation_id uuid,target_id uuid);
+      CREATE TABLE progressive_generation_cohort_targets(generation_id uuid,target_id uuid,cohort text,
+        PRIMARY KEY(generation_id,target_id));
+      CREATE TABLE result_attempts(id uuid PRIMARY KEY,result_id uuid,sim_job_id uuid,status text,valid_for_polar boolean,"createdAt" timestamptz);
       CREATE INDEX ON result_attempts(sim_job_id);
-      CREATE TEMP TABLE results(id uuid PRIMARY KEY,current_result_attempt_id uuid,"updatedAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE result_classifications(result_attempt_id uuid PRIMARY KEY,state text,"updatedAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE result_review_verdicts(id uuid,result_id uuid,verdict text,"revokedAt" timestamptz,"createdAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE solver_evidence_archives(result_attempt_id uuid,state text,"createdAt" timestamptz,"supersededAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE solver_evidence_artifacts(result_attempt_id uuid,"createdAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE result_media(id uuid,result_id uuid,result_attempt_id uuid,"createdAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE result_media_storage_bindings(result_media_id uuid,"updatedAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE result_media_repairs(result_attempt_id uuid,"updatedAt" timestamptz) ON COMMIT DROP;
-      CREATE TEMP TABLE progressive_historical_raw_archives
-        (LIKE public.progressive_historical_raw_archives INCLUDING ALL) ON COMMIT DROP;
-      CREATE TEMP TABLE registered_remote_solvers(id uuid PRIMARY KEY,instance_id text,revoked_at timestamptz) ON COMMIT DROP;
+      CREATE TABLE results(id uuid PRIMARY KEY,current_result_attempt_id uuid,"updatedAt" timestamptz);
+      CREATE TABLE result_classifications(result_attempt_id uuid PRIMARY KEY,state text,"updatedAt" timestamptz);
+      CREATE TABLE result_review_verdicts(id uuid,result_id uuid,verdict text,"revokedAt" timestamptz,"createdAt" timestamptz);
+      CREATE TABLE solver_evidence_archives(result_attempt_id uuid,state text,"createdAt" timestamptz,"supersededAt" timestamptz);
+      CREATE TABLE solver_evidence_artifacts(result_attempt_id uuid,"createdAt" timestamptz);
+      CREATE TABLE result_media(id uuid,result_id uuid,result_attempt_id uuid,"createdAt" timestamptz);
+      CREATE TABLE result_media_storage_bindings(result_media_id uuid,"updatedAt" timestamptz);
+      CREATE TABLE result_media_repairs(result_attempt_id uuid,"updatedAt" timestamptz);
+      CREATE TABLE progressive_historical_raw_archives
+        (LIKE public.progressive_historical_raw_archives INCLUDING ALL);
+      CREATE TABLE registered_remote_solvers(id uuid PRIMARY KEY,instance_id text,revoked_at timestamptz);
       ALTER TABLE sync_sweep_promises ADD source_instance_id text,ADD request_payload jsonb;
       ALTER TABLE progressive_remote_reports ADD content_signature text DEFAULT repeat('d',64),ADD report jsonb;
       ALTER TABLE progressive_remote_report_inventories ADD report_content_signature text DEFAULT repeat('d',64);
@@ -1188,7 +1198,7 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
       ALTER TABLE progressive_cfd_execution_stops ADD proof_signature text DEFAULT repeat('c',64);
       ALTER TABLE progressive_cfd_attempts ADD finished_at timestamptz DEFAULT timestamptz '2000-01-01';
     `));
-    await transaction.execute(sql`CREATE TEMP TABLE automatic_jobs ON COMMIT DROP AS
+    await transaction.execute(sql`CREATE TABLE automatic_jobs AS
       SELECT md5('r38-'||kind||'-'||ordinal)::uuid AS id,kind,ordinal
       FROM (VALUES ('history',48),('urgent',150),('closed',2),('report',64)) population(kind,total)
       CROSS JOIN LATERAL generate_series(1,total) ordinal`);
@@ -1217,7 +1227,7 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
       SELECT id,1,timestamptz '2000-01-01' FROM automatic_jobs WHERE kind IN ('history','closed')`);
     await transaction.execute(sql`INSERT INTO progressive_remote_report_inventories
       SELECT id,1,timestamptz '2000-01-01' FROM automatic_jobs WHERE kind IN ('history','closed')`);
-    await installReportObligationsFixture(transaction);
+    await transaction.transaction((connection) => installReportObligationsFixture(connection, namespace));
     await transaction.execute(sql`INSERT INTO progressive_remote_report_sources
       SELECT id,1,repeat('a',64) FROM automatic_jobs WHERE kind IN ('history','closed')`);
     await transaction.execute(sql`INSERT INTO progressive_cfd_execution_stops
@@ -1297,7 +1307,15 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
     const selection = () => selectProgressiveRemoteProgressJobs(transaction as unknown as DB, undefined, reportLimit, { automatic: true });
     const first = await selection();
     expect(first.jobs).toHaveLength(64);
-    expect(first.jobs.every((row) => row.review_started_at!==null && row.review_started_at!==undefined)).toBe(true);
+    expect([...first.jobs,...first.terminalJobs].every((row) => typeof row.review_started_at==="string")).toBe(true);
+    // Keep the exact PG timestamp string across drivers, without rounding to
+    // JavaScript milliseconds or passing a native Date back into raw SQL.
+    for (const query of [progressiveReportJobsSql(undefined, reportLimit, { automatic: true }),
+      progressiveSettlementJobsSql(undefined, { automatic: true })]) {
+      const [snapshot] = await transaction.execute(sql`SELECT pg_typeof(review_started_at)::text AS type
+        FROM (${query}) selected LIMIT 1`);
+      expect(snapshot.type).toBe("text");
+    }
     expect(first.terminalJobs).toHaveLength(128);
     expect(first.terminalJobs.filter((row) => row.historical_only).map((row) => row.sim_job_id)).toEqual(historyIds.slice(0,2));
     expect(first.terminalJobs.slice(4,6).map((row) => String(row.sim_job_id)).sort()).toEqual(closedIds);
@@ -1323,11 +1341,56 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
     expect(manual.terminalJobs).toEqual(await transaction.execute(previousProgressiveSettlementJobsSql(manualIds)));
     expect(manual.terminalJobs).toHaveLength(32);
     expect(await selectSettlementJobs(transaction)).toEqual(baseline);
-    const result = await reconcileProgressiveRemoteProgress(transaction as unknown as DB, { automatic: true });
     const expectedProcessed = [...first.jobs.slice(0,reportLimit),...first.terminalJobs.slice(0,terminalLimit)];
+    expect(new Set(expectedProcessed.map((row) => row.sim_job_id)).size).toBe(expectedProcessed.length);
+    expect(new Set(expectedProcessed.map((row) => row.campaign_id)).size).toBe(2);
+    expect(activeReconcileConcurrency()).toBeGreaterThan(1);
+    let releaseOverlap!: () => void;
+    const overlap = new Promise<void>((resolve) => { releaseOverlap = resolve; });
+    let overlapFailure: Error | undefined;
+    const overlapTimeout = setTimeout(() => {
+      overlapFailure = new Error("Campaign transactions did not overlap within five seconds");
+      releaseOverlap();
+    }, 5_000);
+    let reviewsStarted = 0;
+    const reviewBackends: number[] = [];
+    const reviewDb = {
+      execute: transaction.execute.bind(transaction),
+      transaction: (run: Parameters<DB["transaction"]>[0], config?: Parameters<DB["transaction"]>[1]) =>
+        transaction.transaction(async (connection) => {
+          if (config?.accessMode !== "read only" && reviewsStarted < 2) {
+            reviewsStarted += 1;
+            const [backend] = await connection.execute(sql`SELECT pg_backend_pid() AS pid,
+              current_setting('search_path') AS search_path,current_schema() AS fixture_schema,
+              pg_my_temp_schema() AS temp_schema`);
+            expect(backend).toMatchObject({ search_path: `${namespace},public`,fixture_schema: namespace,temp_schema: 0 });
+            reviewBackends.push(Number(backend.pid));
+            // Hold both real transactions open before either rejected proof.
+            // One shared fixture connection cannot satisfy this rendezvous.
+            if (reviewBackends.length === 2) {
+              clearTimeout(overlapTimeout);
+              releaseOverlap();
+            }
+            await overlap;
+            if (overlapFailure) throw overlapFailure;
+          }
+          return run(connection);
+        }, config),
+    } as unknown as DB;
+    let result: Awaited<ReturnType<typeof reconcileProgressiveRemoteProgress>>;
+    try {
+      result = await reconcileProgressiveRemoteProgress(reviewDb, { automatic: true });
+      if (overlapFailure) throw overlapFailure;
+    } finally {
+      clearTimeout(overlapTimeout);
+      releaseOverlap();
+    }
+    expect(new Set(reviewBackends).size).toBe(2);
     expect(result).toMatchObject({ applied: 0,indexed: 0,stopped: 0,settled: 0,historicalSettled: 0,waiting: 0 });
-    expect(result.errors.map((error) => error.executionId).sort()).toEqual(expectedProcessed.map((row) => String(row.sim_job_id)).sort());
-    expect(result.errors.every((error) => error.reason==="Remote execution envelope version or shape differs")).toBe(true);
+    expect([...result.errors].sort((left, right) => left.executionId.localeCompare(right.executionId)))
+      .toEqual(expectedProcessed.map((row) => ({ executionId: String(row.sim_job_id),
+        reason: "Remote execution envelope version or shape differs" }))
+        .sort((left, right) => left.executionId.localeCompare(right.executionId)));
     // Campaigns may finish concurrently; preserve report-first order within
     // each campaign and exact membership/counts across both campaign groups.
     for (const campaignId of new Set(expectedProcessed.map((row) => String(row.campaign_id)))) {
@@ -1521,7 +1584,13 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
       ORDER BY sim_job_id,point_content_signature`)).toEqual(historicalRawBefore);
     expect(await transaction.execute(sql`SELECT "ingestedAt" FROM sim_jobs WHERE id IN (${historyIds[0]}::uuid,${historyIds[1]}::uuid)`))
       .toEqual([{ ingestedAt: null },{ ingestedAt: null }]);
-  });
+  } finally {
+    try {
+      await pooled.sql.end({ timeout: 5 });
+    } finally {
+      await client.db.execute(sql`DROP SCHEMA ${sql.identifier(namespace)} CASCADE`);
+    }
+  }
 },30_000);
 
 it("selects closed terminal jobs with retained evidence for classification settlement", async () => {
