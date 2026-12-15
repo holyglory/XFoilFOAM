@@ -15,7 +15,7 @@ import { assertProgressiveExecutionIdentity } from "./progressive-execution-iden
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import { validateProgressiveRemoteReport } from "./progressive-remote-report";
 import type { DB } from "./client";
-import { LEGACY_CHECKPOINT_REARM, assertCheckpointDeployment, prepareLegacyCheckpointRearm,
+import { LEGACY_CHECKPOINT_REARM, PRECISE_SAME_OWNER_CHECKPOINT_REARM, assertCheckpointDeployment, prepareLegacyCheckpointRearm,
   recheckLegacyCheckpointRearm, proveLegacyCheckpointUsable, checkpointRearmTransaction,
   type CanonicalCheckpointDeployment, type LegacyCheckpointLiveVerifier } from "./progressive-legacy-checkpoint-rearm";
 
@@ -39,7 +39,7 @@ export interface UnusedCheckpointSelection {
   failedAttemptToken: string;
   failedJobId: string;
   expectedExtensionSeconds: number;
-  recoveryKind?: typeof LEGACY_CHECKPOINT_REARM;
+  recoveryKind?: typeof LEGACY_CHECKPOINT_REARM | typeof PRECISE_SAME_OWNER_CHECKPOINT_REARM;
   expectedDeployment?: CanonicalCheckpointDeployment;
   expectedOrdinaryMemberSetSha256?: string;
 }
@@ -74,13 +74,15 @@ function selection(input: UnusedCheckpointSelection) {
     .every(id => typeof id === "string" && UUID.test(id)), "Exact checkpoint recovery identities are required");
   requireProof(input.expectedExtensionSeconds === PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
     "Recovery cannot grant or change a continuation allowance");
-  requireProof(input.recoveryKind === undefined || input.recoveryKind === LEGACY_CHECKPOINT_REARM,
+  requireProof(input.recoveryKind === undefined || input.recoveryKind === LEGACY_CHECKPOINT_REARM ||
+    input.recoveryKind === PRECISE_SAME_OWNER_CHECKPOINT_REARM,
     "Unknown checkpoint recovery kind");
-  if (input.recoveryKind === LEGACY_CHECKPOINT_REARM) {
+  if (input.recoveryKind === LEGACY_CHECKPOINT_REARM || input.recoveryKind === PRECISE_SAME_OWNER_CHECKPOINT_REARM) {
     assertCheckpointDeployment(input.expectedDeployment);
     requireProof(SHA.test(input.expectedOrdinaryMemberSetSha256 ?? ""), "Exact reviewed ordinary manifest member-set pin is required");
   }
-  else requireProof(input.expectedDeployment === undefined && input.expectedOrdinaryMemberSetSha256 === undefined, "Deployment pins require the explicit legacy recovery kind");
+  else requireProof(input.expectedDeployment === undefined && input.expectedOrdinaryMemberSetSha256 === undefined,
+    "Deployment pins require an explicit closed-proof checkpoint recovery kind");
   return { ...input };
 }
 
@@ -136,7 +138,8 @@ export async function rearmUnusedProgressiveCheckpoint(
     "Recovery manifest changed");
   }
   const legacy = chosen.recoveryKind === LEGACY_CHECKPOINT_REARM;
-  const preparedLegacy = legacy ? await prepareLegacyCheckpointRearm(db, chosen) : null;
+  const sameOwner = chosen.recoveryKind === PRECISE_SAME_OWNER_CHECKPOINT_REARM;
+  const preparedLegacy = legacy || sameOwner ? await prepareLegacyCheckpointRearm(db, chosen) : null;
   const liveLease = preparedLegacy && options.apply
     ? await proveLegacyCheckpointUsable(chosen, preparedLegacy, options.verifyLegacyCheckpoint, options.checkpoint) : null;
   let committed = false;
@@ -182,7 +185,9 @@ export async function rearmUnusedProgressiveCheckpoint(
     const jobs = await tx.execute<StoredRow>(sql`SELECT * FROM sim_jobs WHERE id IN (${source.sim_job_id}::uuid,${chosen.failedJobId}::uuid)
       ORDER BY id ${options.apply ? sql`FOR UPDATE` : sql``}`);
     const sourceJob = jobs.find(j => j.id === source.sim_job_id), failedJob = jobs.find(j => j.id === chosen.failedJobId);
-    requireProof(sourceJob && failedJob && [sourceJob, failedJob].every(j => j.status === "failed" && j.engine_state === "failed" &&
+    requireProof(sourceJob && failedJob && [sourceJob, failedJob].every(j =>
+      (sameOwner && j.id === sourceJob.id ? j.status === "cancelled" && j.engine_state === "cancelled"
+        : j.status === "failed" && j.engine_state === "failed") &&
       j.ingestedAt !== null && j.campaign_id === chosen.campaignId &&
       j.ingest_lease_token === null),
     "Source or child is not terminal ingested work without a competing writer");
@@ -201,7 +206,7 @@ export async function rearmUnusedProgressiveCheckpoint(
       ORDER BY d.sim_job_id ${options.apply ? sql`FOR SHARE OF d` : sql``}`);
     const sourceDispatch = dispatches.find(d => d.sim_job_id === sourceJob.id);
     const failedDispatch = dispatches.find(d => d.sim_job_id === failedJob.id);
-    requireProof((legacy || (sourceDispatch?.solver_id ?? null) !== (failedDispatch?.solver_id ?? null)) &&
+    requireProof((legacy || sameOwner || (sourceDispatch?.solver_id ?? null) !== (failedDispatch?.solver_id ?? null)) &&
       dispatches.every(d => d.valid_solver_id === d.solver_id && d.valid_promise_id === d.promise_id &&
         d.revoked_at === null && ["cancelled", "expired", "fulfilled"].includes(String(d.promise_status))),
     "Failure was not an exact settled cross-host continuation");
@@ -221,20 +226,35 @@ export async function rearmUnusedProgressiveCheckpoint(
         ? Math.min(Number(extension.extension_seconds), Number(unit.active_budget_seconds) + Number(extension.extension_seconds) - Number(unit.active_seconds))
         : Number(unit.active_budget_seconds) + Number(extension.extension_seconds) - Number(unit.active_seconds)),
     "Continuation changed its original source, scope, recipe or unspent allocation");
+    if (sameOwner) {
+      // The first point spent part of the initial grant. Only accumulated
+      // measurements allow floating-point drift. The child grant above and
+      // each signed physical-case limit must still match exactly.
+      const firstUnit = preparedLegacy!.reports[0].envelope.scope.units.find(u => u.unitId === chosen.unitId);
+      requireProof(firstUnit?.activeBudgetSeconds === unit.active_budget_seconds &&
+        Math.abs(originalUnit.activeBudgetSeconds + Number(attempts[0].active_seconds) - unit.active_budget_seconds) < 0.000001 &&
+        unit.active_seconds > unit.active_budget_seconds,
+      "The full URANS timeout must exceed the remaining original precise allowance");
+    }
     const stops = await tx.execute<StoredRow>(sql`SELECT * FROM progressive_cfd_execution_stops
       WHERE sim_job_id IN (${sourceJob.id}::uuid,${failedJob.id}::uuid) ORDER BY sim_job_id
       ${options.apply ? sql`FOR SHARE` : sql``}`);
     for (const job of [sourceJob, failedJob]) {
       const proof = stops.find(s => s.sim_job_id === job.id);
       requireProof(proof && proof.epoch_id === epoch.id && proof.engine_job_id === job.id, "Exact terminal stop is missing");
-      stopped(proof.proof, proof.proof_signature, job.id);
+      if (sameOwner && job.id === sourceJob.id) {
+        validateProgressiveExecutionStopProof(proof.proof);
+        requireProof(proof.proof.job_id === job.id && proof.proof.fence === "cancel_marker" &&
+          proof.proof.ownership_basis === "recorded_execution_namespace" &&
+          analysisContentHash(proof.proof) === proof.proof_signature, "Exact authenticated cancelled-source stop is required");
+      } else stopped(proof.proof, proof.proof_signature, job.id);
     }
-    if (!legacy) requireProof(Number(failedJob.completed_cases) === 0 &&
+    if (!legacy && !sameOwner) requireProof(Number(failedJob.completed_cases) === 0 &&
       String(failedJob.error).includes("continuation_source_permanent:") &&
       String(failedJob.error).includes("continuation source case directory not found"),
     "Continuation did not fail before physical work on the wrong host");
     const reportPins: Array<{ sequence: number; contentSignature: string }> = [];
-    if (failedDispatch && !legacy) {
+    if (failedDispatch && !legacy && !sameOwner) {
       const [inventory] = await tx.execute<StoredRow>(sql`SELECT count(*)::int AS count,
         bool_and(archive_bundle_id IS NULL AND result_payload_hash IS NULL AND octet_length(report::text)<=1048576) AS readable
         FROM (SELECT report,archive_bundle_id,result_payload_hash FROM progressive_remote_reports
@@ -296,11 +316,12 @@ export async function rearmUnusedProgressiveCheckpoint(
     "Original request is not a supported physical-time checkpoint continuation");
     const transient = (raw.evidence_payload as Record<string, unknown> | null)?.continuation_transient_subdir;
     requireProof(typeof transient === "string" && /^[A-Za-z0-9_-]+$/.test(transient), "Exact saved transient identity is unavailable");
+    const provisionalId = preparedLegacy?.reports[0].raw.classification === "needs_urans" ? preparedLegacy.originalRawId : null;
     const [safe] = await tx.execute<StoredRow>(sql`SELECT
       NOT EXISTS(SELECT 1 FROM result_attempts a WHERE a.sim_job_id=${failedJob.id}::uuid
-        ${preparedLegacy ? sql`AND a.id<>${preparedLegacy.diagnosticRawId}::uuid` : sql``}) AND
+        ${preparedLegacy?.diagnosticRawId ? sql`AND a.id<>${preparedLegacy.diagnosticRawId}::uuid` : sql``}) AND
       NOT EXISTS(SELECT 1 FROM progressive_cfd_evidence e WHERE e.attempt_token=${failed.token}::uuid
-        ${preparedLegacy ? sql`AND e.result_attempt_id<>${preparedLegacy.diagnosticRawId}::uuid` : sql``}) AND
+        ${preparedLegacy?.diagnosticRawId ? sql`AND e.result_attempt_id<>${preparedLegacy.diagnosticRawId}::uuid` : sql``}) AND
       NOT EXISTS(SELECT 1 FROM progressive_cfd_evidence e WHERE e.attempt_token=${source.token}::uuid
         AND e.result_attempt_id<>${chosen.sourceResultAttemptId}::uuid) AND
       NOT EXISTS(SELECT 1 FROM result_attempts extra WHERE extra.sim_job_id=${sourceJob.id}::uuid
@@ -311,7 +332,7 @@ export async function rearmUnusedProgressiveCheckpoint(
         JOIN result_attempts r ON r.id=e.result_attempt_id LEFT JOIN result_classifications c ON c.result_attempt_id=r.id
         LEFT JOIN result_review_verdicts review ON review.result_id=r.result_id AND review."revokedAt" IS NULL
         WHERE a.unit_id=${chosen.unitId}::uuid AND ((r.valid_for_polar
-          ${preparedLegacy ? sql`AND r.id<>${preparedLegacy.originalRawId}::uuid` : sql``}) OR c.state='accepted' OR review.id IS NOT NULL)) AND
+          ${provisionalId ? sql`AND r.id<>${provisionalId}::uuid` : sql``}) OR c.state='accepted' OR review.id IS NOT NULL)) AND
       NOT EXISTS(SELECT 1 FROM results r WHERE r.airfoil_id=${sourceJob.airfoil_id}::uuid AND r.aoa_deg=${unit.aoa_deg}
         AND r.simulation_preset_revision_id=${raw.simulation_preset_revision_id}::uuid AND r.current_result_attempt_id IS NOT NULL) AND
       ${progressiveCfdNoAcceptedHistoryAndSettledSql()} AND
@@ -331,8 +352,9 @@ export async function rearmUnusedProgressiveCheckpoint(
         checkpoint.engineCaseSlug === extension.source_engine_case_slug && checkpoint.transientSubdir === transient,
       "Operator must separately prove this exact local saved checkpoint usable with the deployed reader");
     }
-    const marker = options.manifest && checkpoint ? (legacy
-      ? "Explicitly rearmed unused legacy destination checkpoint allocation v1:" : REARMED) + options.manifest.signature + ":" + analysisContentHash(checkpoint) : null;
+    const marker = options.manifest && checkpoint ? (sameOwner
+      ? "Explicitly rearmed unused precise same-owner checkpoint allocation v1:" : legacy
+        ? "Explicitly rearmed unused legacy destination checkpoint allocation v1:" : REARMED) + options.manifest.signature + ":" + analysisContentHash(checkpoint) : null;
     if (options.apply && extension.state === "pending" && extension.claim_attempt_token === null &&
       extension.claimed_at === null && extension.consumed_at === null && unit.state === "pending" && unit.error === marker)
       return { outcome: "already_rearmed" as const, manifest: options.manifest!, sourceSolverId: sourceDispatch?.solver_id ?? null };

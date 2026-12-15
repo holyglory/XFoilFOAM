@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import { gzipSync } from "node:zlib";
 import { verifyLegacyCheckpointRecovery, legacyScenarios, readCheckpointRearmSettings } from "./progressive-legacy-checkpoint-rearm-fixture";
 import { sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,8 +18,15 @@ import { progressiveCheckpointOwnerSql, progressiveCheckpointRetentionHoldSql } 
 import { progressiveCfdEffectiveBudgetSql, recoverProgressivePreciseBudgetExtensions } from "../src/progressive-cfd-budget-extension";
 import { claimProgressiveCfdUnit } from "../src/progressive-cfd";
 import { progressiveContinuationExecutionRecipe } from "../src/progressive-cfd-continuation-recipe";
+import { progressiveUnsteadyRecipe } from "../src/progressive-cfd-numerical-recovery";
 import { recoverProgressivePreciseSource, type PreciseSourceRecoverySelection } from "../src/progressive-precise-source-recovery";
 import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execution";
+import { crc32c } from "../../core/src/result-history-storage";
+import { projectSignedProgressivePoint } from "../src/progressive-remote-point-projection";
+import { readProgressiveReportArchiveText } from "../src/progressive-report-archive";
+import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
+import { PRECISE_SAME_OWNER_CHECKPOINT_REARM, LEGACY_CHECKPOINT_REARM,
+  type CanonicalCheckpointDeployment, type LegacyCheckpointLiveRequest } from "../src/progressive-legacy-checkpoint-rearm";
 import {
   rearmUnusedProgressiveCheckpoint,
   type SavedCheckpointConfirmation,
@@ -45,6 +54,7 @@ const tables = [
   "progressive_scope_requests", "progressive_cfd_claim_turns", "polar_analysis_targets",
   "sync_brokered_evidence_uploads", "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs", "force_history",
   "simulation_preset_revisions",
+  "progressive_remote_evidence_receipts",
   "solver_evidence_incomplete_quarantines", "solver_evidence_orphan_quarantines",
   "progressive_worker_report_conflicts", "progressive_report_archive_members",
 ] as const;
@@ -466,6 +476,490 @@ it.each(legacyScenarios)("authenticated legacy destination recovery: %s", async 
       { id, chosen, confirmation, recipe, target, request, scope, stop, insert }, scenario);
     throw rollback;
   })).rejects.toBe(rollback);
+});
+
+describe("reviewed precise same-owner source-reader recovery", () => {
+  type Row = Record<string, any>;
+  const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+  const cohorts = [
+    { name: "DAE11", firstSeconds: 711.2762767858803, remaining: 43198.11047645658,
+      valid: false, classification: "rejected", disposition: "hard_solver", reason: "hard_solver" },
+    { name: "E336", firstSeconds: 749.5361632686108, remaining: 43196.743547523394,
+      valid: true, classification: "needs_urans", disposition: "none", reason: "needs_urans" },
+  ] as const;
+  type FixtureOptions = { cohort?: (typeof cohorts)[number]; firstChange?: Row; grantChange?: number; compact?: boolean };
+
+  async function compactAttempt(db: DB, raw: Row, signature: string) {
+    const archive = randomUUID(), event = randomUUID();
+    const [original] = await db.execute<Row>(sql`SELECT evidence_payload::text AS body FROM result_attempts WHERE id=${raw.id}::uuid`);
+    const { sha256, byteSize } = reportTextIdentity(original.body);
+    const { projectionText, arrayFacts } = projectAttemptEvidenceForConsumers(original.body);
+    expect(arrayFacts.length).toBeGreaterThan(0);
+    await insert("attempt_evidence_archives", { id: archive, result_attempt_id: raw.id, result_id: raw.result_id,
+      sim_job_id: raw.sim_job_id, source_sha256: sha256, source_byte_size: byteSize, generation: "12345678901234567" }, db);
+    await insert("attempt_evidence_storage_events", { id: event, result_attempt_id: raw.id, archive_id: archive,
+      action: "shorten", completed: true, verification: { dependencies: {
+        verifier: `server-consumers/receipt-bearing-${raw.regime}-v1`, sourceSha256: sha256, applicationSha256: signature } } }, db);
+    const [stored] = await db.execute<Row>(sql`UPDATE result_attempts SET evidence_payload=${projectionText}::jsonb,
+      evidence_archive_id=${archive}::uuid,evidence_storage_event_id=${event}::uuid WHERE id=${raw.id}::uuid
+      RETURNING evidence_payload::text AS body`);
+    await insert("attempt_evidence_history_projections", { result_attempt_id: raw.id, archive_id: archive,
+      projection: { sourceSha256: sha256, sourceByteSize: byteSize, compactSha256: reportTextIdentity(stored.body).sha256,
+        removedPaths: arrayFacts.map(entry => entry.path) } }, db);
+  }
+
+  async function sameOwnerFixture(db: DB, { cohort = cohorts[0], firstChange, grantChange = 0, compact }: FixtureOptions = {}) {
+    const put = (table: string, value: Row) => insert(table, value, db);
+    const firstJob = randomUUID(), firstRaw = randomUUID(), firstRevision = randomUUID(), instance = randomUUID();
+    const firstRecipe = { selection: { solver: "rhoSimpleFoam", reason: "compressible_rans" } };
+    const firstRecipeId = analysisContentHash({ sourceRevisionId: id.revision, recipe: firstRecipe });
+    const sourceRecipe = { ...progressiveUnsteadyRecipe(firstRecipe, cohort.reason)!, uransFidelity: "full" };
+    const sourceRecipeId = analysisContentHash({ sourceRevisionId: id.revision, recipe: sourceRecipe });
+    const { firstSeconds, remaining } = cohort;
+    const totalSeconds = 86400 - remaining, sourceSeconds = totalSeconds - firstSeconds;
+    const sourceLimit = 43200 - firstSeconds + grantChange;
+    const caseSlug = "c0p1_u166", transient = "transient_a0";
+    const message = `continuation failed: continuation_source_permanent: continuation source is not restartable (saved transient ${caseSlug}/${transient} is missing required constant dictionaries transportProperties; not restartable); immutable evidence restore is unavailable`;
+    const runtime = { ...OPENCFD_2606_ENGINE, build_id: "isolated-source-reader", application_source_sha256: "c".repeat(64) };
+    const deployment: CanonicalCheckpointDeployment = { sourceRevision: "d".repeat(40), sourceIdentitySha256: "e".repeat(64),
+      workerContainerId: "f".repeat(64), workerImageId: "sha256:" + "a".repeat(64), workerStartedAt: "2026-01-01T00:00:00Z", engine: runtime };
+    const chord = 0.1, speed = 166;
+    const setup = { solver: { flowSolverFamily: "rhoPimpleFoam", forceTransient: true },
+      flowState: { speedMps: speed }, referenceGeometry: { referenceLengthM: chord }, engine: OPENCFD_2606_ENGINE };
+    await db.execute(sql`UPDATE registered_remote_solvers SET instance_id=${instance} WHERE id=${id.solver}::uuid`);
+    await db.execute(sql`UPDATE progressive_cfd_units SET aoa_deg=-5,active_seconds=${totalSeconds},recipe=${JSON.stringify(firstRecipe)}::jsonb`);
+    await db.execute(sql`UPDATE progressive_cfd_execution_recipes SET id=${sourceRecipeId},recipe=${JSON.stringify(sourceRecipe)}::jsonb`);
+    await db.execute(sql`DELETE FROM progressive_remote_dispatches`);
+    await db.execute(sql`DELETE FROM progressive_remote_reports`);
+    await put("simulation_preset_revisions", { id: id.executionRevision, signature_hash: "isolated-source-setup", snapshot: setup });
+    await put("progressive_cfd_execution_recipes", { id: firstRecipeId, source_revision_id: id.revision,
+      execution_revision_id: firstRevision, recipe: firstRecipe });
+    const points: Row[] = [
+      { aoa_deg: -5, case_slug: caseSlug, cl: -0.3, cd: 0.02, cm: -0.01, fidelity: "rans", unsteady: false,
+        converged: cohort.valid, first_order_fallback: false, failure_disposition: cohort.disposition,
+        steady_history: { iterations: [1, 2], cl: [-0.29, -0.3], cd: [0.021, 0.02], cm: [-0.01, -0.01],
+          window: { start_iter: 1, end_iter: 2 }, mean_stable: cohort.valid, note: "isolated RANS history" },
+        solver_budget: { version: 1, scope: "physical_case_v1", limit_seconds: 43200, exhausted: false },
+        solver_active_seconds: firstSeconds, method_key: "openfoam.rans", engine: runtime, images: {}, video: {}, quality_warnings: [],
+        ...firstChange },
+      { aoa_deg: -5, case_slug: caseSlug, cl: 0.1, cd: 0.02, cm: -0.01, fidelity: "urans_full", unsteady: true,
+        converged: false, first_order_fallback: false, error: "URANS integration stopped by the wall-clock budget guard",
+        failure_disposition: "hard_solver", solver_active_seconds: sourceSeconds, method_key: "openfoam.urans", engine: runtime,
+        continuation_transient_subdir: transient, images: {}, video: {}, quality_warnings: [],
+        solver_budget: { version: 1, scope: "physical_case_v1", limit_seconds: sourceLimit, exhausted: true },
+        force_history: { t: [0, 0.1, 0.2], cl: [0.1, 0.11, 0.1], cd: [0.02, 0.02, 0.02], cm: [-0.01, -0.01, -0.01], samples: 3 } },
+    ];
+    const jobs = [firstJob, id.sourceJob, id.failedJob], tokens = [id.older, id.source, id.failed];
+    const envelopes: ReturnType<typeof sealProgressiveRemoteExecution>[] = [];
+    const terminals: Row[] = [], deliveries: Row[] = [], objects = new Map<string, Buffer>();
+    const deliveredIds: Array<{ remote_result_id: string; remote_result_attempt_id: string }> = [];
+    const archiveReport = async (report: Row) => {
+      const signature = analysisContentHash(report);
+      await put("progressive_remote_reports", { sim_job_id: report.executionId, sequence: report.sequence,
+        content_signature: signature, report });
+      const [stored] = await db.execute<Row>(sql`SELECT report::text AS value FROM progressive_remote_reports
+        WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+      const text = String(stored.value), proof = reportTextIdentity(text), bundle = randomUUID(), key = `isolated/${bundle}.jsonl.gz`;
+      const metadata = { kind: "report", sourceKind: "remote", executionId: report.executionId, sequence: report.sequence,
+        contentSignature: signature, reportSha256: proof.sha256, reportByteSize: proof.byteSize };
+      const bytes = gzipSync(JSON.stringify(metadata).slice(0, -1) + ',"report":' + text + "}\n");
+      objects.set(key, bytes);
+      await db.execute(sql`INSERT INTO public.progressive_report_archive_bundles
+        (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,member_count,first_sequence,last_sequence,verified_at)
+        VALUES (${bundle}::uuid,'remote',${report.executionId}::uuid,'isolated-same-owner',${key},'12345678901234567',
+          ${createHash("sha256").update(bytes).digest("hex")},${bytes.length},${crc32c(bytes)},1,${report.sequence},${report.sequence},clock_timestamp())`);
+      await db.execute(sql`INSERT INTO public.progressive_report_archive_members
+        (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
+        VALUES (${bundle}::uuid,'remote',${report.executionId}::uuid,${report.sequence},'report',${signature},${proof.sha256},${proof.byteSize})`);
+      await db.execute(sql`UPDATE progressive_remote_reports SET report=public.progressive_report_compact_header(report),
+        archive_bundle_id=${bundle}::uuid,archived_at=clock_timestamp()
+        WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+    };
+    const replaceReport = async (report: Row) => {
+      // Re-sign only the isolated inline row. Archive members are immutable
+      // and have a unique execution/sequence key even across bundles.
+      await db.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(report)}::jsonb,
+        content_signature=${analysisContentHash(report)},archive_bundle_id=NULL,archived_at=NULL
+        WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+    };
+    for (let index = 0; index < 3; index++) {
+      const angles = index === 0 ? [-5, 0, 5, 7, 9, 11, 13, 15] : index === 1 ? [-5, 0, 5] : [-5];
+      const seconds = index === 0 ? firstSeconds : index === 1 ? sourceSeconds : 0;
+      const limit = index === 0 ? 43200 : index === 1 ? sourceLimit : remaining;
+      const req = request(jobs[index], limit, index === 2);
+      req.speeds = [speed];
+      req.chord_lengths = [chord];
+      req.aoa = { angles };
+      req.solver = { ...req.solver, flow_solver_family: index === 0 ? "rhoSimpleFoam" : "rhoPimpleFoam", force_transient: index !== 0 };
+      req.resources = { ...req.resources, case_solver_allocations: angles.map(aoa_deg => ({ chord, speed, aoa_deg, limit_seconds: limit })) };
+      if (index === 0) delete req.solver.urans_fidelity;
+      if (index === 2) req.continue_from = { engine_job_id: id.sourceJob, case_slug: caseSlug };
+      const units = angles.map((alpha, n) => ({ unitId: n ? randomUUID() : id.unit, alpha,
+        token: n ? randomUUID() : tokens[index], activeBudgetSeconds: limit }));
+      const owned = { ...scope(jobs[index], tokens[index], limit, index === 2),
+        recipeId: index === 0 ? firstRecipeId : sourceRecipeId, units, tokens: units.map(u => u.token) };
+      if (index === 2) owned.continuation!.engineCaseSlug = caseSlug;
+      const promiseId = randomUUID();
+      await put("sync_sweep_promises", { id: promiseId, registered_solver_id: id.solver, status: "cancelled" });
+      const envelope = sealProgressiveRemoteExecution({ solverId: id.solver, promiseId, request: req, scope: owned });
+      envelopes.push(envelope);
+      const state = ["completed", "cancelled", "failed"][index], proof = { ...stop(jobs[index]), fence: index === 1 ? "cancel_marker" : "terminal_result" };
+      const job = { id: jobs[index], engine_job_id: jobs[index], campaign_id: id.campaign,
+        parent_job_id: index ? jobs[index - 1] : null, airfoil_id: id.airfoil,
+        simulation_preset_revision_id: index === 0 ? firstRevision : id.executionRevision,
+        status: index === 0 ? "done" : state, engine_state: state, ingestedAt: "2026-01-07T00:00:00Z",
+        completed_cases: [8, 1, 0][index], error: index === 2 ? message : null,
+        request_payload: { engineRequest: req, progressive: owned } };
+      if (index === 0) await put("sim_jobs", job);
+      else await db.execute(sql`UPDATE sim_jobs SET parent_job_id=${job.parent_job_id}::uuid,status=${job.status},engine_state=${state},
+        completed_cases=${job.completed_cases},error=${job.error},request_payload=${JSON.stringify(job.request_payload)}::jsonb WHERE id=${job.id}::uuid`);
+      await db.execute(sql`UPDATE progressive_cfd_attempts SET sim_job_id=${jobs[index]}::uuid,active_seconds=${seconds},
+        execution_recipe_id=${owned.recipeId} WHERE token=${tokens[index]}::uuid`);
+      if (index === 0) await put("progressive_cfd_execution_stops", { sim_job_id: jobs[index], engine_job_id: jobs[index],
+        epoch_id: id.epoch, proof, proof_signature: analysisContentHash(proof) });
+      else await db.execute(sql`UPDATE progressive_cfd_execution_stops SET proof=${JSON.stringify(proof)}::jsonb,
+        proof_signature=${analysisContentHash(proof)} WHERE sim_job_id=${jobs[index]}::uuid`);
+      await put("progressive_remote_dispatches", { sim_job_id: jobs[index], solver_id: id.solver, promise_id: promiseId,
+        envelope, content_signature: envelope.contentSignature });
+      const completed = index === 0 ? angles.map(aoa_deg => aoa_deg === -5 ? points[0] :
+        { ...points[0], aoa_deg, cl: 0.2, cd: 0.02, converged: true, failure_disposition: "none", error: null })
+        : index === 1 ? [points[1]] : [];
+      const polar = { chord, speed, reynolds: 1000000, mach: 0.2, points: completed, attempts: completed };
+      const terminal = { version: 1, solverId: id.solver, promiseId, executionId: jobs[index], assignmentSignature: envelope.contentSignature,
+        sequence: index === 2 ? 1 : 7, status: { job_id: jobs[index], state, total_cases: angles.length,
+          completed_cases: [8, 1, 0][index], engine: runtime, ...(index === 2 ? { message, continuation_failure_kind: "permanent",
+            solver_budget_progress: { version: 1, job_id: jobs[index], observed_at: "2026-01-07T00:00:00Z",
+              cases: [{ chord, speed, aoa_deg: -5, solver_active_seconds: 0, limit_seconds: remaining, solver_running: false }] } } : {}) },
+        result: { job_id: jobs[index], state, engine: runtime, mesh_recovery_version: 3, polars: [polar] }, stopProof: proof };
+      terminals.push(terminal);
+      if (index < 2) {
+        const projected = projectSignedProgressivePoint(points[index] as any, polar, envelope, runtime, 3);
+        const signature = analysisContentHash(projected.evidencePayload), rawId = index === 0 ? firstRaw : id.raw;
+        const raw = { id: rawId, result_id: rawId, sim_job_id: jobs[index], engine_job_id: jobs[index], airfoil_id: id.airfoil,
+          simulation_preset_revision_id: job.simulation_preset_revision_id, engine_case_slug: caseSlug, aoa_deg: -5,
+          status: projected.status, valid_for_polar: index === 0 && cohort.valid, regime: projected.regime,
+          error: projected.error, evidence_payload: projected.evidencePayload };
+        if (index === 0) {
+          await put("result_attempts", raw);
+          await put("result_classifications", { id: randomUUID(), result_attempt_id: firstRaw, state: cohort.classification });
+          await put("progressive_cfd_evidence", { attempt_token: id.older, result_attempt_id: rawId,
+            evidence_signature: signature, solver_active_seconds: seconds, budget_guard_exhausted: false });
+        } else {
+          await db.execute(sql`UPDATE result_attempts SET result_id=${rawId}::uuid,engine_case_slug=${caseSlug},aoa_deg=-5,
+            error=${raw.error},evidence_payload=${JSON.stringify(projected.evidencePayload)}::jsonb WHERE id=${rawId}::uuid`);
+          await db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${signature},solver_active_seconds=${seconds},
+            budget_guard_exhausted=true WHERE attempt_token=${id.source}::uuid`);
+          await db.execute(sql`UPDATE progressive_cfd_budget_extensions SET source_evidence_signature=${signature},source_engine_case_slug=${caseSlug}`);
+          const firstSignature = analysisContentHash(projectSignedProgressivePoint(points[0] as any,
+            terminals[0].result.polars[0], envelopes[0], runtime, 3).evidencePayload);
+          const plan = randomUUID();
+          await put("progressive_cfd_recovery_plans", { id: plan, unit_id: id.unit, ordinal: 1, reason: cohort.reason, scope: "targeted",
+            parent_job_id: firstJob, parent_attempt_token: id.older, diagnostic_attempt_id: firstRaw,
+            diagnostic_signature: firstSignature, recipe: sourceRecipe });
+          await put("progressive_cfd_recovery_claims", { attempt_token: id.source, recovery_plan_id: plan });
+        }
+        if (compact) await compactAttempt(db, raw, signature);
+        const delivery = { ...clone(terminal), sequence: 3, status: { ...clone(terminal.status), state: "running", completed_cases: 1 },
+          result: { ...clone(terminal.result), state: "running",
+            polars: [{ ...polar, points: [points[index]], attempts: [points[index]] }] }, stopProof: null };
+        deliveries.push(delivery);
+        await archiveReport(delivery);
+        const pointSignature = analysisContentHash({ kind: "progressive-reported-point-v1", executionId: jobs[index],
+          chord, speed, reynolds: 1000000, mach: 0.2, point: points[index] });
+        deliveredIds.push({ remote_result_id: randomUUID(), remote_result_attempt_id: randomUUID() });
+        await put("progressive_remote_evidence_receipts", { sim_job_id: jobs[index], sequence: 3,
+          point_content_signature: pointSignature, result_attempt_id: rawId, ...deliveredIds[index] });
+      }
+      await archiveReport(terminal);
+    }
+    const upload = randomUUID(), artifact = randomUUID(), archive = randomUUID(), blob = randomUUID();
+    const cloud = { bucket: "isolated-ordinary", object_key: "solver-evidence/v1/sha256/aa/" + "a".repeat(64) + ".tar.zst",
+      generation: "1793123873666597", crc32c: "AAAAAA==" };
+    await put("solver_evidence_artifacts", { id: artifact, result_attempt_id: id.raw, result_id: id.raw, sim_job_id: id.sourceJob,
+      engine_job_id: id.sourceJob, engine_case_slug: caseSlug, kind: "engine_bundle", mime_type: "application/zstd", sha256: "a".repeat(64), byte_size: 123,
+      metadata: { evidenceBase: "a0/evidence", manifestSha256: "b".repeat(64), manifestByteSize: 456 } });
+    await put("solver_evidence_blobs", { id: blob, ...cloud, backend: "gcs", compression: "zstd", mime_type: "application/zstd",
+      sha256: "a".repeat(64), byte_size: 123, uncompressed_tar_sha256: "c".repeat(64), uncompressed_tar_byte_size: 789, verifiedAt: "2026-01-07T00:00:00Z" });
+    await put("solver_evidence_archives", { id: archive, result_attempt_id: id.raw, result_id: id.raw,
+      source_artifact_id: artifact, blob_id: blob, state: "current" });
+    await put("sync_brokered_evidence_uploads", { id: upload, ...cloud, solver_id: id.solver, source_instance_id: instance,
+      promise_id: envelopes[1].promiseId, engine_job_id: id.sourceJob, engine_case_slug: caseSlug, ...deliveredIds[1],
+      canonical_result_id: id.raw, canonical_result_attempt_id: id.raw, canonical_artifact_id: artifact,
+      state: "bound", stored_sha256: "a".repeat(64), stored_byte_size: 123, tar_sha256: "c".repeat(64), tar_byte_size: 789,
+      manifest_sha256: "b".repeat(64), manifest_byte_size: 456, bundled_file_count: 3,
+      verified_at: "2026-01-07T00:00:00Z", bound_at: "2026-01-07T00:00:00Z" });
+    const selection: UnusedCheckpointSelection = { ...chosen, recoveryKind: PRECISE_SAME_OWNER_CHECKPOINT_REARM,
+      expectedDeployment: deployment, expectedOrdinaryMemberSetSha256: "9".repeat(64) };
+    const [allocation] = await db.execute<Row>(sql`SELECT source_evidence_signature FROM progressive_cfd_budget_extensions`);
+    const checkpoint = { ...confirmation, sourceSolverId: id.solver, readerBuildId: runtime.build_id, engineCaseSlug: caseSlug,
+      transientSubdir: transient, sourceEvidenceSignature: allocation.source_evidence_signature, checkedAt: new Date().toISOString() };
+    const released: string[] = [];
+    const verifier = vi.fn(async (q: LegacyCheckpointLiveRequest) => ({
+      proof: { version: 1, kind: "ordinary-archive-local-usability", state: "already-present", nonce: q.nonce,
+        checkedAt: new Date().toISOString(), deployment: q.expectedDeployment, archive: q.ordinaryArchive,
+        source: { solverId: id.solver, jobId: id.sourceJob, resultAttemptId: q.ordinaryArchive.sourceResultAttemptId,
+          canonicalResultAttemptId: id.raw, sourceInstanceId: instance, setupRevisionId: randomUUID(), canonicalSetup: q.canonicalSetup,
+          setupSnapshotSha256: analysisContentHash(setup), assignmentSignature: envelopes[1].contentSignature, caseSlug,
+          evidenceBase: "a0/evidence", transientSubdir: transient,
+          restoredArchivePath: `/data/airfoilfoam/jobs/${id.sourceJob}/cases/${caseSlug}/a0/evidence/engine_evidence.tar.zst`,
+          manifestPostPath: `/data/airfoilfoam/jobs/${id.sourceJob}/cases/${caseSlug}/${transient}` },
+        verification: { ...q.ordinaryArchive, checkpointReader: "stage_continuation_case", stagedTransientSubdir: "transient",
+          ranCfd: false, missingMemberCount: 0, authenticatedMemberCount: q.ordinaryArchive.bundledFileCount + 1,
+          sourceRequestSha256: analysisContentHash(envelopes[1].request), sourceRequestFileSha256: "7".repeat(64), transientStart: 0, resumeFrom: 0.2 },
+        owner: { jobs: { device: 1, inode: 10 }, job: { device: 1, inode: 11 }, lock: { device: 1, inode: 12 } } },
+      assertActive() {}, release: async (outcome: string) => { released.push(outcome); },
+    }));
+    const read = vi.fn(async (identity: Parameters<typeof readProgressiveReportArchiveText>[1]) =>
+      readProgressiveReportArchiveText(Readable.from([objects.get(identity.objectKey)!]), identity));
+    installProgressiveReportArchiveReader({ read });
+    return { selection, checkpoint, verifier, released, read, objects, terminals, deliveries, points, firstRaw, firstJob,
+      totalSeconds, remaining, archiveReport, replaceReport, envelopes };
+  }
+
+  type Fixture = Awaited<ReturnType<typeof sameOwnerFixture>>;
+  async function withSameOwner(action: (db: DB, f: Fixture) => Promise<void>, options?: FixtureOptions) {
+    const rollback = new Error("rollback isolated precise same-owner fixture");
+    try {
+      await client.db.transaction(async raw => {
+        const db = raw as unknown as DB;
+        const f = await sameOwnerFixture(db, options);
+        try { await action(db, f); }
+        finally { installProgressiveReportArchiveReader(null); }
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
+  }
+
+  it.each(cohorts.flatMap(cohort => [false, true].map(compact => ({ cohort, compact, name: cohort.name }))))(
+    "reuses only the reviewed $name allowance with archived delivery/final reports (compact=$compact)", async ({ cohort, compact }) => {
+    await withSameOwner(async (db, f) => {
+      expect(f.points[0]).not.toHaveProperty("error");
+      expect(f.points[1].solver_active_seconds - f.points[1].solver_budget.limit_seconds)
+        .toBeCloseTo(cohort.name === "DAE11" ? 1.89 : 3.26, 2);
+      expect(await db.execute(sql`SELECT a.status,a.valid_for_polar,c.state,p.reason FROM result_attempts a
+        JOIN result_classifications c ON c.result_attempt_id=a.id JOIN progressive_cfd_recovery_plans p
+          ON p.diagnostic_attempt_id=a.id WHERE a.id=${f.firstRaw}::uuid`))
+        .toEqual([{ status: "done", valid_for_polar: cohort.valid, state: cohort.classification, reason: cohort.reason }]);
+      const before = await snapshotIn(db);
+      const preview = await rearmUnusedProgressiveCheckpoint(db, f.selection);
+      expect(preview).toMatchObject({ outcome: "eligible", checkpointUsabilityVerified: false, remainingActiveSeconds: f.remaining });
+      expect(await snapshotIn(db)).toEqual(before);
+      expect(f.read).toHaveBeenCalledTimes(5);
+      const apply = () => rearmUnusedProgressiveCheckpoint(db, f.selection, { apply: true, manifest: preview.manifest,
+        checkpoint: f.checkpoint, verifyLegacyCheckpoint: f.verifier });
+      expect((await apply()).outcome).toBe("rearmed");
+      expect(await snapshotIn(db)).toEqual(before);
+      expect(f.released).toEqual(["committed"]);
+      expect((await apply()).outcome).toBe("already_rearmed");
+      expect(await db.execute(sql`SELECT attempts,active_seconds,active_budget_seconds,state FROM progressive_cfd_units WHERE id=${id.unit}::uuid`))
+        .toEqual([{ attempts: 3, active_seconds: f.totalSeconds, active_budget_seconds: 43200, state: "pending" }]);
+      expect(await db.execute(sql`SELECT state,claim_attempt_token,claimed_at,consumed_at FROM progressive_cfd_budget_extensions`))
+        .toEqual([{ state: "pending", claim_attempt_token: null, claimed_at: null, consumed_at: null }]);
+      await db.execute(sql`UPDATE sim_campaigns SET status='active'`);
+      const fast = randomUUID();
+      await insert("progressive_work", { id: fast, generation_id: id.generation, target_id: target, stage: 2, state: "complete" }, db);
+      await insert("progressive_cfd_units", { id: randomUUID(), work_id: fast, state: "complete", purpose: "initial", aoa_deg: 0 }, db);
+      const input = { owner: "isolated-precise-source-reader", leaseSeconds: 120, solverBudgetVersion: 2, localTimeStepVersion: 1 };
+      expect(await claimProgressiveCfdUnit(db, input)).toBeNull();
+      expect(await claimProgressiveCfdUnit(db, { ...input, remoteSolverId: id.otherSolver })).toBeNull();
+      const lease = await claimProgressiveCfdUnit(db, { ...input, remoteSolverId: id.solver });
+      expect(lease).toMatchObject({ id: id.unit, remainingActiveSeconds: f.remaining,
+        budgetExtension: { sourceResultAttemptId: id.raw, engineJobId: id.sourceJob, engineCaseSlug: "c0p1_u166", extensionSeconds: 43200 } });
+      expect(lease!.token).not.toBe(id.failed);
+      expect((await progressiveContinuationExecutionRecipe(db, lease!)).continuationRequest).toEqual(f.envelopes[1].request);
+      await expect(apply()).rejects.toThrow();
+    }, { cohort, compact });
+  });
+
+  it("refuses the old failed-raw shape even with matching signed reports, receipt and plan", async () => {
+    await withSameOwner(async (db, f) => {
+      expect(await db.execute(sql`SELECT status FROM result_attempts WHERE id=${f.firstRaw}::uuid`)).toEqual([{ status: "failed" }]);
+      await expect(rearmUnusedProgressiveCheckpoint(db, f.selection)).rejects.toThrow(/completed RANS/);
+    }, { firstChange: { error: "RANS solver failed", cl: null, cd: null, cm: null } });
+  });
+
+  it.each([...cohorts])("rejects mixed $name diagnoses even when the changed point is fully signed", async cohort => {
+    await withSameOwner(async (db, f) => {
+      await expect(rearmUnusedProgressiveCheckpoint(db, f.selection)).rejects.toThrow(/classification and recovery plan/);
+    }, { cohort, firstChange: { failure_disposition: cohort.valid ? "hard_solver" : "none" } });
+  });
+
+  it("refuses a signed overrun against a grant that did not subtract the actual RANS spend", async () => {
+    await withSameOwner(async (db, f) => {
+      await expect(rearmUnusedProgressiveCheckpoint(db, f.selection)).rejects.toThrow(/remaining original precise allowance/);
+    }, { grantChange: 1 });
+  });
+
+  it.each(["rans", "urans"])("refuses changed compact %s metadata despite intact original receipts", async regime => {
+    await withSameOwner(async (db, f) => {
+      await db.execute(sql`UPDATE result_attempts SET evidence_payload=evidence_payload || '{"solver_active_seconds":1}'::jsonb
+        WHERE regime=${regime}`);
+      await expect(rearmUnusedProgressiveCheckpoint(db, f.selection)).rejects.toThrow(/stored point metadata/);
+    }, { compact: true });
+  });
+
+  const refusals: Array<[string, (db: DB, f: Fixture) => Promise<unknown>]> = [
+    ["FAST scope", db => db.execute(sql`UPDATE progressive_work SET stage=2`)],
+    ["another angle", db => db.execute(sql`UPDATE progressive_cfd_units SET aoa_deg=0`)],
+    ["changed plan", db => db.execute(sql`UPDATE sim_campaigns SET current_plan_revision_id=${randomUUID()}::uuid`)],
+    ["later claim", db => db.execute(sql`UPDATE progressive_cfd_units SET attempts=4`)],
+    ["billed child work", db => db.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=1 WHERE token=${id.failed}::uuid`)],
+    ["active promise", db => db.execute(sql`UPDATE sync_sweep_promises SET status='active'`)],
+    ["revoked owner", db => db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()`)],
+    ["missing RANS classification", db => db.execute(sql`DELETE FROM result_classifications`)],
+    ["accepted RANS", db => db.execute(sql`UPDATE result_classifications SET state='accepted'`)],
+    ["accepted result", (db, f) => insert("result_classifications", { id: randomUUID(), result_id: f.firstRaw, state: "accepted" }, db)],
+    ["mixed RANS classification", db => db.execute(sql`UPDATE result_classifications SET state='needs_urans'`)],
+    ["mixed RANS validity", (db, f) => db.execute(sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${f.firstRaw}::uuid`)],
+    ["changed RANS plan reason", db => db.execute(sql`UPDATE progressive_cfd_recovery_plans SET reason='needs_urans'`)],
+    ["changed diagnostic signature", db => db.execute(sql`UPDATE progressive_cfd_recovery_plans SET diagnostic_signature=${"0".repeat(64)}`)],
+    ["changed RANS point receipt", (db, f) => db.execute(sql`UPDATE progressive_remote_evidence_receipts
+      SET point_content_signature=${"0".repeat(64)} WHERE result_attempt_id=${f.firstRaw}::uuid`)],
+    ["child evidence", db => insert("result_attempts", { id: randomUUID(), sim_job_id: id.failedJob }, db)],
+    ["child artifacts", db => insert("solver_evidence_artifacts", { id: randomUUID(), sim_job_id: id.failedJob }, db)],
+    ["accepted source", db => db.execute(sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${id.raw}::uuid`)],
+    ["missing source receipt", db => db.execute(sql`DELETE FROM progressive_remote_evidence_receipts WHERE result_attempt_id=${id.raw}::uuid`)],
+    ["changed point signature", db => db.execute(sql`UPDATE progressive_remote_evidence_receipts SET point_content_signature=${"0".repeat(64)} WHERE result_attempt_id=${id.raw}::uuid`)],
+    ["changed worker identity", db => db.execute(sql`UPDATE sync_brokered_evidence_uploads SET remote_result_attempt_id=${randomUUID()}::uuid`)],
+    ["missing ordinary custody", db => db.execute(sql`DELETE FROM solver_evidence_archives`)],
+    ["missing child stop", db => db.execute(sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${id.failedJob}::uuid`)],
+    ["missing deployed source pin", async (_db, f) => { f.selection.expectedDeployment = undefined; }],
+    ["missing reviewed member set", async (_db, f) => { f.selection.expectedOrdinaryMemberSetSha256 = undefined; }],
+    ["zero total cases", async (_db, f) => {
+      const report = clone(f.terminals[2]); report.status.total_cases = 0;
+      await f.replaceReport(report);
+    }],
+    ["null child result", async (_db, f) => {
+      const report = clone(f.terminals[2]); report.result = null;
+      await f.replaceReport(report);
+    }],
+    ["zero child polars", async (_db, f) => {
+      const report = clone(f.terminals[2]); report.result.polars = [];
+      await f.replaceReport(report);
+    }],
+    ["child point", async (_db, f) => {
+      const report = clone(f.terminals[2]); report.result.polars[0].points = [clone(f.points[0])];
+      await f.replaceReport(report);
+    }],
+    ["another child report", async (_db, f) => {
+      await f.archiveReport({ ...clone(f.terminals[2]), sequence: 2 });
+    }],
+    ["child running progress", async (_db, f) => {
+      const report = clone(f.terminals[2]); report.status.solver_budget_progress.cases[0].solver_running = true;
+      await f.replaceReport(report);
+    }],
+    ["different missing dictionary", async (db, f) => {
+      const report = clone(f.terminals[2]); report.status.message = report.status.message.replace("transportProperties", "thermophysicalProperties");
+      await db.execute(sql`UPDATE sim_jobs SET error=${report.status.message} WHERE id=${id.failedJob}::uuid`);
+      await f.replaceReport(report);
+    }],
+    ["changed terminal source point", async (_db, f) => {
+      const report = clone(f.terminals[1]);
+      report.result.polars[0].points[0].cl = report.result.polars[0].attempts[0].cl = 0.9;
+      await f.replaceReport(report);
+    }],
+    ["changed original delivery point", async (_db, f) => {
+      const report = clone(f.deliveries[1]);
+      report.result.polars[0].points[0].cl = report.result.polars[0].attempts[0].cl = 0.9;
+      await f.replaceReport(report);
+    }],
+    ["competing source point and attempt", async (_db, f) => {
+      const report = clone(f.terminals[1]); report.result.polars[0].attempts[0].cl = 0.9;
+      await f.replaceReport(report);
+    }],
+    ["corrupt original archive", async (_db, f) => {
+      for (const [key, bytes] of f.objects) f.objects.set(key, bytes.subarray(0, bytes.length - 1));
+    }],
+    ["source terminal-result fence", async (db, f) => {
+      const report = clone(f.terminals[1]); report.stopProof.fence = "terminal_result";
+      await db.execute(sql`UPDATE progressive_cfd_execution_stops SET proof=${JSON.stringify(report.stopProof)}::jsonb,
+        proof_signature=${analysisContentHash(report.stopProof)} WHERE sim_job_id=${id.sourceJob}::uuid`);
+      await f.replaceReport(report);
+    }],
+    ["child cancellation fence", async (db, f) => {
+      const report = clone(f.terminals[2]); report.stopProof.fence = "cancel_marker";
+      await db.execute(sql`UPDATE progressive_cfd_execution_stops SET proof=${JSON.stringify(report.stopProof)}::jsonb,
+        proof_signature=${analysisContentHash(report.stopProof)} WHERE sim_job_id=${id.failedJob}::uuid`);
+      await f.replaceReport(report);
+    }],
+  ];
+  it.each(refusals)("refuses %s without reopening or changing evidence", async (_name, mutate) => {
+    await withSameOwner(async (db, f) => {
+      await mutate(db, f);
+      const before = await snapshotIn(db);
+      await expect(rearmUnusedProgressiveCheckpoint(db, f.selection)).rejects.toThrow();
+      expect(await snapshotIn(db)).toEqual(before);
+      expect(f.verifier).not.toHaveBeenCalled();
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{ state: "exhausted" }]);
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${id.unit}::uuid`)).toEqual([{ state: "gap" }]);
+    });
+  });
+
+  it("keeps both old recovery modes closed to this cancelled-source/empty-polar shape", async () => {
+    await withSameOwner(async (db, f) => {
+      const { recoveryKind: _kind, expectedDeployment: _deployment, expectedOrdinaryMemberSetSha256: _members, ...original } = f.selection;
+      await expect(rearmUnusedProgressiveCheckpoint(db, original)).rejects.toThrow();
+      await expect(rearmUnusedProgressiveCheckpoint(db, { ...f.selection, recoveryKind: LEGACY_CHECKPOINT_REARM })).rejects.toThrow();
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{ state: "exhausted" }]);
+    });
+  });
+
+  it.each(["missing live proof", "replayed proof", "different deployment", "unrestored source", "lost lease",
+    "delivery drift", "new terminal", "accepted provisional RANS", "altered compact RANS"])(
+    "refuses %s between preview and apply", async fault => {
+      await withSameOwner(async (db, f) => {
+        const preview = await rearmUnusedProgressiveCheckpoint(db, f.selection);
+        const realVerifier = f.verifier.getMockImplementation()!;
+        f.verifier.mockImplementationOnce(async q => {
+          const lease = await realVerifier(q);
+          if (fault === "replayed proof") lease.proof.nonce = randomUUID();
+          if (fault === "different deployment") lease.proof.deployment = { ...q.expectedDeployment, sourceIdentitySha256: "0".repeat(64) };
+          if (fault === "unrestored source") lease.proof.state = "verified-only";
+          if (fault === "lost lease") lease.assertActive = () => { throw new Error("lost native proof lease"); };
+          if (fault === "delivery drift") await db.execute(sql`UPDATE progressive_remote_evidence_receipts
+            SET remote_result_attempt_id=${randomUUID()}::uuid WHERE result_attempt_id=${id.raw}::uuid`);
+          if (fault === "new terminal") await f.archiveReport({ ...clone(f.terminals[1]), sequence: 8 });
+          if (fault === "accepted provisional RANS") await db.execute(sql`UPDATE result_classifications
+            SET state='accepted' WHERE result_attempt_id=${f.firstRaw}::uuid`);
+          if (fault === "altered compact RANS") await db.execute(sql`UPDATE result_attempts
+            SET evidence_payload=evidence_payload - 'failure_disposition' WHERE id=${f.firstRaw}::uuid`);
+          return lease;
+        });
+        await expect(rearmUnusedProgressiveCheckpoint(db, f.selection, { apply: true, manifest: preview.manifest,
+          checkpoint: f.checkpoint, ...(fault === "missing live proof" ? {} : { verifyLegacyCheckpoint: f.verifier }) })).rejects.toThrow();
+        expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions`)).toEqual([{ state: "exhausted" }]);
+        expect(await db.execute(sql`SELECT state,attempts,active_seconds FROM progressive_cfd_units WHERE id=${id.unit}::uuid`))
+          .toEqual([{ state: "gap", attempts: 3, active_seconds: f.totalSeconds }]);
+        expect(f.released).toEqual(fault === "missing live proof" ? [] : ["refused"]);
+      }, { cohort: cohorts[1], compact: true });
+    });
+
+  it("rolls back the original allocation and unit together when reopening work fails", async () => {
+    await withSameOwner(async (db, f) => {
+      const preview = await rearmUnusedProgressiveCheckpoint(db, f.selection);
+      await db.execute(sql`CREATE FUNCTION refuse_precise_source_rearm() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'precise source rollback proof'; END $$`);
+      await db.execute(sql`CREATE TRIGGER refuse_precise_source_rearm BEFORE UPDATE ON progressive_work
+        FOR EACH ROW EXECUTE FUNCTION refuse_precise_source_rearm()`);
+      await expect(rearmUnusedProgressiveCheckpoint(db, f.selection, { apply: true, manifest: preview.manifest,
+        checkpoint: f.checkpoint, verifyLegacyCheckpoint: f.verifier })).rejects.toThrow(/precise source rollback proof/);
+      expect(await db.execute(sql`SELECT state,claim_attempt_token FROM progressive_cfd_budget_extensions`))
+        .toEqual([{ state: "exhausted", claim_attempt_token: id.failed }]);
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${id.unit}::uuid`)).toEqual([{ state: "gap" }]);
+      expect(f.released).toEqual(["refused"]);
+    });
+  });
+
+  async function snapshotIn(db: DB) {
+    return Promise.all(["progressive_cfd_attempts", "sim_jobs", "progressive_cfd_evidence", "result_attempts",
+      "result_classifications", "progressive_cfd_recovery_plans", "attempt_evidence_history_projections",
+      "progressive_remote_dispatches", "progressive_remote_reports", "progressive_cfd_execution_stops",
+      "progressive_cfd_execution_recipes", "progressive_remote_evidence_receipts", "solver_evidence_archives",
+      "solver_evidence_artifacts", "solver_evidence_blobs", "sync_brokered_evidence_uploads"]
+      .map(table => db.execute(sql`SELECT to_jsonb(e) AS row FROM ${sql.identifier(table)} e ORDER BY to_jsonb(e)::text`)));
+  }
 });
 
 describe("exact stopped-source precise extension", () => {

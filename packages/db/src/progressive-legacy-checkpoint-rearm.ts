@@ -16,6 +16,9 @@ type Row = Record<string, any>;
 const SHA = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const LEGACY_CHECKPOINT_REARM = "legacy-same-owner-destination-v1" as const;
+/** Reviewed precise retry of an unused compressible source-reader failure.
+ * This is not a general cancellation, infrastructure or FAST retry policy. */
+export const PRECISE_SAME_OWNER_CHECKPOINT_REARM = "precise-same-owner-source-validation-v1" as const;
 function requireLegacy(value: unknown, detail: string): asserts value {
   if (!value) throw new Error("Legacy checkpoint rearm refused: " + detail);
 }
@@ -98,6 +101,13 @@ export function assertCheckpointDeployment(value: CanonicalCheckpointDeployment 
 /** No writes or network reads while the admission mutex is held. Original
  * archived reports are opened here by the canonical generation/member reader;
  * its private verified-member capability is checked again inside the mutation. */
+interface CheckpointReportPin {
+  header: Row;
+  member: ReturnType<typeof verifiedProgressiveReportMember>;
+  readValue: ProgressiveRemoteReport;
+  report: ProgressiveRemoteReport;
+  envelope: ReturnType<typeof verifyProgressiveRemoteExecution>;
+}
 export interface PreparedLegacyCheckpointRearm {
   history: Row[];
   reports: Array<{ header: Row; member: ReturnType<typeof verifiedProgressiveReportMember>;
@@ -108,7 +118,11 @@ export interface PreparedLegacyCheckpointRearm {
   canonicalSetup: CanonicalCheckpointSetup;
   custodyPin: string;
   originalRawId: string;
-  diagnosticRawId: string;
+  diagnosticRawId: string | null;
+  /** The empty child has no raw attempt. Delivery anchors may precede the
+   * final report, but both retain their independent canonical member pins. */
+  additionalReports?: CheckpointReportPin[];
+  deliveryReceipts?: Row[];
 }
 export async function prepareLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpointSelection,
   cached?: PreparedLegacyCheckpointRearm): Promise<PreparedLegacyCheckpointRearm> {
@@ -116,9 +130,53 @@ export async function prepareLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpo
   return checkpointRearmTransaction(db, tx => prepareLegacyCheckpointRearmState(tx, chosen, cached));
 }
 
+/** A final cancelled report may follow the point's original delivery. Read
+ * that immutable receipt's exact anchor, never search by rounded values or
+ * replace the receipt with the newest report. Both reports must name the same
+ * signed point and reproduce the original application evidence digest. */
+async function prepareCheckpointDeliveryReport(db: DB, owner: Row, raw: Row, terminalPointSignature: string,
+  terminal: Row, cachedReports?: CheckpointReportPin[], cachedReceipts?: Row[]) {
+  const rows = await db.execute<Row>(sql`SELECT to_jsonb(receipt) AS receipt,
+    report.sequence,report.content_signature,report.archive_bundle_id,report.archived_at,report.result_payload_hash
+    FROM progressive_remote_evidence_receipts receipt JOIN progressive_remote_reports report
+      ON report.sim_job_id=receipt.sim_job_id AND report.sequence=receipt.sequence
+    WHERE receipt.result_attempt_id=${raw.id}::uuid AND receipt.sim_job_id=${owner.job.id}::uuid
+    LIMIT 2 ${cachedReports ? sql`FOR SHARE OF receipt,report` : sql``}`);
+  requireLegacy(rows.length === 1, "exact immutable point delivery receipt or its original report is missing");
+  const { receipt, ...header } = rows[0];
+  requireLegacy(receipt.point_content_signature === terminalPointSignature &&
+    Number.isSafeInteger(Number(header.sequence)) && Number(header.sequence) > 0 &&
+    Number(header.sequence) <= Number(terminal.sequence) && UUID.test(receipt.remote_result_id) &&
+    UUID.test(receipt.remote_result_attempt_id), "point delivery changed its signed identity or terminal ordering");
+  const cached = cachedReports?.find(r => r.report.executionId === owner.job.id && r.report.sequence === Number(header.sequence));
+  if (cachedReports) requireLegacy(cached && same(cached.header, header) &&
+    same(cachedReceipts?.find(r => r.result_attempt_id === raw.id), receipt), "point delivery custody drifted");
+  const restored = cached?.readValue ?? await readProgressiveReport(db, {
+    sourceKind: "remote", executionId: owner.job.id, sequence: Number(header.sequence), contentSignature: header.content_signature,
+  }, { solverId: owner.solver_id, promiseId: owner.promise_id, assignmentSignature: owner.content_signature });
+  const member = verifiedProgressiveReportMember(restored);
+  requireLegacy(!header.archive_bundle_id || member, "point delivery archive has no canonical verified member capability");
+  const envelope = verifyProgressiveRemoteExecution(owner.envelope, { executionId: owner.job.id,
+    solverId: owner.solver_id, promiseId: owner.promise_id, contentSignature: owner.content_signature });
+  const verified = cached ? { report: cached.report, contentSignature: header.content_signature }
+    : validateProgressiveRemoteReport(restored, envelope);
+  requireLegacy(verified.contentSignature === header.content_signature && verified.report.result,
+    "original point delivery report or signature changed");
+  const selected = resolveProgressiveReportedPoint(verified.report.result!, { alpha: raw.aoa_deg,
+    speed: envelope.request.speeds![0], chord: envelope.request.chord_lengths![0], caseSlug: raw.engine_case_slug });
+  const projected = projectSignedProgressivePoint(selected.point, selected.polar, envelope,
+    verified.report.result!.engine, verified.report.result!.mesh_recovery_version);
+  requireLegacy(selected.contentSignature === terminalPointSignature &&
+    projected.status === raw.status && projected.regime === raw.regime && projected.error === raw.error &&
+    analysisContentHash(projected.evidencePayload) === raw.evidence_signature,
+  "delivery and final report do not reproduce the same immutable selected point");
+  return { receipt, pin: { header, member, readValue: restored, report: verified.report, envelope } };
+}
+
 async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpointSelection,
   cached?: PreparedLegacyCheckpointRearm): Promise<PreparedLegacyCheckpointRearm> {
-  const [available] = await db.execute<Row>(sql`SELECT u.id FROM progressive_cfd_units u
+  const sameOwner = chosen.recoveryKind === PRECISE_SAME_OWNER_CHECKPOINT_REARM;
+  const [available] = await db.execute<Row>(sql`SELECT u.id,u.aoa_deg FROM progressive_cfd_units u
     JOIN progressive_work w ON w.id=u.work_id JOIN progressive_generations g ON g.id=w.generation_id
     JOIN sim_campaigns c ON c.id=g.campaign_id JOIN calculation_epochs e ON e.id=g.epoch_id AND e.current
     WHERE u.id=${chosen.unitId}::uuid AND c.id=${chosen.campaignId}::uuid AND g.status='active'
@@ -128,6 +186,7 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
       AND NOT EXISTS(SELECT 1 FROM progressive_cfd_units sibling WHERE sibling.work_id=u.work_id
         AND sibling.aoa_deg=u.aoa_deg AND sibling.id<>u.id AND (sibling.state='leased' OR sibling.lease_token IS NOT NULL))`);
   requireLegacy(available, "unit is active, completed, superseded or no longer the exact unused legacy attempt");
+  if (sameOwner) requireLegacy(available.aoa_deg === -5, "source-reader recovery is limited to the reviewed precise -5 degree cell");
   const history = await db.execute<Row>(sql`SELECT to_jsonb(a) AS attempt,to_jsonb(j) AS job,
     d.envelope,d.solver_id,d.promise_id,d.content_signature,p.status AS promise_status,
     s.revoked_at,s.instance_id,stop.epoch_id AS stop_epoch_id,stop.proof,stop.proof_signature
@@ -144,15 +203,19 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
   requireLegacy(history.every(h => h.solver_id === first.solver_id && h.revoked_at === null &&
     ["cancelled", "expired", "fulfilled"].includes(h.promise_status) && h.attempt.outcome === "failed" &&
     h.attempt.finished_at !== null && h.job.campaign_id === chosen.campaignId && h.job.ingestedAt !== null &&
-    ["done", "failed"].includes(h.job.status) && h.job.ingest_lease_token === null) &&
+    (sameOwner ? h.job.status === (h === first ? "done" : h === source ? "cancelled" : "failed")
+      : ["done", "failed"].includes(h.job.status)) && h.job.ingest_lease_token === null &&
+    (!sameOwner || h.job.ingest_lease_expires_at === null || new Date(h.job.ingest_lease_expires_at).getTime() <= Date.now())) &&
     first.attempt.active_seconds > 0 && source.attempt.active_seconds > 0 && failed.attempt.active_seconds === 0 &&
     source.job.parent_job_id === first.job.id && failed.job.parent_job_id === source.job.id,
   "original through failed child must retain the same stopped registered owner");
   const reports: PreparedLegacyCheckpointRearm["reports"] = [];
+  const additionalReports: CheckpointReportPin[] = [];
+  const deliveryReceipts: Row[] = [];
   for (const [index,h] of history.entries()) {
     assertProgressiveExecutionIdentity(h.job.id, h.job.engine_job_id, h.job.request_payload);
     validateProgressiveExecutionStopProof(h.proof);
-    requireLegacy(h.proof.job_id === h.job.id && h.proof.fence === "terminal_result" &&
+    requireLegacy(h.proof.job_id === h.job.id && h.proof.fence === (sameOwner && index === 1 ? "cancel_marker" : "terminal_result") &&
       h.proof.ownership_basis === "recorded_execution_namespace" && analysisContentHash(h.proof) === h.proof_signature,
     "original terminal stop differs");
     const envelope = verifyProgressiveRemoteExecution(h.envelope, { executionId: h.job.id,
@@ -169,18 +232,20 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
     const sequence = Number(header?.sequence);
     requireLegacy(header && Number.isSafeInteger(sequence) && sequence > 0 && (index !== 2 || rows.length === 1),
       "legacy terminal history is missing or the unused child has another report");
-    const restored = cached?.reports[index].readValue ?? await readProgressiveReport(db, { sourceKind: "remote", executionId: h.job.id,
+    const cachedReport = sameOwner && index === 2 ? cached?.additionalReports?.find(r => r.report.executionId === h.job.id) : cached?.reports[index];
+    const restored = cachedReport?.readValue ?? await readProgressiveReport(db, { sourceKind: "remote", executionId: h.job.id,
       sequence, contentSignature: header.content_signature }, {
       solverId: h.solver_id, promiseId: h.promise_id, assignmentSignature: h.content_signature,
     });
     const member = verifiedProgressiveReportMember(restored);
     requireLegacy(!header.archive_bundle_id || member, "archive has no canonical verified member capability");
-    const verified = cached ? { report: cached.reports[index].report, contentSignature: header.content_signature }
+    const verified = cachedReport ? { report: cachedReport.report, contentSignature: header.content_signature }
       : validateProgressiveRemoteReport(restored, envelope);
-    if (cached) requireLegacy(same(cached.reports[index].header, header), "report custody drifted");
+    if (cached) requireLegacy(cachedReport && same(cachedReport.header, header), "report custody drifted");
     requireLegacy(verified.contentSignature === header.content_signature &&
       analysisContentHash(verified.report.stopProof) === h.proof_signature && verified.report.result &&
-      ["completed", "failed"].includes(verified.report.status.state) &&
+      (sameOwner ? verified.report.status.state === ["completed", "cancelled", "failed"][index]
+        : ["completed", "failed"].includes(verified.report.status.state)) &&
       h.job.engine_state === verified.report.status.state &&
       h.job.completed_cases === verified.report.status.completed_cases, "signed terminal report, counters or stop differs");
     const scope = envelope.scope;
@@ -188,10 +253,50 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
     requireLegacy(unit && scope.recipeId === h.attempt.execution_recipe_id && scope.stage === 3 && scope.generationId === source.envelope.scope.generationId &&
       scope.targetId === source.envelope.scope.targetId && scope.epochId === source.envelope.scope.epochId,
     "original scope or attempt token changed");
+    if (sameOwner) {
+      requireLegacy(unit.alpha === -5 && scope.units.length === [8, 3, 1][index] &&
+        verified.report.status.total_cases === [8, 3, 1][index] &&
+        verified.report.status.completed_cases === [8, 1, 0][index] &&
+        verified.report.result!.state === ["completed", "cancelled", "failed"][index],
+      "reviewed precise execution shape, terminal state or counters changed");
+      if (index === 2) {
+        const report = verified.report, polar = report.result!.polars[0];
+        const progress = report.status.solver_budget_progress;
+        const sourceRaw = reports[1].raw;
+        const reason = `continuation_source_permanent: continuation source is not restartable (saved transient ${sourceRaw.engine_case_slug}/${sourceRaw.evidence_payload.continuation_transient_subdir} is missing required constant dictionaries transportProperties; not restartable)`;
+        requireLegacy(sequence === 1 && report.status.continuation_failure_kind === "permanent" &&
+          typeof report.status.message === "string" && report.status.message.includes(reason) &&
+          typeof h.job.error === "string" && h.job.error.includes(reason) &&
+          report.result!.polars.length === 1 && polar.points.length === 0 && (polar.attempts?.length ?? 0) === 0 &&
+          progress?.cases.length === 1 && progress.cases[0].aoa_deg === unit.alpha &&
+          progress.cases[0].solver_active_seconds === 0 && progress.cases[0].solver_running === false,
+        "child is not the exact unused missing-transportProperties source-reader failure");
+        const [empty] = await db.execute<Row>(sql`SELECT
+          NOT EXISTS(SELECT 1 FROM result_attempts WHERE sim_job_id=${h.job.id}::uuid) AND
+          NOT EXISTS(SELECT 1 FROM progressive_cfd_evidence WHERE attempt_token=${h.attempt.token}::uuid) AND
+          NOT EXISTS(SELECT 1 FROM solver_evidence_artifacts WHERE sim_job_id=${h.job.id}::uuid) AND
+          NOT EXISTS(SELECT 1 FROM progressive_remote_evidence_receipts WHERE sim_job_id=${h.job.id}::uuid) AND
+          NOT EXISTS(SELECT 1 FROM progressive_cfd_runtime_progress WHERE attempt_token=${h.attempt.token}::uuid
+            AND (active_seconds<>0 OR solver_running OR engine_job_id<>${h.job.id} OR limit_seconds<>${unit.activeBudgetSeconds})) AS value`);
+        requireLegacy(empty?.value === true, "unused child has evidence, artifacts or a point delivery");
+        additionalReports.push({ header, member, readValue: restored, report, envelope });
+        continue;
+      }
+    }
+    // A shortened attempt retains scalar metadata. Authenticate that representation
+    // separately from the original application digest reproduced by the signed point.
     const rawRows = await db.execute<Row>(sql`SELECT raw.*,${attemptDigestColumns(sql`raw`, true)},e.evidence_signature,
-      c.state AS classification FROM progressive_cfd_evidence e JOIN result_attempts raw ON raw.id=e.result_attempt_id
-      LEFT JOIN result_classifications c ON c.result_attempt_id=raw.id
-      WHERE e.attempt_token=${h.attempt.token}::uuid LIMIT 2`);
+      e.solver_active_seconds AS receipt_active_seconds,e.budget_guard_exhausted,
+      ${sameOwner ? sql`(raw.evidence_archive_id IS NULL OR EXISTS (
+        SELECT FROM attempt_evidence_history_projections projection
+        WHERE projection.result_attempt_id=raw.id AND projection.archive_id=raw.evidence_archive_id
+          AND projection.projection->>'compactSha256'=encode(sha256(convert_to(raw.evidence_payload::text,'UTF8')),'hex')
+      )) AS compact_verified,` : sql``}
+      (SELECT c.state FROM result_classifications c WHERE c.result_attempt_id=raw.id
+        ${sameOwner && cached ? sql`FOR SHARE` : sql``}) AS classification
+      FROM progressive_cfd_evidence e JOIN result_attempts raw ON raw.id=e.result_attempt_id
+      WHERE e.attempt_token=${h.attempt.token}::uuid LIMIT 2
+      ${sameOwner && cached ? sql`FOR SHARE OF raw,e` : sql``}`);
     requireLegacy(rawRows.length === 1, "one exact retained attempt receipt is required");
     const raw = rawRows[0];
     const [executed] = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_execution_recipes
@@ -209,36 +314,70 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
       projectionSignature === raw.evidence_signature &&
       raw.sim_job_id === h.job.id && raw.engine_job_id === h.job.id && raw.aoa_deg === unit.alpha,
     "signed report point does not reproduce its original immutable attempt");
+    if (sameOwner) {
+      requireLegacy(raw.compact_verified === true && raw.airfoil_id === h.job.airfoil_id &&
+        raw.airfoil_id === source.job.airfoil_id, "stored point metadata or airfoil identity changed");
+      requireLegacy(raw.receipt_active_seconds === h.attempt.active_seconds &&
+        selected.point.solver_active_seconds === h.attempt.active_seconds,
+      "selected point and immutable receipt differ from measured attempt billing");
+      const delivery = await prepareCheckpointDeliveryReport(db, h, raw, selected.contentSignature, header,
+        cached?.additionalReports, cached?.deliveryReceipts);
+      additionalReports.push(delivery.pin);
+      deliveryReceipts.push(delivery.receipt);
+    }
     reports.push({ header, member, readValue: restored, projectionSignature, report: verified.report, raw, point: selected.point, envelope });
   }
   const [original, checkpoint, diagnostic] = reports;
-  requireLegacy(original.raw.classification === "needs_urans" && original.raw.regime === "rans" &&
-    original.raw.status === "done" && checkpoint.raw.id === chosen.sourceResultAttemptId &&
+  requireLegacy(original.raw.status === "done" && original.raw.regime === "rans" &&
+    (sameOwner || original.raw.classification === "needs_urans") &&
+    checkpoint.raw.id === chosen.sourceResultAttemptId &&
     checkpoint.raw.regime === "urans" && checkpoint.raw.status === "failed" && !checkpoint.raw.valid_for_polar,
-  "original provisional RANS and failed saved URANS must remain distinct from accepted history");
+  "original completed RANS and failed saved URANS must remain distinct from accepted history");
   const [plan] = await db.execute<Row>(sql`SELECT p.* FROM progressive_cfd_recovery_claims c
     JOIN progressive_cfd_recovery_plans p ON p.id=c.recovery_plan_id
     WHERE c.attempt_token=${chosen.sourceAttemptToken}::uuid AND p.unit_id=${chosen.unitId}::uuid
       AND NOT EXISTS(SELECT 1 FROM progressive_cfd_recovery_plans newer WHERE newer.unit_id=p.unit_id AND newer.ordinal>p.ordinal)`);
-  requireLegacy(plan && plan.ordinal === 1 && plan.reason === "needs_urans" &&
+  requireLegacy(plan && plan.ordinal === 1 && (sameOwner || plan.reason === "needs_urans") &&
     plan.parent_job_id === first.job.id && plan.parent_attempt_token === first.attempt.token &&
     plan.diagnostic_attempt_id === original.raw.id && plan.diagnostic_signature === original.raw.evidence_signature,
   "original diagnosis no longer authorizes this exact saved recovery");
-  const point = diagnostic.point;
-  const slug = diagnostic.raw.engine_case_slug;
-  const missing = `/data/airfoilfoam/jobs/${chosen.failedJobId}/cases/${slug}/transient`;
-  requireLegacy(typeof slug === "string" && /^[A-Za-z0-9_.-]+$/.test(slug) &&
-    point.error === `FileNotFoundError: [Errno 2] No such file or directory: '${missing}'` &&
-    point.failure_disposition === "infrastructure" && point.solver_active_seconds === 0 &&
-    point.force_history == null && point.steady_history == null && point.frame_track == null &&
-    !(point.evidence_artifacts?.length) && Object.keys(point.images ?? {}).length === 0 &&
-    Object.keys(point.video ?? {}).length === 0 && diagnostic.raw.status === "failed" &&
-    diagnostic.raw.valid_for_polar === false && diagnostic.raw.evidence_archive_id === null &&
-    diagnostic.report.status.completed_cases === 1 && diagnostic.report.status.total_cases === 1 &&
-    diagnostic.report.result!.state === "failed" && diagnostic.report.result!.polars.length === 1 &&
-    diagnostic.report.result!.polars[0].points.length + (diagnostic.report.result!.polars[0].attempts?.length ?? 0) === 1 &&
-    (diagnostic.report.status.solver_budget_progress?.cases ?? []).every(c => c.solver_active_seconds === 0 && !c.solver_running),
-  "child is not the exact zero-runtime legacy destination failure");
+  if (sameOwner) {
+    // A failed campaign attempt can contain a completed RANS point. Only the
+    // two reviewed diagnoses authorize the original plan. A provisional point's
+    // validity flag alone does not make it accepted CFD.
+    const { raw, point } = original;
+    requireLegacy(point.error == null && raw.error === null && raw.budget_guard_exhausted === false &&
+      ((raw.valid_for_polar === false && raw.classification === "rejected" &&
+        point.failure_disposition === "hard_solver" && plan.reason === "hard_solver") ||
+       (raw.valid_for_polar === true && raw.classification === "needs_urans" &&
+        point.failure_disposition === "none" && plan.reason === "needs_urans")),
+    "completed RANS point does not match its reviewed classification and recovery plan");
+    const solver = source.envelope.request.solver;
+    const budget = checkpoint.point.solver_budget;
+    const selected = source.envelope.scope.units.find((u: Row) => u.unitId === chosen.unitId)!;
+    requireLegacy(solver.flow_solver_family === "rhoPimpleFoam" && solver.force_transient === true &&
+      solver.urans_fidelity === "full" && source.envelope.request.expected_engine?.distribution === "opencfd" &&
+      source.envelope.request.expected_engine.version === "2606" && checkpoint.raw.budget_guard_exhausted === true &&
+      budget?.version === 1 && budget.scope === "physical_case_v1" && budget.exhausted === true &&
+      budget.limit_seconds === selected.activeBudgetSeconds && checkpoint.point.solver_active_seconds! > budget.limit_seconds,
+    "source is not the exact measured budget-exhausted compressible full-URANS checkpoint");
+  } else {
+    const point = diagnostic.point;
+    const slug = diagnostic.raw.engine_case_slug;
+    const missing = `/data/airfoilfoam/jobs/${chosen.failedJobId}/cases/${slug}/transient`;
+    requireLegacy(typeof slug === "string" && /^[A-Za-z0-9_.-]+$/.test(slug) &&
+      point.error === `FileNotFoundError: [Errno 2] No such file or directory: '${missing}'` &&
+      point.failure_disposition === "infrastructure" && point.solver_active_seconds === 0 &&
+      point.force_history == null && point.steady_history == null && point.frame_track == null &&
+      !(point.evidence_artifacts?.length) && Object.keys(point.images ?? {}).length === 0 &&
+      Object.keys(point.video ?? {}).length === 0 && diagnostic.raw.status === "failed" &&
+      diagnostic.raw.valid_for_polar === false && diagnostic.raw.evidence_archive_id === null &&
+      diagnostic.report.status.completed_cases === 1 && diagnostic.report.status.total_cases === 1 &&
+      diagnostic.report.result!.state === "failed" && diagnostic.report.result!.polars.length === 1 &&
+      diagnostic.report.result!.polars[0].points.length + (diagnostic.report.result!.polars[0].attempts?.length ?? 0) === 1 &&
+      (diagnostic.report.status.solver_budget_progress?.cases ?? []).every(c => c.solver_active_seconds === 0 && !c.solver_running),
+    "child is not the exact zero-runtime legacy destination failure");
+  }
   // Follow the exact attempt -> current archive -> artifact -> bound upload
   // indexes in production, rather than starting with the whole upload catalog.
   const archives = await db.execute<Row>(sql`SELECT u.id AS "uploadId",u.solver_id AS "sourceSolverId",
@@ -271,6 +410,12 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
     LIMIT 2 ${cached ? sql`FOR SHARE OF u,a,source_raw,ar,b` : sql``}`);
   requireLegacy(archives.length === 1, "exact ordinary bound GCS custody is missing or superseded");
   const ordinaryArchive = { ...archives[0], memberSetSha256: chosen.expectedOrdinaryMemberSetSha256 } as OrdinaryCheckpointArchive;
+  if (sameOwner) {
+    const delivery = deliveryReceipts.find(r => r.result_attempt_id === checkpoint.raw.id)!;
+    requireLegacy(ordinaryArchive.sourceResultAttemptId === delivery.remote_result_attempt_id &&
+      ordinaryArchive.sourceResultId === delivery.remote_result_id,
+    "ordinary archive changed the selected point's immutable worker-to-hub result mapping");
+  }
   requireLegacy([ordinaryArchive.storedSha256,ordinaryArchive.tarSha256,ordinaryArchive.manifestSha256,ordinaryArchive.memberSetSha256].every(s => SHA.test(s)) &&
     [ordinaryArchive.uploadId,ordinaryArchive.sourceSolverId,ordinaryArchive.sourceJobId,ordinaryArchive.sourceResultAttemptId,
       ordinaryArchive.sourceResultId,ordinaryArchive.canonicalResultAttemptId,ordinaryArchive.canonicalResultId].every(id => UUID.test(id)) &&
@@ -291,8 +436,12 @@ async function prepareLegacyCheckpointRearmState(db: DB, chosen: UnusedCheckpoin
     "canonical source setup is missing");
   const canonicalSetup = { revisionId: setup.id, signatureHash: setup.signature_hash,
     snapshotSha256: analysisContentHash(setup.snapshot) };
-  const custodyPin = analysisContentHash(json({ history, headers: reports.map(r => r.header), ordinaryArchive, canonicalSetup, plan }));
-  return { history, reports, ordinaryArchive, canonicalSetup, custodyPin, originalRawId: original.raw.id, diagnosticRawId: diagnostic.raw.id };
+  const custodyPin = analysisContentHash(json({ history, headers: reports.map(r => r.header), ordinaryArchive, canonicalSetup, plan,
+    ...(sameOwner ? { additionalHeaders: additionalReports.map(r => r.header), deliveryReceipts,
+      attempts: reports.map(({ raw }) => ({ id: raw.id, result: raw.result_id, classification: raw.classification,
+        archive: raw.evidence_archive_id, event: raw.evidence_storage_event_id, signature: raw.evidence_signature })) } : {}) }));
+  return { history, reports, ordinaryArchive, canonicalSetup, custodyPin, originalRawId: original.raw.id,
+    diagnosticRawId: sameOwner ? null : diagnostic.raw.id, ...(sameOwner ? { additionalReports, deliveryReceipts } : {}) };
 }
 
 export async function recheckLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpointSelection,
@@ -301,7 +450,7 @@ export async function recheckLegacyCheckpointRearm(db: DB, chosen: UnusedCheckpo
   requireLegacy(current.custodyPin === prepared.custodyPin, "original authority or ordinary custody changed before apply");
   // Re-select all authority without re-opening remote storage. Dispatch and job
   // row locks owned by the caller fence normal report publication and claims.
-  for (const r of prepared.reports) {
+  for (const r of [...prepared.reports, ...(prepared.additionalReports ?? [])]) {
     if (r.member) requireLegacy(await recheckRemoteReportMember(db, r.member), "verified archive member changed before apply");
     const [row] = await db.execute<Row>(sql`SELECT sequence,content_signature,archive_bundle_id,archived_at,result_payload_hash
       FROM progressive_remote_reports WHERE sim_job_id=${r.envelope.scope.executionId}::uuid
