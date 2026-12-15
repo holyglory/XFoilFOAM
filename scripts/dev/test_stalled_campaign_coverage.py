@@ -1,4 +1,4 @@
-"""JUnit-format fixtures for the coverage gate; no application or database work."""
+"""Coverage and test-driver fixtures; no application or database work."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -8,9 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import stat
 import subprocess
 import sys
 import tomllib
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -19,6 +22,192 @@ import pytest
 CHECKER = Path(__file__).with_name("verify-stalled-campaign-coverage.py")
 DRIVER = Path(__file__).with_name("check-stalled-campaign-recovery.sh")
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def scratch_wrapper():
+    spec = importlib.util.spec_from_file_location("test_scratch_wrapper", DRIVER.with_name("run-test-scratch.py"))
+    wrapper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wrapper)
+    return wrapper
+
+
+@pytest.fixture
+def scratch_environment(tmp_path, monkeypatch):
+    configured, fallback, diagnostics, evidence = [tmp_path / name for name in (
+        "configured scratch", "local tmpfs fixture", "diagnostics", "evidence")]
+    for path in (configured, fallback, diagnostics, evidence):
+        path.mkdir()
+        (path / "existing").write_text("keep these existing bytes")
+    for key, value in {
+        "TMPDIR": configured,
+        "DEVCOORDINATOR_RUN_ID": "test-driver-fixture",
+        "DEVCOORDINATOR_DIAGNOSTICS_DIR": diagnostics,
+        "DEVCOORDINATOR_EVIDENCE_DIR": evidence,
+    }.items():
+        monkeypatch.setenv(key, str(value))
+    return configured, fallback, diagnostics, evidence
+
+
+@pytest.mark.parametrize("total,reserve", [(100, 10), (10, 4)])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_scratch_requires_real_free_bytes_above_archive_reserve(scratch_wrapper, monkeypatch, tmp_path, total, reserve, delta):
+    gib = 1024**3
+    monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", lambda path: SimpleNamespace(
+        total=total * gib, free=(reserve + 1) * gib + delta))
+    assert scratch_wrapper.has_archive_reserve(tmp_path) is (delta >= 0)
+
+
+@pytest.mark.parametrize("low_configured", [False, True])
+@pytest.mark.parametrize("exit_status", [0, 19, -signal.SIGTERM])
+def test_scratch_scopes_children_keeps_diagnostics_and_cleans_only_owned_fixtures(
+    scratch_wrapper, scratch_environment, monkeypatch, capfd, low_configured, exit_status,
+):
+    configured, fallback, diagnostics, evidence = scratch_environment
+    gib = 1024**3
+    def usage(path):
+        low = low_configured and Path(path).is_relative_to(configured)
+        return SimpleNamespace(total=100 * gib, free=(9 if low else 40) * gib)
+    monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", usage)
+    def local_tmpfs():
+        assert low_configured, "healthy configured scratch must stay preferred"
+        return fallback
+    monkeypatch.setattr(scratch_wrapper, "local_tmpfs", local_tmpfs)
+    parent_environment = {key: os.environ.get(key) for key in ("TMPDIR", "PYTEST_DEBUG_TEMPROOT")}
+    probe = '''
+import json, os, stat, subprocess, sys, tempfile
+from pathlib import Path
+scratch = Path(tempfile.gettempdir())
+(scratch / "short-lived input").write_bytes(b"fixture bytes")
+child = subprocess.check_output([sys.executable, "-c",
+    "import json,os,tempfile; print(json.dumps([tempfile.gettempdir(),os.environ['PYTEST_DEBUG_TEMPROOT']]))"], text=True)
+diagnostics = Path(os.environ["DEVCOORDINATOR_DIAGNOSTICS_DIR"])
+(diagnostics / "report.xml").write_text("unchanged diagnostic bytes")
+(diagnostics / "scratch.json").write_text(json.dumps({
+    "scratch": str(scratch), "child": json.loads(child), "argument": sys.argv[2],
+    "mode": stat.S_IMODE(scratch.stat().st_mode), "owner": scratch.stat().st_uid,
+    "evidence": os.environ["DEVCOORDINATOR_EVIDENCE_DIR"], "cwd": str(Path.cwd()),
+}))
+print("test stdout", flush=True)
+print("test stderr", file=sys.stderr, flush=True)
+if int(sys.argv[1]) < 0:
+    os.kill(os.getpid(), -int(sys.argv[1]))
+sys.exit(int(sys.argv[1]))
+'''
+    seen = []
+    for _ in range(2):
+        assert scratch_wrapper.run([sys.executable, "-c", probe, str(exit_status), "argument with spaces"],
+                                   tmpfs_fallback=True) == exit_status
+        captured = capfd.readouterr()
+        assert (captured.out, captured.err) == ("test stdout\n", "test stderr\n")
+        observed = json.loads((diagnostics / "scratch.json").read_text())
+        scratch = Path(observed["scratch"])
+        assert scratch.parent == (fallback if low_configured else configured)
+        assert scratch.name.startswith(f"xfoilfoam-test-{os.getpid()}-")
+        assert observed["child"] == [str(scratch), str(scratch)]
+        assert observed["argument"] == "argument with spaces"
+        assert observed["mode"] == 0o700 and observed["owner"] == os.geteuid()
+        assert observed["evidence"] == str(evidence) and observed["cwd"] == str(Path.cwd())
+        assert not scratch.exists()
+        assert (diagnostics / "report.xml").read_text() == "unchanged diagnostic bytes"
+        assert {key: os.environ.get(key) for key in parent_environment} == parent_environment
+        seen.append(scratch)
+    assert seen[0] != seen[1]
+    for path in scratch_environment:
+        assert (path / "existing").read_text() == "keep these existing bytes"
+    assert sorted(path.name for path in configured.iterdir()) == ["existing"]
+    assert sorted(path.name for path in fallback.iterdir()) == ["existing"]
+
+
+@pytest.mark.parametrize("configured", [None, "relative", "missing", "file", "denied"])
+def test_scratch_never_escapes_missing_or_forbidden_configured_tmpdir(
+    scratch_wrapper, scratch_environment, monkeypatch, configured,
+):
+    parent, *_ = scratch_environment
+    value = {"relative": "relative", "missing": str(parent / "missing"),
+             "file": str(parent / "existing"), "denied": str(parent)}.get(configured)
+    if value is None:
+        monkeypatch.delenv("TMPDIR", raising=False)
+    else:
+        monkeypatch.setenv("TMPDIR", value)
+    if configured == "denied":
+        monkeypatch.setattr(scratch_wrapper.os, "access", lambda *args: False)
+    monkeypatch.setattr(scratch_wrapper, "local_tmpfs", lambda: pytest.fail("must not escape configured scratch"))
+    monkeypatch.setattr(scratch_wrapper.tempfile, "gettempdir", lambda: pytest.fail("no implicit tempfile fallback"))
+    with pytest.raises((OSError, RuntimeError)):
+        scratch_wrapper.run(["must-not-launch"], tmpfs_fallback=True)
+
+
+@pytest.mark.parametrize("failure", ["not-authorized", "low-fallback", "unavailable", "lost-reserve", "launch"])
+def test_scratch_refuses_unsafe_fallback_and_cleans_after_launch_errors(
+    scratch_wrapper, scratch_environment, monkeypatch, failure,
+):
+    configured, fallback, *_ = scratch_environment
+    gib = 1024**3
+    def usage(path):
+        enough = Path(path) == fallback or (failure != "lost-reserve" and Path(path).is_relative_to(fallback))
+        return SimpleNamespace(total=100 * gib, free=(40 if enough and failure != "low-fallback" else 9) * gib)
+    monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", usage)
+    monkeypatch.setattr(scratch_wrapper, "local_tmpfs", lambda: fallback)
+    if failure == "not-authorized":
+        monkeypatch.setattr(scratch_wrapper, "local_tmpfs", lambda: pytest.fail("fallback needs explicit authorization"))
+    if failure == "unavailable":
+        def denied(**kwargs):
+            raise PermissionError("host forbids tmpfs scratch")
+        monkeypatch.setattr(scratch_wrapper.tempfile, "mkdtemp", denied)
+    def launch(*args, **kwargs):
+        assert failure == "launch", "preflight must refuse before launching any tests"
+        raise FileNotFoundError("test executable unavailable")
+    monkeypatch.setattr(scratch_wrapper.subprocess, "Popen", launch)
+    with pytest.raises((OSError, RuntimeError)):
+        scratch_wrapper.run(["must-not-launch"], tmpfs_fallback=failure != "not-authorized")
+    assert sorted(path.name for path in configured.iterdir()) == ["existing"]
+    assert sorted(path.name for path in fallback.iterdir()) == ["existing"]
+
+
+@pytest.mark.parametrize("kind", ["tmpfs", "ext4", "nfs", None])
+def test_scratch_fallback_requires_real_local_tmpfs(scratch_wrapper, scratch_environment, monkeypatch, kind):
+    _, fallback, *_ = scratch_environment
+    root = fallback.with_name("tmpfs")
+    root.mkdir()
+    monkeypatch.setattr(scratch_wrapper, "TMPFS_ROOT", root)
+    original = Path.read_text
+    def mountinfo(path, *args, **kwargs):
+        if path == Path("/proc/self/mountinfo"):
+            return "" if kind is None else f"31 20 0:34 / {root} rw - {kind} tmpfs rw\n"
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", mountinfo)
+    if kind == "tmpfs":
+        assert scratch_wrapper.local_tmpfs() == root
+    else:
+        with pytest.raises(RuntimeError, match="mounted as local tmpfs"):
+            scratch_wrapper.local_tmpfs()
+
+
+@pytest.mark.parametrize("child_status,expected", [(0, 2), (19, 19)])
+def test_scratch_cleanup_failure_fails_success_without_masking_child_failure(
+    scratch_wrapper, scratch_environment, monkeypatch, capfd, child_status, expected,
+):
+    configured, *_ = scratch_environment
+    monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", lambda path: SimpleNamespace(
+        total=100 * 1024**3, free=40 * 1024**3))
+    def denied(path):
+        assert Path(path).parent == configured and Path(path).name.startswith("xfoilfoam-test-")
+        raise PermissionError("owned scratch cleanup refused")
+    monkeypatch.setattr(scratch_wrapper.shutil, "rmtree", denied)
+    assert scratch_wrapper.run([sys.executable, "-c", f"raise SystemExit({child_status})"]) == expected
+    assert "Test scratch cleanup failed: owned scratch cleanup refused" in capfd.readouterr().err
+    assert (configured / "existing").read_text() == "keep these existing bytes"
+
+
+def test_scratch_cli_keeps_pytest_arguments_and_failure_status(scratch_wrapper, monkeypatch):
+    command = [sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", "--junitxml=/coordinator/report.xml"]
+    monkeypatch.setattr(sys, "argv", ["run-test-scratch.py", "--tmpfs-fallback", "--", *command])
+    def run(received, *, tmpfs_fallback):
+        assert received == command and tmpfs_fallback
+        return 19
+    monkeypatch.setattr(scratch_wrapper, "run", run)
+    assert scratch_wrapper.main() == 19
 
 
 # Independent expected JUnit identities; do not derive these from REQUIRED.
@@ -857,6 +1046,50 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
     assert selected == ["@aerodb/sweeper", "test/retention.test.ts", "test/media-object-store.test.ts",
                         "-t", "media upload discovery|result media object storage"]
+
+
+def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
+    graphs = tomllib.loads((ROOT / ".devcoordinator.toml").read_text())["test"]
+    checks = {check["name"]: check for check in graphs["stalled-campaign-recovery"]["check"]}
+    driver = ["/bin/bash", str(DRIVER.relative_to(ROOT))]
+    profiles = set()
+    for check in checks.values():
+        if check.get("command", [])[:2] == driver:
+            profiles.add(check["command"][2])
+    assert checks["backend-integration"]["case_command"] == driver
+    profiles.update(case["args"][0] for case in checks["backend-integration"]["cases"])
+    assert {"driver", "engine", "engine-evidence", "recovery-operations", "authority", "force-core", "ordinary-original"} <= profiles
+    source = DRIVER.read_text()
+    selection = "campaign_scratch=()\n" + source.split("campaign_scratch=()\n", 1)[1].split("\ncampaign_status=0", 1)[0]
+    wrapped = set()
+    for profile in sorted(profiles):
+        result = subprocess.run(["/bin/bash", "-euc", selection + '\nfor arg in "${campaign_scratch[@]}"; do printf "%s\\n" "$arg"; done'],
+                                cwd=tmp_path, env={**os.environ, "campaign_profile": profile, "campaign_python": "/approved/python"},
+                                capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result.stderr
+        prefix = result.stdout.splitlines()
+        if prefix:
+            assert prefix == ["/approved/python", "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--"]
+            wrapped.add(profile)
+    assert wrapped == {"engine", "engine-evidence", "recovery-operations", "authority"}
+    dispatch = source.split("\ncampaign_status=0\n", 1)[1]
+    assert dispatch.count('"${campaign_scratch[@]}"') == 2
+    assert '"$campaign_python" -m pytest -q "$@"' in dispatch
+    assert '/bin/bash scripts/dev/run-vitest-with-diagnostics.sh "$@"' in dispatch
+    assert '--junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"' in dispatch
+
+    archive = {check["name"]: check for check in graphs["progressive-report-archive"]["check"]}
+    closed = archive["closed-job-file-verification"]
+    assert closed["command"][:2] == ["/bin/bash", "-c"]
+    assert 'scripts/dev/run-test-scratch.py --tmpfs-fallback -- "${repo_git%/*}/.venv/bin/python" -m pytest -q tests/test_retention.py' in closed["command"][2]
+    assert '--junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"' in closed["command"][2]
+    assert closed["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
+    custody = archive["closed-job-custody"]
+    assert custody["case_command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "custody"]
+    assert custody["cases"] == [{"id": "closed-job-database", "args": [], "postgres": "relation-retention"}]
+    closed_driver = DRIVER.with_name("check-closed-retention.sh").read_text()
+    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 1
+    assert 'exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts' in closed_driver.split('if [ "$1" = custody ]; then', 1)[1].split("\n    fi", 1)[0]
 
 
 def r14_report(profile):

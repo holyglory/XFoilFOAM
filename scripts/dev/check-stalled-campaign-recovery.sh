@@ -137,10 +137,20 @@ PY
     ;;
 esac
 
+# Only these profiles materialize archives through the real Python restore
+# guard. DB-only and wire-protocol fixtures keep their original scratch.
+campaign_scratch=()
+case "$campaign_profile" in
+  engine|engine-evidence|recovery-operations|authority)
+    campaign_scratch=("$campaign_python" scripts/dev/run-test-scratch.py --tmpfs-fallback --)
+    ;;
+esac
+
 campaign_status=0
 case "$campaign_profile" in
   driver|engine|engine-evidence|recovery-operations)
-    "$campaign_python" -m pytest -q "$@" \
+    "${campaign_scratch[@]}" \
+      "$campaign_python" -m pytest -q "$@" \
       --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml" || campaign_status=$?
     ;;
   force-core)
@@ -186,7 +196,8 @@ PY
     # A cold case may still own transaction-level advisory locks when the
     # Vitest 5s default expires. Let real PostgreSQL setup and rollback finish
     # before the next test. Explicit test budgets and the outer case limit stay.
-    /bin/bash scripts/dev/run-vitest-with-diagnostics.sh "$@" \
+    "${campaign_scratch[@]}" \
+      /bin/bash scripts/dev/run-vitest-with-diagnostics.sh "$@" \
       --testTimeout 120000 --hookTimeout 120000 || campaign_status=$?
     ;;
 esac
