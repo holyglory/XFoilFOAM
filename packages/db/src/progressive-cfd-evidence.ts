@@ -4,7 +4,7 @@ import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
-import type { JobStatus } from "../../engine-client/src/types";
+import type { EngineExecutionStopProof, JobStatus } from "../../engine-client/src/types";
 import {
   resolveSolverCaseAllocations,
   solverBudgetCaseKey,
@@ -65,7 +65,7 @@ interface BoundUnit {
   };
 }
 
-type JobScopePolicy = "strict" | "runtime" | "stopped-failed-storage";
+type JobScopePolicy = "strict" | "runtime" | "cancelled-runtime" | "stopped-failed-storage";
 
 function isRuntimeProgressActiveUnit(unit: BoundUnit): boolean {
   return (
@@ -269,7 +269,7 @@ async function lockJobScope(
               : unit.lease_token != null || unit.lease_until != null)
           : policy === "stopped-failed-storage"
             ? selectedAoas!.has(unit.aoa_deg) && !isStoppedFailedStorageUnit(unit)
-          : policy === "runtime"
+          : policy === "runtime" || policy === "cancelled-runtime"
             ? !isRuntimeProgressActiveUnit(unit) &&
               !isRuntimeProgressObsoleteUnit(unit)
             : !retainedDiagnostics.has(unit.token) && !terminalRecovery.has(unit.token) &&
@@ -306,6 +306,14 @@ async function lockJobScope(
     unit.requested_budget_seconds = allocations.get(
       solverBudgetCaseKey(physicalCases[index]),
     );
+  if (policy === "cancelled-runtime") {
+    const assigned = metadata.units;
+    if (!Array.isArray(assigned) || assigned.length !== units.length ||
+      units.some((unit) => !assigned.some((item) => item?.token === unit.token &&
+        item.unitId === unit.unit_id && item.alpha === unit.aoa_deg &&
+        item.activeBudgetSeconds === unit.requested_budget_seconds)))
+      throw new Error("Cancelled runtime conflicts with its assigned case and attempt");
+  }
   if (recoveryScope) {
     const [lockedJob] = await db.execute(sql`
       SELECT engine_job_id, request_payload, status, "ingestedAt", ingest_lease_token, ingest_lease_expires_at
@@ -598,25 +606,78 @@ export async function readProgressiveDiagnosticRecoveryTrigger(
   });
 }
 
+async function acceptsCancelledRuntime(
+  db: DB,
+  simJobId: string,
+  engineJobId: string,
+  progress: NonNullable<JobStatus["solver_budget_progress"]>,
+  proof: EngineExecutionStopProof,
+) {
+  const { validateProgressiveExecutionStopProof } = await import("./progressive-cfd-settlement");
+  validateProgressiveExecutionStopProof(proof);
+  if (proof.job_id !== engineJobId || proof.job_id !== simJobId)
+    throw new Error("Cancelled runtime has no exact physical execution owner");
+  const measured = progress.cases.some((item) => item.solver_active_seconds > 0);
+  const running = progress.cases.some((item) => item.solver_running);
+  if (!measured && !running) return false;
+  if (proof.ownership_basis !== "recorded_execution_namespace") {
+    if (running || proof.ownership_basis === "never_started_cancellation_fence")
+      throw new Error("Cancelled runtime contradicts its verified execution-stop proof");
+    return false; // Legacy proofs cannot attribute new work.
+  }
+
+  // The independent stop reconciler may already have acknowledged this job.
+  // A later proof cannot override an earlier fence or a never-started decision.
+  const [stored] = await db.execute(sql`SELECT engine_job_id, proof, proof_signature
+    FROM progressive_cfd_execution_stops WHERE sim_job_id = ${simJobId}::uuid`);
+  const prior = stored ? stored.proof as EngineExecutionStopProof : proof;
+  if (stored) {
+    validateProgressiveExecutionStopProof(prior);
+    if (stored.engine_job_id !== engineJobId || prior.job_id !== engineJobId ||
+      analysisContentHash(prior) !== stored.proof_signature || prior.ownership_basis !== "recorded_execution_namespace")
+      throw new Error("Cancelled runtime conflicts with its recorded execution stop");
+  }
+  if (running) {
+    // Producer death can leave runtime.json at its last live heartbeat. Compare
+    // the signed timestamps, since JS Date and the stop column lose microseconds.
+    const timestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+    if (![progress.observed_at, proof.observed_at, prior.observed_at].every((time) => timestamp.test(time)))
+      throw new Error("Cancelled runtime contradicts its verified execution-stop proof");
+    const [order] = await db.execute(sql`SELECT ${progress.observed_at}::timestamptz <
+      least(${proof.observed_at}::timestamptz, ${prior.observed_at}::timestamptz) AS historical`);
+    if (order?.historical !== true)
+      throw new Error("Cancelled runtime contradicts its verified execution-stop proof");
+  }
+  return measured;
+}
+
 export async function recordProgressiveCfdRuntimeProgress(
   db: DB,
   input: {
     simJobId: string;
     engineJobId: string;
     progress: NonNullable<JobStatus["solver_budget_progress"]>;
+    /** Verified cancellation proof for this observation, without lease renewal. */
+    stoppedCancellation?: { proof: EngineExecutionStopProof; acceptsProgress: boolean };
   },
 ): Promise<{ updated: number; replayed: number; stale: number }> {
   const progress = input.progress;
+  const stop = input.stoppedCancellation;
   if (
     !progress ||
     progress.version !== 1 ||
     progress.job_id !== input.engineJobId ||
     typeof progress.observed_at !== "string" ||
-    !/(Z|[+-]\d{2}:\d{2})$/.test(progress.observed_at) ||
     !Number.isFinite(Date.parse(progress.observed_at)) ||
     !Array.isArray(progress.cases) ||
     progress.cases.length > 512
   )
+    throw new Error("Invalid exact-job solver budget observation");
+  if (stop) {
+    const measured = await acceptsCancelledRuntime(db, input.simJobId, input.engineJobId, progress, stop.proof);
+    if (!measured || !stop.acceptsProgress) return { updated: 0, replayed: 0, stale: 0 };
+  }
+  if (!/(Z|[+-]\d{2}:\d{2})$/.test(progress.observed_at))
     throw new Error("Invalid exact-job solver budget observation");
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
@@ -624,7 +685,7 @@ export async function recordProgressiveCfdRuntimeProgress(
       connection,
       input.simJobId,
       input.engineJobId,
-      { policy: "runtime" },
+      { policy: stop ? "cancelled-runtime" : "runtime" },
     );
     if (!scope)
       throw new Error(
@@ -636,6 +697,7 @@ export async function recordProgressiveCfdRuntimeProgress(
       const unit = scope.units.find(
         (candidate) => candidate.aoa_deg === observed?.aoa_deg,
       );
+      const active = unit ? isRuntimeProgressActiveUnit(unit) : false;
       if (
         !unit ||
         seen.has(observed.aoa_deg) ||
@@ -649,16 +711,24 @@ export async function recordProgressiveCfdRuntimeProgress(
         observed.limit_seconds <= 0 ||
         observed.limit_seconds > 43200 ||
         observed.limit_seconds !== unit.requested_budget_seconds ||
-        observed.limit_seconds >
-        Number(unit.effective_budget_seconds) -
-            (Number(unit.unit_seconds) - Number(unit.active_seconds)) ||
+        // A stopped obsolete sibling may now include a successor's time. Its
+        // original allocation still matches, but it cannot be charged again.
+        ((!stop || active) && observed.limit_seconds >
+          Number(unit.effective_budget_seconds) -
+            (Number(unit.unit_seconds) - Number(unit.active_seconds))) ||
         typeof observed.solver_running !== "boolean"
       )
         throw new Error(
           "Runtime budget observation differs from its immutable physical case allocation",
         );
       seen.add(observed.aoa_deg);
-      if (!isRuntimeProgressActiveUnit(unit)) continue;
+      if (!active) continue;
+      if (stop && (unit.state === "leased"
+        ? unit.lease_token !== unit.token || unit.lease_owner !== unit.owner || unit.lease_until == null
+        : unit.lease_token != null || unit.lease_owner != null || unit.lease_until != null))
+        throw new Error("Runtime budget observation has no exact current case owner");
+      // Preserve the actual sampled flag and timestamp, even if the producer
+      // later died. The signed observation must replay identically to a live poll.
       const observation = {
         job_id: input.engineJobId,
         observed_at: progress.observed_at,
@@ -705,16 +775,19 @@ export async function recordProgressiveCfdRuntimeProgress(
         observed.solver_active_seconds,
       );
       const total =
-        Number(unit.unit_seconds) + measured - Number(unit.active_seconds);
+        Number(unit.unit_seconds) + (measured - Number(unit.active_seconds));
       const exhausted = total >= Number(unit.effective_budget_seconds);
+      const expiry = stop ? sql`least(lease_until, clock_timestamp())` : sql`clock_timestamp()`;
       await connection.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds = ${measured},
-        lease_until = CASE WHEN ${exhausted} THEN clock_timestamp() ELSE clock_timestamp() + interval '120 seconds' END
+        lease_until = CASE WHEN ${exhausted} THEN ${expiry} WHEN ${!!stop} THEN lease_until
+          ELSE clock_timestamp() + interval '120 seconds' END
         WHERE token = ${unit.token}`);
       await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds = ${total},
         state = CASE WHEN ${exhausted} THEN 'blocked' ELSE state END,
         lease_token = CASE WHEN ${exhausted} THEN NULL ELSE lease_token END,
         lease_owner = CASE WHEN ${exhausted} THEN NULL ELSE lease_owner END,
-        lease_until = CASE WHEN ${exhausted} THEN NULL ELSE clock_timestamp() + interval '120 seconds' END,
+        lease_until = CASE WHEN ${exhausted} THEN NULL WHEN ${!!stop} THEN lease_until
+          ELSE clock_timestamp() + interval '120 seconds' END,
         error = CASE WHEN ${exhausted} THEN 'active compute budget exhausted; engine guard owns case stop' ELSE error END
         WHERE id = ${unit.unit_id}`);
       unit.active_seconds = measured;

@@ -164,15 +164,18 @@ async function applyVerifiedProgress(connection: DB, executionId: string, job: R
       WHERE attempt.sim_job_id = ${executionId}::uuid AND generation.status = 'active' AND work.stage = ${effectiveProgressiveStageSql()}
         AND generation.plan_revision_id = campaign.current_plan_revision_id AND campaign.status IN ('active', 'attention', 'paused')
         AND attempt.outcome = 'running' AND unit.state IN ('leased', 'blocked')) AS accepts_progress`);
-    if (
-      report.status.solver_budget_progress &&
-      scope.accepts_progress &&
-      report.status.state !== "cancelled"
-    )
+    const progress = report.status.solver_budget_progress;
+    const cancelled = report.status.state === "cancelled";
+    const stop = cancelled ? report.stopProof : null;
+    // A final cancellation can be the first report of work on a sibling angle.
+    // Validate even a closed scope for contradictions before acknowledging its
+    // stop. Only the current scope can still accept measured work.
+    if (progress && (stop || (!cancelled && scope.accepts_progress)))
       await recordProgressiveCfdRuntimeProgress(connection, {
         simJobId: executionId,
         engineJobId: executionId,
-        progress: report.status.solver_budget_progress,
+        progress,
+        stoppedCancellation: stop ? { proof: stop, acceptsProgress: scope.accepts_progress === true } : undefined,
       });
     if (report.stopProof)
       await acknowledgeProgressiveCfdExecutionStop(connection, {
