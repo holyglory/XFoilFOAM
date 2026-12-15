@@ -16644,6 +16644,275 @@ describe("subsonic through precise priority", () => {
     return { ...fixture, units, retries };
   }
 
+  async function preciseCheckpointFastRetryCoverage() {
+    const fixture = await initialFastRetryCoverage();
+    const targets = [...new Set(fixture.retries.map(lease => lease.targetId))].sort();
+    const blocker = fixture.retries.find(lease => lease.targetId === targets.at(-1))!;
+    const ordinary = fixture.retries.find(lease => lease.targetId !== blocker.targetId)!;
+    const blockerIds = sql.join(fixture.retries.filter(lease => lease.targetId === blocker.targetId)
+      .map(lease => sql`${lease.id}::uuid`), sql`, `);
+    const options = { owner: "precise-checkpoint-fast-blocker", leaseSeconds: 120,
+      maximumUnits: 1, solverBudgetVersion: 2, localTimeStepVersion: 1 };
+
+    // Reconstruct the stopped precise source before reopening its historical
+    // FAST prerequisites. Priority must come from stored continuation work.
+    await db.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id IN (${blockerIds})`);
+    await advanceProgressiveCfdStages(db);
+    await initializeProgressiveCfdWork(db);
+    const [preciseWork] = await db.execute(sql`SELECT id FROM progressive_work
+      WHERE generation_id=${fixture.generationId}::uuid AND target_id=${blocker.targetId} AND stage=3`);
+    const [last] = await db.execute(sql`SELECT id FROM progressive_cfd_units
+      WHERE work_id=${preciseWork.id}::uuid ORDER BY ordinal DESC LIMIT 1`);
+    await db.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
+      WHERE work_id=${preciseWork.id}::uuid AND id<>${last.id}::uuid`);
+    const [precise] = await claimProgressiveCfdBatch(db, { ...options, preferredWorkId: String(preciseWork.id) });
+    expect(precise).toMatchObject({ id: last.id, stage: 3, targetId: blocker.targetId });
+    const source = await cfdEvidenceFixture(undefined, 3, [], [], false,
+      { campaignId: fixture.campaignId, leases: [precise!] }, {}, undefined, false, false, 1,
+      { historicalTransient: true });
+    const seconds = PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds;
+    const evidenceId = await source.save(seconds, "urans", precise!.alpha, {
+      fidelity: "urans_full",
+      solver_budget: { version: 1, scope: "physical_case_v1", limit_seconds: seconds, exhausted: true },
+      force_history: { t: [0, 1], cl: [0, 0], cd: [0.02, 0.02], cm: [0, 0] },
+    });
+    await db.update(resultAttempts).set({
+      engineCaseSlug: "c0p1_u30/a0",
+      error: "URANS integration stopped by the wall-clock budget guard",
+      qualityWarnings: ["stopped by the wall-clock budget guard"],
+    }).where(eq(resultAttempts.id, evidenceId));
+    expect(await source.record([evidenceId])).toMatchObject({ linked: 1 });
+    await db.execute(sql`UPDATE progressive_cfd_units SET attempts=2 WHERE id=${precise!.id}::uuid`);
+    await acknowledgeProgressiveCfdExecutionStop(db, {
+      simJobId: source.composed.jobId, proof: executionStopProof(source.engineJobId),
+    });
+    await db.update(simJobs).set({ status: "failed", ingestedAt: new Date() })
+      .where(eq(simJobs.id, source.composed.jobId));
+    expect(await settleProgressiveCfdExecution(db, source.composed.jobId)).toMatchObject({ retry: 1 });
+    await db.execute(sql`UPDATE progressive_cfd_units SET retry_after=NULL WHERE work_id=${preciseWork.id}::uuid`);
+    await db.execute(sql`UPDATE progressive_cfd_units SET state='pending',
+      retry_after=clock_timestamp()-interval '49 days' WHERE id IN (${blockerIds})`);
+    await db.execute(sql`UPDATE progressive_work SET state='pending',completed_at=NULL WHERE id=${blocker.workId}::uuid`);
+    await db.execute(sql`UPDATE progressive_cfd_claim_turns SET last_stage=3 WHERE campaign_id=${fixture.campaignId}::uuid`);
+    expect(await db.execute(sql`SELECT state FROM progressive_cfd_budget_extensions
+      WHERE unit_id=${precise!.id}::uuid`)).toEqual([{ state: "pending" }]);
+    return { ...fixture, blocker, ordinary, blockerIds, precise: precise!, preciseWork,
+      source, seconds, evidenceId, options };
+  }
+
+  it("preserves candidate-prefix eligibility and lazily falls back beyond unavailable heads for exact precise-checkpoint FAST blockers", async () => {
+    const fixture = await preciseCheckpointFastRetryCoverage();
+    const { blocker, ordinary, blockerIds, precise, preciseWork, source, seconds, evidenceId, options } = fixture;
+    const history = () => db.execute(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(receipt) AS receipt
+      FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
+      WHERE raw.id=${evidenceId}::uuid`);
+    const original = await history();
+
+    // Both selectors execute real claims. An empty prefix forces the existing
+    // unrestricted fallback without mocking a selected row or changing guards.
+    for (const forceEmpty of [false, true]) {
+      await completionRollback(async connection => {
+        const statements: SQL[] = [];
+        const emptyPrefix = (query: SQL): SQL => new SQL(query.queryChunks.map(chunk =>
+          chunk instanceof SQL ? emptyPrefix(chunk)
+            : typeof chunk === "number" && chunk === PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE ? sql`${0}` : chunk));
+        const capture = (current: DB): DB => ({
+          execute: (statement: SQL) => {
+            statements.push(statement);
+            const rendered = new PgDialect().sqlToQuery(statement);
+            if (forceEmpty && rendered.sql.includes("candidate_heads AS MATERIALIZED")) {
+              expect(rendered.params.filter(value => value === PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE)).toHaveLength(1);
+              return current.execute(emptyPrefix(statement));
+            }
+            return current.execute(statement);
+          },
+          transaction: (run: (transaction: DB) => Promise<unknown>) =>
+            current.transaction(transaction => run(capture(transaction as unknown as DB))),
+        }) as unknown as DB;
+        expect(await claimProgressiveCfdBatch(connection, { ...options, checkpointContinuationsOnly: true })).toEqual([]);
+        const [lease] = await claimProgressiveCfdBatch(capture(connection), options);
+        expect(lease).toMatchObject({ targetId: blocker.targetId, stage: 2, budgetExtension: null,
+          remainingActiveSeconds: blocker.remainingActiveSeconds - 25, recipe: blocker.recipe });
+        const selectors = statements.map(statement => new PgDialect().sqlToQuery(statement).sql);
+        expect(selectors.filter(query => query.includes("selected AS MATERIALIZED"))).toHaveLength(forceEmpty ? 2 : 1);
+        const fill = await claimProgressiveCfdUnit(connection, { ...options, sameTarget: {
+          generationId: lease!.generationId, targetId: lease!.targetId, recipe: lease!.recipe,
+          remainingActiveSeconds: lease!.remainingActiveSeconds, recoveryParentJobId: lease!.recoveryParentJobId,
+        } });
+        expect(fill).toMatchObject({ targetId: blocker.targetId, stage: 2, budgetExtension: null });
+        expect(fill!.id).not.toBe(lease!.id);
+        if (!forceEmpty) {
+          const ranked = statements.find(statement => new PgDialect().sqlToQuery(statement).sql.includes("candidate_heads AS MATERIALIZED"))!;
+          const [explained] = await connection.execute(sql`EXPLAIN (ANALYZE,FORMAT JSON) ${ranked}`);
+          const nodes: Array<Record<string, unknown>> = [];
+          const visit = (node: Record<string, unknown>) => {
+            nodes.push(node);
+            for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) visit(child);
+          };
+          visit((explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+          const priorityPlans = new Set(nodes.flatMap(node => (node["Sort Key"] ?? []) as string[])
+            .filter(key => key.includes("attempts > 0") && key.includes("hashed SubPlan"))
+            .flatMap(key => [...key.matchAll(/hashed (SubPlan \d+)/g)].map(match => match[1])));
+          expect(priorityPlans.size).toBeGreaterThan(0);
+          const priorityReads = nodes.filter(node => priorityPlans.has(String(node["Subplan Name"])));
+          expect(priorityReads.length).toBeGreaterThan(0);
+          expect(priorityReads.every(node => Number(node["Actual Loops"]) <= 1)).toBe(true);
+        }
+      });
+    }
+
+    for (const guard of ["no-extension", "extension-claimed", "precise-work-gap", "precise-unit-gap",
+      "precise-future", "precise-attempt-cap", "precise-budget-exhausted", "fast-future", "fast-exhausted", "fast-attempt-cap"] as const) {
+      await completionRollback(async connection => {
+        if (guard === "no-extension")
+          await connection.execute(sql`DELETE FROM progressive_cfd_budget_extensions WHERE unit_id=${precise.id}::uuid`);
+        if (guard === "extension-claimed")
+          await connection.execute(sql`UPDATE progressive_cfd_budget_extensions SET state='claimed',
+            claim_attempt_token=${precise.token}::uuid,claimed_at=clock_timestamp() WHERE unit_id=${precise.id}::uuid`);
+        if (guard === "precise-work-gap")
+          await connection.execute(sql`UPDATE progressive_work SET state='gap' WHERE id=${preciseWork.id}::uuid`);
+        if (guard === "precise-unit-gap")
+          await connection.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${precise.id}::uuid`);
+        if (guard === "precise-future")
+          await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id=${precise.id}::uuid`);
+        if (guard === "precise-attempt-cap")
+          await connection.execute(sql`UPDATE progressive_cfd_units SET attempts=5 WHERE id=${precise.id}::uuid`);
+        if (guard === "precise-budget-exhausted")
+          await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds+${seconds} WHERE id=${precise.id}::uuid`);
+        if (guard === "fast-future")
+          await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id IN (${blockerIds})`);
+        if (guard === "fast-exhausted")
+          await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id IN (${blockerIds})`);
+        if (guard === "fast-attempt-cap")
+          await connection.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id IN (${blockerIds})`);
+        expect((await claimProgressiveCfdBatch(connection, options))[0], guard)
+          .toMatchObject({ targetId: ordinary.targetId, stage: 2 });
+      });
+    }
+    await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id=${precise.id}::uuid`);
+      await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()-interval '1 second'
+        WHERE id IN (${blockerIds})`);
+      expect((await claimProgressiveCfdBatch(connection, options))[0])
+        .toMatchObject({ targetId: blocker.targetId, stage: 2 });
+    });
+    await completionRollback(async connection => {
+      const alpha = [-2, 0, 2].find(value => !fixture.retries.some(lease =>
+        lease.targetId === ordinary.targetId && lease.alpha === value))!;
+      const [fresh] = await connection.execute(sql`INSERT INTO progressive_cfd_units
+        (work_id,aoa_deg,ordinal,purpose,recipe,reason,active_budget_seconds,policy_version)
+        SELECT work_id,${alpha},99,'initial',recipe,'unattempted initial fixture',active_budget_seconds,policy_version
+        FROM progressive_cfd_units WHERE id=${ordinary.id}::uuid RETURNING id`);
+      expect((await claimProgressiveCfdBatch(connection, options))[0]).toMatchObject({ id: fresh.id, stage: 2 });
+    });
+    await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET last_stage=2 WHERE campaign_id=${fixture.campaignId}::uuid`);
+      const [lease] = await claimProgressiveCfdBatch(connection, options);
+      expect(lease!.stage).toBe(3);
+      expect(lease!.targetId).not.toBe(blocker.targetId);
+      expect(lease!.budgetExtension).toBeNull();
+    });
+    await completionRollback(async connection => {
+      expect((await claimProgressiveCfdBatch(connection, { ...options, preferredWorkId: ordinary.workId }))[0])
+        .toMatchObject({ targetId: ordinary.targetId, stage: 2 });
+    });
+
+    const sealed = (await storedState(fixture.campaignId)).filter(row =>
+      row.id === fixture.generationId && [blocker.targetId, ordinary.targetId].includes(String(row.target_id)));
+    await completionRollback(async connection => {
+      const [campaign] = await connection.execute(sql`SELECT current_plan_revision_id FROM sim_campaigns
+        WHERE id=${fixture.campaignId}::uuid`);
+      const sibling = await sealProgressiveGeneration(connection, {
+        campaignId: fixture.campaignId, planRevisionId: String(campaign.current_plan_revision_id),
+        scopeKey: "checkpoint-generation-isolation", targets: sealed.map(row => ({
+          airfoilId: (row.physical as SealedPolarTarget["physical"]).airfoilId,
+          targetId: String(row.target_id), revisionId: String(row.revision_id),
+          physical: row.physical as SealedPolarTarget["physical"], angles: row.angles as number[],
+          recipes: row.recipes as SealedPolarTarget["recipes"],
+        })),
+      });
+      expect(await reusePreviousBaselines(connection, sibling.id, [fixture.generationId], fixture.epochId)).toBe(2);
+      await connection.execute(sql`UPDATE progressive_generations SET status='paused' WHERE id=${fixture.generationId}::uuid`);
+      expect(await initializeProgressiveCfdWork(connection)).toBe(4);
+      await connection.execute(sql`UPDATE progressive_cfd_units unit SET attempts=1,
+        retry_after=CASE WHEN work.target_id=${blocker.targetId} THEN clock_timestamp()-interval '49 days' END
+        FROM progressive_work work WHERE unit.work_id=work.id AND work.generation_id=${sibling.id}::uuid AND work.stage=2`);
+      // The same target in another generation has no pending continuation.
+      expect((await claimProgressiveCfdBatch(connection, options))[0])
+        .toMatchObject({ generationId: sibling.id, targetId: ordinary.targetId, stage: 2 });
+    });
+
+    expect(await history()).toEqual(original);
+    const fast = await claimProgressiveCfdBatch(db, { ...options, maximumUnits: 2 });
+    expect(fast).toHaveLength(2);
+    expect(fast.every(lease => lease.stage === 2 && lease.targetId === blocker.targetId)).toBe(true);
+    for (const lease of fast) expect((await finish(lease)).settlement).toMatchObject({ gaps: 1 });
+    await advanceProgressiveCfdStages(db);
+    const [continuation] = await claimProgressiveCfdBatch(db, { ...options, checkpointContinuationsOnly: true });
+    expect(continuation).toMatchObject({ id: precise.id, stage: 3, remainingActiveSeconds: seconds,
+      budgetExtension: { sourceResultAttemptId: evidenceId, engineJobId: source.engineJobId,
+        engineCaseSlug: "c0p1_u30/a0", extensionSeconds: seconds } });
+    const resumed = await cfdEvidenceFixture(undefined, 3, [], [], false,
+      { campaignId: fixture.campaignId, leases: [continuation!] });
+    expect(resumed.composed.request.continue_from).toMatchObject({
+      engine_job_id: source.engineJobId, case_slug: "c0p1_u30/a0",
+    });
+    expect(await history()).toEqual(original);
+    expect(await db.execute(sql`SELECT unit.id FROM progressive_cfd_units unit
+      JOIN progressive_work work ON work.id=unit.work_id JOIN polar_analysis_targets target ON target.id=work.target_id
+      WHERE work.generation_id=${fixture.generationId}::uuid AND target.mach>=1 AND unit.attempts>0`)).toEqual([]);
+  }, 120_000);
+
+  it("claims multiple precise units in order without absorbing a saved-case continuation into an ordinary fill", async () => {
+    const fixture = await preciseCheckpointFastRetryCoverage();
+    const { precise, preciseWork, source, options } = fixture;
+    const history = () => db.execute(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(receipt) AS receipt
+      FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
+      WHERE raw.id=${fixture.evidenceId}::uuid`);
+    const original = await history();
+    await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE progressive_cfd_units unit SET state='gap'
+        FROM progressive_work work WHERE unit.work_id=work.id AND work.generation_id=${fixture.generationId}::uuid
+          AND work.stage=2 AND unit.state='pending'`);
+      // A pinned stage-3 claim uses ordinal order. The earlier ordinary angles
+      // must remain claimable without taking the later checkpoint as a fill.
+      const ordinary = await claimProgressiveCfdBatch(connection, {
+        ...options, preferredWorkId: String(preciseWork.id), maximumUnits: 3,
+      });
+      expect(ordinary).toHaveLength(2);
+      expect(ordinary.every(lease => lease.stage === 3 && lease.workId === preciseWork.id && !lease.budgetExtension)).toBe(true);
+      expect(ordinary.map(lease => lease.alpha)).toEqual([-2, 0, 2].filter(alpha => alpha !== precise.alpha));
+      expect(await connection.execute(sql`SELECT state,attempts FROM progressive_cfd_units WHERE id=${precise.id}::uuid`))
+        .toEqual([{ state: "pending", attempts: 2 }]);
+      expect(await connection.execute(sql`SELECT state,claim_attempt_token FROM progressive_cfd_budget_extensions
+        WHERE unit_id=${precise.id}::uuid`)).toEqual([{ state: "pending", claim_attempt_token: null }]);
+      const continuation = await claimProgressiveCfdBatch(connection, {
+        ...options, preferredWorkId: String(preciseWork.id), checkpointContinuationsOnly: true,
+      });
+      expect(continuation).toHaveLength(1);
+      expect(continuation[0]).toMatchObject({ id: precise.id, budgetExtension: { sourceResultAttemptId: fixture.evidenceId } });
+      const composition = { cpuSlots: 1, meshRecoveryVersion: 1,
+        uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, solverBudgetVersion: 2, localTimeStepVersion: 1 };
+      const jobs = await connection.execute(sql`SELECT id FROM sim_jobs WHERE campaign_id=${fixture.campaignId}::uuid ORDER BY id`);
+      await expect(composeProgressiveCfdJob(connection, [...ordinary, ...continuation], composition))
+        .rejects.toThrow("Progressive continuation must be one exact capable case");
+      expect(await connection.execute(sql`SELECT id FROM sim_jobs WHERE campaign_id=${fixture.campaignId}::uuid ORDER BY id`)).toEqual(jobs);
+      await connection.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
+      await connection.execute(sql`UPDATE solver_execution_pools SET enabled=true
+        WHERE solver_implementation_id=${source.execution.revision.solverImplementationId}::uuid`);
+      const plain = await composeProgressiveCfdJob(connection, ordinary, composition);
+      expect(plain.request.aoa?.angles).toEqual(ordinary.map(lease => lease.alpha));
+      expect(plain.request.continue_from).toBeUndefined();
+      const resumed = await composeProgressiveCfdJob(connection, continuation, composition);
+      expect(resumed.request.continue_from).toEqual({ engine_job_id: source.engineJobId, case_slug: "c0p1_u30/a0" });
+    });
+    expect(await history()).toEqual(original);
+    expect(await db.execute(sql`SELECT state,attempts FROM progressive_cfd_units WHERE id=${precise.id}::uuid`))
+      .toEqual([{ state: "pending", attempts: 2 }]);
+    expect(await db.execute(sql`SELECT state,claim_attempt_token FROM progressive_cfd_budget_extensions
+      WHERE unit_id=${precise.id}::uuid`)).toEqual([{ state: "pending", claim_attempt_token: null }]);
+  }, 120_000);
+
   it("gives required low initial FAST retries alternating claim turns beside recurring low precise across connections", async () => {
     const fixture = await initialFastRetryCoverage();
     // A registered offer can still fail after its batch claim.

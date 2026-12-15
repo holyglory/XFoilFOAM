@@ -354,8 +354,10 @@ export async function claimProgressiveCfdUnit(
       OR (work.stage = 3 AND unit.purpose = 'precise' AND unit.attempts < 5
         AND ${pendingBudgetExtension})
     ) END)`;
+    // A saved-case continuation must be claimed alone, never as an ordinary fill.
     const targetFilter = input.sameTarget
       ? sql`generation.id = ${input.sameTarget.generationId} AND work.target_id = ${input.sameTarget.targetId}
+          AND NOT ${pendingBudgetExtension}
           AND ${effectiveRecipe} = ${JSON.stringify(input.sameTarget.recipe)}::jsonb
           AND ${recoveryParent} IS NOT DISTINCT FROM ${input.sameTarget.recoveryParentJobId ?? null}::uuid
           AND (${input.solverBudgetVersion === 2} OR unit.active_budget_seconds - unit.active_seconds = ${input.sameTarget.remainingActiveSeconds})`
@@ -510,6 +512,21 @@ export async function claimProgressiveCfdUnit(
       : progressiveCfdMaterialDomainRecoveryAvailableSql("unit");
     const extensionPriority = globalRank ? sql`unit.id IN (SELECT extension.unit_id FROM progressive_cfd_budget_extensions extension
       WHERE extension.state='pending')` : pendingBudgetExtension;
+    // Hash only real pending precise continuations, once per global ranking.
+    // The pair keeps a checkpoint in another generation or target from lending
+    // priority. This changes retry order only; all admission guards still run.
+    const preciseBlockerPriority = globalRank ? sql`CASE WHEN work.stage = 2 AND unit.purpose = 'initial'
+      AND unit.attempts > 0 AND target.mach >= 0 AND target.mach < 1
+      AND (work.generation_id, work.target_id) IN (
+        SELECT precise_work.generation_id, precise_work.target_id
+        FROM progressive_cfd_budget_extensions extension
+        JOIN progressive_cfd_units precise_unit ON precise_unit.id = extension.unit_id
+        JOIN progressive_work precise_work ON precise_work.id = precise_unit.work_id
+        WHERE extension.state = 'pending' AND precise_work.stage = 3 AND precise_work.state = 'pending'
+          AND precise_unit.purpose = 'precise' AND precise_unit.state = 'pending' AND precise_unit.attempts < 5
+          AND precise_unit.active_seconds < precise_unit.active_budget_seconds + extension.extension_seconds
+          AND (precise_unit.retry_after IS NULL OR precise_unit.retry_after <= clock_timestamp())
+      ) THEN 0 ELSE 1 END,` : sql``;
     const candidateFrom = sql`FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
     JOIN progressive_generations generation ON generation.id = work.generation_id
     JOIN polar_analysis_targets target ON target.id = work.target_id`;
@@ -590,6 +607,7 @@ export async function claimProgressiveCfdUnit(
         CASE WHEN work.stage = 2 AND unit.purpose = 'initial' AND unit.attempts = 0 THEN 0 ELSE 1 END,
         CASE WHEN work.stage = 3 THEN 0 ELSE 1 END,
         CASE WHEN unit.purpose = 'initial' THEN 0 ELSE 1 END,
+        ${preciseBlockerPriority}
         unit.retry_after NULLS FIRST, unit.retry_after, unit.ordinal, work.target_id`;
       const candidateQuery = (headId?: SQL) => sql`
         SELECT unit.id ${candidateFrom}
