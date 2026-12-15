@@ -310,13 +310,13 @@ it("refills a free staging slot while other imports and delivery remain pending"
   expect(channel.unlisten).toHaveBeenCalledTimes(8);
 });
 
-it("uses bounded configured staging and delivery lane counts", async () => {
+it.each([0, 1, 2])("keeps configured backlog staging lanes separate from alternating delivery lanes (%s)", async (backlogLanes) => {
   vi.useFakeTimers();
   const previousStageLanes = process.env.REMOTE_EVIDENCE_STAGE_LANES;
   const previousBacklogLanes = process.env.REMOTE_EVIDENCE_STAGE_BACKLOG_LANES;
   const previousDeliveryLanes = process.env.REMOTE_EVIDENCE_DELIVERY_LANES;
   process.env.REMOTE_EVIDENCE_STAGE_LANES = "2";
-  process.env.REMOTE_EVIDENCE_STAGE_BACKLOG_LANES = "1";
+  process.env.REMOTE_EVIDENCE_STAGE_BACKLOG_LANES = String(backlogLanes);
   process.env.REMOTE_EVIDENCE_DELIVERY_LANES = "3";
   const channel = notifications();
   const owner = new AbortController();
@@ -326,7 +326,7 @@ it("uses bounded configured staging and delivery lane counts", async () => {
     await imports[0].pending;
     return false;
   });
-  const deliver = vi.fn(async () => {
+  const deliver = vi.fn(async (_preferActive: boolean) => {
     await network.pending;
     return false;
   });
@@ -340,8 +340,21 @@ it("uses bounded configured staging and delivery lane counts", async () => {
   try {
     await vi.advanceTimersByTimeAsync(0);
     expect(stage).toHaveBeenCalledTimes(2);
-    expect(stage.mock.calls.map((call) => call[0])).toEqual([false, true]);
+    const stagingPreferences = [0, 1].map((lane) => lane >= backlogLanes);
+    expect(stage.mock.calls.map((call) => call[0])).toEqual(stagingPreferences);
     expect(deliver).toHaveBeenCalledTimes(3);
+    expect(deliver.mock.calls.map((call) => call[0])).toEqual([true, false, true]);
+    imports.forEach((pending) => pending.release());
+    network.release();
+    await vi.advanceTimersByTimeAsync(0);
+    channel.notify("progressive_worker_evidence_changed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stage.mock.calls.map((call) => call[0])).toEqual([
+      ...stagingPreferences, ...stagingPreferences,
+    ]);
+    expect(deliver.mock.calls.map((call) => call[0])).toEqual([
+      true, false, true, false, true, false,
+    ]);
   } finally {
     owner.abort();
     imports.forEach((pending) => pending.release());

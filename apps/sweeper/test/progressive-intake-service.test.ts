@@ -355,7 +355,7 @@ const priorPromiseBackoffIdentity = {
   sequence: 130,
 };
 
-it("offers only a named unsettled report and retries verification only after native staging progress", async () => {
+it.each(["unsettled", "unsettled-reports"] as const)("offers a named %s owner and retries verification only after native staging progress", async (outcome) => {
   vi.useFakeTimers();
   vi.spyOn(console, "log").mockImplementation(() => {});
   const priority = new ProgressivePriorStagingPriority();
@@ -373,7 +373,9 @@ it("offers only a named unsettled report and retries verification only after nat
   const db = { execute } as unknown as DB;
   const empty = { seen: 0, mirrored: 0, existing: 0, stopped: 0, cursorAdvanced: false, errors: [] };
   const reconcile = vi.mocked(reconcileTerminalProgressiveMirror);
-  reconcile.mockResolvedValueOnce({ ...identity, outcome: "unsettled-reports" })
+  reconcile.mockResolvedValueOnce(outcome === "unsettled"
+    ? { ...identity, outcome: "unsettled" }
+    : { ...identity, outcome: "unsettled-reports" })
     .mockResolvedValue({ outcome: "no-candidate" });
   vi.mocked(receiveProgressiveCampaignAssignments).mockImplementation(async (_db, _engine, _fetcher, options) => ({
     ...empty,
@@ -388,6 +390,8 @@ it("offers only a named unsettled report and retries verification only after nat
     await vi.advanceTimersByTimeAsync(5000);
     expect(reconcile).toHaveBeenCalledOnce();
     expect(execute).toHaveBeenCalledOnce();
+    expect(reconcile).toHaveBeenCalledWith(db, { promiseId: identity.promiseId, bounded: true });
+    expect(priority.next(true)).toBeUndefined();
     for (let turn = 0; turn < 3; turn++) expect(priority.next(false)).toBeUndefined();
     expect(priority.next(false)).toMatchObject(identity);
     await vi.advanceTimersByTimeAsync(25_000);
@@ -412,6 +416,8 @@ it.each([
   { outcome: "busy" },
   { ...priorPromiseBackoffIdentity, outcome: "unsettled" },
   { ...priorPromiseBackoffIdentity, outcome: "unsettled-reports" },
+  { ...priorPromiseBackoffIdentity, promiseId: "10000000-0000-4000-8000-000000000002", outcome: "unsettled" },
+  { ...priorPromiseBackoffIdentity, promiseId: "10000000-0000-4000-8000-000000000002", outcome: "unsettled-reports" },
   { ...priorPromiseBackoffIdentity, outcome: "no-terminal-proof", httpStatus: 503 },
   { ...priorPromiseBackoffIdentity, outcome: "recently-inspected" },
   {
@@ -425,7 +431,9 @@ it.each([
 ] as const satisfies readonly Awaited<ReturnType<typeof reconcileTerminalProgressiveMirror>>[])("keeps prior-promise backoff for $outcome without advancing proof", async report => {
   vi.useFakeTimers();
   vi.spyOn(console, "log").mockImplementation(() => {});
-  const db = {} as DB;
+  const execute = vi.fn().mockResolvedValue([]);
+  const db = { execute } as unknown as DB;
+  const priority = new ProgressivePriorStagingPriority();
   const owner = new AbortController();
   const { promiseId } = priorPromiseBackoffIdentity;
   const empty = { seen: 0, mirrored: 0, existing: 0, stopped: 0, cursorAdvanced: false, errors: [] };
@@ -438,11 +446,17 @@ it.each([
       executionId: "replacement", error: "previous promise", deferred: "unreconciled_promise" as const, conflictingPromiseId: promiseId,
     }],
   }));
-  const normal = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal);
-  const recovery = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal, { expiredPending: true });
+  const normal = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal, { priorStaging: priority });
+  const recovery = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal, { expiredPending: true, priorStaging: priority });
   try {
     await vi.advanceTimersByTimeAsync(5000);
     expect(reconcile).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledTimes(
+      (report.outcome === "unsettled" || report.outcome === "unsettled-reports") &&
+        report.promiseId === promiseId ? 1 : 0,
+    );
+    for (let turn = 0; turn < 8; turn++) expect(priority.next(false)).toBeUndefined();
+    priority.progressed(priorPromiseBackoffIdentity.executionId);
     await vi.advanceTimersByTimeAsync(59_999);
     expect(reconcile).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);

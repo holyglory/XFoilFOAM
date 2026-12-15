@@ -28,7 +28,13 @@ async function reconcilePriorPromise(
   if (signal?.aborted) return;
   if (priority) {
     priority.clear(promiseId);
-    if (receipt.outcome === "unsettled-reports" && receipt.promiseId === promiseId)
+    // Missing original staging proof can block settlement before report proof
+    // is scanned. Both outcomes need the same guarded native staging turn.
+    if (
+      (receipt.outcome === "unsettled" ||
+        receipt.outcome === "unsettled-reports") &&
+      receipt.promiseId === promiseId
+    )
       await requestPriorPromiseStaging(db, priority, receipt, () => {
         // Only a committed native staging result earns another verification
         // turn. A failed/empty attempt leaves the existing backoff untouched.

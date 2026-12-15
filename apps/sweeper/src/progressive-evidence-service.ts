@@ -148,8 +148,11 @@ export async function runProgressiveEvidenceService(
   const service = (scope: "staging" | "delivery", lane: number) => ({
     name: `progressive-evidence-${scope}-${lane}`,
     run: async (childSignal: AbortSignal) => {
+      // Pin only staging preferences; delivery retains its alternating turns.
       let preferActive =
-        backlogStageLanes == null ? lane % 2 === 0 : lane >= backlogStageLanes;
+        scope === "staging" && backlogStageLanes != null
+          ? lane >= backlogStageLanes
+          : lane % 2 === 0;
       await runNotificationDrain(
         notifications,
         "progressive_worker_evidence_changed",
