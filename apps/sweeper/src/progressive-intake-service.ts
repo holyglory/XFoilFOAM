@@ -21,6 +21,14 @@ async function reconcilePriorPromise(db: DB) {
   });
   if (["reconciled", "no-candidate"].includes(receipt.outcome))
     queue!.delete(promiseId);
+  else if (
+    receipt.outcome === "checking" &&
+    "progressed" in receipt &&
+    receipt.progressed === true
+  )
+    // Keep round-robin order and the ordinary loop's delay. Only verified
+    // progress earns another bounded pass without the retry backoff.
+    queue!.set(promiseId, 0);
   if (receipt.outcome !== "no-candidate")
     console.log(
       JSON.stringify({

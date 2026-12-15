@@ -229,6 +229,166 @@ it("queues a named rolled-back conflict for independent bounded reconciliation a
   await Promise.all([normal, recovery]);
 });
 
+it("advances named checking passes on ordinary turns without losing concurrent conflicts or blocking intake", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-15T16:00:00Z"));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const started = Date.now();
+  const db = {} as DB;
+  const engine = {} as EngineClient;
+  const owner = new AbortController();
+  const first = "10000000-0000-4000-8000-000000000001";
+  const second = "10000000-0000-4000-8000-000000000002";
+  const empty = { seen: 0, mirrored: 0, existing: 0, stopped: 0, cursorAdvanced: false, errors: [] };
+  let release = () => {};
+  let checking = 0;
+  let held = false;
+  const retired = new Set<string>();
+  const intake = vi.mocked(receiveProgressiveCampaignAssignments);
+  intake.mockImplementation(async (_db, _engine, _fetcher, options) => ({
+    ...empty,
+    errors: options?.expiredPending ? [] : [first, ...(held ? [second] : [])]
+      .filter(id => !retired.has(id))
+      .map(conflictingPromiseId => ({
+        executionId: "replacement",
+        error: "previous promise",
+        deferred: "unreconciled_promise" as const,
+        conflictingPromiseId,
+      })),
+  }));
+  const turns: Array<{ id: string; at: number }> = [];
+  const reconcile = vi.mocked(reconcileTerminalProgressiveMirror);
+  reconcile.mockImplementation(async (_db, options) => {
+    expect(options?.bounded).toBe(true);
+    const id = options!.promiseId!;
+    turns.push({ id, at: Date.now() - started });
+    if (id === first && ++checking <= 12) {
+      if (checking === 1) {
+        held = true;
+        await new Promise<void>(resolve => { release = resolve; });
+      }
+      return { promiseId: id, executionId: "original", sequence: 1538, outcome: "checking", progressed: true };
+    }
+    expect([first, second]).toContain(id);
+    retired.add(id);
+    if (id === first)
+      return {
+        promiseId: id, executionId: "original", sequence: 1538,
+        outcome: "reconciled", reports: 1538, distinctResults: 0, provedResults: 0,
+        reportBinding: "a".repeat(64),
+      };
+    return { outcome: "no-candidate" };
+  });
+  const normal = runProgressiveAssignmentIntakeService(db, engine, owner.signal);
+  const recovery = runProgressiveAssignmentIntakeService(db, engine, owner.signal, { expiredPending: true });
+  try {
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(intake.mock.calls.filter(call => !call[3]?.expiredPending)).toHaveLength(5);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(90_000);
+    const firstTurns = turns.filter(turn => turn.id === first);
+    expect(firstTurns).toHaveLength(13);
+    expect(firstTurns[1]!.at).toBe(25_000);
+    expect(firstTurns.at(-1)!.at).toBeLessThan(120_000);
+    expect(turns.filter(turn => turn.id === second)).toEqual([{ id: second, at: 30_000 }]);
+    expect(retired).toEqual(new Set([first, second]));
+    expect(intake.mock.calls.filter(call => !call[3]?.expiredPending)).toHaveLength(23);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(reconcile).toHaveBeenCalledTimes(14);
+  } finally {
+    owner.abort();
+    release();
+    await Promise.all([normal, recovery]);
+  }
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(reconcile).toHaveBeenCalledTimes(14);
+});
+
+it("keeps at most 64 outstanding prior conflicts and admits overflow after cleanup", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const db = {} as DB;
+  const owner = new AbortController();
+  const ids = Array.from({ length: 65 }, (_, i) => `10000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, "0")}`);
+  const retired = new Set<string>();
+  let drain = false;
+  const empty = { seen: 0, mirrored: 0, existing: 0, stopped: 0, cursorAdvanced: false, errors: [] };
+  vi.mocked(receiveProgressiveCampaignAssignments).mockImplementation(async (_db, _engine, _fetcher, options) => ({
+    ...empty,
+    errors: options?.expiredPending ? [] : ids.filter(id => !retired.has(id)).map(conflictingPromiseId => ({
+      executionId: "replacement", error: "previous promise", deferred: "unreconciled_promise" as const, conflictingPromiseId,
+    })),
+  }));
+  const reconcile = vi.mocked(reconcileTerminalProgressiveMirror);
+  reconcile.mockImplementation(async (_db, options) => {
+    const promiseId = options!.promiseId!;
+    expect(options!.bounded).toBe(true);
+    if (!drain) return { promiseId, executionId: "original", sequence: 1538, outcome: "checking", progressed: true };
+    retired.add(promiseId);
+    return { outcome: "no-candidate" };
+  });
+  const normal = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal);
+  const recovery = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal, { expiredPending: true });
+  try {
+    await vi.advanceTimersByTimeAsync(325_000);
+    expect(reconcile.mock.calls.slice(0, 64).map(call => call[1]!.promiseId)).toEqual(ids.slice(0, 64));
+    expect(new Set(reconcile.mock.calls.map(call => call[1]!.promiseId)).size).toBe(64);
+    expect(reconcile.mock.calls.some(call => call[1]!.promiseId === ids[64])).toBe(false);
+    drain = true;
+    await vi.advanceTimersByTimeAsync(325_000);
+    expect(retired).toEqual(new Set(ids));
+    const calls = reconcile.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(reconcile).toHaveBeenCalledTimes(calls);
+  } finally {
+    owner.abort();
+    await Promise.all([normal, recovery]);
+  }
+});
+
+it.each([
+  { outcome: "checking", progressed: false },
+  { outcome: "busy" },
+  { outcome: "unsettled" },
+  { outcome: "unsettled-reports" },
+  { outcome: "no-terminal-proof", httpStatus: 503 },
+  { outcome: "recently-inspected" },
+  { outcome: "changed" },
+] as const)("keeps prior-promise backoff for $outcome without advancing proof", async outcome => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const db = {} as DB;
+  const owner = new AbortController();
+  const promiseId = "10000000-0000-4000-8000-000000000001";
+  const empty = { seen: 0, mirrored: 0, existing: 0, stopped: 0, cursorAdvanced: false, errors: [] };
+  const reconcile = vi.mocked(reconcileTerminalProgressiveMirror);
+  reconcile.mockResolvedValueOnce({ promiseId, executionId: "original", sequence: 130, ...outcome })
+    .mockResolvedValue({ outcome: "no-candidate" });
+  vi.mocked(receiveProgressiveCampaignAssignments).mockImplementation(async (_db, _engine, _fetcher, options) => ({
+    ...empty,
+    errors: options?.expiredPending || reconcile.mock.calls.length >= 2 ? [] : [{
+      executionId: "replacement", error: "previous promise", deferred: "unreconciled_promise" as const, conflictingPromiseId: promiseId,
+    }],
+  }));
+  const normal = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal);
+  const recovery = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal, { expiredPending: true });
+  try {
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(reconcile).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(reconcile).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reconcile).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  } finally {
+    owner.abort();
+    await Promise.all([normal, recovery]);
+  }
+});
+
 it.each([
   { remote_solver_enabled: false },
   { remote_solver_enabled: true, remote_solver_transfer_paused: true },

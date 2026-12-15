@@ -514,6 +514,8 @@ async function reconcileTerminalMirror(
     cache.set(named, scan);
     namedScans.set(db, cache);
   }
+  const reportsBefore = scan.after;
+  const resultsBefore = scan.verified.size;
   const proof = await evidenceProof(
     db,
     m,
@@ -523,7 +525,11 @@ async function reconcileTerminalMirror(
   );
   if (proof === "checking") {
     if (!named) scans.set(db, scan);
-    return { ...identity, outcome: "checking" } as const;
+    return {
+      ...identity,
+      outcome: "checking",
+      progressed: scan.after > reportsBefore || scan.verified.size > resultsBefore,
+    } as const;
   }
   if (!proof) {
     if (named) cache.delete(named);

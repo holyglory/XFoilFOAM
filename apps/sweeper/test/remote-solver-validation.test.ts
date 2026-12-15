@@ -18,8 +18,9 @@ import {
   URANS_CONTINUATION_REQUIRED_MARKER,
 } from "@aerodb/core";
 import type { SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
-import type { ProgressiveEvidenceCustodyReceipt, ProgressiveRemoteReport } from "@aerodb/db";
-import { and, eq, inArray, or, sql as dsql } from "drizzle-orm";
+import type { DB, ProgressiveEvidenceCustodyReceipt, ProgressiveRemoteExecutionEnvelope, ProgressiveRemoteReport } from "@aerodb/db";
+import { and, eq, inArray, or, sql as dsql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import {
   afterAll,
   afterEach,
@@ -80,6 +81,10 @@ const { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } =
 const { submitUransRetryForJob } = await import("../src/reconcile");
 const { submitRemotePromisePrecalcRecoveries } =
   await import("../src/urans-ladder");
+const { reconcileTerminalProgressiveMirror } =
+  await import("../src/progressive-terminal-mirror");
+const { withArchiveFixture } =
+  await import("./progressive-report-archive-fixture");
 
 const {
   airfoils,
@@ -100,6 +105,7 @@ const {
   precalcContinuationsForObligations,
   recordPrecalcObligationSubmission,
   recordRansPolarPromotion,
+  readProgressiveRemoteAssignment,
   referenceGeometryProfiles,
   sealProgressiveRemoteExecution,
   signProgressiveEvidenceCustodyReceipt,
@@ -2657,6 +2663,129 @@ describe("remote solver submit lifecycle", () => {
       (await readPromise(replacementId)).points.map((row) => row.status),
     ).toEqual(["active"]);
   });
+
+  it("distinguishes advancing bounded proof from a stalled stale local promise mirror check", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    try {
+      await withArchiveFixture({ db, sql }, "worker", async fixture => {
+        const { db: worker, executionId, promiseId, attemptId, reports } = fixture;
+        const [job] = await worker.execute(dsql`SELECT request_payload->'remoteProgressiveExecution' AS envelope
+          FROM sim_jobs WHERE id=${executionId}::uuid`);
+        const envelope = job.envelope as ProgressiveRemoteExecutionEnvelope;
+        const { solverId, contentSignature } = envelope;
+        const instanceId = randomUUID();
+        await worker.execute(dsql`UPDATE registered_remote_solvers SET instance_id=${instanceId} WHERE id=${solverId}::uuid`);
+        await worker.execute(dsql`UPDATE sync_api_settings SET instance_id=${instanceId}::uuid,
+          upstream_base_url=${UPSTREAM},remote_solver_enabled=true,remote_solver_transfer_paused=false,
+          remote_solver_registered_id=${solverId}::uuid,remote_solver_auth_token=${SECRET} WHERE id=1`);
+        await worker.execute(dsql`UPDATE sync_sweep_promises SET status='active',"expiresAt"=clock_timestamp()+interval '3 hours',
+          source_base_url=${UPSTREAM},request_payload=jsonb_build_object('executionContract','progressive-cfd-v1','remoteSolver',true,
+            'solverId',${solverId}::text,'upstreamBaseUrl',${UPSTREAM}::text,'progressiveExecutionId',${executionId}::text)
+          WHERE id=${promiseId}::uuid`);
+        await worker.execute(dsql`UPDATE sim_jobs SET "ingestedAt"=NULL,
+          request_payload=request_payload||jsonb_build_object('upstreamBaseUrl',${UPSTREAM}::text,'engineRequest',${JSON.stringify(envelope.request)}::jsonb)
+          WHERE id=${executionId}::uuid`);
+        await worker.execute(dsql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
+          VALUES(${executionId}::uuid,gen_random_uuid(),${contentSignature},
+            jsonb_build_object('kind','authorized','executionId',${executionId}::text,'contentSignature',${contentSignature}::text))`);
+        await worker.execute(dsql`INSERT INTO sync_sweep_promise_points(promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+          SELECT id,airfoil_id,simulation_preset_revision_id,0,'active' FROM sync_sweep_promises WHERE id=${promiseId}::uuid`);
+        const point = progressiveReportedPointSources(JSON.parse(reports[1]!.text).result)[0]!.contentSignature;
+        for (const sequence of [2, reports.length])
+          await worker.execute(dsql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+            VALUES(${executionId}::uuid,${sequence},${attemptId}::uuid,${point})`);
+        await worker.execute(dsql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+          VALUES(${executionId}::uuid,2,${attemptId}::uuid,${point},'{}')`);
+        await worker.execute(dsql`INSERT INTO progressive_worker_archive_receipts(sim_job_id,point_content_signature,brokered_upload_id,receipt)
+          VALUES(${executionId}::uuid,${point},gen_random_uuid(),'{}')`);
+
+        // Read a real hub terminal receipt in a savepoint, retaining the
+        // independent worker's active mirror when that savepoint rolls back.
+        let upstream!: NonNullable<Awaited<ReturnType<typeof readProgressiveRemoteAssignment>>>;
+        const rollback = new Error("rollback independent hub view");
+        try {
+          await worker.transaction(async tx => {
+            await tx.execute(dsql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
+            await tx.execute(dsql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+              VALUES(${executionId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+            const last = reports.at(-1)!;
+            await tx.execute(dsql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+              VALUES(${executionId}::uuid,${last.sequence},${last.contentSignature},${last.text}::jsonb)`);
+            upstream = (await readProgressiveRemoteAssignment(tx as unknown as DB, { solverId, executionId }))!;
+            throw rollback;
+          });
+        } catch (error) {
+          if (error !== rollback) throw error;
+        }
+        expect(upstream).toMatchObject({ executionStopped: true, receivedSequence: 130, promise: { id: promiseId, status: "cancelled" } });
+        const replacementId = randomUUID(), replacementExecution = randomUUID();
+        const replace = () => persistClaimedRemotePromise(worker, {
+          claim: { ...upstream.promise, id: replacementId } as Parameters<typeof persistClaimedRemotePromise>[1]["claim"],
+          solverId, sourceBaseUrl: UPSTREAM,
+          airfoilId: upstream.promise.airfoil.id,
+          simulationPresetRevisionId: upstream.promise.setupRevision.id,
+          progressive: { executionId: replacementExecution, status: "active" },
+        });
+        const preserved = () => worker.execute(dsql`SELECT to_jsonb(j) AS job,
+          (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id=j.id) AS attempts,
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id=j.id) AS results,
+          (SELECT encode(sha256(convert_to(string_agg(r.report::text,',' ORDER BY r.sequence),'UTF8')),'hex')
+            FROM progressive_worker_reports r WHERE r.sim_job_id=j.id) AS reports
+          FROM sim_jobs j WHERE j.id=${executionId}::uuid`);
+        const before = await preserved();
+        let now = Date.now(), expire = true, pages = 0;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+        const dialect = new PgDialect();
+        const counted = new Proxy(worker, {
+          get(target, property) {
+            if (property === "execute") return async (statement: SQL) => {
+              const query = dialect.sqlToQuery(statement).sql;
+              const rows = await target.execute(statement);
+              if (query.includes("WITH page AS MATERIALIZED")) pages++;
+              if (expire && /SELECT 1\s+FROM sync_sweep_promises p/.test(query)) {
+                expire = false;
+                now += 15_000;
+              }
+              return rows;
+            };
+            const value = Reflect.get(target, property);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const run = () => reconcileTerminalProgressiveMirror(counted, {
+          promiseId, bounded: true,
+          fetcher: async (input, init) => {
+            expect(String(input)).toBe(`${UPSTREAM}/progressive-executions/${executionId}`);
+            expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(SECRET);
+            return Response.json({ assignment: upstream });
+          },
+        });
+        try {
+          expect(await run()).toMatchObject({ outcome: "checking", progressed: false });
+          expect(expire).toBe(false);
+          expect(pages).toBe(0);
+          now += 5000;
+          expect(await run()).toMatchObject({ outcome: "checking", progressed: true });
+          expect(pages).toBe(2);
+          await expect(replace()).rejects.toMatchObject({ reason: "unreconciled_promise", conflictingPromiseId: promiseId });
+          expect(await preserved()).toEqual(before);
+          now += 5000;
+          expect(await run()).toMatchObject({ outcome: "reconciled", reports: 130, distinctResults: 2, provedResults: 2 });
+          expect(pages).toBe(3);
+          expect(await preserved()).toEqual(before);
+          await replace();
+          expect((await worker.execute(dsql`SELECT status FROM sync_sweep_promise_points WHERE promise_id=${promiseId}::uuid`))[0]?.status).toBe("cancelled");
+          expect((await worker.execute(dsql`SELECT status FROM sync_sweep_promise_points WHERE promise_id=${replacementId}::uuid`))[0]?.status).toBe("active");
+          expect(await run()).toEqual({ outcome: "no-candidate" });
+          expect(pages).toBe(3);
+        } finally {
+          clock.mockRestore();
+        }
+      }, { normalized: false, reportCount: 130, historyRepeats: 1 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 120_000);
 
   it("releases a connection failure, honors backoff, and retries the same promise", async () => {
     const aoa = 901.001;
