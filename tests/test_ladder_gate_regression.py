@@ -22,6 +22,7 @@ force history with a drifting mean), not like the detector's implementation.
 No OpenFOAM needed.
 """
 import math
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -276,6 +277,110 @@ def test_explicit_urans_initializer_is_independent_of_primary_and_worker_limits(
     assert profile.n_iterations == 3000
     primary = profile.model_copy(update={"force_transient": False})
     assert _steady_rans_params(primary, worker_cap).n_iterations == 3000
+
+
+@pytest.mark.parametrize("forced,iterations,initializer,worker_cap,expected", [
+    (True, 3000, None, 600, 600),
+    (True, 3000, 1200, 600, 1200),
+    (True, 3000, 1200, None, 1200),
+    (True, 400, None, 600, 400),
+    (True, 3000, None, None, 3000),
+    (False, 3000, 1200, 600, 3000),
+])
+def test_marched_initializer_caps_cold_and_warm_without_changing_transient(
+    tmp_path, monkeypatch, forced, iterations, initializer, worker_cap, expected,
+):
+    """Exercise the marcher and both real steady launch paths, including warm endTime."""
+    from airfoilfoam.case.builder import CaseBuilder
+    from airfoilfoam.openfoam.runner import RunResult
+
+    profile = SolverParams(
+        n_iterations=iterations, force_transient=forced, transient_fallback=True,
+        urans_initialization_iterations=initializer, urans_fidelity="full",
+        transient_max_courant=4.0, transient_cycles=10, write_images=[],
+    )
+    original = profile.model_dump(mode="json")
+    finalized, published, warm_fields = [], [], []
+    shared = tmp_path / "mesh" / "constant" / "polyMesh"
+    shared.mkdir(parents=True)
+    (shared / "points").write_text("immutable shared mesh fixture")
+
+    class InitializerBuilder(CaseBuilder):
+        def __init__(self, _airfoil, _patches, _mesh, _spec, _fluid, _roughness, solver, **kwargs):
+            self.solver = solver
+            self.dialect = kwargs["dialect"]
+
+        def _force_coeffs_dict(self):
+            return {}
+
+        def write(self, directory):
+            self._case_dir = Path(directory)
+            (self._case_dir / "0").mkdir(parents=True, exist_ok=True)
+            self._write_control_dict()
+
+    class MarchRunner:
+        external_paths_visible = True
+
+        def __init__(self):
+            self.solves = []
+            self.commands = []
+
+        def application(self, directory, command, *args, **kwargs):
+            self.commands.append(command)
+            if command.startswith("foamDictionary -entry endTime -set "):
+                path = Path(directory) / "system/controlDict"
+                path.write_text(re.sub(r"\bendTime\s+[^;]+;", f"endTime {command.split()[4]};", path.read_text()))
+            return RunResult(command, 0, "fixture application completed")
+
+        def solver(self, directory, app, n_proc, timeout, **kwargs):
+            directory = Path(directory)
+            end = int(re.search(r"\bendTime\s+(\d+)\s*;", (directory / "system/controlDict").read_text()).group(1))
+            start = int(pipeline._latest_time(directory))
+            self.solves.append((app, start, end, n_proc, timeout))
+            latest = directory / str(end)
+            latest.mkdir(exist_ok=True)
+            for name in ("U", "p", "k", "omega", "nut"):
+                (latest / name).write_text(f"fixture {name} at iteration {end}")
+            return RunResult(app, 0, f"SIMPLE solution converged in {end - start} iterations\n")
+
+    def finalize(directory, outcome, _airfoil, _mesh, _spec, _fluid, _roughness, params, *_args, **kwargs):
+        finalized.append(params.model_dump(mode="json"))
+        if forced:
+            assert params is profile
+        # Preserve the deployed inner initializer: do not introduce a seed handoff.
+        assert kwargs.get("steady_field_dir") is None
+        outcome.converged = True
+        outcome.cl, outcome.cd, outcome.cm = 0.2, 0.02, -0.01
+        outcome.unsteady = forced
+        outcome.fidelity = "urans_full" if forced else "rans"
+
+    runner = MarchRunner()
+    monkeypatch.setattr(pipeline, "CaseBuilder", InitializerBuilder)
+    monkeypatch.setattr(pipeline, "_potential_initialization", lambda directory, runner, *_args: runner.application(directory, "potentialFoam"))
+    monkeypatch.setattr(pipeline, "_rewrite_carried_inlet_velocity", lambda directory, spec, latest, *_args, **_kwargs: warm_fields.append((spec.aoa_deg, latest)))
+    monkeypatch.setattr(pipeline, "_finalize_outcome", finalize)
+    monkeypatch.setattr(pipeline, "complete_rans_hold", lambda _directory, result, *_args: result)
+    monkeypatch.setattr(pipeline, "_steady_seed_accepted", lambda outcome: outcome.converged)
+    result = solve_polar_marched(
+        tmp_path / "polar", tmp_path / "mesh", SimpleNamespace(name="march-initializer", contour=[]),
+        0.1, 25.0, FluidProperties(density=1.225, kinematic_viscosity=1.46e-5),
+        RoughnessParams(), MeshParams(), profile, SimpleNamespace(patches=lambda _mesh: {}), runner,
+        [6.0, 7.0], n_proc=2, render_images=False, solver_timeout=1234,
+        rans_solver_timeout=77, rans_max_iterations=worker_cap,
+        outcome_progress=lambda item, accepted: published.append((item.outcome.spec.aoa_deg, accepted, item.outcome.iterations)),
+    )
+    timeout = 1234 if forced else 77
+    assert runner.solves == [("simpleFoam", 0, expected, 2, timeout), ("simpleFoam", expected, 2 * expected, 2, timeout)]
+    assert warm_fields == [(7.0, str(expected))]
+    assert runner.commands.count("potentialFoam") == 1
+    assert (tmp_path / "polar/constant/polyMesh").resolve() == shared
+    assert (shared / "points").read_text() == "immutable shared mesh fixture"
+    expected_final = original if forced else {**original, "force_transient": False, "transient_fallback": False}
+    assert finalized == [expected_final, expected_final]
+    assert profile.model_dump(mode="json") == original
+    assert len(result.points) == len(result.attempts) == 2
+    assert all(item.outcome.error is None for item in result.attempts)
+    assert published == [(6.0, False, expected), (6.0, True, expected), (7.0, False, expected), (7.0, True, expected)]
 
 
 @pytest.mark.parametrize("iterations,expected", [(None, 600), (1200, 1200)])

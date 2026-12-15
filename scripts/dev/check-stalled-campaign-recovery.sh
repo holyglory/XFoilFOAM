@@ -120,7 +120,7 @@ PY
     fi
     set -- tests/test_continuation.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_march_guard.py tests/test_solver_budget.py tests/test_rans_hold_continuation.py tests/test_no_shedding_urans.py \
       tests/test_archive_reduction.py tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly \
-      tests/test_divergence_watchdog.py tests/test_media_grind_guardrails.py
+      tests/test_divergence_watchdog.py tests/test_media_grind_guardrails.py tests/test_ladder_gate_regression.py
     ;;
   engine-evidence)
     set -- tests/test_retention.py tests/test_evidence_archive_verify_api.py tests/test_retained_polar_measurement.py

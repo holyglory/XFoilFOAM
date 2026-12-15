@@ -10811,6 +10811,14 @@ def solve_polar_marched(
         # worker-side rans_max_iterations cap is scoped to URANS-init steady
         # stages only (see _steady_rans_params — 2026-07-07 gate incident:
         # profile n_iterations=3000 ran with controlDict endTime 600).
+    # Scope the worker/explicit initializer limit to the outer incompressible
+    # URANS warm-up, including later warm angles. Transient finalization keeps
+    # rans_solver unchanged, along with its deployed inner initialization.
+    steady_solver_params = (
+        _steady_rans_params(rans_solver, rans_max_iterations)
+        if solver_params.force_transient and not is_compressible(runner) and not is_density_based(runner)
+        else rans_solver
+    )
     steady_timeout = solver_timeout if solver_params.force_transient else min(solver_timeout, rans_solver_timeout or solver_timeout)
     primary_steady_rans = not solver_params.force_transient
     execution_plan = (
@@ -10905,12 +10913,12 @@ def solve_polar_marched(
                             _clear_steady_march_working_state(polar_dir)
                         res = _solve_cold_marched(
                             polar_dir, mesh_dir, airfoil, patches, resolved, spec, fluid, roughness,
-                            rans_solver, runner, steady_timeout, outcome, n_proc=n_proc,
+                            steady_solver_params, runner, steady_timeout, outcome, n_proc=n_proc,
                             cancel_check=cancel_check, cache=cache,
                         )
                     else:
                         res = _solve_warm(
-                            polar_dir, spec, rans_solver, runner, steady_timeout, n_proc=n_proc,
+                            polar_dir, spec, steady_solver_params, runner, steady_timeout, n_proc=n_proc,
                             cancel_check=cancel_check,
                         )
                     if not solver_params.force_transient and not is_density_based(runner):
