@@ -10,6 +10,9 @@ import pytest  # noqa: E402
 
 from airfoilfoam.models import ImageField  # noqa: E402
 from airfoilfoam.postprocess.images import (  # noqa: E402
+    NonFiniteContourDataError,
+    _Field2D,
+    _require_finite_contour_values,
     _robust_frame_track_scale,
     compute_field_extents,
     compute_vorticity,
@@ -131,3 +134,114 @@ def test_render_contours_uses_supplied_field_scale(tmp_path, monkeypatch):
     )
 
     assert any(call.get("vmin") == 0.0 and call.get("vmax") == 42.0 for call in calls)
+
+
+@pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf])
+def test_rejected_rans_contours_skip_only_actual_nonfinite_field(tmp_path, bad_value):
+    _write_minimal_vtu(tmp_path)
+    vtu = tmp_path / "VTK/0/internal.vtu"
+    mesh = meshio.read(vtu)
+    mesh.point_data["p"][0] = bad_value
+    meshio.write(vtu, mesh)
+    original = vtu.read_bytes()
+    errors = {}
+
+    images = render_contours(
+        tmp_path, tmp_path / "images",
+        np.asarray([[0, 0.02], [1, 0], [0, -0.02], [0, 0.02]]), 1.0,
+        list(ImageField), freestream_speed=10.0,
+        nonfinite_errors=errors,
+    )
+
+    assert set(images) == {field.value for field in ImageField} - {"pressure", "pressure_coefficient"}
+    assert set(errors) == {"pressure", "pressure_coefficient"}
+    assert all(isinstance(error, NonFiniteContourDataError) for error in errors.values())
+    assert all((tmp_path / "images" / filename).stat().st_size > 0 for filename in images.values())
+    assert not (tmp_path / "images/pressure.png").exists()
+    assert not (tmp_path / "images/pressure_coefficient.png").exists()
+    assert vtu.read_bytes() == original
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_rejected_rans_vorticity_never_fills_invalid_data_with_zero(tmp_path, overflow):
+    _write_minimal_vtu(tmp_path)
+    vtu = tmp_path / "VTK/0/internal.vtu"
+    mesh = meshio.read(vtu)
+    mesh.point_data["U"][:, 0] = 1.7e308 if overflow else np.nan
+    meshio.write(vtu, mesh)
+    original = vtu.read_bytes()
+    errors = {}
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        images = render_contours(
+            tmp_path, tmp_path / "images",
+            np.asarray([[0, 0.02], [1, 0], [0, -0.02], [0, 0.02]]), 1.0,
+            [ImageField.vorticity, ImageField.velocity_magnitude, ImageField.pressure, ImageField.velocity_y],
+            nonfinite_errors=errors,
+        )
+
+    assert set(images) == {"pressure", "velocity_y"}
+    assert set(errors) == {"vorticity", "velocity_magnitude"}
+    assert all(isinstance(error, NonFiniteContourDataError) for error in errors.values())
+    assert vtu.read_bytes() == original
+
+
+def test_contour_preflight_checks_only_unmasked_triangle_members():
+    # Explicit topology isolates the mask/orphan precision boundary from the
+    # Delaunay mesher. An off-screen unmasked triangle is still consumed by
+    # tricontourf before axes clipping, and must therefore also be finite.
+    x = np.asarray([0, 1, 0, 10, 11, 10, 20], dtype=float)
+    y = np.asarray([0, 0, 1, 0, 0, 1, 0], dtype=float)
+    triang = mtri.Triangulation(x, y, triangles=[[0, 1, 2], [3, 4, 5]], mask=[False, True])
+    field = _Field2D(x=x, y=y, triang=triang)
+    values = np.asarray([1, 2, 3, np.nan, np.inf, -np.inf, np.nan])
+    original_mask = triang.mask.copy()
+    original_values = values.copy()
+    _require_finite_contour_values(field, values, ImageField.pressure)
+    np.testing.assert_array_equal(values, original_values)
+    np.testing.assert_array_equal(triang.mask, original_mask)
+
+    triang.set_mask([False, False])
+    with pytest.raises(NonFiniteContourDataError):
+        _require_finite_contour_values(field, values, ImageField.pressure)
+    triang.set_mask(original_mask)
+    values[1] = np.nan
+    with pytest.raises(NonFiniteContourDataError):
+        _require_finite_contour_values(field, values, ImageField.pressure)
+
+
+def test_ad_hoc_contours_keep_nonfinite_render_failure(tmp_path):
+    _write_minimal_vtu(tmp_path)
+    vtu = tmp_path / "VTK/0/internal.vtu"
+    mesh = meshio.read(vtu)
+    mesh.point_data["p"][0] = np.nan
+    meshio.write(vtu, mesh)
+    try:
+        with pytest.raises(ValueError):
+            render_contours(
+                tmp_path, tmp_path / "images",
+                np.asarray([[0, 0.02], [1, 0], [0, -0.02], [0, 0.02]]), 1.0,
+                [ImageField.pressure],
+            )
+    finally:
+        plt.close("all")
+
+
+def test_contour_preflight_does_not_swallow_renderer_exception_text(tmp_path, monkeypatch):
+    _write_minimal_vtu(tmp_path)
+    errors = {}
+
+    def broken_renderer(*_args, **_kwargs):
+        raise ValueError("z array must not contain non-finite values within the triangulation")
+
+    monkeypatch.setattr(plt.Axes, "tricontourf", broken_renderer)
+    try:
+        with pytest.raises(ValueError, match="z array"):
+            render_contours(
+                tmp_path, tmp_path / "images",
+                np.asarray([[0, 0.02], [1, 0], [0, -0.02], [0, 0.02]]), 1.0,
+                [ImageField.pressure], nonfinite_errors=errors,
+            )
+        assert errors == {}
+    finally:
+        plt.close("all")

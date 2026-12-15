@@ -28,7 +28,7 @@ from airfoilfoam.postprocess.unsteady import (
     with_clean_cycle_recovery_progress,
 )
 from airfoilfoam.postprocess.images import find_all_vtus, select_vtus
-from airfoilfoam.models import CaseSpec, FailureDisposition
+from airfoilfoam.models import CaseSpec, FailureDisposition, ImageField
 from airfoilfoam.openfoam.execution import CompressibleExecution
 from airfoilfoam.openfoam.runner import (
     DeterministicMeshError,
@@ -2460,3 +2460,554 @@ def test_missing_coefficient_evidence_is_infrastructure_and_never_promotes(
         for item in result.attempts
     )
     assert all("no coefficient.dat" in item.outcome.error for item in result.attempts)
+
+
+def _rans_contour_finalization_case(tmp_path, monkeypatch):
+    """Real case writing/classification/rendering/archival; only CFD execution
+    and foamToVTK are recorded test doubles. No shared fixtures are mutated."""
+    import meshio
+    import matplotlib.tri as mtri
+    from airfoilfoam.airfoil import Airfoil, parse_airfoil
+    from airfoilfoam.config import Settings
+    from airfoilfoam.models import ImageField, RansFailurePolicy
+
+    source = Path(__file__).parents[1] / "packages/db/seed/selig-database/ag26.dat"
+    airfoil = Airfoil.from_contour("ag26", parse_airfoil(source.read_text()))
+    mesh_dir = tmp_path / "mesh"
+    mesh = mesh_dir / "constant/polyMesh"
+    mesh.mkdir(parents=True)
+    for name in ("points", "faces", "owner", "neighbour", "boundary"):
+        (mesh / name).write_text(f"isolated contour-finalization mesh fixture: {name}\n")
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, evidence_bucket=None,
+        evidence_remote_only=False, evidence_zstd_level=1,
+    )
+    monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
+    controls = SimpleNamespace(
+        convergence="none", bad_fields={"p"}, failure=None,
+        coefficients=(0.4, 0.02, -0.01), raw={}, solve_calls=0,
+        first_order_fallback=False, solve_schemes=[], failed_pass_raw={},
+    )
+    params = pipeline.SolverParams(
+        flow_solver_family="simpleFoam", warm_start=True,
+        n_iterations=3000, convergence_tolerance=1e-5,
+        momentum_scheme="linearUpwind", force_transient=False, transient_fallback=False,
+        transient_cycles=10, transient_max_courant=4,
+        rans_failure_policy=RansFailurePolicy.continue_rans,
+        write_images=[ImageField.pressure, ImageField.velocity_magnitude, ImageField.turbulent_kinetic_energy],
+    )
+    fluid = pipeline.FluidProperties(density=1.225, kinematic_viscosity=1.5e-5)
+    roughness = pipeline.RoughnessParams()
+    mesh_params = pipeline.MeshParams()
+    spec = CaseSpec(chord=1.0, speed=10.0, aoa_deg=0.0)
+    mesher = pipeline.BlockMeshCGrid()
+    case_dir = tmp_path / "case"
+
+    def recorded_solve(directory, _runner, solver_params, *_args, **_kwargs):
+        controls.solve_calls += 1
+        controls.solve_schemes.append(solver_params.momentum_scheme)
+        assert solver_params.n_iterations == 3000
+        failed_pass = controls.first_order_fallback and solver_params.momentum_scheme == "linearUpwind"
+        last_iteration = 1328 if failed_pass else 3000
+        coeff = directory / "postProcessing/forceCoeffs1/0/coefficient.dat"
+        coeff.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["# Time Cd Cl CmPitch"]
+        cl0, cd0, cm0 = (13.0, 7.0, -0.5) if failed_pass else controls.coefficients
+        for i in range(1, last_iteration + 1):
+            factor = (
+                1.0 if controls.convergence in {"residual", "force"}
+                else 1.0 + 0.05 * math.sin(2 * math.pi * i / 40)
+                if controls.convergence == "oscillation"
+                else i / 3000
+            )
+            lines.append(f"{i} {cd0 * factor:.16g} {cl0 * factor:.16g} {cm0 * factor:.16g}")
+        coeff.write_text("\n".join(lines) + "\n")
+        fields = directory / str(last_iteration)
+        fields.mkdir(exist_ok=True)
+        for name in ("U", "p", "k", "nut"):
+            (fields / name).write_text(
+                f"isolated raw {name} field fixture; "
+                + ("nonfinite\n" if name in controls.bad_fields else "finite\n")
+            )
+        yplus = directory / "postProcessing/yPlus/0/yPlus.dat"
+        yplus.parent.mkdir(parents=True, exist_ok=True)
+        yplus.write_text(f"# Time patch min max average\n{last_iteration} airfoil 0.1 2.4 1.2\n")
+        raw = {
+            str(path.relative_to(directory)): path.read_bytes()
+            for path in [coeff, yplus, *fields.iterdir()]
+        }
+        log = f"Time = {last_iteration}\nSolving for Ux, Initial residual = 0.1\n"
+        if failed_pass:
+            controls.failed_pass_raw = raw
+            return RunResult("simpleFoam", 1, log + "Floating point exception\n")
+        controls.raw = raw
+        if controls.convergence == "residual":
+            log += "SIMPLE solution converged in 3000 iterations\n"
+        return RunResult("simpleFoam", 0, log)
+
+    class RecordedRunner:
+        external_paths_visible = True
+
+        def application(self, directory, command, **_kwargs):
+            if command.startswith("foamToVTK"):
+                if controls.failure == "vtk":
+                    return RunResult(command, 1, "recorded VTK conversion failure")
+                if controls.failure == "cancel":
+                    raise JobCancelled("cancelled during VTK conversion")
+                xs, ys = np.meshgrid(np.linspace(-2, 3, 8), np.linspace(-2, 2, 7))
+                x, y = xs.ravel(), ys.ravel()
+                data = {
+                    "U": np.column_stack([10 + x, y, np.zeros_like(x)]),
+                    "p": x + y, "k": 1 + x * x, "nut": 0.01 + y * y,
+                }
+                for name in controls.bad_fields:
+                    data[name][0] = np.nan
+                vtk = directory / "VTK/case_3000/internal.vtu"
+                vtk.parent.mkdir(parents=True, exist_ok=True)
+                triang = mtri.Triangulation(x, y)
+                meshio.write(vtk, meshio.Mesh(
+                    np.column_stack([x, y, np.zeros_like(x)]),
+                    [("triangle", triang.triangles)], point_data=data,
+                ))
+                controls.raw[str(vtk.relative_to(directory))] = vtk.read_bytes()
+            return RunResult(command, 0, "")
+
+    runner = RecordedRunner()
+    monkeypatch.setattr(pipeline, "solve_cold_steady", recorded_solve)
+    monkeypatch.setattr(pipeline, "_publish_steady_seed", lambda *_a, **_k: pytest.fail(
+        "rejected attempt must never publish an accepted warm-start seed"
+    ))
+
+    def run(marched=False, *, aoas=None, profile=None, cancel_check=None):
+        profile = profile or params
+        if marched:
+            return solve_polar_marched(
+                case_dir, mesh_dir, airfoil, 1.0, 10.0, fluid, roughness,
+                pipeline.resolve_mesh_params(mesh_params, spec, fluid), profile, mesher, runner,
+                aoas or [0.0], render_images=True, solver_timeout=7200,
+                media_budget_s=600, cancel_check=cancel_check,
+            )
+        return pipeline.run_case(
+            case_dir, airfoil, spec, fluid, roughness, mesh_params, profile, mesher, runner,
+            mesh_dir=mesh_dir, render_images=True, solver_timeout=7200,
+            media_budget_s=600, cancel_check=cancel_check,
+        )
+
+    return SimpleNamespace(
+        run=run, controls=controls, case_dir=case_dir, params=params,
+        airfoil=airfoil, spec=spec, fluid=fluid, roughness=roughness,
+        mesh_params=mesh_params, runner=runner, recorded_solve=recorded_solve,
+    )
+
+
+@pytest.mark.parametrize("marched", [False, True])
+@pytest.mark.parametrize("first_order_fallback", [False, True])
+@pytest.mark.parametrize("coefficients", [(0.4, 0.02, -0.01), (-262.0, -8.88, -1.2)])
+def test_nonfinite_contours_retain_independently_rejected_rans_attempt(
+    tmp_path, monkeypatch, marched, first_order_fallback, coefficients,
+):
+    import hashlib
+    import json
+    from airfoilfoam.evidence_store import extract_verified_evidence_archive
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.controls.coefficients = coefficients
+    case.controls.first_order_fallback = first_order_fallback
+    if first_order_fallback:
+        from airfoilfoam.models import RansFailurePolicy
+
+        # Exact production recipe: a failed linearUpwind pass, then a completed
+        # simpleFoam/upwind pass, with all eight fields and external promotion.
+        case.params.rans_failure_policy = RansFailurePolicy.abort_for_precalc
+        case.params.write_images = list(ImageField)
+    assert case.params.turbulence.model.value == "kOmegaSST"
+    assert case.params.warm_start and case.params.flow_solver_family == "simpleFoam"
+    assert not case.params.force_transient and not case.params.transient_fallback
+    assert case.params.convergence_tolerance == 1e-5
+    assert case.params.transient_cycles == 10 and case.params.transient_max_courant == 4
+    finalizations = []
+    original_finalize = pipeline._finalize_outcome
+
+    def finalize(directory, outcome, *args, **kwargs):
+        # The persisted contour/infrastructure error is assigned by the outer
+        # catcher AFTER finalization; it is not an existing solver error here.
+        assert outcome.error is None
+        assert outcome.failure_disposition == FailureDisposition.none
+        assert outcome.first_order_fallback == first_order_fallback
+        assert not outcome.converged and not outcome.unsteady
+        finalizations.append(outcome)
+        return original_finalize(directory, outcome, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_finalize_outcome", finalize)
+    requested_aoas = [0.0, 5.0, 10.0] if first_order_fallback else [0.0]
+    result = case.run(marched, aoas=requested_aoas)
+    assert case.controls.solve_schemes == (
+        ["linearUpwind", "upwind"] if first_order_fallback else ["linearUpwind"]
+    )
+    if marched:
+        assert result.points == []
+        assert not result.promoted_to_urans
+        if first_order_fallback:
+            assert result.precalc_promotion.trigger_aoa_deg == 0.0
+            assert result.precalc_promotion.attempted_aoas == [0.0]
+            assert result.precalc_promotion.intentionally_omitted_aoas == [5.0, 10.0]
+        else:
+            assert result.precalc_promotion is None
+        assert len(result.attempts) == 1
+        outcome = result.attempts[0].outcome
+        evidence = case.case_dir / "a0/evidence"
+        prefix = "a0/"
+    else:
+        outcome = result
+        evidence = case.case_dir / "evidence"
+        prefix = ""
+    assert finalizations == [outcome]
+    assert outcome.first_order_fallback == first_order_fallback
+    coeff_path = case.case_dir / "postProcessing/forceCoeffs1/0/coefficient.dat"
+    expected = pipeline.parse_force_coefficients(coeff_path)
+    analysis = pipeline.analyze_steady_oscillation(coeff_path)
+    assert not pipeline.force_is_steady(coeff_path)
+    assert analysis is not None and not analysis.mean_stable
+    assert not outcome.converged and not outcome.unsteady
+    assert outcome.method_key == "openfoam.rans" and outcome.fidelity == "rans"
+    assert outcome.failure_disposition == FailureDisposition.hard_solver
+    assert outcome.error.startswith("HardSolverError: steady RANS did not converge")
+    assert "non-finite field data" in outcome.error
+    assert "ValueError:" not in outcome.error
+    assert not pipeline.steady_outcome_shippable(outcome)
+    assert pipeline.rans_outcome_rejected_for_polar(outcome)
+    assert not pipeline._steady_seed_accepted(outcome)
+    assert outcome.iterations == 3000
+    assert (outcome.cl, outcome.cd, outcome.cm) == (expected.cl, expected.cd, expected.cm)
+    assert outcome.cl_cd == expected.cl_cd
+    assert outcome.steady_history.model_dump() == pipeline.SteadyHistory(
+        iterations=analysis.iterations, cl=analysis.cl, cd=analysis.cd, cm=analysis.cm,
+        window=pipeline.SteadyHistoryWindow(start_iter=analysis.window_start_iter, end_iter=analysis.window_end_iter),
+        mean_stable=analysis.mean_stable, note=analysis.note,
+    ).model_dump()
+    unavailable = {"pressure", "pressure_coefficient"} if first_order_fallback else {"pressure"}
+    assert outcome.images == {
+        field.value: f"{prefix}images/{field.value}.png"
+        for field in case.params.write_images if field.value not in unavailable
+    }
+    assert any("steady RANS did not converge" in note for note in outcome.quality_warnings)
+    assert any("instantaneous contour unavailable: pressure:" in note for note in outcome.quality_warnings)
+    assert all((case.case_dir / image).stat().st_size > 0 for image in outcome.images.values())
+    manifest_bytes = (evidence / "evidence_manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
+    assert manifest["media"]["requestedFields"] == [field.value for field in case.params.write_images]
+    assert manifest["media"]["unavailable"] == {"instantaneous": sorted(unavailable)}
+    restored = tmp_path / "restored"
+    count = extract_verified_evidence_archive(
+        evidence / "engine_evidence.tar.zst", restored,
+        compression="zstd", expected_manifest=manifest_bytes,
+    )
+    assert count == len(manifest["files"])
+    for entry in manifest["files"]:
+        payload = (restored / entry["path"]).read_bytes()
+        assert len(payload) == entry["byteSize"]
+        assert hashlib.sha256(payload).hexdigest() == entry["sha256"]
+    for relative, original in case.controls.raw.items():
+        assert (case.case_dir / relative).read_bytes() == original
+        archived = (
+            relative if relative.startswith("VTK/")
+            else f"time_directories/{relative}" if relative.startswith("3000/")
+            else f"openfoam/{relative}"
+        )
+        assert (restored / archived).read_bytes() == original
+    if first_order_fallback:
+        failed_manifest_path, = restored.rglob("failed-pass.manifest.json")
+        failed_manifest_bytes = failed_manifest_path.read_bytes()
+        failed_manifest = json.loads(failed_manifest_bytes)
+        assert failed_manifest["failedPass"]["accepted"] is False
+        assert failed_manifest["failedPass"]["returnCode"] == 1
+        failed_restored = tmp_path / "restored_failed_pass"
+        failed_count = extract_verified_evidence_archive(
+            failed_manifest_path.with_name("failed-pass.archive.tar.zst"), failed_restored,
+            compression="zstd", expected_manifest=failed_manifest_bytes,
+        )
+        assert failed_count == len(failed_manifest["files"])
+        assert case.controls.failed_pass_raw
+        for relative, original in case.controls.failed_pass_raw.items():
+            assert (failed_restored / "openfoam" / relative).read_bytes() == original
+    assert {"time_directory", "force_coefficients", "vtk_window", "mesh", "dictionary", "engine_bundle", "manifest"} <= {
+        a.kind for a in outcome.evidence_artifacts
+    }
+
+
+@pytest.mark.parametrize("marched", [False, True])
+@pytest.mark.parametrize("first_order_fallback", [False, True])
+def test_rejected_rans_with_finite_contours_keeps_existing_shippable_diagnostic(
+    tmp_path, monkeypatch, marched, first_order_fallback,
+):
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.controls.first_order_fallback = first_order_fallback
+    case.controls.bad_fields = set()
+    result = case.run(marched)
+    outcome = result.attempts[0].outcome if marched else result
+    assert outcome.error is None
+    assert outcome.first_order_fallback == first_order_fallback
+    assert outcome.failure_disposition == FailureDisposition.hard_solver
+    assert not outcome.converged
+    assert pipeline.steady_outcome_shippable(outcome)
+    assert set(outcome.images) == {"pressure", "velocity_magnitude", "turbulent_kinetic_energy"}
+    if marched:
+        assert result.points == result.attempts
+
+
+@pytest.mark.parametrize("convergence", ["residual", "force", "oscillation"])
+@pytest.mark.parametrize("marched", [False, True])
+@pytest.mark.parametrize("first_order_fallback", [False, True])
+def test_eligible_rans_nonfinite_contours_remain_infrastructure_failure(
+    tmp_path, monkeypatch, convergence, marched, first_order_fallback,
+):
+    import matplotlib.pyplot as plt
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.controls.first_order_fallback = first_order_fallback
+    case.controls.convergence = convergence
+    try:
+        result = case.run(marched)
+        outcome = result.attempts[0].outcome if marched else result
+        assert outcome.converged
+        assert outcome.first_order_fallback == first_order_fallback
+        assert outcome.failure_disposition == FailureDisposition.infrastructure
+        assert outcome.error.startswith("ValueError:")
+        assert outcome.evidence_artifacts == []
+        assert not any("instantaneous contour unavailable" in note for note in outcome.quality_warnings)
+        if marched:
+            assert result.points == [] and not result.promoted_to_urans
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize("marched", [False, True])
+@pytest.mark.parametrize("first_order_fallback", [False, True])
+def test_eligible_rans_finite_contours_keep_acceptance_after_final_retry(
+    tmp_path, monkeypatch, marched, first_order_fallback,
+):
+    # Keep the real seed-publication guard; without a cache it returns without
+    # writing anything. This success case must retain its genuine raw hold proof.
+    publish_seed = pipeline._publish_steady_seed
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(pipeline, "_publish_steady_seed", publish_seed)
+    case.controls.first_order_fallback = first_order_fallback
+    case.controls.convergence = "residual"
+    case.controls.bad_fields = set()
+    result = case.run(marched)
+    outcome = result.attempts[0].outcome if marched else result
+    assert outcome.converged and not outcome.unsteady
+    assert outcome.first_order_fallback == first_order_fallback
+    assert outcome.method_key == "openfoam.rans" and outcome.fidelity == "rans"
+    assert outcome.error is None and outcome.failure_disposition == FailureDisposition.none
+    assert not pipeline.rans_outcome_rejected_for_polar(outcome)
+    assert pipeline.steady_outcome_shippable(outcome)
+    assert outcome.rans_hold_certificate is not None and outcome.rans_hold_certificate.certified
+    assert pipeline._steady_seed_accepted(outcome)
+    assert (outcome.cl, outcome.cd, outcome.cm) == pytest.approx((0.4, 0.02, -0.01))
+    assert set(outcome.images) == {"pressure", "velocity_magnitude", "turbulent_kinetic_energy"}
+    assert outcome.evidence_artifacts
+    assert not any("instantaneous contour unavailable" in note for note in outcome.quality_warnings)
+    if marched:
+        assert result.points == result.attempts
+        assert not result.promoted_to_urans and result.precalc_promotion is None
+
+
+@pytest.mark.parametrize("marched", [False, True])
+@pytest.mark.parametrize("first_order_fallback", [False, True])
+@pytest.mark.parametrize("failure", ["vtk", "raw", "archive", "renderer"])
+def test_rejected_rans_contour_recovery_does_not_hide_infrastructure_failure(
+    tmp_path, monkeypatch, marched, first_order_fallback, failure,
+):
+    import matplotlib.pyplot as plt
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.controls.first_order_fallback = first_order_fallback
+    case.controls.failure = failure
+    case.params.write_images = [ImageField.pressure]
+    message = "recorded VTK conversion failure" if failure == "vtk" else "z array must not contain non-finite values within the triangulation"
+
+    def fail(*_args, **_kwargs):
+        if failure == "renderer":
+            raise ValueError(message)
+        raise OSError(message)
+
+    if failure == "raw":
+        monkeypatch.setattr(pipeline, "_copy_tree_files", fail)
+    elif failure == "archive":
+        monkeypatch.setattr(pipeline, "create_local_evidence_archive", fail)
+    elif failure == "renderer":
+        case.controls.bad_fields = set()
+        monkeypatch.setattr(plt.Axes, "tricontourf", fail)
+    try:
+        result = case.run(marched)
+        outcome = result.attempts[0].outcome if marched else result
+        assert outcome.first_order_fallback == first_order_fallback
+        assert outcome.failure_disposition == FailureDisposition.infrastructure
+        assert message in outcome.error
+        assert outcome.evidence_artifacts == []
+        assert not pipeline.steady_outcome_shippable(outcome)
+        if marched:
+            assert result.points == [] and not result.promoted_to_urans
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize("marched", [False, True])
+@pytest.mark.parametrize("first_order_fallback", [False, True])
+@pytest.mark.parametrize("stage", ["vtk", "renderer", "after_nonfinite_preflight"])
+def test_rejected_rans_contour_recovery_never_swallows_cancellation(
+    tmp_path, monkeypatch, marched, first_order_fallback, stage,
+):
+    import matplotlib.pyplot as plt
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.controls.first_order_fallback = first_order_fallback
+    if stage == "vtk":
+        case.controls.failure = "cancel"
+    elif stage == "renderer":
+        def cancel(*_args, **_kwargs):
+            raise JobCancelled("cancelled during contour rendering")
+        monkeypatch.setattr(plt.Axes, "tricontourf", cancel)
+    else:
+        original = pipeline.render_contours
+        def finish_render(*args, **kwargs):
+            result = original(*args, **kwargs)
+            assert kwargs["nonfinite_errors"]
+            case.controls.cancel_ready = True
+            return result
+        monkeypatch.setattr(pipeline, "render_contours", finish_render)
+
+    def check_cancel():
+        if getattr(case.controls, "cancel_ready", False):
+            raise JobCancelled("cancelled after non-finite preflight")
+
+    try:
+        with pytest.raises(JobCancelled):
+            case.run(marched, cancel_check=check_cancel)
+        # A first failed pass may already have its own immutable retry archive;
+        # cancellation must not publish the final attempt's evidence bundle.
+        evidence = case.case_dir / ("a0/evidence" if marched else "evidence")
+        assert not (evidence / "evidence_manifest.json").exists()
+        manifests = list(case.case_dir.rglob("evidence_manifest.json"))
+        if first_order_fallback:
+            from airfoilfoam.openfoam.steady_retry import STEADY_RETRY_EVIDENCE_DIR
+
+            assert len(manifests) == 1
+            assert manifests[0].is_relative_to(case.case_dir / STEADY_RETRY_EVIDENCE_DIR)
+        else:
+            assert manifests == []
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize("guard", [
+    "existing_error", "infrastructure", "deterministic_mesh",
+    "urans_method", "urans_fidelity", "unsteady", "transient_fallback",
+])
+def test_nonfinite_contour_recovery_requires_independent_steady_rans_provenance(tmp_path, monkeypatch, guard):
+    import matplotlib.pyplot as plt
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.case_dir.mkdir()
+    case.recorded_solve(case.case_dir, case.runner, case.params)
+    outcome = CaseOutcome(spec=case.spec, reynolds=666_666)
+    if guard == "existing_error":
+        outcome.error = "prior execution error"
+    elif guard == "infrastructure":
+        outcome.failure_disposition = FailureDisposition.infrastructure
+    elif guard == "deterministic_mesh":
+        outcome.failure_disposition = FailureDisposition.deterministic_mesh
+    elif guard == "urans_method":
+        outcome.method_key = "openfoam.urans"
+    elif guard == "urans_fidelity":
+        outcome.fidelity = "urans_full"
+    elif guard == "unsteady":
+        outcome.unsteady = True
+    else:
+        case.params.transient_fallback = True
+        monkeypatch.setattr(pipeline, "_run_transient", lambda *_a, **_k: None)
+    try:
+        with pytest.raises(ValueError):
+            _finalize_outcome(
+                case.case_dir, outcome, case.airfoil, case.mesh_params, case.spec,
+                case.fluid, case.roughness, case.params, case.runner, 1, True, 7200,
+                media_budget_s=600,
+            )
+        assert outcome.evidence_artifacts == []
+        assert not any("instantaneous contour unavailable" in note for note in outcome.quality_warnings)
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize("marched", [False, True])
+def test_all_nonfinite_requested_contours_still_archive_a_rejected_attempt(tmp_path, monkeypatch, marched):
+    import json
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.params.write_images = [ImageField.pressure]
+    result = case.run(marched)
+    outcome = result.attempts[0].outcome if marched else result
+    evidence = case.case_dir / ("a0/evidence" if marched else "evidence")
+    manifest = json.loads((evidence / "evidence_manifest.json").read_text())
+    assert outcome.failure_disposition == FailureDisposition.hard_solver
+    assert not outcome.converged and outcome.images == {}
+    assert not pipeline.steady_outcome_shippable(outcome)
+    assert manifest["media"]["unavailable"] == {"instantaneous": ["pressure"]}
+    assert (evidence / "engine_evidence.tar.zst").stat().st_size > 0
+    if marched:
+        assert result.points == []
+
+
+@pytest.mark.parametrize("marched", [False, True])
+def test_converged_negative_coefficients_do_not_earn_nonfinite_contour_recovery(tmp_path, monkeypatch, marched):
+    import matplotlib.pyplot as plt
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.controls.convergence = "residual"
+    case.controls.coefficients = (-262.0, -8.88, -1.2)
+    try:
+        result = case.run(marched)
+        outcome = result.attempts[0].outcome if marched else result
+        assert outcome.converged and outcome.cd < 0
+        assert pipeline.rans_outcome_rejected_for_polar(outcome)
+        assert outcome.failure_disposition == FailureDisposition.infrastructure
+        assert outcome.error.startswith("ValueError:")
+        assert outcome.evidence_artifacts == []
+        if marched:
+            assert result.points == [] and not result.promoted_to_urans
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize("aoa,promotes", [(-1.0, False), (0.0, True), (5.0, True), (6.0, False)])
+@pytest.mark.parametrize("first_order_fallback", [False, True])
+def test_archived_nonfinite_rans_attempt_keeps_existing_core_promotion_scope(
+    tmp_path, monkeypatch, aoa, promotes, first_order_fallback,
+):
+    from airfoilfoam.models import RansFailurePolicy
+
+    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case.controls.first_order_fallback = first_order_fallback
+    case.params.rans_failure_policy = RansFailurePolicy.abort_for_precalc
+    case.params.write_images = [ImageField.pressure]
+    requested = [aoa, aoa + 10]
+    result = case.run(True, aoas=requested)
+    assert result.points == [] and not result.promoted_to_urans
+    assert all(item.outcome.failure_disposition == FailureDisposition.hard_solver for item in result.attempts)
+    assert all(item.outcome.first_order_fallback == first_order_fallback for item in result.attempts)
+    assert all(not pipeline.steady_outcome_shippable(item.outcome) for item in result.attempts)
+    for index, item in enumerate(result.attempts):
+        evidence = case.case_dir / f"a{index}/evidence"
+        assert (evidence / "engine_evidence.tar.zst").stat().st_size > 0
+        assert item.outcome.evidence_artifacts
+    if promotes:
+        assert case.controls.solve_calls == (2 if first_order_fallback else 1)
+        assert [item.outcome.spec.aoa_deg for item in result.attempts] == [aoa]
+        assert result.precalc_promotion.trigger_aoa_deg == aoa
+        assert result.precalc_promotion.attempted_aoas == [aoa]
+        assert result.precalc_promotion.intentionally_omitted_aoas == [aoa + 10]
+    else:
+        assert case.controls.solve_calls == (4 if first_order_fallback else 2)
+        assert [item.outcome.spec.aoa_deg for item in result.attempts] == requested
+        assert result.precalc_promotion is None

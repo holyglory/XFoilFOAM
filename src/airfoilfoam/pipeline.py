@@ -143,6 +143,7 @@ from .postprocess.forces import (
     time_averaged_coefficients,
 )
 from .postprocess.images import (
+    NonFiniteContourDataError,
     available_vtu_times,
     find_all_vtus,
     render_animations,
@@ -9019,6 +9020,7 @@ def _finalize_outcome(
         media_budget_s if media_budget_s is not None else MEDIA_BUDGET_FRACTION_DEFAULT * solver_timeout
     )
     expected_artifacts = 0
+    rans_media_rejection: Optional[HardSolverError] = None
     if render_images and solver_params.write_images and urans_rejection is None:
         img_out = (case_dir / image_subdir / "images") if image_subdir else (case_dir / "images")
         prefix = f"{image_subdir}/" if image_subdir else ""
@@ -9148,12 +9150,52 @@ def _finalize_outcome(
             runner.application(post_dir, dialect.vtk_latest_time_command).check()
             _check_cancel(cancel_check)
             if not budget.exceeded():
+                # Only a final, independently nonconvergent steady RANS may
+                # retain diagnostic media when a field is genuinely non-finite.
+                # first_order_fallback records a completed upwind RANS retry,
+                # not a transient run or a pending retry. Its final convergence
+                # and force-history verdict must pass the same rejection guard.
+                # Coefficient magnitude and renderer exception text never earn
+                # a solver verdict; all other render failures still propagate.
+                nonfinite_errors: dict[str, NonFiniteContourDataError] = {}
+                rejected_rans = (
+                    isinstance(outcome, CaseOutcome)
+                    and isinstance(solver_params, SolverParams)
+                    and outcome.method_key == "openfoam.rans"
+                    and outcome.fidelity == "rans"
+                    and not outcome.converged
+                    and not outcome.unsteady
+                    and outcome.error is None
+                    and outcome.failure_disposition in (
+                        FailureDisposition.none, FailureDisposition.hard_solver,
+                    )
+                    and not solver_params.force_transient
+                    and not solver_params.transient_fallback
+                    and resume is None
+                    and steady_coeff is not None
+                    and rans_outcome_rejected_for_polar(outcome)
+                )
+                diagnostic_kwargs = (
+                    {"nonfinite_errors": nonfinite_errors} if rejected_rans else {}
+                )
                 imgs = render_contours(
                     post_dir, img_out, airfoil.contour, spec.chord, fields,
                     zoom_chords=solver_params.image_zoom_chords, title_suffix=suffix,
                     freestream_speed=spec.speed,
+                    **diagnostic_kwargs,
                 )
                 outcome.images = {k: f"{prefix}images/{v}" for k, v in imgs.items()}
+                if nonfinite_errors:
+                    _check_cancel(cancel_check)
+                    for error in nonfinite_errors.values():
+                        warning = f"instantaneous contour unavailable: {error}"
+                        logger.warning("%s (%s)", warning, case_dir)
+                        outcome.quality_warnings.append(warning)
+                    rans_media_rejection = HardSolverError(
+                        "steady RANS did not converge; instantaneous contours "
+                        "contain non-finite field data: "
+                        + ", ".join(sorted(nonfinite_errors))
+                    )
         rendered_artifacts = (
             len(outcome.images) + len(outcome.mean_images) + len(outcome.video) + len(frame_fields_rendered)
         )
@@ -9217,6 +9259,12 @@ def _finalize_outcome(
         # so the job cannot count it as an accepted point while every raw byte
         # needed for diagnosis or continuation remains reachable.
         raise urans_rejection
+    if rans_media_rejection is not None:
+        # Preserve the exact rejected force/history and all raw/VTK evidence
+        # first. An archive failure must escape instead of being reclassified.
+        # The typed post-archive rejection keeps this attempt out of shippable
+        # polar points even when its diagnostic coefficients happen to be finite.
+        raise rans_media_rejection
 
 
 def run_case(

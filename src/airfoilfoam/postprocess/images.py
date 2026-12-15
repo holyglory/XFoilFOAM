@@ -535,6 +535,37 @@ def _robust_frame_track_scale(field: ImageField, frames: Sequence[np.ndarray]) -
     return vmin, vmax
 
 
+class NonFiniteContourDataError(ValueError):
+    """A requested field has non-finite data on an unmasked triangle."""
+
+
+def _require_finite_contour_values(f2d: _Field2D, values, field: ImageField) -> None:
+    # tricontourf consumes every unmasked triangle before clipping to the axes.
+    # Ignore only vertices that do not belong to any such triangle; never mask
+    # damaged triangles or replace their values to make a field renderable.
+    members = f2d.triang.get_masked_triangles()
+    if not np.isfinite(np.asarray(values)[members]).all():
+        raise NonFiniteContourDataError(
+            f"{field.value}: non-finite data on unmasked contour triangles"
+        )
+
+
+def _checked_contour_values(mesh, mask, f2d, field, freestream_speed, case_dir):
+    if field == ImageField.vorticity:
+        uv = np.asarray(mesh.point_data["U"])[mask][:, :2]
+        _require_finite_contour_values(f2d, uv, field)
+        # The general-purpose vorticity helper fills invalid derivatives with
+        # zero. Diagnostic preflight must inspect the real derivative instead.
+        operator = _gradient_operator(f2d.triang)
+        _, dudy = operator.gradient(uv[:, 0])
+        dvdx, _ = operator.gradient(uv[:, 1])
+        values = dvdx - dudy
+    else:
+        values = _field_values(mesh, mask, f2d, field, freestream_speed, case_dir=case_dir)
+    _require_finite_contour_values(f2d, values, field)
+    return values
+
+
 def render_contours(
     case_dir: Path,
     out_dir: Path,
@@ -545,8 +576,16 @@ def render_contours(
     title_suffix: str = "",
     freestream_speed: float = 0.0,
     field_scales: dict[ImageField, tuple[float, float]] | None = None,
+    *,
+    nonfinite_errors: dict[str, NonFiniteContourDataError] | None = None,
 ) -> dict[str, str]:
-    """Render the requested fields from the latest-time VTU; return {field: filename}."""
+    """Render latest-time fields; optionally report proven non-finite fields.
+
+    Only the independently rejected final RANS attempt, including a completed
+    first-order retry, opts into diagnostic mode. The caller owns that solver
+    verdict; field damage never establishes eligibility or convergence here.
+    Other callers retain their existing render/error behavior.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     mesh = meshio.read(find_internal_vtu(case_dir))
     airfoil_xy = airfoil_contour_unit * chord
@@ -557,8 +596,16 @@ def render_contours(
     results: dict[str, str] = {}
     for field in fields:
         try:
-            values = _field_values(mesh, mask, f2d, field, freestream_speed, case_dir=case_dir)
+            if nonfinite_errors is not None:
+                values = _checked_contour_values(mesh, mask, f2d, field, freestream_speed, case_dir)
+            else:
+                values = _field_values(mesh, mask, f2d, field, freestream_speed, case_dir=case_dir)
             label, cmap = _field_style(field, case_dir)
+        except NonFiniteContourDataError as exc:
+            if nonfinite_errors is None:
+                raise
+            nonfinite_errors[field.value] = exc
+            continue
         except (KeyError, ValueError):
             continue
         vmin, vmax = _scale_for(field_scales, field)
