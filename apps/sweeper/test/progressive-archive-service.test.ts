@@ -130,6 +130,7 @@ function notificationFixture() {
 
 it("retains the remote evidence configuration guard before an upload", async () => {
   vi.useFakeTimers();
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
   vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "not-a-remote-worker-bucket");
   const channel = notificationFixture();
   const owner = new AbortController();
@@ -215,6 +216,7 @@ it("waits for durable retry deadlines without spinning idle lanes", async () => 
 
 it("refills actual delivery lanes while a sibling is slow and drains all owned transfers on shutdown", async () => {
   vi.useFakeTimers();
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
   vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "");
   vi.stubEnv("AIRFOILFOAM_EVIDENCE_REMOTE_ONLY", "false");
   vi.stubEnv(
