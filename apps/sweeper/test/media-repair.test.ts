@@ -5833,8 +5833,13 @@ describe("durable result media repair", () => {
         const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
         const before=await selectedMediaScientificState(connection,fixture);
         const mediaBefore=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        let selectionChangedAt: typeof results.$inferSelect.updatedAt | undefined;
         const render=vi.spyOn(engine,'renderDefaultMedia').mockImplementation(async(job,request)=>{
-          await connection.update(results).set({currentResultAttemptId:null}).where(eq(results.id,fixture.resultId));
+          // The simulated selection change also writes updatedAt. Fence every
+          // subsequent field against that exact database write.
+          const [changed]=await connection.update(results).set({currentResultAttemptId:null})
+            .where(eq(results.id,fixture.resultId)).returning({updatedAt:results.updatedAt});
+          selectionChangedAt=changed.updatedAt;
           return completeMediaResponse(job,request);
         });
         const outcome=await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId]});
@@ -5848,7 +5853,8 @@ describe("durable result media repair", () => {
         expect((await connection.select().from(resultMediaSelectedRecoveryGrants)
           .where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
         const after=await selectedMediaScientificState(connection,fixture);
-        expect(after).toEqual({...before,rows:[{...before.rows[0],currentResultAttemptId:null}]});
+        expect(selectionChangedAt).toBeDefined();
+        expect(after).toEqual({...before,rows:[{...before.rows[0],currentResultAttemptId:null,updatedAt:selectionChangedAt}]});
         expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(mediaBefore);
       });
     });
