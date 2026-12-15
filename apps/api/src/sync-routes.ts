@@ -79,6 +79,7 @@ import {
   hasExactVerifiedRestartableEvidenceArchive,
 } from "@aerodb/db";
 import { recordProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
+import { activeRegisteredShortWorkOnly } from "@aerodb/db/registered-short-work-only";
 import {
   canonicalRemoteHubBaseUrl,
   parseGasThermodynamicModel,
@@ -7898,6 +7899,13 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       if (!registeredSolver)
         return reply.code(404).send({ error: "registered solver not found" });
     }
+    // A progressive claim fallback must not bypass this solver's exclusive
+    // window. Check before the legacy candidate scan and its maintenance work.
+    if (
+      registeredSolver &&
+      (await activeRegisteredShortWorkOnly(db, registeredSolver.id))
+    )
+      return { promise: null };
     await ensureEnabledSimulationPresetRevisions(db);
     await expirePromises();
     const ttlHours = body.ttlHours ?? ctx.settings.defaultPromiseTtlHours;
@@ -8051,6 +8059,11 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
           .limit(1);
         if (!locked) throw new Error("registered solver not found");
         owner = locked;
+
+        // Activation takes the same solver row lock. Preserve cell -> solver
+        // lock order and recheck before expiring or creating any promises.
+        if (await activeRegisteredShortWorkOnly(tx, owner.id))
+          return { promise: null };
 
         await expireStaleRemotePromiseLeases(tx, owner.id);
 

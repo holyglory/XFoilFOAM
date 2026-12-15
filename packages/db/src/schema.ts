@@ -7925,6 +7925,45 @@ export const progressiveCfdBudgetExtensions = pgTable(
   }),
 );
 
+/** Operational audit only; migration 0250 enforces insert eligibility and immutability. */
+export const progressiveUnusedStartExtensionReceipts = pgTable(
+  "progressive_unused_start_extension_receipts",
+  {
+    unitId: uuid("unit_id")
+      .primaryKey()
+      .references(() => progressiveCfdBudgetExtensions.unitId),
+    failedAttemptToken: uuid("failed_attempt_token")
+      .notNull()
+      .unique()
+      .references(() => progressiveCfdAttempts.token),
+    failedJobId: uuid("failed_job_id")
+      .notNull()
+      .unique()
+      .references(() => simJobs.id),
+    receipt: jsonb("receipt").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+  },
+  (table) => ({
+    unitFk: foreignKey({
+      columns: [table.unitId],
+      foreignColumns: [progressiveCfdUnits.id],
+    }),
+    metadataCheck: check(
+      "unused_start_extension_receipt_metadata_check",
+      sql`COALESCE(
+        jsonb_typeof(${table.receipt})='object' AND octet_length(${table.receipt}::text)<=32768
+        AND ${table.receipt}->>'kind'='progressive-unused-start-extension-v1'
+        AND ${table.receipt}->>'signature' ~ '^[0-9a-f]{64}$'
+        AND ${table.receipt}#>>'{manifest,selection,unitId}'=${table.unitId}::text
+        AND ${table.receipt}#>>'{manifest,selection,failedAttemptToken}'=${table.failedAttemptToken}::text
+        AND ${table.receipt}#>>'{manifest,selection,failedJobId}'=${table.failedJobId}::text,
+        false)`,
+    ),
+  }),
+);
+
 export const progressivePublicationRecoveries = pgTable(
   "progressive_publication_recoveries",
   {
@@ -8769,6 +8808,27 @@ export const registeredShortWorkWindows = pgTable(
     digest: check("registered_short_work_windows_plan_sha256_check", sql`${w.planSha256} ~ '^[0-9a-f]{64}$'`),
     deadline: check("registered_short_work_windows_deadline_check", sql`${w.expiresAt}>${w.openedAt} AND ${w.expiresAt}<=${w.openedAt}+interval '1 hour'`),
     issued: check("registered_short_work_windows_issued_check", sql`(${w.issuedJobId} IS NULL)=(${w.issuedAt} IS NULL)`),
+  }),
+);
+
+/** Temporary hub execution policy; never changes CFD profiles or assignments. */
+export const registeredShortWorkOnlyWindows = pgTable(
+  "registered_short_work_only_windows",
+  {
+    id: uuid("id").primaryKey(),
+    solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id, { onDelete: "cascade" }),
+    plan: jsonb("plan").notNull().$type<Record<string, unknown>>(),
+    planSha256: text("plan_sha256").notNull(),
+    openedAt: timestamp("opened_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (w) => ({
+    openSolver: uniqueIndex("registered_short_work_only_windows_open_solver_uq").on(w.solverId).where(sql`${w.endedAt} IS NULL`),
+    replay: uniqueIndex("registered_short_work_only_windows_plan_uq").on(w.solverId, w.planSha256),
+    validPlan: check("registered_short_work_only_windows_plan_check", sql`jsonb_typeof(${w.plan})='object'`),
+    digest: check("registered_short_work_only_windows_plan_sha256_check", sql`${w.planSha256} ~ '^[0-9a-f]{64}$'`),
+    deadline: check("registered_short_work_only_windows_deadline_check", sql`${w.expiresAt}>${w.openedAt} AND ${w.expiresAt}<=${w.openedAt}+interval '7 days'`),
   }),
 );
 

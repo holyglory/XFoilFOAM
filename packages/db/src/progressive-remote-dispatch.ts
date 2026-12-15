@@ -6,6 +6,7 @@ import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import { assertProgressiveCheckpointExecutionOwner } from "./progressive-checkpoint-authority";
+import { assertRegisteredShortWorkOnlyDispatch } from "./registered-short-work-only";
 import {
   sealProgressiveRemoteExecution,
   verifyProgressiveRemoteExecution,
@@ -382,6 +383,7 @@ export async function bindProgressiveRemoteDispatch(
       throw new Error(
         "The hub stopped remote campaign dispatch during exact binding",
       );
+    await assertRegisteredShortWorkOnlyDispatch(connection, envelope);
     await connection.execute(sql`
       INSERT INTO progressive_remote_dispatches (sim_job_id, promise_id, solver_id, cpu_slots, content_signature, envelope)
       VALUES (${input.simJobId}::uuid, ${input.promiseId}::uuid, ${input.solverId}::uuid, ${slots},

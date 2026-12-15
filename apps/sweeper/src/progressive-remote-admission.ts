@@ -35,6 +35,7 @@ import {
 } from "./progressive-claim-deferral";
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "./build-request";
 import { retireSettledProgressivePromise } from "./progressive-remote-lease-retirement";
+import { RegisteredShortWorkOnlyWait } from "@aerodb/db/registered-short-work-only";
 
 const PROGRESSIVE_REPORT_BACKPRESSURE_LIMIT = 2_000;
 const NO_UNRESERVED_CPU_SLOTS = "The worker has no unreserved CPU slots";
@@ -429,7 +430,7 @@ async function prepareRemoteDispatch(
       };
     if (error instanceof ProgressiveCfdAdmissionBusy)
       return { kind: "waiting", reason: error.message, retryableContention: true };
-    if (error instanceof RemoteProgressiveAdmissionWait)
+    if (error instanceof RemoteProgressiveAdmissionWait || error instanceof RegisteredShortWorkOnlyWait)
       return { kind: "waiting", reason: error.message };
     const failure = admissionDatabaseFailure(error);
     if (failure) {

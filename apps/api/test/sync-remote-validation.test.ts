@@ -13,6 +13,14 @@ import { and, eq, inArray, sql as query } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { sourceAirModel } from "../../../packages/core/test/fixtures/source-air-model";
 import type { DB } from "@aerodb/db/client";
+import { analysisContentHash } from "@aerodb/db/analysis-target";
+import {
+  activeRegisteredShortWorkOnly,
+  REGISTERED_SHORT_WORK_ONLY_POLICY,
+  SHORT_WORK_ONLY_MAX_CASES,
+  SHORT_WORK_ONLY_MAX_SECONDS,
+  type RegisteredShortWorkOnlyPlan,
+} from "@aerodb/db/registered-short-work-only";
 
 const attemptReadScope = vi.hoisted(() => ({ connection: null as DB | null }));
 vi.mock("../src/db", async (original) => {
@@ -1099,6 +1107,172 @@ afterAll(async () => {
 });
 
 describe("remote solver sync validation regressions", () => {
+  it.each(["active", "activated after candidate scan", "unset", "off", "expired", "other solver"] as const)(
+    "enforces short-work-only legacy claim isolation (%s)",
+    async (mode) => {
+      const rollback = new Error("rollback isolated legacy short-work-only claim");
+      try {
+        await db.transaction(async (rawTx) => {
+          const connection = rawTx as unknown as DB;
+          attemptReadScope.connection = connection;
+          const solverId = randomUUID();
+          const otherSolverId = randomUUID();
+          const instanceId = `${PREFIX}-short-only-${solverId}`;
+          const solverToken = `${instanceId}-token`;
+          const otherToken = `${instanceId}-other-token`;
+          await connection.insert(registeredRemoteSolvers).values([
+            {
+              id: solverId, instanceId, instanceName: "Isolated HZ short-work solver",
+              authTokenHash: sha256(Buffer.from(solverToken)), credentialVersion: 1,
+              cpuCapacity: 40, cpuBudget: 40, maxActivePolarPromises: 2,
+              buildVersion: "short-only-regression", lastHeartbeatAt: new Date(),
+            },
+            {
+              id: otherSolverId, instanceId: `${instanceId}-other`, instanceName: "Other solver",
+              authTokenHash: sha256(Buffer.from(otherToken)), credentialVersion: 1,
+              maxActivePolarPromises: 1,
+            },
+          ]);
+          // Add an owned, enabled legacy gap without editing any existing
+          // preset, campaign, result or shared fixture. Everything rolls back.
+          const [sweep] = await connection.insert(sweepDefinitions).values({
+            slug: `${instanceId}-sweep`, name: "Isolated legacy claim sweep", aoaList: [0, 1, 2],
+          }).returning();
+          const [preset] = await connection.insert(simulationPresets).values({
+            slug: `${instanceId}-preset`, name: "Isolated legacy claim preset",
+            flowConditionId: flowId, referenceGeometryProfileId: referenceGeometryId,
+            boundaryProfileId: profileIds.boundary, meshProfileId: profileIds.mesh,
+            solverProfileId: profileIds.solver, schedulingProfileId: profileIds.scheduling,
+            outputProfileId: profileIds.output, sweepDefinitionId: sweep.id,
+            legacyBoundaryConditionId: legacyBcId, targetScope: "airfoils", enabled: true,
+          }).returning();
+          await connection.insert(simulationPresetAirfoilTargets).values({ presetId: preset.id, airfoilId });
+          expect(await ensureSimulationPresetRevision(connection, preset.id)).not.toBeNull();
+
+          // Leave real spare promise capacity: an existing assignment alone
+          // must not make the pre-fix route appear correctly blocked at cap.
+          const alpha = 698.751;
+          const [bound] = await connection.insert(syncSweepPromises).values({
+            sourceInstanceId: instanceId, sourceInstanceName: "Isolated HZ short-work solver",
+            registeredSolverId: solverId, airfoilId, simulationPresetRevisionId: revisionId,
+            aoaCount: 1, expiresAt: new Date(Date.now() + 3600_000),
+            requestPayload: { solverId },
+          }).returning();
+          await connection.insert(syncSweepPromisePoints).values({
+            promiseId: bound.id, airfoilId, simulationPresetRevisionId: revisionId, aoaDeg: alpha,
+          });
+          const openWindow = async () => {
+            const [clock] = await connection.execute(query`SELECT clock_timestamp() AS at`);
+            const at = new Date(clock.at as Date | string).getTime();
+            const until = new Date(at + (mode === "expired" ? -3600_000 : 3600_000));
+            const plan: RegisteredShortWorkOnlyPlan = {
+              version: 1, policy: REGISTERED_SHORT_WORK_ONLY_POLICY,
+              solverId, workerInstanceId: instanceId, workerName: "Isolated HZ short-work solver",
+              credentialVersion: 1, workerBuild: "short-only-regression",
+              cpuCapacity: 40, cpuBudget: 40, maxActivePolarPromises: 2,
+              expiresAt: until.toISOString(), maxActiveSeconds: SHORT_WORK_ONLY_MAX_SECONDS,
+              maxCases: SHORT_WORK_ONLY_MAX_CASES,
+            };
+            await connection.execute(query`
+              INSERT INTO registered_short_work_only_windows
+                (id,solver_id,plan,plan_sha256,opened_at,expires_at,ended_at)
+              VALUES (${randomUUID()}::uuid,${solverId}::uuid,${JSON.stringify(plan)}::jsonb,
+                ${analysisContentHash(plan)},${new Date(at - 7200_000).toISOString()}::timestamptz,
+                ${until.toISOString()}::timestamptz,${mode === "off" ? new Date(at).toISOString() : null}::timestamptz)
+            `);
+          };
+          if (mode !== "activated after candidate scan" && mode !== "unset") await openWindow();
+          expect(Boolean(await activeRegisteredShortWorkOnly(connection, solverId)))
+            .toBe(mode === "active" || mode === "other solver");
+
+          const inventory = async () => ({
+            solver: await connection.select().from(registeredRemoteSolvers)
+              .where(eq(registeredRemoteSolvers.id, solverId)),
+            promises: await connection.select().from(syncSweepPromises)
+              .where(eq(syncSweepPromises.registeredSolverId, solverId)).orderBy(syncSweepPromises.id),
+            bound: await readPromise(bound.id),
+            results: await connection.select().from(results)
+              .where(eq(results.airfoilId, airfoilId)).orderBy(results.id),
+            attempts: await connection.select().from(resultAttempts)
+              .where(eq(resultAttempts.airfoilId, airfoilId)).orderBy(resultAttempts.id),
+          });
+          const before = await inventory();
+          let candidateScans = 0;
+          let activatedAfterScan = false;
+          // Run the real SQL, then activate at the exact interleaving between
+          // candidate discovery and final binding. No sleeps or mocked policy
+          // result can hide a missing recheck under the solver owner lock.
+          attemptReadScope.connection = new Proxy(connection, {
+            get(target, property) {
+              if (property === "execute") return async (...args: Parameters<DB["execute"]>) => {
+                const rows = await target.execute(...args);
+                const first = rows[0];
+                if (first && "airfoil_id" in first && "revision_id" in first && "signature_hash" in first && "aoa_deg" in first) {
+                  candidateScans++;
+                  if (mode === "activated after candidate scan" && !activatedAfterScan) {
+                    activatedAfterScan = true;
+                    await openWindow();
+                  }
+                }
+                return rows;
+              };
+              const value = Reflect.get(target, property);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+          const claimingOther = mode === "other solver";
+          const claim = await app.inject({
+            method: "POST", url: "/api/sync/v1/sweeps/claim",
+            headers: { "x-xfoilfoam-solver-token": claimingOther ? otherToken : solverToken },
+            payload: { solverId: claimingOther ? otherSolverId : solverId, limit: 1 },
+          });
+          attemptReadScope.connection = connection;
+          expect(claim.statusCode, claim.body).toBe(200);
+          if (mode === "active" || mode === "activated after candidate scan") {
+            expect(claim.json()).toEqual({ promise: null });
+            expect(await inventory()).toEqual(before);
+            expect(candidateScans).toBe(mode === "active" ? 0 : 1);
+            expect(activatedAfterScan).toBe(mode === "activated after candidate scan");
+            expect(await activeRegisteredShortWorkOnly(connection, solverId)).not.toBeNull();
+          } else {
+            expect(claim.json().promise?.id).toEqual(expect.any(String));
+            const admitted = await readPromise(claim.json().promise.id);
+            expect(admitted.promise.registeredSolverId).toBe(claimingOther ? otherSolverId : solverId);
+            expect(admitted.points).toHaveLength(1);
+            expect(admitted.points[0].status).toBe("active");
+          }
+          if (mode === "active") {
+            const heartbeat = await app.inject({
+              method: "POST", url: `/api/sync/v1/sweeps/${bound.id}/heartbeat`,
+              headers: { "x-xfoilfoam-solver-token": solverToken }, payload: { ttlHours: 2 },
+            });
+            expect(heartbeat.statusCode, heartbeat.body).toBe(200);
+            expect(heartbeat.json()).toMatchObject({ ok: true });
+            expect((await readPromise(bound.id)).points).toEqual(before.bound.points);
+            const pushed = await app.inject({
+              method: "POST", url: "/api/sync/v1/polars",
+              headers: { "x-xfoilfoam-solver-token": solverToken },
+              payload: polarPayload([makePoint(alpha)], { promiseId: bound.id, sourceInstanceId: instanceId }),
+            });
+            expect(pushed.statusCode, pushed.body).toBe(200);
+            expect(pushed.json()).toMatchObject({ imported: 1, attempts: 1, fulfilledAoas: [alpha], conflictIds: [] });
+            const stored = await resultAt(alpha);
+            expect(stored?.currentResultAttemptId).toEqual(expect.any(String));
+            expect((await readPromise(bound.id)).points[0]).toMatchObject({
+              status: "fulfilled", resultId: stored!.id, resultAttemptId: stored!.currentResultAttemptId,
+            });
+          }
+          throw rollback;
+        });
+      } catch (error) {
+        if (error !== rollback) throw error;
+      } finally {
+        attemptReadScope.connection = null;
+      }
+    },
+    60_000,
+  );
+
   it("publishes authentic ordered live reports, compact progress and uncertain retries through the registered route", async () => {
     const { verifyProgressivePublicationBatch } = await import("./progressive-publication-batch-fixture");
     const rollback = new Error("rollback ordered report publication test");

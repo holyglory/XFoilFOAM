@@ -1744,6 +1744,20 @@
       "when": 1797401578000,
       "tag": "0248_selected_result_media_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 249,
+      "version": "7",
+      "when": 1797436800000,
+      "tag": "0249_registered_short_work_only",
+      "breakpoints": true
+    },
+    {
+      "idx": 250,
+      "version": "7",
+      "when": 1797441600000,
+      "tag": "0250_unused_start_extension_receipts",
+      "breakpoints": true
     }
   ]
 }

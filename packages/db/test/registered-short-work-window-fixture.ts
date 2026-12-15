@@ -10,6 +10,7 @@ import { analysisContentHash } from "../src/analysis-target";
 import { claimProgressiveCfdBatch } from "../src/progressive-cfd";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
 import { composeProgressiveCfdJob } from "../../../apps/sweeper/src/progressive-cfd-jobs";
+import { verifyRegisteredShortWorkOnly } from "./registered-short-work-only-fixture";
 import { prepareProgressiveRemoteDispatch } from "../../../apps/sweeper/src/progressive-remote-admission";
 import {
   admissionCpuSlotsForRequest,
@@ -169,6 +170,11 @@ export async function verifyRegisteredShortWork(
       db.execute(sql`UPDATE registered_remote_solvers SET last_heartbeat_at=clock_timestamp(),
         metadata=metadata||jsonb_build_object('progressiveExecutionObservedAt',clock_timestamp(),'health',jsonb_build_object('sampledAt',clock_timestamp(),
         'execution',jsonb_build_object('capacityCpuSlots',96,'reservedCpuSlots',${reserved}::int),'storage',jsonb_build_object('admissionBlocked',false))) WHERE id=${solverId}::uuid`);
+    await updateHealth(96);
+    await verifyRegisteredShortWorkOnly(db, otherClient.db, {
+      solverId, generationId, workId, normalWorkId: normalHead.workId, pool,
+      reference: reference.request, databaseUrl,
+    });
     await updateHealth(96);
     const preview = await previewShortWork(db, selection);
     if (!preview)

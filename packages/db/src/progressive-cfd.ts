@@ -43,6 +43,12 @@ import {
 import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressive-cfd-numerical-recovery";
 import type { SealedPolarTarget } from "./progressive-campaigns";
 import { progressiveCheckpointOwnerSql } from "./progressive-checkpoint-authority";
+import {
+  activeRegisteredShortWorkOnly,
+  registeredShortWorkOnlyCandidateSql,
+  RegisteredShortWorkOnlyWait,
+  SHORT_WORK_ONLY_MAX_CASES,
+} from "./registered-short-work-only";
 
 interface WorkScope {
   id: string;
@@ -313,6 +319,11 @@ export async function claimProgressiveCfdUnit(
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
+    const shortOnly = input.remoteSolverId
+      ? await activeRegisteredShortWorkOnly(connection, input.remoteSolverId)
+      : null;
+    if (shortOnly && input.preferredWorkId !== undefined)
+      throw new RegisteredShortWorkOnlyWait("Short-work-only mode cannot use another work preference");
     const localStepPolicy = currentLocalStepPolicySql();
     const effectiveRecipe = progressiveCfdUnitRecipeSql(localStepPolicy);
     const effectiveBudget = progressiveCfdEffectiveBudgetSql(sql`unit`);
@@ -397,6 +408,20 @@ export async function claimProgressiveCfdUnit(
         AND NOT EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped
           WHERE stopped.sim_job_id = previous_job.id AND stopped.engine_job_id = previous_job.engine_job_id)
     )`;
+    // Restrict discovery itself, including campaign choice and prefix heads.
+    // Reject a whole group with one deferred/exhausted/foreign/long member;
+    // never trim the angle list or fall through to ordinary long work.
+    const shortOnlyFilter = shortOnly ? sql`(${progressiveCohortInitializedSql()}) AND (
+      ${registeredShortWorkOnlyCandidateSql({
+        recipe: effectiveRecipe, budget: effectiveBudget, recoveryParent,
+        maximumCases: Math.min(input.sameTarget ? SHORT_WORK_ONLY_MAX_CASES : input.maximumUnits ?? 1, SHORT_WORK_ONLY_MAX_CASES),
+        eligibleUnit: sql`(${attemptAvailable}) AND (${familyFilter}) AND (${recoveryOwner})
+          AND (unit.retry_after IS NULL OR unit.retry_after<=clock_timestamp())
+          AND (unit.purpose<>'adaptive' OR ${progressiveInitialCoverageCompleteSql()})`,
+        allowClaimed: input.sameTarget
+          ? sql`unit.state='leased' AND unit.lease_owner=${input.owner} AND unit.lease_until>clock_timestamp()`
+          : sql`false`,
+      })})` : sql`true`;
     if (input.requireSweeperEnabled) {
       const [state] = await connection.execute(
         sql`SELECT enabled FROM sweeper_state WHERE id = 1`,
@@ -405,6 +430,7 @@ export async function claimProgressiveCfdUnit(
     }
     const [campaign] = await connection.execute(sql`
       WITH ${progressiveAdmissionFrontierSql(String(epoch.id))}
+        ${shortOnly ? sql`, ${progressiveCohortReadinessSql(String(epoch.id))}` : sql``}
       SELECT campaign.id, campaign.current_plan_revision_id,
         EXISTS (SELECT 1 FROM progressive_admission_frontier frontier
           WHERE frontier.campaign_id = campaign.id) AS subsonic_first,
@@ -418,6 +444,7 @@ export async function claimProgressiveCfdUnit(
             AND ${familyFilter}
             AND ${recoveryOwner}
             AND ${previousExecutionStopped}
+            AND ${shortOnlyFilter}
             AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
             AND work.stage = 2 AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
             AND (generation.benchmark_only = false OR work.stage = 2)
@@ -434,6 +461,7 @@ export async function claimProgressiveCfdUnit(
           AND ${familyFilter}
           AND ${recoveryOwner}
           AND ${previousExecutionStopped}
+          AND ${shortOnlyFilter}
           AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
           AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
           AND (generation.benchmark_only = false OR work.stage = 2)
@@ -547,6 +575,7 @@ export async function claimProgressiveCfdUnit(
       AND ${familyFilter}
       AND ${recoveryOwner}
       AND ${previousExecutionStopped}
+      AND ${shortOnlyFilter}
       AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
       AND generation.status = 'active' AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
       AND (generation.benchmark_only = false OR work.stage = 2)
@@ -580,6 +609,7 @@ export async function claimProgressiveCfdUnit(
             AND ${familyFilter}
             AND ${recoveryOwner}
             AND ${previousExecutionStopped}
+            AND ${shortOnlyFilter}
             AND unit.state = 'pending'
             AND ${attemptAvailable}
             AND unit.active_seconds < ${effectiveBudget}
@@ -643,6 +673,7 @@ export async function claimProgressiveCfdUnit(
             AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
             AND generation.status = 'active' AND work.stage IN (2, 3) AND work.state = 'pending'
             AND unit.state = 'pending'
+            AND ${shortOnlyFilter}
             AND (work.stage <> 3 OR (work.generation_id, work.target_id) IN (
               SELECT fast.generation_id, fast.target_id
               FROM progressive_work fast JOIN progressive_generations fg ON fg.id=fast.generation_id
