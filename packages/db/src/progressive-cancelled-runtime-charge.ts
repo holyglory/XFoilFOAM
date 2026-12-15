@@ -7,6 +7,8 @@ import { assertProgressiveExecutionIdentity } from "./progressive-execution-iden
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import { validateProgressiveRemoteReport } from "./progressive-remote-report";
 import { readProgressiveReport, recheckRemoteReportMember, verifiedProgressiveReportMember } from "./progressive-report-reader";
+import { POLAR_COMPATIBILITY_VERSION, resolveRevisionMethodCompatibilityHash } from "./polar-compatibility-cache";
+import { METHOD_COMPATIBILITY_HASH_VERSION } from "./solver-implementations";
 
 const KIND = "progressive-cancelled-runtime-charge-v1" as const;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -219,6 +221,69 @@ async function state(db: DB, chosen: CancelledRuntimeChargeSelection, lock: bool
   return { epoch,campaign,scope,attempts,jobs,stops,dispatch,recipe,siblings,plans,claims,head,applied,archive,runtime:runtime ?? null };
 }
 
+/** Canonical publication does not require a progressive ledger entry. Use the
+ * same value identity and mutexes as polar publication and sync imports. All
+ * acquisition is nonblocking, before the admission mutex; no cold reads or
+ * compatibility backfills are allowed inside this boundary. */
+async function canonicalState(db: DB, prepared: Awaited<ReturnType<typeof state>>, lock: boolean) {
+  const airfoilId = prepared.scope.airfoil_id, alpha = prepared.scope.unit.aoa_deg;
+  const originals = [...new Set<string>([prepared.recipe.execution_revision_id,prepared.scope.source_revision_id])].sort();
+  const hashes: string[] = [];
+  for (const id of originals) {
+    const hash = await resolveRevisionMethodCompatibilityHash(db,id);
+    requireCharge(typeof hash === "string" && SHA.test(hash),"canonical setup compatibility is unavailable");
+    if (!hashes.includes(hash)) hashes.push(hash);
+  }
+  hashes.sort();
+  const tryLock = async (key: string) => {
+    const [row] = await db.execute(sql`SELECT pg_try_advisory_xact_lock_shared(hashtextextended(${key},0)) AS acquired`);
+    requireCharge(row?.acquired === true,"canonical publication or import is busy; no charge was recorded");
+  };
+  if (lock) for (const hash of hashes)
+    await tryLock(`polar-compatibility:${POLAR_COMPATIBILITY_VERSION}:${airfoilId}:${hash}`);
+  const revisions = await db.execute<{ id: string }>(sql`SELECT id FROM simulation_preset_revisions
+    WHERE id IN (${sql.join(originals.map(id => sql`${id}::uuid`),sql`,`)}) OR
+      (method_compatibility_hash_version=${METHOD_COMPATIBILITY_HASH_VERSION} AND
+       method_compatibility_hash IN (${sql.join(hashes.map(hash => sql`${hash}`),sql`,`)})) ORDER BY id LIMIT 65`);
+  requireCharge(revisions.length <= 64,"canonical setup revision scope exceeds its bounded selection");
+  // The airfoil/angle restriction also finds historical same-value revisions
+  // whose compatibility cache has never been populated. Never update them.
+  const readCells = () => db.execute<Row>(sql`SELECT r.id,r.simulation_preset_revision_id,r.current_result_attempt_id,
+    (coalesce(a.valid_for_polar,false) OR EXISTS(SELECT FROM result_classifications c WHERE c.state='accepted'
+      AND (c.result_id=r.id OR c.result_attempt_id=r.current_result_attempt_id)) OR
+      EXISTS(SELECT FROM result_interpretations i WHERE i.id=r.current_result_interpretation_id
+        AND i.result_id=r.id AND i.result_attempt_id=r.current_result_attempt_id AND i.state='accepted')) AS accepted
+    FROM results r LEFT JOIN result_attempts a ON a.id=r.current_result_attempt_id AND a.result_id=r.id
+    WHERE r.airfoil_id=${airfoilId}::uuid AND r.aoa_deg=${alpha} ORDER BY r.id LIMIT 65`);
+  const cells = await readCells();
+  requireCharge(cells.length <= 64,"canonical result scope exceeds its bounded selection");
+  requireCharge(!cells.some(row => row.accepted && !row.simulation_preset_revision_id),
+    "existing accepted canonical cell has no immutable setup identity");
+  const ids = new Set(revisions.map(row => row.id));
+  for (const id of new Set<string>(cells.map(row => row.simulation_preset_revision_id).filter(Boolean))) {
+    if (ids.has(id)) continue;
+    const hash = await resolveRevisionMethodCompatibilityHash(db,id);
+    requireCharge(hash !== null,"existing canonical cell has unresolved setup compatibility");
+    if (hashes.includes(hash)) ids.add(id);
+  }
+  const revisionIds = [...ids].sort();
+  requireCharge(revisionIds.length <= 64,"canonical setup revision scope exceeds its bounded selection");
+  if (lock) {
+    for (const id of revisionIds) {
+      await tryLock(`polar-revision:${airfoilId}:${id}`);
+      await tryLock(`sync-polar-cell:${airfoilId}:${id}:${alpha}`);
+    }
+    const matchedIds = cells.filter(row => ids.has(row.simulation_preset_revision_id)).map(row => row.id);
+    if (matchedIds.length) await db.execute(sql`SELECT id FROM results
+      WHERE id IN (${sql.join(matchedIds.map(id => sql`${id}::uuid`),sql`,`)}) ORDER BY id FOR SHARE NOWAIT`);
+  }
+  const current = lock ? await readCells() : cells;
+  requireCharge(current.length <= 64 && same(current,cells),"canonical cells changed before apply");
+  const matching = current.filter(row => ids.has(row.simulation_preset_revision_id));
+  requireCharge(!matching.some(row => row.accepted === true),"matching accepted canonical result already exists");
+  return { hashes,revisionIds,cells:matching };
+}
+
 /** Explicit operator preview/apply. Never submits work, changes a lease or
  * budget, rewrites an observation, or promotes rejected solver evidence. */
 export async function recoverProgressiveCancelledRuntimeCharge(db: DB, input: CancelledRuntimeChargeSelection,
@@ -232,7 +297,10 @@ export async function recoverProgressiveCancelledRuntimeCharge(db: DB, input: Ca
     requireCharge(unsigned.kind === KIND && SHA.test(unsigned.stateSignature) && SHA.test(signature) &&
       same(unsigned.selection,chosen) && analysisContentHash(unsigned) === signature,"preview manifest changed");
   }
-  const prepared = await bounded(db,tx => state(tx,chosen,false));
+  const prepared = await bounded(db,async tx => {
+    const original = await state(tx,chosen,false);
+    return { ...original,canonical:await canonicalState(tx,original,false) };
+  });
   const { scope,dispatch,head,runtime } = prepared;
   const attempt = prepared.attempts.at(-1)!;
   const stop = prepared.stops.find(s => s.sim_job_id === chosen.executionId)!;
@@ -290,7 +358,8 @@ export async function recoverProgressiveCancelledRuntimeCharge(db: DB, input: Ca
   const manifest: CancelledRuntimeChargeManifest = { ...unsigned,signature:analysisContentHash(unsigned) };
   if (options.manifest) requireCharge(same(options.manifest,manifest),"preview pins changed; nothing was applied");
   return bounded(db,async tx => {
-    const current = await state(tx,chosen,apply);
+    const canonical = await canonicalState(tx,prepared,apply);
+    const current = { ...await state(tx,chosen,apply),canonical };
     requireCharge(same(current,prepared),"database or archive pins changed before apply");
     if (member) requireCharge(await recheckRemoteReportMember(tx,member),"verified archive member changed before apply");
     const [time] = await tx.execute(sql`SELECT
