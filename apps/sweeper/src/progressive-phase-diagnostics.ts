@@ -29,6 +29,8 @@ export function createSweeperPhaseDiagnostics(clock = runtime) {
     cpu: NodeJS.CpuUsage;
     utilization: ReturnType<typeof performance.eventLoopUtilization>;
     delayMaxMs: number | null;
+    delayWindowStartedAt: string | null;
+    delayWindowObservedAt: string | null;
     samplerDelayMaxMs: number;
   };
   type Snapshot = ReturnType<typeof snapshot>;
@@ -45,18 +47,28 @@ export function createSweeperPhaseDiagnostics(clock = runtime) {
   const buckets = new Map<Phase, Bucket>();
   const active = new Set<Span>();
   let histogram: ReturnType<typeof monitorEventLoopDelay> | undefined;
+  let histogramStarted = 0;
+  let histogramStartedAt: string | undefined;
   let sampler: ReturnType<typeof setInterval> | undefined;
   let pending: ReturnType<typeof setTimeout> | undefined;
   let lastSample = 0;
 
   function sample(span: Span, now: number) {
+    let observed = false;
     if (histogram && histogram.count > 0) {
-      span.delayMaxMs = Math.max(span.delayMaxMs ?? 0, histogram.max / 1e6);
+      observed = true;
+      const delayMs = histogram.max / 1e6;
+      if (span.delayMaxMs === null || delayMs >= span.delayMaxMs) {
+        span.delayMaxMs = delayMs;
+        span.delayWindowStartedAt = histogramStartedAt!;
+        span.delayWindowObservedAt = new Date().toISOString();
+      }
     }
     // Also retain overdue timer time if synchronous work finishes before the
     // histogram gets its next turn. This is separate from histogram samples.
     span.samplerDelayMaxMs = Math.max(span.samplerDelayMaxMs,
       now - Math.max(lastSample, span.started) - SAMPLE_MS, 0);
+    return observed;
   }
 
   function snapshot(span: Span, now: number) {
@@ -68,6 +80,10 @@ export function createSweeperPhaseDiagnostics(clock = runtime) {
       startedAt: span.startedAt,
       observedAt: new Date().toISOString(),
       elapsedMs: rounded(now - span.started),
+      // Retain the shared window that produced this peak, even after rollover.
+      // CPU/ELU below cover the individual span; these are process context.
+      eventLoopDelayWindowStartedAt: span.delayWindowStartedAt,
+      eventLoopDelayWindowObservedAt: span.delayWindowObservedAt,
       eventLoopDelayMaxMs: span.delayMaxMs === null ? null : rounded(span.delayMaxMs),
       samplerDelayMaxMs: rounded(span.samplerDelayMaxMs),
       eventLoopUtilization: Math.round(utilization.utilization * 10_000) / 10_000,
@@ -137,23 +153,40 @@ export function createSweeperPhaseDiagnostics(clock = runtime) {
     sampler = undefined;
     if (histogram) bestEffort(() => histogram!.disable());
     histogram = undefined;
+    histogramStartedAt = undefined;
   }
 
   function begin(phase: Phase) {
     const span: Span = {
       phase, started: clock.now(), startedAt: new Date().toISOString(),
       cpu: process.cpuUsage(), utilization: clock.utilization(),
-      delayMaxMs: null, samplerDelayMaxMs: 0,
+      delayMaxMs: null, delayWindowStartedAt: null, delayWindowObservedAt: null,
+      samplerDelayMaxMs: 0,
     };
     if (!active.size) {
       try {
         histogram = clock.delay({ resolution: SAMPLE_MS });
         histogram.enable();
+        histogramStarted = span.started;
+        histogramStartedAt = span.startedAt;
         lastSample = span.started;
         sampler = setInterval(() => bestEffort(() => {
           const now = clock.now();
-          for (const entry of active) bestEffort(() => sample(entry, now));
-          histogram?.reset();
+          let sampled = true;
+          for (const entry of active) {
+            const observed = bestEffort(() => sample(entry, now));
+            sampled = observed === true && sampled;
+          }
+          // reset() also clears the native timer's previous timestamp. At
+          // the same cadence as its resolution it can erase every interval,
+          // including a stall. Roll over only after a reporting window and
+          // after copying genuine samples to every active span. This bounds
+          // old process context inherited by newly opened overlapping phases.
+          if (sampled && histogram && now - histogramStarted >= REPORT_MS) {
+            histogram.reset();
+            histogramStarted = now;
+            histogramStartedAt = new Date().toISOString();
+          }
           lastSample = now;
           for (const [name, bucket] of buckets) bestEffort(() => report(name, bucket, now));
         }), SAMPLE_MS);

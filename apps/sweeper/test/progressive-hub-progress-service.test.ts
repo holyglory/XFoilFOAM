@@ -482,6 +482,7 @@ describe("slow sweeper phase diagnostics", () => {
     ]);
     expect(scope.delay).toHaveBeenCalledOnce();
     expect(scope.histogram.enable).toHaveBeenCalledOnce();
+    expect(scope.histogram.reset).not.toHaveBeenCalled();
     finishFirst();
     await first;
     expect(scope.histogram.disable).not.toHaveBeenCalled();
@@ -502,13 +503,61 @@ describe("slow sweeper phase diagnostics", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("bounds shared delay windows without losing an overlapping phase's earlier peak", async () => {
+    const scope = diagnosticFixture();
+    const startedAt = new Date().toISOString();
+    scope.histogram.reset.mockImplementation(() => {
+      scope.histogram.count = 0;
+      scope.histogram.max = 0;
+    });
+    let finishFirst!: () => void;
+    let finishLater!: () => void;
+    const first = scope.observe("remote_claim", () => new Promise<void>((resolve) => { finishFirst = resolve; }));
+    let later: Promise<void> | undefined;
+    try {
+      await vi.advanceTimersByTimeAsync(30_000);
+      const nextWindowStartedAt = new Date().toISOString();
+      expect(scope.histogram.reset).toHaveBeenCalledOnce();
+      // Only a new genuine sample belongs to the new shared window.
+      scope.histogram.count = 1;
+      scope.histogram.max = 10_000_000;
+      later = scope.observe("local_claim", () => new Promise<void>((resolve) => { finishLater = resolve; }));
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(scope.events().slice(1)).toEqual([
+        expect.objectContaining({ phase: "remote_claim", active: 1,
+          sample: expect.objectContaining({
+            eventLoopDelayMaxMs: 250,
+            eventLoopDelayWindowStartedAt: startedAt,
+            eventLoopDelayWindowObservedAt: nextWindowStartedAt,
+          }),
+        }),
+        expect.objectContaining({ phase: "local_claim", active: 1,
+          sample: expect.objectContaining({
+            eventLoopDelayMaxMs: 10,
+            eventLoopDelayWindowStartedAt: nextWindowStartedAt,
+          }),
+        }),
+      ]);
+      expect(scope.delay).toHaveBeenCalledOnce();
+    } finally {
+      finishFirst();
+      finishLater?.();
+      await Promise.all([first, later]);
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    expect(scope.histogram.disable).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each(["setup", "sample", "completion", "logging"] as const)(
     "preserves the application error when diagnostic %s fails", async (stage) => {
       let elapsed = 0;
       const scope = diagnosticFixture(() => elapsed);
       const error = new Error("original-application-error");
       if (stage === "setup") scope.histogram.enable.mockImplementation(() => { throw new Error("diagnostic"); });
-      if (stage === "sample") scope.histogram.reset.mockImplementation(() => { throw new Error("diagnostic"); });
+      if (stage === "sample") Object.defineProperty(scope.histogram, "count", {
+        get: () => { throw new Error("diagnostic"); },
+      });
       if (stage === "logging") scope.log.mockImplementation(() => { throw new Error("diagnostic"); });
       let reject!: (reason: Error) => void;
       const work = scope.observe("local_claim", () => new Promise<void>((_resolve, fail) => { reject = fail; }));
@@ -552,6 +601,7 @@ describe("slow sweeper phase diagnostics", () => {
     const delay = vi.fn((options: Parameters<typeof monitorEventLoopDelay>[0]) => {
       const histogram = monitorEventLoopDelay(options);
       vi.spyOn(histogram, "disable");
+      vi.spyOn(histogram, "reset");
       histograms.push(histogram);
       return histogram;
     });
@@ -560,10 +610,20 @@ describe("slow sweeper phase diagnostics", () => {
       utilization: (previous) => performance.eventLoopUtilization(previous), delay,
     });
     await observe("local_claim", async () => {
-      await new Promise((resolve) => setTimeout(resolve, 220));
+      // A native sample needs two timer turns. Under load a fixed sleep can
+      // resume before those turns; wait for the real histogram to be ready.
+      await vi.waitFor(() => {
+        expect(histograms[0].count).toBeGreaterThan(0);
+      }, { timeout: 2000, interval: 25 });
+      const countBeforeStall = histograms[0].count;
       const until = performance.now() + 180;
       while (performance.now() < until) { /* deliberate bounded event-loop stall */ }
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      // Keep the span alive until the native timer has measured the stall,
+      // independently of whether it runs before or after the JS sampler.
+      await vi.waitFor(() => {
+        expect(histograms[0].count).toBeGreaterThan(countBeforeStall);
+        expect(histograms[0].max / 1e6).toBeGreaterThan(150);
+      }, { timeout: 2000, interval: 25 });
       // Accelerate only the reporting threshold; the histogram and CPU/ELU
       // readings above remain real, including their measured blocking delay.
       thresholdClock = 2500;
@@ -576,5 +636,6 @@ describe("slow sweeper phase diagnostics", () => {
     expect(log).toHaveBeenCalledOnce();
     expect(delay).toHaveBeenCalledWith({ resolution: 100 });
     expect(histograms[0].disable).toHaveBeenCalledOnce();
+    expect(histograms[0].reset).not.toHaveBeenCalled();
   });
 });
