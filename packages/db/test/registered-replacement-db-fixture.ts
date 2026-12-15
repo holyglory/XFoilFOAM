@@ -17,6 +17,7 @@ export async function withRegisteredRoundDatabases(
     url: string,
     requests: { method: string; path: string; status: number }[],
   ) => Promise<void>,
+  options: { emptyAirfoilCatalog?: boolean } = {},
 ) {
   const [row] = await source.execute(sql`SELECT current_database() AS name`);
   const url = new URL(databaseUrl()),
@@ -57,40 +58,57 @@ export async function withRegisteredRoundDatabases(
   try {
     // The campaign's pool stays usable. Copy a consistent committed snapshot
     // without terminating another check's connections to obtain a template.
-    const dump = execFileSync(
-      "pg_dump",
-      ["--no-owner", "--no-privileges", "--dbname", origin],
-      {
-        env: pgEnv,
-        encoding: "utf8",
-        maxBuffer: 160 * 1024 * 1024,
-        timeout: 60000,
-      },
-    );
-    await admin.sql`CREATE DATABASE ${admin.sql(hubName)}`;
-    copies.push(hubName);
-    // PG17 dump clients include this session setting even for a PG16 source.
-    const supported = dump.replace(/^SET transaction_timeout = 0;\r?$/m, "");
-    execFileSync(
-      "psql",
-      ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--dbname", hubName],
-      {
-        env: pgEnv,
-        input: supported,
-        stdio: ["pipe", "ignore", "pipe"],
-        timeout: 90000,
-      },
-    );
-    await admin.sql`CREATE DATABASE ${admin.sql(workerName)} TEMPLATE ${admin.sql(hubName)}`;
-    copies.push(workerName);
+    async function copyDatabase(from: string, to: string, empty: string[] = []) {
+      const dump = execFileSync(
+        "pg_dump",
+        ["--no-owner", "--no-privileges", "--dbname", from, ...empty.map((name) => `--exclude-table-data=public.${name}`)],
+        {
+          env: pgEnv,
+          encoding: "utf8",
+          maxBuffer: 160 * 1024 * 1024,
+          timeout: 60000,
+        },
+      );
+      await admin.sql`CREATE DATABASE ${admin.sql(to)}`;
+      copies.push(to);
+      // PG17 dump clients include this session setting even for a PG16 source.
+      const supported = dump.replace(/^SET transaction_timeout = 0;\r?$/m, "");
+      execFileSync(
+        "psql",
+        ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--dbname", to],
+        {
+          env: pgEnv,
+          input: supported,
+          stdio: ["pipe", "ignore", "pipe"],
+          timeout: 90000,
+        },
+      );
+    }
+    await copyDatabase(origin, hubName);
     hub = createClient({ url: conn(hubName), max: 4 });
+    // Restore an independent worker with the same schema and no hub execution
+    // history. A cascading TRUNCATE fires the immutable history guards even
+    // on an empty table. Exclude these tables' data and all dependants up front.
+    const empty = await hub.sql`WITH RECURSIVE edges(parent, child) AS (
+        SELECT confrelid, conrelid FROM pg_constraint WHERE contype='f'
+        UNION SELECT inhparent, inhrelid FROM pg_inherits
+      ), excluded(id) AS (
+        SELECT oid FROM pg_class WHERE relnamespace='public'::regnamespace
+          AND (relname IN ('sim_jobs','sync_sweep_promises','registered_remote_solvers')
+            OR (${options.emptyAirfoilCatalog === true} AND relname='airfoils'))
+        UNION SELECT child FROM edges JOIN excluded ON edges.parent=excluded.id
+      )
+      SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace
+        AND oid IN (SELECT id FROM excluded) ORDER BY relname`;
+    const names = empty.map((row) => String(row.relname));
+    if (!names.includes("sim_jobs") || names.some((name) => !/^[a-z_][a-z0-9_]*$/.test(name)))
+      throw new Error("Unexpected worker fixture table inventory");
+    await copyDatabase(hubName, workerName, names);
     worker = createClient({ url: conn(workerName), max: 6 });
-    // Install the same real catalogue in the independent worker. No hub
-    // dispatch, claim or solver result is a pre-existing worker execution.
-    await worker.sql.begin(async (tx) => {
-      await tx`SET LOCAL client_min_messages=warning`;
-      await tx`TRUNCATE sim_jobs,sync_sweep_promises,registered_remote_solvers CASCADE`;
-    });
+    const [existing] = await worker.sql`SELECT EXISTS (SELECT FROM sim_jobs)
+      OR EXISTS (SELECT FROM sync_sweep_promises) OR EXISTS (SELECT FROM registered_remote_solvers)
+      OR (${options.emptyAirfoilCatalog === true} AND EXISTS (SELECT FROM airfoils)) AS imported`;
+    if (existing?.imported !== false) throw new Error("Worker inherited hub execution data");
     const root = fileURLToPath(new URL("../../../", import.meta.url));
     server = fork(
       join(root, "apps/api/test/registered-replacement-round-server.ts"),

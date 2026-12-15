@@ -41,10 +41,6 @@ export async function verifyHistoricalWorkerCutover(
     await hub.sql`UPDATE sync_api_settings SET enabled=true WHERE id=1`;
     await hub.sql`INSERT INTO sync_api_permissions(data_type,can_fetch,can_push) VALUES('sweeps',true,false),('polars',false,true)
       ON CONFLICT(data_type) DO UPDATE SET can_fetch=excluded.can_fetch,can_push=excluded.can_push`;
-    await worker.sql.begin(async tx => {
-      await tx`SET LOCAL client_min_messages=warning`;
-      await tx`TRUNCATE airfoils CASCADE`;
-    });
     await worker.sql`UPDATE sync_api_settings SET instance_id=${instance},enabled=true,remote_solver_enabled=true,
       remote_solver_transfer_paused=false,remote_solver_registered_id=${solverId},remote_solver_auth_token=${credential},upstream_base_url=${base} WHERE id=1`;
     await worker.sql`UPDATE solver_execution_pools SET enabled=(routing_key=${request.expected_execution_pool!})`;
@@ -161,5 +157,5 @@ export async function verifyHistoricalWorkerCutover(
     expect(retained).toMatchObject({ wave: 2, method_key: "openfoam.urans" });
     expect(engine.submitPolar).not.toHaveBeenCalled();
     expect(requests.some(item => item.path.endsWith("/start"))).toBe(false);
-  });
+  }, { emptyAirfoilCatalog: true });
 }
