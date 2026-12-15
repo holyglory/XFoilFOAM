@@ -1117,22 +1117,25 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 timeout_seconds = 900
 
 [test.material-domain-recovery]
-timeout_seconds = 900
+timeout_seconds = 28800
 
 [[test.material-domain-recovery.check]]
 name = "workspace"
 tier = "development"
+timeout_seconds = 900
 command = ["/usr/bin/corepack", "pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
 
 [[test.material-domain-recovery.check]]
 name = "schema"
 tier = "development"
+timeout_seconds = 900
 requires = ["workspace"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
 
 [[test.material-domain-recovery.check]]
 name = "bounded-material-domain-recovery"
 tier = "development"
+timeout_seconds = 900
 requires = ["schema"]
 command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'admits one exact rhoPimpleFoam fallback|reopens an evidence-bearing material-domain gap|late precise rhoPimple' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
@@ -5038,7 +5041,7 @@ tier = "development"
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/api", "typecheck"]
 
 [test.artifact-metadata-replay]
-timeout_seconds = 3600
+timeout_seconds = 28800
 
 [test.artifact-metadata-replay.postgres]
 image = "postgres:16-alpine"
@@ -5048,29 +5051,34 @@ user = "aerodb"
 [[test.artifact-metadata-replay.check]]
 name = "schema"
 tier = "development"
+timeout_seconds = 3600
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
 
 [[test.artifact-metadata-replay.check]]
 name = "seed"
 tier = "development"
+timeout_seconds = 3600
 requires = ["schema"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
 
 [[test.artifact-metadata-replay.check]]
 name = "replay"
 tier = "development"
+timeout_seconds = 3600
 requires = ["seed"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/evidence-object-storage-ingest.test.ts"]
 
 [[test.artifact-metadata-replay.check]]
 name = "artifact-locking"
 tier = "development"
+timeout_seconds = 3600
 requires = ["replay"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-object-storage-migration.test.ts"]
 
 [[test.artifact-metadata-replay.check]]
 name = "types"
 tier = "development"
+timeout_seconds = 3600
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typecheck"]
 
 [test.solver-tail-acceptance]
@@ -5330,7 +5338,7 @@ retained_artifacts = [{ name = "placement-receipt", path = ".codex-artifacts/che
 
 # Test the integrated frozen snapshot.
 [test.ingestion-recovery-final]
-timeout_seconds = 10800
+timeout_seconds = 28800
 
 [test.ingestion-recovery-final.postgres]
 image = "postgres:16-alpine"
@@ -6025,7 +6033,7 @@ command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute -
 diagnostic_sources = [{ format = "junit", path = "hub.xml" }]
 
 [test.closed-progressive-retention]
-timeout_seconds = 2100
+timeout_seconds = 28800
 [test.closed-progressive-retention.postgres]
 image = "postgres:16-alpine"
 database = "aerodb"
@@ -6450,7 +6458,7 @@ requires = ["workspace"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-report-archive-roundtrip.test.ts"]
 
 [test.automatic-retention-image]
-timeout_seconds = 1800
+timeout_seconds = 28800
 
 [[test.automatic-retention-image.check]]
 name = "installed-sweeper-image"
