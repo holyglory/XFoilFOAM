@@ -60,7 +60,8 @@ export async function admitProgressiveCfdBatch(
       if (!epoch) throw new Error("Progressive calculation epoch is missing");
       const [state] =
         await connection.execute(sql`SELECT enabled, cpu_slots, max_concurrent_jobs,
-        admission_fence_active, disk_admission_blocked FROM sweeper_state WHERE id = 1`);
+        admission_fence_active, disk_admission_blocked, current_setting('jit') AS admission_jit
+        FROM sweeper_state WHERE id = 1`);
       if (
         !state?.enabled ||
         state.admission_fence_active ||
@@ -96,6 +97,10 @@ export async function admitProgressiveCfdBatch(
       );
       const available = capacity - (await solverQueuePressure(connection));
       if (available < 1) return null;
+      // Generic plans compile hundreds of eligibility checks for a one-row
+      // lookup. As on the registered worker path, keep this off the claim lock.
+      // On error the enclosing transaction (or savepoint) rolls the setting back.
+      if (state.admission_jit === "on") await connection.execute(sql`SET LOCAL jit = off`);
       const leases = await claimProgressiveCfdBatch(connection, {
         owner: input.owner ?? `progressive-cfd-${randomUUID()}`,
         leaseSeconds: 120,
@@ -108,6 +113,7 @@ export async function admitProgressiveCfdBatch(
           REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION,
         campaignLockMode: "skip",
       });
+      if (state.admission_jit === "on") await connection.execute(sql`SET LOCAL jit = on`);
       if (!leases.length) return null;
       const composed = await composeProgressiveCfdJob(connection, leases, {
         cpuSlots: available,

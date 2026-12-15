@@ -6840,14 +6840,22 @@ describe("progressive CPU admission", () => {
               total_cases: request.aoa.angles!.length,
             }) as never,
         );
-        for (const uransRecoveryVersion of [undefined, null, 13, 15])
-          expect(
-            await admitProgressiveCfdBatch(db, engine, {
-              solverBudgetVersion: 2,
-              meshRecoveryVersion: 1,
-              uransRecoveryVersion,
-            }),
-          ).toEqual({ kind: "idle" });
+        await db.transaction(async (transaction) => {
+          const connection = transaction as unknown as DB;
+          for (const uransRecoveryVersion of [undefined, null, 13, 15]) {
+            const jit = uransRecoveryVersion == null ? "on" : "off";
+            await connection.execute(sql`SELECT set_config('jit', ${jit}, true)`);
+            expect(
+              await admitProgressiveCfdBatch(connection, engine, {
+                solverBudgetVersion: 2,
+                meshRecoveryVersion: 1,
+                uransRecoveryVersion,
+              }),
+            ).toEqual({ kind: "idle" });
+            const [settings] = await connection.execute(sql`SELECT current_setting('jit') AS jit`);
+            expect(settings.jit).toBe(jit);
+          }
+        });
         expect(submit).not.toHaveBeenCalled();
         const waiting =
           await db.execute(sql`SELECT unit.attempts, unit.state, unit.recipe->'selection'->>'solver' AS family
