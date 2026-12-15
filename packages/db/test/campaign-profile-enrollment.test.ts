@@ -8292,6 +8292,17 @@ describe("progressive execution stop and settlement", () => {
     const { Readable } = await import("node:stream");
     const { gzipSync } = await import("node:zlib");
     const { crc32c } = await import("../../core/src/result-history-storage");
+    const expectFixtureRollback = async (transaction: Promise<unknown>, sentinel: Error) => {
+      try {
+        await transaction;
+      } catch (error) {
+        // Preserve the original guard/PG/assertion error, including its cause.
+        // Only this exact intentional rollback counts as a successful probe.
+        if (error !== sentinel) throw error;
+        return;
+      }
+      throw new Error(`Fixture committed instead of rolling back: ${sentinel.message}`);
+    };
     const first = await cfdEvidenceFixture(166.03729, 3, [], [0, 2], false,
       undefined, { chordM: 0.837291 }, 2, true, true);
     expect(first.leases).toHaveLength(2);
@@ -8380,7 +8391,7 @@ describe("progressive execution stop and settlement", () => {
         recoveryPlanId: target.recoveryPlanId!, executionId: fallback.composed.jobId, operator: "enrollment regression",
         reason: "Retry only the physically omitted sibling of the authenticated exhausted case" };
       const originalDb = db, rollback = new Error("rollback isolated unused material archive proof");
-      await expect(originalDb.transaction(async transaction => {
+      await expectFixtureRollback(originalDb.transaction(async transaction => {
         // Existing fixture helpers share this suite's connection. Restore it in
         // finally; the real catalog and all post-preview claims roll back.
         db = transaction as unknown as DB;
@@ -8437,29 +8448,29 @@ describe("progressive execution stop and settlement", () => {
           const before = await retained();
           let preview!: Awaited<ReturnType<typeof recover>>;
           const previewOnly = new Error("rollback preview catalog before independent proof variants");
-          await expect(db.transaction(async rawTx => {
+          await expectFixtureRollback(db.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
             await archiveRows(tx);
             preview = await recover(tx, chosen);
             expect(preview).toMatchObject({ outcome: "eligible", requeued: false });
             throw previewOnly;
-          })).rejects.toBe(previewOnly);
+          }), previewOnly);
           expect(read).not.toHaveBeenCalled();
           expect(visit).toHaveBeenCalledTimes(1);
           expect(await retained()).toEqual(before);
           const otherFormat = new Error("rollback unsupported archive catalog");
-          await expect(db.transaction(async rawTx => {
+          await expectFixtureRollback(db.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
             await archiveRows(tx, "shared-result-v1");
             await expect(recover(tx, chosen)).rejects.toThrow("unsupported report archive format");
             await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("unsupported report archive format");
             expect(visit).toHaveBeenCalledTimes(1);
             throw otherFormat;
-          })).rejects.toBe(otherFormat);
+          }), otherFormat);
           const rejectReport = async (label: string, change: (r: ProgressiveRemoteReport) => void, sequence = 2,
             expected?: string) => {
             const refused = new Error(label);
-            await expect(db.transaction(async rawTx => {
+            await expectFixtureRollback(db.transaction(async rawTx => {
               const tx = rawTx as unknown as DB;
               await writableCopy(tx);
               const altered = structuredClone(sequence === 2 ? terminal : running);
@@ -8472,7 +8483,7 @@ describe("progressive execution stop and settlement", () => {
               await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${label}: apply`).rejects.toThrow(expected);
               expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
               throw refused;
-            })).rejects.toBe(refused);
+            }), refused);
           };
           for (const seconds of [0.000000001, 1.41, 163])
             await rejectReport(`signed ${seconds}s despite zero database runtime`, r => {
@@ -8497,14 +8508,14 @@ describe("progressive execution stop and settlement", () => {
           await rejectReport("different stop namespace", r => { r.stopProof!.ownership_basis = "never_started_cancellation_fence"; });
           const rejectState = async (label: string, mutation: SQL) => {
             const refused = new Error(label);
-            await expect(db.transaction(async rawTx => {
+            await expectFixtureRollback(db.transaction(async rawTx => {
               const tx = rawTx as unknown as DB;
               await archiveRows(tx);
               await tx.execute(mutation);
               await expect(recover(tx, chosen), `${label}: preview`).rejects.toThrow();
               await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${label}: apply`).rejects.toThrow();
               throw refused;
-            })).rejects.toBe(refused);
+            }), refused);
           };
           await rejectState("historical promise active", sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseIds[0]}::uuid`);
           await rejectState("historical promise point active", sql`UPDATE sync_sweep_promise_points SET status='active' WHERE promise_id=${promiseIds[0]}::uuid`);
@@ -8521,7 +8532,7 @@ describe("progressive execution stop and settlement", () => {
             SELECT attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,created_at,false FROM removed`);
           // A semantically valid new pin still requires a new preview.
           const drift = new Error("rollback changed report pin");
-          await expect(db.transaction(async rawTx => {
+          await expectFixtureRollback(db.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
             await writableCopy(tx);
             const altered = { ...terminal, status: { ...terminal.status, message: "same zero work, new signed bytes" } };
@@ -8531,7 +8542,7 @@ describe("progressive execution stop and settlement", () => {
             expect(await recover(tx, chosen)).toMatchObject({ outcome: "eligible" });
             await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("preview pins changed");
             throw drift;
-          })).rejects.toBe(drift);
+          }), drift);
           const addUnusedSibling = async (tx: DB, changeReport?: (report: ProgressiveRemoteReport) => void) => {
             const id = randomUUID(), token = randomUUID(), promiseId = randomUUID();
             const [existing] = await tx.execute(sql`SELECT * FROM progressive_cfd_budget_extensions WHERE unit_id=${exhausted.id}::uuid`);
@@ -8587,7 +8598,7 @@ describe("progressive execution stop and settlement", () => {
             return { id, token, promiseId, assigned, report };
           };
           const siblingCase = new Error('rollback independent never-started sibling proof');
-          await expect(db.transaction(async rawTx => {
+          await expectFixtureRollback(db.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
             await archiveRows(tx);
             const sibling = await addUnusedSibling(tx);
@@ -8606,7 +8617,7 @@ describe("progressive execution stop and settlement", () => {
             const unchangedSibling = await siblingState();
             const refuseSibling = async (name: string, mutation: SQL | ((connection: DB) => Promise<void>)) => {
               const refused = new Error(name);
-              await expect(tx.transaction(async nested => {
+              await expectFixtureRollback(tx.transaction(async nested => {
                 const bad = nested as unknown as DB;
                 if (typeof mutation === 'function') await mutation(bad);
                 else await bad.execute(mutation);
@@ -8614,7 +8625,7 @@ describe("progressive execution stop and settlement", () => {
                 await expect(recover(bad, chosen, { apply: true, manifest: reviewed.manifest }), `${name}: apply`).rejects.toThrow();
                 expect(await bad.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
                 throw refused;
-              })).rejects.toBe(refused);
+              }), refused);
             };
             for (const [name, mutation] of [
               ['running child', sql`UPDATE sim_jobs SET status='running' WHERE id=${sibling.id}::uuid`],
@@ -8698,7 +8709,7 @@ describe("progressive execution stop and settlement", () => {
               await expect(recover(tx, chosen, { apply: true, manifest: reviewed.manifest })).rejects.toThrow('sibling cancellation archive proof is incomplete');
             } finally { installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit }); }
             const cas = new Error('rollback child change during archive read');
-            await expect(tx.transaction(async nested => {
+            await expectFixtureRollback(tx.transaction(async nested => {
               const changed = nested as unknown as DB;
               installProgressiveReportArchiveReader({ read, visitRemoteJsonl: async (...args) => {
                 const valid = await visit(...args);
@@ -8710,33 +8721,33 @@ describe("progressive execution stop and settlement", () => {
                 await expect(recover(changed, chosen, { apply: true, manifest: reviewed.manifest })).rejects.toThrow('pins changed before apply');
                 throw cas;
               } finally { installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit }); }
-            })).rejects.toBe(cas);
+            }), cas);
             expect(await recover(tx, chosen, { apply: true, manifest: reviewed.manifest })).toMatchObject({ outcome: 'recorded', requeued: false });
             expect(await retained()).toEqual(before);
             expect(await siblingState()).toEqual(unchangedSibling);
             expect(await tx.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${target.id}::uuid`)).toEqual([{ state: 'gap' }]);
             expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${exhausted.id}::uuid`)).toEqual([]);
             throw siblingCase;
-          })).rejects.toBe(siblingCase);
+          }), siblingCase);
           for (const [name, change] of [
             ['signed child declares one case', (r: ProgressiveRemoteReport) => { r.status.total_cases = 1; }],
             ['signed child has a result', (r: ProgressiveRemoteReport) => { r.result = { job_id: r.executionId, state: 'cancelled', polars: [] }; }],
           ] as const) {
             const refused = new Error(name);
-            await expect(db.transaction(async rawTx => {
+            await expectFixtureRollback(db.transaction(async rawTx => {
               const tx = rawTx as unknown as DB;
               await archiveRows(tx);
               await addUnusedSibling(tx, change);
               await expect(recover(tx, chosen), name).rejects.toThrow('independently prove');
               expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
               throw refused;
-            })).rejects.toBe(refused);
+            }), refused);
           }
           // Reproduce the measured largest history: 4345 reports across 34
           // roots, with a member near 6,462,700 bytes and about 53 MiB in all.
           // Report variants and immutable catalog rows roll back together.
           const large = new Error("rollback production-sized report history");
-          await expect(db.transaction(async rawTx => {
+          await expectFixtureRollback(db.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
             await tx.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid`);
             const final = { ...terminal, sequence: 4345 };
@@ -8765,13 +8776,13 @@ describe("progressive execution stop and settlement", () => {
               ["whole final group", sql`sequence>=4225`, "independent archive high watermark"],
             ] as const) {
               const missing = new Error(label);
-              await expect(tx.transaction(async child => {
+              await expectFixtureRollback(tx.transaction(async child => {
                 const incomplete = child as unknown as DB;
                 await incomplete.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid AND ${lost}`);
                 await expect(recover(incomplete, chosen), label).rejects.toThrow(reason);
                 await expect(recover(incomplete, chosen, { apply: true, manifest: maximum.manifest }), label).rejects.toThrow(reason);
                 throw missing;
-              })).rejects.toBe(missing);
+              }), missing);
             }
             expect(visit.mock.calls.length - count).toBe(34);
             expect(await recover(tx, chosen, { apply: true, manifest: maximum.manifest })).toMatchObject({ outcome: "recorded" });
@@ -8779,9 +8790,9 @@ describe("progressive execution stop and settlement", () => {
             expect(await tx.execute(sql`SELECT octet_length(proof::text)<16000 AS compact FROM progressive_unused_material_claims
               WHERE unit_id=${target.id}::uuid`)).toEqual([{ compact: true }]);
             throw large;
-          })).rejects.toBe(large);
+          }), large);
           const changedPin = new Error("rollback post-read archive pin drift");
-          await expect(db.transaction(async rawTx => {
+          await expectFixtureRollback(db.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
             await writableCopy(tx);
             await archiveRows(tx);
@@ -8799,7 +8810,7 @@ describe("progressive execution stop and settlement", () => {
               expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
             } finally { installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit }); }
             throw changedPin;
-          })).rejects.toBe(changedPin);
+          }), changedPin);
           await archiveRows(db);
           preview = await recover(db, chosen);
           installProgressiveReportArchiveReader(null);
@@ -8814,10 +8825,10 @@ describe("progressive execution stop and settlement", () => {
           installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit });
           const isolated = async (label: string, run: () => Promise<void>) => {
             const parent = db, done = new Error(label);
-            await expect(parent.transaction(async nested => {
+            await expectFixtureRollback(parent.transaction(async nested => {
               db = nested as unknown as DB;
               try { await run(); throw done; } finally { db = parent; }
-            })).rejects.toBe(done);
+            }), done);
           };
           const lateReport = async () => {
             // A stopped sender can publish the same final result and counters
@@ -8961,16 +8972,16 @@ describe("progressive execution stop and settlement", () => {
           const immutable = new Error("rollback immutable receipt probe");
           for (const command of [sql`UPDATE progressive_unused_material_claims SET reason='rewritten' WHERE unit_id=${target.id}::uuid`,
             sql`DELETE FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`])
-            await expect(db.transaction(async tx => {
+            await expectFixtureRollback(db.transaction(async tx => {
               await expect(tx.execute(command)).rejects.toThrow("immutable");
               throw immutable;
-            })).rejects.toBe(immutable);
+            }), immutable);
           throw rollback;
         } finally {
           installProgressiveReportArchiveReader(null);
           db = originalDb;
         }
-      })).rejects.toBe(rollback);
+      }), rollback);
     } finally {
       await db.execute(sql`DELETE FROM progressive_remote_dispatches WHERE solver_id=${solverId}::uuid`);
       for (const id of promiseIds) await db.execute(sql`DELETE FROM sync_sweep_promises WHERE id=${id}::uuid`);
