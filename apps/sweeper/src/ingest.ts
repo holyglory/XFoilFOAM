@@ -104,6 +104,7 @@ import {
   stageEngineResultInterpretation,
 } from "./result-interpretations";
 import {
+  bindResultMediaObject,
   configuredResultMediaObjectStore,
   enqueueResultMediaStorageUpload,
   ensureResultMediaObject,
@@ -118,6 +119,15 @@ import {
 
 const execFileAsync = promisify(execFile);
 export const DEFAULT_RENDER_PROFILE_KEY = "default:v1:zoom2";
+
+/** Storage is still protecting the preceding presentation's local bytes.
+ * Waiting for its independent reclaim must not spend a renderer attempt. */
+export class ResultMediaStorageDependencyPendingError extends Error {
+  constructor() {
+    super("result-media-storage-dependency-pending: waiting for prior media local reclaim");
+    this.name = "ResultMediaStorageDependencyPendingError";
+  }
+}
 
 async function assertIngestEvidenceScope(
   db: DB,
@@ -856,6 +866,21 @@ async function registerMedia(
     engineUrl: `${engine.baseUrl}${urlPath.startsWith("/") ? "" : "/"}${urlPath}`,
   };
   const write = async (writeDb: DB) => {
+    if (scale && !evidence?.preserveExistingAttemptMedia) {
+      const active = await writeDb.execute(sql`
+        SELECT scale.id FROM field_color_scales scale
+        JOIN results cell ON cell.id = ${resultId}::uuid
+          AND cell.airfoil_id = scale.airfoil_id
+          AND cell.simulation_preset_revision_id = scale.simulation_preset_revision_id
+        WHERE scale.id = ${scale.colorScaleId}::uuid AND scale.active
+          AND scale.field = ${field} AND scale.render_profile_key = ${scale.renderProfileKey}
+          AND scale.version = ${scale.colorScaleVersion}
+          AND scale.vmin = ${scale.vmin} AND scale.vmax = ${scale.vmax}
+          AND scale.scale_policy = ${scale.policy}
+        FOR SHARE OF scale
+      `);
+      if (active.length !== 1) throw new Error("result media registration lost its active color scale");
+    }
     const [inserted] = await writeDb
       .insert(resultMedia)
       .values(values)
@@ -863,7 +888,7 @@ async function registerMedia(
       .returning({ id: resultMedia.id });
     if (!inserted) {
       if (!evidence?.preserveExistingAttemptMedia) {
-        await writeDb
+        const updated = await writeDb
           .update(resultMedia)
           .set({
             storageKey,
@@ -901,17 +926,28 @@ async function registerMedia(
                   AND binding.state <> 'reclaimed'
               )`,
             ),
-          );
+          )
+          .returning({ id: resultMedia.id });
+        if (updated.length !== 1) {
+          const waiting = await writeDb.execute(sql`
+            SELECT media.id FROM result_media media
+            JOIN result_media_storage_bindings binding ON binding.result_media_id = media.id
+            WHERE media.result_id = ${resultId}::uuid AND media.result_attempt_id = ${resultAttemptId}::uuid
+              AND media.kind = ${kind} AND media.role = ${role}
+              AND media.field IS NOT DISTINCT FROM ${field}
+              AND media.render_profile_key = ${scale?.renderProfileKey ?? DEFAULT_RENDER_PROFILE_KEY}
+              AND (binding.state <> 'reclaimed' OR ${evidence?.repairFence ? sql`
+                binding.reclaimed_at >= (SELECT claimed_at FROM result_media_repairs
+                  WHERE id = ${evidence.repairFence.repairId}::uuid AND claim_token = ${evidence.repairFence.claimToken}::uuid)
+              ` : sql`false`})
+          `);
+          if (waiting.length) throw new ResultMediaStorageDependencyPendingError();
+          throw new Error("result media registration did not update its exact presentation row");
+        }
       }
     }
     const [stored] = await writeDb
-      .select({
-        id: resultMedia.id,
-        storageKey: resultMedia.storageKey,
-        mimeType: resultMedia.mimeType,
-        sha256: resultMedia.sha256,
-        byteSize: resultMedia.byteSize,
-      })
+      .select()
       .from(resultMedia)
       .where(
         and(
@@ -927,6 +963,12 @@ async function registerMedia(
       )
       .limit(1);
     if (!stored) throw new Error("registered result media row was not found");
+    if (!evidence?.preserveExistingAttemptMedia && (
+      stored.resultId !== resultId || stored.storageKey !== storageKey || stored.mimeType !== mimeType ||
+      stored.evidenceSha256 !== values.evidenceSha256 || stored.sha256 !== values.sha256 || stored.byteSize !== values.byteSize ||
+      stored.colorScaleId !== values.colorScaleId || stored.colorScaleVersion !== values.colorScaleVersion ||
+      stored.scaleVmin !== values.scaleVmin || stored.scaleVmax !== values.scaleVmax || stored.scalePolicy !== values.scalePolicy
+    )) throw new Error("result media registration did not commit the requested evidence and scale identity");
     return stored;
   };
 
@@ -961,6 +1003,15 @@ async function registerMedia(
   }
 
   const fence = evidence.repairFence;
+  // Keep the preceding presentation and its binding usable throughout cloud
+  // upload/readback. Publish the exact new row and binding together only after
+  // the object is verified and the live claim/scale checks pass again.
+  const objectStore = configuredResultMediaObjectStore();
+  if (!values.sha256 || values.byteSize == null || values.byteSize <= 0)
+    throw new Error("result media repair cannot publish an unverified artifact");
+  const object = objectStore ? await objectStore.putFile({
+    localPath: resultMediaLocalPath(storageKey), mimeType, sha256: values.sha256, byteSize: values.byteSize,
+  }) : null;
   const stored = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DB;
     await requireMediaRepairWriteFence(
@@ -969,9 +1020,14 @@ async function registerMedia(
       resultId,
       evidence.evidenceSha256,
     );
-    return write(tx);
+    const written = await write(tx);
+    if (object) await bindResultMediaObject(tx, {
+      resultMediaId: written.id, localStorageKey: written.storageKey, localPath: resultMediaLocalPath(written.storageKey),
+      mimeType: written.mimeType, sha256: written.sha256!, byteSize: written.byteSize!,
+    }, object);
+    return written;
   });
-  await persistObject(stored);
+  if (!object) await persistObject(stored);
 }
 
 function finiteNumber(value: unknown): value is number {
@@ -3350,6 +3406,7 @@ interface RepairFieldScalePlan {
   scale: SelectedFieldScale;
   created: boolean;
   evidenceSha256: string;
+  previousActiveScaleId: string | null;
 }
 
 /** Allocate one deterministic output directory for a multi-field batch.
@@ -3582,6 +3639,7 @@ async function rebalanceRepairFieldScales(
         group,
         created: false,
         evidenceSha256: ownedExtent.evidenceSha256,
+        previousActiveScaleId: active.id,
         scale: {
           id: active.id,
           version: active.version,
@@ -3639,6 +3697,7 @@ async function rebalanceRepairFieldScales(
       group,
       created: true,
       evidenceSha256: ownedExtent.evidenceSha256,
+      previousActiveScaleId: active?.id ?? null,
       scale: {
         id: created.id,
         version: created.version,
@@ -3722,6 +3781,15 @@ async function rebalanceRepairFieldScales(
           opts.repairSource.id,
           plan.evidenceSha256,
         );
+        const active = await tx.execute(sql`
+          SELECT id FROM field_color_scales
+          WHERE airfoil_id = ${plan.group.airfoilId}::uuid
+            AND simulation_preset_revision_id = ${plan.group.presetRevisionId}::uuid
+            AND field = ${plan.group.field} AND render_profile_key = ${DEFAULT_RENDER_PROFILE_KEY} AND active
+          FOR UPDATE
+        `);
+        if ((active[0]?.id ?? null) !== plan.previousActiveScaleId)
+          throw new Error("result media repair color scale changed during rendering");
         await tx
           .update(fieldColorScales)
           .set({ active: false })
@@ -3743,7 +3811,7 @@ async function rebalanceRepairFieldScales(
           .where(eq(fieldColorScales.id, plan.scale.id));
       });
     }
-    const registered = await Promise.all(
+    const registered = await Promise.allSettled(
       batch.map((plan) =>
         registerRenderedMediaSet(
           opts.db,
@@ -3754,7 +3822,11 @@ async function rebalanceRepairFieldScales(
         ),
       ),
     );
-    mediaCount += registered.reduce((sum, count) => sum + count, 0);
+    // Let every fenced write finish before releasing the repair. A real error
+    // outranks a storage wait; partial registration must not hide a failure.
+    const failed = registered.filter((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+    if (failed.length) throw (failed.find(entry => !(entry.reason instanceof ResultMediaStorageDependencyPendingError)) ?? failed[0]).reason;
+    mediaCount += registered.reduce((sum, entry) => sum + (entry.status === "fulfilled" ? entry.value : 0), 0);
   }
   return mediaCount;
 }
@@ -4174,6 +4246,19 @@ export async function repairDefaultMediaForStoredResult(opts: {
       `media-repair result ${opts.resultId} has no usable stored evidence manifest`,
     );
   }
+  const checkStorage = async (writeDb: DB) => {
+    if (opts.repairFence) await requireMediaRepairWriteFence(writeDb, opts.repairFence, result.id, manifest.sha256);
+    const waiting = await writeDb.execute(sql`
+      SELECT media.id FROM result_media media
+      JOIN result_media_storage_bindings binding ON binding.result_media_id = media.id
+      WHERE media.result_id = ${result.id}::uuid AND media.result_attempt_id = ${currentAttemptId}::uuid
+        AND media.render_profile_key = ${DEFAULT_RENDER_PROFILE_KEY} AND binding.state <> 'reclaimed'
+      LIMIT 1
+    `);
+    if (waiting.length) throw new ResultMediaStorageDependencyPendingError();
+  };
+  if (opts.repairFence) await opts.db.transaction(tx => checkStorage(tx as unknown as DB));
+  else await checkStorage(opts.db);
   const remote = await currentRemoteRenderPointer(
     opts.db,
     result.id,
@@ -4439,6 +4524,9 @@ export async function repairDefaultMediaForStoredResult(opts: {
       storageKey: resultMedia.storageKey,
       mimeType: resultMedia.mimeType,
       evidenceSha256: resultMedia.evidenceSha256,
+      colorScaleId: resultMedia.colorScaleId,
+      sha256: resultMedia.sha256,
+      byteSize: resultMedia.byteSize,
     })
     .from(resultMedia)
     .where(
@@ -4449,6 +4537,11 @@ export async function repairDefaultMediaForStoredResult(opts: {
       ),
     );
   const requiresVideo = attempt.unsteady;
+  const activeScales = await opts.db.select().from(fieldColorScales).where(and(
+    eq(fieldColorScales.airfoilId, result.airfoilId),
+    eq(fieldColorScales.simulationPresetRevisionId, presetRevisionId),
+    eq(fieldColorScales.renderProfileKey, DEFAULT_RENDER_PROFILE_KEY), eq(fieldColorScales.active, true),
+  ));
   for (const field of freshFields) {
     const required: Array<{
       kind: "image" | "video";
@@ -4468,7 +4561,9 @@ export async function repairDefaultMediaForStoredResult(opts: {
           media.role === expected.role &&
           media.storageKey.trim().length > 0 &&
           media.mimeType.startsWith(`${expected.kind}/`) &&
-          media.evidenceSha256 === manifest.sha256,
+          media.evidenceSha256 === manifest.sha256 &&
+          media.colorScaleId === activeScales.find(scale => scale.field === field)?.id &&
+          Boolean(media.sha256 && /^[a-f0-9]{64}$/i.test(media.sha256)) && (media.byteSize ?? 0) > 0,
       );
       if (!present) {
         throw new Error(

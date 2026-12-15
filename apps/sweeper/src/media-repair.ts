@@ -6,6 +6,7 @@ import {
   type DB,
   type ResultMediaRepairDiscoveryCursor,
   discoverMissingResultMediaRepairs,
+  deferClaimedResultMediaRepairForStorage,
   enqueuePrecalcVerifications,
   failClaimedResultMediaRepair,
   healExpiredResultMediaRepairClaims,
@@ -16,6 +17,7 @@ import {
   reconcileBlockedFinalMediaRepairVerifications,
   requeueLegacyResultMediaRenderTimeouts,
   resultMediaRepairs,
+  RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR,
   renewResultMediaRepairClaim,
   settleFinalUransVerificationAfterMediaRepair,
   satisfyPrecalcObligationFromAcceptedResult,
@@ -27,6 +29,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   publishRepairedResultAttempt,
   repairDefaultMediaForStoredResult,
+  ResultMediaStorageDependencyPendingError,
   verifyStoredDefaultMediaForResult,
 } from "./ingest";
 
@@ -359,9 +362,7 @@ async function repairClaimedResultMedia(
       .where(eq(resultMediaRepairs.id, claim.id))
       .limit(1);
     if (settled?.state !== "done") {
-      throw new Error(
-        "render returned but complete media could not be proven and the repair obligation did not settle",
-      );
+      throw new Error(RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR);
     }
     return {
       discovered: 0,
@@ -373,17 +374,17 @@ async function repairClaimedResultMedia(
       dirtyLanes: [...dirty.values()],
     };
   } catch (error) {
-    const state = await failClaimedResultMediaRepair(
-      db,
-      claim,
-      errorMessage(error),
-    );
+    const storagePending = error instanceof ResultMediaStorageDependencyPendingError;
+    const state = storagePending
+      ? await deferClaimedResultMediaRepairForStorage(db, claim)
+      : await failClaimedResultMediaRepair(db, claim, errorMessage(error));
     if (state === "retry_wait") retrying++;
     if (state === "blocked") {
       blocked++;
     }
-    console.error(
-      `[sweeper] result media repair ${state ?? "lost ownership"} ` +
+    const log = storagePending ? console.log : console.error;
+    log(
+      `[sweeper] result media repair ${storagePending && state ? "waiting for storage" : state ?? "lost ownership"} ` +
         `(repair ${claim.id}, result ${claim.resultId}, attempt ${claim.attemptCount}/${claim.maxAttempts}): ${errorMessage(error)}`,
     );
     return {

@@ -15,13 +15,18 @@ import { analysisContentHash } from "./analysis-target";
 import { exactValidSolverManifestSql } from "./evidence-manifest";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { unclaimedPreciseCompletionRetrySql } from "./progressive-completion-retry";
+import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
+import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
+import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
+import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
+import type { EngineExecutionStopProof } from "../../engine-client/src/types";
 import type { SimulationSetupSnapshot } from "./simulation-setup";
 import {
   recordSolverIncidentInTransaction,
   solverIncidentReason,
   URANS_RECOVERY_REMEDIATION_VERSION,
 } from "./solver-incidents";
-import { resultMediaRepairs } from "./schema";
+import { ALL_IMAGE_FIELDS, resultMediaRepairs } from "./schema";
 import { refreshFullUransRequestsForVerifyQueueInTransaction } from "./urans-ladder";
 
 export const MAX_RESULT_MEDIA_REPAIR_ATTEMPTS = 3;
@@ -98,6 +103,315 @@ export async function requeueRestoredProgressiveMediaRepair(
 
 export const RESULT_MEDIA_REPAIR_LEASE_MS = 10 * 60_000;
 export const RESULT_MEDIA_REPAIR_BACKOFF_MS = [30_000, 2 * 60_000] as const;
+export const RESULT_MEDIA_REPAIR_STORAGE_RETRY_MS = 2 * 60_000;
+export const RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR =
+  "render returned but complete media could not be proven and the repair obligation did not settle";
+
+export interface ReclaimedRansScaleMediaIdentity {
+  mediaId: string;
+  colorScaleId: string;
+  activeColorScaleId: string;
+  colorScaleVersion: number;
+  scaleVmin: number;
+  scaleVmax: number;
+  scalePolicy: string;
+  activeColorScaleVersion: number;
+  activeVmin: number;
+  activeVmax: number;
+  activePolicy: string;
+  blobId: string;
+  generation: string;
+  storageKey: string;
+  sha256: string;
+  byteSize: number;
+  /** Exact database timestamp text, preserving sub-millisecond precision. */
+  reclaimedAt: string;
+}
+
+export interface ReclaimedRansScaleRepairTarget {
+  resultId: string;
+  resultAttemptId: string;
+  repairId: string;
+  revisionId: string;
+  archiveId: string;
+  archiveBlobId: string;
+  archiveGeneration: string;
+  evidenceSignature: string;
+  blockedAt: string;
+  staleMedia: readonly ReclaimedRansScaleMediaIdentity[];
+}
+
+/** Opt-in recovery of the old silent registration failure. Never called by
+ * discovery. Both modes revalidate the complete pinned scope under locks; apply
+ * grants attempt 4 without erasing the three failures or changing any evidence.
+ * Requiring max_attempts=3 and reclaim AFTER the block makes replay impossible. */
+export async function requeueReclaimedRansScaleRepairs(db: DB, opts: {
+  mode: "dry-run" | "apply";
+  targets: readonly ReclaimedRansScaleRepairTarget[];
+  expectedCount: number;
+  expectedSignature: string;
+}) {
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+  const sha = /^[0-9a-f]{64}$/;
+  const timestamp = (value: unknown) => typeof value === "string" && value.length <= 64 && Number.isFinite(Date.parse(value));
+  if (!opts || !["dry-run", "apply"].includes(opts.mode) || !Array.isArray(opts.targets) ||
+      opts.targets.length < 1 || opts.targets.length > 16 || opts.expectedCount !== opts.targets.length ||
+      new Set(opts.targets.map(target => target?.resultId)).size !== opts.targets.length ||
+      opts.targets.some(target => !target ||
+        ![target.resultId, target.resultAttemptId, target.repairId, target.revisionId, target.archiveId, target.archiveBlobId].every(id => typeof id === "string" && uuid.test(id)) ||
+        typeof target.evidenceSignature !== "string" || !target.evidenceSignature.length || target.evidenceSignature.length > 2048 ||
+        !/^[1-9][0-9]{0,19}$/.test(target.archiveGeneration) || !timestamp(target.blockedAt) ||
+        !Array.isArray(target.staleMedia) || target.staleMedia.length < 1 || target.staleMedia.length > ALL_IMAGE_FIELDS.length ||
+        new Set(target.staleMedia.map((media: ReclaimedRansScaleMediaIdentity) => media?.mediaId)).size !== target.staleMedia.length ||
+        target.staleMedia.some((media: ReclaimedRansScaleMediaIdentity) => !media ||
+          ![media.mediaId, media.colorScaleId, media.activeColorScaleId, media.blobId].every(id => typeof id === "string" && uuid.test(id)) ||
+          media.colorScaleId === media.activeColorScaleId || !/^[1-9][0-9]{0,19}$/.test(media.generation) ||
+          !Number.isInteger(media.colorScaleVersion) || media.colorScaleVersion<1 ||
+          !Number.isInteger(media.activeColorScaleVersion) || media.activeColorScaleVersion<=media.colorScaleVersion ||
+          ![media.scaleVmin,media.scaleVmax,media.activeVmin,media.activeVmax].every(Number.isFinite) ||
+          media.scaleVmin>media.scaleVmax || media.activeVmin>media.activeVmax ||
+          !['sequential_zero','diverging_zero'].includes(media.scalePolicy) ||
+          !['sequential_zero','diverging_zero'].includes(media.activePolicy) ||
+          typeof media.storageKey !== "string" || !media.storageKey.trim() || media.storageKey.length > 2048 ||
+          !sha.test(media.sha256) || !Number.isSafeInteger(media.byteSize) || media.byteSize <= 0 || !timestamp(media.reclaimedAt))) ||
+      !sha.test(opts.expectedSignature) || analysisContentHash({ version: 1, kind: "reclaimed-rans-scale-repair",
+        targets: opts.targets, expectedCount: opts.expectedCount }) !== opts.expectedSignature)
+    throw new Error("Invalid pinned reclaimed RANS scale repair scope");
+
+  return db.transaction(async rawTx => {
+    const tx = rawTx as unknown as DB;
+    await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
+    if (!(await tryProgressiveAdmissionLock(tx))) throw new Error("Reclaimed RANS scale repair admission is busy");
+    const ids = sql.join(opts.targets.map(target => sql`${target.resultId}::uuid`), sql`, `);
+    const attemptIds = sql.join(opts.targets.map(target => sql`${target.resultAttemptId}::uuid`), sql`, `);
+    // Follow progressive publication's epoch -> campaign -> source -> result
+    // lock order. These are metadata-only locks, never solver ownership.
+    const scope = sql`SELECT generation.epoch_id, generation.campaign_id
+      FROM result_attempts raw JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=raw.id
+      JOIN progressive_cfd_attempts original ON original.token=evidence.attempt_token
+      JOIN progressive_cfd_units unit ON unit.id=original.unit_id
+      JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id
+      WHERE raw.id IN (${attemptIds}) AND raw.result_id IN (${ids})`;
+    await tx.execute(sql`SELECT id FROM calculation_epochs WHERE id IN (SELECT epoch_id FROM (${scope}) owned)
+      ORDER BY id FOR SHARE`);
+    await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id IN (SELECT campaign_id FROM (${scope}) owned)
+      ORDER BY id FOR UPDATE`);
+    await tx.execute(sql`SELECT generation.id FROM result_attempts raw
+      JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=raw.id
+      JOIN progressive_cfd_attempts original ON original.token=evidence.attempt_token
+      JOIN progressive_cfd_units unit ON unit.id=original.unit_id
+      JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id
+      JOIN sim_jobs producer ON producer.id=original.sim_job_id
+      WHERE raw.id IN (${attemptIds}) AND raw.result_id IN (${ids}) ORDER BY raw.result_id
+      FOR UPDATE OF generation,work,unit,original,producer`);
+    await acquireResultEvidenceLocks(tx, opts.targets.map(target => target.resultId));
+    await tx.execute(sql`SELECT id FROM results WHERE id IN (${ids}) ORDER BY id FOR UPDATE`);
+    await tx.execute(sql`SELECT id FROM result_media_repairs WHERE result_id IN (${ids}) ORDER BY id FOR UPDATE`);
+
+    for (const target of [...opts.targets].sort((a, b) => a.resultId.localeCompare(b.resultId))) {
+      const [source] = await tx.execute(sql`
+        SELECT target.id AS target_id, target.physical, recipe.id AS recipe_id, recipe.source_revision_id,
+          recipe.recipe AS execution_recipe, unit.recipe AS unit_recipe, revision.snapshot,
+          stopped.proof AS stop_proof, stopped.proof_signature AS stop_signature, producer.id AS job_id,
+          dispatch.envelope, dispatch.content_signature AS assignment_signature, dispatch.solver_id, dispatch.promise_id,
+          r.chord, r.speed, evidence.evidence_signature AS payload_signature, ${attemptDigestColumns(sql`attempt`, true)}
+        FROM result_media_repairs repair
+        JOIN results r ON r.id=repair.result_id AND r.simulation_preset_revision_id=${target.revisionId}::uuid
+        JOIN result_attempts attempt ON attempt.id=repair.result_attempt_id AND attempt.result_id=r.id
+          AND attempt.airfoil_id=r.airfoil_id AND attempt.aoa_deg=r.aoa_deg
+          AND attempt.simulation_preset_revision_id=r.simulation_preset_revision_id
+        JOIN result_classifications classification ON classification.result_attempt_id=attempt.id
+          AND classification.state='accepted' AND cardinality(classification.reasons)=0
+          AND classification.airfoil_id=attempt.airfoil_id AND classification.simulation_preset_revision_id=attempt.simulation_preset_revision_id
+          AND classification.aoa_deg=attempt.aoa_deg
+        JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=attempt.id
+        JOIN progressive_cfd_attempts original ON original.token=evidence.attempt_token AND original.sim_job_id=attempt.sim_job_id
+          AND original.outcome='failed' AND original.finished_at IS NOT NULL
+        JOIN progressive_cfd_units unit ON unit.id=original.unit_id AND unit.aoa_deg=attempt.aoa_deg
+          AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
+        JOIN progressive_work work ON work.id=unit.work_id AND work.stage=3
+        JOIN progressive_generations generation ON generation.id=work.generation_id AND NOT generation.benchmark_only
+        JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+        JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id AND campaign.current_plan_revision_id=generation.plan_revision_id
+        JOIN progressive_generation_targets scope ON scope.generation_id=generation.id AND scope.target_id=work.target_id
+          AND attempt.aoa_deg=ANY(scope.angles)
+        JOIN polar_analysis_targets target ON target.id=work.target_id AND target.airfoil_id=attempt.airfoil_id
+        JOIN progressive_cfd_execution_recipes recipe ON recipe.id=original.execution_recipe_id
+          AND recipe.source_revision_id=scope.revision_id AND recipe.execution_revision_id=attempt.simulation_preset_revision_id
+        JOIN simulation_preset_revisions revision ON revision.id=attempt.simulation_preset_revision_id
+        JOIN sim_jobs producer ON producer.id=original.sim_job_id AND producer.engine_job_id=attempt.engine_job_id
+          AND producer.campaign_id=campaign.id AND producer.airfoil_id=attempt.airfoil_id
+          AND producer.simulation_preset_revision_id=recipe.execution_revision_id
+          AND producer.status IN ('done','failed','cancelled') AND producer."ingestedAt" IS NOT NULL
+          AND (producer.ingest_lease_expires_at<=clock_timestamp() OR
+            (producer.ingest_lease_token IS NULL AND producer.ingest_lease_expires_at IS NULL))
+        JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=producer.id
+          AND stopped.engine_job_id=producer.engine_job_id AND stopped.epoch_id=epoch.id
+        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=producer.id
+        JOIN registered_remote_solvers sender ON sender.id=dispatch.solver_id AND sender.revoked_at IS NULL
+        JOIN sync_sweep_promises promise ON promise.id=dispatch.promise_id AND promise.registered_solver_id=sender.id
+          AND promise.status<>'active'
+        JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id=producer.id
+          AND receipt.result_attempt_id=attempt.id AND NOT receipt.storage_only
+        JOIN solver_evidence_archives archive ON archive.id=${target.archiveId}::uuid
+          AND archive.result_id=r.id AND archive.result_attempt_id=attempt.id AND archive.state='current'
+        JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id AND blob.id=${target.archiveBlobId}::uuid
+          AND blob.generation=${target.archiveGeneration} AND blob.backend='gcs' AND blob.compression='zstd'
+          AND blob.mime_type='application/zstd' AND blob.generation ~ '^[1-9][0-9]{0,19}$'
+          AND length(trim(blob.bucket))>0 AND length(trim(blob.object_key))>0
+          AND blob."verifiedAt" IS NOT NULL AND blob.sha256 ~ '^[0-9a-f]{64}$' AND blob.byte_size>0
+          AND blob.uncompressed_tar_sha256 ~ '^[0-9a-f]{64}$' AND blob.uncompressed_tar_byte_size>0
+        JOIN solver_evidence_artifacts bundle ON bundle.id=archive.source_artifact_id
+          AND bundle.result_id=r.id AND bundle.result_attempt_id=attempt.id AND bundle.kind IN ('engine_bundle','openfoam_bundle')
+          AND bundle.airfoil_id=attempt.airfoil_id AND bundle.aoa_deg=attempt.aoa_deg
+          AND bundle.sim_job_id=producer.id AND bundle.engine_job_id=attempt.engine_job_id AND bundle.engine_case_slug=attempt.engine_case_slug
+          AND bundle.sha256=blob.sha256 AND bundle.byte_size=blob.byte_size
+        JOIN solver_evidence_artifacts manifest ON manifest.result_id=r.id AND manifest.result_attempt_id=attempt.id
+          AND manifest.kind='manifest' AND bundle.metadata->>'manifestSha256'=manifest.sha256
+          AND bundle.metadata->>'manifestByteSize'=manifest.byte_size::text AND coalesce(bundle.metadata->>'evidenceBase','')<>''
+        JOIN solver_evidence_artifact_members member ON member.archive_id=archive.id
+          AND member.artifact_id=manifest.id AND member.member_path='evidence_manifest.json'
+        JOIN sync_brokered_evidence_uploads upload ON upload.id::text=bundle.metadata->>'remoteEvidenceUploadId'
+          AND upload.state='bound' AND upload.canonical_result_id=r.id AND upload.canonical_result_attempt_id=attempt.id
+          AND upload.canonical_artifact_id=bundle.id AND upload.solver_id=sender.id AND upload.promise_id=promise.id
+          AND upload.bucket=blob.bucket AND upload.object_key=blob.object_key AND upload.generation=blob.generation
+          AND upload.stored_sha256=blob.sha256 AND upload.stored_byte_size=blob.byte_size
+          AND upload.tar_sha256=blob.uncompressed_tar_sha256 AND upload.tar_byte_size=blob.uncompressed_tar_byte_size
+          AND upload.crc32c=blob.crc32c AND upload.verified_at IS NOT NULL
+          AND upload.manifest_sha256=manifest.sha256 AND upload.manifest_byte_size=manifest.byte_size
+          AND upload.remote_result_id=receipt.remote_result_id AND upload.remote_result_attempt_id=receipt.remote_result_attempt_id
+          AND upload.engine_job_id=attempt.engine_job_id AND upload.engine_case_slug=attempt.engine_case_slug AND upload.aoa_deg=attempt.aoa_deg
+        WHERE repair.id=${target.repairId}::uuid AND repair.result_id=${target.resultId}::uuid
+          AND repair.result_attempt_id=${target.resultAttemptId}::uuid AND repair.evidence_signature=${target.evidenceSignature}
+          AND repair.state='blocked' AND repair.attempt_count=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS}
+          AND repair.max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS} AND repair.claim_token IS NULL AND repair.claim_expires_at IS NULL
+          AND repair.claimed_at IS NULL AND repair.completed_at IS NULL AND repair.downstream_finalized_at IS NULL
+          AND repair.last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR} AND repair."updatedAt"=${target.blockedAt}::timestamptz
+          AND repair.evidence_signature=concat_ws(':',attempt.engine_job_id,attempt.engine_case_slug,manifest.sha256)
+          AND attempt.status='done' AND attempt.source='solved' AND attempt.regime='rans'
+          AND attempt.evidence_payload->>'fidelity'='rans' AND attempt.valid_for_polar AND attempt.converged
+          AND attempt.unsteady IS NOT TRUE AND attempt.stalled IS NOT TRUE AND attempt.error IS NULL
+          AND ${exactValidSolverManifestSql(sql`r.id`, sql`attempt.id`)}
+          AND producer.request_payload->'progressive'=dispatch.envelope->'scope'
+          AND producer.request_payload->'engineRequest'=dispatch.envelope->'request'
+          AND producer.engine_job_id=producer.id::text
+          AND producer.request_payload#>>'{progressive,executionId}'=producer.id::text
+          AND producer.request_payload#>>'{engineRequest,execution_id}'=producer.id::text
+          AND producer.request_payload#>>'{progressive,epochId}'=epoch.id::text
+          AND producer.request_payload#>>'{progressive,generationId}'=generation.id::text
+          AND producer.request_payload#>>'{progressive,targetId}'=work.target_id
+          AND producer.request_payload#>>'{progressive,stage}'='3'
+          AND producer.request_payload#>>'{progressive,recipeId}'=recipe.id
+          AND (producer.request_payload#>'{progressive,tokens}') ? original.token::text
+          AND producer.request_payload#>>'{engineRequest,solver,flow_solver_family}'=recipe.recipe#>>'{selection,solver}'
+          AND coalesce(producer.request_payload#>'{engineRequest,solver,force_transient}','false'::jsonb)='false'::jsonb
+          AND (
+            (r.status='pending' AND r.current_result_attempt_id IS NULL AND r.sim_job_id IS NULL
+              AND (unit.state='gap' OR ${unclaimedPreciseCompletionRetrySql("original")})
+              AND work.state IN ('pending','gap') AND ${effectiveProgressiveStageSql()}=3
+              AND generation.status='active' AND campaign.status IN ('active','attention','paused'))
+            OR (r.status='done' AND r.current_result_attempt_id=attempt.id AND r.sim_job_id=producer.id
+              AND unit.state='complete' AND generation.status IN ('active','complete')
+              AND campaign.status IN ('active','attention','paused','completed')
+              AND EXISTS (SELECT FROM progressive_cfd_evidence_reuses reuse WHERE reuse.successor_unit_id=unit.id
+                AND reuse.source_attempt_token=original.token AND reuse.source_result_attempt_id=attempt.id
+                AND reuse.source_evidence_signature=evidence.evidence_signature AND reuse.source_generation_id=generation.id
+                AND reuse.source_execution_recipe_id=recipe.id))
+          )
+          AND NOT EXISTS (SELECT FROM result_attempts newer WHERE newer.result_id=r.id
+            AND (newer."createdAt",newer.id)>(attempt."createdAt",attempt.id))
+          AND NOT EXISTS (SELECT FROM progressive_cfd_attempts newer WHERE newer.unit_id=unit.id
+            AND (newer.started_at,newer.token)>(original.started_at,original.token))
+          AND NOT EXISTS (SELECT FROM progressive_cfd_units owned JOIN progressive_work owned_work ON owned_work.id=owned.work_id
+            WHERE owned_work.target_id=work.target_id AND owned.aoa_deg=unit.aoa_deg
+              AND (owned.lease_token IS NOT NULL OR owned.lease_owner IS NOT NULL OR owned.lease_until IS NOT NULL
+                OR EXISTS (SELECT FROM progressive_cfd_attempts live WHERE live.unit_id=owned.id AND live.outcome='running')))
+          AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id=unit.id)
+          AND NOT EXISTS (SELECT FROM sync_sweep_promise_points point JOIN sync_sweep_promises active ON active.id=point.promise_id
+            WHERE point.airfoil_id=r.airfoil_id AND point.simulation_preset_revision_id=r.simulation_preset_revision_id
+              AND point.aoa_deg=r.aoa_deg AND point.status='active' AND active.status='active' AND active."expiresAt">clock_timestamp())
+          AND NOT EXISTS (SELECT FROM sim_precalc_obligations obligation WHERE obligation.airfoil_id=r.airfoil_id
+            AND obligation.revision_id=r.simulation_preset_revision_id AND obligation.aoa_deg=r.aoa_deg AND obligation.state IN ('pending','running','blocked'))
+          AND NOT EXISTS (SELECT FROM result_review_verdicts review WHERE review.result_id=r.id AND review."revokedAt" IS NULL AND review.verdict IN ('exclude','defer'))
+          AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries delivered WHERE delivered.result_id=r.id
+            AND delivered.result_attempt_id=attempt.id AND delivered.state IN ('delivered','superseded'))
+          AND NOT EXISTS (SELECT FROM result_media_repairs active JOIN results owned ON owned.id=active.result_id
+            WHERE active.state='running' AND owned.airfoil_id=r.airfoil_id AND owned.simulation_preset_revision_id=r.simulation_preset_revision_id)
+          AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines quarantine WHERE quarantine.engine_job_id=attempt.engine_job_id AND quarantine.engine_case_slug=attempt.engine_case_slug)
+          AND NOT EXISTS (SELECT FROM solver_evidence_orphan_quarantines quarantine WHERE quarantine.engine_job_id=attempt.engine_job_id AND quarantine.engine_case_slug=attempt.engine_case_slug)
+      `);
+      if (!source || analysisContentHash(source.physical) !== source.target_id ||
+          analysisContentHash(source.execution_recipe) !== analysisContentHash(source.unit_recipe) ||
+          analysisContentHash({ sourceRevisionId: source.source_revision_id, recipe: source.execution_recipe }) !== source.recipe_id ||
+          !matchesOriginalAttemptDigest(source, source.payload_signature))
+        throw new Error("Pinned reclaimed RANS scale repair source refused; no repairs changed");
+      const proof = source.stop_proof as EngineExecutionStopProof;
+      if (!proof || analysisContentHash(proof) !== source.stop_signature || proof.job_id !== source.job_id ||
+          proof.ownership_basis === 'never_started_cancellation_fence')
+        throw new Error("Pinned reclaimed RANS scale repair stop proof refused");
+      validateProgressiveExecutionStopProof(proof);
+      verifyProgressiveRemoteExecution(source.envelope, { executionId: String(source.job_id),
+        solverId: String(source.solver_id), promiseId: String(source.promise_id), contentSignature: String(source.assignment_signature) });
+      const snapshot = source.snapshot as Partial<SimulationSetupSnapshot> | null;
+      const chord = snapshot?.referenceGeometry?.referenceLengthM, speed = snapshot?.flowState?.speedMps;
+      if (snapshot?.referenceGeometry?.referenceLengthKind !== 'chord' || typeof chord !== 'number' || !Number.isFinite(chord) || chord<=0 ||
+          typeof speed !== 'number' || !Number.isFinite(speed) || speed<=0 ||
+          (source.chord != null && source.chord !== chord) || (source.speed != null && source.speed !== speed))
+        throw new Error("Pinned reclaimed RANS scale repair physical context refused");
+
+      const media = await tx.execute(sql`
+        SELECT media.id AS "mediaId", media.color_scale_id AS "colorScaleId", active.id AS "activeColorScaleId",
+          media.color_scale_version AS "colorScaleVersion",media.scale_vmin AS "scaleVmin",media.scale_vmax AS "scaleVmax",media.scale_policy AS "scalePolicy",
+          active.version AS "activeColorScaleVersion",active.vmin AS "activeVmin",active.vmax AS "activeVmax",active.scale_policy AS "activePolicy",
+          binding.blob_id AS "blobId", blob.generation, media.storage_key AS "storageKey", media.sha256,
+          media.byte_size AS "byteSize", binding.reclaimed_at::text AS "reclaimedAt",
+          binding.reclaimed_at>repair."updatedAt" AS changed
+        FROM result_media_repairs repair JOIN result_media media ON media.result_id=repair.result_id
+          AND media.result_attempt_id=repair.result_attempt_id AND media.render_profile_key='default:v1:zoom2'
+          AND media.kind='image' AND media.role='instantaneous'
+        JOIN result_field_extents extent ON extent.result_id=media.result_id AND extent.result_attempt_id=media.result_attempt_id
+          AND extent.field=media.field AND extent.render_profile_key=media.render_profile_key AND extent.evidence_sha256=media.evidence_sha256
+          AND extent.finite_count>0 AND extent.vmin>'-Infinity'::float8 AND extent.vmax<'Infinity'::float8 AND extent.vmin<=extent.vmax
+        JOIN solver_evidence_artifacts manifest ON manifest.result_id=media.result_id AND manifest.result_attempt_id=media.result_attempt_id
+          AND manifest.kind='manifest' AND manifest.sha256=media.evidence_sha256
+        JOIN field_color_scales active ON active.airfoil_id=extent.airfoil_id AND active.simulation_preset_revision_id=extent.simulation_preset_revision_id
+          AND active.field=extent.field AND active.render_profile_key=extent.render_profile_key AND active.active AND active.status='active'
+        JOIN field_color_scales prior ON prior.id=media.color_scale_id AND prior.airfoil_id=active.airfoil_id
+          AND prior.simulation_preset_revision_id=active.simulation_preset_revision_id AND prior.field=active.field
+          AND prior.render_profile_key=active.render_profile_key AND prior.version=media.color_scale_version
+          AND prior.vmin=media.scale_vmin AND prior.vmax=media.scale_vmax AND prior.scale_policy=media.scale_policy
+        JOIN result_media_storage_bindings binding ON binding.result_media_id=media.id AND binding.local_storage_key=media.storage_key
+          AND binding.state='reclaimed' AND binding.claim_token IS NULL AND binding.claim_expires_at IS NULL AND binding.error IS NULL
+        JOIN result_media_blobs blob ON blob.id=binding.blob_id AND blob.sha256=media.sha256 AND blob.byte_size=media.byte_size
+          AND blob.mime_type=media.mime_type AND blob."verifiedAt" IS NOT NULL AND blob.generation ~ '^[1-9][0-9]{0,19}$'
+        JOIN result_media_storage_uploads upload ON upload.result_media_id=media.id AND upload.state='bound' AND upload.error IS NULL
+        WHERE repair.id=${target.repairId}::uuid AND media.sha256 ~ '^[0-9a-f]{64}$' AND media.byte_size>0
+          AND media.mime_type LIKE 'image/%' AND media.field IN (${sql.join(ALL_IMAGE_FIELDS.map(field => sql`${field}`), sql`,`)})
+        ORDER BY media.id FOR SHARE OF media,binding,active,prior
+      `);
+      const stale = media.filter(row => row.colorScaleId !== row.activeColorScaleId);
+      const normalize = (rows: readonly ReclaimedRansScaleMediaIdentity[]) => [...rows].sort((a,b) => a.mediaId.localeCompare(b.mediaId));
+      const observed = stale.map(({ changed: _changed, ...identity }) => ({ ...identity, byteSize: Number(identity.byteSize) }) as unknown as ReclaimedRansScaleMediaIdentity);
+      if (media.length !== ALL_IMAGE_FIELDS.length || !stale.length || stale.some(row => row.changed !== true) ||
+          analysisContentHash(normalize(observed)) !== analysisContentHash(normalize(target.staleMedia)))
+        throw new Error("Pinned reclaimed RANS scale repair media refused; no repairs changed");
+    }
+    if (opts.mode === 'apply') {
+      const changed = await tx.execute(sql`UPDATE result_media_repairs SET state='pending',
+        max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS + 1}, last_error=NULL,
+        next_attempt_at=clock_timestamp(), completed_at=NULL, downstream_finalized_at=NULL,"updatedAt"=clock_timestamp()
+        WHERE result_id IN (${ids}) AND state='blocked' AND attempt_count=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS}
+          AND max_attempts=${MAX_RESULT_MEDIA_REPAIR_ATTEMPTS} AND last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR}
+        RETURNING id`);
+      if (changed.length !== opts.expectedCount) throw new Error("Pinned reclaimed RANS scale repair changed during recovery");
+    }
+    return { mode: opts.mode, eligible: opts.targets.length, requeued: opts.mode === 'apply' ? opts.targets.length : 0,
+      resultIds: opts.targets.map(target => target.resultId), scopeSignature: opts.expectedSignature };
+  });
+}
 export const RESULT_MEDIA_LOCAL_BYTES_UNAVAILABLE_MARKER =
   "result-media-local-bytes-unavailable";
 export const LEGACY_RESULT_MEDIA_RENDER_TIMEOUT_MARKER =
@@ -1325,6 +1639,33 @@ function backoffForAttempt(attemptCount: number): number {
       )
     ] ?? 2 * 60_000
   );
+}
+
+/** Refund only this live claim's admission, then yield its scope to unrelated
+ * work. Reclaim is an independent storage dependency, not a render failure. */
+export async function deferClaimedResultMediaRepairForStorage(
+  db: DB,
+  repair: Pick<ResultMediaRepair, "id" | "resultAttemptId" | "evidenceSignature" | "attemptCount" | "claimToken">,
+): Promise<"retry_wait" | null> {
+  if (!repair.claimToken) return null;
+  const rows = await db.execute(sql`
+    UPDATE result_media_repairs repair SET state = 'retry_wait', attempt_count = attempt_count - 1,
+      claim_token = NULL, claimed_at = NULL, claim_expires_at = NULL,
+      next_attempt_at = clock_timestamp() + ${RESULT_MEDIA_REPAIR_STORAGE_RETRY_MS} * interval '1 millisecond',
+      last_error = 'result-media-storage-dependency-pending: waiting for prior media local reclaim',
+      "updatedAt" = clock_timestamp()
+    WHERE id = ${repair.id}::uuid AND state = 'running' AND claim_token = ${repair.claimToken}::uuid
+      AND claim_expires_at > clock_timestamp() AND result_attempt_id = ${repair.resultAttemptId}::uuid
+      AND evidence_signature = ${repair.evidenceSignature}
+      AND attempt_count = ${repair.attemptCount} AND attempt_count > 0
+      AND EXISTS (SELECT FROM result_media media
+        JOIN result_media_storage_bindings binding ON binding.result_media_id=media.id
+        WHERE media.result_id=repair.result_id AND media.result_attempt_id=repair.result_attempt_id
+          AND media.render_profile_key='default:v1:zoom2'
+          AND (binding.state<>'reclaimed' OR binding.reclaimed_at>=repair.claimed_at))
+    RETURNING id
+  `);
+  return rows.length === 1 ? "retry_wait" : null;
 }
 
 export async function failClaimedResultMediaRepair(

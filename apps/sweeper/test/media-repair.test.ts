@@ -10,6 +10,7 @@ import {
   completeSatisfiedResultMediaRepair,
   createClient,
   discoverMissingResultMediaRepairs,
+  deferClaimedResultMediaRepairForStorage,
   failClaimedResultMediaRepair,
   fieldColorScales,
   forceHistory,
@@ -19,6 +20,8 @@ import {
   mediums,
   renewResultMediaRepairClaim,
   RESULT_MEDIA_LOCAL_BYTES_UNAVAILABLE_MARKER,
+  RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR,
+  RESULT_MEDIA_REPAIR_STORAGE_RETRY_MS,
   resultClassifications,
   resultAttempts,
   resultFieldExtents,
@@ -56,9 +59,11 @@ import {
   type DB,
   type LegacyResultMediaPhysicalRecoveryTarget,
   type ResultMediaRepairDiscoveryCursor,
+  type ReclaimedRansScaleRepairTarget,
   refreshPolarCacheForRevision,
   requeueLegacyResultMediaRenderTimeouts,
   requeueLegacyResultMediaPhysicalContext,
+  requeueReclaimedRansScaleRepairs,
   satisfyPrecalcObligationFromAcceptedResult,
   satisfiedResultMediaRepairs,
   withEvidenceArtifactWriteLocks,
@@ -107,11 +112,14 @@ import { classifyRetainedProgressiveEvidence, type RetainedProgressiveClassifica
 
 import {
   finalizeSatisfiedResultMediaRepairs,
+  repairNextResultMediaClaim,
   resultMediaRepairTick,
 } from "../src/media-repair";
 import { publishRepairedResultAttempt, repairDefaultMediaForStoredResult } from "../src/ingest";
 import { buildPolarRequest } from "../src/build-request";
-import { bindResultMediaObject } from "../src/media-object-store";
+import { bindResultMediaObject, processResultMediaLocalReclaims,
+  type ResultMediaObjectInput, type StoredResultMediaObject, type ResultMediaObjectStore } from "../src/media-object-store";
+import * as mediaObjectStorage from "../src/media-object-store";
 
 // Keep the real public route and database reader on the same rollback
 // connection as each recovery journey. No result or attempt response is mocked.
@@ -823,6 +831,51 @@ function engineWith(
       : async (jobId: string, request: RenderDefaultMediaRequest) =>
           completeMediaResponse(jobId, request),
   } as unknown as EngineClient;
+}
+
+/** Use the real binding/reclaim transactions with deterministic object-service
+ * receipts. Network transport is covered separately by media-object-store.test. */
+function storedMediaObject(input: Pick<ResultMediaObjectInput, "localPath" | "mimeType" | "sha256" | "byteSize">): StoredResultMediaObject {
+  const bytes = readFileSync(input.localPath);
+  expect(createHash("sha256").update(bytes).digest("hex")).toBe(input.sha256);
+  expect(bytes.byteLength).toBe(input.byteSize);
+  return { backend: "gcs", bucket: "scale-repair-test", objectKey: `media/sha256/${input.sha256}`,
+    generation: String(BigInt(`0x${input.sha256.slice(0, 12)}`) + 1n), sha256: input.sha256,
+    byteSize: input.byteSize, mimeType: input.mimeType, crc32c: "AAAAAA==", verifiedAt: new Date() };
+}
+
+async function pinReclaimedScaleRepair(connection: DB, fixture: Fixture): Promise<ReclaimedRansScaleRepairTarget> {
+  const [owner] = await connection.execute(querySql`
+    SELECT repair.id AS "repairId",repair."updatedAt"::text AS "blockedAt",repair.evidence_signature AS "evidenceSignature",
+      raw.simulation_preset_revision_id AS "revisionId",archive.id AS "archiveId",archive.blob_id AS "archiveBlobId",
+      blob.generation AS "archiveGeneration"
+    FROM result_media_repairs repair JOIN result_attempts raw ON raw.id=repair.result_attempt_id
+    JOIN solver_evidence_archives archive ON archive.result_attempt_id=raw.id AND archive.state='current'
+    JOIN solver_evidence_blobs blob ON blob.id=archive.blob_id WHERE repair.result_id=${fixture.resultId}::uuid
+  `);
+  const rows = await connection.execute(querySql`
+    SELECT media.id AS "mediaId",media.color_scale_id AS "colorScaleId",active.id AS "activeColorScaleId",
+      media.color_scale_version AS "colorScaleVersion",media.scale_vmin AS "scaleVmin",media.scale_vmax AS "scaleVmax",media.scale_policy AS "scalePolicy",
+      active.version AS "activeColorScaleVersion",active.vmin AS "activeVmin",active.vmax AS "activeVmax",active.scale_policy AS "activePolicy",
+      binding.blob_id AS "blobId",blob.generation,media.storage_key AS "storageKey",media.sha256,
+      media.byte_size AS "byteSize",binding.reclaimed_at::text AS "reclaimedAt"
+    FROM result_media media JOIN result_field_extents extent ON extent.result_attempt_id=media.result_attempt_id AND extent.field=media.field
+      AND extent.render_profile_key=media.render_profile_key
+    JOIN field_color_scales active ON active.airfoil_id=extent.airfoil_id AND active.simulation_preset_revision_id=extent.simulation_preset_revision_id
+      AND active.field=extent.field AND active.render_profile_key=extent.render_profile_key AND active.active
+    JOIN result_media_storage_bindings binding ON binding.result_media_id=media.id
+    JOIN result_media_blobs blob ON blob.id=binding.blob_id
+    WHERE media.result_attempt_id=${fixture.resultAttemptId}::uuid AND media.color_scale_id<>active.id ORDER BY media.id
+  `);
+  return { resultId: fixture.resultId, resultAttemptId: fixture.resultAttemptId, ...owner,
+    staleMedia: rows.map(row => ({ ...row, byteSize: Number(row.byteSize), reclaimedAt: row.reclaimedAt ?? owner.blockedAt })),
+  } as unknown as ReclaimedRansScaleRepairTarget;
+}
+
+function pinnedScaleRepair(targets: ReclaimedRansScaleRepairTarget[]) {
+  return { targets, expectedCount: targets.length, expectedSignature: analysisContentHash({
+    version: 1, kind: "reclaimed-rans-scale-repair", targets, expectedCount: targets.length,
+  }) };
 }
 
 function steadyRecoveryHold(cl = 0.81) {
@@ -6337,7 +6390,233 @@ describe("durable result media repair", () => {
       .from(resultMediaRepairs)
       .where(eq(resultMediaRepairs.resultId, first.resultId));
     expect(firstRepair.state).toBe("pending");
+    const before = await db.select().from(resultMedia).where(eq(resultMedia.resultAttemptId, first.resultAttemptId)).orderBy(resultMedia.id);
+    let injected = false;
+    const racingEngine = engineWith({ render: async (job, request) => {
+      // Storage can bind the preceding media AFTER the repair's early storage
+      // preflight. The conditional update must report that miss explicitly.
+      for (const media of before) {
+        const input = { resultMediaId: media.id, localStorageKey: media.storageKey,
+          localPath: resolve(MEDIA_ROOT, media.storageKey), mimeType: media.mimeType, sha256: media.sha256!, byteSize: media.byteSize! };
+        await bindResultMediaObject(db, input, storedMediaObject(input));
+      }
+      injected = true;
+      return completeMediaResponse(job, request);
+    } });
+    expect(await resultMediaRepairTick(db, racingEngine, { resultId: first.resultId }))
+      .toMatchObject({ claimed: true, retrying: 1, repairedMedia: 0, blocked: 0 });
+    expect(injected).toBe(true);
+    expect(await db.select().from(resultMedia).where(eq(resultMedia.resultAttemptId, first.resultAttemptId)).orderBy(resultMedia.id)).toEqual(before);
+    expect((await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, firstRepair.id)))[0])
+      .toMatchObject({ state: "retry_wait", attemptCount: 0, maxAttempts: 3 });
+    const bindings = await db.select().from(resultMediaStorageBindings).where(inArray(resultMediaStorageBindings.resultMediaId, before.map(media => media.id)));
+    mediaBlobIds.push(...bindings.map(binding => binding.blobId));
   });
+
+  it.each([false, true])("waits for reclaim and recovers exactly one stale RANS presentation through public reads (already selected: %s)", async selected => {
+    const store = { putFile: vi.fn(async (input: ResultMediaObjectInput) => storedMediaObject(input)) } as unknown as ResultMediaObjectStore;
+    const configured = vi.spyOn(mediaObjectStorage, "configuredResultMediaObjectStore").mockReturnValue(store);
+    try {
+      await withUnclassifiedSteadyRecovery(`reclaimed-scale-${selected}`, async (connection, { fixtures: [first, second], jobId, scope }) => {
+        await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId] });
+        const sourceBefore = await steadyRecoverySnapshot(connection, jobId, scope.generationId);
+        const narrow = Object.fromEntries(ALL_IMAGE_FIELDS.map(field => [field, {
+          min: field === "pressure" ? -3 : 0, max: field === "velocity_magnitude" ? 39.35855 : 2, finite_count: 500,
+        }])) as NonNullable<FieldExtentsResponse["fields"]>;
+        const wide = { ...narrow, velocity_magnitude: { min: 0, max: 41.70438, finite_count: 500 },
+          pressure: { min: -8, max: 6, finite_count: 500 }, turbulent_viscosity: { min: 0, max: 4, finite_count: 500 } };
+        const engine = engineWith({
+          extents: async (_job, request) => ({ fields: request.case_slug === second.caseSlug ? wide : narrow }),
+          render: async (job, request) => completeMediaResponse(job, { ...request, case_slug: `${request.case_slug}/v${request.scale_version}` }),
+        });
+        const render = vi.spyOn(engine, "renderDefaultMedia");
+        if (selected) {
+          expect(await resultMediaRepairTick(connection, engine, { resultId: first.resultId })).toMatchObject({ finalized: 1, repairedMedia: 8 });
+        } else {
+          expect(await discoverMissingResultMediaRepairs(connection, { resultId: first.resultId })).toBe(1);
+          const claim = (await claimNextResultMediaRepair(connection, { resultId: first.resultId }))!;
+          await repairDefaultMediaForStoredResult({ db: connection, engine, resultId: first.resultId, resultAttemptId: first.resultAttemptId,
+            heartbeat: async () => undefined, repairFence: { repairId: claim.id, resultAttemptId: claim.resultAttemptId,
+              evidenceSignature: claim.evidenceSignature, claimToken: claim.claimToken! } });
+          expect(await completeSatisfiedResultMediaRepair(connection, claim.id, claim.resultAttemptId, claim.evidenceSignature)).toBe(true);
+        }
+        const oldMedia = await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId, first.resultAttemptId)).orderBy(resultMedia.id);
+        const oldBindings = await connection.select().from(resultMediaStorageBindings)
+          .where(inArray(resultMediaStorageBindings.resultMediaId, oldMedia.map(row => row.id))).orderBy(resultMediaStorageBindings.resultMediaId);
+        const oldBlobs = await connection.select().from(resultMediaBlobs).where(inArray(resultMediaBlobs.id, oldBindings.map(row => row.blobId))).orderBy(resultMediaBlobs.id);
+        expect(oldMedia).toHaveLength(8);
+        expect(oldBindings).toHaveLength(8);
+        expect(oldBindings.every(row => row.state === "pending")).toBe(true);
+        expect(await resultMediaRepairTick(connection, engine, { resultId: second.resultId })).toMatchObject({ finalized: 1, repairedMedia: 8 });
+        expect((await pinReclaimedScaleRepair(connection, first)).staleMedia).toHaveLength(3);
+
+        const renderCount = render.mock.calls.length;
+        for (let turn = 0; turn < 4; turn++) {
+          if (turn) await connection.update(resultMediaRepairs).set({ nextAttemptAt: new Date(0) }).where(eq(resultMediaRepairs.resultId, first.resultId));
+          expect(await resultMediaRepairTick(connection, engine, { resultId: first.resultId }))
+            .toMatchObject({ claimed: true, retrying: 1, blocked: 0, repairedMedia: 0 });
+          const [waiting] = await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, first.resultId));
+          expect(waiting).toMatchObject({ state: "retry_wait", attemptCount: 0, maxAttempts: 3, claimToken: null });
+          expect(waiting.nextAttemptAt.getTime() - waiting.updatedAt.getTime()).toBeGreaterThanOrEqual(RESULT_MEDIA_REPAIR_STORAGE_RETRY_MS - 1000);
+          expect((await repairNextResultMediaClaim(connection, engine, { resultId: first.resultId })).claimed).toBe(false);
+        }
+        expect(render).toHaveBeenCalledTimes(renderCount);
+        await connection.update(resultMediaRepairs).set({ nextAttemptAt: new Date(0) }).where(eq(resultMediaRepairs.resultId, first.resultId));
+        const waitingClaim = (await claimNextResultMediaRepair(connection, { resultId: first.resultId }))!;
+        expect(await deferClaimedResultMediaRepairForStorage(connection, { ...waitingClaim, claimToken: randomUUID() })).toBeNull();
+        expect(await deferClaimedResultMediaRepairForStorage(connection, { ...waitingClaim, evidenceSignature: "foreign evidence" })).toBeNull();
+        expect(await deferClaimedResultMediaRepairForStorage(connection, { ...waitingClaim, attemptCount: waitingClaim.attemptCount + 1 })).toBeNull();
+        const expired = new Error("rollback expired storage claim");
+        await expect(connection.transaction(async rawTx => {
+          const tx = rawTx as unknown as DB;
+          await tx.update(resultMediaRepairs).set({ claimExpiresAt: new Date(0) }).where(eq(resultMediaRepairs.id, waitingClaim.id));
+          expect(await deferClaimedResultMediaRepairForStorage(tx, waitingClaim)).toBeNull();
+          throw expired;
+        })).rejects.toBe(expired);
+        expect(await deferClaimedResultMediaRepairForStorage(connection, waitingClaim)).toBe("retry_wait");
+        expect(await deferClaimedResultMediaRepairForStorage(connection, waitingClaim)).toBeNull();
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId, first.resultAttemptId)).orderBy(resultMedia.id)).toEqual(oldMedia);
+        expect(await connection.select().from(resultMediaStorageBindings).where(inArray(resultMediaStorageBindings.resultMediaId, oldMedia.map(row => row.id)))
+          .orderBy(resultMediaStorageBindings.resultMediaId)).toEqual(oldBindings);
+        const unrelated = await createSolvedResult(`unrelated-reclaim-${selected}`, { connection, unsteady: false, regime: "rans", fidelity: "rans" });
+        expect(await resultMediaRepairTick(connection, engineWith(), { resultId: unrelated.resultId })).toMatchObject({ claimed: true, finalized: 1 });
+
+        // Recreate the historical release's exhausted state before the real
+        // storage dependency transition; the corrective helper changes no bytes.
+        await connection.execute(querySql`UPDATE result_media_repairs SET state='blocked',attempt_count=3,max_attempts=3,
+          last_error=${RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR},"updatedAt"=clock_timestamp()
+          WHERE result_id=${first.resultId}::uuid`);
+        const beforeReclaim = pinnedScaleRepair([await pinReclaimedScaleRepair(connection, first)]);
+        await expect(requeueReclaimedRansScaleRepairs(connection, { ...beforeReclaim, mode: "dry-run" })).rejects.toThrow("media refused");
+        // Put only this fixture's eight bindings first in the existing bounded
+        // reclaim queue; never unlink another fixture's presentation files.
+        await connection.update(resultMediaStorageBindings).set({ createdAt: new Date("1900-01-01T00:00:00Z") })
+          .where(inArray(resultMediaStorageBindings.resultMediaId, oldMedia.map(row => row.id)));
+        expect(await processResultMediaLocalReclaims(connection, { limit: 8, concurrency: 2, mediaRoot: MEDIA_ROOT })).toBe(8);
+        const target = await pinReclaimedScaleRepair(connection, first);
+        const pinned = pinnedScaleRepair([target]);
+        const beforeApply = await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId));
+        const selectedBefore = await connection.select().from(results).where(eq(results.id, first.resultId));
+        const reclaimedBindings = await connection.select().from(resultMediaStorageBindings)
+          .where(inArray(resultMediaStorageBindings.resultMediaId, oldMedia.map(row => row.id))).orderBy(resultMediaStorageBindings.resultMediaId);
+        expect(await requeueReclaimedRansScaleRepairs(connection, { ...pinned, mode: "dry-run" })).toMatchObject({ eligible: 1, requeued: 0 });
+        expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId))).toEqual(beforeApply);
+
+        const restore = new Error("rollback scale recovery refusal");
+        const refusals: Array<{ name: string; mutate: (tx: DB) => Promise<unknown> }> = [
+          { name: "different failure", mutate: tx => tx.update(resultMediaRepairs).set({ lastError: "raw archive corrupt" }).where(eq(resultMediaRepairs.id, target.repairId)) },
+          { name: "extra attempt already granted", mutate: tx => tx.update(resultMediaRepairs).set({ maxAttempts: 4 }).where(eq(resultMediaRepairs.id, target.repairId)) },
+          { name: "old plan", mutate: tx => obsoleteSteadyRecoveryPlan(tx, scope.campaignId) },
+          { name: "old epoch", mutate: tx => tx.execute(querySql`UPDATE calculation_epochs SET current=false WHERE id=${scope.epochId}::uuid`) },
+          { name: "live ingestion", mutate: tx => tx.update(simJobs).set({ ingestLeaseToken: randomUUID(), ingestLeaseExpiresAt: new Date(Date.now() + 60_000) })
+              .where(eq(simJobs.id, jobId)) },
+          { name: "changed signed request", mutate: tx => tx.execute(querySql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
+              '{engineRequest,solver,force_transient}','true') WHERE id=${jobId}::uuid`) },
+          { name: "revoked sender", mutate: tx => tx.execute(querySql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()
+              WHERE id=(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=${jobId}::uuid)`) },
+          { name: "missing stop", mutate: tx => tx.execute(querySql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${jobId}::uuid`) },
+          { name: "changed stop proof", mutate: async tx => {
+            const [stop] = await tx.execute(querySql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${jobId}::uuid RETURNING *`);
+            await tx.execute(querySql`INSERT INTO progressive_cfd_execution_stops SELECT * FROM jsonb_populate_record(
+              NULL::progressive_cfd_execution_stops,${JSON.stringify({ ...stop, proof_signature: "0".repeat(64) })}::jsonb)`);
+          } },
+          { name: "wrong receipt owner", mutate: async tx => {
+            const [receipt] = await tx.execute(querySql`DELETE FROM progressive_remote_evidence_receipts WHERE result_attempt_id=${first.resultAttemptId}::uuid RETURNING *`);
+            await tx.execute(querySql`INSERT INTO progressive_remote_evidence_receipts SELECT * FROM jsonb_populate_record(
+              NULL::progressive_remote_evidence_receipts,${JSON.stringify({ ...receipt, remote_result_attempt_id: randomUUID() })}::jsonb)`);
+          } },
+          { name: "active unit", mutate: tx => tx.execute(querySql`UPDATE progressive_cfd_units SET lease_token=${randomUUID()}::uuid,
+              lease_owner='competing owner',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${scope.units[0].id}::uuid`) },
+          { name: "queued canonical cell", mutate: tx => tx.update(results).set({ status: "queued" }).where(eq(results.id, first.resultId)) },
+          { name: "invalid classification", mutate: tx => tx.update(resultClassifications).set({ state: "needs_urans", reasons: ["missing-rans-hold-certificate"] })
+              .where(eq(resultClassifications.resultAttemptId, first.resultAttemptId)) },
+          { name: "unreclaimed stale binding", mutate: tx => tx.update(resultMediaStorageBindings).set({ state: "pending", reclaimedAt: null })
+              .where(eq(resultMediaStorageBindings.resultMediaId, target.staleMedia[0].mediaId)) },
+          { name: "reclaim predates block", mutate: tx => tx.update(resultMediaStorageBindings).set({ reclaimedAt: new Date(0) })
+              .where(eq(resultMediaStorageBindings.resultMediaId, target.staleMedia[0].mediaId)) },
+          { name: "other missing media", mutate: tx => tx.delete(resultMedia).where(eq(resultMedia.id,
+              oldMedia.find(row => !target.staleMedia.some(stale => stale.mediaId === row.id))!.id)) },
+          { name: "other corrupt media identity", mutate: tx => tx.update(resultMedia).set({ sha256: "e".repeat(64) }).where(eq(resultMedia.id, oldMedia[0].id)) },
+          { name: "failed active scale", mutate: tx => tx.update(fieldColorScales).set({ status: "failed" }).where(eq(fieldColorScales.id, target.staleMedia[0].activeColorScaleId)) },
+        ];
+        for (const refusal of refusals) {
+          await expect(connection.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await refusal.mutate(tx);
+            // Re-pin timestamps so refusal tests reach the actual domain guard.
+            const changedPins = pinnedScaleRepair([await pinReclaimedScaleRepair(tx, first)]);
+            const unchanged = await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId));
+            await expect(requeueReclaimedRansScaleRepairs(tx, { ...changedPins, mode: "apply" }), refusal.name).rejects.toThrow();
+            expect(await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId)), refusal.name).toEqual(unchanged);
+            throw restore;
+          })).rejects.toBe(restore);
+        }
+        for (const mutated of [
+          { ...target, archiveId: randomUUID() },
+          { ...target, archiveGeneration: String(BigInt(target.archiveGeneration) + 1n) },
+          { ...target, evidenceSignature: `${target.evidenceSignature}-changed` },
+          { ...target, staleMedia: target.staleMedia.slice(1) },
+          { ...target, staleMedia: target.staleMedia.map((media, index) => index ? media : { ...media, blobId: randomUUID() }) },
+          { ...target, staleMedia: target.staleMedia.map((media, index) => index ? media : { ...media, activeColorScaleId: randomUUID() }) },
+          { ...target, staleMedia: target.staleMedia.map((media, index) => index ? media : { ...media, activeVmax: media.activeVmax + 1 }) },
+        ]) await expect(requeueReclaimedRansScaleRepairs(connection, { ...pinnedScaleRepair([mutated]), mode: "apply" })).rejects.toThrow("refused");
+        await expect(requeueReclaimedRansScaleRepairs(connection, { ...pinned, expectedSignature: "0".repeat(64), mode: "apply" })).rejects.toThrow("Invalid pinned");
+        for (const invalid of [[], [target, target], Array.from({ length: 17 }, () => ({ ...target, resultId: randomUUID() }))])
+          await expect(requeueReclaimedRansScaleRepairs(connection, { ...pinnedScaleRepair(invalid), mode: "apply" })).rejects.toThrow("Invalid pinned");
+
+        // A genuine fourth renderer failure is still terminal. Rolling this
+        // probe back leaves the single real apply below available to succeed.
+        await expect(connection.transaction(async rawTx => {
+          const tx = rawTx as unknown as DB;
+          await requeueReclaimedRansScaleRepairs(tx, { ...pinned, mode: "apply" });
+          const failure = engineWith({ render: async () => { throw new Error("real fourth render failure"); } });
+          expect(await resultMediaRepairTick(tx, failure, { resultId: first.resultId })).toMatchObject({ blocked: 1 });
+          expect((await tx.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId)))[0])
+            .toMatchObject({ state: "blocked", attemptCount: 4, maxAttempts: 4 });
+          expect(await discoverMissingResultMediaRepairs(tx, { resultId: first.resultId })).toBe(0);
+          expect((await repairNextResultMediaClaim(tx, failure, { resultId: first.resultId })).claimed).toBe(false);
+          await expect(requeueReclaimedRansScaleRepairs(tx, { ...pinnedScaleRepair([await pinReclaimedScaleRepair(tx, first)]), mode: "apply" })).rejects.toThrow("source refused");
+          throw restore;
+        })).rejects.toBe(restore);
+
+        configured.mockReturnValue({ putFile: async () => { throw new Error("replacement object upload failed"); } } as unknown as ResultMediaObjectStore);
+        try {
+          await expect(connection.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await requeueReclaimedRansScaleRepairs(tx, { ...pinned, mode: "apply" });
+            expect(await resultMediaRepairTick(tx, engine, { resultId: first.resultId })).toMatchObject({ blocked: 1, repairedMedia: 0 });
+            expect(await tx.select().from(resultMedia).where(eq(resultMedia.resultAttemptId, first.resultAttemptId)).orderBy(resultMedia.id)).toEqual(oldMedia);
+            expect(await tx.select().from(resultMediaStorageBindings).where(inArray(resultMediaStorageBindings.resultMediaId, oldMedia.map(row => row.id)))
+              .orderBy(resultMediaStorageBindings.resultMediaId)).toEqual(reclaimedBindings);
+            expect(await tx.select().from(results).where(eq(results.id, first.resultId))).toEqual(selectedBefore);
+            throw restore;
+          })).rejects.toBe(restore);
+        } finally { configured.mockReturnValue(store); }
+
+        expect(await requeueReclaimedRansScaleRepairs(connection, { ...pinned, mode: "apply" })).toMatchObject({ requeued: 1 });
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId)))[0])
+          .toMatchObject({ state: "pending", attemptCount: 3, maxAttempts: 4 });
+        expect(await connection.select().from(results).where(eq(results.id, first.resultId))).toEqual(selectedBefore);
+        expect(await connection.select().from(resultMediaStorageBindings).where(inArray(resultMediaStorageBindings.resultMediaId, oldMedia.map(row => row.id)))
+          .orderBy(resultMediaStorageBindings.resultMediaId)).toEqual(reclaimedBindings);
+        await expect(requeueReclaimedRansScaleRepairs(connection, { ...pinned, mode: "apply" })).rejects.toThrow("source refused");
+        expect(await resultMediaRepairTick(connection, engine, { resultId: first.resultId })).toMatchObject({ finalized: 1, repairedMedia: 8, blocked: 0 });
+        const active = await connection.select().from(fieldColorScales).where(and(eq(fieldColorScales.airfoilId, first.airfoilId), eq(fieldColorScales.active, true)));
+        const finalMedia = await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId, first.resultAttemptId));
+        expect(finalMedia).toHaveLength(8);
+        expect(finalMedia.every(media => media.colorScaleId === active.find(scale => scale.field === media.field)?.id)).toBe(true);
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId)))[0])
+          .toMatchObject({ state: "done", attemptCount: 4, maxAttempts: 4 });
+        expect(await connection.select().from(resultMediaBlobs).where(inArray(resultMediaBlobs.id, oldBindings.map(row => row.blobId))).orderBy(resultMediaBlobs.id)).toEqual(oldBlobs);
+        expect(await steadyRecoverySnapshot(connection, jobId, scope.generationId)).toEqual(sourceBefore);
+        await expectSteadyRecoveryPublicResult(connection, first);
+        await expectSteadyRecoveryPublicResult(connection, second);
+        const rendersBeforeRead = render.mock.calls.length;
+        expect((await resultMediaRepairTick(connection, engine, { resultId: first.resultId })).claimed).toBe(false);
+        expect(render).toHaveBeenCalledTimes(rendersBeforeRead);
+      }, [steadyRecoveryHold(), steadyRecoveryHold(0.93)]);
+    } finally { configured.mockRestore(); }
+  }, 120_000);
 
   it("FALSE-POSITIVE GUARD: a no-shedding PRECALC result needs exact stills, not an invented transient video", async () => {
     const fixture = await createSolvedResult("no-shedding", {
