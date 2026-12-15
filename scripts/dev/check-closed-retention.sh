@@ -17,7 +17,7 @@ case "$1" in
     fi
     test -x "$python"
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
-    if [ "$1" = engine ]; then exec "$python" -m pytest tests/test_retention.py -q; fi
+    if [ "$1" = engine ]; then exec "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py -q; fi
     if [ "$1" = custody ]; then
       corepack pnpm --filter @aerodb/db migrate
       corepack pnpm --filter @aerodb/db seed

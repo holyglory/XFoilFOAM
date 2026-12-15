@@ -2235,3 +2235,570 @@ def test_closed_historical_raw_reclaims_only_after_whole_job_proof_and_restores_
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def _processor_manifest_bytes(manifest):
+    return (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+@pytest.fixture
+def processor_pilot(tmp_path, monkeypatch):
+    """The local operator boundary: a locked, named job and separate private staging.
+
+    The existing retention suite covers native evidence/closed-job preservation.
+    This extends that boundary with real packing and native restoration, without
+    a service, shared database, solver, cloud connection, or existing fixture edit.
+    """
+    import importlib.util
+    from types import SimpleNamespace
+
+    script = Path(__file__).resolve().parents[1] / "scripts/deploy/hz_processor_times.py"
+    spec = importlib.util.spec_from_file_location("processor_pilot_under_test", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # Capacity checks are deterministic; no host capacity is borrowed as proof.
+    monkeypatch.setattr(module.shutil, "disk_usage", lambda _: SimpleNamespace(
+        total=128 * 1024**3, free=64 * 1024**3,
+    ))
+    source = {
+        "instanceId": "hz-solver2", "solverId": "10000000-0000-4000-8000-000000000001",
+        "engineJobId": "20000000-0000-4000-8000-000000000002",
+        "planSha256": hashlib.sha256(b"operator plan").hexdigest(),
+        "readbackSha256": hashlib.sha256(b"operator readback").hexdigest(),
+        "scientificSha256": hashlib.sha256(b"operator science").hexdigest(),
+        "casePath": "cases/hz.archive-7/transient_a12",
+    }
+    root = tmp_path / "solved" / "jobs" / source["engineJobId"]
+    case = root / source["casePath"]
+    _write(root / "closed_progressive_duplicate_files.complete.json", b"prior durable receipt\n")
+    _write(case.parent / "a12/evidence/evidence_manifest.json", b"canonical evidence untouched\n")
+    _write(case / "system/controlDict", b"original run configuration\n")
+    _write(case / "constant/polyMesh/points", b"original mesh\n")
+    # Two positive old times, a latest time, and independent initial conditions.
+    fields = ("rho", "p", "alphat", "omega", "T", "U", "k", "phi", "nut",
+              "uniform/time", "uniform/cumulativeContErr",
+              "uniform/functionObjects/functionObjectProperties")
+    for time in ("0", "0.025", "1e-1", "0.3"):
+        for field in ("U", "p"):
+            _write(case / time / field, f"reconstructed {time} {field}\n".encode())
+        for rank in range(2):
+            for index, field in enumerate(fields):
+                path = _write(case / f"processor{rank}" / time / field,
+                              f"FoamFile\n{{format ascii; object {Path(field).name};}}\n"
+                              f"// rank {rank}, time {time}\n".encode())
+                os.chmod(path, 0o440 if index % 2 else 0o640)
+                stamp = 1_798_000_000_123_456_789 + index + rank
+                os.utime(path, ns=(stamp, stamp))
+    # Retain a caller-owned lock for the entire prepare/verify test.
+    lock_path = _write(root / ".execute.lock", b"existing execution lock\n")
+    with lock_path.open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield module, root, source, tmp_path / "private-stage"
+
+
+def _processor_source_snapshot(root):
+    import stat
+
+    snapshot = {}
+    for path in [root, *sorted(root.rglob("*"))]:
+        info = path.lstat()
+        metadata = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        content = path.read_bytes() if stat.S_ISREG(info.st_mode) else (
+            os.readlink(path) if path.is_symlink() else None
+        )
+        snapshot[path.relative_to(root).as_posix()] = (metadata, content)
+    return snapshot
+
+
+def _independent_processor_manifest(source):
+    """A hand-authored wire fixture: no packing implementation supplies validation input."""
+    return {
+        "schemaVersion": 1, "purpose": "closed-hz-processor-times", "source": dict(source),
+        "latestTime": "0.3", "rankCount": 2,
+        "files": [
+            {"path": f"{source['casePath']}/processor{rank}/0.025/{field}", "byteSize": 5,
+             "sha256": hashlib.sha256(b"field").hexdigest(), "mode": 0o640,
+             "uid": os.geteuid(), "gid": os.getegid(), "mtimeNs": 1_798_000_000_123_456_789}
+            for rank in range(2) for field in ("U", "p")
+        ],
+    }
+
+
+def test_processor_pilot_native_roundtrip_restores_every_byte_and_exact_manifest_metadata(processor_pilot):
+    import stat
+    import zstandard
+    from airfoilfoam.evidence_store import (
+        inspect_tar_zst, manifest_bundle_member_set_sha256, verify_local_archive_manifest_members,
+    )
+
+    pilot, root, source, staging = processor_pilot
+    case = root / source["casePath"]
+    # Unselected latest fields may have metadata that the old-field archive
+    # cannot represent. They stay entirely outside the partition and intact.
+    os.setxattr(case / "0.3/U", "user.leave-latest-alone", b"latest metadata")
+    (case / "processor1/0.3/unselected-link").symlink_to(case / "0.3/U")
+    # Support the caller-supplied, already-created private empty directory too.
+    staging.mkdir(mode=0o700)
+    before = _processor_source_snapshot(root)
+    result = pilot.prepare(root, source, staging)
+    raw = (staging / "evidence_manifest.json").read_bytes()
+    manifest = pilot.validate_manifest(raw, source)
+    assert _processor_manifest_bytes(manifest) == raw
+    assert set(manifest) == {"schemaVersion", "purpose", "source", "latestTime", "rankCount", "files"}
+    assert manifest["latestTime"] == result["latestTime"] == "0.3"
+    assert manifest["rankCount"] == result["rankCount"] == 2
+    assert result["fileCount"] == len(manifest["files"]) == 48
+    assert (staging / "payload/evidence_manifest.json").read_bytes() == raw
+    assert set(path.name for path in staging.iterdir()) == {
+        "payload", "processor.tar.zst", "evidence_manifest.json",
+    }
+    assert result["manifest"] == {
+        "path": "evidence_manifest.json", "sha256": hashlib.sha256(raw).hexdigest(),
+        "byteSize": len(raw), "closedMemberCount": 49,
+        "closedMemberSetSha256": manifest_bundle_member_set_sha256(raw)[1],
+    }
+    record, count = verify_local_archive_manifest_members(
+        staging / "processor.tar.zst", expected_manifest=raw, level=10,
+    )
+    assert count == 48 and inspect_tar_zst(staging / "processor.tar.zst") == record
+    assert result["archive"] == {
+        "path": "processor.tar.zst", "sha256": record.stored_sha256,
+        "byteSize": record.stored_size, "tarSha256": record.tar_sha256,
+        "tarByteSize": record.tar_size, "zstdLevel": 10,
+    }
+    assert hashlib.sha256((staging / "processor.tar.zst").read_bytes()).hexdigest() == record.stored_sha256
+    restored = staging / "native-restored"
+    assert extract_verified_evidence_archive(
+        staging / "processor.tar.zst", restored, compression="zstd", expected_manifest=raw,
+    ) == 48
+    assert (restored / "evidence_manifest.json").read_bytes() == raw
+    rows = {row["path"]: row for row in manifest["files"]}
+    assert set(rows) == {
+        f"{source['casePath']}/processor{rank}/{time}/{field}"
+        for rank in range(2) for time in ("0.025", "1e-1")
+        for field in ("rho", "p", "alphat", "omega", "T", "U", "k", "phi", "nut",
+                      "uniform/time", "uniform/cumulativeContErr",
+                      "uniform/functionObjects/functionObjectProperties")
+    }
+    assert result["uncompressedByteSize"] == sum(row["byteSize"] for row in rows.values())
+    assert {p.relative_to(restored).as_posix() for p in restored.rglob("*") if p.is_file()} == {
+        "evidence_manifest.json", *rows,
+    }
+    # Check native tar metadata too; exact nanoseconds are recovered from the
+    # manifest because the existing tar writer uses floating-point seconds.
+    with (staging / "processor.tar.zst").open("rb") as compressed:
+        with zstandard.ZstdDecompressor().stream_reader(compressed) as stream:
+            with tarfile.open(fileobj=stream, mode="r|") as archive:
+                for member in archive:
+                    if member.name in rows:
+                        row = rows[member.name]
+                        assert (member.mode, member.uid, member.gid, member.size) == (
+                            row["mode"], row["uid"], row["gid"], row["byteSize"],
+                        )
+    for row in rows.values():
+        relative = row["path"]
+        assert "/0.3/" not in relative and "/0/" not in relative
+        original, mirror, restored_file = root / relative, staging / "payload" / relative, restored / relative
+        assert original.read_bytes() == mirror.read_bytes() == restored_file.read_bytes()
+        assert hashlib.sha256(restored_file.read_bytes()).hexdigest() == row["sha256"]
+        metadata = mirror.stat()
+        assert (stat.S_IMODE(metadata.st_mode), metadata.st_uid, metadata.st_gid, metadata.st_mtime_ns) == (
+            row["mode"], row["uid"], row["gid"], row["mtimeNs"],
+        )
+        os.chmod(restored_file, row["mode"])
+        os.utime(restored_file, ns=(row["mtimeNs"], row["mtimeNs"]))
+        metadata = restored_file.stat()
+        assert (stat.S_IMODE(metadata.st_mode), metadata.st_uid, metadata.st_gid, metadata.st_mtime_ns) == (
+            row["mode"], row["uid"], row["gid"], row["mtimeNs"],
+        )
+    assert _processor_source_snapshot(root) == before
+    assert os.getxattr(case / "0.3/U", "user.leave-latest-alone") == b"latest metadata"
+    assert json.loads(json.dumps(result)) == result
+    # A previous archive/receipt cannot be overwritten by replaying prepare.
+    prior = (staging / "processor.tar.zst").read_bytes()
+    with pytest.raises(ValueError, match="empty"):
+        pilot.prepare(root, source, staging)
+    assert (staging / "processor.tar.zst").read_bytes() == prior
+    assert _processor_source_snapshot(root) == before
+
+
+@pytest.mark.parametrize("fault", [
+    "rank-hole", "rank-alias", "single-rank", "too-many-ranks", "missing-old-time",
+    "newer-rank-time", "missing-combined-time", "combined-time-alias", "rank-time-alias",
+    "missing-old-p", "empty-old-times", "missing-latest-root-U", "missing-latest-rank-p", "unknown-field",
+    "unknown-uniform", "unknown-directory", "symlink-field", "hardlink-field",
+    "fifo-field", "symlink-uniform", "symlink-rank", "xattr-field",
+])
+def test_processor_pilot_refuses_incomplete_or_unrepresentable_source_without_output(
+    processor_pilot, tmp_path, fault,
+):
+    pilot, root, source, staging = processor_pilot
+    case = root / source["casePath"]
+    field = case / "processor0/0.025/U"
+    if fault == "rank-hole":
+        (case / "processor1").rename(case / "processor2")
+    elif fault == "rank-alias":
+        (case / "processor1").rename(case / "processor01")
+    elif fault == "single-rank":
+        shutil.rmtree(case / "processor1")
+    elif fault == "too-many-ranks":
+        for index in range(2, 17):
+            (case / f"processor{index}").mkdir()
+    elif fault == "missing-old-time":
+        shutil.rmtree(case / "processor1/1e-1")
+    elif fault == "newer-rank-time":
+        _write(case / "processor1/0.4/U")
+        _write(case / "processor1/0.4/p")
+    elif fault == "missing-combined-time":
+        shutil.rmtree(case / "1e-1")
+    elif fault == "combined-time-alias":
+        (case / "0.100").mkdir()
+    elif fault == "rank-time-alias":
+        (case / "processor1/1e-1").rename(case / "processor1/0.10")
+    elif fault == "missing-old-p":
+        (case / "processor1/0.025/p").unlink()
+    elif fault == "empty-old-times":
+        for rank in range(2):
+            empty = case / f"processor{rank}/0.025"
+            shutil.rmtree(empty)
+            empty.mkdir()
+    elif fault == "missing-latest-root-U":
+        (case / "0.3/U").unlink()
+    elif fault == "missing-latest-rank-p":
+        (case / "processor1/0.3/p").unlink()
+    elif fault == "unknown-field":
+        _write(case / "processor1/0.025/U.gz")
+    elif fault == "unknown-uniform":
+        _write(case / "processor1/0.025/uniform/privateState")
+    elif fault == "unknown-directory":
+        (case / "processor1/0.025/extra").mkdir()
+    elif fault in {"symlink-field", "hardlink-field", "fifo-field"}:
+        field.unlink()
+        if fault == "symlink-field":
+            field.symlink_to(case / "0.025/U")
+        elif fault == "hardlink-field":
+            os.link(case / "0.025/U", field)
+        else:
+            os.mkfifo(field)
+    elif fault == "symlink-uniform":
+        uniform = case / "processor0/0.025/uniform"
+        uniform.rename(tmp_path / "unselected-uniform")
+        uniform.symlink_to(tmp_path / "unselected-uniform", target_is_directory=True)
+    elif fault == "symlink-rank":
+        (case / "processor1").rename(tmp_path / "unselected-rank")
+        (case / "processor1").symlink_to(tmp_path / "unselected-rank", target_is_directory=True)
+    else:
+        field.chmod(0o640)
+        os.setxattr(field, "user.processor-pilot", b"not representable")
+    before = _processor_source_snapshot(root)
+    with pytest.raises((ValueError, OSError)):
+        pilot.prepare(root, source, staging)
+    assert not staging.exists()
+    assert _processor_source_snapshot(root) == before
+    if fault == "xattr-field":
+        assert os.getxattr(field, "user.processor-pilot") == b"not representable"
+
+
+@pytest.mark.parametrize("fault", ["inside-case", "inside-data", "nonempty", "public", "symlink", "wrong-job"])
+def test_processor_pilot_requires_a_new_private_stage_outside_solved_data(processor_pilot, tmp_path, fault):
+    pilot, root, source, staging = processor_pilot
+    if fault == "inside-case":
+        staging = root / source["casePath"] / "stage"
+    elif fault == "inside-data":
+        staging = root.parent.parent / "private-stage"
+    elif fault == "nonempty":
+        _write(staging / "prior-receipt.json", b"never overwrite this\n")
+        staging.chmod(0o700)
+    elif fault == "public":
+        staging.mkdir(mode=0o755)
+        staging.chmod(0o755)
+    elif fault == "symlink":
+        actual = tmp_path / "other-private"
+        actual.mkdir(mode=0o700)
+        staging.symlink_to(actual, target_is_directory=True)
+    else:
+        source = {**source, "engineJobId": "30000000-0000-4000-8000-000000000003"}
+    before = _processor_source_snapshot(root)
+    with pytest.raises((ValueError, OSError)):
+        pilot.prepare(root, source, staging)
+    assert _processor_source_snapshot(root) == before
+    if fault == "nonempty":
+        assert (staging / "prior-receipt.json").read_bytes() == b"never overwrite this\n"
+        assert list(staging.iterdir()) == [staging / "prior-receipt.json"]
+
+
+@pytest.mark.parametrize("fault", ["disk", "disk-during-copy", "files", "bytes"])
+def test_processor_pilot_preflights_capacity_and_payload_caps(processor_pilot, monkeypatch, fault):
+    from types import SimpleNamespace
+
+    pilot, root, source, staging = processor_pilot
+    before = _processor_source_snapshot(root)
+    if fault == "disk":
+        monkeypatch.setattr(pilot.shutil, "disk_usage", lambda _: SimpleNamespace(total=128 * 1024**3, free=1024))
+    elif fault == "disk-during-copy":
+        calls = 0
+
+        def diminishing_capacity(_):
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(total=128 * 1024**3, free=64 * 1024**3 if calls == 1 else 1024)
+
+        monkeypatch.setattr(pilot.shutil, "disk_usage", diminishing_capacity)
+    elif fault == "files":
+        monkeypatch.setattr(pilot, "MAX_FILES", 4)
+    else:
+        monkeypatch.setattr(pilot, "MAX_CASE_BYTES", 4)
+    with pytest.raises(ValueError, match="headroom|count|bound"):
+        pilot.prepare(root, source, staging)
+    if fault != "disk-during-copy":
+        assert not staging.exists() or not list(staging.iterdir())
+    assert not (staging / "processor.tar.zst").exists()
+    assert _processor_source_snapshot(root) == before
+
+
+@pytest.mark.parametrize("fault", [
+    "archive-corruption", "archive-truncation", "changed-source", "replaced-source",
+    "archive-symlink", "archive-hardlink", "latest-root", "latest-rank", "new-time",
+    "staged-payload", "staged-inode", "staged-metadata", "sidecar", "source-directory",
+])
+def test_processor_pilot_rechecks_native_archive_source_identity_and_mirror_after_packing(
+    processor_pilot, monkeypatch, fault,
+):
+    from airfoilfoam import evidence_store
+
+    pilot, root, source, staging = processor_pilot
+    real_create = evidence_store.create_tar_zst
+    before = _processor_source_snapshot(root)
+    victim = root / source["casePath"] / "processor0/0.025/U"
+    affected = set()
+    injected = None
+
+    def alter_after_pack(payload, archive, **kwargs):
+        nonlocal injected
+        record = real_create(payload, archive, **kwargs)
+        if fault == "archive-corruption":
+            data = archive.read_bytes()
+            archive.write_bytes(b"!" + data[1:])
+        elif fault == "archive-truncation":
+            archive.write_bytes(archive.read_bytes()[:-17])
+        elif fault in {"archive-symlink", "archive-hardlink"}:
+            alias = staging / "alias.tar.zst"
+            if fault == "archive-symlink":
+                archive.rename(alias)
+                archive.symlink_to(alias)
+            else:
+                os.link(archive, alias)
+        elif fault in {"changed-source", "replaced-source", "latest-root", "latest-rank"}:
+            selected = victim
+            if fault == "latest-root":
+                selected = root / source["casePath"] / "0.3/U"
+            elif fault == "latest-rank":
+                selected = root / source["casePath"] / "processor1/0.3/p"
+            if fault == "replaced-source":
+                info, data = selected.stat(), selected.read_bytes()
+                selected.unlink()
+                selected.write_bytes(data)
+                selected.chmod(info.st_mode & 0o7777)
+                os.utime(selected, ns=(info.st_atime_ns, info.st_mtime_ns))
+                affected.add(selected.parent.relative_to(root).as_posix())
+            else:
+                selected.chmod(0o640)
+                selected.write_bytes(b"changed while locked -- must refuse\n")
+            affected.add(selected.relative_to(root).as_posix())
+        elif fault == "new-time":
+            _write(root / source["casePath"] / "processor0/0.4/U")
+            affected.add((Path(source["casePath"]) / "processor0").as_posix())
+        elif fault in {"staged-payload", "staged-inode", "staged-metadata"}:
+            staged = payload / victim.relative_to(root)
+            if fault == "staged-inode":
+                info, data = staged.stat(), staged.read_bytes()
+                staged.unlink()
+                staged.write_bytes(data)
+                staged.chmod(info.st_mode & 0o7777)
+                os.utime(staged, ns=(info.st_atime_ns, info.st_mtime_ns))
+            else:
+                staged.chmod(0o640)
+                if fault == "staged-payload":
+                    staged.write_bytes(b"changed mirror\n")
+        elif fault == "sidecar":
+            (staging / "evidence_manifest.json").write_bytes(b"{}\n")
+        else:
+            folder = victim.parent
+            folder.rename(folder.with_name("moved-old-time"))
+            folder.symlink_to(folder.with_name("moved-old-time"), target_is_directory=True)
+            affected.add(folder.parent.relative_to(root).as_posix())
+        injected = _processor_source_snapshot(root)
+        return record
+
+    monkeypatch.setattr(evidence_store, "create_tar_zst", alter_after_pack)
+    with pytest.raises((ValueError, OSError, evidence_store.EvidenceStoreError)):
+        pilot.prepare(root, source, staging)
+    assert (staging / "processor.tar.zst").exists()
+    assert (root / "closed_progressive_duplicate_files.complete.json").read_bytes() == b"prior durable receipt\n"
+    after = _processor_source_snapshot(root)
+    assert after == injected
+    for name, value in before.items():
+        if name not in affected and not (fault == "source-directory" and name.startswith(
+            victim.parent.relative_to(root).as_posix() + "/"
+        )) and not (fault == "source-directory" and name == victim.parent.relative_to(root).as_posix()):
+            assert after[name] == value, name
+
+
+def test_processor_pilot_detects_source_write_during_its_initial_read(processor_pilot, monkeypatch):
+    pilot, root, source, staging = processor_pilot
+    target = root / source["casePath"] / "processor0/0.025/U"
+    inode = target.stat().st_ino
+    real_read = pilot.os.read
+    changed = False
+
+    def change_during_read(descriptor, size):
+        nonlocal changed
+        chunk = real_read(descriptor, size)
+        if not changed and chunk and os.fstat(descriptor).st_ino == inode:
+            changed = True
+            target.chmod(0o640)
+            target.write_bytes(b"different source generation\n")
+        return chunk
+
+    monkeypatch.setattr(pilot.os, "read", change_during_read)
+    with pytest.raises(ValueError, match="changed|grew"):
+        pilot.prepare(root, source, staging)
+    assert changed and not staging.exists()
+    assert target.read_bytes() == b"different source generation\n"
+
+
+def test_processor_manifest_accepts_scientific_times_all_allowed_fields_and_exact_caps(processor_pilot):
+    pilot, _, source, _ = processor_pilot
+    manifest = _independent_processor_manifest(source)
+    assert pilot.validate_manifest(_processor_manifest_bytes(manifest), source) == manifest
+    # Decimal comparison, independent of binary float rounding.
+    manifest["latestTime"] = "0.1000000000000000000000000000001"
+    manifest["rankCount"] = 16
+    template = manifest["files"][0]
+    manifest["files"] = sorted([
+        {**template, "path": f"{source['casePath']}/processor{rank}/1e-1/{field}"}
+        for rank in range(16)
+        for field in ("rho", "p", "alphat", "omega", "T", "U", "k", "phi", "nut",
+                      "uniform/time", "uniform/cumulativeContErr",
+                      "uniform/functionObjects/functionObjectProperties")
+    ], key=lambda row: row["path"])
+    manifest["files"][0]["byteSize"] = 12 * 1024**3 - 5 * (len(manifest["files"]) - 1)
+    assert pilot.validate_manifest(_processor_manifest_bytes(manifest), source) == manifest
+    assert pilot.MAX_FILES == 50_000 and pilot.MAX_CASE_BYTES == 12 * 1024**3
+
+
+@pytest.mark.parametrize("fault", [
+    "extra-top-key", "wrong-purpose", "schema-bool", "rank-bool", "rank-one", "rank-seventeen",
+    "source-extra-key", "source-mismatch", "source-uuid", "source-path", "source-instance",
+    "source-sha", "source-null", "reversed", "duplicate-file", "missing-p", "missing-rank",
+    "extra-time-one-rank", "rank-hole", "rank-alias", "time-alias", "time-zero", "time-latest",
+    "time-newer", "time-negative", "time-nan", "time-leading-zero", "absolute-path", "parent-path",
+    "backslash-path", "unknown-field", "field-alias", "unknown-uniform", "extra-file-key",
+    "size-negative", "size-bool", "size-float", "size-total-cap", "size-case-cap",
+    "mode-bool", "mode-type-bits", "uid-negative", "gid-bool", "mtime-float", "file-sha",
+    "latest-zero", "latest-float", "latest-nan", "empty-files", "not-object", "files-object", "file-count-cap",
+])
+def test_processor_manifest_rejects_noncanonical_scope_unsafe_members_and_incomplete_proof(processor_pilot, fault):
+    pilot, _, source, _ = processor_pilot
+    manifest = _independent_processor_manifest(source)
+    first = manifest["files"][0]
+    if fault == "extra-top-key":
+        manifest["estimated"] = True
+    elif fault == "wrong-purpose":
+        manifest["purpose"] = "canonical-cfd-evidence"
+    elif fault == "schema-bool":
+        manifest["schemaVersion"] = True
+    elif fault in {"rank-bool", "rank-one", "rank-seventeen"}:
+        manifest["rankCount"] = {"rank-bool": True, "rank-one": 1, "rank-seventeen": 17}[fault]
+    elif fault.startswith("source-"):
+        key, value = {
+            "source-extra-key": ("jobName", "untrusted"),
+            "source-mismatch": ("planSha256", "f" * 64),
+            "source-uuid": ("solverId", "not-a-uuid"),
+            "source-path": ("casePath", "cases/../transient_a12"),
+            "source-instance": ("instanceId", "hz/solver"),
+            "source-sha": ("readbackSha256", "A" * 64),
+            "source-null": ("scientificSha256", None),
+        }[fault]
+        manifest["source"][key] = value
+    elif fault == "reversed":
+        manifest["files"].reverse()
+    elif fault == "duplicate-file":
+        manifest["files"].insert(0, dict(first))
+    elif fault == "missing-p":
+        manifest["files"].pop()
+    elif fault == "missing-rank":
+        manifest["files"] = manifest["files"][:2]
+    elif fault == "extra-time-one-rank":
+        manifest["files"].extend({**row, "path": row["path"].replace("/0.025/", "/0.1/")}
+                                 for row in list(manifest["files"][:2]))
+        manifest["files"].sort(key=lambda row: row["path"])
+    elif fault == "rank-hole":
+        first["path"] = first["path"].replace("processor0", "processor2")
+    elif fault == "rank-alias":
+        first["path"] = first["path"].replace("processor0", "processor00")
+    elif fault == "time-alias":
+        first["path"] = first["path"].replace("/0.025/", "/0.0250/")
+    elif fault.startswith("time-"):
+        value = {"time-zero": "0", "time-latest": "0.3", "time-newer": "0.4",
+                 "time-negative": "-1", "time-nan": "NaN", "time-leading-zero": "00.025"}[fault]
+        first["path"] = first["path"].replace("/0.025/", f"/{value}/")
+    elif fault == "absolute-path":
+        first["path"] = "/" + first["path"]
+    elif fault == "parent-path":
+        first["path"] = first["path"].replace("/U", "/../U")
+    elif fault == "backslash-path":
+        first["path"] = first["path"].replace("/U", "\\U")
+    elif fault in {"unknown-field", "field-alias", "unknown-uniform"}:
+        first["path"] += {"unknown-field": "-extra", "field-alias": ".gz", "unknown-uniform": "/uniform/private"}[fault]
+    elif fault == "extra-file-key":
+        first["inode"] = 42
+    elif fault in {"size-negative", "size-bool", "size-float", "size-total-cap", "size-case-cap"}:
+        first["byteSize"] = {"size-negative": -1, "size-bool": True, "size-float": 5.0,
+                             "size-total-cap": 12 * 1024**3, "size-case-cap": 12 * 1024**3 + 1}[fault]
+    elif fault == "mode-bool":
+        first["mode"] = True
+    elif fault == "mode-type-bits":
+        first["mode"] = 0o100640
+    elif fault == "uid-negative":
+        first["uid"] = -1
+    elif fault == "gid-bool":
+        first["gid"] = False
+    elif fault == "mtime-float":
+        first["mtimeNs"] = 1.5
+    elif fault == "file-sha":
+        first["sha256"] = "A" * 64
+    elif fault.startswith("latest-"):
+        manifest["latestTime"] = {"latest-zero": "0", "latest-float": 0.3, "latest-nan": "NaN"}[fault]
+    elif fault == "empty-files":
+        manifest["files"] = []
+    elif fault == "not-object":
+        manifest = []
+    elif fault == "file-count-cap":
+        manifest["files"] = [first] * 50_001
+    else:
+        manifest["files"] = {}
+    with pytest.raises(ValueError):
+        pilot.validate_manifest(_processor_manifest_bytes(manifest), source)
+
+
+@pytest.mark.parametrize("encoding", ["pretty", "no-newline", "two-newlines", "duplicate-key", "nonfinite", "bad-utf8"])
+def test_processor_manifest_requires_exact_canonical_utf8_json(processor_pilot, encoding):
+    pilot, _, source, _ = processor_pilot
+    manifest = _independent_processor_manifest(source)
+    raw = _processor_manifest_bytes(manifest)
+    if encoding == "pretty":
+        raw = (json.dumps(manifest, indent=2) + "\n").encode()
+    elif encoding == "no-newline":
+        raw = raw[:-1]
+    elif encoding == "two-newlines":
+        raw += b"\n"
+    elif encoding == "duplicate-key":
+        raw = raw.replace(b'"schemaVersion":1', b'"schemaVersion":1,"schemaVersion":1')
+    elif encoding == "nonfinite":
+        raw = raw.replace(b'"rankCount":2', b'"rankCount":NaN')
+    else:
+        raw = b"\xff" + raw
+    with pytest.raises(ValueError):
+        pilot.validate_manifest(raw, source)
