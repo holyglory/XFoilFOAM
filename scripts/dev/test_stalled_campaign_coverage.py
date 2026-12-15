@@ -528,6 +528,7 @@ def completion_campaign_report() -> ET.Element:
         "closes settled fast anchors without a NeuralFoil prior (remote)",
         "progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop",
         "composes a sequential stage-2 marched multi-AoA remote execution",
+        "retains transient cases without spending attempts until the exact engine contract is available",
     ]
     for name in names:
         ET.SubElement(suite, "testcase", classname="test/campaign-profile-enrollment.test.ts", name=name)
@@ -541,7 +542,7 @@ def test_campaign_gate_requires_executed_completion_and_existing_priority_journe
 
 
 @pytest.mark.parametrize("missing_kind", ["absent", "skipped", "failure", "error"])
-@pytest.mark.parametrize("index", [*range(12), 31, 32])
+@pytest.mark.parametrize("index", [*range(12), 31, 32, 33])
 def test_campaign_gate_refuses_missing_completion_or_policy_evidence(tmp_path, missing_kind, index):
     suite = completion_campaign_report()
     case = suite[index]
@@ -1027,7 +1028,7 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     assert all(case["id"] != "campaign" for case in checks["backend-integration"]["cases"])
     _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
     assert campaign[:3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
-    for name in completion_campaign_report()[31:33]:
+    for name in completion_campaign_report()[31:34]:
         full_name = name.get("name")
         assert full_name in campaign[3].split("|")
         assert re.search(campaign[3], full_name)

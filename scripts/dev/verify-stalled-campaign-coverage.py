@@ -31,6 +31,7 @@ REQUIRED = {
         ("fast-saved-continuation", r"admits one exact saved-case FAST continuation", 1),
         ("precise-saved-continuation", r"continues one bounded precise full-URANS case", 1),
         ("physical-stop-budget", r"reconciles budget stops without releasing work", 1),
+        ("local-admission-settings", r"retains transient cases without spending attempts until the exact engine contract is available", 1),
         ("fast-budget-eligibility", r"reopens only settled FAST budget gaps", 1),
         ("ordinary-attempt-ceiling", r"refuses FAST budget extension with three ordinary attempts", 1),
         ("registered-capabilities", r"progressive remote dispatch composes only after authenticated capabilities", 1),
