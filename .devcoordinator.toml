@@ -1361,7 +1361,9 @@ timeout_seconds = 900
 timeout_seconds = 900
 
 [test.cfd-selection]
-timeout_seconds = 900
+# Shared capacity waits count against the suite clock before each phase.
+# Keep the per-test limits and allow time for admission and Postgres cleanup.
+timeout_seconds = 10800
 
 [test.cfd-selection.postgres]
 image = "postgres:16-alpine"
@@ -5076,7 +5078,8 @@ command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typechec
 timeout_seconds = 1800
 
 [test.stored-media-recovery]
-timeout_seconds = 1800
+# Includes admission between schema, seed, integration and cleanup phases.
+timeout_seconds = 10800
 
 [test.quarantine-schema-recovery]
 timeout_seconds = 1800
