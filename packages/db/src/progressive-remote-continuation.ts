@@ -1,7 +1,9 @@
 import { sql } from "drizzle-orm";
 import type { DB } from "./client";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
-import { canonicalAnalysisJson } from "./analysis-target";
+import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
+import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
+import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import { PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS } from "./progressive-remote-start";
 import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
@@ -36,7 +38,7 @@ export async function readProgressiveRemoteContinuation(
         sql`${envelope.scope.stage}::smallint`,
       );
       const [generation] = await connection.execute(sql`
-      SELECT generation.status, ${assignedStage} AS stage, generation.plan_revision_id, campaign.current_plan_revision_id,
+      SELECT generation.status, generation.campaign_id, ${assignedStage} AS stage, generation.plan_revision_id, campaign.current_plan_revision_id,
         campaign.status AS campaign_status
       FROM progressive_generations generation JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
       WHERE generation.id = ${envelope.scope.generationId}::uuid AND generation.epoch_id = ${envelope.scope.epochId}::uuid
@@ -56,7 +58,7 @@ export async function readProgressiveRemoteContinuation(
             "The campaign or calculation stage no longer owns this execution",
         };
       const [job] = await connection.execute(sql`
-      SELECT job.status, job.engine_job_id, job.request_payload,
+      SELECT job.status, job.campaign_id, job.engine_job_id, job.request_payload, promise.registered_solver_id,
         promise.status AS promise_status, promise."expiresAt" > clock_timestamp() AS promise_live,
         EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped WHERE stopped.sim_job_id = job.id) AS stopped
       FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id = ${envelope.promiseId}::uuid
@@ -64,6 +66,8 @@ export async function readProgressiveRemoteContinuation(
     `);
       if (
         !job ||
+        job.campaign_id !== generation.campaign_id ||
+        job.registered_solver_id !== input.solverId ||
         job.stopped ||
         ["done", "failed", "cancelled"].includes(String(job.status)) ||
         (job.engine_job_id !== null &&
@@ -108,10 +112,16 @@ export async function readProgressiveRemoteContinuation(
           reason: "The execution has no unchanged original start authorization",
         };
       const units = await connection.execute(sql`
-      SELECT attempt.token, attempt.outcome, attempt.execution_recipe_id, unit.id, unit.aoa_deg, unit.lease_token,
-        work.generation_id, work.target_id, work.stage
+      SELECT attempt.token, attempt.outcome, attempt.owner, attempt.active_seconds AS attempt_seconds,
+        attempt.execution_recipe_id, recipe.execution_revision_id, unit.id, unit.aoa_deg, unit.state,
+        unit.active_seconds, ${progressiveCfdEffectiveBudgetSql(sql`unit`)} AS effective_budget_seconds,
+        unit.lease_token, unit.lease_owner, unit.lease_until,
+        NOT EXISTS (SELECT 1 FROM progressive_cfd_attempts newer WHERE newer.unit_id = unit.id
+          AND (newer.started_at, newer.token) > (attempt.started_at, attempt.token)) AS latest_attempt,
+        work.generation_id, work.target_id, work.stage, work.state AS work_state
       FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
       JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_cfd_execution_recipes recipe ON recipe.id = attempt.execution_recipe_id
       WHERE attempt.sim_job_id = ${input.executionId}::uuid ORDER BY attempt.token
     `);
       if (
@@ -122,7 +132,7 @@ export async function readProgressiveRemoteContinuation(
             unit.generation_id !== envelope.scope.generationId ||
             unit.target_id !== envelope.scope.targetId ||
             Number(unit.stage) !== envelope.scope.stage ||
-            (unit.outcome === "running" && unit.lease_token !== unit.token) ||
+            (unit.outcome === "running" && (!unit.latest_attempt || unit.work_state !== "pending")) ||
             !envelope.scope.units.some(
               (expected) =>
                 expected.token === unit.token &&
@@ -135,6 +145,63 @@ export async function readProgressiveRemoteContinuation(
           kind: "stop",
           reason: "The execution no longer owns its exact case attempts",
         };
+      const ownedSibling = units.some((unit) => unit.outcome === "running" && unit.state === "leased" &&
+        unit.lease_token === unit.token && unit.lease_owner === unit.owner && unit.lease_until !== null &&
+        Number(unit.active_seconds) < Number(unit.effective_budget_seconds));
+      for (const unit of units.filter((unit) => unit.outcome === "running")) {
+        const effectiveBudget = Number(unit.effective_budget_seconds);
+        const total = Number(unit.active_seconds);
+        const measured = Number(unit.attempt_seconds);
+        if (unit.state === "leased" && unit.lease_token === unit.token &&
+            unit.lease_owner === unit.owner && unit.lease_until !== null && total < effectiveBudget) continue;
+
+        const expected = envelope.scope.units.find((expected) => expected.token === unit.token)!;
+        // Ingestion clears only the exhausted case's lease. It must not revoke
+        // its still-running siblings, or grant any further compute to this case.
+        if (!ownedSibling || job.engine_job_id !== input.executionId || unit.state !== "blocked" ||
+            unit.lease_token !== null || unit.lease_owner !== null || unit.lease_until !== null ||
+            !Number.isFinite(total) || !Number.isFinite(measured) || measured < expected.activeBudgetSeconds ||
+            total < effectiveBudget || total < measured ||
+            expected.activeBudgetSeconds > effectiveBudget - (total - measured))
+          return { kind: "stop", reason: "The execution no longer owns its exact case attempts" };
+
+        const [runtime] = await connection.execute(sql`
+          SELECT engine_job_id, active_seconds, limit_seconds, solver_running, observed_at, observation, observation_signature
+          FROM progressive_cfd_runtime_progress WHERE attempt_token = ${unit.token}::uuid
+        `);
+        const observation = runtime?.observation as {
+          job_id?: unknown; observed_at?: string; case?: { chord?: unknown; speed?: unknown; aoa_deg?: unknown;
+            solver_active_seconds?: unknown; limit_seconds?: unknown; solver_running?: unknown };
+        } | undefined;
+        const runtimeGuard = runtime?.engine_job_id === input.executionId && runtime.solver_running === false &&
+          Number(runtime.active_seconds) === measured && Number(runtime.limit_seconds) === expected.activeBudgetSeconds &&
+          analysisContentHash(observation) === runtime.observation_signature && observation?.job_id === input.executionId &&
+          typeof observation.observed_at === "string" &&
+          Date.parse(observation.observed_at) === new Date(runtime.observed_at as string | Date).getTime() &&
+          observation.case?.chord === envelope.request.chord_lengths![0] && observation.case.speed === envelope.request.speeds![0] &&
+          observation.case.aoa_deg === expected.alpha && observation.case.solver_active_seconds === measured &&
+          observation.case.limit_seconds === expected.activeBudgetSeconds && observation.case.solver_running === false;
+        if (runtimeGuard) continue;
+
+        const [evidence] = await connection.execute(sql`
+          SELECT receipt.evidence_signature, ${attemptDigestColumns(sql`raw`, true)}
+          FROM progressive_cfd_evidence receipt JOIN result_attempts raw ON raw.id = receipt.result_attempt_id
+          WHERE receipt.attempt_token = ${unit.token}::uuid AND receipt.budget_guard_exhausted
+            AND receipt.solver_active_seconds = ${measured}
+            AND raw.sim_job_id = ${input.executionId}::uuid AND raw.engine_job_id = ${input.executionId}
+            AND raw.simulation_preset_revision_id = ${unit.execution_revision_id}::uuid AND raw.aoa_deg = ${expected.alpha}
+          ORDER BY receipt.created_at DESC, receipt.result_attempt_id LIMIT 1
+        `);
+        const source = evidence?.evidence_payload as {
+          solver_active_seconds?: unknown;
+          solver_budget?: { version?: unknown; scope?: unknown; limit_seconds?: unknown; exhausted?: unknown };
+        } | undefined;
+        if (!evidence || !matchesOriginalAttemptDigest(evidence, evidence.evidence_signature) ||
+            source?.solver_active_seconds !== measured || source.solver_budget?.version !== 1 ||
+            source.solver_budget.scope !== "physical_case_v1" || source.solver_budget.exhausted !== true ||
+            source.solver_budget.limit_seconds !== expected.activeBudgetSeconds)
+          return { kind: "stop", reason: "The exhausted case has no authenticated engine budget guard" };
+      }
       try {
         await assertProgressiveCheckpointExecutionOwner(connection, {
           request: envelope.request, scope: envelope.scope, remoteSolverId: input.solverId,

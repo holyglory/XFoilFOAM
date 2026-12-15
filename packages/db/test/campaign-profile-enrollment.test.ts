@@ -7737,9 +7737,13 @@ describe("progressive execution stop and settlement", () => {
       engine_job_id: fixture.engineJobId,
       case_slug: "c0p1_u30/a0",
     });
-    expect(composed.request.budget_override_s).toBe(
-      remainingSeconds,
-    );
+    // The integer URANS job limit identifies the extension. The worker's
+    // physical-case limit also deducts any fractional overrun on the source.
+    expect(composed.request.budget_override_s).toBe(PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds);
+    expect(composed.request.expected_solver_budget_version).toBe(2);
+    expect(composed.request.aoa?.angles).toEqual([lease.alpha]);
+    expect(composed.request.resources?.case_solver_budget_seconds).toBe(remainingSeconds);
+    expect(composed.request.resources?.case_solver_allocations).toBeUndefined();
     expect(composed.request.expected_urans_recovery_version).toBe(2);
     expect(composed.request.solver).toEqual(fixture.composed.request.solver);
     const [continuedRecipe] = await db.execute(sql`SELECT executed.recipe, executed.execution_revision_id
@@ -7754,13 +7758,23 @@ describe("progressive execution stop and settlement", () => {
     expect((await db.select().from(simulationPresetRevisions)
       .where(eq(simulationPresetRevisions.id, fixture.execution.revision.id)))[0].snapshot)
       .toEqual(fixture.execution.revision.snapshot);
-    const [storedJob] = await db
-      .select({ parentJobId: simJobs.parentJobId, totalCases: simJobs.totalCases })
+    const [{ requestPayload, ...storedJob }] = await db
+      .select({ parentJobId: simJobs.parentJobId, totalCases: simJobs.totalCases, requestPayload: simJobs.requestPayload })
       .from(simJobs)
       .where(eq(simJobs.id, composed.jobId));
     expect(storedJob).toEqual({
       parentJobId: fixture.engineJobId,
       totalCases: 1,
+    });
+    expect(requestPayload).toMatchObject({
+      engineRequest: {
+        budget_override_s: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
+        resources: { case_solver_budget_seconds: remainingSeconds },
+      },
+      progressive: {
+        continuation: { extensionSeconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds },
+        units: [{ unitId: lease.id, token: continuationLease!.token, alpha: lease.alpha, activeBudgetSeconds: remainingSeconds }],
+      },
     });
   }, 120_000);
 
@@ -8259,6 +8273,150 @@ describe("progressive execution stop and settlement", () => {
       }),
     ).toMatchObject({ inspected: 1, stopRequests: 1, waiting: 1, errors: [] });
   });
+
+  it.each([2, 3] as const)("reconciles budget stops without releasing work for remote stage %s siblings after authenticated case exhaustion", async (stage) => {
+    const fixture = await cfdEvidenceFixture(
+      32.173 + (sequence + 1) / 100, stage, [], [-5, -4, -3], true,
+    );
+    expect(fixture.leases.length).toBeGreaterThan(1);
+    const exhausted = fixture.leases.find((unit) => unit.id === fixture.retriedUnitId)!;
+    expect(exhausted).toBeDefined();
+    const [job] = await db.select().from(simJobs).where(eq(simJobs.id, fixture.composed.jobId));
+    const [settings] = await db.execute(sql`SELECT enabled, remote_solver_enabled FROM sync_api_settings WHERE id = 1`);
+    const permissions = await db.execute(sql`SELECT data_type, can_fetch, can_push FROM sync_api_permissions WHERE data_type IN ('sweeps', 'polars')`);
+    const [state] = await db.execute(sql`SELECT enabled, admission_fence_active, disk_admission_blocked FROM sweeper_state WHERE id = 1`);
+    const solverId = randomUUID();
+    const promiseId = randomUUID();
+    try {
+      await db.update(simJobs).set({ status: "pending", engineJobId: null }).where(eq(simJobs.id, job.id));
+      await db.execute(sql`UPDATE sweeper_state SET enabled = true, admission_fence_active = false, disk_admission_blocked = false WHERE id = 1`);
+      await db.execute(sql`UPDATE sync_api_settings SET enabled = true, remote_solver_enabled = false WHERE id = 1`);
+      await db.execute(sql`INSERT INTO sync_api_permissions(data_type, can_fetch, can_push) VALUES ('sweeps', true, false), ('polars', false, true)
+        ON CONFLICT (data_type) DO UPDATE SET can_fetch = EXCLUDED.can_fetch, can_push = EXCLUDED.can_push`);
+      await db.execute(sql`INSERT INTO registered_remote_solvers(id, instance_id, instance_name, cpu_capacity, cpu_budget, max_active_polar_promises, last_heartbeat_at)
+        VALUES (${solverId}::uuid, ${randomUUID()}, 'isolated guarded continuation worker', 96, 96, 96, clock_timestamp())`);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id, registered_solver_id, airfoil_id, simulation_preset_revision_id, aoa_count, "expiresAt")
+        VALUES (${promiseId}::uuid, ${solverId}::uuid, ${job.airfoilId}::uuid, ${job.simulationPresetRevisionId}::uuid,
+          ${fixture.leases.length}, clock_timestamp() + interval '72 hours')`);
+      await db.execute(sql`INSERT INTO sync_sweep_promise_points(promise_id, airfoil_id, simulation_preset_revision_id, aoa_deg)
+        VALUES ${sql.join(fixture.leases.map((unit) => sql`(${promiseId}::uuid, ${job.airfoilId}::uuid,
+          ${job.simulationPresetRevisionId}::uuid, ${unit.alpha})`), sql`, `)}`);
+      const { envelope } = await bindProgressiveRemoteDispatch(db, { simJobId: job.id, solverId, promiseId });
+      const input = { executionId: job.id, solverId, contentSignature: envelope.contentSignature };
+      expect(await authorizeProgressiveRemoteStart(db, input)).toMatchObject({ kind: "authorized" });
+      await db.update(simJobs).set({ status: "running", engineJobId: job.id }).where(eq(simJobs.id, job.id));
+      const allocation = envelope.scope.units.find((unit) => unit.token === exhausted.token)!.activeBudgetSeconds;
+      expect(allocation).toBe((stage === 2 ? 900 : 43200) - 120);
+      const seconds = allocation + 0.5;
+      const progress = (running: boolean, observedAt: string) => ({
+        version: 1 as const, job_id: job.id, observed_at: observedAt,
+        cases: [{ chord: envelope.request.chord_lengths![0], speed: envelope.request.speeds![0], aoa_deg: exhausted.alpha,
+          solver_active_seconds: seconds, limit_seconds: allocation, solver_running: running }],
+      });
+      expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "continue" });
+      await recordProgressiveCfdRuntimeProgress(db, { simJobId: job.id, engineJobId: job.id,
+        progress: progress(true, "2026-09-07T06:00:00.000001Z") });
+      // A still-running solver beyond its cap is not a stopped-case guard.
+      expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "stop" });
+      await recordProgressiveCfdRuntimeProgress(db, { simJobId: job.id, engineJobId: job.id,
+        progress: progress(false, "2026-09-07T06:00:00.000002Z") });
+      expect(await db.execute(sql`SELECT state, lease_token, lease_owner, lease_until, active_seconds
+        FROM progressive_cfd_units WHERE id = ${exhausted.id}::uuid`)).toEqual([
+        { state: "blocked", lease_token: null, lease_owner: null, lease_until: null, active_seconds: seconds + 120 },
+      ]);
+      expect(await db.execute(sql`SELECT result_attempt_id FROM progressive_cfd_evidence WHERE attempt_token = ${exhausted.token}::uuid`)).toEqual([]);
+      expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "continue" });
+
+      const rejectChange = async (label: string, change: SQL, restore: SQL) => {
+        await db.execute(change);
+        try { expect(await readProgressiveRemoteContinuation(db, input), label).toMatchObject({ kind: "stop" }); }
+        finally { await db.execute(restore); }
+        expect(await readProgressiveRemoteContinuation(db, input), `${label} restored`).toMatchObject({ kind: "continue" });
+      };
+      const [runtime] = await db.execute(sql`SELECT observation_signature FROM progressive_cfd_runtime_progress WHERE attempt_token = ${exhausted.token}::uuid`);
+      await rejectChange("unsigned runtime", sql`UPDATE progressive_cfd_runtime_progress SET observation_signature = ${"0".repeat(64)}
+        WHERE attempt_token = ${exhausted.token}::uuid`, sql`UPDATE progressive_cfd_runtime_progress SET observation_signature = ${runtime.observation_signature}
+        WHERE attempt_token = ${exhausted.token}::uuid`);
+      await rejectChange("foreign runtime job", sql`UPDATE progressive_cfd_runtime_progress SET engine_job_id = ${randomUUID()}
+        WHERE attempt_token = ${exhausted.token}::uuid`, sql`UPDATE progressive_cfd_runtime_progress SET engine_job_id = ${job.id}
+        WHERE attempt_token = ${exhausted.token}::uuid`);
+      await rejectChange("changed runtime allocation", sql`UPDATE progressive_cfd_runtime_progress SET limit_seconds = ${allocation + 1}
+        WHERE attempt_token = ${exhausted.token}::uuid`, sql`UPDATE progressive_cfd_runtime_progress SET limit_seconds = ${allocation}
+        WHERE attempt_token = ${exhausted.token}::uuid`);
+
+      const evidenceId = await fixture.save(seconds, "urans", exhausted.alpha, {
+        solver_budget: { version: 1, scope: "physical_case_v1", limit_seconds: allocation, exhausted: true },
+      });
+      expect(await fixture.record([evidenceId])).toMatchObject({ linked: 1, stopRequired: false });
+      await db.execute(sql`DELETE FROM progressive_cfd_runtime_progress WHERE attempt_token = ${exhausted.token}::uuid`);
+      expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "continue" });
+      const [receipt] = await db.execute(sql`SELECT evidence_signature FROM progressive_cfd_evidence WHERE result_attempt_id = ${evidenceId}::uuid`);
+      // Receipts are immutable. Replace only this disposable fixture's row to
+      // exercise missing/foreign proof without disabling its update protection.
+      const replaceReceipt = (guard: boolean, signature = String(receipt.evidence_signature), token = exhausted.token) => sql`
+        WITH removed AS (DELETE FROM progressive_cfd_evidence WHERE result_attempt_id = ${evidenceId}::uuid RETURNING *)
+        INSERT INTO progressive_cfd_evidence(attempt_token, result_attempt_id, evidence_signature,
+          solver_active_seconds, created_at, budget_guard_exhausted)
+        SELECT ${token}::uuid, result_attempt_id, ${signature}, solver_active_seconds, created_at, ${guard} FROM removed
+      `;
+      await rejectChange("missing exhausted guard", replaceReceipt(false), replaceReceipt(true));
+      await rejectChange("changed evidence signature", replaceReceipt(true, "0".repeat(64)), replaceReceipt(true));
+      await rejectChange("different attempt proof", replaceReceipt(true, String(receipt.evidence_signature),
+        fixture.leases.find((unit) => unit.id !== exhausted.id)!.token), replaceReceipt(true));
+      await rejectChange("foreign evidence job", sql`UPDATE result_attempts SET engine_job_id = ${randomUUID()} WHERE id = ${evidenceId}::uuid`,
+        sql`UPDATE result_attempts SET engine_job_id = ${job.id} WHERE id = ${evidenceId}::uuid`);
+      for (const [label, change, restore] of [
+        ["residual lease token", sql`lease_token = ${randomUUID()}::uuid`, sql`lease_token = NULL`],
+        ["residual lease owner", sql`lease_owner = 'foreign-owner'`, sql`lease_owner = NULL`],
+        ["residual lease expiry", sql`lease_until = clock_timestamp()`, sql`lease_until = NULL`],
+        ["not exhausted", sql`active_seconds = ${seconds + 119}`, sql`active_seconds = ${seconds + 120}`],
+        ["different unit state", sql`state = 'gap'`, sql`state = 'blocked'`],
+      ] as const)
+        await rejectChange(label, sql`UPDATE progressive_cfd_units SET ${change} WHERE id = ${exhausted.id}::uuid`,
+          sql`UPDATE progressive_cfd_units SET ${restore} WHERE id = ${exhausted.id}::uuid`);
+      await rejectChange("no owned sibling", sql`UPDATE progressive_cfd_units SET lease_owner = 'foreign-owner'
+        WHERE lease_token IN (${sql.join(fixture.leases.filter((unit) => unit.id !== exhausted.id).map((unit) => sql`${unit.token}::uuid`), sql`, `)})`,
+        sql`UPDATE progressive_cfd_units unit SET lease_owner = attempt.owner FROM progressive_cfd_attempts attempt
+          WHERE attempt.sim_job_id = ${job.id}::uuid AND unit.lease_token = attempt.token`);
+      await rejectChange("changed campaign authority", sql`UPDATE sim_campaigns SET status = 'cancelled' WHERE id = ${fixture.campaignId}::uuid`,
+        sql`UPDATE sim_campaigns SET status = 'active' WHERE id = ${fixture.campaignId}::uuid`);
+      await rejectChange("changed promise authority", sql`UPDATE sync_sweep_promises SET registered_solver_id = NULL WHERE id = ${promiseId}::uuid`,
+        sql`UPDATE sync_sweep_promises SET registered_solver_id = ${solverId}::uuid WHERE id = ${promiseId}::uuid`);
+      const newerToken = randomUUID();
+      await rejectChange("newer case attempt", sql`INSERT INTO progressive_cfd_attempts(token, unit_id, owner, started_at,
+        lease_until, outcome, execution_recipe_id)
+        SELECT ${newerToken}::uuid, unit_id, owner, started_at + interval '1 second', lease_until, 'failed', execution_recipe_id
+        FROM progressive_cfd_attempts WHERE token = ${exhausted.token}::uuid`,
+        sql`DELETE FROM progressive_cfd_attempts WHERE token = ${newerToken}::uuid`);
+      await db.execute(sql`INSERT INTO progressive_cfd_budget_extensions(unit_id, source_attempt_token, source_result_attempt_id,
+        source_evidence_signature, source_engine_job_id, source_engine_case_slug, extension_seconds, policy_version)
+        VALUES (${exhausted.id}::uuid, ${exhausted.token}::uuid, ${evidenceId}::uuid, ${receipt.evidence_signature},
+          ${job.id}, 'isolated-guarded-case', ${stage === 2 ? 900 : 43200}, 'isolated-continuation-budget-check')`);
+      try {
+        // A base-budget guard cannot excuse a block below the effective extended cap.
+        expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "stop" });
+      } finally {
+        await db.execute(sql`DELETE FROM progressive_cfd_budget_extensions WHERE unit_id = ${exhausted.id}::uuid`);
+      }
+      expect(await readProgressiveRemoteContinuation(db, input)).toMatchObject({ kind: "continue" });
+      expect(await db.execute(sql`SELECT sim_job_id FROM progressive_cfd_execution_stops WHERE sim_job_id = ${job.id}::uuid`)).toEqual([]);
+      expect(await db.execute(sql`SELECT result_attempt_id, solver_active_seconds FROM progressive_cfd_evidence
+        WHERE attempt_token = ${exhausted.token}::uuid`)).toEqual([{ result_attempt_id: evidenceId, solver_active_seconds: seconds }]);
+    } finally {
+      await db.execute(sql`DELETE FROM progressive_remote_dispatches WHERE sim_job_id = ${job.id}::uuid`);
+      await db.execute(sql`DELETE FROM sync_sweep_promises WHERE id = ${promiseId}::uuid`);
+      await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id = ${solverId}::uuid`);
+      for (const dataType of ["sweeps", "polars"]) {
+        const permission = permissions.find((row) => row.data_type === dataType);
+        if (permission) await db.execute(sql`UPDATE sync_api_permissions SET can_fetch = ${permission.can_fetch}, can_push = ${permission.can_push}
+          WHERE data_type = ${dataType}`);
+        else await db.execute(sql`DELETE FROM sync_api_permissions WHERE data_type = ${dataType}`);
+      }
+      await db.execute(sql`UPDATE sync_api_settings SET enabled = ${settings.enabled}, remote_solver_enabled = ${settings.remote_solver_enabled} WHERE id = 1`);
+      await db.execute(sql`UPDATE sweeper_state SET enabled = ${state.enabled}, admission_fence_active = ${state.admission_fence_active},
+        disk_admission_blocked = ${state.disk_admission_blocked} WHERE id = 1`);
+    }
+  }, 120_000);
 
   it.each([
     { version: 2 },
@@ -16832,14 +16990,21 @@ describe("subsonic through precise priority", () => {
         })),
       });
       expect(await reusePreviousBaselines(connection, sibling.id, [fixture.generationId], fixture.epochId)).toBe(2);
-      await connection.execute(sql`UPDATE progressive_generations SET status='paused' WHERE id=${fixture.generationId}::uuid`);
-      expect(await initializeProgressiveCfdWork(connection)).toBe(4);
+      // Supersede the old generation while retaining its pending checkpoint
+      // for this rollback probe. Only the sibling can supply new FAST claims.
+      await connection.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE id=${fixture.generationId}::uuid`);
+      expect(await initializeProgressiveCfdWork(connection, fixture.campaignId)).toBe(4);
       await connection.execute(sql`UPDATE progressive_cfd_units unit SET attempts=1,
         retry_after=CASE WHEN work.target_id=${blocker.targetId} THEN clock_timestamp()-interval '49 days' END
         FROM progressive_work work WHERE unit.work_id=work.id AND work.generation_id=${sibling.id}::uuid AND work.stage=2`);
-      // The same target in another generation has no pending continuation.
-      expect((await claimProgressiveCfdBatch(connection, options))[0])
-        .toMatchObject({ generationId: sibling.id, targetId: ordinary.targetId, stage: 2 });
+      // Both targets are eligible. The old checkpoint must not move the
+      // sibling's dated retries ahead of its ordinary undated retries.
+      for (const targetId of [ordinary.targetId, blocker.targetId]) {
+        const batch = await claimProgressiveCfdBatch(connection, { ...options, maximumUnits: 2 });
+        expect(batch).toHaveLength(2);
+        for (const lease of batch)
+          expect(lease).toMatchObject({ generationId: sibling.id, targetId, stage: 2, budgetExtension: null });
+      }
     });
 
     expect(await history()).toEqual(original);
