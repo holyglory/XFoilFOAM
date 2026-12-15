@@ -59,7 +59,7 @@ async function withCancelledRuntime(
       // incomplete generic fixture. Insert a new immutable revision, not an edit.
       const [revision] = await db.execute(sql`INSERT INTO simulation_preset_revisions
         SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(r)||jsonb_build_object(
-          'id',gen_random_uuid(),'revision_number',2,'signature_hash',${`cancel-runtime-${executionId}-compatible`},
+          'id',gen_random_uuid(),'revision_number',2,'signature_hash',${`cancel-runtime-${executionId}-compatible`}::text,
           'snapshot',r.snapshot||jsonb_build_object('derived',jsonb_build_object('reynolds',r.reynolds,'mach',r.mach),
             'engine',jsonb_build_object('implementationId',s.id,'key',s.key,'family',s.family,'distribution',s.distribution,
               'releaseVersion',s.release_version,'methodFamily',s.method_family,'numericsRevision',s.numerics_revision,
@@ -759,7 +759,7 @@ describe("historical receipted cancellation accounting correction",() => {
         if (kind === "same values" || kind === "different mesh") {
           const [revision] = await db.execute(sql`INSERT INTO simulation_preset_revisions
             SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(r)||jsonb_build_object(
-              'id',gen_random_uuid(),'revision_number',3,'signature_hash',${randomUUID()},
+              'id',gen_random_uuid(),'revision_number',3,'signature_hash',${randomUUID()}::text,
               'method_compatibility_hash',NULL,'method_compatibility_hash_version',NULL,
               'is_canonical_method',false,'is_canonical_physics',false,
               'snapshot',r.snapshot||jsonb_build_object('scheduling',jsonb_build_object('cpuSlots',7),
