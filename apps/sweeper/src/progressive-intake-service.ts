@@ -3,12 +3,18 @@ import type { DB } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
 import { receiveProgressiveCampaignAssignments } from "./remote-solver";
 import { reconcileTerminalProgressiveMirror } from "./progressive-terminal-mirror";
+import type { ProgressivePriorStagingPriority } from "./progressive-prior-staging";
+import { requestPriorPromiseStaging } from "./progressive-staging-selection";
 
 const priorPromises = new WeakMap<DB, Map<string, number>>();
 
 // Intake has already rolled back before returning these named conflicts. Keep
 // their verification off the normal start path and never replace mirror guards.
-async function reconcilePriorPromise(db: DB) {
+async function reconcilePriorPromise(
+  db: DB,
+  priority?: ProgressivePriorStagingPriority,
+  signal?: AbortSignal,
+) {
   const queue = priorPromises.get(db);
   const entry = queue && [...queue].find(([, next]) => next <= Date.now());
   if (!entry) return;
@@ -19,6 +25,16 @@ async function reconcilePriorPromise(db: DB) {
     promiseId,
     bounded: true,
   });
+  if (signal?.aborted) return;
+  if (priority) {
+    priority.clear(promiseId);
+    if (receipt.outcome === "unsettled-reports" && receipt.promiseId === promiseId)
+      await requestPriorPromiseStaging(db, priority, receipt, () => {
+        // Only a committed native staging result earns another verification
+        // turn. A failed/empty attempt leaves the existing backoff untouched.
+        if (queue!.has(promiseId)) queue!.set(promiseId, 0);
+      });
+  }
   if (["reconciled", "no-candidate"].includes(receipt.outcome))
     queue!.delete(promiseId);
   else if (
@@ -42,17 +58,22 @@ export async function runProgressiveAssignmentIntakeService(
   db: DB,
   engine: EngineClient,
   signal: AbortSignal,
-  options: { expiredPending?: boolean } = {},
+  options: {
+    expiredPending?: boolean;
+    priorStaging?: ProgressivePriorStagingPriority;
+  } = {},
 ): Promise<void> {
   while (!signal.aborted) {
     try {
-      if (options.expiredPending) await reconcilePriorPromise(db);
+      if (options.expiredPending)
+        await reconcilePriorPromise(db, options.priorStaging, signal);
+      if (signal.aborted) break;
       const receipt = options.expiredPending
         ? await receiveProgressiveCampaignAssignments(
             db,
             engine,
             undefined,
-            options,
+            { expiredPending: options.expiredPending },
           )
         : await receiveProgressiveCampaignAssignments(db, engine);
       const queue = priorPromises.get(db) ?? new Map<string, number>();

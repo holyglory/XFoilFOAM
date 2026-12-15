@@ -4,7 +4,12 @@ import { afterAll, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
 import { createClient, type DB } from "../src/client";
 import { verifyRemoteWorkerIdentityIndex } from "../test-support/remote-worker-index-fixture";
-import { progressiveStagingSelectionSql } from "../../../apps/sweeper/src/progressive-staging-selection";
+import {
+  progressiveStagingSelectionSql,
+  priorPromiseStagingOwnerSql,
+  requestPriorPromiseStaging,
+} from "../../../apps/sweeper/src/progressive-staging-selection";
+import { ProgressivePriorStagingPriority } from "../../../apps/sweeper/src/progressive-prior-staging";
 import { nextProgressiveEvidenceWakeAt } from "../../../apps/sweeper/src/progressive-evidence-service";
 import {
   progressiveEvidenceWakeSql,
@@ -821,6 +826,125 @@ it.each(["source","keys"] as const)("prioritizes active terminal reports and kee
   });
 });
 
+
+it.each(["source", "keys"] as const)("gives named skipped snapshots a bounded turn ahead of backlog while preserving fresh reports and live stops (%s)", async (reads) => {
+  await client.db.transaction(async transaction => {
+    const db = transaction as unknown as DB;
+    await db.execute(sql`CREATE TEMP TABLE priority_jobs ON COMMIT DROP AS
+      SELECT md5('prior-staging-'||variant)::uuid id,variant
+      FROM unnest(ARRAY['old','prior','fresh','live-stop']) variant`);
+    await db.execute(sql`CREATE TEMP TABLE sync_api_settings ON COMMIT DROP AS
+      SELECT 1 id,true remote_solver_enabled,false remote_solver_transfer_paused,'fixture-token'::text remote_solver_auth_token,
+        md5('prior-staging-instance')::uuid instance_id,md5('prior-staging-solver')::uuid remote_solver_registered_id,
+        'https://priority.invalid'::text upstream_base_url`);
+    await db.execute(sql`CREATE TEMP TABLE registered_remote_solvers ON COMMIT DROP AS
+      SELECT remote_solver_registered_id id,instance_id::text instance_id,NULL::timestamptz revoked_at FROM sync_api_settings`);
+    await db.execute(sql`CREATE TEMP TABLE sync_sweep_promises ON COMMIT DROP AS
+      SELECT j.id,s.remote_solver_registered_id registered_solver_id,s.upstream_base_url source_base_url,
+        CASE WHEN j.variant='old' THEN 'expired' ELSE 'active' END status,clock_timestamp()+interval '1 hour' "expiresAt",
+        jsonb_build_object('progressiveExecutionId',j.id::text,'executionContract','progressive-cfd-v1','remoteSolver',true,
+          'solverId',s.remote_solver_registered_id::text,'upstreamBaseUrl',s.upstream_base_url) request_payload
+      FROM priority_jobs j CROSS JOIN sync_api_settings s`);
+    await db.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
+      SELECT j.id,j.id::text engine_job_id,CASE WHEN j.variant='fresh' THEN 'running' ELSE 'done' END status,
+        CASE WHEN j.variant='fresh' THEN 'running' ELSE 'completed' END engine_state,
+        NULL::uuid ingest_lease_token,NULL::timestamptz ingest_lease_expires_at,
+        jsonb_build_object('syncPromiseId',j.id::text,'remoteSolver',true,'upstreamBaseUrl',s.upstream_base_url,
+          'engineRequest','{}'::jsonb,'remoteProgressiveExecution',jsonb_build_object(
+            'promiseId',j.id::text,'solverId',s.remote_solver_registered_id::text,'contentSignature',repeat('a',64),
+            'scope',jsonb_build_object('executionId',j.id::text),'request','{}'::jsonb)) request_payload
+      FROM priority_jobs j CROSS JOIN sync_api_settings s`);
+    await db.execute(sql`CREATE TEMP TABLE progressive_worker_submission_intents ON COMMIT DROP AS
+      SELECT id sim_job_id,repeat('a',64) assignment_signature FROM priority_jobs`);
+    await db.execute(sql`CREATE TEMP TABLE progressive_remote_dispatches(sim_job_id uuid) ON COMMIT DROP`);
+    await db.execute(sql`CREATE TEMP TABLE progressive_cfd_attempts(sim_job_id uuid) ON COMMIT DROP`);
+    await db.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
+      SELECT j.id sim_job_id,sequence::bigint,clock_timestamp() acknowledged_at,repeat('a',64) assignment_signature,
+        '{"result":{}}'::jsonb report,
+        CASE WHEN j.variant<>'fresh' AND sequence=63 THEN j.id::text END stopped_engine_job_id,
+        timestamptz '2026-01-01T00:00:00Z' + CASE j.variant WHEN 'old' THEN interval '0 days'
+          WHEN 'prior' THEN interval '1 day' ELSE interval '2 days' END + sequence*interval '1 second' created_at
+      FROM priority_jobs j CROSS JOIN unnest(ARRAY[15,63]) sequence`);
+    await db.execute(fixtureStagingCandidateView);
+    await db.execute(sql`CREATE TEMP TABLE progressive_worker_evidence_receipts ON COMMIT DROP AS
+      SELECT j.id sim_job_id,63::bigint sequence FROM priority_jobs j WHERE variant IN ('prior','live-stop')`);
+    await db.execute(sql`CREATE TEMP TABLE progressive_worker_report_conflicts(sim_job_id uuid,sequence bigint) ON COMMIT DROP`);
+    await db.execute(sql`CREATE TEMP TABLE progressive_worker_staging_failures(sim_job_id uuid,sequence bigint,retry_after timestamptz) ON COMMIT DROP`);
+    await db.execute(sql`CREATE UNIQUE INDEX prior_fixture_job_idx ON sim_jobs(id)`);
+    await db.execute(sql`CREATE UNIQUE INDEX prior_fixture_report_idx ON progressive_worker_reports(sim_job_id,sequence)`);
+    await db.execute(sql`CREATE INDEX prior_fixture_order_idx ON progressive_worker_reports(created_at,sim_job_id,sequence)`);
+    await db.execute(sql`CREATE INDEX prior_fixture_job_order_idx ON progressive_worker_reports(sim_job_id,created_at,sequence)`);
+    if (reads === "keys") await useFixtureStagingKeys(db);
+    const [named] = await db.execute(sql`SELECT id FROM priority_jobs WHERE variant='prior'`);
+    const identity = { promiseId: String(named.id), executionId: String(named.id), sequence: 63 };
+    const priority = new ProgressivePriorStagingPriority();
+    await requestPriorPromiseStaging(db, priority, identity, () => { throw new Error("selection is not staging progress"); });
+    for (let turn=0;turn<3;turn++) expect(priority.next(false)).toBeUndefined();
+    const hint = priority.next(false)!;
+    expect(hint).toMatchObject(identity);
+    const pick = (active: boolean, selected = hint) => db.execute(progressiveStagingSelectionSql(active, selected));
+    const [old] = await db.execute(progressiveStagingSelectionSql(false));
+    expect(old.sim_job_id).not.toBe(identity.executionId);
+    expect((await pick(false))[0]).toMatchObject({ sim_job_id: identity.executionId, sequence: 15 });
+    for (let sequence=64;sequence<68;sequence++) {
+      await db.execute(sql`INSERT INTO progressive_worker_reports
+        SELECT id,${sequence},clock_timestamp(),repeat('a',64),'{"result":{}}'::jsonb,NULL,
+          timestamptz '2026-02-01T00:00:00Z'+${sequence}*interval '1 second' FROM priority_jobs WHERE variant='fresh'`);
+      if (reads === "keys") await db.execute(sql`INSERT INTO fixture_staging_keys
+        SELECT sim_job_id,sequence,created_at,stopped_engine_job_id FROM progressive_worker_reports WHERE sequence=${sequence}`);
+      expect((await pick(true))[0].sequence).toBe(sequence);
+      expect((await pick(false))[0]).toMatchObject({ sim_job_id: identity.executionId, sequence: 15 });
+    }
+    const [measured] = await db.execute(sql`EXPLAIN (ANALYZE,FORMAT JSON) ${progressiveStagingSelectionSql(false,hint)}`);
+    const nodes = [(measured["QUERY PLAN"] as { Plan: Record<string,unknown> }[])[0].Plan];
+    let guardedBacklogScans = 0;
+    for (const node of nodes) {
+      nodes.push(...((node.Plans ?? []) as Record<string,unknown>[]));
+      if (/^CTE (terminal|fallback)$/.test(String(node["Subplan Name"]))) {
+        guardedBacklogScans++;
+        const descendants = [...((node.Plans ?? []) as Record<string,unknown>[])];
+        for (const child of descendants) {
+          descendants.push(...((child.Plans ?? []) as Record<string,unknown>[]));
+          if (child["Relation Name"]) expect(child["Actual Loops"]).toBe(0);
+        }
+      }
+    }
+    expect(guardedBacklogScans).toBe(2);
+    const rollback = new Error("restore prior staging refusal");
+    const reject = async (change: Parameters<DB["execute"]>[0], ownerMissing = true) => {
+      await expect(db.transaction(async transaction => {
+        const nested = transaction as unknown as DB;
+        await nested.execute(change);
+        if (ownerMissing) expect(await nested.execute(priorPromiseStagingOwnerSql(hint,hint))).toEqual([]);
+        expect(await nested.execute(progressiveStagingSelectionSql(false,hint)))
+          .toEqual(await nested.execute(progressiveStagingSelectionSql(false)));
+        throw rollback;
+      })).rejects.toBe(rollback);
+    };
+    for (const change of [
+      sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true`,
+      sql`UPDATE sync_api_settings SET remote_solver_auth_token=''`,
+      sql`UPDATE sync_api_settings SET remote_solver_registered_id=md5('changed')::uuid`,
+      sql`UPDATE sync_api_settings SET upstream_base_url='https://changed.invalid'`,
+      sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()`,
+      sql`UPDATE sim_jobs SET status='running' WHERE id=${identity.executionId}::uuid`,
+      sql`UPDATE sim_jobs SET ingest_lease_token=gen_random_uuid(),ingest_lease_expires_at=clock_timestamp()+interval '1 hour' WHERE id=${identity.executionId}::uuid`,
+      sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{remoteProgressiveExecution,promiseId}',to_jsonb(md5('wrong-promise')::uuid::text)) WHERE id=${identity.executionId}::uuid`,
+      sql`UPDATE sync_sweep_promises SET request_payload=jsonb_set(request_payload,'{progressiveExecutionId}',to_jsonb(md5('wrong-execution')::uuid::text)) WHERE id=${identity.promiseId}::uuid`,
+      sql`INSERT INTO progressive_remote_dispatches VALUES(${identity.executionId}::uuid)`,
+      sql`INSERT INTO progressive_cfd_attempts VALUES(${identity.executionId}::uuid)`,
+    ]) await reject(change);
+    await reject(sql`INSERT INTO progressive_worker_report_conflicts VALUES(${identity.executionId}::uuid,15)`, false);
+    await reject(sql`INSERT INTO progressive_worker_staging_failures VALUES(${identity.executionId}::uuid,15,clock_timestamp()+interval '1 hour')`, false);
+    await reject(sql`INSERT INTO progressive_worker_evidence_receipts VALUES(${identity.executionId}::uuid,15)`, false);
+    expect(await db.execute(progressiveStagingSelectionSql(false,{ ...hint,expiresAt:Date.now()-1 })))
+      .toEqual(await db.execute(progressiveStagingSelectionSql(false)));
+    await db.execute(sql`DELETE FROM progressive_worker_evidence_receipts WHERE sim_job_id IN (SELECT id FROM priority_jobs WHERE variant='live-stop')`);
+    const [stop] = await pick(false);
+    expect(stop).toMatchObject({ sequence: 63 });
+    expect(stop.sim_job_id).not.toBe(identity.executionId);
+  });
+});
 
 it("keeps the ownership scan guard for executed or unrelated sequential scans", () => {
   const owner = {

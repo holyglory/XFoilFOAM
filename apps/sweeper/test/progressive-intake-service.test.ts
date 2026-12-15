@@ -7,6 +7,7 @@ import { runProgressiveAssignmentIntakeService } from "../src/progressive-intake
 import { reconcileProgressiveRemoteWorker } from "../src/progressive-remote-reconciliation";
 import { runProgressiveRemoteObservationService } from "../src/progressive-observation-service";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
+import { ProgressivePriorStagingPriority } from "../src/progressive-prior-staging";
 import {
   activeReconcileConcurrency,
   activeReconcileJobLimit,
@@ -353,6 +354,58 @@ const priorPromiseBackoffIdentity = {
   executionId: "original",
   sequence: 130,
 };
+
+it("offers only a named unsettled report and retries verification only after native staging progress", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const priority = new ProgressivePriorStagingPriority();
+  const owner = new AbortController();
+  const identity = {
+    promiseId: "10000000-0000-4000-8000-000000000001",
+    executionId: "20000000-0000-4000-8000-000000000001",
+    sequence: 63,
+  };
+  const execute = vi.fn().mockResolvedValue([{
+    solver_id: "30000000-0000-4000-8000-000000000001",
+    upstream_base_url: "https://registered.invalid",
+    assignment_signature: "a".repeat(64),
+  }]);
+  const db = { execute } as unknown as DB;
+  const empty = { seen: 0, mirrored: 0, existing: 0, stopped: 0, cursorAdvanced: false, errors: [] };
+  const reconcile = vi.mocked(reconcileTerminalProgressiveMirror);
+  reconcile.mockResolvedValueOnce({ ...identity, outcome: "unsettled-reports" })
+    .mockResolvedValue({ outcome: "no-candidate" });
+  vi.mocked(receiveProgressiveCampaignAssignments).mockImplementation(async (_db, _engine, _fetcher, options) => ({
+    ...empty,
+    errors: options?.expiredPending || reconcile.mock.calls.length >= 2 ? [] : [{
+      executionId: "replacement", error: "previous promise", deferred: "unreconciled_promise" as const,
+      conflictingPromiseId: identity.promiseId,
+    }],
+  }));
+  const normal = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal, { priorStaging: priority });
+  const recovery = runProgressiveAssignmentIntakeService(db, {} as EngineClient, owner.signal, { expiredPending: true, priorStaging: priority });
+  try {
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+    for (let turn = 0; turn < 3; turn++) expect(priority.next(false)).toBeUndefined();
+    expect(priority.next(false)).toMatchObject(identity);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(reconcile).toHaveBeenCalledOnce();
+    priority.progressed("unrelated");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(reconcile).toHaveBeenCalledOnce();
+    priority.progressed(identity.executionId);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(reconcile).toHaveBeenCalledTimes(2);
+    for (let turn = 0; turn < 8; turn++) expect(priority.next(false)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  } finally {
+    owner.abort();
+    await Promise.all([normal, recovery]);
+  }
+});
 
 it.each([
   { ...priorPromiseBackoffIdentity, outcome: "checking", progressed: false },

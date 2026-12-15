@@ -15,9 +15,14 @@ import { assertProgressiveWorkerEvidenceJob } from "./progressive-remote-jobs";
 import {
   hasRegisteredWorkerJob,
   progressiveStagingSelectionSql,
+  priorPromiseStagingClaimSql,
   withStagingSelection,
   workerReportWithoutStagingProof,
 } from "./progressive-staging-selection";
+import type {
+  ProgressivePriorStagingPriority,
+  PriorPromiseStagingHint,
+} from "./progressive-prior-staging";
 import { ingestResult } from "./ingest";
 import { coverHistoricalWorkerStagingCopies } from "./progressive-worker-staging-copies";
 import {
@@ -78,6 +83,7 @@ async function claimProgressiveWorkerEvidence(
   executionId: string,
   reportSequence?: number,
   background = false,
+  prior?: PriorPromiseStagingHint,
 ) {
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
@@ -98,6 +104,12 @@ async function claimProgressiveWorkerEvidence(
       ORDER BY report.sequence LIMIT 1 FOR UPDATE OF job SKIP LOCKED
     `);
     if (!candidate) return null;
+    if (prior) {
+      const [owner] = await connection.execute(
+        priorPromiseStagingClaimSql(prior, Number(candidate.sequence)),
+      );
+      if (!owner) return null;
+    }
     if (background) {
       const [uncovered] = await connection.execute(sql`
         SELECT 1 FROM progressive_worker_reports report
@@ -335,6 +347,7 @@ export async function stageNextProgressiveWorkerEvidence(
     afterEvidenceClaimed?: (executionId: string) => Promise<void>;
     preferActive?: boolean;
     signal?: AbortSignal;
+    priorStaging?: ProgressivePriorStagingPriority;
   } = {},
 ): Promise<boolean> {
   if (hooks.signal?.aborted) return false;
@@ -342,14 +355,17 @@ export async function stageNextProgressiveWorkerEvidence(
   try {
     const preferActive = hooks.preferActive === true;
     const claimed = await withStagingSelection(db, preferActive, async () => {
+      if (hooks.signal?.aborted) return undefined;
       if (!(await hasRegisteredWorkerJob(db))) return undefined;
+      const prior = hooks.priorStaging?.next(preferActive);
       const [selected] = await db.execute(sql`
         SELECT pick.*,j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL AS closed_history,
           r.archived_at IS NOT NULL AS cold_history
-        FROM (${progressiveStagingSelectionSql(preferActive)}) pick
+        FROM (${progressiveStagingSelectionSql(preferActive, prior)}) pick
         JOIN public.sim_jobs j ON j.id=pick.sim_job_id
         JOIN public.progressive_worker_reports r ON r.sim_job_id=pick.sim_job_id AND r.sequence=pick.sequence`);
       if (!selected) return undefined;
+      if (hooks.signal?.aborted) return undefined;
       pending = {
         sim_job_id: String(selected.sim_job_id),
         sequence: Number(selected.sequence),
@@ -402,14 +418,17 @@ export async function stageNextProgressiveWorkerEvidence(
         pending.sim_job_id,
         pending.sequence,
         true,
+        prior?.executionId === pending.sim_job_id ? prior : undefined,
       );
     });
     if (!claimed) return false;
-    if ("covered" in claimed) return true;
-    return (
+    const changed =
+      "covered" in claimed ||
       (await stageClaimedProgressiveWorkerEvidence(db, engine, claimed, hooks))
-        .kind === "staged"
-    );
+        .kind === "staged";
+    if (changed && pending && !hooks.signal?.aborted)
+      hooks.priorStaging?.progressed(pending.sim_job_id);
+    return changed;
   } catch (error) {
     if (!pending) throw error;
     const failed = pending;

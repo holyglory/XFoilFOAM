@@ -10,6 +10,7 @@ import {
   withPeriodicIngestLeaseRenewal,
 } from "../src/progressive-worker-evidence";
 import { withStagingSelection } from "../src/progressive-staging-selection";
+import { ProgressivePriorStagingPriority } from "../src/progressive-prior-staging";
 
 function notifications() {
   const callbacks = new Map<string, Set<() => void>>();
@@ -44,6 +45,51 @@ function gate() {
 
 afterEach(() => vi.useRealTimers());
 
+it("bounds prior-report turns, rotates owners and expires hints independently per service instance", () => {
+  const priority = new ProgressivePriorStagingPriority();
+  const unrelated = new ProgressivePriorStagingPriority();
+  const progress = vi.fn();
+  const identity = (id: string) => ({
+    promiseId: id,
+    executionId: `job-${id}`,
+    sequence: 63,
+    solverId: "solver",
+    upstreamBaseUrl: "https://registered.invalid",
+    assignmentSignature: "a".repeat(64),
+  });
+  priority.request(identity("first"), progress, 1000);
+  priority.request(identity("second"), progress, 1000);
+  for (const id of ["first", "second", "first"]) {
+    for (let turn = 0; turn < 3; turn++) {
+      expect(priority.next(true, 1001)).toBeUndefined();
+      expect(priority.next(false, 1001)).toBeUndefined();
+      expect(unrelated.next(false, 1001)).toBeUndefined();
+    }
+    expect(priority.next(false, 1001)?.promiseId).toBe(id);
+    expect(unrelated.next(false, 1001)).toBeUndefined();
+  }
+  expect(progress).not.toHaveBeenCalled();
+  priority.progressed("unrelated", 1001);
+  expect(progress).not.toHaveBeenCalled();
+  priority.progressed("job-first", 1001);
+  expect(progress).toHaveBeenCalledOnce();
+  priority.clear("first");
+  priority.progressed("job-first", 1001);
+  priority.progressed("job-second", 121_000);
+  expect(progress).toHaveBeenCalledOnce();
+  for (let turn = 0; turn < 8; turn++)
+    expect(priority.next(false, 121_000)).toBeUndefined();
+  for (let id = 0; id < 65; id++)
+    priority.request(identity(String(id)), progress, 122_000);
+  const owners = Array.from({ length: 64 * 4 }, () => priority.next(false, 122_001))
+    .filter((hint) => hint !== undefined).map((hint) => hint.promiseId);
+  expect(owners).toEqual(Array.from({ length: 64 }, (_, id) => String(id)));
+  priority.clear("0");
+  priority.request(identity("overflow"), progress, 122_001);
+  expect(Array.from({ length: 64 * 4 }, () => priority.next(false, 122_002))
+    .some((hint) => hint?.promiseId === "overflow")).toBe(true);
+});
+
 it("returns idle when no staging candidate is available", async () => {
   const execute = vi.fn(async () => []);
   const db = {
@@ -56,6 +102,43 @@ it("returns idle when no staging candidate is available", async () => {
     stageNextProgressiveWorkerEvidence(db, {} as EngineClient),
   ).resolves.toBe(false);
   expect(execute).toHaveBeenCalledOnce();
+});
+
+it("keeps prior verification backed off when the selected owner or report changes before its lease claim", async () => {
+  const priority = new ProgressivePriorStagingPriority();
+  const progressed = vi.fn(), staged = vi.fn();
+  const executionId = "20000000-0000-4000-8000-000000000001";
+  priority.request({
+    promiseId: "10000000-0000-4000-8000-000000000001", executionId, sequence: 63,
+    solverId: "30000000-0000-4000-8000-000000000001",
+    upstreamBaseUrl: "https://registered.invalid", assignmentSignature: "a".repeat(64),
+  }, progressed);
+  for (let turn=0;turn<3;turn++) expect(priority.next(false)).toBeUndefined();
+  const execute = vi.fn().mockResolvedValueOnce([{}]).mockResolvedValueOnce([{
+    sim_job_id: executionId, sequence: 15, closed_history: false, cold_history: false,
+  }]);
+  const claimed = vi.fn().mockResolvedValueOnce([{ sequence: 15 }]).mockResolvedValueOnce([]);
+  const db = {
+    execute,
+    transaction: async (run: (connection: DB) => Promise<unknown>) => run({ execute: claimed } as unknown as DB),
+  } as unknown as DB;
+  expect(await stageNextProgressiveWorkerEvidence(db,{} as EngineClient,{
+    priorStaging: priority,afterEvidenceClaimed:staged,
+  })).toBe(false);
+  expect(execute).toHaveBeenCalledTimes(2);
+  expect(claimed).toHaveBeenCalledTimes(2);
+  expect(staged).not.toHaveBeenCalled();
+  expect(progressed).not.toHaveBeenCalled();
+});
+
+it("does not query or claim evidence after abort", async () => {
+  const priority = new ProgressivePriorStagingPriority(), owner = new AbortController();
+  const execute = vi.fn();
+  owner.abort();
+  expect(await stageNextProgressiveWorkerEvidence({ execute } as unknown as DB,{} as EngineClient,{
+    signal:owner.signal,priorStaging:priority,
+  })).toBe(false);
+  expect(execute).not.toHaveBeenCalled();
 });
 
 it("shares an empty staging lookup only with callers that preceded its snapshot", async () => {

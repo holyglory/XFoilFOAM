@@ -26,6 +26,7 @@ import { runArchiveReclaimService } from "./archive-reclaim-service";
 import { runProgressiveWorkerCapabilityService } from "./progressive-worker-capabilities";
 import { runRetentionService } from "./retention-service";
 import { runProgressiveAssignmentIntakeService } from "./progressive-intake-service";
+import { ProgressivePriorStagingPriority } from "./progressive-prior-staging";
 import { runProgressiveRemoteObservationService } from "./progressive-observation-service";
 import { runProgressiveHubProgressService } from "./progressive-hub-progress-service";
 import { runSweeperServices } from "./service-lifecycle";
@@ -40,6 +41,7 @@ const evidence = makeDefaultHistoricalStagingDatabase(8);
 const reports = makeIsolatedDatabase(reportLaneCount);
 const archive = makeIsolatedDatabase(2);
 const reportStorage = makeReportStorageDatabase("report-storage");
+const priorStaging = new ProgressivePriorStagingPriority();
 if (configuredDeploymentRole() === "remote-solver") {
   installProgressiveReportArchiveReader({
     read: (identity) => readStoredWorkerArchiveText(reportStorage.db, identity),
@@ -114,13 +116,14 @@ try {
     {
       name: "progressive-assignment-intake",
       run: (signal) =>
-        runProgressiveAssignmentIntakeService(db, engine, signal),
+        runProgressiveAssignmentIntakeService(db, engine, signal, { priorStaging }),
     },
     {
       name: "progressive-expired-assignment-recovery",
       run: (signal) =>
         runProgressiveAssignmentIntakeService(db, engine, signal, {
           expiredPending: true,
+          priorStaging,
         }),
     },
     {
@@ -152,6 +155,7 @@ try {
           evidence.sql,
           engine,
           signal,
+          { priorStaging },
         ),
     },
     {

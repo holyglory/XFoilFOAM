@@ -9,6 +9,7 @@ import { hasRegisteredWorkerJob } from "./progressive-staging-selection";
 import { deliverNextProgressiveWorkerEvidence } from "./progressive-worker-evidence-delivery";
 import { stageNextProgressiveWorkerEvidence } from "./progressive-worker-evidence";
 import { runSweeperServices } from "./service-lifecycle";
+import type { ProgressivePriorStagingPriority } from "./progressive-prior-staging";
 
 const MAX_SEQUENTIAL_EVIDENCE_DELIVERIES = 8;
 const SERVICE_MAX_SEQUENTIAL_EVIDENCE_DELIVERIES = 32;
@@ -105,6 +106,7 @@ export async function runProgressiveEvidenceService(
     deliver?: (preferActive: boolean) => Promise<boolean>;
     nextWakeAt?: (scope: "staging" | "delivery") => Promise<Date | null>;
     reportError?: (error: unknown) => void;
+    priorStaging?: ProgressivePriorStagingPriority;
   } = {},
 ): Promise<void> {
   const stagingLanes = configuredEvidenceLanes("REMOTE_EVIDENCE_STAGE_LANES");
@@ -115,7 +117,11 @@ export async function runProgressiveEvidenceService(
   const stage =
     options.stage ??
     ((preferActive: boolean) =>
-      stageNextProgressiveWorkerEvidence(db, engine, { preferActive, signal }));
+      stageNextProgressiveWorkerEvidence(db, engine, {
+        preferActive,
+        signal,
+        priorStaging: options.priorStaging,
+      }));
   const deliver =
     options.deliver ??
     ((preferActive: boolean) =>
