@@ -2485,7 +2485,9 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
         expect(await coveredRows(f)).toEqual([]);
         expect(await retainedArchiveState(f)).toEqual(before);
 
-        // Pause the ACTUAL dedicated worker after its SET LOCAL limits query.
+        // Pause the ACTUAL dedicated worker after its first transaction reads
+        // pg_settings and executes the local limits query. Count that boundary
+        // without importing a second Drizzle package identity into the worker.
         // PostgreSQL drops the idle transaction at 250ms; postgres-js then resumes
         // on its stale socket in this heap only. No global process-error handler.
         const source = new URL(
@@ -2495,22 +2497,36 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
         const worker = new Worker(
           `
         const {parentPort,workerData}=require('node:worker_threads');
-        const {tsImport}=require(workerData.loader);
-        Promise.all([tsImport(workerData.source,workerData.source),
-          tsImport('drizzle-orm',workerData.source),tsImport('drizzle-orm/pg-core',workerData.source)])
-          .then(async ([m,{sql},{PgDialect}])=>{
+        let phase='loader',transactions=0,statements=0;
+        const report=(kind,extra={})=>parentPort.postMessage({kind,phase,transactions,statements,...extra});
+        Promise.resolve().then(()=>{
+          const {tsImport}=require(workerData.loader);
+          phase='source-import';report('progress');
+          return tsImport(workerData.source,workerData.source);
+        })
+          .then(async m=>{
+            phase='database';report('progress');
             let injected=false;
-            const wrap=db=>new Proxy(db,{get(target,key){
-              if(key==='transaction')return run=>target.transaction(tx=>run(wrap(tx)));
+            const wrap=(db,transaction=0)=>new Proxy(db,{get(target,key){
+              if(key==='transaction')return run=>target.transaction(tx=>{
+                phase='settings-read';report('progress');
+                return run(wrap(tx,++transactions));
+              });
               if(key==='execute')return async query=>{
+                statements++;
                 const rows=await target.execute(query);
-                if(!injected && new PgDialect().sqlToQuery(query).sql.includes("set_config('idle_in_transaction_session_timeout'")){
+                if(transaction===1 && statements===1){phase='local-limits';report('progress');}
+                if(!injected && transaction===1 && statements===2){
                   injected=true;
-                  const [row]=await target.execute(sql\`SELECT pg_backend_pid() AS pid,
-                    pg_advisory_xact_lock(hashtextextended(\${workerData.probe},0)),
-                    current_setting('idle_in_transaction_session_timeout') AS idle\`);
-                  parentPort.postMessage({kind:'parked',pid:row.pid,idle:row.idle});
+                  phase='idle-probe';report('progress');
+                  // execute(string) builds SQL with this transaction's own
+                  // Drizzle instance. The probe key is a parent-generated UUID.
+                  const [row]=await target.execute("SELECT pg_backend_pid() AS pid, "+
+                    "pg_advisory_xact_lock(hashtextextended('"+workerData.probe+"',0)), "+
+                    "current_setting('idle_in_transaction_session_timeout') AS idle");
+                  phase='parked';report('parked',{pid:row.pid,idle:row.idle});
                   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1200);
+                  phase='resumed';
                 }
                 return rows;
               };
@@ -2518,7 +2534,17 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
             }});
             return m.coverHistoricalWorkerStagingPageInWorker(workerData.job,3473,Date.now()+30000,wrap);
           })
-          .then(()=>parentPort.postMessage({kind:'unexpected-success'}),()=>parentPort.postMessage({kind:'failed'}))
+          .then(()=>report('unexpected-success'),error=>{
+            // Error messages/SQL/connection details may contain secrets. Keep
+            // only bounded class names and SQLSTATE/Node codes from the chain.
+            const errors=[];
+            for(let depth=0;error && depth<8;depth++,error=error.cause){
+              const name=typeof error.name==='string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name)?error.name:undefined;
+              const code=typeof error.code==='string' && /^(?:[0-9A-Z]{5}|ERR_[A-Z0-9_]{1,60}|MODULE_NOT_FOUND)$/.test(error.code)?error.code:undefined;
+              errors.push({name,code});
+            }
+            report('failed',{errors});
+          })
           .finally(()=>parentPort.close());
       `,
           {
@@ -2532,15 +2558,69 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
             },
           },
         );
+        type ColdWorkerMessage = {
+          kind: string;
+          pid?: number;
+          idle?: string;
+          phase?: string;
+          transactions?: number;
+          statements?: number;
+          errors?: { name?: string; code?: string }[];
+        };
+        const messages: ColdWorkerMessage[] = [];
+        let resolveParked!: (message: ColdWorkerMessage) => void;
+        let rejectParked!: (error: Error) => void;
+        const parking = new Promise<ColdWorkerMessage>((resolve, reject) => {
+          resolveParked = resolve;
+          rejectParked = reject;
+        });
+        const failParking = (reason: string) => {
+          rejectParked(
+            new Error(
+              `Cold worker ${reason}; last state: ${JSON.stringify(messages.at(-1))}`,
+            ),
+          );
+        };
         let failure: unknown;
         worker.on("error", (error) => {
           failure = error;
+          const code = (error as Error & { code?: unknown }).code;
+          messages.push({
+            ...messages.at(-1),
+            kind: "worker-error",
+            errors: [
+              {
+                name: /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name)
+                  ? error.name
+                  : undefined,
+                code:
+                  typeof code === "string" &&
+                  /^(?:[0-9A-Z]{5}|ERR_[A-Z0-9_]{1,60}|MODULE_NOT_FOUND)$/.test(code)
+                    ? code
+                    : undefined,
+              },
+            ],
+          });
+          failParking("crashed before idle probe");
         });
-        const exited = new Promise<number>((resolve) =>
-          worker.once("exit", resolve),
-        );
-        const messages: { kind: string; pid?: number; idle?: string }[] = [];
-        worker.on("message", (message) => messages.push(message));
+        const exited = new Promise<number>((resolve) => {
+          worker.once("exit", (code) => {
+            failParking(`exited before idle probe (code ${code})`);
+            resolve(code);
+          });
+        });
+        worker.on("message", (message: ColdWorkerMessage) => {
+          messages.push(message);
+          if (message.kind === "parked") resolveParked(message);
+          else if (
+            message.kind === "failed" ||
+            message.kind === "unexpected-success"
+          )
+            failParking("ended before idle probe");
+        });
+        const parkingDeadline = setTimeout(() => {
+          failParking("did not reach idle probe within 15000ms");
+        }, 15_000);
         let timedOut = false;
         let forcedJoin: Promise<number> | undefined;
         const workerDeadline = setTimeout(() => {
@@ -2548,13 +2628,10 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
           forcedJoin = worker.terminate();
         }, 30_000);
         try {
-          await expect
-            .poll(() => messages.find((m) => m.kind === "parked"), {
-              timeout: 15_000,
-              interval: 10,
-            })
-            .toMatchObject({ idle: "250ms" });
-          const pid = messages.find((m) => m.kind === "parked")!.pid!;
+          const parked = await parking;
+          clearTimeout(parkingDeadline);
+          expect(parked).toMatchObject({ idle: "250ms" });
+          const pid = parked.pid!;
           await expect
             .poll(
               async () => {
@@ -2579,6 +2656,7 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
             false,
           );
         } finally {
+          clearTimeout(parkingDeadline);
           clearTimeout(workerDeadline);
           await (forcedJoin ?? worker.terminate());
           await exited;
