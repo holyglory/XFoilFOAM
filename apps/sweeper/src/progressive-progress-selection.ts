@@ -6,6 +6,7 @@ const PROGRESSIVE_TERMINAL_REPORT_JOB_HEADROOM = 2;
 const PROGRESSIVE_SETTLEMENT_JOB_LIMIT = 128;
 const PROGRESSIVE_NORMAL_SETTLEMENT_JOB_HEADROOM = 6;
 const PROGRESSIVE_CLOSED_SETTLEMENT_JOB_RESERVE = 2;
+const PROGRESSIVE_HISTORICAL_SETTLEMENT_JOB_RESERVE = 2;
 
 const unappliedReports = sql`EXISTS (
   SELECT 1 FROM progressive_remote_report_obligations obligation
@@ -69,7 +70,11 @@ export function progressiveReportPressureSql(jobIds?: string[]) {
   FROM eligible`;
 }
 
-export function progressiveReportJobsSql(jobIds?: string[], reportBudget = 8) {
+export function progressiveReportJobsSql(
+  jobIds?: string[],
+  reportBudget = 8,
+  options: { automatic?: boolean } = {},
+) {
   if (!Number.isSafeInteger(reportBudget) || reportBudget < 8 || reportBudget > PROGRESSIVE_REPORT_JOB_LIMIT)
     throw new Error("Report drain budget must preserve live headroom within its selection bound");
   return sql`WITH report_state AS MATERIALIZED (
@@ -134,6 +139,7 @@ export function progressiveReportJobsSql(jobIds?: string[], reportBudget = 8) {
       )
     )
     SELECT sim_job_id, campaign_id
+      ${options.automatic === true && jobIds === undefined ? sql`, statement_timestamp() AS review_started_at` : sql``}
     FROM ordered
     -- Guaranteed heads retain their existing order. The shared remainder ages
     -- live and terminal reports together, ahead of lifecycle priority.
@@ -144,7 +150,89 @@ export function progressiveReportJobsSql(jobIds?: string[], reportBudget = 8) {
     LIMIT ${PROGRESSIVE_REPORT_JOB_LIMIT}`;
 }
 
-export function progressiveSettlementJobsSql(jobIds?: string[]) {
+// Only consult freshness for terminal candidates whose sole obligations are
+// classification/publication. These are keyed probes, never report payload or
+// archive reads. Unknown physical custody and ownership stay in the urgent set.
+const unchangedHistoricalSettlement = sql`coalesce((
+  job."polledAt" IS NOT NULL
+  -- Retirement touches a closed promise's updatedAt even on a no-op review.
+  -- Active promises have their own urgent reason; close events are meaningful.
+  AND job."polledAt" >= greatest(job."updatedAt", job."finishedAt", job."ingestedAt",
+    dispatch.created_at, historical_promise."fulfilledAt",
+    historical_promise."cancelledAt", historical_promise."expiredAt")
+  AND historical_promise.status IN ('expired', 'cancelled', 'fulfilled')
+  AND ((job.ingest_lease_token IS NULL AND job.ingest_lease_expires_at IS NULL)
+    OR job.ingest_lease_expires_at <= least(job."polledAt", clock_timestamp()))
+  AND job.engine_job_id = job.id::text
+  AND dispatch.envelope->>'solverId' = dispatch.solver_id::text
+  AND dispatch.envelope->>'promiseId' = dispatch.promise_id::text
+  AND dispatch.envelope->'scope' = job.request_payload->'progressive'
+  AND dispatch.envelope#>>'{scope,executionId}' = job.id::text
+  AND dispatch.envelope->'request' = job.request_payload->'engineRequest'
+  AND EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped
+    WHERE stopped.sim_job_id = job.id AND stopped.engine_job_id = job.engine_job_id
+      AND stopped.proof->>'job_id' = job.engine_job_id
+      AND stopped.proof->>'execution_stopped' = 'true'
+      AND stopped.proof->>'producer_stopped' = 'true'
+      AND stopped.proof->>'namespace_verified' = 'true'
+      AND stopped.proof->'remaining' = '[]'::jsonb
+      AND stopped.acknowledged_at <= job."polledAt")
+  AND NOT EXISTS (SELECT 1 FROM progressive_cfd_attempts attempt
+    JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
+    WHERE attempt.sim_job_id = job.id
+      AND (unit.state = 'leased' OR unit.lease_token IS NOT NULL
+        OR unit.lease_owner IS NOT NULL OR unit.lease_until IS NOT NULL))
+  AND EXISTS (SELECT 1 FROM progressive_remote_report_sources source WHERE source.sim_job_id = job.id)
+  AND NOT EXISTS (SELECT 1 FROM progressive_remote_report_sources source
+    WHERE source.sim_job_id = job.id
+      AND NOT EXISTS (SELECT 1 FROM progressive_remote_diagnostic_receipts diagnostic
+        WHERE diagnostic.sim_job_id = source.sim_job_id
+          AND diagnostic.point_content_signature = source.point_content_signature)
+      AND NOT EXISTS (SELECT 1 FROM progressive_remote_evidence_receipts evidence
+        WHERE evidence.sim_job_id = source.sim_job_id
+          AND evidence.point_content_signature = source.point_content_signature))
+  AND NOT EXISTS (SELECT 1 FROM progressive_remote_reports report
+    WHERE report.sim_job_id = job.id AND report.received_at > job."polledAt")
+  AND NOT EXISTS (SELECT 1 FROM progressive_remote_progress_receipts receipt
+    WHERE receipt.sim_job_id = job.id AND receipt.applied_at > job."polledAt")
+  AND NOT EXISTS (SELECT 1 FROM progressive_remote_report_inventories inventory
+    WHERE inventory.sim_job_id = job.id AND inventory.created_at > job."polledAt")
+  AND NOT EXISTS (SELECT 1 FROM progressive_remote_evidence_receipts evidence
+    WHERE evidence.sim_job_id = job.id AND evidence.received_at > job."polledAt")
+  AND NOT EXISTS (SELECT 1 FROM progressive_remote_diagnostic_receipts diagnostic
+    WHERE diagnostic.sim_job_id = job.id AND diagnostic.received_at > job."polledAt")
+  AND NOT EXISTS (SELECT 1 FROM result_attempts raw
+    LEFT JOIN results result ON result.id = raw.result_id
+    LEFT JOIN result_classifications classification ON classification.result_attempt_id = raw.id
+    WHERE raw.sim_job_id = job.id AND (
+      raw."createdAt" > job."polledAt" OR result."updatedAt" > job."polledAt"
+      OR classification."updatedAt" > job."polledAt"
+      OR EXISTS (SELECT 1 FROM solver_evidence_archives archive
+        WHERE archive.result_attempt_id = raw.id
+          AND greatest(archive."createdAt", archive."supersededAt") > job."polledAt")
+      OR EXISTS (SELECT 1 FROM solver_evidence_artifacts artifact
+        WHERE artifact.result_attempt_id = raw.id AND artifact."createdAt" > job."polledAt")
+      OR EXISTS (SELECT 1 FROM result_media media
+        WHERE media.result_id = raw.result_id
+          AND (media.result_attempt_id = raw.id OR media.result_attempt_id IS NULL)
+          AND (media."createdAt" > job."polledAt"
+            OR EXISTS (SELECT 1 FROM result_media_storage_bindings binding
+              WHERE binding.result_media_id = media.id AND binding."updatedAt" > job."polledAt")))
+      OR EXISTS (SELECT 1 FROM result_media_repairs repair
+        WHERE repair.result_attempt_id = raw.id AND repair."updatedAt" > job."polledAt")
+      OR EXISTS (SELECT 1 FROM result_review_verdicts review
+        WHERE review.result_id = raw.result_id
+          AND greatest(review."createdAt", review."revokedAt") > job."polledAt")
+    ))
+), false)`;
+
+export function progressiveSettlementJobsSql(
+  jobIds?: string[],
+  options: { automatic?: boolean } = {},
+) {
+  // Explicit manual scopes and the ordinary API retain their exact ordering.
+  const automatic = options.automatic === true && jobIds === undefined;
+  const reason = (historical: boolean) => automatic ? sql`, ${historical}::boolean AS historical_reason` : sql``;
   // Build the complete keyed set before checking report history or computing
   // cohort priority. UNION removes overlapping reasons without sampling jobs.
   return sql`WITH retained AS MATERIALIZED (
@@ -186,15 +274,15 @@ export function progressiveSettlementJobsSql(jobIds?: string[]) {
                 WHERE evidence.sim_job_id = source.sim_job_id
                   AND evidence.point_content_signature = source.point_content_signature))), false)
   ), candidate_ids AS MATERIALIZED (
-    SELECT job.id AS sim_job_id FROM sim_jobs job
+    SELECT job.id AS sim_job_id ${reason(false)} FROM sim_jobs job
     WHERE ${executionScope(jobIds)} AND (job.status = 'ingesting' AND job.engine_state IN ('completed', 'failed', 'cancelled'))
     UNION
-    SELECT job.id AS sim_job_id FROM sim_jobs job
+    SELECT job.id AS sim_job_id ${reason(false)} FROM sim_jobs job
     WHERE ${executionScope(jobIds)} AND (EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped WHERE stopped.sim_job_id = job.id)
           AND EXISTS (SELECT 1 FROM progressive_cfd_attempts attempt
             WHERE attempt.sim_job_id = job.id AND attempt.outcome = 'running'))
     UNION
-    SELECT job.id AS sim_job_id
+    SELECT job.id AS sim_job_id ${reason(false)}
     FROM progressive_cfd_units unit
     JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id
     JOIN sim_jobs job ON job.id = attempt.sim_job_id
@@ -207,12 +295,12 @@ export function progressiveSettlementJobsSql(jobIds?: string[]) {
         WHERE newer.unit_id = unit.id
           AND (newer.started_at, newer.token) > (attempt.started_at, attempt.token))
     UNION
-    SELECT job.id AS sim_job_id FROM sim_jobs job
+    SELECT job.id AS sim_job_id ${reason(false)} FROM sim_jobs job
     WHERE ${executionScope(jobIds)} AND (job.status IN ('done', 'failed', 'cancelled') AND EXISTS (
           SELECT 1 FROM progressive_remote_dispatches dispatch JOIN sync_sweep_promises promise ON promise.id = dispatch.promise_id
           WHERE dispatch.sim_job_id = job.id AND promise.status = 'active'))
     UNION
-    SELECT job.id AS sim_job_id FROM sim_jobs job
+    SELECT job.id AS sim_job_id ${reason(true)} FROM sim_jobs job
     -- Ingested invalid-only history has no classification/publication action.
     -- Other reasons above/below independently retain stopped work obligations.
     WHERE ${executionScope(jobIds)} AND (job.status IN ('done', 'failed', 'cancelled')
@@ -226,7 +314,7 @@ export function progressiveSettlementJobsSql(jobIds?: string[]) {
                 SELECT 1 FROM result_classifications classified
                 WHERE classified.result_attempt_id = raw.id)))))
     UNION
-    SELECT job.id AS sim_job_id FROM sim_jobs job
+    SELECT job.id AS sim_job_id ${reason(true)} FROM sim_jobs job
     WHERE ${executionScope(jobIds)} AND (job.status IN ('done', 'failed', 'cancelled')
           AND EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped
             WHERE stopped.sim_job_id = job.id)
@@ -246,20 +334,26 @@ export function progressiveSettlementJobsSql(jobIds?: string[]) {
                 ORDER BY review."createdAt" DESC, review.id DESC LIMIT 1), '')
                 NOT IN ('exclude', 'defer')))
     UNION
-    SELECT sim_job_id FROM retained
-  ), eligible AS MATERIALIZED (
+    SELECT sim_job_id ${reason(false)} FROM retained
+  ), ${automatic ? sql`candidate_jobs AS MATERIALIZED (
+    SELECT sim_job_id, bool_and(historical_reason) AS historical_candidate
+    FROM candidate_ids GROUP BY sim_job_id
+  ),` : sql``} eligible AS MATERIALIZED (
     SELECT job.id AS sim_job_id, job.campaign_id,
       retained.sim_job_id IS NOT NULL AS ready_closed,
+      ${automatic ? sql`CASE WHEN candidate.historical_candidate AND retained.sim_job_id IS NULL
+        THEN ${unchangedHistoricalSettlement} ELSE false END AS historical_only,` : sql``}
       coalesce(cohort_priority.priority, 1) AS cohort_priority,
       CASE WHEN campaign.status IN ('active', 'attention', 'paused') THEN 0 ELSE 1 END AS campaign_priority,
       CASE WHEN job.status = 'ingesting' AND job.engine_state IN ('completed', 'failed', 'cancelled')
         THEN 0 ELSE 1 END AS lifecycle_priority,
       coalesce(job."polledAt", job."updatedAt") AS last_polled_at
-    FROM candidate_ids candidate
+    FROM ${automatic ? sql`candidate_jobs` : sql`candidate_ids`} candidate
     JOIN sim_jobs job ON job.id = candidate.sim_job_id
     JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id = job.id
     LEFT JOIN sim_campaigns campaign ON campaign.id = job.campaign_id
     LEFT JOIN retained ON retained.sim_job_id = job.id
+    ${automatic ? sql`LEFT JOIN sync_sweep_promises historical_promise ON historical_promise.id = dispatch.promise_id` : sql``}
     LEFT JOIN LATERAL (
       SELECT CASE WHEN bool_or(member.cohort = 'low') THEN 0 ELSE 1 END AS priority
       FROM progressive_cfd_attempts attempt
@@ -270,10 +364,18 @@ export function progressiveSettlementJobsSql(jobIds?: string[]) {
       WHERE attempt.sim_job_id = job.id
     ) cohort_priority ON true
     WHERE NOT ${unappliedReports}
-  ), normal_head AS MATERIALIZED (
-      SELECT eligible.* FROM eligible WHERE NOT ready_closed
+  ), ${automatic ? sql`historical_head AS MATERIALIZED (
+      SELECT eligible.* FROM eligible WHERE historical_only
+      ORDER BY last_polled_at, sim_job_id
+      LIMIT ${PROGRESSIVE_HISTORICAL_SETTLEMENT_JOB_RESERVE}
+    ), paced AS MATERIALIZED (
+      SELECT eligible.* FROM eligible WHERE NOT historical_only
+      UNION ALL SELECT historical_head.* FROM historical_head
+    ),` : sql``} normal_head AS MATERIALIZED (
+      SELECT eligible.* FROM ${automatic ? sql`paced` : sql`eligible`} eligible WHERE NOT ready_closed
+        ${automatic ? sql`AND NOT historical_only` : sql``}
       ORDER BY cohort_priority, campaign_priority, lifecycle_priority, last_polled_at, sim_job_id
-      LIMIT ${PROGRESSIVE_NORMAL_SETTLEMENT_JOB_HEADROOM}
+      LIMIT ${PROGRESSIVE_NORMAL_SETTLEMENT_JOB_HEADROOM - (automatic ? PROGRESSIVE_HISTORICAL_SETTLEMENT_JOB_RESERVE : 0)}
     ), closed_head AS MATERIALIZED (
       SELECT eligible.* FROM eligible WHERE ready_closed
       ORDER BY cohort_priority, campaign_priority, lifecycle_priority, last_polled_at, sim_job_id
@@ -283,11 +385,15 @@ export function progressiveSettlementJobsSql(jobIds?: string[]) {
       UNION ALL
       SELECT closed_head.*, 1 AS lane FROM closed_head
       UNION ALL
-      SELECT eligible.*, 2 AS lane FROM eligible
+      ${automatic ? sql`SELECT historical_head.*, 2 AS lane FROM historical_head
+      UNION ALL` : sql``}
+      SELECT eligible.*, ${automatic ? 3 : 2} AS lane FROM ${automatic ? sql`paced` : sql`eligible`} eligible
       WHERE NOT EXISTS (SELECT 1 FROM normal_head selected WHERE selected.sim_job_id = eligible.sim_job_id)
         AND NOT EXISTS (SELECT 1 FROM closed_head selected WHERE selected.sim_job_id = eligible.sim_job_id)
+        ${automatic ? sql`AND NOT eligible.historical_only` : sql``}
     )
-    SELECT sim_job_id, campaign_id FROM ordered
-    ORDER BY cohort_priority, campaign_priority, lane, lifecycle_priority, last_polled_at, sim_job_id
+    SELECT sim_job_id, campaign_id ${automatic ? sql`, historical_only, statement_timestamp() AS review_started_at` : sql``} FROM ordered
+    ORDER BY ${automatic ? sql`lane, CASE WHEN historical_only THEN last_polled_at END,` : sql``}
+      cohort_priority, campaign_priority, ${automatic ? sql`` : sql`lane,`} lifecycle_priority, last_polled_at, sim_job_id
     LIMIT ${PROGRESSIVE_SETTLEMENT_JOB_LIMIT}`;
 }

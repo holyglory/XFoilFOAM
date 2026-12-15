@@ -55,13 +55,14 @@ export async function runProgressiveHubProgressService(
     {
       drain: async () => {
         const stops = await acknowledgeProgressiveRemoteStops(db);
-        const progress = await reconcileProgressiveRemoteProgress(db);
+        const progress = await reconcileProgressiveRemoteProgress(db, { automatic: true });
         startAdmission();
         if (
           stops.acknowledged ||
           stops.errors.length ||
           progress.applied ||
           progress.indexed ||
+          progress.stopped ||
           progress.settled ||
           progress.errors.length
         )
@@ -76,7 +77,8 @@ export async function runProgressiveHubProgressService(
           stops.acknowledged +
             progress.applied +
             progress.indexed +
-            progress.settled >
+            progress.stopped +
+            progress.settled - (progress.historicalSettled ?? 0) >
           0
         );
       },

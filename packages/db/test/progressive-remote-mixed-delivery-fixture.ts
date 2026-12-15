@@ -26,7 +26,7 @@ import {
   assertProgressivePolarImportScope,
   prepareProgressivePolarImport,
 } from "../../../apps/api/src/progressive-polar-import";
-import { applyProgressiveRemoteProgress, reconcileProgressiveRemoteProgress } from "../../../apps/sweeper/src/progressive-remote-progress";
+import { applyProgressiveRemoteProgress, reconcileProgressiveRemoteProgress, selectProgressiveRemoteProgressJobs } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { refreshPolarClassificationsForJob } from "../src/polar-cache";
 import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressive-remote-settlement";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
@@ -551,6 +551,10 @@ async function exerciseMixedProgressiveRemoteDelivery(
       expect(candidates).toHaveLength(128);
       expect(new Set(candidates.map((candidate) => candidate.sim_job_id)).size).toBe(128);
       expect(candidates[6].sim_job_id).toBe(executionId);
+      const { terminalJobs: automaticCandidates } = await selectProgressiveRemoteProgressJobs(connection, undefined, 8, { automatic: true });
+      expect(automaticCandidates).toHaveLength(128);
+      expect(automaticCandidates[4]).toMatchObject({ sim_job_id: executionId, historical_only: false });
+      expect(automaticCandidates.filter((candidate) => candidate.historical_only)).toEqual([]);
       const unfinishedIds = new Set(backlog.map((unfinished) => unfinished.scope.executionId));
       expect(candidates.filter((candidate) => unfinishedIds.has(String(candidate.sim_job_id)))).toHaveLength(127);
       for (const staleEpoch of [false, true]) {
@@ -568,7 +572,9 @@ async function exerciseMixedProgressiveRemoteDelivery(
             WHERE id=${envelope.scope.units[0].unitId}::uuid`);
           const ownerBefore = await scoped.execute(sql`SELECT * FROM progressive_cfd_units WHERE id=${envelope.scope.units[0].unitId}::uuid`);
           const pointersBefore = await scoped.execute(sql`SELECT id,current_result_attempt_id FROM results WHERE id=${raw.resultId}::uuid`);
-          expect(await reconcileProgressiveRemoteProgress(scoped, staleEpoch ? { jobIds: [executionId] } : {})).toMatchObject({ settled: 1, errors: [] });
+          expect(await reconcileProgressiveRemoteProgress(scoped, staleEpoch
+            ? { jobIds: [executionId], automatic: true }
+            : { automatic: true })).toMatchObject({ settled: 1, errors: [] });
           expect(await scoped.execute(sql`SELECT * FROM progressive_cfd_units WHERE id=${envelope.scope.units[0].unitId}::uuid`)).toEqual(ownerBefore);
           expect(await scoped.execute(sql`SELECT outcome FROM progressive_cfd_attempts WHERE token=${replacementToken}::uuid`)).toEqual([{ outcome: "running" }]);
           expect(await scoped.execute(sql`SELECT id,current_result_attempt_id FROM results WHERE id=${raw.resultId}::uuid`)).toEqual(pointersBefore);
@@ -629,6 +635,31 @@ async function exerciseMixedProgressiveRemoteDelivery(
     const [accepted] = await connection.execute(sql`SELECT count(*)::integer AS count FROM result_attempts
       WHERE sim_job_id=${executionId}::uuid AND aoa_deg=${diagnostic.aoa_deg} AND valid_for_polar`);
     expect(accepted.count).toBe(0);
+    if (sibling === "infrastructure") {
+      // Real retained evidence and a closed promise can owe classification
+      // without changing on review. Keep raw evidence and its accepted pointer
+      // intact, remove only the derived classification inside this rollback.
+      const restore = new Error("Restore unchanged retained classification review");
+      await expect(connection.transaction(async (nested) => {
+        const scoped = nested as unknown as DB;
+        await scoped.execute(sql`DELETE FROM result_classifications WHERE result_attempt_id=${raw.id}::uuid`);
+        await scoped.execute(sql`UPDATE sim_jobs SET "polledAt"=clock_timestamp() WHERE id=${executionId}::uuid`);
+        const immutableBefore = await scoped.execute(sql`SELECT id,evidence_payload,status,valid_for_polar
+          FROM result_attempts WHERE sim_job_id=${executionId}::uuid ORDER BY id`);
+        for (let pass=0;pass<2;pass+=1) {
+          const { terminalJobs: candidates } = await selectProgressiveRemoteProgressJobs(scoped, undefined, 8, { automatic: true });
+          expect(candidates.filter((candidate) => candidate.sim_job_id===executionId))
+            .toMatchObject([{ sim_job_id: executionId, historical_only: true }]);
+          expect(await reconcileProgressiveRemoteProgress(scoped, { automatic: true }))
+            .toMatchObject({ applied: 0,indexed: 0,stopped: 0,settled: 1,historicalSettled: 1,errors: [] });
+          const [point] = await scoped.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${raw.resultId}::uuid`);
+          expect(point.current_result_attempt_id).toBe(raw.id);
+          expect(await scoped.execute(sql`SELECT id,evidence_payload,status,valid_for_polar
+            FROM result_attempts WHERE sim_job_id=${executionId}::uuid ORDER BY id`)).toEqual(immutableBefore);
+        }
+        throw restore;
+      })).rejects.toBe(restore);
+    }
     throw rollback;
   }).catch((error) => { if (error !== rollback) throw error; });
 }

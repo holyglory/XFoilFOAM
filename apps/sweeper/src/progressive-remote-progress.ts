@@ -326,6 +326,8 @@ async function applyProgressiveRemoteProgressBatch(
 type ProgressiveProgressJob = {
   sim_job_id: string;
   campaign_id: string;
+  historical_only?: boolean;
+  review_started_at?: string | Date;
 };
 
 type ProgressiveProgressReceipt = {
@@ -333,6 +335,7 @@ type ProgressiveProgressReceipt = {
   indexed: number;
   stopped: number;
   settled: number;
+  historicalSettled?: number;
   waiting: number;
   errors: Array<{ executionId: string; reason: string }>;
 };
@@ -367,8 +370,14 @@ async function reconcileProgressiveRemoteCampaign(
       receipt.errors.push(...batch.errors);
       if (batch.idle && batch.errors.length === 0) {
         const terminal = await settleProgressiveRemoteJob(db, executionId);
-        if (terminal.kind === "settled") receipt.settled += 1;
-        else receipt.waiting += 1;
+        if (terminal.kind === "settled") {
+          receipt.settled += 1;
+          // A historical review can still release real unit work. Only a
+          // repeated settlement without report or unit progress is paced.
+          if (job.historical_only && !batch.applied && !batch.indexed && !batch.stopped &&
+            !terminal.counts.complete && !terminal.counts.retry && !terminal.counts.gaps && !terminal.counts.cancelled)
+            receipt.historicalSettled = (receipt.historicalSettled ?? 0) + 1;
+        } else receipt.waiting += 1;
       }
     } catch (error) {
       receipt.errors.push({
@@ -379,7 +388,11 @@ async function reconcileProgressiveRemoteCampaign(
       // A rejected ownership/custody proof remains rejected. Rotate its poll
       // timestamp so repeated closed-settlement errors do not pin that lane.
       try {
-        await db.execute(sql`UPDATE sim_jobs SET "polledAt" = clock_timestamp() WHERE id = ${executionId}::uuid`);
+        // Automatic selection records its snapshot time, so evidence arriving
+        // during a slow review remains fresh on the next pass.
+        await db.execute(sql`UPDATE sim_jobs SET "polledAt" = ${job.review_started_at
+          ? sql`${job.review_started_at}::timestamptz`
+          : sql`clock_timestamp()`} WHERE id = ${executionId}::uuid`);
       } catch (error) {
         receipt.errors.push({ executionId, reason: error instanceof Error ? error.message : String(error) });
       }
@@ -392,8 +405,9 @@ export async function selectProgressiveRemoteProgressJobs(
   db: DB,
   jobIds?: string[],
   reportBudget = MAX_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION,
+  options: { automatic?: boolean } = {},
 ) {
-  const jobs = await db.execute(progressiveReportJobsSql(jobIds, reportBudget));
+  const jobs = await db.execute(progressiveReportJobsSql(jobIds, reportBudget, options));
   const terminalJobs = await db.transaction(
     async (transaction) => {
       // This frequent read does not amortize JIT compilation. Restore the
@@ -401,7 +415,7 @@ export async function selectProgressiveRemoteProgressJobs(
       const [settings] = await transaction.execute(sql`SHOW jit`);
       await transaction.execute(sql`SET LOCAL jit = off`);
       const selected = await transaction.execute(
-        progressiveSettlementJobsSql(jobIds),
+        progressiveSettlementJobsSql(jobIds, options),
       );
       await transaction.execute(
         sql`SELECT set_config('jit', ${String(settings.jit)}, true)`,
@@ -415,7 +429,7 @@ export async function selectProgressiveRemoteProgressJobs(
 
 export async function reconcileProgressiveRemoteProgress(
   db: DB,
-  options: { jobIds?: string[] } = {},
+  options: { jobIds?: string[]; automatic?: boolean } = {},
 ) {
   if (
     options.jobIds &&
@@ -429,7 +443,8 @@ export async function reconcileProgressiveRemoteProgress(
       ))
   )
     throw new Error("Invalid bounded progressive progress scope");
-  const receipt = {
+  const automatic = options.automatic === true && options.jobIds === undefined;
+  const receipt: ProgressiveProgressReceipt = {
     applied: 0,
     indexed: 0,
     stopped: 0,
@@ -437,6 +452,7 @@ export async function reconcileProgressiveRemoteProgress(
     waiting: 0,
     errors: [] as Array<{ executionId: string; reason: string }>,
   };
+  if (automatic) receipt.historicalSettled = 0;
   if (options.jobIds?.length === 0) return receipt;
   const drainStarted = performance.now();
   const [backlog] = await db.execute(progressiveReportPressureSql(options.jobIds));
@@ -448,22 +464,23 @@ export async function reconcileProgressiveRemoteProgress(
   const reportJobLimit = reportBacklogIsPressured
     ? HIGH_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION
     : MAX_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION;
-  const { jobs, terminalJobs } = await selectProgressiveRemoteProgressJobs(db, options.jobIds, reportJobLimit);
+  const { jobs, terminalJobs } = await selectProgressiveRemoteProgressJobs(db, options.jobIds, reportJobLimit, { automatic });
   const reportLimit = reportBacklogIsPressured
     ? HIGH_PROGRESSIVE_REPORTS_PER_EXECUTION
     : MAX_PROGRESSIVE_REPORTS_PER_EXECUTION;
   const campaignJobLimit = reportBacklogIsPressured
     ? HIGH_PROGRESSIVE_CAMPAIGN_JOBS_PER_RECONCILIATION
     : MAX_PROGRESSIVE_CAMPAIGN_JOBS_PER_RECONCILIATION;
-  const selectedJobs = [
-    ...terminalJobs.slice(
-      0,
-      reportBacklogIsPressured
-        ? HIGH_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION
-        : MAX_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION,
-    ),
-    ...jobs.slice(0, reportJobLimit),
-  ] as unknown as Array<ProgressiveProgressJob>;
+  const selectedTerminalJobs = terminalJobs.slice(
+    0,
+    reportBacklogIsPressured
+      ? HIGH_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION
+      : MAX_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION,
+  );
+  const selectedReportJobs = jobs.slice(0, reportJobLimit);
+  const selectedJobs = (automatic
+    ? [...selectedReportJobs, ...selectedTerminalJobs]
+    : [...selectedTerminalJobs, ...selectedReportJobs]) as unknown as Array<ProgressiveProgressJob>;
   const groupedJobs = new Map<string, ProgressiveProgressJob[]>();
   for (const job of selectedJobs) {
     const campaignJobs = groupedJobs.get(String(job.campaign_id)) ?? [];
@@ -487,6 +504,7 @@ export async function reconcileProgressiveRemoteProgress(
         receipt.indexed += batch.indexed;
         receipt.stopped += batch.stopped;
         receipt.settled += batch.settled;
+        if (automatic) receipt.historicalSettled = (receipt.historicalSettled ?? 0) + (batch.historicalSettled ?? 0);
         receipt.errors.push(...batch.errors);
         receipt.waiting += batch.waiting;
       } catch (error) {
@@ -508,6 +526,7 @@ export async function reconcileProgressiveRemoteProgress(
     reportJobLimit,
     campaignJobLimit,
     selectedJobCount: [...groupedJobs.values()].reduce((count, group) => count + Math.min(group.length, campaignJobLimit), 0),
+    ...(automatic ? { historicalSettled: receipt.historicalSettled } : {}),
     applied: receipt.applied, stopped: receipt.stopped, settled: receipt.settled,
     waiting: receipt.waiting, errors: receipt.errors.length,
   }));

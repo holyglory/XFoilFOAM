@@ -112,6 +112,7 @@ it("releases exact stop receipts before replay and drains available ordered repo
     expect.arrayContaining(["stop", "progress", "admission"]),
   );
   expect(order.indexOf("stop")).toBeLessThan(order.indexOf("progress"));
+  expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledWith(scope.db, { automatic: true });
   expect(order.filter((entry) => entry === "admission").length).toBeGreaterThan(
     0,
   );
@@ -140,6 +141,84 @@ it("keeps the remote admission service independent of stage bookkeeping", async 
   owner.abort();
   await running;
   expect(scope.unlisten).toHaveBeenCalledOnce();
+});
+
+it("paces an unchanged historical-only settlement until a notification or the timed wake", async () => {
+  const scope = fixture();
+  const historical = {
+    applied: 0, indexed: 0, stopped: 0, settled: 2, historicalSettled: 2,
+    waiting: 0, errors: [],
+  };
+  vi.mocked(reconcileProgressiveRemoteProgress).mockResolvedValueOnce(historical);
+  const owner = new AbortController();
+  const running = runProgressiveHubProgressService(scope.db, scope.notifications, owner.signal);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledOnce();
+    vi.mocked(reconcileProgressiveRemoteProgress).mockResolvedValueOnce(historical);
+    scope.notify();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledTimes(3);
+  } finally {
+    owner.abort();
+    await running;
+  }
+  expect(scope.unlisten).toHaveBeenCalledOnce();
+});
+
+it.each(["applied", "indexed", "stopped", "settled", "acknowledged"] as const)(
+  "keeps draining real %s work beside historical reviews",
+  async (kind) => {
+    const scope = fixture();
+    vi.mocked(reconcileProgressiveRemoteProgress).mockResolvedValueOnce({
+      applied: kind === "applied" ? 1 : 0,
+      indexed: kind === "indexed" ? 1 : 0,
+      stopped: kind === "stopped" ? 1 : 0,
+      settled: kind === "settled" ? 3 : 2,
+      historicalSettled: 2, waiting: 0, errors: [],
+    });
+    if (kind === "acknowledged") vi.mocked(acknowledgeProgressiveRemoteStops)
+      .mockResolvedValueOnce({ acknowledged: 1, errors: [] });
+    const owner = new AbortController();
+    const running = runProgressiveHubProgressService(scope.db, scope.notifications, owner.signal);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledTimes(2);
+      expect(acknowledgeProgressiveRemoteStops).toHaveBeenCalledTimes(2);
+    } finally {
+      owner.abort();
+      await running;
+    }
+  },
+);
+
+it("retains a notification arriving during an unchanged historical review", async () => {
+  const scope = fixture();
+  let release!: () => void;
+  vi.mocked(reconcileProgressiveRemoteProgress).mockImplementationOnce(() => new Promise((resolve) => {
+    release = () => resolve({
+      applied: 0, indexed: 0, stopped: 0, settled: 2, historicalSettled: 2,
+      waiting: 0, errors: [],
+    });
+  }));
+  const owner = new AbortController();
+  const running = runProgressiveHubProgressService(scope.db, scope.notifications, owner.signal);
+  await vi.advanceTimersByTimeAsync(0);
+  scope.notify();
+  release();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledTimes(2);
+  } finally {
+    owner.abort();
+    await running;
+  }
 });
 
 it("retains notifications and drains an in-flight acknowledgement on shutdown", async () => {
