@@ -51,6 +51,11 @@ export interface AmbiguousRansForceGenerationPlan {
   rejectAttempt: boolean;
   currentResultAttemptId: string | null;
   clearCurrentPointer: boolean;
+  /** Omitted for legacy/no-projection plans; immutable history is never removed. */
+  clearCurrentProjection?: {
+    resultInterpretationId: string;
+    canonicalSelectionId: string;
+  };
   rejectResultProjection: boolean;
   progressiveFits: Array<{
     predictionId: string;
@@ -295,6 +300,24 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       : !receipt, `${raw.id}: hub receipt or standalone mirror ownership is missing or inconsistent`);
     const rejectAttempt = needsRejection(classification);
     const clearCurrentPointer = raw.cell.current_result_attempt_id === raw.id;
+    let currentProjection: Row | undefined;
+    // Only the exact current raw generation authorizes projection withdrawal.
+    // Historical/previously withdrawn attempts must not adopt a newer pair.
+    if (clearCurrentPointer && (raw.cell.current_result_interpretation_id !== null ||
+      raw.cell.current_canonical_selection_id !== null)) {
+      requireMatch(raw.cell.current_result_interpretation_id && raw.cell.current_canonical_selection_id,
+        `${raw.id}: current interpretation and selection must be an exact pair`);
+      [currentProjection] = await db.execute<Row>(sql`SELECT to_jsonb(interpretation) AS interpretation,
+        to_jsonb(selection) AS selection
+        FROM result_interpretations interpretation JOIN result_canonical_selections selection
+          ON selection.result_interpretation_id=interpretation.id AND selection.result_id=interpretation.result_id
+          AND selection.result_attempt_id=interpretation.result_attempt_id
+        WHERE interpretation.id=${raw.cell.current_result_interpretation_id}::uuid
+          AND selection.id=${raw.cell.current_canonical_selection_id}::uuid
+          AND interpretation.result_id=${raw.result_id}::uuid AND interpretation.result_attempt_id=${raw.id}::uuid
+        ${lock ? sql`FOR SHARE OF interpretation,selection` : sql``}`);
+      requireMatch(currentProjection, `${raw.id}: current interpretation/selection pair does not own the withdrawn attempt`);
+    }
     const noNewerPointer = raw.cell.current_result_attempt_id === null || clearCurrentPointer;
     const projection = classifications.find(row => row.result_id === raw.result_id);
     const rejectResultProjection = noNewerPointer && projection !== undefined && projection.id !== classification?.id &&
@@ -340,6 +363,10 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       resultAttemptId: raw.id, resultId: raw.result_id, simJobId: expected.simJobId,
       classificationBefore: classification?.state ?? null, rejectAttempt,
       currentResultAttemptId: raw.cell.current_result_attempt_id, clearCurrentPointer, rejectResultProjection,
+      ...(currentProjection ? { clearCurrentProjection: {
+        resultInterpretationId: currentProjection.interpretation.id,
+        canonicalSelectionId: currentProjection.selection.id,
+      } } : {}),
       progressiveFits: affectedFits.map(fit => ({ predictionId: fit.prediction_id, modelId: fit.model_id,
         fallbackModelId: fit.policy_refresh_model_id, sourceVersion: Number(fit.source_version),
         via: rejectAttempt && receipt && fit.target_id === receipt.work.target_id && fit.epoch_id === receipt.generation.epoch_id
@@ -356,7 +383,8 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       sourceSignature,
     });
     pins.push(json({ sourceSignature, repairSafe, classifications, receipt: receipt ?? null,
-      cell: raw.cell, fits, revisionFits, compatibilityFits }));
+      cell: raw.cell, fits, revisionFits, compatibilityFits,
+      ...(currentProjection ? { currentProjection } : {}) }));
     sources.push({ raw, receipt });
   }
   return { plans, sources, stateSignature: analysisContentHash(pins) };
@@ -433,9 +461,20 @@ export async function recoverAmbiguousRansForceGenerations(
       if (plan.retireCompatibilityFitIds.length) await tx.execute(sql`UPDATE polar_compatibility_fit_sets SET is_current=false
         WHERE id=ANY(${sql.param(plan.retireCompatibilityFitIds)}::uuid[]) AND is_current`);
       if (plan.clearCurrentPointer) {
-        const cleared = await tx.execute(sql`UPDATE results SET current_result_attempt_id=NULL,"updatedAt"=clock_timestamp()
-          WHERE id=${raw.result_id}::uuid AND current_result_attempt_id=${raw.id}::uuid RETURNING id`);
-        requireMatch(cleared.length === 1, `${raw.id}: current attempt CAS failed`);
+        const cleared = await tx.execute(sql`UPDATE results SET current_result_attempt_id=NULL,
+          current_result_interpretation_id=NULL,current_canonical_selection_id=NULL,"updatedAt"=clock_timestamp()
+          WHERE id=${raw.result_id}::uuid AND current_result_attempt_id=${raw.id}::uuid
+            AND current_result_interpretation_id IS NOT DISTINCT FROM ${plan.clearCurrentProjection?.resultInterpretationId ?? null}::uuid
+            AND current_canonical_selection_id IS NOT DISTINCT FROM ${plan.clearCurrentProjection?.canonicalSelectionId ?? null}::uuid
+            AND ${plan.clearCurrentProjection ? sql`EXISTS (
+              SELECT FROM result_interpretations interpretation JOIN result_canonical_selections selection
+                ON selection.result_interpretation_id=interpretation.id AND selection.result_id=interpretation.result_id
+                AND selection.result_attempt_id=interpretation.result_attempt_id
+              WHERE interpretation.id=${plan.clearCurrentProjection.resultInterpretationId}::uuid
+                AND selection.id=${plan.clearCurrentProjection.canonicalSelectionId}::uuid
+                AND interpretation.result_id=${raw.result_id}::uuid AND interpretation.result_attempt_id=${raw.id}::uuid
+            )` : sql`true`} RETURNING id`);
+        requireMatch(cleared.length === 1, `${raw.id}: current attempt/projection CAS failed`);
       }
       if (plan.gapUnitId) {
         const changed = await tx.execute(sql`UPDATE progressive_cfd_units SET state='gap',

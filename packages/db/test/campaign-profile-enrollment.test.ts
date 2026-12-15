@@ -20029,6 +20029,28 @@ describe("exact ambiguous RANS maintenance", () => {
     return { fixture, id, resultId: raw.resultId!, payload, history, modelId, selection };
   }
 
+  async function attachCurrentInterpretationProjection(attemptId: string) {
+    const [reducer] = await db.execute(sql`INSERT INTO result_reducer_versions
+      (reducer_key,reducer_version,build_id,policy_sha256)
+      VALUES(${`ambiguous-withdrawal-${randomUUID()}`},'1',${PREFIX},${analysisContentHash({ attemptId })}) RETURNING id`);
+    const [interpretation] = await db.execute(sql`INSERT INTO result_interpretations
+      (result_id,result_attempt_id,reducer_version_id,source,input_evidence_signature,state,regime,cl,cd,cm)
+      SELECT result_id,id,${reducer.id}::uuid,'engine_reported',${analysisContentHash({ attemptId, reducer: reducer.id })},
+        'accepted',CASE WHEN unsteady THEN 'periodic' ELSE 'rans_hold' END::result_interpretation_regime,
+        0.7,0.025,-0.03 FROM result_attempts WHERE id=${attemptId}::uuid RETURNING id,result_id`);
+    const [selection] = await db.execute(sql`INSERT INTO result_canonical_selections
+      (result_id,result_attempt_id,result_interpretation_id,selection_namespace,reason,actor)
+      VALUES(${interpretation.result_id}::uuid,${attemptId}::uuid,${interpretation.id}::uuid,
+        'ambiguous-withdrawal-fixture','historical accepted projection',${PREFIX}) RETURNING id`);
+    await db.execute(sql`UPDATE results SET current_result_interpretation_id=${interpretation.id}::uuid,
+      current_canonical_selection_id=${selection.id}::uuid WHERE id=${interpretation.result_id}::uuid`);
+    const history = () => db.execute(sql`SELECT to_jsonb(reducer) AS reducer,to_jsonb(interpretation) AS interpretation,
+      to_jsonb(selection) AS selection FROM result_canonical_selections selection
+      JOIN result_interpretations interpretation ON interpretation.id=selection.result_interpretation_id
+      JOIN result_reducer_versions reducer ON reducer.id=interpretation.reducer_version_id WHERE selection.id=${selection.id}::uuid`);
+    return { resultInterpretationId: String(interpretation.id), canonicalSelectionId: String(selection.id), history };
+  }
+
   async function withdrawnRetrySource(attempts: 1 | 2 = 1) {
     const source = await legacySource("accepted", false, attempts);
     const lease = source.fixture.leases[0];
@@ -20052,9 +20074,17 @@ describe("exact ambiguous RANS maintenance", () => {
     const archive = await registerVerifiedBrokeredEvidenceArchive(db, { resultId: source.resultId, resultAttemptId: source.id,
       sourceArtifactId: bundle.id, manifestArtifactId: manifestArtifact.id, evidenceBase: "isolated-case", identity,
       memberSet: progressiveArchiveMembers });
+    const projection = await attachCurrentInterpretationProjection(source.id);
+    const projectionHistory = await projection.history();
     const { recoverAmbiguousRansForceGenerations: withdraw } = await import("../src/recover-ambiguous-rans-force-generations");
     const withdrawal = (await withdraw(db, source.selection)).manifest;
+    expect(withdrawal.plan[0].clearCurrentProjection).toEqual({ resultInterpretationId: projection.resultInterpretationId,
+      canonicalSelectionId: projection.canonicalSelectionId });
     await withdraw(db, source.selection, { apply: true, manifest: withdrawal });
+    expect(await db.execute(sql`SELECT current_result_attempt_id,current_result_interpretation_id,current_canonical_selection_id
+      FROM results WHERE id=${source.resultId}::uuid`)).toEqual([{ current_result_attempt_id: null,
+      current_result_interpretation_id: null, current_canonical_selection_id: null }]);
+    expect(await projection.history()).toEqual(projectionHistory);
     const correctedEngines = [
       { host: "hub-fixture", solverId: null, buildId: "corrected-rans-hub-fixture", applicationSourceSha256: analysisContentHash("corrected hub fixture") },
       { host: "worker-fixture", solverId: randomUUID(), buildId: "corrected-rans-worker-fixture", applicationSourceSha256: analysisContentHash("corrected worker fixture") },
@@ -20271,6 +20301,9 @@ describe("exact ambiguous RANS maintenance", () => {
           FROM result_attempts WHERE id=${replacement}::uuid`);
         await db.update(results).set({ currentResultAttemptId: replacement, regime: "urans" }).where(eq(results.id, resultId));
       }
+      const projection = state === "accepted" || state === "needs_urans" || replacement
+        ? await attachCurrentInterpretationProjection(replacement ?? id) : null;
+      const projectionHistory = projection ? await projection.history() : [];
       const cached: { revision: string; compatibility: string } | null = state === "accepted"
         ? { revision: randomUUID(), compatibility: randomUUID() } : null;
       if (cached) {
@@ -20325,6 +20358,9 @@ describe("exact ambiguous RANS maintenance", () => {
         gapUnitId: state !== "needs_urans" && state !== "superseded_by_urans" ? fixture.leases[0].id : null,
         progressiveFits: [expect.objectContaining({ predictionId: fixture.predictionId,
           via: state === "rejected" ? "model-contributor" : "classification-trigger" })] });
+      if (projection && !replacement) expect(preview.manifest.plan[0].clearCurrentProjection).toEqual({
+        resultInterpretationId: projection.resultInterpretationId, canonicalSelectionId: projection.canonicalSelectionId });
+      else expect(preview.manifest.plan[0]).not.toHaveProperty("clearCurrentProjection");
       if (cached) expect(preview.manifest.plan[0]).toMatchObject({ retirePolarFitIds: [cached.revision],
         retireCompatibilityFitIds: [cached.compatibility], gapWorkId: fixture.leases[0].workId,
         attentionGenerationId: fixture.leases[0].generationId, attentionCampaignId: fixture.campaignId });
@@ -20335,6 +20371,9 @@ describe("exact ambiguous RANS maintenance", () => {
         .toEqual([{ state: "rejected", reasons: [reason] }]);
       const [after] = await derived();
       expect(after.cell.current_result_attempt_id).toBe(replacement);
+      expect(after.cell.current_result_interpretation_id).toBe(replacement ? projection!.resultInterpretationId : null);
+      expect(after.cell.current_canonical_selection_id).toBe(replacement ? projection!.canonicalSelectionId : null);
+      if (projection) expect(await projection.history()).toEqual(projectionHistory);
       expect(after.fit).toMatchObject({ state: "pending", model_id: null, policy_refresh_model_id: null });
       expect(Number(after.fit.source_version)).toBeGreaterThan(Number(beforeDerived[0].fit.source_version));
       expect(after.unit.state).toBe(state === "superseded_by_urans" ? "complete" : "gap");
@@ -20370,7 +20409,121 @@ describe("exact ambiguous RANS maintenance", () => {
       expect(await db.execute(sql`SELECT model_id FROM progressive_polar_fit_work WHERE prediction_id=${fixture.predictionId}`))
         .toEqual([{ model_id: corrected }]);
       expect(await immutable()).toEqual(before);
+      if (projection) expect(await projection.history()).toEqual(projectionHistory);
     }, 120_000);
+
+  it("withdraws ambiguous RANS force generations only with the reviewed attached interpretation/selection pair", async () => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await legacySource();
+    const projection = await attachCurrentInterpretationProjection(source.id);
+    const preview = await recover(db, source.selection);
+    const state = () => db.execute(sql`SELECT to_jsonb(cell) AS cell,
+      (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c
+        WHERE c.result_attempt_id=${source.id}::uuid OR c.result_id=cell.id) AS classifications,
+      (SELECT to_jsonb(unit) FROM progressive_cfd_units unit WHERE unit.id=${source.fixture.leases[0].id}::uuid) AS unit,
+      (SELECT to_jsonb(fit) FROM progressive_polar_fit_work fit WHERE fit.prediction_id=${source.fixture.predictionId}) AS fit
+      FROM results cell WHERE cell.id=${source.resultId}::uuid`);
+    const before = await state(), history = await projection.history();
+    const corrupt = structuredClone(preview.manifest);
+    corrupt.plan[0].clearCurrentProjection!.canonicalSelectionId = randomUUID();
+    await expect(recover(db, source.selection, { apply: true, manifest: corrupt })).rejects.toThrow("manifest changed");
+    const { signature: _signature, ...unsigned } = corrupt;
+    corrupt.signature = analysisContentHash(unsigned);
+    await expect(recover(db, source.selection, { apply: true, manifest: corrupt })).rejects.toThrow("preview again");
+    const legacy = structuredClone(preview.manifest);
+    delete legacy.plan[0].clearCurrentProjection;
+    const { signature: _legacySignature, ...legacyUnsigned } = legacy;
+    legacy.signature = analysisContentHash(legacyUnsigned);
+    // An old manifest cannot authorize newly discovered projection writes.
+    await expect(recover(db, source.selection, { apply: true, manifest: legacy })).rejects.toThrow("preview again");
+    expect(await state()).toEqual(before);
+    expect(await projection.history()).toEqual(history);
+
+    const changed = await attachCurrentInterpretationProjection(source.id);
+    const changedHistory = await changed.history(), drifted = await state();
+    const fresh = await recover(db, source.selection);
+    expect(fresh.manifest.stateSignature).not.toBe(preview.manifest.stateSignature);
+    expect(fresh.manifest.plan[0].clearCurrentProjection).toEqual({ resultInterpretationId: changed.resultInterpretationId,
+      canonicalSelectionId: changed.canonicalSelectionId });
+    await expect(recover(db, source.selection, { apply: true, manifest: preview.manifest })).rejects.toThrow("preview again");
+    expect(await state()).toEqual(drifted);
+    const other = await source.fixture.save(70, "urans", 0, { ...periodicPoint(0, 70, true) });
+    const unrelated = await attachCurrentInterpretationProjection(other);
+    const mismatched = await state(), unrelatedHistory = await unrelated.history();
+    // This pair is internally valid in the DB but belongs to another raw
+    // generation of the same result. It cannot authorize clearing the current.
+    await expect(recover(db, source.selection)).rejects.toThrow("does not own the withdrawn attempt");
+    await expect(recover(db, source.selection, { apply: true, manifest: fresh.manifest }))
+      .rejects.toThrow("does not own the withdrawn attempt");
+    expect(await state()).toEqual(mismatched);
+    expect(await unrelated.history()).toEqual(unrelatedHistory);
+    await db.execute(sql`UPDATE results SET current_result_interpretation_id=${changed.resultInterpretationId}::uuid,
+      current_canonical_selection_id=${changed.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+    // The later history row alone does not grant it selected-pointer ownership.
+    const valid = await recover(db, source.selection);
+    for (const drift of ["attempt", "projection"] as const) {
+      let injected = false;
+      const casBefore = await state();
+      const racing = {
+        transaction: (run: (transaction: DB) => Promise<unknown>) => db.transaction(async transaction => {
+          const execute = transaction.execute.bind(transaction);
+          const spy = vi.spyOn(transaction, "execute").mockImplementation((async (statement: SQL) => {
+            if (new PgDialect().sqlToQuery(statement).sql.includes("UPDATE results SET current_result_attempt_id=NULL")) {
+              injected = true;
+              if (drift === "attempt") await execute(sql`UPDATE results SET current_result_attempt_id=${other}::uuid
+                WHERE id=${source.resultId}::uuid`);
+              else await execute(sql`UPDATE results SET current_result_interpretation_id=${projection.resultInterpretationId}::uuid,
+                current_canonical_selection_id=${projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+            }
+            return execute(statement);
+          }) as typeof transaction.execute);
+          try { return await run(transaction as unknown as DB); } finally { spy.mockRestore(); }
+        }),
+      } as unknown as DB;
+      await expect(recover(racing, source.selection, { apply: true, manifest: valid.manifest }))
+        .rejects.toThrow("current attempt/projection CAS failed");
+      expect(injected).toBe(true);
+      // Real SQL drift and all preceding containment writes roll back together.
+      expect(await state()).toEqual(casBefore);
+    }
+    expect(await recover(db, source.selection, { apply: true, manifest: valid.manifest })).toMatchObject({ unchanged: false });
+    expect((await state())[0].cell).toMatchObject({ current_result_attempt_id: null,
+      current_result_interpretation_id: null, current_canonical_selection_id: null });
+    expect(await projection.history()).toEqual(history);
+    expect(await changed.history()).toEqual(changedHistory);
+    expect(await unrelated.history()).toEqual(unrelatedHistory);
+    const settled = await state();
+    expect(await recover(db, source.selection, { apply: true, manifest: valid.manifest })).toMatchObject({ unchanged: true });
+    expect(await state()).toEqual(settled);
+  }, 120_000);
+
+  it.each([false, true])("withdraws ambiguous RANS force generations with signed legacy R26 replay and no older projection adoption (attached=%s)", async attached => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await legacySource();
+    const projection = attached ? await attachCurrentInterpretationProjection(source.id) : null;
+    const preview = await recover(db, source.selection);
+    const legacy = structuredClone(preview.manifest);
+    delete legacy.plan[0].clearCurrentProjection;
+    const { signature: _signature, ...unsigned } = legacy;
+    legacy.signature = analysisContentHash(unsigned);
+    await recover(db, source.selection, { apply: true, manifest: preview.manifest });
+    // Reproduce the old operation's post-state: the raw pointer was cleared,
+    // while any original append-only projection pair remained attached.
+    if (projection) await db.execute(sql`UPDATE results SET current_result_interpretation_id=${projection.resultInterpretationId}::uuid,
+      current_canonical_selection_id=${projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+    const state = () => db.execute(sql`SELECT to_jsonb(cell) AS cell,to_jsonb(raw) AS raw,
+      to_jsonb(quality) AS quality,to_jsonb(unit) AS unit,to_jsonb(fit) AS fit
+      FROM results cell JOIN result_attempts raw ON raw.id=${source.id}::uuid AND raw.result_id=cell.id
+      JOIN result_classifications quality ON quality.result_attempt_id=raw.id
+      JOIN progressive_cfd_units unit ON unit.id=${source.fixture.leases[0].id}::uuid
+      JOIN progressive_polar_fit_work fit ON fit.prediction_id=${source.fixture.predictionId} WHERE cell.id=${source.resultId}::uuid`);
+    const before = await state(), history = projection ? await projection.history() : [];
+    const replay = await recover(db, source.selection, { apply: true, manifest: legacy });
+    expect(replay).toMatchObject({ applied: true, unchanged: true });
+    expect(replay.manifest.plan[0]).not.toHaveProperty("clearCurrentProjection");
+    expect(await state()).toEqual(before);
+    if (projection) expect(await projection.history()).toEqual(history);
+  }, 120_000);
 
   it("withdraws ambiguous RANS force generations after history shortening while preserving the original archive and proof", async () => {
     const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
@@ -20565,6 +20718,8 @@ describe("exact ambiguous RANS maintenance", () => {
       }
       await db.update(results).set({ simJobId: executionId, engineJobId: executionId, status: "done", source: "solved",
         currentResultAttemptId: pointer }).where(eq(results.id, cell.id));
+      const projection = await attachCurrentInterpretationProjection(pointer);
+      const projectionHistory = await projection.history();
       const selection = { scope: "hz" as const, attempts: [{ resultAttemptId: attempt.id, resultId: cell.id,
         simJobId: executionId, evidenceSignature: analysisContentHash(payload) }] };
       const retained = () => db.execute(sql`SELECT to_jsonb(a) AS raw,to_jsonb(h) AS association,to_jsonb(report) AS report
@@ -20575,13 +20730,19 @@ describe("exact ambiguous RANS maintenance", () => {
       const preview = await recover(db, selection);
       expect(preview.manifest.plan[0]).toMatchObject({ classificationBefore: null, rejectAttempt: true,
         currentResultAttemptId: pointer, clearCurrentPointer: selected, gapUnitId: null, progressiveFits: [] });
+      if (selected) expect(preview.manifest.plan[0].clearCurrentProjection).toEqual({
+        resultInterpretationId: projection.resultInterpretationId, canonicalSelectionId: projection.canonicalSelectionId });
+      else expect(preview.manifest.plan[0]).not.toHaveProperty("clearCurrentProjection");
       expect(await retained()).toEqual(before);
       await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=NULL WHERE id=1`);
       await expect(recover(db, selection, { apply: true, manifest: preview.manifest })).rejects.toThrow("registered");
       await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${solverId}::uuid WHERE id=1`);
       await recover(db, selection, { apply: true, manifest: preview.manifest });
-      expect(await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${cell.id}::uuid`))
-        .toEqual([{ current_result_attempt_id: selected ? null : pointer }]);
+      expect(await db.execute(sql`SELECT current_result_attempt_id,current_result_interpretation_id,current_canonical_selection_id
+        FROM results WHERE id=${cell.id}::uuid`)).toEqual([{ current_result_attempt_id: selected ? null : pointer,
+        current_result_interpretation_id: selected ? null : projection.resultInterpretationId,
+        current_canonical_selection_id: selected ? null : projection.canonicalSelectionId }]);
+      expect(await projection.history()).toEqual(projectionHistory);
       expect(await db.execute(sql`SELECT state,reasons FROM result_classifications WHERE result_attempt_id=${attempt.id}::uuid`))
         .toEqual([{ state: "rejected", reasons: [reason] }]);
       if (!selected) expect(await db.execute(sql`SELECT state FROM result_classifications WHERE result_attempt_id=${pointer}::uuid`))
@@ -20590,7 +20751,8 @@ describe("exact ambiguous RANS maintenance", () => {
       expect(await retained()).toEqual(before);
       expect(await recover(db, selection, { apply: true, manifest: preview.manifest })).toMatchObject({ unchanged: true });
     } finally {
-      await db.update(results).set({ currentResultAttemptId: null, simJobId: source.composed.jobId, engineJobId: null })
+      await db.update(results).set({ currentResultAttemptId: null, currentResultInterpretationId: null,
+        currentCanonicalSelectionId: null, simJobId: source.composed.jobId, engineJobId: null })
         .where(eq(results.id, cell.id));
       await db.delete(resultAttempts).where(eq(resultAttempts.simJobId, executionId));
       await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${executionId}::uuid`);
