@@ -2398,18 +2398,46 @@ async function registerBulkEvidenceArtifacts(
     .values(missing.map(({ association }) => association))
     .onConflictDoNothing().returning();
   const newRows = new Map(inserted.map(row => [evidenceArtifactAssociationKey(row), row]));
+  const members = new Map<string, typeof solverEvidenceArtifactMembers.$inferInsert>();
   for (const { artifact, association } of missing) {
     const row = newRows.get(evidenceArtifactAssociationKey(association));
     if (!row) continue;
     if (!sameEvidenceArtifactAssociation(row, association))
       throw new Error(`evidence artifact replay changed immutable association metadata for attempt ${base.resultAttemptId}`);
     if (archiveContext && ARCHIVED_EVIDENCE_MEMBER_KINDS.has(row.kind)) {
-      await registerArchiveMember({
-        db: transaction, archive: archiveContext.archive, artifact: row,
-        evidenceBase: archiveContext.evidenceBase, artifactPath: artifact.path,
-      });
+      // Match registerArchiveMember's deterministic checks before batching
+      // only links for associations returned by this transaction's INSERT.
+      if (row.resultId !== archiveContext.archive.resultId ||
+        row.resultAttemptId !== archiveContext.archive.resultAttemptId)
+        throw new Error("archive member does not belong to the archive's exact result attempt");
+      artifactEvidenceBase(row, archiveContext.evidenceBase);
+      const memberPath = artifact.path
+        ? archiveMemberPathFromArtifactPath(archiveContext.evidenceBase, artifact.path)
+        : archiveMemberPathFromStoredArtifact(archiveContext.evidenceBase, row.storageKey);
+      const previous = members.get(row.id);
+      if (previous && previous.memberPath !== memberPath)
+        throw new Error(`archive member path ${memberPath} conflicts with immutable evidence already registered for this archive`);
+      // Exact duplicate inputs share one new association and one member link.
+      members.set(row.id, { archiveId: archiveContext.archive.id, artifactId: row.id, memberPath });
     }
     exact.add(artifact);
+  }
+  if (members.size) {
+    const linked = await transaction.insert(solverEvidenceArtifactMembers)
+      .values([...members.values()]).onConflictDoNothing().returning({
+        archiveId: solverEvidenceArtifactMembers.archiveId,
+        artifactId: solverEvidenceArtifactMembers.artifactId,
+        memberPath: solverEvidenceArtifactMembers.memberPath,
+      });
+    const byArtifact = new Map(linked.map(member => [member.artifactId, member]));
+    for (const expected of members.values()) {
+      const actual = byArtifact.get(expected.artifactId);
+      // Fresh association IDs cannot already have links. A missing RETURNING
+      // row means a conflicting archive path; fail the whole locked page,
+      // including its new associations, rather than keep partial coverage.
+      if (!actual || actual.archiveId !== expected.archiveId || actual.memberPath !== expected.memberPath)
+        throw new Error(`archive member path ${expected.memberPath} conflicts with immutable evidence already registered for this archive`);
+    }
   }
   return exact;
 }

@@ -464,11 +464,14 @@ afterAll(async () => {
 
 describe("GCS Zstandard evidence ingestion", () => {
   it.each([
-    { archived: false, artifactCount: 64 },
-    { archived: true, artifactCount: 64 },
-    { archived: false, artifactCount: 1024 },
-    { archived: true, artifactCount: 1024 },
-  ])("replays bounded artifact metadata through real ingestion with archive=$archived artifacts=$artifactCount", async ({ archived, artifactCount }) => {
+    { archived: false, artifactCount: 64, duplicate: false },
+    { archived: true, artifactCount: 64, duplicate: false },
+    { archived: false, artifactCount: 1024, duplicate: false },
+    { archived: true, artifactCount: 1024, duplicate: false },
+    // Match the observed member count, including this fixture's manifest.
+    { archived: true, artifactCount: 2835, duplicate: false },
+    { archived: true, artifactCount: 63, duplicate: true },
+  ])("replays bounded artifact metadata through real ingestion with archive=$archived artifacts=$artifactCount duplicate=$duplicate", async ({ archived, artifactCount, duplicate }) => {
     const owner = fixture!;
     const { revision, snapshot } = await createReplayRevision(owner);
     expect(snapshot.preset.legacyBoundaryConditionId).toBe(owner.bcId);
@@ -496,6 +499,9 @@ describe("GCS Zstandard evidence ingestion", () => {
         objectKey: `${PREFIX}/sha256/${bundleSha.slice(0, 2)}/${bundleSha}.tar.zst`,
         uncompressedTarSha256: createHash("sha256").update(`artifact-metadata-replay-tar-v1/${alpha}`).digest("hex"),
       } });
+      const repeated = structuredClone(artifacts[1]!);
+      // Same association and member, also exercising the stored-path fallback.
+      repeated.path = "";
       return {
         aoa_deg: alpha, case_slug: caseOwner.caseSlug, cl: rejected ? null : 0.4,
         cd: rejected ? null : 0.03, cm: rejected ? null : 0, converged: !rejected,
@@ -504,7 +510,7 @@ describe("GCS Zstandard evidence ingestion", () => {
         ...(rejected ? { failure_disposition: "hard_solver" as const } : {}),
         solver_active_seconds: 1,
         force_history: { t: [0, 0.1, 0.2], cl: [0.4, 0.4, 0.4], cd: [0.03, 0.03, 0.03], cm: [0, 0, 0], samples: 3 },
-        evidence_artifacts: [manifest, ...(archived ? [bundle] : []), ...artifacts],
+        evidence_artifacts: [manifest, ...(archived ? [bundle] : []), ...artifacts, ...(duplicate ? [repeated] : [])],
       };
     });
     // One real blob may serve two different attempts. Register both owners.
@@ -531,27 +537,27 @@ describe("GCS Zstandard evidence ingestion", () => {
     const first = await ingestResult(input).finally(() => { replayQueries = null; });
     const initial = { wallMs: performance.now() - firstStart, cpu: process.cpuUsage(firstCpu), queries: firstQueries };
     expect(first.resultAttemptIds).toHaveLength(2);
-    const exactSnapshot = async () => {
-      const artifacts = await db.select().from(solverEvidenceArtifacts)
+    const exactSnapshot = async (readDb = db) => {
+      const artifacts = await readDb.select().from(solverEvidenceArtifacts)
         .where(inArray(solverEvidenceArtifacts.resultAttemptId, first.resultAttemptIds)).orderBy(solverEvidenceArtifacts.id);
-      const members = await db.select({ archiveId: solverEvidenceArtifactMembers.archiveId,
+      const members = await readDb.select({ archiveId: solverEvidenceArtifactMembers.archiveId,
         artifactId: solverEvidenceArtifactMembers.artifactId, memberPath: solverEvidenceArtifactMembers.memberPath })
         .from(solverEvidenceArtifactMembers).innerJoin(solverEvidenceArtifacts,
           eq(solverEvidenceArtifacts.id, solverEvidenceArtifactMembers.artifactId))
         .where(inArray(solverEvidenceArtifacts.resultAttemptId, first.resultAttemptIds))
         .orderBy(solverEvidenceArtifactMembers.archiveId, solverEvidenceArtifactMembers.artifactId);
-      const archives = await db.select().from(solverEvidenceArchives)
+      const archives = await readDb.select().from(solverEvidenceArchives)
         .where(inArray(solverEvidenceArchives.resultAttemptId, first.resultAttemptIds)).orderBy(solverEvidenceArchives.id);
-      const histories = await db.select().from(forceHistory)
+      const histories = await readDb.select().from(forceHistory)
         .where(inArray(forceHistory.resultAttemptId, first.resultAttemptIds)).orderBy(forceHistory.resultAttemptId);
-      const attempts = await db.select().from(resultAttempts)
+      const attempts = await readDb.select().from(resultAttempts)
         .where(inArray(resultAttempts.id, first.resultAttemptIds)).orderBy(resultAttempts.id);
-      const classifications = await db.select({ resultId: resultClassifications.resultId,
+      const classifications = await readDb.select({ resultId: resultClassifications.resultId,
         resultAttemptId: resultClassifications.resultAttemptId, state: resultClassifications.state,
         reasons: resultClassifications.reasons, classifierVersion: resultClassifications.classifierVersion })
         .from(resultClassifications).where(inArray(resultClassifications.resultAttemptId, first.resultAttemptIds))
         .orderBy(resultClassifications.resultAttemptId);
-      const pointers = await db.select({ id: results.id, attempt: results.currentResultAttemptId,
+      const pointers = await readDb.select({ id: results.id, attempt: results.currentResultAttemptId,
         status: results.status, cl: results.cl, cd: results.cd, cm: results.cm, converged: results.converged })
         .from(results).where(and(eq(results.airfoilId, owner.airfoilId), eq(results.simulationPresetRevisionId, revision.id)))
         .orderBy(results.id);
@@ -560,14 +566,32 @@ describe("GCS Zstandard evidence ingestion", () => {
     const before = await exactSnapshot();
     expect(before.artifacts).toHaveLength(2 * (artifactCount + (archived ? 2 : 1)));
     expect(before.archives).toHaveLength(archived ? 2 : 0);
+    expect(before.members).toHaveLength(archived ? 2 * (artifactCount + 1) : 0);
+    for (const archive of before.archives) {
+      const members = before.members.filter(member => member.archiveId === archive.id);
+      expect(members.map(member => member.memberPath).sort()).toEqual([
+        "evidence_manifest.json", ...Array.from({ length: artifactCount }, (_, index) => `raw/${index}.dat`),
+      ].sort());
+      const owned = new Map(before.artifacts.filter(artifact => artifact.resultAttemptId === archive.resultAttemptId)
+        .map(artifact => [artifact.id, artifact]));
+      for (const member of members) {
+        const artifact = owned.get(member.artifactId);
+        expect(artifact).toMatchObject({ resultId: archive.resultId, resultAttemptId: archive.resultAttemptId });
+        expect(member.memberPath).toBe(artifact!.kind === "manifest"
+          ? "evidence_manifest.json" : `raw/${artifact!.metadata.index}.dat`);
+      }
+    }
     expect(before.histories).toHaveLength(2);
     expect(before.attempts.find((attempt) => attempt.aoaDeg === 9)?.validForPolar).toBe(false);
     expect(before.classifications.some((classification) => classification.state === "accepted"), JSON.stringify(before.classifications)).toBe(true);
-    // Two independent owners, one INSERT per bulk page and the original
-    // structural manifest/bundle writes. No per-member insert loop.
+    // Count real PostgreSQL commands, including fresh member links: two
+    // independent owners, one INSERT per bulk page, and structural writes.
+    const bulkPages = Math.ceil((artifactCount + Number(duplicate)) / 64);
     expect(firstQueries["solver_evidence_artifacts:insert"]).toBeLessThanOrEqual(
-      2 * (Math.ceil(artifactCount / 64) + (archived ? 2 : 1)),
+      2 * (bulkPages + (archived ? 2 : 1)),
     );
+    expect(firstQueries["solver_evidence_artifact_members:insert"] ?? 0)
+      .toBe(archived ? 2 * (bulkPages + 1) : 0);
     if (!archived) {
       const mesh = before.artifacts.filter(a => a.kind === "mesh");
       expect(mesh).toHaveLength(2);
@@ -597,7 +621,7 @@ describe("GCS Zstandard evidence ingestion", () => {
     const measurements = [];
     for (let repetition = 0; repetition < 3; repetition++) measurements.push(await measure(false));
     measurements.push(await measure(true));
-    console.log("artifact-metadata-replay-measurement", JSON.stringify({ version: 1, archived, artifactCount,
+    console.log("artifact-metadata-replay-measurement", JSON.stringify({ version: 1, archived, artifactCount, duplicate,
       inputHash: analysisContentHash(report),
       fixtureShapeHash: analysisContentHash(JSON.parse(JSON.stringify(report)
         .replaceAll(owner.engineJobId, "fixture-engine").replaceAll(owner.caseSlug, "fixture-case")
@@ -643,6 +667,29 @@ describe("GCS Zstandard evidence ingestion", () => {
         throw rollback;
       }).catch((error) => { if (error !== rollback) throw error; });
       expect(await exactSnapshot()).toEqual(before);
+
+      // Re-create several fresh associations while another immutable member
+      // already owns the last one's archive path. The whole page must roll
+      // back, including links inserted before PostgreSQL sees the conflict.
+      const fresh = before.artifacts.filter(artifact => artifact.resultAttemptId === bulk.resultAttemptId &&
+        artifact.kind === "time_directory")
+        .sort((left, right) => Number(left.metadata.index) - Number(right.metadata.index)).slice(0, 3);
+      expect(fresh).toHaveLength(3);
+      const blocked = fresh[2]!;
+      const blockedMember = before.members.find(entry => entry.artifactId === blocked.id)!;
+      const restore = new Error("Restore fresh archive path conflict fixture");
+      await db.transaction(async (transaction) => {
+        const transactionDb = transaction as unknown as typeof db;
+        await transaction.delete(solverEvidenceArtifacts).where(inArray(solverEvidenceArtifacts.id, fresh.map(artifact => artifact.id)));
+        const blocker = { ...blocked, id: randomUUID(), sha256: sha256("fresh-path-blocker") };
+        await transaction.insert(solverEvidenceArtifacts).values(blocker);
+        await transaction.insert(solverEvidenceArtifactMembers).values({ ...blockedMember, artifactId: blocker.id });
+        const pending = await exactSnapshot(transactionDb);
+        await expect(ingestResult({ ...input, db: transactionDb })).rejects.toThrow("conflicts with immutable evidence");
+        expect(await exactSnapshot(transactionDb)).toEqual(pending);
+        throw restore;
+      }).catch((error) => { if (error !== restore) throw error; });
+      expect(await exactSnapshot()).toEqual(before);
     }
     const partial = before.artifacts.filter(a => a.resultAttemptId === bulk.resultAttemptId && a.kind === "time_directory").slice(0, 17);
     expect(partial).toHaveLength(17);
@@ -652,6 +699,7 @@ describe("GCS Zstandard evidence ingestion", () => {
     const repaired = await ingestResult(input).finally(() => { replayQueries = null; });
     expect(repaired.resultAttemptIds).toEqual(first.resultAttemptIds);
     expect(repairQueries["solver_evidence_artifacts:insert"]).toBeLessThanOrEqual(archived ? 3 : 1);
+    expect(repairQueries["solver_evidence_artifact_members:insert"] ?? 0).toBeLessThanOrEqual(archived ? 3 : 0);
     const restored = await exactSnapshot();
     expect(restored.artifacts).toHaveLength(before.artifacts.length);
     for (const old of partial) {
@@ -671,6 +719,67 @@ describe("GCS Zstandard evidence ingestion", () => {
       expect((await exactSnapshot()).members).toEqual(restored.members);
     }
   }, 120_000);
+
+  it.each([
+    { conflict: "duplicate metadata", refusal: "immutable association metadata" },
+    { conflict: "duplicate association path", refusal: "conflicts with immutable evidence" },
+    { conflict: "duplicate member path", refusal: "conflicts with immutable evidence" },
+    { conflict: "different evidence base", refusal: "evidenceBase does not match" },
+    { conflict: "unsafe member path", refusal: "safe relative path" },
+    { conflict: "outside evidence base", refusal: "below evidenceBase" },
+    { conflict: "ambiguous stored path", refusal: "one unambiguous evidenceBase" },
+  ])("rejects a fresh bulk page atomically for $conflict", async ({ conflict, refusal }) => {
+    const owner = fixture!;
+    const { revision, snapshot } = await createReplayRevision(owner);
+    await db.update(simJobs).set({ simulationPresetRevisionId: revision.id, status: "running", engineState: "completed" })
+      .where(eq(simJobs.id, owner.simJobId));
+    const lease = await claimJobForIngest(db, owner.simJobId);
+    if (!lease) throw new Error("Fresh archive conflict fixture could not claim its exact ingest lease");
+    const bulk = Array.from({ length: 63 }, (_, index) => logicalArtifact(owner, "time_directory", `raw/${index}.dat`));
+    const last = conflict.startsWith("duplicate")
+      ? structuredClone(bulk[62]!) : logicalArtifact(owner, "time_directory", "raw/63.dat");
+    switch (conflict) {
+      case "duplicate metadata": last.byte_size += 1; break;
+      case "duplicate association path": last.path = `${owner.evidenceBase}/different.dat`; break;
+      case "duplicate member path": last.sha256 = sha256("conflicting-member-bytes"); break;
+      case "different evidence base": last.metadata = { evidenceBase: `${owner.evidenceBase}/different` }; break;
+      case "unsafe member path": last.path = `${owner.evidenceBase}/../escape.dat`; break;
+      case "outside evidence base": last.path = "elsewhere/raw/63.dat"; break;
+      case "ambiguous stored path":
+        last.path = "";
+        last.url = artifactUrl(owner, `${owner.evidenceBase}/copy/${owner.evidenceBase}/raw/63.dat`);
+        break;
+    }
+    const point: PolarPoint = {
+      aoa_deg: 0, case_slug: owner.caseSlug, cl: 0.4, cd: 0.03, cm: 0, converged: true,
+      unsteady: false, first_order_fallback: false, images: {}, solver_active_seconds: 1,
+      force_history: { t: [0, 0.1, 0.2], cl: [0.4, 0.4, 0.4], cd: [0.03, 0.03, 0.03], cm: [0, 0, 0], samples: 3 },
+      evidence_artifacts: [logicalArtifact(owner, "manifest", "evidence_manifest.json"), gcsBundle(owner), ...bulk, last],
+    };
+    const report: JobResult = { job_id: owner.engineJobId, state: "completed", polars: [{
+      speed: snapshot.flowState.speedMps, chord: snapshot.referenceGeometry.referenceLengthM,
+      reynolds: snapshot.derived.reynolds, mach: snapshot.derived.mach, points: [point],
+    }] };
+    await expect(ingestResult({
+      db, engine: ENGINE, engineJobId: owner.engineJobId, simJobId: owner.simJobId, airfoilId: owner.airfoilId,
+      speedMap: [{ speed: snapshot.flowState.speedMps, bcId: owner.bcId, presetRevisionId: revision.id, mach: snapshot.derived.mach }],
+      result: report, ingestLeaseToken: lease.token, heartbeat: async () => {},
+    })).rejects.toThrow(refusal);
+    const retained = await db.select().from(solverEvidenceArtifacts)
+      .where(eq(solverEvidenceArtifacts.simJobId, owner.simJobId));
+    // Structural evidence is committed first. No association or member from
+    // the conflicting bulk page may escape its transaction.
+    expect(retained.map(artifact => artifact.kind).sort()).toEqual(["engine_bundle", "manifest"]);
+    const source = retained.find(artifact => artifact.kind === "engine_bundle")!;
+    const manifest = retained.find(artifact => artifact.kind === "manifest")!;
+    const archives = await db.select().from(solverEvidenceArchives).where(eq(solverEvidenceArchives.sourceArtifactId, source.id));
+    expect(archives).toHaveLength(1);
+    expect(archives[0]).toMatchObject({ resultId: source.resultId, resultAttemptId: source.resultAttemptId });
+    expect(await db.select({ archiveId: solverEvidenceArtifactMembers.archiveId,
+      artifactId: solverEvidenceArtifactMembers.artifactId, memberPath: solverEvidenceArtifactMembers.memberPath })
+      .from(solverEvidenceArtifactMembers).where(eq(solverEvidenceArtifactMembers.archiveId, archives[0]!.id)))
+      .toEqual([{ archiveId: archives[0]!.id, artifactId: manifest.id, memberPath: "evidence_manifest.json" }]);
+  });
 
   it("MUST-CATCH: registers a rejected URANS checkpoint without rewriting the canonical result's older RANS provenance", async () => {
     const canonical = fixture!;
