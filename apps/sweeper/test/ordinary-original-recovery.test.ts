@@ -1,9 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
-import { canonicalAnalysisJson, createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
-  syncApiPermissions } from '@aerodb/db';
+import { canonicalAnalysisJson, createClient, PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS, sealProgressiveRemoteExecution,
+  signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads, syncApiPermissions,
+  type DB, type ProgressiveRemoteExecutionEnvelope } from '@aerodb/db';
+import type { EngineClient, EngineEvidenceArtifact } from '@aerodb/engine-client';
+import { checkpointBindingUnchanged, pollProgressiveCheckpointStage, stageProgressiveCheckpoint } from '../src/progressive-checkpoint-stage';
+import { submitProgressiveRemoteJob } from '../src/progressive-remote-submission';
 import { progressiveRemoteReportInventory } from '@aerodb/db/progressive-remote-inventory';
 import { withArchiveFixture } from './progressive-report-archive-fixture';
 import { register } from 'tsx/cjs/api';
@@ -19,6 +26,12 @@ const connection = vi.hoisted(() => ({db:null as unknown}));
 vi.mock('../../api/src/db', async original => ({
   ...await original<typeof import('../../api/src/db')>(),
   get db() { return connection.db; }, get syncDb() { return connection.db; },
+}));
+// Capacity and runtime ownership belong to their existing registered checks.
+// Keep the real submission SQL/intent and authenticated archive wire in this case.
+vi.mock('../src/submit-lifecycle', () => ({
+  withGlobalAdmissionPermit: async (db: DB, _id: string, _lane: string, _request: unknown,
+    operation: (connection: DB) => Promise<unknown>) => ({ kind: 'accepted', value: await operation(db) }),
 }));
 const client = createClient({max:1});
 beforeAll(() => {
@@ -59,6 +72,14 @@ it('refuses unpinned, mismatched and shared databases before committing ordinary
 
 it('authenticates ordinary restore through the real registered API and PG custody, refuses changed owners and exact generation drift', async () => {
   let executionId = '';
+  const body = Buffer.from('The Python suite authenticates the real complete tar+zstd member stream.');
+  const sha = createHash('sha256').update(body).digest('hex');
+  const metadata = {evidenceBase:'a0/evidence',uncompressedTarSha256:'2'.repeat(64),uncompressedTarByteSize:8192,
+    zstdLevel:10,bundledFileCount:2,localEvidenceDisposition:'volume'};
+  const checkpointArtifacts:EngineEvidenceArtifact[] = [
+    {kind:'engine_bundle',path:'a0/evidence/engine_evidence.tar.zst',mime_type:'application/zstd',sha256:sha,byte_size:body.length,metadata},
+    {kind:'manifest',path:'a0/evidence/evidence_manifest.json',mime_type:'application/json',sha256:'3'.repeat(64),byte_size:512},
+  ];
   await withArchiveFixture(client,'worker',async f => {
     executionId = f.executionId;
     expect(f.source).toBe('worker');
@@ -70,9 +91,8 @@ it('authenticates ordinary restore through the real registered API and PG custod
     const app = Fastify(), engine = Fastify();
     const { env } = await import('../../api/src/env');
     const prior = {engineUrl:env.engineUrl,engineControlPlaneToken:env.engineControlPlaneToken};
-    let wrongGeneration = false, engineReads = 0;
-    const body = Buffer.from('The Python suite authenticates the real complete tar+zstd member stream.');
-    const sha = createHash('sha256').update(body).digest('hex');
+    let wrongGeneration = false, corruptBody = false, unavailable = false, engineReads = 0;
+    let downloadGate:Promise<void>|undefined;
     const [j] = await db.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${f.executionId}::uuid`);
     const envelope = (j.request_payload as {remoteProgressiveExecution:Record<string,any>}).remoteProgressiveExecution;
     const [a] = await db.execute(sql`SELECT id,result_id,aoa_deg,engine_case_slug,airfoil_id FROM result_attempts WHERE id=${f.attemptId}::uuid`);
@@ -103,8 +123,10 @@ it('authenticates ordinary restore through the real registered API and PG custod
           manifestSha256:remote.manifestSha256,manifestSize:remote.manifestByteSize,
           zstdLevel:remote.zstdLevel,bundledFileCount:remote.bundledFileCount});
         engineReads++;
+        if (downloadGate) await downloadGate;
+        if (unavailable) return reply.code(503).send({error:'isolated archive temporarily unavailable'});
         return reply.type('application/zstd').header('content-length',body.length).header('x-content-sha256',sha)
-          .header('x-gcs-generation',wrongGeneration?'1793123873666598':generation).send(body);
+          .header('x-gcs-generation',wrongGeneration?'1793123873666598':generation).send(corruptBody?Buffer.alloc(body.length):body);
       });
       env.engineUrl = await engine.listen({host:'127.0.0.1',port:0});
       env.engineControlPlaneToken = control;
@@ -139,6 +161,9 @@ it('authenticates ordinary restore through the real registered API and PG custod
       await db.execute(sql`INSERT INTO solver_evidence_artifacts(result_id,result_attempt_id,engine_job_id,engine_case_slug,airfoil_id,kind,storage_key,mime_type,sha256,byte_size)
         VALUES(${String(a.result_id)}::uuid,${String(a.id)}::uuid,${f.executionId},${String(a.engine_case_slug)},${String(a.airfoil_id)}::uuid,
           'manifest',${'jobs/'+f.executionId+'/cases/'+a.engine_case_slug+'/a0/evidence/evidence_manifest.json'},'application/json',${remote.manifestSha256},${remote.manifestByteSize})`);
+      await db.execute(sql`INSERT INTO solver_evidence_artifacts(result_id,result_attempt_id,engine_job_id,engine_case_slug,airfoil_id,kind,storage_key,mime_type,sha256,byte_size,metadata)
+        VALUES(${String(a.result_id)}::uuid,${String(a.id)}::uuid,${f.executionId},${String(a.engine_case_slug)},${String(a.airfoil_id)}::uuid,
+          'engine_bundle',${'jobs/'+f.executionId+'/cases/'+a.engine_case_slug+'/a0/evidence/engine_evidence.tar.zst'},'application/zstd',${sha},${body.length},${JSON.stringify(metadata)}::jsonb)`);
       await db.insert(syncBrokeredEvidenceUploads).values({id:upload,idempotencyKey:randomUUID(),promiseId:f.promiseId,promisePointId:randomUUID(),
         solverId:String(envelope.solverId),sourceInstanceId:String(settings.instance_id),remoteResultId:String(a.result_id),remoteResultAttemptId:String(a.id),
         aoaDeg:Number(a.aoa_deg),engineJobId:f.executionId,engineCaseSlug:String(a.engine_case_slug),...remote,
@@ -216,6 +241,205 @@ it('authenticates ordinary restore through the real registered API and PG custod
       for (const changed of [{sourceJobId:randomUUID()},{engineCaseSlug:'different-original'},
         {generation:'1793123873666598'},{canonicalResultAttemptId:randomUUID()}])
         await expect(ordinaryAuthority(db,{...request,ordinaryArchive:{...pin,...changed}})).rejects.toThrow();
+      const mediaRoot = await mkdtemp(join(tmpdir(),'progressive-checkpoint-'));
+      vi.stubEnv('MEDIA_DIR',mediaRoot);
+      try {
+        const producer = envelope as unknown as ProgressiveRemoteExecutionEnvelope;
+        const hub = {baseUrl:base,authToken:token};
+        const child = (changes:Partial<ProgressiveRemoteExecutionEnvelope['scope']> = {}, requestChanges = {}) => {
+          const id = randomUUID(), unit = {...producer.scope.units[0]!,token:randomUUID()};
+          return sealProgressiveRemoteExecution({solverId:producer.solverId,promiseId:randomUUID(),
+            scope:{...producer.scope,executionId:id,units:[unit],tokens:[unit.token],
+              continuation:{extensionId:unit.unitId,sourceResultAttemptId:receipt.canonical.resultAttemptId,
+                engineJobId:f.executionId,engineCaseSlug:String(a.engine_case_slug),extensionSeconds:120},...changes},
+            request:{...producer.request,execution_id:id,continue_from:{engine_job_id:f.executionId,case_slug:String(a.engine_case_slug)},
+              expected_urans_recovery_version:2,budget_override_s:120,...requestChanges}});
+        };
+        const target = (candidate:ProgressiveRemoteExecutionEnvelope) => join(mediaRoot,'.continuation-inputs',candidate.scope.executionId,'engine_evidence.tar.zst');
+        const noPending = async (candidate:ProgressiveRemoteExecutionEnvelope) => {
+          const files = await readdir(dirname(target(candidate))).catch((error:NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return []; throw error;
+          });
+          expect(files.filter(name=>name.startsWith('.pending-'))).toEqual([]);
+        };
+        const [before] = await db.execute(sql`SELECT to_jsonb(j) AS job,
+          (SELECT jsonb_agg(to_jsonb(r)) FROM progressive_worker_archive_reclaims r WHERE r.sim_job_id=j.id) AS reclaim
+          FROM sim_jobs j WHERE j.id=${f.executionId}::uuid`);
+        const registerChild = async (continuation:ProgressiveRemoteExecutionEnvelope) => {
+          await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
+          aoa_count,status,"expiresAt",source_base_url,request_payload)
+          SELECT ${continuation.promiseId}::uuid,registered_solver_id,airfoil_id,simulation_preset_revision_id,1,'active',
+            clock_timestamp()+interval '1 hour',source_base_url,${JSON.stringify(continuation)}::jsonb
+          FROM sync_sweep_promises WHERE id=${f.promiseId}::uuid`);
+          await db.execute(sql`INSERT INTO sim_jobs(id,airfoil_id,simulation_preset_revision_id,bc_ids,reference_chord_m,status,request_payload)
+          SELECT ${continuation.scope.executionId}::uuid,airfoil_id,simulation_preset_revision_id,bc_ids,reference_chord_m,'pending',
+            ${JSON.stringify({remoteSolver:true,syncPromiseId:continuation.promiseId,upstreamBaseUrl:base,
+              remoteProgressiveExecution:continuation,engineRequest:continuation.request})}::jsonb
+          FROM sim_jobs WHERE id=${f.executionId}::uuid`);
+        };
+        const continuation = child();
+        await registerChild(continuation);
+        const start = vi.fn(async () => {
+          const now = new Date(), expires = new Date(now.getTime()+PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS);
+          expect((await lstat(target(continuation))).nlink).toBe(1);
+          return new Response(JSON.stringify({checkedAt:now.toISOString(),decision:{kind:'authorized',
+            executionId:continuation.scope.executionId,contentSignature:continuation.contentSignature,
+            authorizedAt:now.toISOString(),expiresAt:expires.toISOString()}}));
+        });
+        const submitPolar = vi.fn(async () => {
+          expect(await readFile(target(continuation))).toEqual(body);
+          expect((await lstat(target(continuation))).nlink).toBe(1);
+          const [intent] = await db.execute(sql`SELECT assignment_signature FROM progressive_worker_submission_intents
+            WHERE sim_job_id=${continuation.scope.executionId}::uuid`);
+          expect(intent.assignment_signature).toBe(continuation.contentSignature);
+          return {job_id:continuation.scope.executionId,state:'pending' as const,total_cases:1,completed_cases:0};
+        });
+        const client = {submitPolar} as unknown as EngineClient;
+        expect(await submitProgressiveRemoteJob(db,client,continuation.scope.executionId,start)).toMatchObject({kind:'waiting'});
+        expect(start).not.toHaveBeenCalled(); expect(submitPolar).not.toHaveBeenCalled();
+        expect(await db.execute(sql`SELECT token FROM progressive_worker_submission_intents
+          WHERE sim_job_id=${continuation.scope.executionId}::uuid`)).toHaveLength(0);
+        await vi.waitFor(async () => expect(await submitProgressiveRemoteJob(db,client,continuation.scope.executionId,start))
+          .toMatchObject({kind:'submitted'}),{timeout:70_000});
+        expect(start).toHaveBeenCalledTimes(1); expect(submitPolar).toHaveBeenCalledTimes(1);
+        expect(await submitProgressiveRemoteJob(db,client,continuation.scope.executionId,start)).toMatchObject({kind:'observe'});
+        expect(submitPolar).toHaveBeenCalledTimes(1);
+        await noPending(continuation);
+        // The helper owns only the consumer cache. The original source and
+        // reclamation rows are unchanged, and no source-case path was recreated.
+        const [after] = await db.execute(sql`SELECT to_jsonb(j) AS job,
+          (SELECT jsonb_agg(to_jsonb(r)) FROM progressive_worker_archive_reclaims r WHERE r.sim_job_id=j.id) AS reclaim
+          FROM sim_jobs j WHERE j.id=${f.executionId}::uuid`);
+        expect(after).toEqual(before);
+        await expect(lstat(join(mediaRoot,'jobs',f.executionId))).rejects.toMatchObject({code:'ENOENT'});
+        // Settle only this simulated consumer so the ordinary-authority checks
+        // below continue to prove that no live child competes with the producer.
+        await db.execute(sql`UPDATE sim_jobs SET status='failed',"ingestedAt"=clock_timestamp()
+          WHERE id=${continuation.scope.executionId}::uuid`);
+
+        const reads = engineReads;
+        const cached = await stageProgressiveCheckpoint(db,continuation,hub);
+        expect(cached.kind).toBe('ready'); expect(engineReads).toBe(reads);
+        if (cached.kind !== 'ready') throw new Error('Expected authenticated checkpoint cache');
+        const signedRe = JSON.parse(report.text).result.polars[0].reynolds as number;
+        const [cell] = await db.execute(sql`SELECT reynolds::text,speed,chord FROM results WHERE id=${String(a.result_id)}::uuid`);
+        expect(Number(cell.reynolds)).toBe(Math.round(signedRe));
+        expect(Number(cell.reynolds)).not.toBe(signedRe);
+        expect(cell).toMatchObject({speed:19.876543,chord:0.987654});
+        expect(await checkpointBindingUnchanged(db,continuation,cached.proof)).toBe(true);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt||jsonb_build_object('resultId',${randomUUID()}::text)
+          WHERE sim_job_id=${f.executionId}::uuid`);
+        expect(await checkpointBindingUnchanged(db,continuation,cached.proof)).toBe(false);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts
+          SET receipt=${JSON.stringify({resultId:receipt.canonical.resultId,resultAttemptId:receipt.canonical.resultAttemptId})}::jsonb
+          WHERE sim_job_id=${f.executionId}::uuid`);
+        await writeFile(target(continuation),Buffer.alloc(body.length));
+        expect(await stageProgressiveCheckpoint(db,continuation,hub)).toMatchObject({kind:'stop_required'});
+        expect(engineReads).toBe(reads); // cache hits must hash all bytes
+        await rm(dirname(target(continuation)),{recursive:true});
+        for (const candidate of [child({generationId:randomUUID()}),child({epochId:randomUUID()}),
+          child({}, {speeds:[19.876544]}),child({}, {mesh:{n_surface:123}})]) {
+          expect(await stageProgressiveCheckpoint(db,candidate,hub)).toMatchObject({kind:'stop_required'});
+          await expect(lstat(target(candidate))).rejects.toMatchObject({code:'ENOENT'});
+        }
+        expect(engineReads).toBe(reads);
+        const storeSigned = async (value:unknown) => db.execute(sql`UPDATE progressive_worker_archive_receipts
+          SET receipt=${JSON.stringify(value)}::jsonb WHERE sim_job_id=${f.executionId}::uuid`);
+        const refused=child();
+        await registerChild(refused);
+        await storeSigned({...signed,receiptHmac:'0'.repeat(64)});
+        expect(await submitProgressiveRemoteJob(db,client,refused.scope.executionId,start)).toMatchObject({kind:'waiting'});
+        await vi.waitFor(async()=>expect(await pollProgressiveCheckpointStage(db,refused,hub)).toMatchObject({kind:'stop_required'}));
+        expect(await submitProgressiveRemoteJob(db,client,refused.scope.executionId,start)).toMatchObject({kind:'stop_required'});
+        expect(await db.execute(sql`SELECT token FROM progressive_worker_submission_intents
+          WHERE sim_job_id=${refused.scope.executionId}::uuid`)).toHaveLength(0);
+        expect(start).toHaveBeenCalledTimes(1); expect(submitPolar).toHaveBeenCalledTimes(1);
+        await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${refused.scope.executionId}::uuid`);
+        for (const changed of [
+          {...signed,receiptHmac:'0'.repeat(64)},
+          signProgressiveEvidenceCustodyReceipt({...receipt,canonical:{...receipt.canonical,resultAttemptId:randomUUID()}},token),
+          ...[{solverId:randomUUID()},{engineJobId:randomUUID()},{engineCaseSlug:'foreign-case'},
+            {remoteResultAttemptId:randomUUID()},{aoaDeg:1},
+            {progressiveEvidence:{...receipt.source.progressiveEvidence,sequence:report.sequence+1}}]
+            .map(source=>signProgressiveEvidenceCustodyReceipt({...receipt,source:{...receipt.source,...source}},token)),
+        ]) {
+          await storeSigned(changed);
+          expect(await stageProgressiveCheckpoint(db,child(),hub)).toMatchObject({kind:'stop_required'});
+        }
+        await storeSigned(signed); expect(engineReads).toBe(reads);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET result_attempt_id=${randomUUID()}::uuid
+          WHERE sim_job_id=${f.executionId}::uuid`);
+        expect(await stageProgressiveCheckpoint(db,child(),hub)).toMatchObject({kind:'stop_required'});
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET result_attempt_id=${String(a.id)}::uuid
+          WHERE sim_job_id=${f.executionId}::uuid`);
+        await db.execute(sql`UPDATE solver_evidence_artifacts SET metadata=metadata||'{"evidenceBase":"wrong/evidence"}'::jsonb
+          WHERE result_attempt_id=${String(a.id)}::uuid AND kind='engine_bundle'`);
+        expect(await stageProgressiveCheckpoint(db,child(),hub)).toMatchObject({kind:'stop_required'});
+        await db.execute(sql`UPDATE solver_evidence_artifacts SET metadata=${JSON.stringify(metadata)}::jsonb
+          WHERE result_attempt_id=${String(a.id)}::uuid AND kind='engine_bundle'`);
+        await db.execute(sql`UPDATE results SET reynolds=reynolds+1 WHERE id=${String(a.result_id)}::uuid`);
+        expect(await stageProgressiveCheckpoint(db,child(),hub)).toMatchObject({kind:'stop_required'});
+        await db.execute(sql`UPDATE results SET reynolds=${String(cell.reynolds)}::bigint WHERE id=${String(a.result_id)}::uuid`);
+        // A live producer is deferred. Its acknowledged physical stop permits
+        // a warm continuation even before the original scheduling lease expires.
+        await db.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${f.executionId}::uuid`);
+        expect(await stageProgressiveCheckpoint(db,child(),hub)).toMatchObject({kind:'waiting'});
+        await db.execute(sql`UPDATE sim_jobs SET status='failed' WHERE id=${f.executionId}::uuid`);
+        await db.execute(sql`UPDATE sync_sweep_promises SET status='active',"expiresAt"=clock_timestamp()+interval '1 hour' WHERE id=${f.promiseId}::uuid`);
+        const stillLeased=child();
+        expect(await stageProgressiveCheckpoint(db,stillLeased,hub)).toMatchObject({kind:'ready'});
+        await db.execute(sql`UPDATE sync_sweep_promises SET status='expired',"expiresAt"='2026-01-01' WHERE id=${f.promiseId}::uuid`);
+
+        for (const kind of ['generation','body','unavailable'] as const) {
+          wrongGeneration=kind==='generation'; corruptBody=kind==='body'; unavailable=kind==='unavailable';
+          const candidate=child();
+          // The API maps upstream generation rejection and storage outage to
+          // the same 409; neither response is allowed to create an intent.
+          expect(await stageProgressiveCheckpoint(db,candidate,hub)).toMatchObject({kind:kind==='body'?'stop_required':'waiting'});
+          await expect(lstat(target(candidate))).rejects.toMatchObject({code:'ENOENT'});
+          await noPending(candidate);
+        }
+        wrongGeneration=false; corruptBody=false; unavailable=false;
+        const unsafe=child(), outside=join(mediaRoot,'outside');
+        await mkdir(outside);
+        await symlink(outside,dirname(target(unsafe)));
+        expect(await stageProgressiveCheckpoint(db,unsafe,hub)).toMatchObject({kind:'stop_required'});
+        expect(await readdir(outside)).toEqual([]);
+        const hardlinked=child();
+        expect(await stageProgressiveCheckpoint(db,hardlinked,hub)).toMatchObject({kind:'ready'});
+        await link(target(hardlinked),join(mediaRoot,'alias'));
+        expect(await stageProgressiveCheckpoint(db,hardlinked,hub)).toMatchObject({kind:'stop_required'});
+
+        await db.execute(sql`DELETE FROM progressive_worker_archive_receipts WHERE sim_job_id=${f.executionId}::uuid`);
+        const warm=child(), sourcePath=join(mediaRoot,'jobs',f.executionId,'cases',String(a.engine_case_slug),'a0/evidence/engine_evidence.tar.zst');
+        const warmReads=engineReads;
+        expect(await stageProgressiveCheckpoint(db,warm,hub)).toMatchObject({kind:'waiting'});
+        await mkdir(dirname(sourcePath),{recursive:true}); await writeFile(sourcePath,body);
+        expect(await stageProgressiveCheckpoint(db,warm,hub)).toMatchObject({kind:'ready'});
+        expect(await readFile(sourcePath)).toEqual(body); expect(engineReads).toBe(warmReads);
+        await writeFile(sourcePath,Buffer.alloc(body.length));
+        expect(await stageProgressiveCheckpoint(db,warm,hub)).toMatchObject({kind:'stop_required'});
+        await db.execute(sql`INSERT INTO progressive_worker_archive_receipts(sim_job_id,point_content_signature,brokered_upload_id,receipt)
+          VALUES(${f.executionId}::uuid,${point},${upload}::uuid,${JSON.stringify(signed)}::jsonb)`);
+
+        let release!:()=>void;
+        downloadGate=new Promise<void>(resolve=>{release=resolve;});
+        const slow=child(), priorReads=engineReads;
+        try {
+          expect(await pollProgressiveCheckpointStage(db,slow,hub)).toMatchObject({kind:'waiting'});
+          await vi.waitFor(()=>expect(engineReads).toBe(priorReads+1));
+          expect(await pollProgressiveCheckpointStage(db,child(),hub)).toMatchObject({kind:'waiting'});
+          // Ordinary executions bypass the stage entirely while the real
+          // authenticated transfer is still blocked in the upstream reader.
+          expect(await pollProgressiveCheckpointStage(db,producer,hub)).toEqual({kind:'ready',proof:null});
+          expect(engineReads).toBe(priorReads+1);
+        } finally {
+          release(); downloadGate=undefined;
+          await vi.waitFor(async()=>expect(await pollProgressiveCheckpointStage(db,slow,hub)).toMatchObject({kind:'ready'}),{timeout:70_000});
+        }
+        const aborted=new AbortController(); aborted.abort();
+        expect(await stageProgressiveCheckpoint(db,child(),hub,aborted.signal)).toMatchObject({kind:'waiting'});
+      } finally { await rm(mediaRoot,{recursive:true,force:true}); }
       await db.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${f.executionId}::uuid`);
       await expect(ordinaryAuthority(db,request)).rejects.toThrow('No unique stopped ordinary source');
       await db.execute(sql`UPDATE sim_jobs SET status='failed' WHERE id=${f.executionId}::uuid`);
@@ -241,7 +465,7 @@ it('authenticates ordinary restore through the real registered API and PG custod
       env.engineUrl=prior.engineUrl; env.engineControlPlaneToken=prior.engineControlPlaneToken;
       await app.close(); await engine.close();
     }
-  },{normalized:false,reportCount:3,serviceAcceptance:'ordinary-original'});
+  },{normalized:false,reportCount:3,serviceAcceptance:'ordinary-original',checkpointArtifacts});
   // An independent session must see the real committed worker, failed attempt
   // and acknowledged physical stop after the transaction-local tables are gone.
   const reader = createClient({max:1});

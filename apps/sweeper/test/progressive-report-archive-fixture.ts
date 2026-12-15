@@ -13,7 +13,7 @@ import {
   type DB,
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
-import { OPENCFD_2606_ENGINE } from "@aerodb/engine-client";
+import { OPENCFD_2606_ENGINE, type EngineEvidenceArtifact } from "@aerodb/engine-client";
 import {
   canonicalReportJson,
   parseReportJson,
@@ -141,6 +141,7 @@ export async function withArchiveFixture(
     angles?: number[];
     historyRepeats?: number;
     metadataOnlyDiagnostic?: boolean;
+    checkpointArtifacts?: EngineEvidenceArtifact[];
     legacyConflict?: "identical" | "distinct";
     // The dedicated rollout graph needs durable transactions across its
     // baseline, changing read view and independent archive reader.
@@ -214,6 +215,9 @@ export async function withArchiveFixture(
         revisionId = resolved.revision.id;
         reynolds = resolved.snapshot.derived.reynolds;
       }
+      // Checkpoint ingestion retains integer Re on the result cell while the
+      // immutable signed polar can carry the original fractional value.
+      if (options.checkpointArtifacts) reynolds = Math.round(reynolds) + 0.375;
       const [airfoil] = await db
         .select({ id: airfoils.id, slug: airfoils.slug })
         .from(airfoils)
@@ -263,7 +267,9 @@ export async function withArchiveFixture(
           chord_lengths: [0.987654],
           speeds: [19.876543],
           aoa: { angles: units.map((u) => u.alpha) },
-          solver: { warm_start: true, ...(options.promotionRun
+          solver: { warm_start: true, ...(options.checkpointArtifacts ? {
+            flow_solver_family: "pimpleFoam", force_transient: true, transient_fallback: true, urans_fidelity: "precalc",
+          } : {}), ...(options.promotionRun
             ? { flow_solver_family: options.promotionRun.family, rans_failure_policy: options.promotionRun.policy }
             : {}) },
           resources: { case_concurrency: 1, case_solver_budget_seconds: 900 },
@@ -344,7 +350,7 @@ export async function withArchiveFixture(
           fixture: executionId,
         }),
       };
-      const validatedSource = Boolean(force || options.metadataOnlyDiagnostic || options.statusOnlyCompleted);
+      const validatedSource = Boolean(force || options.metadataOnlyDiagnostic || options.statusOnlyCompleted || options.checkpointArtifacts);
       const provenance = validatedSource
         ? {
             engine: runtime,
@@ -358,13 +364,15 @@ export async function withArchiveFixture(
         cd: force?.cd.at(-1) ?? null,
         cm: force?.cm.at(-1) ?? null,
         converged: false,
-        unsteady: force !== undefined,
+        unsteady: force !== undefined || Boolean(options.checkpointArtifacts),
         first_order_fallback: false,
         images: {},
         error: "repeated immutable history λ🌬️".repeat(
           options.historyRepeats ?? 512,
         ),
         ...(options.statusOnlyCompleted ? { ...provenance, solver_active_seconds: 48 } : {}),
+        ...(options.checkpointArtifacts ? { ...provenance, solver_active_seconds: 48,
+          fidelity: "urans_precalc", evidence_artifacts: options.checkpointArtifacts } : {}),
         ...(options.metadataOnlyDiagnostic
           ? { ...provenance, failure_disposition: "infrastructure", solver_active_seconds: 0 }
           : {}),
@@ -396,6 +404,7 @@ export async function withArchiveFixture(
             engineCaseSlug: slugForAngle(angle),
             status: "failed",
             source: "solved",
+            ...(options.checkpointArtifacts ? { reynolds: Math.round(reynolds), speed: 19.876543, chord: 0.987654 } : {}),
             regime: ordinaryOriginal ? "urans" : "rans",
             unsteady: point.unsteady,
             converged: false,

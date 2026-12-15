@@ -13,6 +13,11 @@ import { sql } from "drizzle-orm";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { withGlobalAdmissionPermit } from "./submit-lifecycle";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
+import {
+  checkpointBindingUnchanged,
+  checkpointFileUnchanged,
+  pollProgressiveCheckpointStage,
+} from "./progressive-checkpoint-stage";
 
 type StartAuthorization = {
   kind: "authorized";
@@ -106,6 +111,11 @@ export async function submitProgressiveRemoteJob(
       reason:
         "The durable submission intent requires exact engine reconciliation",
     };
+  const checkpoint = await pollProgressiveCheckpointStage(db, envelope, {
+    baseUrl,
+    authToken: String(owned.auth_token),
+  });
+  if (checkpoint.kind !== "ready") return checkpoint;
   // Wait for the existing serialized capacity/safety check before spending
   // any of the hub's fixed start window. The signed request cannot be fitted.
   const ready = await withGlobalAdmissionPermit(
@@ -202,7 +212,16 @@ export async function submitProgressiveRemoteJob(
       reason: "The start authorization expired in transit",
     };
   const authorization = decision as StartAuthorization;
+  // Full byte verification has finished. Check the file before admission
+  // locks; only the DB binding is checked inside the intent transaction.
+  try {
+    if (!(await checkpointFileUnchanged(checkpoint.proof)))
+      return { kind: "stop_required", reason: "Checkpoint input changed before submission intent" };
+  } catch {
+    return { kind: "waiting", reason: "Checkpoint input recheck is temporarily unavailable before submission intent" };
+  }
   const token = randomUUID();
+  let checkpointChanged = false;
   const reservation = await withGlobalAdmissionPermit(
     db,
     executionId,
@@ -218,6 +237,11 @@ export async function submitProgressiveRemoteJob(
         performance.now() >= deadline
       )
         return false;
+      if (!(await checkpointBindingUnchanged(connection, envelope, checkpoint.proof))) {
+        checkpointChanged = true;
+        return false;
+      }
+      if (performance.now() >= deadline) return false;
       const [intent] = await connection.execute(sql`
       INSERT INTO progressive_worker_submission_intents (sim_job_id, token, assignment_signature, "authorization")
       VALUES (${executionId}::uuid, ${token}::uuid, ${envelope.contentSignature}, ${JSON.stringify(authorization)}::jsonb)
@@ -229,6 +253,8 @@ export async function submitProgressiveRemoteJob(
       return true;
     },
   );
+  if (checkpointChanged)
+    return { kind: "stop_required", reason: "Checkpoint source changed before submission intent" };
   if (reservation.kind === "denied")
     return { kind: "waiting", reason: reservation.error };
   if (reservation.kind !== "accepted" || !reservation.value)
@@ -246,6 +272,7 @@ export async function submitProgressiveRemoteJob(
       if (
         performance.now() >= deadline ||
         !(await localSubmissionReady(connection, envelope, token)) ||
+        !(await checkpointBindingUnchanged(connection, envelope, checkpoint.proof)) ||
         performance.now() >= deadline
       )
         throw new Error(
