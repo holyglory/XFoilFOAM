@@ -1716,6 +1716,13 @@
       "when": 1797236055000,
       "tag": "0244_progressive_archive_selection_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 245,
+      "version": "7",
+      "when": 1797298080000,
+      "tag": "0245_progressive_unused_material_claim",
+      "breakpoints": true
     }
   ]
 }

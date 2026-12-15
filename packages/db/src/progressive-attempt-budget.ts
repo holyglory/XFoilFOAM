@@ -136,7 +136,18 @@ function recoveryClaimConsumedSql(settlingAttemptAlias?: string) {
   return sql`EXISTS (
     SELECT 1 FROM progressive_cfd_recovery_claims claimed
     JOIN progressive_cfd_attempts claimed_attempt ON claimed_attempt.token = claimed.attempt_token
-    WHERE claimed.recovery_plan_id = recovery.id AND NOT (
+    WHERE claimed.recovery_plan_id = recovery.id
+      -- Retry, admission and settlement must all see the same live proof.
+      -- A later report or target evidence invalidates only this exception.
+      AND NOT (recovery.ordinal = 1 AND recovery.reason = 'material_domain' AND EXISTS (
+        SELECT 1 FROM progressive_unused_material_claims unused
+        WHERE unused.attempt_token = claimed.attempt_token
+          AND unused.recovery_plan_id = recovery.id
+          AND unused.unit_id = recovery.unit_id
+          AND unused.unit_id = claimed_attempt.unit_id
+          AND unused.source_execution_id = claimed_attempt.sim_job_id
+          AND progressive_unused_material_claim_current(unused)
+      )) AND NOT (
       (claimed_attempt.outcome = 'cancelled' OR claimed_attempt.token IS NOT DISTINCT FROM ${settlingToken})
       AND claimed_attempt.active_seconds = 0
       AND EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped

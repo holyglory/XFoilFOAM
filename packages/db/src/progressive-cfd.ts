@@ -527,6 +527,13 @@ export async function claimProgressiveCfdUnit(
           AND precise_unit.active_seconds < precise_unit.active_budget_seconds + extension.extension_seconds
           AND (precise_unit.retry_after IS NULL OR precise_unit.retry_after <= clock_timestamp())
       ) THEN 0 ELSE 1 END,` : sql``;
+    // Break otherwise equal global FAST retry ties using the stored no-start
+    // deadline. Admission still verifies history only for candidates, not heads.
+    const dueUnstartedRetryOrder = globalRank ? sql`CASE WHEN work.stage = 2 AND unit.purpose = 'initial'
+      AND unit.attempts > 0 AND target.mach >= 0 AND target.mach < 1
+      AND unit.error = 'unstarted submission retry budget exhausted or history incomplete'
+      AND unit.retry_after <= clock_timestamp()
+      THEN unit.retry_after END ASC NULLS LAST,` : sql``;
     const candidateFrom = sql`FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
     JOIN progressive_generations generation ON generation.id = work.generation_id
     JOIN polar_analysis_targets target ON target.id = work.target_id`;
@@ -608,6 +615,7 @@ export async function claimProgressiveCfdUnit(
         CASE WHEN work.stage = 3 THEN 0 ELSE 1 END,
         CASE WHEN unit.purpose = 'initial' THEN 0 ELSE 1 END,
         ${preciseBlockerPriority}
+        ${dueUnstartedRetryOrder}
         unit.retry_after NULLS FIRST, unit.retry_after, unit.ordinal, work.target_id`;
       const candidateQuery = (headId?: SQL) => sql`
         SELECT unit.id ${candidateFrom}

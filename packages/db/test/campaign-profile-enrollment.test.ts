@@ -8274,6 +8274,505 @@ describe("progressive execution stop and settlement", () => {
     ).toMatchObject({ inspected: 1, stopRequests: 1, waiting: 1, errors: [] });
   });
 
+  it("reconciles budget stops without releasing work until an omitted material sibling has immutable exact zero-work proof", async () => {
+    const { recoverUnusedProgressiveMaterialClaim: recover } = await import("../src/progressive-unused-material-claim");
+    const { retryTerminalProgressiveNoEvidenceGaps: retry } = await import("../src/progressive-cfd-recovery");
+    const { progressiveCfdMaterialDomainRecoveryAvailableSql: available,
+      progressiveCfdMaterialPlanAllowsAttemptSql: allows } = await import("../src/progressive-attempt-budget");
+    const { installProgressiveReportArchiveReader } = await import("../src/progressive-report-reader");
+    const { readProgressiveReportArchiveText, reportTextIdentity, visitVerifiedSignedReportArchive } = await import("../src/progressive-report-archive");
+    const { Readable } = await import("node:stream");
+    const { gzipSync } = await import("node:zlib");
+    const { crc32c } = await import("../../core/src/result-history-storage");
+    const first = await cfdEvidenceFixture(166.03729, 3, [], [0, 2], false,
+      undefined, { chordM: 0.837291 }, 2, true, true);
+    expect(first.leases).toHaveLength(2);
+    const solverId = randomUUID(), promiseIds: string[] = [];
+    const [priorState] = await db.execute(sql`SELECT enabled,admission_fence_active,disk_admission_blocked FROM sweeper_state WHERE id=1`);
+    const [priorSettings] = await db.execute(sql`SELECT enabled,remote_solver_enabled FROM sync_api_settings WHERE id=1`);
+    const bind = async (fixture: typeof first) => {
+      const promiseId = randomUUID();
+      promiseIds.push(promiseId);
+      const [job] = await db.select().from(simJobs).where(eq(simJobs.id, fixture.composed.jobId));
+      await db.execute(sql`UPDATE sweeper_state SET enabled=true,admission_fence_active=false,disk_admission_blocked=false WHERE id=1`);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
+        VALUES(${promiseId}::uuid,${solverId}::uuid,${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,2,clock_timestamp()+interval '1 hour')`);
+      await db.execute(sql`INSERT INTO sync_sweep_promise_points(promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg)
+        VALUES ${sql.join(fixture.leases.map(l => sql`(${promiseId}::uuid,${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,${l.alpha})`), sql`,`)}`);
+      const { envelope } = await bindProgressiveRemoteDispatch(db, { simJobId: job.id, solverId, promiseId });
+      await db.update(simJobs).set({ status: "running", engineJobId: job.id }).where(eq(simJobs.id, job.id));
+      return envelope;
+    };
+    const retire = async (promiseId: string) => {
+      await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
+      await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${promiseId}::uuid`);
+    };
+    try {
+      await db.execute(sql`UPDATE sync_api_settings SET enabled=true,remote_solver_enabled=false WHERE id=1`);
+      await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,last_heartbeat_at)
+        VALUES(${solverId}::uuid,${randomUUID()},'unused material regression',96,96,96,clock_timestamp())`);
+      await bind(first);
+      for (const l of first.leases) await first.record([await first.save(20, "rans", l.alpha, { failure_disposition: "material_domain" })]);
+      await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: first.composed.jobId,
+        proof: { ...executionStopProof(first.engineJobId), ownership_basis: "recorded_execution_namespace" } });
+      await db.update(simJobs).set({ status: "failed", engineState: "failed", ingestedAt: new Date() }).where(eq(simJobs.id, first.composed.jobId));
+      await retire(promiseIds[0]);
+      expect(await recordProgressiveCfdMaterialDomainRecoveryPlans(db, first.composed.jobId)).toBe(2);
+      expect(await settleProgressiveCfdExecution(db, first.composed.jobId)).toMatchObject({ retry: 2 });
+      const leases = await claimProgressiveCfdBatch(db, { owner: "unused-material-fallback", leaseSeconds: 120,
+        solverBudgetVersion: 2, allowedSolverFamilies: ["rhoPimpleFoam"], remoteSolverId: solverId, maximumUnits: 2 });
+      expect(leases).toHaveLength(2);
+      const fallback = await cfdEvidenceFixture(undefined, 3, [], [0, 2], false,
+        { campaignId: first.campaignId, leases }, {}, 2, true);
+      const envelope = await bind(fallback);
+      const target = leases.find(l => l.alpha === 2)!, exhausted = leases.find(l => l.alpha === 0)!;
+      const allocation = envelope.scope.units.find(u => u.token === exhausted.token)!.activeBudgetSeconds;
+      const result = progressiveRemoteEvidenceResult(envelope);
+      result.state = "cancelled";
+      const polar = result.polars[0];
+      polar.reynolds = fallback.execution.snapshot.derived.reynolds;
+      polar.mach = fallback.execution.snapshot.derived.mach;
+      const point = { ...polar.attempts![0], aoa_deg: exhausted.alpha, case_slug: "exhausted-material-sibling",
+        unsteady: true, fidelity: "urans_full" as const, solver_active_seconds: allocation + 0.5,
+        solver_budget: { version: 1 as const, scope: "physical_case_v1" as const, limit_seconds: allocation, exhausted: true } };
+      polar.attempts = [point];
+      const progress = (seconds: number) => ({ version: 1 as const, job_id: fallback.engineJobId,
+        observed_at: "2026-12-15T00:00:00.000001Z", cases: envelope.scope.units.map(u => ({
+          chord: envelope.request.chord_lengths![0], speed: envelope.request.speeds![0], aoa_deg: u.alpha,
+          solver_active_seconds: u.token === exhausted.token ? seconds : 0,
+          limit_seconds: u.activeBudgetSeconds, solver_running: false,
+        })) });
+      const running: ProgressiveRemoteReport = { version: 1, solverId, promiseId: envelope.promiseId,
+        executionId: fallback.engineJobId, assignmentSignature: envelope.contentSignature, sequence: 1,
+        status: { job_id: fallback.engineJobId, state: "running", total_cases: 2, completed_cases: 0,
+          solver_budget_progress: progress(0) }, result: null, stopProof: null };
+      const terminal: ProgressiveRemoteReport = { ...running, sequence: 2,
+        status: { ...running.status, state: "cancelled", completed_cases: 1, solver_budget_progress: progress(allocation + 0.5) }, result,
+        stopProof: { ...executionStopProof(fallback.engineJobId), fence: "cancel_marker", ownership_basis: "recorded_execution_namespace" } };
+      await storeProgressiveRemoteReport(db, { solverId, promiseId: envelope.promiseId, executionId: fallback.engineJobId, report: running });
+      await storeProgressiveRemoteReport(db, { solverId, promiseId: envelope.promiseId, executionId: fallback.engineJobId, report: terminal });
+      await recordProgressiveCfdRuntimeProgress(db, { simJobId: fallback.composed.jobId, engineJobId: fallback.engineJobId,
+        progress: terminal.status.solver_budget_progress! });
+      const projection = progressiveRemotePointProjection({ point, polar, envelope, report: terminal,
+        contentSignature: resolveProgressiveReportedPoint(result, { alpha: point.aoa_deg, speed: polar.speed, chord: polar.chord,
+          caseSlug: point.case_slug }).contentSignature });
+      const [cell] = await db.select().from(results).where(and(eq(results.simJobId, fallback.composed.jobId), eq(results.aoaDeg, exhausted.alpha)));
+      const [raw] = await db.insert(resultAttempts).values({ resultId: cell.id, airfoilId: cell.airfoilId, bcId: cell.bcId,
+        simulationPresetRevisionId: cell.simulationPresetRevisionId, simJobId: fallback.composed.jobId, engineJobId: fallback.engineJobId,
+        engineCaseSlug: point.case_slug, aoaDeg: point.aoa_deg, regime: projection.regime, status: projection.status,
+        source: projection.source, validForPolar: false, unsteady: point.unsteady, evidencePayload: projection.evidencePayload }).returning();
+      expect(await fallback.record([raw.id])).toMatchObject({ linked: 1 });
+      await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: fallback.composed.jobId, proof: terminal.stopProof! });
+      await db.update(simJobs).set({ status: "cancelled", engineState: "cancelled", ingestedAt: new Date(), completedCases: 1 })
+        .where(eq(simJobs.id, fallback.composed.jobId));
+      await retire(envelope.promiseId);
+      expect(await settleProgressiveCfdExecution(db, fallback.composed.jobId)).toMatchObject({ gaps: 2, retry: 0 });
+      expect(await retry(db)).toBe(0);
+      const chosen = { campaignId: first.campaignId, unitId: target.id, attemptToken: target.token,
+        recoveryPlanId: target.recoveryPlanId!, executionId: fallback.composed.jobId, operator: "enrollment regression",
+        reason: "Retry only the physically omitted sibling of the authenticated exhausted case" };
+      const originalDb = db, rollback = new Error("rollback isolated unused material archive proof");
+      await expect(originalDb.transaction(async transaction => {
+        // Existing fixture helpers share this suite's connection. Restore it in
+        // finally; the real catalog and all post-preview claims roll back.
+        db = transaction as unknown as DB;
+        try {
+          // Only deliberately invalid replacements need writable copies. The
+          // happy path, custody triggers, late publication and receipt use the
+          // real tables for this one execution, all inside the rollback.
+          const writableCopy = (tx: DB) => tx.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS
+            SELECT * FROM public.progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid`);
+          const objects = new Map<string, Buffer>();
+          const archiveRows = async (tx: DB, format: "jsonl" | "shared-result-v1" = "jsonl") => {
+            const sources = await tx.execute<{ sequence: number; content_signature: string; text: string }>(sql`
+              SELECT sequence,content_signature,public.resolve_progressive_report(to_jsonb(r))::text AS text
+              FROM progressive_remote_reports r WHERE r.sim_job_id=${chosen.executionId}::uuid AND r.archive_bundle_id IS NULL ORDER BY sequence`);
+            const roots: string[] = [];
+            for (let offset = 0; offset < sources.length; offset += 128) {
+              const members = sources.slice(offset, offset + 128).map(s => ({ ...s, ...reportTextIdentity(s.text) }));
+              const bytes = gzipSync(members.map(m => JSON.stringify({ kind: "report", sourceKind: "remote",
+                executionId: fallback.engineJobId, sequence: Number(m.sequence), contentSignature: m.content_signature,
+                reportSha256: m.sha256, reportByteSize: m.byteSize }).slice(0, -1) + ',"report":' + m.text + '}\n').join(""));
+              const bundleId = randomUUID(), objectKey = `unused-material/${bundleId}.jsonl.gz`;
+              roots.push(bundleId);
+              objects.set(objectKey, bytes);
+              await tx.execute(sql`INSERT INTO public.progressive_report_archive_bundles
+                (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,
+                  member_count,first_sequence,last_sequence,verified_at,archive_format)
+                VALUES(${bundleId}::uuid,'remote',${fallback.composed.jobId}::uuid,'isolated-unused-material',${objectKey},'7',
+                  ${createHash("sha256").update(bytes).digest("hex")},${bytes.length},${crc32c(bytes)},${members.length},
+                  ${members[0].sequence},${members.at(-1)!.sequence},clock_timestamp(),${format})`);
+              await tx.execute(sql`INSERT INTO public.progressive_report_archive_members
+                (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
+                VALUES ${sql.join(members.map(m => sql`(${bundleId}::uuid,'remote',${fallback.composed.jobId}::uuid,${m.sequence},'report',
+                  ${m.content_signature},${m.sha256},${m.byteSize})`), sql`,`)}`);
+              await tx.execute(sql`UPDATE progressive_remote_reports SET report=public.progressive_report_compact_header(report),
+                archive_bundle_id=${bundleId}::uuid,archived_at=clock_timestamp(),result_payload_hash=NULL
+                WHERE sim_job_id=${chosen.executionId}::uuid AND sequence IN (${sql.join(members.map(m => sql`${m.sequence}`), sql`,`)})`);
+            }
+            return roots;
+          };
+          const read = vi.fn(async (identity: Parameters<typeof readProgressiveReportArchiveText>[1]) =>
+            readProgressiveReportArchiveText(Readable.from([objects.get(identity.objectKey)!]), identity));
+          const visit = vi.fn(async (...[root, owner, visitor, signal]: Parameters<NonNullable<import("../src/progressive-report-reader").ProgressiveReportArchiveReader["visitRemoteJsonl"]>>) =>
+            visitVerifiedSignedReportArchive("remote", Readable.from([objects.get(root.objectKey)!]), root, owner, visitor,
+              { maxMembers: 5120, maxReportBytes: 8 * 1024 * 1024, maxDecodedBytes: 64 * 1024 * 1024 }, signal));
+          installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit });
+          const retained = () => db.execute(sql`SELECT
+            (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.unit_id=${target.id}::uuid) AS attempts,
+            (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.result_attempt_id) FROM progressive_cfd_evidence e
+              JOIN progressive_cfd_attempts a ON a.token=e.attempt_token WHERE a.sim_job_id=${fallback.composed.jobId}::uuid) AS evidence,
+            (SELECT to_jsonb(r) FROM result_attempts r WHERE r.id=${raw.id}::uuid) AS raw,
+            (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM progressive_cfd_recovery_plans p WHERE p.unit_id=${target.id}::uuid) AS plans,
+            (SELECT attempts FROM progressive_cfd_units WHERE id=${target.id}::uuid) AS attempt_count,
+            (SELECT active_seconds FROM progressive_cfd_units WHERE id=${target.id}::uuid) AS active_seconds`);
+          const before = await retained();
+          let preview!: Awaited<ReturnType<typeof recover>>;
+          const previewOnly = new Error("rollback preview catalog before independent proof variants");
+          await expect(db.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await archiveRows(tx);
+            preview = await recover(tx, chosen);
+            expect(preview).toMatchObject({ outcome: "eligible", requeued: false });
+            throw previewOnly;
+          })).rejects.toBe(previewOnly);
+          expect(read).not.toHaveBeenCalled();
+          expect(visit).toHaveBeenCalledTimes(1);
+          expect(await retained()).toEqual(before);
+          const otherFormat = new Error("rollback unsupported archive catalog");
+          await expect(db.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await archiveRows(tx, "shared-result-v1");
+            await expect(recover(tx, chosen)).rejects.toThrow("unsupported report archive format");
+            await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("unsupported report archive format");
+            expect(visit).toHaveBeenCalledTimes(1);
+            throw otherFormat;
+          })).rejects.toBe(otherFormat);
+          const rejectReport = async (label: string, change: (r: ProgressiveRemoteReport) => void, sequence = 2,
+            expected?: string) => {
+            const refused = new Error(label);
+            await expect(db.transaction(async rawTx => {
+              const tx = rawTx as unknown as DB;
+              await writableCopy(tx);
+              const altered = structuredClone(sequence === 2 ? terminal : running);
+              change(altered);
+              for (const report of [sequence === 1 ? altered : running, sequence === 2 ? altered : terminal])
+                await tx.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(report)}::jsonb,
+                  content_signature=${analysisContentHash(report)},archive_bundle_id=NULL,archived_at=NULL,result_payload_hash=NULL WHERE sequence=${report.sequence}`);
+              await archiveRows(tx);
+              await expect(recover(tx, chosen), `${label}: preview`).rejects.toThrow(expected);
+              await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${label}: apply`).rejects.toThrow(expected);
+              expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
+              throw refused;
+            })).rejects.toBe(refused);
+          };
+          for (const seconds of [0.000000001, 1.41, 163])
+            await rejectReport(`signed ${seconds}s despite zero database runtime`, r => {
+              r.status.solver_budget_progress!.cases.find(c => c.aoa_deg === target.alpha)!.solver_active_seconds = seconds;
+            }, 2, "signed target accounting must be exact zero seconds and literal false");
+          await rejectReport("earlier signed positive runtime contradicts terminal zero", r => {
+            r.status.solver_budget_progress!.cases.find(c => c.aoa_deg === target.alpha)!.solver_active_seconds = 0.000000001;
+          }, 1, "signed target accounting must be exact zero seconds and literal false");
+          await rejectReport("literal false required", r => {
+            (r.status.solver_budget_progress!.cases.find(c => c.aoa_deg === target.alpha)! as unknown as Record<string, unknown>).solver_running = "false";
+          });
+          await rejectReport("numeric zero required", r => {
+            (r.status.solver_budget_progress!.cases.find(c => c.aoa_deg === target.alpha)! as unknown as Record<string, unknown>).solver_active_seconds = "0";
+          });
+          await rejectReport("missing positive target entry", r => {
+            r.status.solver_budget_progress!.cases = r.status.solver_budget_progress!.cases.filter(c => c.aoa_deg !== target.alpha);
+          });
+          await rejectReport("duplicate target entry", r => {
+            r.status.solver_budget_progress!.cases.push(r.status.solver_budget_progress!.cases.find(c => c.aoa_deg === target.alpha)!);
+          });
+          await rejectReport("reported attempt for target", r => { r.result!.polars[0].attempts!.push({ ...point, aoa_deg: target.alpha, solver_active_seconds: 0 }); });
+          await rejectReport("different stop namespace", r => { r.stopProof!.ownership_basis = "never_started_cancellation_fence"; });
+          const rejectState = async (label: string, mutation: SQL) => {
+            const refused = new Error(label);
+            await expect(db.transaction(async rawTx => {
+              const tx = rawTx as unknown as DB;
+              await archiveRows(tx);
+              await tx.execute(mutation);
+              await expect(recover(tx, chosen), `${label}: preview`).rejects.toThrow();
+              await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest }), `${label}: apply`).rejects.toThrow();
+              throw refused;
+            })).rejects.toBe(refused);
+          };
+          await rejectState("historical promise active", sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseIds[0]}::uuid`);
+          await rejectState("historical promise point active", sql`UPDATE sync_sweep_promise_points SET status='active' WHERE promise_id=${promiseIds[0]}::uuid`);
+          await rejectState("target acquired a lease", sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${randomUUID()}::uuid,
+            lease_owner='newer-owner',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${target.id}::uuid`);
+          await rejectState("fast stage unsettled", sql`UPDATE progressive_cfd_units SET state='pending' WHERE work_id IN
+            (SELECT id FROM progressive_work WHERE generation_id=${envelope.scope.generationId}::uuid AND stage=2)`);
+          await rejectState("time budget exhausted", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${target.id}::uuid`);
+          await rejectState("claim count drift", sql`UPDATE progressive_cfd_units SET attempts=3 WHERE id=${target.id}::uuid`);
+          await rejectState("foreign raw guard job", sql`UPDATE result_attempts SET engine_job_id=${randomUUID()} WHERE id=${raw.id}::uuid`);
+          await rejectState("missing exhausted guard", sql`WITH removed AS (
+            DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${raw.id}::uuid RETURNING *
+          ) INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,created_at,budget_guard_exhausted)
+            SELECT attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,created_at,false FROM removed`);
+          // A semantically valid new pin still requires a new preview.
+          const drift = new Error("rollback changed report pin");
+          await expect(db.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await writableCopy(tx);
+            const altered = { ...terminal, status: { ...terminal.status, message: "same zero work, new signed bytes" } };
+            for (const report of [running, altered]) await tx.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(report)}::jsonb,
+              content_signature=${analysisContentHash(report)},archive_bundle_id=NULL,archived_at=NULL,result_payload_hash=NULL WHERE sequence=${report.sequence}`);
+            await archiveRows(tx);
+            expect(await recover(tx, chosen)).toMatchObject({ outcome: "eligible" });
+            await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("preview pins changed");
+            throw drift;
+          })).rejects.toBe(drift);
+          // Reproduce the measured largest history: 4345 reports across 34
+          // roots, with a member near 6,462,700 bytes and about 53 MiB in all.
+          // Report variants and immutable catalog rows roll back together.
+          const large = new Error("rollback production-sized report history");
+          await expect(db.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await tx.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid`);
+            const final = { ...terminal, sequence: 4345 };
+            for (let offset = 1; offset <= 4345; offset += 128) {
+              const rows = Array.from({ length: Math.min(128, 4346 - offset) }, (_, i) => {
+                const sequence = offset + i;
+                const report = sequence === 4345 ? final : { ...running, sequence, status: { ...running.status,
+                  message: "x".repeat(sequence === 4344 ? 6_461_600 : 10_000) } };
+                return sql`(${fallback.composed.jobId}::uuid,${sequence},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb)`;
+              });
+              await tx.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report) VALUES ${sql.join(rows, sql`,`)}`);
+            }
+            const roots = await archiveRows(tx);
+            expect(roots).toHaveLength(34);
+            const count = visit.mock.calls.length;
+            const maximum = await recover(tx, chosen);
+            expect(visit.mock.calls.length - count).toBe(34);
+            expect(read).not.toHaveBeenCalled();
+            expect(maximum.manifest.source.history).toMatchObject({ reportCount: 4345, bundleCount: 34 });
+            expect(Buffer.byteLength(JSON.stringify(maximum.manifest))).toBeLessThan(12_000);
+            for (const [label, lost, reason] of [
+              ["first report", sql`sequence=1`, "contiguous from sequence 1"],
+              ["intermediate report", sql`sequence=173`, "contiguous from sequence 1"],
+              ["whole intermediate group", sql`sequence BETWEEN 129 AND 256`, "contiguous from sequence 1"],
+              ["last report", sql`sequence=4345`, "independent archive high watermark"],
+              ["whole final group", sql`sequence>=4225`, "independent archive high watermark"],
+            ] as const) {
+              const missing = new Error(label);
+              await expect(tx.transaction(async child => {
+                const incomplete = child as unknown as DB;
+                await incomplete.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid AND ${lost}`);
+                await expect(recover(incomplete, chosen), label).rejects.toThrow(reason);
+                await expect(recover(incomplete, chosen, { apply: true, manifest: maximum.manifest }), label).rejects.toThrow(reason);
+                throw missing;
+              })).rejects.toBe(missing);
+            }
+            expect(visit.mock.calls.length - count).toBe(34);
+            expect(await recover(tx, chosen, { apply: true, manifest: maximum.manifest })).toMatchObject({ outcome: "recorded" });
+            expect(visit.mock.calls.length - count).toBe(68);
+            expect(await tx.execute(sql`SELECT octet_length(proof::text)<16000 AS compact FROM progressive_unused_material_claims
+              WHERE unit_id=${target.id}::uuid`)).toEqual([{ compact: true }]);
+            throw large;
+          })).rejects.toBe(large);
+          const changedPin = new Error("rollback post-read archive pin drift");
+          await expect(db.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await writableCopy(tx);
+            await archiveRows(tx);
+            const reviewed = await recover(tx, chosen);
+            let changed = false;
+            installProgressiveReportArchiveReader({ read, visitRemoteJsonl: async (...args) => {
+              await visit(...args);
+              if (!changed) {
+                changed = true;
+                await tx.execute(sql`UPDATE progressive_remote_reports SET archived_at=archived_at+interval '1 microsecond' WHERE sequence=1`);
+              }
+            } });
+            try {
+              await expect(recover(tx, chosen, { apply: true, manifest: reviewed.manifest })).rejects.toThrow("pins changed before apply");
+              expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
+            } finally { installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit }); }
+            throw changedPin;
+          })).rejects.toBe(changedPin);
+          await archiveRows(db);
+          preview = await recover(db, chosen);
+          installProgressiveReportArchiveReader(null);
+          await expect(recover(db, chosen)).rejects.toThrow("reader is not installed");
+          await expect(recover(db, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("reader is not installed");
+          installProgressiveReportArchiveReader({ read, visitRemoteJsonl: async (root, owner, visitor, signal) => {
+            const bytes = objects.get(root.objectKey)!;
+            return visitVerifiedSignedReportArchive("remote", Readable.from([bytes.subarray(0, bytes.length - 1)]), root, owner, visitor, {}, signal);
+          } });
+          await expect(recover(db, chosen)).rejects.toThrow();
+          await expect(recover(db, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow();
+          installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit });
+          const isolated = async (label: string, run: () => Promise<void>) => {
+            const parent = db, done = new Error(label);
+            await expect(parent.transaction(async nested => {
+              db = nested as unknown as DB;
+              try { await run(); throw done; } finally { db = parent; }
+            })).rejects.toBe(done);
+          };
+          const lateReport = async () => {
+            // A stopped sender can publish the same final result and counters
+            // with a changed, non-running budget observation.
+            const report = structuredClone(terminal);
+            report.sequence = 3;
+            report.status.solver_budget_progress!.observed_at = "2026-12-15T00:00:01.000001Z";
+            report.status.solver_budget_progress!.cases.find(c => c.aoa_deg === target.alpha)!.solver_active_seconds = 1e-9;
+            expect(await storeProgressiveRemoteReport(db, { solverId, promiseId: envelope.promiseId,
+              executionId: chosen.executionId, report })).toMatchObject({ sequence: 3, replayed: false });
+          };
+          const lateRaw = async () => { await fallback.save(1e-9, "urans", target.alpha); };
+          const missingPrefix = async () => {
+            await db.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid AND sequence=1`);
+          };
+          const applyPreview = () => recover(db, chosen, { apply: true, manifest: preview.manifest });
+          await isolated("signed positive after preview", async () => {
+            await lateReport();
+            await expect(applyPreview()).rejects.toThrow("only fully archived JSONL");
+            await archiveRows(db);
+            await expect(recover(db, chosen)).rejects.toThrow("signed target accounting");
+            await expect(applyPreview()).rejects.toThrow("signed target accounting");
+            // Removing the entire new group leaves an apparently valid 1..2
+            // ending in a cancelled report. Its immutable root still names 3.
+            await db.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid AND sequence=3`);
+            await expect(recover(db, chosen)).rejects.toThrow("independent archive high watermark");
+            await expect(applyPreview()).rejects.toThrow("independent archive high watermark");
+            expect(await db.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
+          });
+          await isolated("target evidence after preview", async () => {
+            await lateRaw();
+            await expect(applyPreview()).rejects.toThrow("evidence, duplicate angle or newer work");
+          });
+          // Real row contention must refuse without writing a receipt. The
+          // blocker is a separate connection, with no scheduler/test double.
+          await originalDb.transaction(async blocker => {
+            await blocker.execute(sql`SELECT id FROM sim_campaigns WHERE id=${chosen.campaignId}::uuid FOR UPDATE`);
+            await expect(recover(db, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow();
+          });
+          expect(await retained()).toEqual(before);
+          const applied = await recover(db, chosen, { apply: true, manifest: preview.manifest });
+          expect(applied).toMatchObject({ outcome: "recorded", requeued: false });
+          expect(await retained()).toEqual(before);
+          expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${target.id}::uuid`)).toEqual([{ state: "gap" }]);
+          await expect(recover(db, chosen)).rejects.toThrow("replay is forbidden");
+          await expect(recover(db, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("replay is forbidden");
+          const expectPermission = async (expected: boolean, settlingToken?: string) => {
+            const settling = settlingToken ? "attempt" : undefined;
+            expect(await db.execute(sql`SELECT ${available("unit", settling)} AS available, ${allows("unit", settling)} AS allowed
+              FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+              WHERE unit.id=${target.id}::uuid AND attempt.token=${settlingToken ?? target.token}::uuid`))
+              .toEqual([{ available: expected, allowed: expected }]);
+          };
+          const contradictions = [
+            ["new signed positive", lateReport], ["late raw target", lateRaw], ["lost initial report", missingPrefix],
+          ] as const;
+          await expectPermission(true);
+          await isolated("removed positive suffix cannot revive an earlier permit", async () => {
+            await lateReport();
+            await archiveRows(db);
+            await db.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid AND sequence=3`);
+            await expectPermission(false);
+            await expectPermission(false, target.token);
+            expect(await retry(db)).toBe(0);
+          });
+          for (const [label, change] of contradictions) await isolated(`after permit: ${label}`, async () => {
+            await change();
+            await expectPermission(false);
+            await expectPermission(false, target.token);
+            expect(await retry(db)).toBe(0);
+            expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${target.id}::uuid`)).toEqual([{ state: "gap" }]);
+          });
+          for (const change of [
+            sql`UPDATE progressive_cfd_runtime_progress SET active_seconds=1e-9 WHERE attempt_token=${target.token}::uuid`,
+            sql`UPDATE progressive_cfd_runtime_progress SET solver_running=true WHERE attempt_token=${target.token}::uuid`,
+            sql`UPDATE progressive_cfd_runtime_progress SET observed_at=observed_at+interval '1 microsecond' WHERE attempt_token=${target.token}::uuid`,
+            sql`UPDATE progressive_cfd_runtime_progress SET observation=jsonb_set(observation,'{case,solver_active_seconds}','0.000000001')
+              WHERE attempt_token=${target.token}::uuid`,
+            sql`DELETE FROM progressive_cfd_runtime_progress WHERE attempt_token=${target.token}::uuid`,
+            sql`UPDATE progressive_cfd_attempts SET active_seconds=1e-9 WHERE token=${target.token}::uuid`,
+          ]) await isolated("original runtime or attempt changed after permit", async () => {
+            await db.execute(change);
+            await expectPermission(false);
+            await expectPermission(false, target.token);
+          });
+          expect(await retry(db)).toBe(1);
+          await expect(recover(db, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow();
+          const claims = { owner: "real-recovered-material-admission", leaseSeconds: 120, solverBudgetVersion: 2,
+            allowedSolverFamilies: ["rhoPimpleFoam"] as const, remoteSolverId: solverId, requireSweeperEnabled: true };
+          await db.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`);
+          expect(await claimProgressiveCfdBatch(db, claims)).toEqual([]);
+          await db.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
+          for (const [label, change] of contradictions) await isolated(`after requeue: ${label}`, async () => {
+            await change();
+            await expectPermission(false);
+            expect(await claimProgressiveCfdBatch(db, claims)).toEqual([]);
+            expect(await db.execute(sql`SELECT attempts,lease_token FROM progressive_cfd_units WHERE id=${target.id}::uuid`))
+              .toEqual([{ attempts: 2, lease_token: null }]);
+          });
+          await isolated("positive publication between eligibility and claim insertion", async () => {
+            await expectPermission(true);
+            const token = randomUUID();
+            await db.execute(sql`INSERT INTO progressive_cfd_attempts (token,unit_id,owner,lease_until)
+              VALUES(${token}::uuid,${target.id}::uuid,'interleaved-admission',clock_timestamp()+interval '1 minute')`);
+            await lateReport();
+            await expect(db.transaction(async tx => {
+              await tx.execute(sql`INSERT INTO progressive_cfd_recovery_claims(attempt_token,recovery_plan_id)
+                VALUES(${token}::uuid,${chosen.recoveryPlanId}::uuid)`);
+            })).rejects.toThrow("proof changed before admission");
+          });
+          const next = await claimProgressiveCfdBatch(db, claims);
+          expect(next).toHaveLength(1);
+          expect(next[0]).toMatchObject({ id: target.id, recoveryPlanId: chosen.recoveryPlanId,
+            recoveryParentJobId: first.composed.jobId, remainingActiveSeconds: 43180 });
+          expect(await db.execute(sql`SELECT ${available()} AS value FROM progressive_cfd_units unit WHERE unit.id=${target.id}::uuid`)).toEqual([{ value: false }]);
+          expect(await db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_recovery_claims WHERE recovery_plan_id=${chosen.recoveryPlanId}::uuid`)).toEqual([{ count: 2 }]);
+          await isolated("late history before settlement of a never-started replacement", async () => {
+            const replacement = await cfdEvidenceFixture(undefined, 3, [], [target.alpha], false,
+              { campaignId: first.campaignId, leases: next }, {}, 1, true);
+            const jobId = replacement.composed.jobId;
+            expect(await claimSimJobCancellation(db, jobId, "cancel before submission")).toMatchObject({ kind: "cancelled" });
+            await db.update(simJobs).set({ engineJobId: jobId, ingestedAt: new Date() }).where(eq(simJobs.id, jobId));
+            await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: jobId, proof: {
+              ...executionStopProof(jobId), fence: "cancel_marker", ownership_basis: "never_started_cancellation_fence",
+            } });
+            await expectPermission(true, next[0].token);
+            for (const [label, change] of contradictions) await isolated(`settling: ${label}`, async () => {
+              await change();
+              await expectPermission(false, next[0].token);
+              expect(await settleProgressiveCfdExecution(db, jobId)).toMatchObject({ gaps: 1, retry: 0 });
+              expect(await claimProgressiveCfdBatch(db, claims)).toEqual([]);
+            });
+          });
+          // Even another zero-work failure does not forgive the new token.
+          await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp(),error='terminal execution has no measured case evidence'
+            WHERE token=${next[0].token}::uuid`);
+          await db.execute(sql`UPDATE progressive_cfd_units SET state='gap',lease_token=NULL,lease_owner=NULL,lease_until=NULL,
+            error='terminal execution has no measured case evidence' WHERE id=${target.id}::uuid`);
+          expect(await retry(db)).toBe(0);
+          expect(await claimProgressiveCfdBatch(db, claims)).toEqual([]);
+          const immutable = new Error("rollback immutable receipt probe");
+          for (const command of [sql`UPDATE progressive_unused_material_claims SET reason='rewritten' WHERE unit_id=${target.id}::uuid`,
+            sql`DELETE FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`])
+            await expect(db.transaction(async tx => {
+              await expect(tx.execute(command)).rejects.toThrow("immutable");
+              throw immutable;
+            })).rejects.toBe(immutable);
+          throw rollback;
+        } finally {
+          installProgressiveReportArchiveReader(null);
+          db = originalDb;
+        }
+      })).rejects.toBe(rollback);
+    } finally {
+      await db.execute(sql`DELETE FROM progressive_remote_dispatches WHERE solver_id=${solverId}::uuid`);
+      for (const id of promiseIds) await db.execute(sql`DELETE FROM sync_sweep_promises WHERE id=${id}::uuid`);
+      await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+      await db.execute(sql`UPDATE sync_api_settings SET enabled=${priorSettings.enabled},remote_solver_enabled=${priorSettings.remote_solver_enabled} WHERE id=1`);
+      await db.execute(sql`UPDATE sweeper_state SET enabled=${priorState.enabled},admission_fence_active=${priorState.admission_fence_active},
+        disk_admission_blocked=${priorState.disk_admission_blocked} WHERE id=1`);
+    }
+  }, 120_000);
+
   it.each([2, 3] as const)("reconciles budget stops without releasing work for remote stage %s siblings after authenticated case exhaustion", async (stage) => {
     const fixture = await cfdEvidenceFixture(
       32.173 + (sequence + 1) / 100, stage, [], [-5, -4, -3], true,
@@ -16857,6 +17356,153 @@ describe("subsonic through precise priority", () => {
     return { ...fixture, blocker, ordinary, blockerIds, precise: precise!, preciseWork,
       source, seconds, evidenceId, options };
   }
+
+  it("preserves candidate-prefix eligibility and lazily falls back beyond unavailable heads for overdue low-Mach initial no-start retries", async () => {
+    const fixture = await preciseCheckpointFastRetryCoverage();
+    const { blocker, ordinary, precise, options } = fixture;
+    const reason = "unstarted submission retry budget exhausted or history incomplete";
+    const units = await db.execute(sql`SELECT unit.id,unit.aoa_deg,unit.active_seconds,unit.active_budget_seconds,
+        unit.recipe,work.target_id FROM progressive_cfd_units unit
+      JOIN progressive_work work ON work.id=unit.work_id
+      WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=2 AND unit.state='pending'
+        AND work.target_id IN (${ordinary.targetId},${blocker.targetId}) ORDER BY unit.ordinal,unit.id`);
+    const ordinaryUnits = units.filter(unit => unit.target_id === ordinary.targetId);
+    const blockerUnits = units.filter(unit => unit.target_id === blocker.targetId);
+    expect(ordinaryUnits).toHaveLength(2);
+    expect(blockerUnits).toHaveLength(2);
+    const [undated, newer] = ordinaryUnits;
+    const [future, oldest] = blockerUnits;
+    const ids = sql.join(units.map(unit => sql`${unit.id}::uuid`), sql`, `);
+    const preciseState = (connection: DB) => connection.execute(sql`SELECT to_jsonb(unit) AS unit
+      FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+      WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=3 ORDER BY unit.id`);
+    const history = () => db.execute(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(receipt) AS receipt
+      FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
+      WHERE raw.id=${fixture.evidenceId}::uuid`);
+    const original = await history();
+    async function configure(connection: DB, keepExtension = false) {
+      if (!keepExtension)
+        await connection.execute(sql`DELETE FROM progressive_cfd_budget_extensions WHERE unit_id=${precise.id}::uuid`);
+      await connection.execute(sql`UPDATE progressive_cfd_units SET error=${reason},retry_after=NULL WHERE id IN (${ids})`);
+      await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()-interval '1 day'
+        WHERE id=${newer!.id}::uuid`);
+      await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()-interval '49 days'
+        WHERE id=${oldest!.id}::uuid`);
+      await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
+        WHERE id=${future!.id}::uuid`);
+      await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET last_stage=3 WHERE campaign_id=${fixture.campaignId}::uuid`);
+    }
+    // Keep Drizzle's actual chunks and parameters; only force an empty head
+    // limit when exercising the real unrestricted selector after a prefix miss.
+    async function probe(connection: DB, forceEmpty: boolean) {
+      const selectors: string[] = [];
+      const emptyPrefix = (query: SQL): SQL => new SQL(query.queryChunks.map(chunk =>
+        chunk instanceof SQL ? emptyPrefix(chunk)
+          : typeof chunk === "number" && chunk === PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE ? sql`${0}` : chunk));
+      const capture = (current: DB): DB => ({
+        execute: (statement: SQL) => {
+          const rendered = new PgDialect().sqlToQuery(statement);
+          if (rendered.sql.includes("selected AS MATERIALIZED")) selectors.push(rendered.sql);
+          if (forceEmpty && rendered.sql.includes("candidate_heads AS MATERIALIZED")) {
+            expect(rendered.params.filter(value => value === PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE)).toHaveLength(1);
+            return current.execute(emptyPrefix(statement));
+          }
+          return current.execute(statement);
+        },
+        transaction: (run: (transaction: DB) => Promise<unknown>) =>
+          current.transaction(transaction => run(capture(transaction as unknown as DB))),
+      }) as unknown as DB;
+      const batch = await claimProgressiveCfdBatch(capture(connection), options);
+      expect(batch).toHaveLength(1);
+      expect(selectors).toHaveLength(forceEmpty ? 2 : 1);
+      expect(selectors[0]).toContain("candidate_heads AS MATERIALIZED");
+      if (forceEmpty) expect(selectors[1]).not.toContain("candidate_heads AS MATERIALIZED");
+      return batch[0]!;
+    }
+    for (const forceEmpty of [false, true]) {
+      await completionRollback(async connection => {
+        await configure(connection);
+        const before = await preciseState(connection);
+        // The oldest deadline has the later ordinal and formerly lost to both
+        // undated work and the newer deadline at the other target.
+        for (const expected of [oldest!, newer!, undated!]) {
+          await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET last_stage=3 WHERE campaign_id=${fixture.campaignId}::uuid`);
+          expect(await probe(connection, forceEmpty)).toMatchObject({ id: expected.id, stage: 2,
+            recipe: expected.recipe, budgetExtension: null,
+            remainingActiveSeconds: Number(expected.active_budget_seconds) - Number(expected.active_seconds) });
+          expect(await connection.execute(sql`SELECT attempts,active_seconds,active_budget_seconds,recipe,error,retry_after
+            FROM progressive_cfd_units WHERE id=${expected.id}::uuid`)).toEqual([{
+            attempts: 2, active_seconds: expected.active_seconds, active_budget_seconds: expected.active_budget_seconds,
+            recipe: expected.recipe, error: null, retry_after: null,
+          }]);
+        }
+        expect(await connection.execute(sql`SELECT state,retry_after>clock_timestamp() AS deferred
+          FROM progressive_cfd_units WHERE id=${future!.id}::uuid`)).toEqual([{ state: "pending", deferred: true }]);
+        expect(await preciseState(connection)).toEqual(before);
+      });
+      for (const guard of ["different-error", "future", "attempt-cap", "spent"] as const) {
+        await completionRollback(async connection => {
+          await configure(connection);
+          if (guard === "different-error")
+            await connection.execute(sql`UPDATE progressive_cfd_units SET error='diagnosed infrastructure failure; bounded retry admitted'
+              WHERE id=${oldest!.id}::uuid`);
+          if (guard === "future")
+            await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
+              WHERE id=${oldest!.id}::uuid`);
+          if (guard === "attempt-cap")
+            await connection.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id=${oldest!.id}::uuid`);
+          if (guard === "spent")
+            await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${oldest!.id}::uuid`);
+          expect(await probe(connection, forceEmpty), guard).toMatchObject({ id: newer!.id, stage: 2 });
+          if (guard === "different-error") {
+            await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET last_stage=3 WHERE campaign_id=${fixture.campaignId}::uuid`);
+            expect(await probe(connection, forceEmpty)).toMatchObject({ id: undated!.id, stage: 2 });
+          }
+        });
+      }
+      await completionRollback(async connection => {
+        await configure(connection);
+        await connection.execute(sql`UPDATE progressive_cfd_claim_turns SET last_stage=2 WHERE campaign_id=${fixture.campaignId}::uuid`);
+        const lease = await probe(connection, forceEmpty);
+        expect(lease.stage).toBe(3);
+        expect(lease.targetId).not.toBe(blocker.targetId);
+      });
+      await completionRollback(async connection => {
+        await configure(connection, true);
+        await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=NULL WHERE id IN
+          (${sql.join(blockerUnits.map(unit => sql`${unit.id}::uuid`), sql`, `)})`);
+        await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()-interval '100 days'
+          WHERE id IN (${sql.join(ordinaryUnits.map(unit => sql`${unit.id}::uuid`), sql`, `)})`);
+        const before = await preciseState(connection);
+        expect(await probe(connection, forceEmpty)).toMatchObject({ targetId: blocker.targetId, stage: 2 });
+        expect(await preciseState(connection)).toEqual(before);
+        expect(await connection.execute(sql`SELECT state FROM progressive_cfd_budget_extensions
+          WHERE unit_id=${precise.id}::uuid`)).toEqual([{ state: "pending" }]);
+      });
+      await completionRollback(async connection => {
+        await configure(connection);
+        const alpha = [-2, 0, 2].find(value => !ordinaryUnits.some(unit => Number(unit.aoa_deg) === value))!;
+        const [fresh] = await connection.execute(sql`INSERT INTO progressive_cfd_units
+          (work_id,aoa_deg,ordinal,purpose,recipe,reason,active_budget_seconds,policy_version)
+          SELECT work_id,${alpha},99,'initial',recipe,'unattempted initial fixture',active_budget_seconds,policy_version
+          FROM progressive_cfd_units WHERE id=${undated!.id}::uuid RETURNING id`);
+        expect(await probe(connection, forceEmpty)).toMatchObject({ id: fresh.id, stage: 2 });
+      });
+    }
+    for (const pinned of ["preferred", "same-target"] as const) {
+      await completionRollback(async connection => {
+        await configure(connection);
+        const lease = pinned === "preferred"
+          ? (await claimProgressiveCfdBatch(connection, { ...options, preferredWorkId: ordinary.workId }))[0]
+          : await claimProgressiveCfdUnit(connection, { ...options, sameTarget: {
+            generationId: fixture.generationId, targetId: ordinary.targetId, recipe: ordinary.recipe,
+            remainingActiveSeconds: ordinary.remainingActiveSeconds - 25, recoveryParentJobId: ordinary.recoveryParentJobId,
+          } });
+        expect(lease, pinned).toMatchObject({ id: undated!.id, stage: 2 });
+      });
+    }
+    expect(await history()).toEqual(original);
+  }, 120_000);
 
   it("preserves candidate-prefix eligibility and lazily falls back beyond unavailable heads for exact precise-checkpoint FAST blockers", async () => {
     const fixture = await preciseCheckpointFastRetryCoverage();
