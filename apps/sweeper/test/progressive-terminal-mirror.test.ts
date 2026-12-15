@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   acknowledgeProgressiveCfdExecutionStop,
   acknowledgeProgressiveWorkerReport,
@@ -27,6 +27,8 @@ import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-
 import { applyProgressiveRemoteProgress } from "../src/progressive-remote-progress";
 import { settleProgressiveRemoteJob } from "../src/progressive-remote-settlement";
 import { acknowledgeLatestProgressiveRemoteStop } from "../src/progressive-remote-stop-receipt";
+import { recoverProgressiveCancelledRuntimeCharge, type CancelledRuntimeChargeSelection } from "@aerodb/db/progressive-cancelled-runtime-charge";
+import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 
 const client = createClient({ max: 1 });
 afterAll(() => client.sql.end());
@@ -43,7 +45,7 @@ async function withCancelledRuntime(
     publish: (report: ProgressiveRemoteReport, db?: DB) => ReturnType<typeof applyProgressiveRemoteProgress>;
     read: () => Promise<Record<string, unknown>[]>;
   }) => Promise<void>,
-  options: { swapAttemptTokens?: boolean } = {},
+  options: { swapAttemptTokens?: boolean; angles?: number[]; unitBudgetSeconds?: number } = {},
 ) {
   const rollback = new Error("rollback cancelled runtime fixture");
   try {
@@ -57,7 +59,7 @@ async function withCancelledRuntime(
       if (!physical) throw new Error("Cancellation accounting requires the graph's seeded catalog and epoch");
       const targetId = analysisContentHash({ fixture: executionId, physical: physical.id });
       const recipeId = analysisContentHash({ revision: setup.revisionId, recipe: {} });
-      const units = [0, 5].map((alpha) => ({
+      const units = (options.angles ?? [0, 5]).map((alpha) => ({
         unitId: randomUUID(), token: randomUUID(), alpha, activeBudgetSeconds: 900,
       }));
       const envelope = sealProgressiveRemoteExecution({
@@ -80,21 +82,22 @@ async function withCancelledRuntime(
       await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,stage)
         VALUES(${generationId}::uuid,${physical.epoch_id}::uuid,${campaignId}::uuid,${planId}::uuid,${executionId},${targetId},2)`);
       await db.execute(sql`INSERT INTO progressive_generation_targets(generation_id,target_id,revision_id,angles,recipes)
-        VALUES(${generationId}::uuid,${targetId},${setup.revisionId}::uuid,ARRAY[0,5]::double precision[],'{}')`);
+        VALUES(${generationId}::uuid,${targetId},${setup.revisionId}::uuid,
+          ${`{${units.map(unit => unit.alpha).join(",")}}`}::double precision[],'{}')`);
       await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage)
         VALUES(${workId}::uuid,${generationId}::uuid,${targetId},2)`);
       await db.execute(sql`INSERT INTO progressive_cfd_execution_recipes(id,source_revision_id,execution_revision_id,recipe)
         VALUES(${recipeId},${setup.revisionId}::uuid,${setup.revisionId}::uuid,'{}')`);
       await db.insert(simJobs).values({ id: executionId, airfoilId: String(physical.id), bcIds: [setup.bcId],
         simulationPresetRevisionId: setup.revisionId, referenceChordM: 0.987654, campaignId,
-        engineJobId: executionId, engineState: "running", status: "running", totalCases: 2,
+        engineJobId: executionId, engineState: "running", status: "running", totalCases: units.length,
         requestPayload: { engineRequest: envelope.request, progressive: envelope.scope } });
       for (const [ordinal, unit] of units.entries()) {
         const token = options.swapAttemptTokens ? units[1 - ordinal].token : unit.token;
         await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,
           active_budget_seconds,state,lease_token,lease_owner,lease_until,attempts)
           VALUES(${unit.unitId}::uuid,${workId}::uuid,${unit.alpha},${ordinal},'initial','{}','cancel runtime fixture',
-            'cancel-runtime-fixture',900,'leased',${token}::uuid,'cancel-runtime-owner',clock_timestamp()+interval '1 hour',1)`);
+            'cancel-runtime-fixture',${options.unitBudgetSeconds ?? 900},'leased',${token}::uuid,'cancel-runtime-owner',clock_timestamp()+interval '1 hour',1)`);
         await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,execution_recipe_id,sim_job_id)
           VALUES(${token}::uuid,${unit.unitId}::uuid,'cancel-runtime-owner',clock_timestamp()+interval '1 hour',
             ${recipeId},${executionId}::uuid)`);
@@ -102,15 +105,15 @@ async function withCancelledRuntime(
       await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name)
         VALUES(${solverId}::uuid,${executionId},'Cancellation runtime fixture')`);
       await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
-        VALUES(${promiseId}::uuid,${solverId}::uuid,${physical.id}::uuid,${setup.revisionId}::uuid,2,clock_timestamp()+interval '1 hour')`);
+        VALUES(${promiseId}::uuid,${solverId}::uuid,${physical.id}::uuid,${setup.revisionId}::uuid,${units.length},clock_timestamp()+interval '1 hour')`);
       await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
         VALUES(${executionId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
       const report: ProgressiveRemoteReport = {
         version: 1, solverId, promiseId, executionId, assignmentSignature: envelope.contentSignature, sequence: 1,
-        status: { job_id: executionId, state: "cancelled", total_cases: 2, completed_cases: 0,
+        status: { job_id: executionId, state: "cancelled", total_cases: units.length, completed_cases: 0,
           solver_budget_progress: { version: 1, job_id: executionId, observed_at: "2026-09-07T07:00:02.000002Z",
             cases: units.map((unit, index) => ({ chord: 0.987654, speed: 19.876543, aoa_deg: unit.alpha,
-              limit_seconds: 900, solver_active_seconds: [1.41, 163.125][index]!, solver_running: false })) } },
+              limit_seconds: 900, solver_active_seconds: [1.41, 163.125, 0][index]!, solver_running: false })) } },
         result: null,
         stopProof: { version: 1, job_id: executionId, execution_stopped: true, producer_stopped: true,
           namespace_verified: true, remaining: [], observed_at: "2026-09-07T07:00:03Z", error: null,
@@ -447,6 +450,513 @@ describe("authenticated cancellation runtime ingestion", () => {
         );
       }
       expect(await read()).toEqual(before);
+    });
+  });
+});
+
+type CancellationFixture = Parameters<Parameters<typeof withCancelledRuntime>[0]>[0];
+
+/** Model the historical bug without replaying today's repaired ingestion:
+ * a signed final report and its applied/stop receipts exist, but only the last
+ * running heartbeat was charged. Everything stays in the rolled-back fixture. */
+async function withHistoricalCancelledRuntime(
+  run: (fixture: CancellationFixture & { chosen: CancelledRuntimeChargeSelection }) => Promise<void>,
+  options: { billed?: number; measured?: number; unitBudgetSeconds?: number;
+    change?: (report: ProgressiveRemoteReport) => void; corrupt?: boolean; pending?: boolean } = {},
+) {
+  await withCancelledRuntime(async fixture => {
+    const { db,envelope,report,publish } = fixture;
+    const live = structuredClone(report);
+    live.status.state = "running";
+    live.stopProof = null;
+    live.status.solver_budget_progress!.observed_at = "2026-09-07T07:00:01.000001Z";
+    live.status.solver_budget_progress!.cases[0].solver_active_seconds = 900;
+    live.status.solver_budget_progress!.cases[1].solver_active_seconds = options.billed ?? 0;
+    await publish(live);
+    report.sequence = 2;
+    report.status.solver_budget_progress!.cases[0].solver_active_seconds = 900;
+    report.status.solver_budget_progress!.cases[1].solver_active_seconds = options.measured ?? 62.106587735936046;
+    report.status.solver_budget_progress!.cases[1].solver_running = true;
+    const originalStop = structuredClone(report.stopProof!);
+    options.change?.(report);
+    if (options.corrupt) {
+      // Deliberately corrupt signed fixture bytes; bypass only publication's
+      // validation so recovery must independently reject them.
+      await db.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+        VALUES(${report.executionId}::uuid,${report.sequence},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb)`);
+      await acknowledgeProgressiveCfdExecutionStop(db,{ simJobId:report.executionId,proof:originalStop });
+    } else {
+      await storeProgressiveRemoteReport(db,{ executionId:report.executionId,solverId:report.solverId,promiseId:report.promiseId,report });
+      expect(await acknowledgeLatestProgressiveRemoteStop(db,report.executionId)).toBe(true);
+    }
+    await db.execute(sql`INSERT INTO progressive_remote_progress_receipts(sim_job_id,sequence,content_signature)
+      VALUES(${report.executionId}::uuid,${report.sequence},${analysisContentHash(report)})`);
+    await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp(),
+      error=CASE WHEN active_seconds>=900 THEN 'active compute budget exhausted' ELSE 'terminal execution has no measured case evidence' END
+      WHERE sim_job_id=${report.executionId}::uuid`);
+    await db.execute(sql`UPDATE progressive_cfd_units SET state='gap',lease_token=NULL,lease_owner=NULL,lease_until=NULL,
+      error=CASE WHEN active_seconds>=900 THEN 'active compute budget exhausted' ELSE 'terminal execution has no measured case evidence' END
+      WHERE work_id=(SELECT work_id FROM progressive_cfd_units WHERE id=${envelope.scope.units[1].unitId}::uuid)`);
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',completed_cases=${report.status.completed_cases},"ingestedAt"=clock_timestamp(),
+      "finishedAt"=clock_timestamp() WHERE id=${report.executionId}::uuid`);
+    await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${report.promiseId}::uuid`);
+    if (options.pending) {
+      await db.execute(sql`UPDATE progressive_cfd_units SET state='pending',error='diagnosed infrastructure failure; bounded retry admitted'
+        WHERE id=${envelope.scope.units[1].unitId}::uuid`);
+      await db.execute(sql`UPDATE progressive_cfd_attempts SET error='diagnosed infrastructure failure; bounded retry admitted'
+        WHERE token=${envelope.scope.units[1].token}::uuid`);
+      await db.execute(sql`UPDATE progressive_work SET state='pending',error='retained retry metadata'
+        WHERE id=(SELECT work_id FROM progressive_cfd_units WHERE id=${envelope.scope.units[1].unitId}::uuid)`);
+    }
+    const [job] = await db.execute(sql`SELECT campaign_id FROM sim_jobs WHERE id=${report.executionId}::uuid`);
+    await run({ ...fixture,chosen:{ campaignId:String(job.campaign_id),unitId:envelope.scope.units[1].unitId,
+      attemptToken:envelope.scope.units[1].token,executionId:report.executionId,operator:"historical-accounting-regression",
+      reason:"Restore only authenticated missing cancellation seconds" } });
+  },{ angles:[0,-4,8],unitBudgetSeconds:options.unitBudgetSeconds });
+}
+
+async function cancelledHistory(db: DB, id: string) {
+  const [row] = await db.execute(sql`SELECT jsonb_build_object(
+    'attempts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.sim_job_id=${id}::uuid),
+    'units',(SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM progressive_cfd_units u WHERE u.id IN
+      (SELECT unit_id FROM progressive_cfd_attempts WHERE sim_job_id=${id}::uuid)),
+    'work',(SELECT jsonb_agg(to_jsonb(w) ORDER BY w.id) FROM progressive_work w WHERE w.id IN
+      (SELECT u.work_id FROM progressive_cfd_units u JOIN progressive_cfd_attempts a ON a.unit_id=u.id WHERE a.sim_job_id=${id}::uuid)),
+    'plans',(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM progressive_cfd_recovery_plans p WHERE p.unit_id IN
+      (SELECT unit_id FROM progressive_cfd_attempts WHERE sim_job_id=${id}::uuid)),
+    'claims',(SELECT jsonb_agg(to_jsonb(c) ORDER BY c.attempt_token) FROM progressive_cfd_recovery_claims c WHERE c.attempt_token IN
+      (SELECT token FROM progressive_cfd_attempts WHERE sim_job_id=${id}::uuid)),
+    'runtime',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.attempt_token) FROM progressive_cfd_runtime_progress r WHERE r.attempt_token IN
+      (SELECT token FROM progressive_cfd_attempts WHERE sim_job_id=${id}::uuid)),
+    'reports',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_remote_reports r WHERE r.sim_job_id=${id}::uuid),
+    'applied',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_remote_progress_receipts r WHERE r.sim_job_id=${id}::uuid),
+    'stops',(SELECT to_jsonb(s) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id=${id}::uuid),
+    'job',(SELECT to_jsonb(j) FROM sim_jobs j WHERE j.id=${id}::uuid),
+    'dispatch',(SELECT to_jsonb(d) FROM progressive_remote_dispatches d WHERE d.sim_job_id=${id}::uuid),
+    'promise',(SELECT to_jsonb(p) FROM sync_sweep_promises p WHERE p.id=(SELECT promise_id FROM progressive_remote_dispatches WHERE sim_job_id=${id}::uuid)),
+    'raw',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM result_attempts r WHERE r.sim_job_id=${id}::uuid),
+    'results',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id=${id}::uuid),
+    'classifications',(SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c WHERE c.result_attempt_id IN
+      (SELECT id FROM result_attempts WHERE sim_job_id=${id}::uuid)),
+    'forces',(SELECT jsonb_agg(to_jsonb(f) ORDER BY f.id) FROM force_history f WHERE f.result_id IN
+      (SELECT id FROM results WHERE sim_job_id=${id}::uuid)),
+    'evidence',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.attempt_token) FROM progressive_cfd_evidence e WHERE e.attempt_token IN
+      (SELECT token FROM progressive_cfd_attempts WHERE sim_job_id=${id}::uuid)),
+    'artifacts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE a.sim_job_id=${id}::uuid)
+  ) AS value`);
+  return row.value as Record<string, any>;
+}
+
+/** Same supported compaction as the archive service. Substitute only the
+ * registered object reader; its exact member-byte/signature checks remain real. */
+async function archiveCancelledReport(db: DB, report: ProgressiveRemoteReport) {
+  const [row] = await db.execute(sql`SELECT resolve_progressive_report(to_jsonb(r))::text AS text
+    FROM progressive_remote_reports r WHERE r.sim_job_id=${report.executionId}::uuid AND r.sequence=${report.sequence}`);
+  const text = String(row.text),bundleId = randomUUID();
+  const sha = createHash("sha256").update(text).digest("hex");
+  await db.execute(sql`INSERT INTO progressive_report_archive_bundles
+    (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,
+      member_count,first_sequence,last_sequence,verified_at)
+    VALUES(${bundleId}::uuid,'remote',${report.executionId}::uuid,'cancel-charge-test',${`reports/${bundleId}.gz`},
+      '7',${"b".repeat(64)},23,'AAAAAA==',1,${report.sequence},${report.sequence},clock_timestamp())`);
+  await db.execute(sql`INSERT INTO progressive_report_archive_members
+    (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
+    VALUES(${bundleId}::uuid,'remote',${report.executionId}::uuid,${report.sequence},'report',${analysisContentHash(report)},${sha},${Buffer.byteLength(text)})`);
+  await db.execute(sql`UPDATE progressive_remote_reports SET report=progressive_report_compact_header(report),
+    archive_bundle_id=${bundleId}::uuid,archived_at=clock_timestamp(),result_payload_hash=NULL
+    WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+  return { text,bundleId,sha };
+}
+
+async function retainCancellationEvidence(db: DB,envelope: ProgressiveRemoteExecutionEnvelope,alpha: number) {
+  const resultId = randomUUID(),attemptId = randomUUID();
+  const payload = { solver_active_seconds:900,force_history:{ t:[0,1,2],cl:[0.2,0.3,0.4],cd:[0.02,0.03,0.04] },
+    solver_budget:{ version:1,scope:"physical_case_v1",limit_seconds:900,exhausted:true } };
+  await db.execute(sql`INSERT INTO results(id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source,sim_job_id,engine_job_id)
+    SELECT ${resultId}::uuid,airfoil_id,bc_ids[1],simulation_preset_revision_id,${alpha},'done','solved',id,id::text
+    FROM sim_jobs WHERE id=${envelope.scope.executionId}::uuid`);
+  await db.execute(sql`INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
+      sim_job_id,engine_job_id,engine_case_slug,status,source,regime,valid_for_polar,converged,cl,cd,evidence_payload)
+    SELECT ${attemptId}::uuid,id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,sim_job_id,engine_job_id,'retained-case',
+      'done','solved','rans',false,false,0.4,0.04,${JSON.stringify(payload)}::jsonb FROM results WHERE id=${resultId}::uuid`);
+  await db.execute(sql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,budget_guard_exhausted)
+    VALUES(${envelope.scope.units.find(u => u.alpha === alpha)!.token}::uuid,${attemptId}::uuid,${analysisContentHash(payload)},900,true)`);
+  await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
+    SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,'cancel-charge-fixture','rejected',ARRAY['budget guard exhausted']
+    FROM result_attempts WHERE id=${attemptId}::uuid`);
+  await db.execute(sql`INSERT INTO force_history(result_id,t,cl,cd) VALUES(${resultId}::uuid,'[0,1,2]','[0.2,0.3,0.4]','[0.02,0.03,0.04]')`);
+  const blob = Buffer.from('retained raw solver fixture bytes');
+  await db.execute(sql`INSERT INTO solver_evidence_artifacts(result_id,result_attempt_id,airfoil_id,sim_job_id,engine_job_id,
+      aoa_deg,kind,storage_key,mime_type,sha256,byte_size)
+    SELECT result_id,id,airfoil_id,sim_job_id,engine_job_id,aoa_deg,'openfoam_bundle',${`fixture/${attemptId}.tar.gz`},'application/gzip',
+      ${createHash("sha256").update(blob).digest("hex")},${blob.length} FROM result_attempts WHERE id=${attemptId}::uuid`);
+  return { resultId,attemptId };
+}
+
+/** Use committed copies of only this fixture's rows for actual independent
+ * transactions. The ordinary cases above retain all migrated public guards;
+ * this schema carries the real charge constraints, indexes and trigger too. */
+async function raceCancelledCharge(fixture: CancellationFixture & { chosen: CancelledRuntimeChargeSelection },admission = false) {
+  const { db,chosen,envelope } = fixture;
+  const schema = `cancel_charge_${randomUUID().replaceAll("-","")}`;
+  const racing = createClient({ max:3,connection:{ search_path:`${schema},pg_catalog,public` } });
+  const table = (name: string) => sql`${sql.identifier(schema)}.${sql.identifier(name)}`;
+  const jobId = envelope.scope.executionId;
+  const tables: [string,SQL | null][] = [
+    ["calculation_epochs",sql`id=${envelope.scope.epochId}::uuid`],
+    ["sim_campaigns",sql`id=${chosen.campaignId}::uuid`],
+    ["progressive_generations",sql`id=${envelope.scope.generationId}::uuid`],
+    ["polar_analysis_targets",sql`id=${envelope.scope.targetId}`],
+    ["progressive_generation_targets",sql`generation_id=${envelope.scope.generationId}::uuid`],
+    ["progressive_work",sql`generation_id=${envelope.scope.generationId}::uuid`],
+    ["progressive_cfd_units",sql`id IN (${sql.join(envelope.scope.units.map(u => sql`${u.unitId}::uuid`),sql`,`)})`],
+    ["progressive_cfd_attempts",sql`sim_job_id=${jobId}::uuid`],
+    ["sim_jobs",sql`id=${jobId}::uuid`],
+    ["progressive_cfd_execution_stops",sql`sim_job_id=${jobId}::uuid`],
+    ["progressive_remote_dispatches",sql`sim_job_id=${jobId}::uuid`],
+    ["sync_sweep_promises",sql`id=${envelope.promiseId}::uuid`],
+    ["registered_remote_solvers",sql`id=${envelope.solverId}::uuid`],
+    ["progressive_cfd_execution_recipes",sql`id=${envelope.scope.recipeId}`],
+    ["progressive_remote_reports",sql`sim_job_id=${jobId}::uuid`],
+    ["progressive_remote_progress_receipts",sql`sim_job_id=${jobId}::uuid`],
+    ["progressive_cfd_runtime_progress",sql`attempt_token IN (${sql.join(envelope.scope.tokens.map(t => sql`${t}::uuid`),sql`,`)})`],
+    ...["progressive_cfd_budget_extensions","progressive_cfd_recovery_plans","progressive_cfd_recovery_claims",
+      "progressive_cancelled_runtime_charges","progressive_unused_material_claims","progressive_cfd_evidence","result_attempts",
+      "results","solver_evidence_artifacts","sync_sweep_promise_points","sync_remote_promise_cancellations",
+      "progressive_report_archive_bundles","progressive_report_archive_members"].map(name => [name,null] as [string,null]),
+  ];
+  try {
+    await racing.db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
+    for (const [name,where] of tables) {
+      await racing.db.execute(sql`CREATE TABLE ${table(name)} (LIKE public.${sql.identifier(name)} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES)`);
+      if (where) {
+        const rows = await db.execute(sql`SELECT to_jsonb(f) AS value FROM ${sql.identifier(name)} f WHERE ${where}`);
+        await racing.db.execute(sql`INSERT INTO ${table(name)} SELECT * FROM jsonb_populate_recordset(NULL::${table(name)},${JSON.stringify(rows.map(r => r.value))}::jsonb)`);
+      }
+    }
+    const [guard] = await db.execute(sql`SELECT pg_get_functiondef('public.guard_progressive_cancelled_runtime_charge()'::regprocedure) AS definition`);
+    const definition = String(guard.definition).replaceAll("public.guard_progressive_cancelled_runtime_charge",`${schema}.guard_progressive_cancelled_runtime_charge`)
+      .replace(/SET search_path TO [^\n]*/,`SET search_path TO 'pg_catalog', '${schema}'`);
+    await racing.db.execute(sql.raw(definition));
+    await racing.db.execute(sql`CREATE TRIGGER progressive_cancelled_runtime_charge_guard BEFORE INSERT OR UPDATE OR DELETE
+      ON ${table("progressive_cancelled_runtime_charges")} FOR EACH ROW EXECUTE FUNCTION ${sql.identifier(schema)}.guard_progressive_cancelled_runtime_charge()`);
+    const { manifest } = await recoverProgressiveCancelledRuntimeCharge(racing.db,chosen);
+    if (admission) {
+      let held!: () => void,release!: () => void;
+      const acquired = new Promise<void>(resolve => { held = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      const token = randomUUID();
+      // These are the same admission and unit locks taken by claimProgressiveCfdUnit.
+      const writer = racing.db.transaction(async raw => {
+        const tx = raw as unknown as DB;
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('progressive-cfd-admission',0))`);
+        await tx.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${chosen.unitId}::uuid FOR UPDATE`);
+        held();
+        await resume;
+        await tx.execute(sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${token}::uuid,
+          lease_owner='racing-admission',lease_until=clock_timestamp()+interval '120 seconds',attempts=attempts+1
+          WHERE id=${chosen.unitId}::uuid AND state='pending' AND lease_token IS NULL`);
+        await tx.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,execution_recipe_id)
+          SELECT ${token}::uuid,id,'racing-admission',lease_until,${envelope.scope.recipeId}
+          FROM progressive_cfd_units WHERE id=${chosen.unitId}::uuid AND lease_token=${token}::uuid`);
+      });
+      try {
+        await Promise.race([acquired,writer.then(() => { throw new Error("admission ended before its lock was observed"); })]);
+        await expect(recoverProgressiveCancelledRuntimeCharge(racing.db,chosen,{ apply:true,manifest })).rejects.toThrow("admission is busy");
+        expect(await racing.db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges`)).toHaveLength(0);
+      } finally { release();await writer; }
+      await expect(recoverProgressiveCancelledRuntimeCharge(racing.db,chosen,{ apply:true,manifest })).rejects.toThrow();
+      expect(await racing.db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts WHERE token=${chosen.attemptToken}::uuid`))
+        .toEqual([{ active_seconds:12.15 }]);
+      expect(await racing.db.execute(sql`SELECT state,active_seconds,lease_token FROM progressive_cfd_units WHERE id=${chosen.unitId}::uuid`))
+        .toEqual([{ state:"leased",active_seconds:12.15,lease_token:token }]);
+      return;
+    }
+    const outcomes = await Promise.allSettled([1,2].map(() => recoverProgressiveCancelledRuntimeCharge(racing.db,chosen,{ apply:true,manifest })));
+    expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.filter(o => o.status === "rejected")).toHaveLength(1);
+    expect(await racing.db.execute(sql`SELECT attempt_seconds_before,target_seconds,unit_seconds_after FROM progressive_cancelled_runtime_charges`))
+      .toEqual([{ attempt_seconds_before:12.15,target_seconds:107.31075044162571,unit_seconds_after:12.15+(107.31075044162571-12.15) }]);
+    expect(await racing.db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts WHERE token=${chosen.attemptToken}::uuid`))
+      .toEqual([{ active_seconds:107.31075044162571 }]);
+  } finally {
+    await racing.db.execute(sql`DROP SCHEMA IF EXISTS ${sql.identifier(schema)} CASCADE`);
+    await racing.sql.end();
+  }
+}
+
+describe("historical receipted cancellation accounting correction",() => {
+  it.each([false,true])("serializes concurrent historical charges into one original-attempt receipt without double billing (pending=%s)",async pending => {
+    await withHistoricalCancelledRuntime(raceCancelledCharge,{ billed:12.15,measured:107.31075044162571,pending });
+  });
+
+  it("refuses a pending correction while admission consumes its exact latest claim",async () => {
+    await withHistoricalCancelledRuntime(fixture => raceCancelledCharge(fixture,true),
+      { billed:12.15,measured:107.31075044162571,pending:true });
+  });
+
+  it.each([0,12.15])("corrects an unclaimed pending attempt with %s prior seconds and preserves every retry field",async billed => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+      const before = await cancelledHistory(db,report.executionId);
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      await recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest });
+      const expected = structuredClone(before);
+      expected.attempts.find((a: any) => a.token === chosen.attemptToken).active_seconds = manifest.counters.attemptAfter;
+      expected.units.find((u: any) => u.id === chosen.unitId).active_seconds = manifest.counters.unitAfter;
+      expect(await cancelledHistory(db,report.executionId)).toEqual(expected);
+      expect(expected.units.find((u: any) => u.id === chosen.unitId)).toMatchObject({ state:"pending",attempts:1,
+        lease_token:null,lease_owner:null,lease_until:null,error:"diagnosed infrastructure failure; bounded retry admitted" });
+    },{ billed,pending:true });
+  });
+
+  it.each(["completed unit","completed attempt","leased unit","running attempt","running job"])(
+    "excludes a %s from pending correction",async kind => {
+      await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+        if (kind === "completed unit") await db.execute(sql`UPDATE progressive_cfd_units SET state='complete' WHERE id=${chosen.unitId}::uuid`);
+        if (kind === "completed attempt") await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='complete' WHERE token=${chosen.attemptToken}::uuid`);
+        if (kind === "leased unit") await db.execute(sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${chosen.attemptToken}::uuid,
+          lease_owner='racing-owner',lease_until=clock_timestamp()+interval '1 hour' WHERE id=${chosen.unitId}::uuid`);
+        if (kind === "running attempt") await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL WHERE token=${chosen.attemptToken}::uuid`);
+        if (kind === "running job") await db.execute(sql`UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${report.executionId}::uuid`);
+        const before = await cancelledHistory(db,report.executionId);
+        await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen)).rejects.toThrow();
+        expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+        expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(0);
+      },{ pending:true });
+    },
+  );
+
+  it("retains rejected guard evidence, complete result bytes and raw histories while charging its omitted sibling",async () => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,envelope,report }) => {
+      const { attemptId } = await retainCancellationEvidence(db,envelope,0);
+      const before = await cancelledHistory(db,report.executionId);
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      await recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest });
+      const after = await cancelledHistory(db,report.executionId);
+      for (const key of ["raw","results","evidence","classifications","forces","artifacts","reports","runtime","stops"])
+        expect(after[key],key).toEqual(before[key]);
+      expect(await db.execute(sql`SELECT raw.valid_for_polar,classification.state FROM result_attempts raw
+        JOIN result_classifications classification ON classification.result_attempt_id=raw.id WHERE raw.id=${attemptId}::uuid`))
+        .toEqual([{ valid_for_polar:false,state:"rejected" }]);
+      expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${report.executionId}::uuid AND valid_for_polar`)).toHaveLength(0);
+    });
+  });
+
+  it("refuses an already evidenced case and preserves its rejected classification and full history",async () => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,envelope,report }) => {
+      await retainCancellationEvidence(db,envelope,-4);
+      const before = await cancelledHistory(db,report.executionId);
+      await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen)).rejects.toThrow(/evidence/);
+      expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+      expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${report.executionId}::uuid AND valid_for_polar`)).toHaveLength(0);
+    });
+  });
+
+  it("refuses a retained unused-material permit without invalidating or consuming it",async () => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+      // Isolate this mutually exclusive recovery receipt. Its unrelated
+      // material-recovery FK graph belongs to the existing material suite.
+      await db.execute(sql`CREATE TEMP TABLE progressive_unused_material_claims
+        (LIKE public.progressive_unused_material_claims INCLUDING ALL) ON COMMIT DROP`);
+      await db.execute(sql`INSERT INTO progressive_unused_material_claims(unit_id,attempt_token,recovery_plan_id,
+          source_execution_id,source_sequence,source_signature,source_runtime_sha256,source_identity,source_identity_sha256,
+          preview_signature,proof,operator,reason)
+        VALUES(${chosen.unitId}::uuid,${chosen.attemptToken}::uuid,gen_random_uuid(),${chosen.executionId}::uuid,2,
+          ${analysisContentHash(report)},${"a".repeat(64)},'{}',${analysisContentHash({})},${"b".repeat(64)},'{}','fixture','retained permit')`);
+      const before = await db.execute(sql`SELECT to_jsonb(p) AS value FROM progressive_unused_material_claims p`);
+      const history = await cancelledHistory(db,report.executionId);
+      await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen)).rejects.toThrow("unused-material");
+      expect(await db.execute(sql`SELECT to_jsonb(p) AS value FROM progressive_unused_material_claims p`)).toEqual(before);
+      expect(await cancelledHistory(db,report.executionId)).toEqual(history);
+    });
+  });
+
+  it("rolls back both derived counters and the receipt when the apply transaction fails after its insert",async () => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      const before = await cancelledHistory(db,report.executionId);
+      const failure = new Error("post-insert transaction failure");
+      const dialect = new PgDialect();
+      const connection = { execute:db.execute.bind(db),transaction:(run: (tx: DB) => Promise<unknown>) => db.transaction(tx => run({
+        execute:async (statement: SQL) => {
+          const value = await tx.execute(statement);
+          if (dialect.sqlToQuery(statement).sql.trim().startsWith("INSERT INTO progressive_cancelled_runtime_charges")) throw failure;
+          return value;
+        },transaction:tx.transaction.bind(tx),
+      } as unknown as DB)) } as unknown as DB;
+      await expect(recoverProgressiveCancelledRuntimeCharge(connection,chosen,{ apply:true,manifest })).rejects.toBe(failure);
+      expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+      expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(0);
+    });
+  });
+
+  it.each([
+    ["report 607",0,62.106587735936046,false],
+    ["M10 report 621",12.15,107.31075044162571,false],
+    ["Falcon report 16 pending retry",3.36,62.838405886665,true],
+  ] as const)("previews and charges only the original missing seconds for %s",async (_name,billed,measured,pending) => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,read,report }) => {
+      const unitAfter = billed+(measured-billed);
+      const before = await cancelledHistory(db,report.executionId);
+      const preview = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      expect(preview).toMatchObject({ outcome:"eligible",manifest:{ counters:{ attemptBefore:billed,unitBefore:billed,
+        attemptAfter:measured,unitAfter,addedSeconds:measured-billed } } });
+      expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+      const result = await recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest:preview.manifest });
+      expect(result.outcome).toBe("recorded");
+      const after = await cancelledHistory(db,report.executionId);
+      const expected = structuredClone(before);
+      expected.attempts.find((a: any) => a.token === chosen.attemptToken).active_seconds = measured;
+      expected.units.find((u: any) => u.id === chosen.unitId).active_seconds = unitAfter;
+      expect(after).toEqual(expected);
+      expect(await read()).toMatchObject([
+        { active_seconds:900,unit_seconds:900,outcome:"failed" },
+        { active_seconds:measured,unit_seconds:unitAfter,outcome:"failed",state:pending ? "pending" : "gap" },
+        { active_seconds:0,unit_seconds:0,outcome:"failed",state:"gap" },
+      ]);
+      const [receipt] = await db.execute(sql`SELECT * FROM progressive_cancelled_runtime_charges WHERE attempt_token=${chosen.attemptToken}::uuid`);
+      expect(Number(receipt.source_sequence)).toBe(report.sequence);
+      expect(receipt).toMatchObject({ source_execution_id:report.executionId,
+        source_signature:analysisContentHash(report),report_stop_signature:analysisContentHash(report.stopProof),
+        attempt_seconds_before:billed,unit_seconds_before:billed,target_seconds:measured,attempt_seconds_after:measured,
+        unit_seconds_after:unitAfter,preview_signature:preview.manifest.signature,proof:preview.manifest });
+      // Consumers checking the original counter cannot mistake this for an
+      // unstarted attempt, even when its old charge was exactly zero.
+      expect(await db.execute(sql`SELECT token FROM progressive_cfd_attempts WHERE token=${chosen.attemptToken}::uuid AND active_seconds=0`)).toHaveLength(0);
+      await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest:preview.manifest }))
+        .rejects.toThrow("already has a charge receipt");
+      expect(await cancelledHistory(db,report.executionId)).toEqual(after);
+      expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(1);
+      for (const statement of [sql`UPDATE progressive_cancelled_runtime_charges SET reason='edited' WHERE id=${receipt.id}::uuid`,
+        sql`DELETE FROM progressive_cancelled_runtime_charges WHERE id=${receipt.id}::uuid`])
+        await expect(db.transaction(tx => tx.execute(statement))).rejects.toThrow(/immutable/);
+    },{ billed,measured,pending });
+  });
+
+  it("conserves a prior attempt's cumulative charge while correcting the original cancellation",async () => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,envelope }) => {
+      const older = randomUUID(),olderJob = randomUUID();
+      const scope = { ...envelope.scope,executionId:olderJob,tokens:[older],units:[{ ...envelope.scope.units[1],token:older,activeBudgetSeconds:100 }] };
+      const request = { ...envelope.request,execution_id:olderJob,aoa:{ angles:[-4] },resources:{ case_concurrency:1,case_solver_budget_seconds:100 } };
+      await db.execute(sql`INSERT INTO sim_jobs SELECT (jsonb_populate_record(NULL::sim_jobs,to_jsonb(j)||
+        jsonb_build_object('id',${olderJob}::text,'engine_job_id',${olderJob}::text,'status','failed','engine_state','failed',
+          'request_payload',${JSON.stringify({ progressive:scope,engineRequest:request })}::jsonb))).*
+        FROM sim_jobs j WHERE j.id=${chosen.executionId}::uuid`);
+      await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,active_seconds,finished_at,
+        execution_recipe_id,sim_job_id,started_at) VALUES(${older}::uuid,${chosen.unitId}::uuid,'old-owner',clock_timestamp()-interval '1 day',
+        'failed',100,clock_timestamp()-interval '1 day',${envelope.scope.recipeId},${olderJob}::uuid,clock_timestamp()-interval '2 days')`);
+      const proof = { ...structuredClone((await db.execute(sql`SELECT proof FROM progressive_cfd_execution_stops WHERE sim_job_id=${chosen.executionId}::uuid`))[0].proof as object),job_id:olderJob };
+      await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+        VALUES(${olderJob}::uuid,${olderJob},${envelope.scope.epochId}::uuid,${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},'2026-09-07T07:00:03Z')`);
+      await db.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_seconds+100,attempts=2 WHERE id=${chosen.unitId}::uuid`);
+      const [before] = await db.execute(sql`SELECT to_jsonb(a) AS row FROM progressive_cfd_attempts a WHERE token=${older}::uuid`);
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      expect(manifest.counters).toEqual({ attemptBefore:12.15,unitBefore:112.15,attemptAfter:107.31075044162571,
+        addedSeconds:107.31075044162571-12.15,unitAfter:112.15+(107.31075044162571-12.15) });
+      await recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest });
+      expect((await db.execute(sql`SELECT to_jsonb(a) AS row FROM progressive_cfd_attempts a WHERE token=${older}::uuid`))[0]).toEqual(before);
+    },{ billed:12.15,measured:107.31075044162571,unitBudgetSeconds:1000 });
+  });
+
+  it.each(["unit","attempt","plan","ownership","report","applied","runtime","newer","signed case"])(
+    "refuses %s drift after preview without altering historical accounting",async kind => {
+      await withHistoricalCancelledRuntime(async ({ db,chosen,report,envelope }) => {
+        const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+        if (kind === "unit") await db.execute(sql`UPDATE progressive_cfd_units SET active_seconds=1 WHERE id=${chosen.unitId}::uuid`);
+        if (kind === "attempt") await db.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=1 WHERE token=${chosen.attemptToken}::uuid`);
+        if (kind === "plan") await db.execute(sql`UPDATE sim_campaigns SET status='paused' WHERE id=${chosen.campaignId}::uuid`);
+        if (kind === "ownership") await db.execute(sql`UPDATE sim_jobs SET ingest_lease_token=gen_random_uuid(),ingest_lease_claimed_at=clock_timestamp(),
+          ingest_lease_expires_at=clock_timestamp()+interval '1 hour',ingest_lease_previous_status='cancelled' WHERE id=${report.executionId}::uuid`);
+        if (kind === "report") {
+          const later = structuredClone(report);
+          later.sequence = 3;
+          for (const item of later.status.solver_budget_progress!.cases) item.solver_running = false;
+          await storeProgressiveRemoteReport(db,{ executionId:report.executionId,solverId:report.solverId,
+            promiseId:report.promiseId,report:later });
+        }
+        if (kind === "applied") await db.execute(sql`DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id=${report.executionId}::uuid AND sequence=2`);
+        if (kind === "runtime") await db.execute(sql`UPDATE progressive_cfd_runtime_progress SET observation=observation||'{"edited":true}'::jsonb WHERE attempt_token=${chosen.attemptToken}::uuid`);
+        if (kind === "newer") await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,execution_recipe_id)
+          VALUES(gen_random_uuid(),${chosen.unitId}::uuid,'successor',clock_timestamp()+interval '1 hour',${envelope.scope.recipeId})`);
+        if (kind === "signed case") {
+          const altered = structuredClone(manifest);
+          (altered.source.case as Record<string,unknown>).aoa_deg = 8;
+          const { signature:_signature,...unsigned } = altered;
+          altered.signature = analysisContentHash(unsigned);
+          const before = await cancelledHistory(db,report.executionId);
+          await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest:altered })).rejects.toThrow("pins changed");
+          expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+          return;
+        }
+        const before = await cancelledHistory(db,report.executionId);
+        await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest })).rejects.toThrow();
+        expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+        expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(0);
+      });
+    },
+  );
+
+  it.each(["campaignId","unitId","attemptToken","executionId"] as const)("refuses a cross-identity %s selector",async key => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+      const before = await cancelledHistory(db,report.executionId);
+      await expect(recoverProgressiveCancelledRuntimeCharge(db,{ ...chosen,[key]:randomUUID() })).rejects.toThrow();
+      expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+    });
+  });
+
+  it.each(["stale","same-time edited","at stop","after stop","not stopped","never started fence","wrong grant","duplicate case","zero shortfall"])(
+    "refuses an authenticated but %s cancellation",async kind => {
+      await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+        const before = await cancelledHistory(db,report.executionId);
+        await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen)).rejects.toThrow();
+        expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+      },{ billed:12.15,corrupt:true,change:report => {
+        const progress = report.status.solver_budget_progress!;
+        if (kind === "stale") progress.observed_at = "2026-09-07T07:00:01Z";
+        if (kind === "same-time edited") progress.observed_at = "2026-09-07T07:00:01.000001Z";
+        if (kind === "at stop") progress.observed_at = report.stopProof!.observed_at;
+        if (kind === "after stop") progress.observed_at = "2026-09-07T07:00:03.000001Z";
+        if (kind === "not stopped") report.stopProof = null;
+        if (kind === "never started fence") report.stopProof!.ownership_basis = "never_started_cancellation_fence";
+        if (kind === "wrong grant") progress.cases[1].limit_seconds = 899;
+        if (kind === "duplicate case") progress.cases[2] = structuredClone(progress.cases[1]);
+        if (kind === "zero shortfall") progress.cases[1].solver_active_seconds = 12.15;
+      } });
+    },
+  );
+
+  it("authenticates a current archived original outside the compare-and-swap and retains its exact proof",async () => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+      const archived = await archiveCancelledReport(db,report);
+      let transactions = 0;
+      const connection = { execute:db.execute.bind(db),transaction:async (run: (tx: DB) => Promise<unknown>) => {
+        transactions++;
+        try { return await db.transaction(tx => run(tx as unknown as DB)); } finally { transactions--; }
+      } } as unknown as DB;
+      const read = vi.fn(async () => { expect(transactions).toBe(0); return archived.text; });
+      installProgressiveReportArchiveReader({ read });
+      try {
+        const { manifest } = await recoverProgressiveCancelledRuntimeCharge(connection,chosen);
+        expect(manifest.source.archive).toMatchObject({ bundleId:archived.bundleId,
+          identity:{ generation:"7",reportSha256:archived.sha,signature:analysisContentHash(report) } });
+        await recoverProgressiveCancelledRuntimeCharge(connection,chosen,{ apply:true,manifest });
+        expect(read).toHaveBeenCalledTimes(2);
+      } finally { installProgressiveReportArchiveReader(null); }
+    });
+  });
+
+  it.each(["unavailable","edited bytes","replayed other case","stale inline preview"])("refuses %s archive data",async kind => {
+    await withHistoricalCancelledRuntime(async ({ db,chosen,report }) => {
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      const archived = await archiveCancelledReport(db,report);
+      if (kind !== "unavailable") installProgressiveReportArchiveReader({ read:async () => kind === "edited bytes"
+        ? archived.text+" " : kind === "replayed other case" ? JSON.stringify({ ...report,executionId:randomUUID() }) : archived.text });
+      try {
+        const before = await cancelledHistory(db,report.executionId);
+        await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest })).rejects.toThrow();
+        expect(await cancelledHistory(db,report.executionId)).toEqual(before);
+        expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(0);
+      } finally { installProgressiveReportArchiveReader(null); }
     });
   });
 });

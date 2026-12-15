@@ -1723,6 +1723,13 @@
       "when": 1797298080000,
       "tag": "0245_progressive_unused_material_claim",
       "breakpoints": true
+    },
+    {
+      "idx": 246,
+      "version": "7",
+      "when": 1797386400000,
+      "tag": "0246_progressive_cancelled_runtime_charge",
+      "breakpoints": true
     }
   ]
 }
