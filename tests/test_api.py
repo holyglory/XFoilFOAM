@@ -840,7 +840,16 @@ def test_completed_worker_keeps_budget_observation_without_inventing_unexecuted_
     assert status["state"] == "completed"
     assert status["solver_budget_progress"]["job_id"] == response.json()["job_id"]
     assert status["requested_engine"] == OPENCFD_2606_IDENTITY.model_dump(mode="json")
-    assert status["solver_budget_progress"]["cases"] == []
+    # All requested angles are registered before meshing. The stand-in
+    # completes the case without ever starting an OpenFOAM process.
+    assert status["solver_budget_progress"]["cases"] == [{
+        "chord": 1.0,
+        "speed": 30.0,
+        "aoa_deg": 0.0,
+        "solver_active_seconds": 0.0,
+        "limit_seconds": 900.0,
+        "solver_running": False,
+    }]
     assert status["solver_budget_progress"]["observed_at"]
     assert status["solver_budget_error"] is None
 
