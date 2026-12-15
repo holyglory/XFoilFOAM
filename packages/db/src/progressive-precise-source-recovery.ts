@@ -104,7 +104,7 @@ async function archiveBindings(db: DB, ids: string[], lock: boolean) {
       AND event.result_attempt_id=raw.id AND event.archive_id=archive.id AND event.completed AND event.action='shorten'
     JOIN attempt_evidence_history_projections projection ON projection.result_attempt_id=raw.id AND projection.archive_id=archive.id
     WHERE raw.id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`,`)})
-      AND octet_length(raw.evidence_payload::text) BETWEEN 1 AND ${MAX_ATTEMPT_EVIDENCE_BYTES}
+      AND octet_length(raw.evidence_payload::text) BETWEEN 1 AND ${MAX_ATTEMPT_EVIDENCE_BYTES}::integer
     ORDER BY raw.id ${lock ? sql`FOR SHARE OF raw,archive,event,projection` : sql``}`);
 }
 
@@ -319,7 +319,7 @@ export async function recoverProgressivePreciseSource(
         receipt.solver_active_seconds FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
         WHERE raw.id=${expected.sourceResultAttemptId}::uuid AND receipt.attempt_token=${source.token}::uuid
           AND octet_length(raw.evidence_payload::text) BETWEEN 1 AND
-            CASE WHEN raw.evidence_archive_id IS NULL THEN ${MAX_INLINE_BYTES} ELSE ${MAX_ATTEMPT_EVIDENCE_BYTES} END
+            CASE WHEN raw.evidence_archive_id IS NULL THEN ${MAX_INLINE_BYTES}::integer ELSE ${MAX_ATTEMPT_EVIDENCE_BYTES}::integer END
           ${options.apply ? sql`FOR UPDATE OF raw,receipt` : sql``}`);
       const payload = (raw?.evidence_archive_id === null ? raw.evidence_payload : archives.originals.get(raw?.id)) as Row | undefined;
       requireSource(raw && matchesOriginalAttemptDigest(raw, expected.sourceEvidenceSignature) && raw.evidence_signature === expected.sourceEvidenceSignature &&
