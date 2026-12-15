@@ -8494,8 +8494,12 @@ describe("progressive execution stop and settlement", () => {
           // Count calls without retaining visitors, abort signals or connections
           // that can make a failed spy assertion serialize the entire fixture.
           let readCount = 0, visitCount = 0;
+          const readSources: { sourceKind: string; memberKind: string; executionId: string; sequence: number; signature: string }[] = [];
+          const expectedSiblingReads: typeof readSources = [];
           const read = async (identity: Parameters<typeof readProgressiveReportArchiveText>[1]) => {
             readCount++;
+            const { sourceKind, memberKind, executionId, sequence, signature } = identity;
+            readSources.push({ sourceKind, memberKind, executionId, sequence, signature });
             return readProgressiveReportArchiveText(Readable.from([objects.get(identity.objectKey)!]), identity);
           };
           const visit = async (...[root, owner, visitor, signal]: Parameters<NonNullable<import("../src/progressive-report-reader").ProgressiveReportArchiveReader["visitRemoteJsonl"]>>) => {
@@ -8815,8 +8819,16 @@ describe("progressive execution stop and settlement", () => {
                 ${sibling.assigned.scope.recipeId},${sibling.id}::uuid,clock_timestamp(),'cancelled',0,clock_timestamp())`);
             });
             await refuseSibling('a second archived cancellation report', async bad => {
+              // Publishing a successor to a terminal report authenticates its
+              // archived predecessor. Recovery itself must never fetch members.
+              expect(readSources, 'no individual reads before sibling successor publication').toEqual([]);
+              const readsBeforePublication = readCount;
               await storeProgressiveRemoteReport(bad, { solverId, promiseId: sibling.promiseId, executionId: sibling.id,
                 report: { ...sibling.report, sequence: 2 } });
+              expectedSiblingReads.push({ sourceKind: 'remote', memberKind: 'report', executionId: sibling.id,
+                sequence: 1, signature: analysisContentHash(sibling.report) });
+              expect(readCount - readsBeforePublication, 'sibling publication reads its predecessor exactly once').toBe(1);
+              expect(readSources, 'only publication fetched the exact archived sibling predecessor').toEqual(expectedSiblingReads);
               await archiveRows(bad, 'jsonl', sibling.id);
             });
             installProgressiveReportArchiveReader({ read, visitRemoteJsonl: async (...args) =>
@@ -8891,6 +8903,7 @@ describe("progressive execution stop and settlement", () => {
               ['signed child has a result', (r: ProgressiveRemoteReport) => { r.result = { job_id: r.executionId, state: 'cancelled', polars: [] }; }],
             ] as const) await refuseSiblingFixture(name, { changeReport }, 'independently prove');
           });
+          expect(readSources, 'sibling recovery variants add no individual reads').toEqual(expectedSiblingReads);
           // Reproduce the measured largest history: 4345 reports across 34
           // roots, with a member near 6,462,700 bytes and about 53 MiB in all.
           // Report variants and immutable catalog rows roll back together.
@@ -8911,10 +8924,10 @@ describe("progressive execution stop and settlement", () => {
             }
             const roots = await phase("production history: archive 4345 reports", () => archiveRows(tx));
             expect(roots.length, "production history archive root count").toBe(34);
-            const count = visitCount;
+            const previewVisits = visitCount, previewReads = readCount;
             const maximum = await phase("production history: preview all 34 roots", () => recover(tx, chosen));
-            expect(visitCount - count, "production history preview streams each root once").toBe(34);
-            expect(readCount, "production history must not read individual reports").toBe(0);
+            expect(visitCount - previewVisits, "production history preview streams each root once").toBe(34);
+            expect(readCount - previewReads, "production history preview must not read individual reports").toBe(0);
             const history = maximum.manifest.source.history as { reportCount: number; bundleCount: number };
             expect(history.reportCount, "production history report count").toBe(4345);
             expect(history.bundleCount, "production history bundle count").toBe(34);
@@ -8942,11 +8955,15 @@ describe("progressive execution stop and settlement", () => {
                 throw missing;
               }), missing);
             }
-            expect(visitCount - count, "incomplete histories must fail before streaming").toBe(34);
+            expect(visitCount - previewVisits, "incomplete histories must fail before streaming").toBe(34);
+            expect(readCount - previewReads, "incomplete histories must not read individual reports").toBe(0);
+            const applyVisits = visitCount, applyReads = readCount;
             const recorded = await phase("production history: apply all 34 roots", () =>
               recover(tx, chosen, { apply: true, manifest: maximum.manifest }));
             expect(recorded.outcome, "production history receipt is recorded").toBe("recorded");
-            expect(visitCount - count, "production history apply streams each root once again").toBe(68);
+            expect(visitCount - applyVisits, "production history apply streams each root once again").toBe(34);
+            expect(readCount - applyReads, "production history apply must not read individual reports").toBe(0);
+            expect(readSources, "production history adds no individual reads").toEqual(expectedSiblingReads);
             expect(await tx.execute(sql`SELECT octet_length(proof::text)<16000 AS compact FROM progressive_unused_material_claims
               WHERE unit_id=${target.id}::uuid`)).toEqual([{ compact: true }]);
             throw large;
