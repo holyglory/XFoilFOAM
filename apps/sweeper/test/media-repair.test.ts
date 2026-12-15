@@ -114,7 +114,7 @@ import { verifyProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-
 import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 import { readProgressiveReportArchiveText, verifyProgressiveReportArchive } from "@aerodb/db/progressive-report-archive";
 import { archiveProgressiveReportBatch } from "../src/progressive-report-archive-service";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { classifyRetainedProgressiveEvidence, type RetainedProgressiveClassificationCursor } from "../src/progressive-service";
 
 import {
@@ -136,6 +136,12 @@ vi.mock("../../api/src/db", async original => ({
   ...await original<typeof import("../../api/src/db")>(),
   get db() { return publicConnection.db; }, get syncDb() { return publicConnection.db; },
 }));
+
+// These journeys perform real archive, classification and publication queries.
+// Keep a finite per-case/hook budget without racing the default five seconds
+// when the governed PostgreSQL instance is under load.
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+afterEach(() => { vi.restoreAllMocks(); });
 
 const { db, sql } = createClient({ max: 4 });
 const PREFIX = `media-repair-${process.pid}-${Date.now().toString(36)}`;
@@ -886,27 +892,55 @@ function pinnedScaleRepair(targets: ReclaimedRansScaleRepairTarget[]) {
   }) };
 }
 
+function scopedMediaObjectStore(initial:ResultMediaObjectStore|null) {
+  const configured=vi.spyOn(mediaObjectStorage,'configuredResultMediaObjectStore').mockReturnValue(initial);
+  let active=true;
+  const restore=()=>{
+    if (!active) return;
+    active=false;
+    configured.mockRestore();
+  };
+  // This also runs when Vitest times out a still-pending fixture. Its later
+  // finally must not restore a new test's spy or install another stale mock.
+  onTestFinished(restore);
+  return {restore,setStore:(store:ResultMediaObjectStore|null)=>{
+    if (!active) throw new Error('media object-store fixture has already finished');
+    configured.mockReturnValue(store);
+  }};
+}
+
 /** Extend the real stored-media journey. Synthetic solver evidence stays in
  * one rollback transaction; render responses create actual checksummed files. */
 async function withSelectedMediaRecovery(label:string, unsteady:boolean,
-  verify:(connection:DB,fixture:Fixture,engine:EngineClient)=>Promise<void>) {
+  verify:(connection:DB,fixture:Fixture,engine:EngineClient,setStore:(store:ResultMediaObjectStore|null)=>void)=>Promise<void>) {
   const restore=new Error(`rollback selected media ${label}`);
-  const configured=vi.spyOn(mediaObjectStorage,'configuredResultMediaObjectStore').mockReturnValue(null);
+  const configured=scopedMediaObjectStore(null);
   try {
     await expect(db.transaction(async rawTx=>{
       const connection=rawTx as unknown as DB;
       const fixture=await createSolvedResult(`selected-${label}`,{connection,unsteady,
-        fidelity:unsteady?'urans_precalc':'rans',ransHoldCertificate:steadyRecoveryHold()});
-      if (!unsteady) await createVerifiedRestartArchiveFixture(connection,{resultId:fixture.resultId,resultAttemptId:fixture.resultAttemptId});
+        // A selected operator correction owns settled evidence. PRECALC media
+        // publication can still enqueue FULL verification and is not settled.
+        fidelity:unsteady?'urans_full':'rans',
+        ...(!unsteady?{ransHoldCertificate:steadyRecoveryHold()}:{})});
+      await createVerifiedRestartArchiveFixture(connection,{resultId:fixture.resultId,resultAttemptId:fixture.resultAttemptId});
       const engine=engineWith({extents:async()=>({fields:Object.fromEntries(ALL_IMAGE_FIELDS.map(field=>[
         field,{min:field==='pressure'?-3:0,max:field==='velocity_magnitude'?44:2,finite_count:500},
       ])),window_start:1,window_end:2})});
       expect(await resultMediaRepairTick(connection,engine,{resultId:fixture.resultId})).toMatchObject({finalized:1});
-      expect((await connection.select().from(results).where(eq(results.id,fixture.resultId)))[0].currentResultAttemptId).toBe(fixture.resultAttemptId);
-      await verify(connection,fixture,engine);
+      expect((await connection.select().from(results).where(eq(results.id,fixture.resultId)))[0])
+        .toMatchObject({currentResultAttemptId:fixture.resultAttemptId,status:'done',source:'solved',
+          regime:unsteady?'urans':'rans',unsteady});
+      expect((await connection.select().from(resultAttempts).where(eq(resultAttempts.id,fixture.resultAttemptId)))[0])
+        .toMatchObject({resultId:fixture.resultId,status:'done',source:'solved',regime:unsteady?'urans':'rans',unsteady});
+      const [quality]=await connection.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId));
+      expect(quality).toMatchObject({state:'accepted',regime:unsteady?'urans':'rans'});
+      expect(await connection.select().from(simUransVerifyQueue).where(and(eq(simUransVerifyQueue.airfoilId,fixture.airfoilId),
+        eq(simUransVerifyQueue.revisionId,revisionId),inArray(simUransVerifyQueue.state,['pending','running'])))).toEqual([]);
+      await verify(connection,fixture,engine,configured.setStore);
       throw restore;
     })).rejects.toBe(restore);
-  } finally {configured.mockRestore();}
+  } finally {configured.restore();}
 }
 
 async function selectedMediaScientificState(connection:DB, fixture:Fixture) {
@@ -1968,6 +2002,7 @@ afterAll(async () => {
   rmSync(MEDIA_ROOT, { recursive: true, force: true });
   if (previousMediaDir == null) delete process.env.MEDIA_DIR;
   else process.env.MEDIA_DIR = previousMediaDir;
+  vi.resetConfig();
 });
 
 describe("durable result media repair", () => {
@@ -5543,7 +5578,9 @@ describe("durable result media repair", () => {
             throw restore;
           })).rejects.toBe(restore);
         }
-        const other={...targets[0],resultId:randomUUID(),resultAttemptId:randomUUID()};
+        const otherResultId=randomUUID();
+        const other={...targets[0],resultId:otherResultId,resultAttemptId:randomUUID(),
+          expectedError:`media-repair result ${otherResultId} has no valid reference chord`};
         await expect(requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets:[targets[0],other],expectedSignature:preview.scopeSignature})).rejects.toThrow('refused');
         expect(await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id))).toEqual([]);
       });
@@ -5590,11 +5627,11 @@ describe("durable result media repair", () => {
     });
 
     it('refunds only a proven storage wait and never spends the original three attempts',async()=>{
-      await withSelectedMediaRecovery('storage-wait',false,async(connection,fixture,engine)=>{
+      await withSelectedMediaRecovery('storage-wait',false,async(connection,fixture,engine,setStore)=>{
         await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),eq(resultMedia.field,'pressure')));
         const media=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
         const store={putFile:vi.fn(async(input:ResultMediaObjectInput)=>storedMediaObject(input))} as unknown as ResultMediaObjectStore;
-        vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue(store);
+        setStore(store);
         for (const row of media) {
           const input={resultMediaId:row.id,localStorageKey:row.storageKey,localPath:resolve(MEDIA_ROOT,row.storageKey),
             mimeType:row.mimeType,sha256:row.sha256!,byteSize:row.byteSize!};
@@ -5620,9 +5657,9 @@ describe("durable result media repair", () => {
     });
 
     it.each([false,true])('replaces only verified selected stale-scale media (unsteady: %s)',async unsteady=>{
-      await withSelectedMediaRecovery(`stale-${unsteady}`,unsteady,async(connection,fixture)=>{
+      await withSelectedMediaRecovery(`stale-${unsteady}`,unsteady,async(connection,fixture,_preparedEngine,setStore)=>{
         const store={putFile:vi.fn(async(input:ResultMediaObjectInput)=>storedMediaObject(input))} as unknown as ResultMediaObjectStore;
-        vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue(store);
+        setStore(store);
         const oldMedia=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
         for (const row of oldMedia) {
           const input={resultMediaId:row.id,localStorageKey:row.storageKey,localPath:resolve(MEDIA_ROOT,row.storageKey),
@@ -5645,12 +5682,12 @@ describe("durable result media repair", () => {
         await expect(connection.transaction(async rawTx=>{
           const tx=rawTx as unknown as DB;
           const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(tx,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
-          vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue({putFile:async()=>{throw new Error('replacement upload failed');}} as unknown as ResultMediaObjectStore);
+          setStore({putFile:async()=>{throw new Error('replacement upload failed');}} as unknown as ResultMediaObjectStore);
           try {
             expect(await repairSelectedResultMediaRepairs(tx,engine,{recoveryReceiptIds:[receiptId]})).toMatchObject({claimed:1,blocked:1,completed:0});
             expect(await tx.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(oldMedia);
             expect(await selectedMediaScientificState(tx,fixture)).toEqual(before);
-          } finally {vi.mocked(mediaObjectStorage.configuredResultMediaObjectStore).mockReturnValue(store);}
+          } finally {setStore(store);}
           throw restore;
         })).rejects.toBe(restore);
         const {recoveryReceiptIds:[receiptId]}=await requeueSelectedResultMediaRepairs(connection,{mode:'apply',targets,expectedSignature:preview.scopeSignature});
@@ -5706,7 +5743,7 @@ describe("durable result media repair", () => {
     });
 
     it('preserves real solver-work attempts, active-time budgets, signed evidence and public identity',async()=>{
-      const configured=vi.spyOn(mediaObjectStorage,'configuredResultMediaObjectStore').mockReturnValue(null);
+      const configured=scopedMediaObjectStore(null);
       try {
         await withUnclassifiedSteadyRecovery('selected-operator-budget',async(connection,{fixtures:[fixture],jobId,scope})=>{
           await classifyRetainedProgressiveEvidence(connection,{jobIds:[jobId]});
@@ -5726,7 +5763,7 @@ describe("durable result media repair", () => {
           expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0]).toMatchObject({attemptCount:3,maxAttempts:3});
           await expectSteadyRecoveryPublicResult(connection,fixture);
         });
-      } finally {configured.mockRestore();}
+      } finally {configured.restore();}
     });
 
     it('finishes a crash after media commit without another render or publication',async()=>{
@@ -6824,7 +6861,7 @@ describe("durable result media repair", () => {
 
   it.each([false, true])("waits for reclaim and recovers exactly one stale RANS presentation through public reads (already selected: %s)", async selected => {
     const store = { putFile: vi.fn(async (input: ResultMediaObjectInput) => storedMediaObject(input)) } as unknown as ResultMediaObjectStore;
-    const configured = vi.spyOn(mediaObjectStorage, "configuredResultMediaObjectStore").mockReturnValue(store);
+    const configured = scopedMediaObjectStore(store);
     try {
       await withUnclassifiedSteadyRecovery(`reclaimed-scale-${selected}`, async (connection, { fixtures: [first, second], jobId, scope }) => {
         await classifyRetainedProgressiveEvidence(connection, { jobIds: [jobId] });
@@ -6959,7 +6996,7 @@ describe("durable result media repair", () => {
             await tx.execute(querySql`INSERT INTO progressive_remote_evidence_receipts SELECT * FROM jsonb_populate_record(
               NULL::progressive_remote_evidence_receipts,${JSON.stringify({ ...receipt, remote_result_attempt_id: randomUUID() })}::jsonb)`);
           } },
-          { name: "active unit", mutate: tx => tx.execute(querySql`UPDATE progressive_cfd_units SET lease_token=${randomUUID()}::uuid,
+          { name: "active unit", mutate: tx => tx.execute(querySql`UPDATE progressive_cfd_units SET state='leased',lease_token=${randomUUID()}::uuid,
               lease_owner='competing owner',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${scope.units[0].id}::uuid`) },
           { name: "queued canonical cell", mutate: tx => tx.update(results).set({ status: "queued" }).where(eq(results.id, first.resultId)) },
           { name: "invalid classification", mutate: tx => tx.update(resultClassifications).set({ state: "needs_urans", reasons: ["missing-rans-hold-certificate"] })
@@ -7095,7 +7132,7 @@ describe("durable result media repair", () => {
           throw restore;
         })).rejects.toBe(restore);
       }, [steadyRecoveryHold(), steadyRecoveryHold(0.93)]);
-    } finally { configured.mockRestore(); }
+    } finally { configured.restore(); }
   }, 120_000);
 
   it("FALSE-POSITIVE GUARD: a no-shedding PRECALC result needs exact stills, not an invented transient video", async () => {
