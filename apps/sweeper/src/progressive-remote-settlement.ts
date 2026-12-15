@@ -36,6 +36,7 @@ import {
 import { EngineClient, type JobResult } from "@aerodb/engine-client";
 import {
   readProgressiveRemoteRetention, progressiveRetentionReader, withPreparedProgressiveRemoteRetention,
+  MissingProgressivePromotionReport,
   readProgressiveRemoteSourceClassifications,
   terminalReportHasNoPhysicalEvidence,
 } from "@aerodb/db/progressive-remote-retention";
@@ -742,12 +743,21 @@ export async function selectPendingProgressiveRemoteReport(
 }
 
 export async function settleProgressiveRemoteJob(db: DB, executionId: string) {
-  const run = async () => {
+  const settle = () => withUnlockedPromotionHistory(db, prepared => settleWithCurrentOwnership(db, executionId, prepared));
+  const reader = progressiveRetentionReader();
+  let published = false;
+  const result = await withPreparedProgressiveRemoteRetention(db, executionId, reader, async () => {
     await publishForSettlement(db,executionId);
-    return withUnlockedPromotionHistory(db,prepared=>settleWithCurrentOwnership(db,executionId,prepared));
-  };
-  const reader=progressiveRetentionReader();
-  const result = await withPreparedProgressiveRemoteRetention(db,executionId,reader,run);
+    published = true;
+    return settle();
+  }).catch((error: unknown) => {
+    if (!published || !(error instanceof MissingProgressivePromotionReport) || error.executionId !== executionId)
+      throw error;
+    // Both the transaction and its preparation scope have unwound. Authenticate
+    // the missing signed transition once, then repeat all locked checks. Do not
+    // republish or retry a changed pin.
+    return withPreparedProgressiveRemoteRetention(db, executionId, reader, settle, undefined, undefined, error);
+  });
   // Settlement can release a valid attempt into a pointer-less gap before a
   // late classification. Wake the job verifier only after all ownership locks
   // and archive preparation contexts have been released; never await it here.

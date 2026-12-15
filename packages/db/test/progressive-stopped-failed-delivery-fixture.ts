@@ -746,6 +746,31 @@ export async function verifyDiagnosticOnlyPromotionRecovery(
         expect(counts).toMatchObject({ retry: 0, gaps: angles.length });
       });
     }
+    if (triggerAoaDeg === 0 && earlyState === "gap") {
+      // The first and last reports both lack the transition. Archiving only
+      // the middle report must preserve its exact diagnostic and retry scope.
+      await withRollbackFixture(connection, "Restore archived middle promotion", async (nested) => {
+        const scoped = nested as unknown as DB;
+        await scoped.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS
+          SELECT * FROM public.progressive_remote_reports WHERE sim_job_id=${executionId}::uuid`);
+        const archived = await archiveReportFixture(scoped, "remote", executionId, promotionReport.sequence);
+        try {
+          installProgressiveReportArchiveReader(null);
+          await expect(settleProgressiveRemoteJob(scoped, executionId)).rejects.toThrow("not installed");
+          expect(await scoped.execute(sql`SELECT "ingestedAt" FROM sim_jobs WHERE id=${executionId}::uuid`))
+            .toEqual([{ ingestedAt: null }]);
+          let reads = 0;
+          installProgressiveReportArchiveReader({ read: async () => { reads++; return archived.text; } });
+          expect(await settleProgressiveRemoteJob(scoped, executionId)).toMatchObject({ kind: "settled" });
+          expect(reads).toBeGreaterThan(0);
+          expect(await scoped.execute(sql`SELECT * FROM progressive_cfd_recovery_plans
+            WHERE parent_job_id=${executionId}::uuid ORDER BY unit_id`)).toEqual(plans);
+          expect(await scoped.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
+        } finally {
+          installProgressiveReportArchiveReader(null);
+        }
+      });
+    }
     for (let replay = 0; replay < 2; replay += 1) {
       expect(await settleProgressiveRemoteJob(connection, executionId)).toMatchObject({ kind: "settled" });
       expect(await connection.execute(sql`SELECT * FROM progressive_cfd_recovery_plans WHERE parent_job_id=${executionId}::uuid ORDER BY unit_id`)).toEqual(plans);

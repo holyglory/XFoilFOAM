@@ -57,6 +57,15 @@ function reportKey(executionId: string, sequence: number) {
   return `${executionId}:${sequence}`;
 }
 
+// A diagnostic point may first appear before its RANS promotion. In that case
+// neither its earliest report nor its receipt nor the final report necessarily
+// carries the signed transition. Never resolve a missing body under job locks.
+export class MissingProgressivePromotionReport extends ProgressiveRemoteEvidenceConflict {
+  constructor(readonly executionId: string, readonly sequence: number, readonly signature: string) {
+    super("Prepare the exact intermediate promotion report before settlement");
+  }
+}
+
 function preparedReportEntry(report: ProgressiveRemoteReport) {
   if (!report || typeof report !== "object") return undefined;
   const entry = retentionContext.getStore()?.reports.get(reportKey(report.executionId, report.sequence));
@@ -90,14 +99,18 @@ export async function withPreparedProgressiveRemoteRetention<T>(
   action: () => Promise<T>,
   selectedAttempts?: readonly string[],
   additionalExecutionIds?: readonly string[],
+  promotionReport?: MissingProgressivePromotionReport,
 ): Promise<T> {
+  if (promotionReport && (selectedAttempts || additionalExecutionIds || promotionReport.executionId !== executionId ||
+      !Number.isSafeInteger(promotionReport.sequence) || promotionReport.sequence < 1))
+    throw new ProgressiveRemoteEvidenceConflict("Promotion report is outside the settlement scope");
   if (selectedAttempts && (selectedAttempts.length === 0 || selectedAttempts.length > 512))
     throw new Error("Selected retention preparation requires a bounded point scope");
   if (additionalExecutionIds && (!selectedAttempts || additionalExecutionIds.length > 4096))
     throw new Error("Additional retention reports require a bounded selected point scope");
   const current = retentionContext.getStore();
   const available = current?.selectedAttempts;
-  if (current?.executionId === executionId && (!available || selectedAttempts?.every(id => available.has(id))) &&
+  if (!promotionReport && current?.executionId === executionId && (!available || selectedAttempts?.every(id => available.has(id))) &&
       (additionalExecutionIds === undefined || (current.requirePrepared &&
         additionalExecutionIds.every(id => current.additionalExecutionIds.has(id))))) return action();
   const attemptPointer=await hasAttemptEvidenceStoragePointer(db);
@@ -197,6 +210,7 @@ export async function withPreparedProgressiveRemoteRetention<T>(
       WHERE sim_job_id=${executionId}::uuid ORDER BY point_content_signature,sequence LIMIT 2049)
     UNION SELECT sequence FROM progressive_remote_diagnostic_receipts WHERE sim_job_id=${executionId}::uuid
     UNION SELECT sequence FROM progressive_remote_evidence_receipts WHERE sim_job_id=${executionId}::uuid
+    ${promotionReport ? sql`UNION SELECT ${promotionReport.sequence}::bigint AS sequence` : sql``}
     UNION ${latest}`;
   const others = await db.execute(sql`WITH keys AS (${keys})
     SELECT r.sim_job_id,r.sequence,r.content_signature,resolve_progressive_report(to_jsonb(r.*)) AS report,
@@ -206,9 +220,10 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     WHERE r.sim_job_id=${executionId}::uuid
       ${prepared.reports.size ? sql`AND r.sequence NOT IN (${sql.join([...prepared.reports.values()]
         .map(entry => sql`${entry.report.sequence}`), sql`,`)})` : sql``}
-    LIMIT 4098`);
-  // Up to 2048 first-source reports, 2048 receipt anchors and one final report.
-  if (prepared.reports.size + others.length > 4097)
+    LIMIT 4099`);
+  // Up to 2048 first sources, 2048 receipt anchors, the final report and at
+  // most one separately identified intermediate promotion.
+  if (prepared.reports.size + others.length > (promotionReport ? 4098 : 4097))
     throw new Error("Remote retention exceeds the bounded report inventory");
   if (additionalExecutionIds?.length) others.push(...await db.execute(sql`SELECT latest.*,dispatch.envelope
     FROM progressive_remote_dispatches dispatch JOIN LATERAL (
@@ -233,6 +248,9 @@ export async function withPreparedProgressiveRemoteRetention<T>(
       prepared.reportFailures.set(owner, error);
     }
   }
+  if (promotionReport &&
+      prepared.reports.get(reportKey(executionId, promotionReport.sequence))?.validated.contentSignature !== promotionReport.signature)
+    throw new ProgressiveRemoteEvidenceConflict("Intermediate promotion report changed during preparation");
   const read = async (connection:DB, sequence:number, signature:string, owner:string) => {
     const failure=prepared.reportFailures.get(owner);
     if (failure) throw failure;
@@ -247,6 +265,9 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     try {
       return await withPreparedProgressiveRemoteEvidenceReports(async (connection, owner, reference) => {
         if (owner !== executionId && !prepared.additionalExecutionIds.has(owner)) return undefined;
+        if (!selectedAttempts && !promotionReport && owner === executionId &&
+            !prepared.reports.has(reportKey(owner, reference.sequence)))
+          throw new MissingProgressivePromotionReport(owner, reference.sequence, reference.reportContentSignature);
         const report = await read(connection, reference.sequence, reference.reportContentSignature, owner);
         return { report, sources: prepared.reports.get(reportKey(owner, reference.sequence))!.sources };
       }, () => withPreparedRemoteReportReads({executionId,read,
