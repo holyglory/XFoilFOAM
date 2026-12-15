@@ -8,6 +8,9 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 import { PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS } from "./progressive-remote-start";
 import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
+const FINAL_CASE_REPORT_DELAY_MS = 30 * 60_000;
+const RUNTIME_CLOCK_SKEW_MS = 30_000;
+
 export async function readProgressiveRemoteContinuation(
   db: DB,
   input: { solverId: string; executionId: string; contentSignature: string },
@@ -112,7 +115,7 @@ export async function readProgressiveRemoteContinuation(
           reason: "The execution has no unchanged original start authorization",
         };
       const units = await connection.execute(sql`
-      SELECT attempt.token, attempt.outcome, attempt.owner, attempt.active_seconds AS attempt_seconds,
+      SELECT attempt.token, attempt.outcome, attempt.owner, attempt.finished_at, attempt.active_seconds AS attempt_seconds,
         attempt.execution_recipe_id, recipe.execution_revision_id, unit.id, unit.aoa_deg, unit.state,
         unit.active_seconds, ${progressiveCfdEffectiveBudgetSql(sql`unit`)} AS effective_budget_seconds,
         unit.lease_token, unit.lease_owner, unit.lease_until,
@@ -148,20 +151,30 @@ export async function readProgressiveRemoteContinuation(
       const ownedSibling = units.some((unit) => unit.outcome === "running" && unit.state === "leased" &&
         unit.lease_token === unit.token && unit.lease_owner === unit.owner && unit.lease_until !== null &&
         Number(unit.active_seconds) < Number(unit.effective_budget_seconds));
-      for (const unit of units.filter((unit) => unit.outcome === "running")) {
+      const runningUnits = units.filter((unit) => unit.outcome === "running");
+      const finalizing = !ownedSibling && runningUnits.length > 0;
+      // The shared-mesh URANS march visits angles in increasing order. Earlier
+      // saved cases cannot substitute for the last unfinished case's live guard.
+      const finalizingAlpha = Math.max(...runningUnits.map((unit) => Number(unit.aoa_deg)));
+      for (const unit of units.filter((unit) => unit.outcome === "running" || finalizing)) {
         const effectiveBudget = Number(unit.effective_budget_seconds);
         const total = Number(unit.active_seconds);
         const measured = Number(unit.attempt_seconds);
-        if (unit.state === "leased" && unit.lease_token === unit.token &&
+        const finished = unit.outcome !== "running";
+        if (!finished && unit.state === "leased" && unit.lease_token === unit.token &&
             unit.lease_owner === unit.owner && unit.lease_until !== null && total < effectiveBudget) continue;
 
         const expected = envelope.scope.units.find((expected) => expected.token === unit.token)!;
         // Ingestion clears only the exhausted case's lease. It must not revoke
-        // its still-running siblings, or grant any further compute to this case.
-        if (!ownedSibling || job.engine_job_id !== input.executionId || unit.state !== "blocked" ||
+        // its siblings or interrupt the final case's packaging. Neither path
+        // grants further compute, a new lease, or a successful point outcome.
+        if (job.engine_job_id !== input.executionId ||
+            (finished ? !unit.latest_attempt || unit.work_state !== "pending" || unit.finished_at === null ||
+              !["complete", "failed"].includes(String(unit.outcome)) || !["complete", "gap"].includes(String(unit.state))
+              : unit.state !== "blocked") ||
             unit.lease_token !== null || unit.lease_owner !== null || unit.lease_until !== null ||
-            !Number.isFinite(total) || !Number.isFinite(measured) || measured < expected.activeBudgetSeconds ||
-            total < effectiveBudget || total < measured ||
+            !Number.isFinite(total) || !Number.isFinite(measured) || measured < 0 ||
+            (!finished && (measured < expected.activeBudgetSeconds || total < effectiveBudget)) || total < measured ||
             expected.activeBudgetSeconds > effectiveBudget - (total - measured))
           return { kind: "stop", reason: "The execution no longer owns its exact case attempts" };
 
@@ -181,12 +194,18 @@ export async function readProgressiveRemoteContinuation(
           observation.case?.chord === envelope.request.chord_lengths![0] && observation.case.speed === envelope.request.speeds![0] &&
           observation.case.aoa_deg === expected.alpha && observation.case.solver_active_seconds === measured &&
           observation.case.limit_seconds === expected.activeBudgetSeconds && observation.case.solver_running === false;
-        if (runtimeGuard) continue;
+        if (finalizing && !finished && expected.alpha === finalizingAlpha) {
+          const age = new Date(epoch.checked_at as string | Date).getTime() -
+            new Date(runtime?.observed_at as string | Date).getTime();
+          if (!runtimeGuard || !Number.isFinite(age) || age < -RUNTIME_CLOCK_SKEW_MS || age > FINAL_CASE_REPORT_DELAY_MS)
+            return { kind: "stop", reason: "The final case has no fresh authenticated stopped-solver budget guard" };
+        }
+        if (runtimeGuard && !finished) continue;
 
         const [evidence] = await connection.execute(sql`
           SELECT receipt.evidence_signature, ${attemptDigestColumns(sql`raw`, true)}
           FROM progressive_cfd_evidence receipt JOIN result_attempts raw ON raw.id = receipt.result_attempt_id
-          WHERE receipt.attempt_token = ${unit.token}::uuid AND receipt.budget_guard_exhausted
+          WHERE receipt.attempt_token = ${unit.token}::uuid ${finished ? sql`` : sql`AND receipt.budget_guard_exhausted`}
             AND receipt.solver_active_seconds = ${measured}
             AND raw.sim_job_id = ${input.executionId}::uuid AND raw.engine_job_id = ${input.executionId}
             AND raw.simulation_preset_revision_id = ${unit.execution_revision_id}::uuid AND raw.aoa_deg = ${expected.alpha}
@@ -197,9 +216,9 @@ export async function readProgressiveRemoteContinuation(
           solver_budget?: { version?: unknown; scope?: unknown; limit_seconds?: unknown; exhausted?: unknown };
         } | undefined;
         if (!evidence || !matchesOriginalAttemptDigest(evidence, evidence.evidence_signature) ||
-            source?.solver_active_seconds !== measured || source.solver_budget?.version !== 1 ||
+            source?.solver_active_seconds !== measured || (!finished && (source.solver_budget?.version !== 1 ||
             source.solver_budget.scope !== "physical_case_v1" || source.solver_budget.exhausted !== true ||
-            source.solver_budget.limit_seconds !== expected.activeBudgetSeconds)
+            source.solver_budget.limit_seconds !== expected.activeBudgetSeconds)))
           return { kind: "stop", reason: "The exhausted case has no authenticated engine budget guard" };
       }
       try {
