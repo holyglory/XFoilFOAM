@@ -79,6 +79,19 @@ export function prepareProgressiveArchiveSelectionIndexes(sql: Sql) {
   ]);
 }
 
+export function prepareProgressiveUnresolvedPreciseIndex(sql: Sql) {
+  return preparePartialIndexes(sql, 251, [
+    {
+      table: "progressive_cfd_units",
+      name: "progressive_cfd_units_unresolved_precise_idx",
+      columns: ["work_id", "id"],
+      predicate:
+        "((state = 'gap'::text) AND (error = 'precise evidence remains unresolved'::text) AND " +
+        "(lease_token IS NULL) AND (lease_owner IS NULL) AND (lease_until IS NULL))",
+    },
+  ]);
+}
+
 /** Use one autocommit backend, including the family lock. Only repair an
  * invalid index whose complete catalog definition belongs to this family. */
 async function preparePartialIndexes(

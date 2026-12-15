@@ -303,41 +303,53 @@ export async function recoverTerminalProgressiveNoEvidenceGaps(db: DB): Promise<
 async function recoverLateRhoPimplePreciseGaps(db: DB): Promise<number> {
   const after = lateRhoPimpleCursors.get(db);
   const candidates = await db.execute(sql`
+    WITH unresolved_units AS MATERIALIZED (
+      SELECT id, work_id FROM progressive_cfd_units
+      WHERE state = 'gap' AND error = 'precise evidence remains unresolved'
+        AND lease_token IS NULL AND lease_owner IS NULL AND lease_until IS NULL
+    ), eligible_units AS MATERIALIZED (
+      SELECT unit.id
+      FROM unresolved_units unit
+      JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_generations generation ON generation.id = work.generation_id
+      JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
+      WHERE work.stage = 3
+        AND generation.status = 'active'
+        AND generation.plan_revision_id = campaign.current_plan_revision_id
+        AND campaign.status IN ('active', 'attention', 'paused')
+        AND NOT EXISTS (SELECT 1 FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = unit.id)
+    ), last_attempt AS MATERIALIZED (
+      -- Select from all attempts before testing the job or its evidence.
+      -- An unqualified newer attempt must still suppress an older diagnosis.
+      SELECT attempt.token, attempt.sim_job_id
+      FROM eligible_units unit
+      CROSS JOIN LATERAL (
+        SELECT token, sim_job_id FROM progressive_cfd_attempts
+        WHERE unit_id = unit.id
+        ORDER BY started_at DESC, token DESC LIMIT 1
+      ) attempt
+    ), candidate_jobs AS MATERIALIZED (
+      SELECT job.id, job."updatedAt", attempt.token
+      FROM last_attempt attempt JOIN sim_jobs job ON job.id = attempt.sim_job_id
+      WHERE job.status = 'failed'
+        AND job."ingestedAt" <= clock_timestamp() - interval '5 minutes'
+        AND job.request_payload->'engineRequest'->'solver'->>'flow_solver_family' = 'rhoPimpleFoam'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM progressive_cfd_attempts fallback_attempt
+          JOIN progressive_cfd_execution_recipes fallback_recipe
+            ON fallback_recipe.id = fallback_attempt.execution_recipe_id
+          WHERE fallback_attempt.sim_job_id = job.id
+            AND fallback_recipe.recipe->'selection'->>'reason' LIKE 'bounded_%_recovery'
+        )
+        ${after ? sql`AND (job."updatedAt",job.id)>(${after.updatedAt}::timestamptz,${after.id}::uuid)` : sql``}
+    )
     SELECT DISTINCT job.id, job."updatedAt", job."updatedAt"::text AS cursor_updated_at
-    FROM sim_jobs job
-    JOIN progressive_cfd_attempts attempt ON attempt.sim_job_id = job.id
-    JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
-    JOIN progressive_work work ON work.id = unit.work_id
-    JOIN progressive_generations generation ON generation.id = work.generation_id
-    JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
-    JOIN progressive_cfd_evidence evidence ON evidence.attempt_token = attempt.token
+    FROM candidate_jobs job
+    JOIN progressive_cfd_evidence evidence ON evidence.attempt_token = job.token
     JOIN result_attempts raw ON raw.id = evidence.result_attempt_id
-    WHERE job.status = 'failed'
-      AND job."ingestedAt" <= clock_timestamp() - interval '5 minutes'
-      AND job.request_payload->'engineRequest'->'solver'->>'flow_solver_family' = 'rhoPimpleFoam'
-      AND work.stage = 3
-      AND unit.state = 'gap'
-      AND unit.error = 'precise evidence remains unresolved'
-      AND (
-        (raw.regime = 'rans' AND raw.evidence_payload->>'failure_disposition' = 'hard_solver')
-        OR (raw.regime = 'urans' AND raw.evidence_payload->>'failure_disposition' = 'hard_solver')
-      )
-      AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
-      AND NOT EXISTS (SELECT 1 FROM progressive_cfd_attempts later_attempt
-        WHERE later_attempt.unit_id=unit.id AND (later_attempt.started_at,later_attempt.token)>(attempt.started_at,attempt.token))
-      AND NOT EXISTS (SELECT 1 FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id=unit.id)
-      AND NOT EXISTS (
-        SELECT 1
-        FROM progressive_cfd_attempts fallback_attempt
-        JOIN progressive_cfd_execution_recipes fallback_recipe
-          ON fallback_recipe.id = fallback_attempt.execution_recipe_id
-        WHERE fallback_attempt.sim_job_id = job.id
-          AND fallback_recipe.recipe->'selection'->>'reason' LIKE 'bounded_%_recovery'
-      )
-      AND generation.status = 'active'
-      AND generation.plan_revision_id = campaign.current_plan_revision_id
-      AND campaign.status IN ('active', 'attention', 'paused')
-      ${after ? sql`AND (job."updatedAt",job.id)>(${after.updatedAt}::timestamptz,${after.id}::uuid)` : sql``}
+    WHERE (raw.regime = 'rans' AND raw.evidence_payload->>'failure_disposition' = 'hard_solver')
+      OR (raw.regime = 'urans' AND raw.evidence_payload->>'failure_disposition' = 'hard_solver')
     ORDER BY job."updatedAt", job.id
     LIMIT ${LATE_RHO_PIMPLE_JOBS_PER_PASS}
   `);

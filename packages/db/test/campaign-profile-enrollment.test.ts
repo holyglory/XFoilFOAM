@@ -10881,6 +10881,54 @@ describe("bounded progressive numerical recovery", () => {
       SELECT ${randomUUID()}::uuid,unit_id,owner,execution_recipe_id,started_at+interval '1 second',
         lease_until+interval '1 second','failed',clock_timestamp() FROM progressive_cfd_attempts WHERE token=${unit.token}::uuid`),
     );
+    // Exercise candidate selection as well as locked recovery authority. Every
+    // sibling gets an unbound, evidence-free attempt so no other unit can keep
+    // the old job on the page. Timestamp ties must use the native UUID order.
+    for (const test of [
+      { label: "equal timestamp, higher UUID, running", offset: "0 microseconds", highToken: true, outcome: "running", selected: false },
+      { label: "equal timestamp, lower UUID, failed", offset: "0 microseconds", highToken: false, outcome: "failed", selected: true },
+      { label: "newer failed attempt without job or evidence", offset: "1 microsecond", highToken: false, outcome: "failed", selected: false },
+      { label: "newer cancelled attempt without job or evidence", offset: "1 microsecond", highToken: false, outcome: "cancelled", selected: false },
+      { label: "older attempt with higher UUID", offset: "-1 microsecond", highToken: true, outcome: "failed", selected: true },
+    ]) {
+      const rollback = new Error(`restore late diagnostic attempt order: ${test.label}`);
+      await expect(db.transaction(async transaction => {
+        const connection = transaction as unknown as DB;
+        const prefix = test.highToken ? "ffffffff-ffff-ffff-ffff-" : "00000000-0000-0000-0000-";
+        await connection.execute(sql`INSERT INTO progressive_cfd_attempts
+          (token,unit_id,owner,execution_recipe_id,started_at,lease_until,outcome,finished_at)
+          SELECT (${prefix}||lpad(unit.ordinal::text,12,'0'))::uuid,attempt.unit_id,attempt.owner,
+            attempt.execution_recipe_id,attempt.started_at+${test.offset}::interval,attempt.lease_until,
+            ${test.outcome},CASE WHEN ${test.outcome}='running' THEN NULL ELSE clock_timestamp() END
+          FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+          WHERE attempt.sim_job_id=${fixture.composed.jobId}::uuid`);
+        await connection.execute(sql`UPDATE progressive_cfd_units SET attempts=2
+          WHERE id IN (SELECT unit_id FROM progressive_cfd_attempts WHERE sim_job_id=${fixture.composed.jobId}::uuid)`);
+        const before = await protectedRows(connection);
+        const histories = () => connection.execute(sql`SELECT * FROM progressive_cfd_attempts
+          WHERE unit_id IN (${fixture.leases[0].id}::uuid,${fixture.leases[1].id}::uuid) ORDER BY token`);
+        const beforeAttempts = await histories();
+        const pages: string[][] = [];
+        const execute = connection.execute.bind(connection);
+        const dialect = new PgDialect();
+        const observed = vi.spyOn(connection, "execute").mockImplementation((async (query: SQL) => {
+          const rows = await execute(query);
+          if (dialect.sqlToQuery(query).sql.includes("SELECT DISTINCT job.id"))
+            pages.push(rows.map(row => String(row.id)));
+          return rows;
+        }) as typeof connection.execute);
+        try {
+          expect(await recoverTerminalProgressiveNoEvidenceGaps(connection), test.label).toBe(test.selected ? 2 : 0);
+          expect(pages, test.label).toEqual([test.selected ? [fixture.composed.jobId] : []]);
+          expect(await protectedRows(connection), test.label).toEqual(before);
+          expect(await histories(), test.label).toEqual(beforeAttempts);
+          expect(await connection.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_recovery_plans
+            WHERE parent_job_id=${fixture.composed.jobId}::uuid`), test.label)
+            .toEqual([{ count: test.selected ? 2 : 0 }]);
+          throw rollback;
+        } finally { observed.mockRestore(); }
+      })).rejects.toBe(rollback);
+    }
     await guard("accepted classification", (connection) =>
       connection.execute(sql`INSERT INTO result_classifications
       (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,classifier_version,state,reasons)

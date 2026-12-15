@@ -9,6 +9,7 @@ import { prepareSolverEvidenceOwnerIndexes } from "./solver-evidence-owner-index
 import {
   preparePreciseCandidateIndex,
   prepareProgressiveArchiveSelectionIndexes,
+  prepareProgressiveUnresolvedPreciseIndex,
 } from "./online-partial-indexes";
 import { prepareReportPayloadReferenceIndexes } from "./report-payload-reference-indexes";
 
@@ -27,7 +28,12 @@ try {
     console.log(
       JSON.stringify(await prepareProgressiveArchiveSelectionIndexes(sql)),
     );
+  } else if (process.argv.includes("--prepare-unresolved-precise-index")) {
+    console.log(
+      JSON.stringify(await prepareProgressiveUnresolvedPreciseIndex(sql)),
+    );
   } else {
+    await prepareProgressiveUnresolvedPreciseIndex(sql);
     // A pre-0198 installation may already have populated reports. Commit
     // their ordinary versioned column/FK migration before concurrent DDL.
     const [legacy] = await sql`SELECT EXISTS(SELECT FROM pg_catalog.pg_class c

@@ -79,7 +79,8 @@ export async function recoverLateRhoPimplePreciseExecution(
         AND generation.plan_revision_id=${campaign.current_plan_revision_id}
       ORDER BY unit.ordinal,unit.id FOR UPDATE OF generation,work,unit,attempt
     `);
-    if (!units.length || units.length > 512) return 0;
+    if (!units.length || units.length > 512 || !units.some((unit) => unit.eligible === true))
+      return 0;
     const [job] = await connection.execute(sql`
       SELECT job.engine_job_id,job.airfoil_id,job.simulation_preset_revision_id,job.request_payload,
         stopped.proof,stopped.proof_signature,stopped.epoch_id AS stop_epoch_id,

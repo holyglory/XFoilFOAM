@@ -1,7 +1,10 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { prepareReportPayloadReferenceIndexes } from "../src/report-payload-reference-indexes";
-import { prepareProgressiveArchiveSelectionIndexes } from "../src/online-partial-indexes";
+import {
+  prepareProgressiveArchiveSelectionIndexes,
+  prepareProgressiveUnresolvedPreciseIndex,
+} from "../src/online-partial-indexes";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { sql as drizzleSql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
@@ -894,6 +897,114 @@ it("prepares 0244 online without losing failed manifests and repairs only its ow
   }
 },120_000);
 
+it("prepares 0251 online with the exact unresolved unleased predicate and preserves every scheduling row", async () => {
+  const name = dbName + "_precise_gaps", url = new URL(targetUrl);
+  url.pathname = "/" + name;
+  await admin!.unsafe(`CREATE DATABASE "${name}"`);
+  const db = postgres(url.toString(), { max: 5 });
+  const index = "progressive_cfd_units_unresolved_precise_idx";
+  const migration = readFileSync(join(migrations, "0251_progressive_unresolved_precise_index.sql"), "utf8");
+  try {
+    expect(await prepareProgressiveUnresolvedPreciseIndex(db)).toEqual({ tablePresent: false, indexes: [] });
+    await db`CREATE TABLE progressive_cfd_units (id uuid PRIMARY KEY,work_id uuid NOT NULL,
+      state text NOT NULL,error text,lease_token uuid,lease_owner text,lease_until timestamptz)`;
+    await db`INSERT INTO progressive_cfd_units
+      SELECT md5(label)::uuid,md5('work')::uuid,state,error,
+        CASE WHEN label IN ('token-only','leased') THEN md5(label)::uuid END,
+        CASE WHEN label IN ('owner-only','leased') THEN 'owner' END,
+        CASE WHEN label IN ('until-only','leased') THEN timestamptz '2030-01-01' END
+      FROM (VALUES
+        ('eligible-a','gap','precise evidence remains unresolved'),
+        ('eligible-b','gap','precise evidence remains unresolved'),
+        ('wrong-state','pending','precise evidence remains unresolved'),
+        ('wrong-error','gap','another gap'),
+        ('no-error','gap',NULL),
+        ('token-only','gap','precise evidence remains unresolved'),
+        ('owner-only','gap','precise evidence remains unresolved'),
+        ('until-only','gap','precise evidence remains unresolved'),
+        ('leased','leased','precise evidence remains unresolved')) fixture(label,state,error)`;
+    const snapshot = () => db`SELECT to_jsonb(unit) value FROM progressive_cfd_units unit ORDER BY id`;
+    const before = await snapshot();
+    const eligible = () => db`SELECT id FROM progressive_cfd_units
+      WHERE state='gap' AND error='precise evidence remains unresolved'
+        AND lease_token IS NULL AND lease_owner IS NULL AND lease_until IS NULL ORDER BY id`;
+    const expected = await db`SELECT md5(label)::uuid AS id FROM (VALUES ('eligible-a'),('eligible-b')) fixture(label) ORDER BY id`;
+    expect(await eligible()).toEqual(expected);
+    // The transactional versioned migration and online preflight must install
+    // precisely the same catalog definition on fresh and populated tables.
+    await db.begin(transaction => transaction.unsafe(migration));
+    const definition = async () => (await db`SELECT pg_get_indexdef(to_regclass(${"public." + index})) AS definition`)[0].definition;
+    const canonical = await definition();
+    expect(canonical).toBe("CREATE INDEX " + index + " ON public.progressive_cfd_units USING btree (work_id, id) WHERE " +
+      "((state = 'gap'::text) AND (error = 'precise evidence remains unresolved'::text) AND " +
+      "(lease_token IS NULL) AND (lease_owner IS NULL) AND (lease_until IS NULL))");
+    await db.unsafe("DROP INDEX " + index);
+    expect(await prepareProgressiveUnresolvedPreciseIndex(db)).toEqual({
+      tablePresent: true, indexes: [{ name: index, action: "created" }],
+    });
+    expect(await definition()).toBe(canonical);
+    expect((await prepareProgressiveUnresolvedPreciseIndex(db)).indexes).toEqual([{ name: index, action: "existing" }]);
+    const prepared = await promisify(execFile)(process.execPath,
+      ["--import", "tsx", resolve(here, "../src/migrate.ts"), "--prepare-unresolved-precise-index"],
+      { cwd: resolve(here, "../../.."), env: { ...process.env, DATABASE_URL: url.toString() }, timeout: 30_000 });
+    expect(JSON.parse(prepared.stdout)).toEqual({ tablePresent: true, indexes: [{ name: index, action: "existing" }] });
+    expect((await db`SELECT to_regclass('drizzle.__drizzle_migrations') journal`)[0].journal).toBeNull();
+
+    await db.unsafe("DROP INDEX " + index);
+    const writer = await db.reserve();
+    let building: Promise<unknown> | undefined;
+    try {
+      await writer.unsafe("BEGIN");
+      await writer.unsafe("LOCK TABLE progressive_cfd_units IN ROW EXCLUSIVE MODE");
+      building = db.unsafe(migration.replace("CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY"))
+        .execute().catch(error => error);
+      let pid: number | undefined;
+      for (let i = 0; i < 250 && pid === undefined; i++) {
+        const [progress] = await db`SELECT p.pid FROM pg_stat_progress_create_index p JOIN pg_index i ON i.indexrelid=p.index_relid
+          WHERE p.datid=(SELECT oid FROM pg_database WHERE datname=current_database())
+            AND p.index_relid=to_regclass(${"public." + index}) AND NOT i.indisvalid`;
+        pid = progress?.pid;
+        if (pid === undefined) await delay(20);
+      }
+      expect(pid).toBeDefined();
+      await expect(prepareProgressiveUnresolvedPreciseIndex(db)).rejects.toThrow(/still active/);
+      // The concurrent build must allow an unrelated writer to keep using the
+      // populated table even while its own older writer is holding it open.
+      await db.begin(async transaction => {
+        await transaction.unsafe("SET LOCAL lock_timeout='1s'");
+        expect(await transaction`UPDATE progressive_cfd_units SET error=error WHERE id=md5('wrong-error')::uuid RETURNING id`).toHaveLength(1);
+      });
+      expect((await db`SELECT pg_cancel_backend(${pid!}) cancelled`)[0].cancelled).toBe(true);
+    } finally {
+      await writer.unsafe("ROLLBACK");
+      writer.release();
+      await building;
+    }
+    expect(await building).toMatchObject({ code: "57014" });
+    expect((await db`SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(${"public." + index})`)[0].indisvalid).toBe(false);
+    expect((await prepareProgressiveUnresolvedPreciseIndex(db)).indexes).toEqual([{ name: index, action: "rebuilt" }]);
+    expect(await definition()).toBe(canonical);
+
+    await db.unsafe("DROP INDEX " + index);
+    await db.unsafe(`CREATE INDEX ${index} ON public.progressive_cfd_units(work_id,id) WHERE state='gap'`);
+    const collision = await definition();
+    await expect(prepareProgressiveUnresolvedPreciseIndex(db)).rejects.toThrow(/differs/);
+    expect(await definition()).toBe(collision);
+    await db.unsafe("DROP INDEX " + index);
+    expect((await prepareProgressiveUnresolvedPreciseIndex(db)).indexes).toEqual([{ name: index, action: "created" }]);
+    await db.begin(transaction => transaction.unsafe(migration));
+    expect(await definition()).toBe(canonical);
+    expect(await eligible()).toEqual(expected);
+    expect(await snapshot()).toEqual(before);
+    expect((await prepareProgressiveUnresolvedPreciseIndex(db)).indexes).toEqual([{ name: index, action: "existing" }]);
+    expect(await db`SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename='progressive_cfd_units' ORDER BY indexname`)
+      .toEqual([{ indexname: "progressive_cfd_units_pkey" }, { indexname: index }]);
+  } finally {
+    await db.end();
+    await admin!.unsafe(`DROP DATABASE "${name}"`);
+  }
+}, 120_000);
+
 it("normal migrate prepares 0223 online, recovers an interrupted build and preserves real FK protection", async () => {
   const name = dbName + "_payloads",
     url = new URL(targetUrl);
@@ -1020,6 +1131,9 @@ it("normal migrate prepares 0223 online, recovers an interrupted build and prese
       usable: true, columns: ["id", "result_id", "sim_job_id"],
       predicate: expect.stringContaining("urans_full"),
     });
+    expect((await prepareProgressiveUnresolvedPreciseIndex(db)).indexes).toEqual([
+      { name: "progressive_cfd_units_unresolved_precise_idx", action: "existing" },
+    ]);
     const installedJournal = await readJournal();
     expect(installedJournal.length).toBeGreaterThan(n);
     expect(installedJournal.filter(row => row.created_at === "1795363913054")).toHaveLength(1);

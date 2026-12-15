@@ -7733,6 +7733,10 @@ export const progressiveCfdUnits = pgTable(
       .where(
         sql`${table.state} IN ('pending', 'leased', 'blocked', 'cancelled')`,
       ),
+    unresolvedPreciseIdx: index("progressive_cfd_units_unresolved_precise_idx")
+      .on(table.workId, table.id)
+      .where(sql`${table.state} = 'gap' AND ${table.error} = 'precise evidence remains unresolved'
+        AND ${table.leaseToken} IS NULL AND ${table.leaseOwner} IS NULL AND ${table.leaseUntil} IS NULL`),
     alphaCheck: check(
       "progressive_cfd_units_aoa_deg_check",
       sql`${table.aoaDeg} BETWEEN -180 AND 180`,
