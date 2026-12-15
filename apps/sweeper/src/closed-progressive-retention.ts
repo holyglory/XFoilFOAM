@@ -1037,6 +1037,110 @@ function checkReceipt(
     throw new Error("Invalid closed progressive engine receipt");
 }
 
+type CompletedScientificIdentity = {
+  plan: string; scientific: string; owner: ClosedProgressiveNativeOwner; restore: string;
+  media?: string; complete: boolean; files: number; bytes: number;
+};
+
+/** Recover only the payload identities that changed after this exact removal receipt.
+ * Resolve full and packed native proofs before checking their owners and fingerprints. */
+async function completedScientificPoints(
+  db: DB, id: string, instance: string, points: ScientificPoint[], expected: CompletedScientificIdentity,
+) {
+  const requested = sql.join(points.map((p, ordinal) => sql`(${ordinal}::int,${p.attemptId}::uuid,
+    ${p.resultId}::uuid,${p.pointSignature}::text,${p.canonicalAttemptId}::uuid,
+    ${p.canonicalResultId}::uuid,${p.payloadSha256}::text)`), sql`,`);
+  const rows = await db.execute<{ attempt: string; source: string; pin: string }>(sql`
+    WITH requested(ordinal,attempt,result,point,hub_attempt,hub_result,payload) AS (VALUES ${requested}),
+    receipt AS MATERIALIZED (
+      SELECT j.id,j.request_payload,j.strip_report->'closedProgressiveFiles' AS saved
+      FROM sim_jobs j WHERE j.id=${id}::uuid AND j.stripped_at IS NULL
+        AND j.strip_report->'closedProgressiveFiles' @> jsonb_build_object(
+          'outcome','duplicate-files','complete',${expected.complete}::boolean,
+          'planSha256',${expected.plan}::text,'scientificSha256',${expected.scientific}::text,
+          'files',${expected.files}::int,'bytes',${expected.bytes}::bigint,'verifiedArchives',${points.length}::int,
+          'automaticVerification',jsonb_build_object('state',${expected.complete ? "verified" : "awaiting-readback"}::text,
+            'owner',${JSON.stringify(expected.owner)}::jsonb,'restoreSha256',${expected.restore}::text))
+        AND j.strip_report#>'{closedProgressiveFiles,automaticVerification,owner}'=${JSON.stringify(expected.owner)}::jsonb
+        AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' IS NOT DISTINCT FROM ${expected.media ?? null}::text
+        AND jsonb_typeof(j.strip_report#>'{closedProgressiveFiles,checkedAt}')='string'
+    ), events AS MATERIALIZED (
+      SELECT e.* FROM requested q JOIN result_attempts a ON a.id=q.attempt
+      JOIN receipt r ON r.id=a.sim_job_id
+      JOIN attempt_evidence_read_events e ON e.id=a.evidence_storage_event_id
+        AND e.result_attempt_id=a.id AND e.archive_id=a.evidence_archive_id
+        AND e.created_at>(r.saved->>'checkedAt')::timestamptz
+    ), projections AS MATERIALIZED (
+      SELECT p.* FROM requested q JOIN result_attempts a ON a.id=q.attempt
+      JOIN attempt_evidence_read_projections p ON p.result_attempt_id=a.id AND p.archive_id=a.evidence_archive_id
+    )
+    SELECT a.id AS attempt,ar.source_sha256 AS source,
+      encode(sha256(convert_to(jsonb_build_array(r.saved,ar,e.id,e.created_at,e.app_readback_at,
+        e.verification,p.projection)::text,'UTF8')),'hex') AS pin
+    FROM requested q JOIN receipt r ON true
+    JOIN result_attempts a ON a.id=q.attempt AND a.result_id=q.result AND a.sim_job_id=r.id AND a.engine_job_id=r.id::text
+    JOIN results result ON result.id=a.result_id
+    JOIN sync_api_settings cfg ON cfg.id=1 AND cfg.instance_id::text=${instance}
+    JOIN attempt_evidence_archives ar ON ar.id=a.evidence_archive_id AND ar.result_attempt_id=a.id
+      AND ar.result_id=a.result_id AND ar.sim_job_id=r.id AND ar.source_instance=cfg.instance_id::text
+    JOIN events e ON e.id=a.evidence_storage_event_id AND e.result_attempt_id=a.id AND e.archive_id=ar.id
+      AND e.action='shorten' AND e.completed AND e.app_readback_at IS NOT NULL AND e.app_readback_at>=e.created_at
+      AND e.created_at>(r.saved->>'checkedAt')::timestamptz
+    JOIN projections p ON p.result_attempt_id=a.id AND p.archive_id=ar.id
+    JOIN progressive_worker_hub_receipts h ON h.sim_job_id=r.id AND h.result_attempt_id=a.id AND h.point_content_signature=q.point
+      AND h.receipt->>'resultAttemptId'=q.hub_attempt::text AND h.receipt->>'resultId'=q.hub_result::text
+    WHERE ar.source_sha256 ~ '^[a-f0-9]{64}$' AND ar.source_byte_size BETWEEN 1 AND 8388608
+      AND ar.stored_sha256 ~ '^[a-f0-9]{64}$' AND ar.stored_byte_size BETWEEN 1 AND 1048576
+      AND ar.generation ~ '^[1-9][0-9]{0,19}$'
+      AND jsonb_typeof(a.evidence_payload)='object'
+      AND encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex')=q.payload
+      AND p.projection @> jsonb_build_object('version',1,'attemptId',a.id,'archiveId',ar.id,
+        'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'compactSha256',q.payload,
+        'removedLogicalBytes',ar.source_byte_size-octet_length(a.evidence_payload::text))
+      AND ar.source_byte_size>octet_length(a.evidence_payload::text)
+      AND jsonb_typeof(p.projection->'removedPaths')='array' AND jsonb_array_length(p.projection->'removedPaths')>0
+      AND p.projection#>'{values,[]}' @> jsonb_build_object('path','[]'::jsonb,'present',true,'jsonType','object',
+        'sourceSha256',ar.source_sha256,'byteSize',ar.source_byte_size)
+      AND e.verification->'direct' @> jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'bucket',ar.bucket,
+        'objectKey',ar.object_key,'generation',ar.generation,'storedSha256',ar.stored_sha256,
+        'storedByteSize',ar.stored_byte_size,'crc32c',ar.crc32c,'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size)
+      AND e.verification->'app' @> jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'forceArchive',true,
+        'source','worker-volume','sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size)
+      AND jsonb_typeof(e.verification#>'{direct,verifiedAt}')='string'
+      AND jsonb_typeof(e.verification#>'{app,verifiedAt}')='string'
+      AND e.verification->'dependencies' @> jsonb_build_object('contractVersion',1,'attemptId',a.id,'archiveId',ar.id,
+        'verifier','server-consumers/hz-settled-receipt-v3','sourceSha256',ar.source_sha256,
+        'classificationEquivalent',true,'readDependenciesSatisfied',true,'scientificEquivalent',true,'equalityEquivalent',true)
+      AND e.verification#>>'{dependencies,applicationSha256}' ~ '^[a-f0-9]{64}$'
+      AND e.verification#>>'{dependencies,jobDecisionsSha256}' ~ '^[a-f0-9]{64}$'
+      AND e.verification#>'{dependencies,workerScope}' @> jsonb_build_object('contract','settled-receipt-v3',
+        'job',r.id,'attempt',a.id,'result',a.result_id,'archive',ar.id,'instance',ar.source_instance,
+        'solver',cfg.remote_solver_registered_id,'promise',r.request_payload->>'syncPromiseId',
+        'assignment',r.request_payload#>>'{remoteProgressiveExecution,contentSignature}',
+        'point',q.point,'hubAttempt',q.hub_attempt,'hubResult',q.hub_result)
+      AND e.verification#>>'{dependencies,workerScope,selectionSha256}' ~ '^[a-f0-9]{64}$'
+      AND e.verification#>'{dependencies,workerScope,storageOnly}'=h.receipt->'storageOnly'
+      AND jsonb_typeof(h.receipt->'storageOnly')='boolean'
+      AND EXISTS(SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=r.id AND w.acknowledged_at IS NOT NULL
+        AND to_jsonb(w.sequence)=e.verification#>'{dependencies,workerScope,sequence}' AND w.sequence=h.sequence
+        AND w.content_signature=e.verification#>>'{dependencies,workerScope,report}'
+        AND w.assignment_signature=e.verification#>>'{dependencies,workerScope,assignment}')
+      AND EXISTS(SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=r.id AND w.acknowledged_at IS NOT NULL
+        AND w.stopped_engine_job_id=r.id::text AND w.sequence>=h.sequence
+        AND to_jsonb(w.sequence)=e.verification#>'{dependencies,workerScope,stopSequence}'
+        AND w.content_signature=e.verification#>>'{dependencies,workerScope,stopReport}'
+        AND w.assignment_signature=e.verification#>>'{dependencies,workerScope,assignment}')
+      AND NOT EXISTS(SELECT FROM progressive_cfd_evidence cf WHERE cf.result_attempt_id=a.id)
+    ORDER BY q.ordinal`);
+  if (!rows.length || new Set(rows.map(r => r.attempt)).size !== rows.length)
+    throw Error("Scientific point evidence differs from the pinned proof");
+  const replacements = new Map(rows.map(r => [r.attempt, r.source]));
+  return {
+    points: points.map(p => replacements.has(p.attemptId) ? { ...p, payloadSha256: replacements.get(p.attemptId)! } : p),
+    pins: rows.map(r => r.pin),
+  };
+}
+
 async function record(
   db: DB,
   id: string,
@@ -1175,10 +1279,22 @@ export async function closedProgressiveJob(
     );
   if (options.verifyCompleted && plan.replayed !== true)
     throw new Error("The native completion receipt is missing");
-  const points = source.archives.map((a) => a.point);
-  const scientificSha256 = createHash("sha256")
+  let points = source.archives.map((a) => a.point);
+  let scientificSha256 = createHash("sha256")
     .update(JSON.stringify(points))
     .digest("hex");
+  let completedIdentity: CompletedScientificIdentity | undefined;
+  let completedScience: Awaited<ReturnType<typeof completedScientificPoints>> | undefined;
+  if (options.expectedScientificSha256 && options.expectedScientificSha256 !== scientificSha256 &&
+      options.automatic && options.inspect && options.verifyCompleted && !historical && !options.preserveSolver &&
+      options.expectedPlan && options.expectedNativeOwner && options.expectedRestoreSha256) {
+    completedIdentity = { plan: options.expectedPlan, scientific: options.expectedScientificSha256,
+      owner: options.expectedNativeOwner, restore: options.expectedRestoreSha256, media: options.expectedMediaSha256,
+      complete: Boolean(options.registerCompletedRead), files: plan.files, bytes: plan.bytes };
+    completedScience = await completedScientificPoints(db, id, source.instance, points, completedIdentity);
+    points = completedScience.points;
+    scientificSha256 = createHash("sha256").update(JSON.stringify(points)).digest("hex");
+  }
   if (
     options.expectedScientificSha256 &&
     options.expectedScientificSha256 !== scientificSha256
@@ -1351,6 +1467,30 @@ export async function closedProgressiveJob(
   if (options.expectedRestoreSha256 && automatic?.restoreSha256 !== options.expectedRestoreSha256)
     throw Error("Post-removal archive membership or sample changed");
   if (options.inspect) {
+    if (completedIdentity && completedScience) {
+      if (await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
+        throw Error("Registered file owner changed during completed-plan verification");
+      if (await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions) !== checkpointAssignment)
+        throw Error("Registered checkpoint ownership changed during completed readback");
+      // Restoring every generation can take time. Recheck the live guards,
+      // catalogue, active compact bytes and immutable proof before returning it.
+      const freshScience = await db.transaction(async raw => {
+        const tx = raw as unknown as DB;
+        await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+        const media = await registeredImages(tx, id, false, true);
+        const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid
+          AND ${eligible(now, ageMs, options.expectedPlan, media, false, undefined, undefined, true)}`);
+        if (!ready) throw Error("Job has active ownership during completed scientific readback");
+        const fresh = await proofs(tx, id, media, undefined, options.keepMedia, true);
+        if (fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
+            JSON.stringify(fresh.archives) !== JSON.stringify(source.archives))
+          throw Error("Closed job custody changed during completed scientific readback");
+        await assertWorkingPathsUnreferenced(tx, id, plan.workingPaths!);
+        return completedScientificPoints(tx, id, fresh.instance, fresh.archives.map(a => a.point), completedIdentity!);
+      });
+      if (canonicalAnalysisJson(freshScience) !== canonicalAnalysisJson(completedScience))
+        throw Error("Scientific point evidence changed during completed readback");
+    }
     // Only an exact completed native replay with every original restored can bind
     // the file-list digest. Older native peers continue to verify without a read index.
     const workingRead = verifyNative && options.verifyCompleted && plan.replayed &&
@@ -1367,7 +1507,7 @@ export async function closedProgressiveJob(
           })),
         }
       : undefined;
-    if (workingRead && await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
+    if (workingRead && !completedScience && await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
       throw Error("Registered file owner changed during completed-plan verification");
     return {
       plan,
