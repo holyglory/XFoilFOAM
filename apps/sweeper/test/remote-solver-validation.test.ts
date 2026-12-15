@@ -6642,7 +6642,7 @@ describe("remote solver push validation regressions", () => {
         },
       })
       .where(eq(simJobs.id, job.id));
-    await db.execute(dsql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,authorization)
+    await db.execute(dsql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
           VALUES (${job.id}::uuid,${randomUUID()}::uuid,${envelope.contentSignature},
             ${JSON.stringify({ kind: "authorized", executionId: job.id, contentSignature: envelope.contentSignature })}::jsonb)`);
     try {
