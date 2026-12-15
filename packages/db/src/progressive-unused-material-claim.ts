@@ -76,6 +76,154 @@ async function bounded<T>(db: DB, run: (tx: DB) => Promise<T>): Promise<T> {
   });
 }
 
+/** A descendant is normally newer work. The sole exception is a separately
+ * stopped, never-started continuation of another angle in this exact work.
+ * Parent/child job locks fence FK-linked insertions; all reads remain bounded
+ * and archived report bodies are deliberately not read here. */
+async function unrelatedCancelledContinuation(db: DB, context: {
+  epoch: Row; campaign: Row; scope: Row; producer: Row; dispatch: Row; recipe: Row;
+}, lock: boolean) {
+  const { epoch, campaign, scope, producer } = context;
+  const children = await db.execute<Row>(sql`SELECT * FROM sim_jobs
+    WHERE parent_job_id=${producer.id}::uuid ORDER BY id LIMIT 2 ${lock ? sql`FOR UPDATE` : sql``}`);
+  if (!children.length) return null;
+  requireUnused(children.length === 1, "only one independently proven unused sibling continuation is permitted");
+  const job = children[0];
+  requireUnused(job.id !== producer.id && job.engine_job_id === job.id && job.campaign_id === campaign.id &&
+    job.airfoil_id === producer.airfoil_id && job.status === "cancelled" && job.engine_state === "cancelled" &&
+    job.ingestedAt !== null && job.ingest_lease_token === null && job.ingest_lease_claimed_at === null &&
+    job.ingest_lease_expires_at === null && job.completed_cases === 0 && job.total_cases === 1,
+  "sibling continuation is not an idle, ingested, exact cancelled one-case execution");
+  const claims = await db.execute<Row>(sql`SELECT *,started_at::text AS exact_started_at,finished_at::text AS exact_finished_at,
+      lease_until::text AS exact_lease_until FROM progressive_cfd_attempts WHERE sim_job_id=${job.id}::uuid
+    ORDER BY token LIMIT 2 ${lock ? sql`FOR UPDATE` : sql``}`);
+  requireUnused(claims.length === 1 && claims[0].outcome === "cancelled" && claims[0].active_seconds === 0 &&
+    claims[0].finished_at !== null && claims[0].unit_id !== scope.unit.id,
+  "sibling continuation requires its own sole cancelled zero-time claim");
+  const claim = claims[0];
+  const [unit] = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_units WHERE id=${claim.unit_id}::uuid
+    ${lock ? sql`FOR UPDATE` : sql``}`);
+  requireUnused(unit && unit.work_id === scope.work.id && unit.aoa_deg !== scope.unit.aoa_deg &&
+    unit.purpose === "precise" && unit.policy_version === scope.unit.policy_version && unit.state !== "leased" &&
+    unit.lease_token === null && unit.lease_owner === null && unit.lease_until === null,
+  "sibling continuation is not a different unleased angle of the same work");
+  const [extension] = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_budget_extensions WHERE unit_id=${unit.id}::uuid
+    ${lock ? sql`FOR SHARE` : sql``}`);
+  requireUnused(extension && extension.state === "exhausted" && extension.claim_attempt_token === claim.token &&
+    extension.claimed_at !== null && extension.consumed_at !== null && extension.source_engine_job_id === producer.id,
+  "sibling continuation has no exact exhausted extension owned by its cancelled claim");
+  const sources = await db.execute<Row>(sql`SELECT to_jsonb(source) AS attempt,source.unit_id,source.execution_recipe_id,
+      receipt.result_attempt_id,receipt.attempt_token,receipt.evidence_signature,receipt.solver_active_seconds,
+      receipt.budget_guard_exhausted,raw.aoa_deg,raw.engine_job_id,raw.engine_case_slug,raw.simulation_preset_revision_id,
+      raw.regime,${attemptDigestColumns(sql`raw`, true)}
+    FROM progressive_cfd_attempts source JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=source.token
+    JOIN result_attempts raw ON raw.id=receipt.result_attempt_id AND raw.sim_job_id=source.sim_job_id
+    WHERE source.token=${extension.source_attempt_token}::uuid AND receipt.result_attempt_id=${extension.source_result_attempt_id}::uuid
+      AND source.sim_job_id=${producer.id}::uuid ORDER BY receipt.result_attempt_id LIMIT 2
+    ${lock ? sql`FOR SHARE OF source,receipt,raw` : sql``}`);
+  requireUnused(sources.length === 1, "sibling continuation lacks its own exact source attempt and receipt");
+  const source = sources[0];
+  requireUnused(source.unit_id === unit.id && source.aoa_deg === unit.aoa_deg && source.engine_job_id === producer.id &&
+    source.engine_case_slug === extension.source_engine_case_slug && source.regime === "urans" &&
+    source.execution_recipe_id === context.dispatch.envelope.scope.recipeId &&
+    source.simulation_preset_revision_id === producer.simulation_preset_revision_id &&
+    ["failed", "complete"].includes(source.attempt.outcome) && source.attempt.finished_at !== null &&
+    source.budget_guard_exhausted === true && source.evidence_signature === extension.source_evidence_signature &&
+    matchesOriginalAttemptDigest(source, extension.source_evidence_signature),
+  "sibling continuation changed its source unit, attempt, immutable evidence or producer");
+  const [disarmed] = await db.execute(sql`SELECT
+    NOT EXISTS(SELECT 1 FROM sim_jobs descendant WHERE descendant.parent_job_id=${job.id}::uuid) AND
+    NOT EXISTS(SELECT 1 FROM result_attempts raw WHERE raw.sim_job_id=${job.id}::uuid OR raw.engine_job_id=${job.id}) AND
+    NOT EXISTS(SELECT 1 FROM solver_evidence_artifacts artifact WHERE artifact.sim_job_id=${job.id}::uuid OR artifact.engine_job_id=${job.id}) AND
+    NOT EXISTS(SELECT 1 FROM progressive_cfd_evidence WHERE attempt_token=${claim.token}::uuid) AND
+    NOT EXISTS(SELECT 1 FROM progressive_cfd_runtime_progress WHERE attempt_token=${claim.token}::uuid
+      AND (active_seconds<>0 OR solver_running)) AND
+    NOT EXISTS(SELECT 1 FROM progressive_cfd_attempts later
+      JOIN progressive_cfd_attempts cancelled ON cancelled.token=${claim.token}::uuid
+      WHERE later.unit_id=${unit.id}::uuid AND
+        (later.started_at,later.token)>(cancelled.started_at,cancelled.token)) AND
+    NOT EXISTS(SELECT 1 FROM progressive_cfd_units owned WHERE owned.lease_token=${claim.token}::uuid) AS value`);
+  requireUnused(disarmed?.value === true, "sibling continuation has evidence, descendants, runtime or newer ownership");
+  const [dispatch] = await db.execute<Row>(sql`SELECT d.*,p.status AS promise_status,p.registered_solver_id,p.airfoil_id,
+      p.simulation_preset_revision_id,p.aoa_count,p.response_payload,s.instance_id,s.revoked_at
+    FROM progressive_remote_dispatches d JOIN sync_sweep_promises p ON p.id=d.promise_id
+    JOIN registered_remote_solvers s ON s.id=d.solver_id WHERE d.sim_job_id=${job.id}::uuid
+    ${lock ? sql`FOR UPDATE OF d,p FOR SHARE OF s` : sql``}`);
+  requireUnused(dispatch && dispatch.solver_id === context.dispatch.solver_id && dispatch.registered_solver_id === dispatch.solver_id &&
+    dispatch.revoked_at === null && dispatch.promise_status === "cancelled" && dispatch.aoa_count === 1 &&
+    dispatch.airfoil_id === job.airfoil_id && dispatch.simulation_preset_revision_id === job.simulation_preset_revision_id,
+  "sibling continuation changed its registered solver or cancelled physical promise");
+  assertProgressiveExecutionIdentity(job.id, job.engine_job_id, job.request_payload);
+  const envelope = verifyProgressiveRemoteExecution(dispatch.envelope, { executionId: job.id, solverId: dispatch.solver_id,
+    promiseId: dispatch.promise_id, contentSignature: dispatch.content_signature });
+  const owned = envelope.scope.units[0], continuation = envelope.scope.continuation;
+  requireUnused(continuation, "sibling child is not an explicitly assigned continuation");
+  requireUnused(envelope.scope.units.length === 1 && owned.unitId === unit.id && owned.alpha === unit.aoa_deg && owned.token === claim.token &&
+    envelope.scope.epochId === epoch.id && envelope.scope.generationId === scope.generation_id &&
+    envelope.scope.targetId === scope.work.target_id && envelope.scope.stage === scope.work.stage && envelope.scope.stage === 3 &&
+    envelope.scope.recipeId === claim.execution_recipe_id && same(envelope.scope, job.request_payload.progressive) &&
+    same(envelope.request, job.request_payload.engineRequest) && same(envelope.request.aoa, { angles: [unit.aoa_deg] }) &&
+    continuation.extensionId === unit.id && continuation.sourceResultAttemptId === source.result_attempt_id &&
+    continuation.engineJobId === producer.id && continuation.engineCaseSlug === source.engine_case_slug &&
+    continuation.extensionSeconds === extension.extension_seconds,
+  "sibling continuation changed its single-angle signed assignment or exact saved source");
+  const [recipe] = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_execution_recipes WHERE id=${claim.execution_recipe_id}
+    ${lock ? sql`FOR SHARE` : sql``}`);
+  requireUnused(recipe && recipe.execution_revision_id === job.simulation_preset_revision_id &&
+    recipe.source_revision_id === scope.source_revision_id && recipe.recipe.selection?.solver === context.recipe.recipe.selection?.solver &&
+    analysisContentHash({ sourceRevisionId: recipe.source_revision_id, recipe: recipe.recipe }) === recipe.id,
+  "sibling continuation changed its independently bound execution recipe");
+  for (const key of ["expected_engine", "airfoil", "fluid", "flow_state", "roughness", "mesh", "urans_mesh", "urans_precalc_mesh",
+    "solver", "speeds", "chord_lengths"] as const)
+    requireUnused(same(envelope.request[key] ?? null, context.dispatch.envelope.request[key] ?? null),
+      "sibling continuation differs from its producer's physical or numerical request");
+  const [runtime] = await db.execute<Row>(sql`SELECT r.*,progressive_unused_material_runtime_pin(r) AS runtime_pin,
+      r.observed_at=(r.observation->>'observed_at')::timestamptz AS exact_time FROM progressive_cfd_runtime_progress r
+    WHERE attempt_token=${claim.token}::uuid ${lock ? sql`FOR SHARE` : sql``}`);
+  // A no-start cancellation need not emit runtime progress. If a row exists,
+  // pin and authenticate that child's own zero observation, never its parent's.
+  requireUnused(!runtime || (runtime.engine_job_id === job.id && runtime.active_seconds === 0 && runtime.solver_running === false &&
+    runtime.limit_seconds === owned.activeBudgetSeconds && runtime.observation.job_id === job.id &&
+    runtime.observation.case?.aoa_deg === unit.aoa_deg && runtime.observation.case?.chord === envelope.request.chord_lengths![0] &&
+    runtime.observation.case?.speed === envelope.request.speeds![0] && runtime.observation.case?.limit_seconds === owned.activeBudgetSeconds &&
+    runtime.observation.case?.solver_active_seconds === 0 && runtime.observation.case?.solver_running === false &&
+    runtime.exact_time === true && SHA.test(runtime.runtime_pin) && analysisContentHash(runtime.observation) === runtime.observation_signature),
+  "sibling continuation has a changed or foreign runtime observation");
+  const stops = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_execution_stops WHERE sim_job_id=${job.id}::uuid
+    LIMIT 2 ${lock ? sql`FOR SHARE` : sql``}`);
+  requireUnused(stops.length === 1, "sibling continuation requires one independent stopped assignment");
+  const stop = stops[0];
+  validateProgressiveExecutionStopProof(stop.proof);
+  requireUnused(stop.engine_job_id === job.id && stop.epoch_id === epoch.id && stop.proof.job_id === job.id &&
+    stop.proof.ownership_basis === "never_started_cancellation_fence" && stop.proof.fence === "cancel_marker" &&
+    analysisContentHash(stop.proof) === stop.proof_signature,
+  "sibling continuation lacks its exact authenticated never-started cancellation fence");
+  const [promiseIdle] = await db.execute(sql`SELECT
+    NOT EXISTS(SELECT 1 FROM sync_sweep_promise_points WHERE promise_id=${dispatch.promise_id}::uuid AND status='active') AND
+    NOT EXISTS(SELECT 1 FROM sync_remote_promise_cancellations WHERE promise_id=${dispatch.promise_id}::uuid AND state<>'delivered') AS value`);
+  requireUnused(promiseIdle?.value === true, "sibling continuation promise is not disarmed");
+  const headers = await db.execute<Row>(sql`SELECT r.sequence,r.content_signature,r.archive_bundle_id,r.archived_at,r.result_payload_hash,
+      concat_ws(':',r.tableoid,r.xmin,r.ctid) AS tuple_version FROM progressive_remote_reports r
+    WHERE r.sim_job_id=${job.id}::uuid ORDER BY r.sequence LIMIT 2 ${lock ? sql`FOR SHARE OF r` : sql``}`);
+  const bundles = await db.execute<Row>(sql`SELECT * FROM public.progressive_report_archive_bundles
+    WHERE source_kind='remote' AND sim_job_id=${job.id}::uuid ORDER BY id LIMIT 2 ${lock ? sql`FOR SHARE` : sql``}`);
+  const members = await db.execute<Row>(sql`SELECT * FROM public.progressive_report_archive_members
+    WHERE source_kind='remote' AND member_kind='report' AND sim_job_id=${job.id}::uuid
+    ORDER BY sequence LIMIT 2 ${lock ? sql`FOR SHARE` : sql``}`);
+  requireUnused(headers.length === 1 && bundles.length === 1 && members.length === 1,
+    "sibling continuation requires exactly one archived cancellation report");
+  const header = headers[0], bundle = bundles[0], member = members[0];
+  requireUnused(Number(header.sequence) === 1 && header.archive_bundle_id === bundle.id && header.archived_at !== null &&
+    header.result_payload_hash === null && member.bundle_id === bundle.id && Number(member.sequence) === 1 &&
+    member.content_signature === header.content_signature && bundle.archive_format === "jsonl" && bundle.verified_at !== null &&
+    Number(bundle.member_count) === 1 && Number(bundle.first_sequence) === 1 && Number(bundle.last_sequence) === 1 &&
+    Number.isSafeInteger(Number(member.report_byte_size)) && Number(member.report_byte_size) > 0 &&
+    Number(member.report_byte_size) <= MAX_REPORT_BYTES && Number(bundle.stored_byte_size) <= MAX_HISTORY_BYTES,
+  "sibling continuation changed its exact sequence-one archived member custody");
+  memberIdentity(bundle, member);
+  return { job, claim, unit, extension, source, dispatch, recipe, runtime: runtime ?? null, stop, header, bundle, member };
+}
+
 /** Cheap indexed, bounded reads also serve as the locked compare-and-swap.
  * The report headers pin heap/storage identity without expanding cold bodies. */
 async function state(db: DB, chosen: UnusedMaterialClaimSelection, lock: boolean) {
@@ -142,8 +290,7 @@ async function state(db: DB, chosen: UnusedMaterialClaimSelection, lock: boolean
         AND (raw.valid_for_polar OR accepted.state='accepted' OR result_accepted.state='accepted')) AS accepted,
     EXISTS(SELECT 1 FROM solver_evidence_artifacts WHERE sim_job_id=${latest.sim_job_id}::uuid AND aoa_deg=${unit.aoa_deg}) AS artifacts,
     EXISTS(SELECT 1 FROM progressive_cfd_units sibling WHERE sibling.work_id=${work.id}::uuid AND sibling.aoa_deg=${unit.aoa_deg}
-      AND sibling.id<>${unit.id}::uuid) AS duplicate,
-    EXISTS(SELECT 1 FROM sim_jobs child WHERE child.parent_job_id=${latest.sim_job_id}::uuid) AS child`);
+      AND sibling.id<>${unit.id}::uuid) AS duplicate`);
   requireUnused(exclusions?.replay === false, "receipt already exists; replay is forbidden");
   requireUnused(exclusions && Object.values(exclusions).every(v => v === false), "extension, evidence, duplicate angle or newer work exists");
   const recipes = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_execution_recipes
@@ -275,7 +422,15 @@ async function state(db: DB, chosen: UnusedMaterialClaimSelection, lock: boolean
       Number(b.first_sequence) === Number(group[0].sequence) && Number(b.last_sequence) === Number(group.at(-1)!.sequence),
     "bundle lacks complete verified remote JSONL member custody");
   }
-  return { epoch, campaign, scope, attempts, plans, claims, recipes, jobs, dispatches, stops, runtime, diagnostic, guards, headers, bundles, members };
+  // The producer has already been locked above on apply. Rechecking children
+  // here cannot miss a child inserted between the early exclusions and that lock.
+  const sibling = await unrelatedCancelledContinuation(db, { epoch, campaign, scope, producer: child, dispatch: d,
+    recipe: currentRecipe }, lock);
+  if (sibling) requireUnused(headers.length + 1 <= MAX_REPORTS && bundles.length + 1 <= MAX_BUNDLES &&
+    bytes.reduce((n, size) => n + size, 0) + Number(sibling.member.report_byte_size) <= MAX_HISTORY_BYTES,
+  "combined sibling and producer proof exceeds the existing history bounds");
+  return { epoch, campaign, scope, attempts, plans, claims, recipes, jobs, dispatches, stops, runtime, diagnostic, guards, headers, bundles, members,
+    ...(sibling ? { sibling } : {}) };
 }
 
 /** Same fields as the canonical registered reader, including the selected
@@ -365,7 +520,7 @@ export async function recoverUnusedProgressiveMaterialClaim(db: DB, input: Unuse
   "latest signed report is not the exact cancelled terminal stop/counter");
   // A real exhausted other angle explains the batch stop; no whole-job
   // never-started exception is used, since other angles did run.
-  const guard = prepared.guards.find(g => finalReport.result!.polars.some(p =>
+  const authenticGuard = (g: Row) => finalReport.result!.polars.some(p =>
     [...p.points, ...(p.attempts ?? [])].some(point => {
       const allocated = envelope.scope.units.find(u => u.token === g.attempt_token && u.alpha === g.aoa_deg);
       return allocated && allocated.unitId === g.unit_id && g.execution_recipe_id === envelope.scope.recipeId &&
@@ -377,15 +532,51 @@ export async function recoverUnusedProgressiveMaterialClaim(db: DB, input: Unuse
         g.simulation_preset_revision_id === prepared.recipes.find(r => r.id === envelope.scope.recipeId)?.execution_revision_id &&
         analysisContentHash(projectSignedProgressivePoint(point, p, envelope, finalReport.result!.engine,
           finalReport.result!.mesh_recovery_version).evidencePayload) === g.evidence_signature;
-    })));
+    }));
+  const guard = prepared.guards.find(authenticGuard);
   requireUnused(guard, "cancelled report does not authenticate the other angle's exhausted physical budget guard");
+  let siblingProof: Record<string, unknown> | undefined;
+  if (prepared.sibling) {
+    const sibling = prepared.sibling;
+    requireUnused(authenticGuard(sibling.source), "sibling continuation source is not authenticated by its producer's signed exhausted point");
+    const assignment = verifyProgressiveRemoteExecution(sibling.dispatch.envelope, { executionId: sibling.job.id,
+      solverId: sibling.dispatch.solver_id, promiseId: sibling.dispatch.promise_id, contentSignature: sibling.dispatch.content_signature });
+    const identity = memberIdentity(sibling.bundle, sibling.member);
+    let checkedSibling = false;
+    const visited = await visitInstalledRemoteJsonl(identity, { executionId: sibling.job.id, solverId: sibling.dispatch.solver_id,
+      promiseId: sibling.dispatch.promise_id, assignmentSignature: sibling.dispatch.content_signature }, entry => {
+      requireUnused(!checkedSibling && entry.kind === "report" && entry.sourceKind === "remote" && entry.executionId === sibling.job.id &&
+        entry.sequence === 1 && entry.contentSignature === sibling.header.content_signature,
+      "sibling continuation archive contains a foreign or duplicate cancellation report");
+      const bytes = reportTextIdentity(entry.reportText);
+      requireUnused(bytes.sha256 === sibling.member.report_sha256 && bytes.byteSize === Number(sibling.member.report_byte_size) &&
+        bytes.byteSize <= MAX_REPORT_BYTES, "sibling cancellation report changed its authenticated bytes");
+      const validated = validateProgressiveRemoteReport(reportValidationValue(parseReportJson(entry.reportText)), assignment);
+      const report = validated.report;
+      requireUnused(validated.contentSignature === sibling.header.content_signature && report.sequence === 1 &&
+        report.status.state === "cancelled" && report.status.completed_cases === 0 && report.status.total_cases === 0 &&
+        report.result === null && same(report.stopProof, sibling.stop.proof) &&
+        (!report.status.solver_budget_progress || report.status.solver_budget_progress.cases.every(c =>
+          c.solver_active_seconds === 0 && c.solver_running === false)),
+      "sibling continuation report does not independently prove its exact never-started cancellation");
+      checkedSibling = true;
+    });
+    requireUnused(visited && checkedSibling, "registered sibling cancellation archive proof is incomplete");
+    siblingProof = json({ executionId: sibling.job.id, unitId: sibling.unit.id, attemptToken: sibling.claim.token,
+      sourceAttemptToken: sibling.source.attempt_token, sourceResultAttemptId: sibling.source.result_attempt_id,
+      sourceEvidenceSignature: sibling.source.evidence_signature, producerExecutionId: sibling.source.engine_job_id,
+      solverId: sibling.dispatch.solver_id, promiseId: sibling.dispatch.promise_id,
+      assignmentSignature: sibling.dispatch.content_signature, stopSignature: sibling.stop.proof_signature,
+      archive: { bundleId: sibling.bundle.id, identity }, stateSignature: analysisContentHash(json(sibling)) });
+  }
   const header = prepared.headers.at(-1)!;
   const source = json({ executionId: chosen.executionId, sequence: Number(header.sequence), contentSignature: header.content_signature,
     solverId: dispatch.solver_id, instanceId: dispatch.instance_id, promiseId: dispatch.promise_id,
     assignmentSignature: dispatch.content_signature, archive: terminal.member, runtimeSha256: prepared.runtime.runtime_pin,
     history: { reportCount: prepared.headers.length, bundleCount: prepared.bundles.length,
       rootIds: prepared.bundles.map(b => b.id), rootsSha256: analysisContentHash(json(prepared.bundles)),
-      headersSha256: analysisContentHash(json(prepared.headers)), membersSha256: analysisContentHash(json(prepared.members)) } });
+      headersSha256: analysisContentHash(json(prepared.headers)), membersSha256: analysisContentHash(json(prepared.members)) },
+    ...(siblingProof ? { siblingContinuation: siblingProof } : {}) });
   const unsigned = { kind: KIND, selection: chosen, stateSignature: analysisContentHash(json(prepared)), source };
   const manifest: UnusedMaterialClaimManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
   if (options.manifest) requireUnused(same(options.manifest, manifest), "preview pins changed; nothing was applied");

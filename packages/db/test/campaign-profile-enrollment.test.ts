@@ -8383,15 +8383,15 @@ describe("progressive execution stop and settlement", () => {
           const writableCopy = (tx: DB) => tx.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS
             SELECT * FROM public.progressive_remote_reports WHERE sim_job_id=${chosen.executionId}::uuid`);
           const objects = new Map<string, Buffer>();
-          const archiveRows = async (tx: DB, format: "jsonl" | "shared-result-v1" = "jsonl") => {
+          const archiveRows = async (tx: DB, format: "jsonl" | "shared-result-v1" = "jsonl", executionId = chosen.executionId) => {
             const sources = await tx.execute<{ sequence: number; content_signature: string; text: string }>(sql`
               SELECT sequence,content_signature,public.resolve_progressive_report(to_jsonb(r))::text AS text
-              FROM progressive_remote_reports r WHERE r.sim_job_id=${chosen.executionId}::uuid AND r.archive_bundle_id IS NULL ORDER BY sequence`);
+              FROM progressive_remote_reports r WHERE r.sim_job_id=${executionId}::uuid AND r.archive_bundle_id IS NULL ORDER BY sequence`);
             const roots: string[] = [];
             for (let offset = 0; offset < sources.length; offset += 128) {
               const members = sources.slice(offset, offset + 128).map(s => ({ ...s, ...reportTextIdentity(s.text) }));
               const bytes = gzipSync(members.map(m => JSON.stringify({ kind: "report", sourceKind: "remote",
-                executionId: fallback.engineJobId, sequence: Number(m.sequence), contentSignature: m.content_signature,
+                executionId, sequence: Number(m.sequence), contentSignature: m.content_signature,
                 reportSha256: m.sha256, reportByteSize: m.byteSize }).slice(0, -1) + ',"report":' + m.text + '}\n').join(""));
               const bundleId = randomUUID(), objectKey = `unused-material/${bundleId}.jsonl.gz`;
               roots.push(bundleId);
@@ -8399,16 +8399,16 @@ describe("progressive execution stop and settlement", () => {
               await tx.execute(sql`INSERT INTO public.progressive_report_archive_bundles
                 (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,
                   member_count,first_sequence,last_sequence,verified_at,archive_format)
-                VALUES(${bundleId}::uuid,'remote',${fallback.composed.jobId}::uuid,'isolated-unused-material',${objectKey},'7',
+                VALUES(${bundleId}::uuid,'remote',${executionId}::uuid,'isolated-unused-material',${objectKey},'7',
                   ${createHash("sha256").update(bytes).digest("hex")},${bytes.length},${crc32c(bytes)},${members.length},
                   ${members[0].sequence},${members.at(-1)!.sequence},clock_timestamp(),${format})`);
               await tx.execute(sql`INSERT INTO public.progressive_report_archive_members
                 (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
-                VALUES ${sql.join(members.map(m => sql`(${bundleId}::uuid,'remote',${fallback.composed.jobId}::uuid,${m.sequence},'report',
+                VALUES ${sql.join(members.map(m => sql`(${bundleId}::uuid,'remote',${executionId}::uuid,${m.sequence},'report',
                   ${m.content_signature},${m.sha256},${m.byteSize})`), sql`,`)}`);
               await tx.execute(sql`UPDATE progressive_remote_reports SET report=public.progressive_report_compact_header(report),
                 archive_bundle_id=${bundleId}::uuid,archived_at=clock_timestamp(),result_payload_hash=NULL
-                WHERE sim_job_id=${chosen.executionId}::uuid AND sequence IN (${sql.join(members.map(m => sql`${m.sequence}`), sql`,`)})`);
+                WHERE sim_job_id=${executionId}::uuid AND sequence IN (${sql.join(members.map(m => sql`${m.sequence}`), sql`,`)})`);
             }
             return roots;
           };
@@ -8524,6 +8524,203 @@ describe("progressive execution stop and settlement", () => {
             await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow("preview pins changed");
             throw drift;
           })).rejects.toBe(drift);
+          const addUnusedSibling = async (tx: DB, changeReport?: (report: ProgressiveRemoteReport) => void) => {
+            const id = randomUUID(), token = randomUUID(), promiseId = randomUUID();
+            const [existing] = await tx.execute(sql`SELECT * FROM progressive_cfd_budget_extensions WHERE unit_id=${exhausted.id}::uuid`);
+            if (existing) expect(existing).toMatchObject({ source_attempt_token: exhausted.token,
+              source_result_attempt_id: raw.id, source_engine_job_id: fallback.engineJobId, source_engine_case_slug: point.case_slug });
+            const seconds = Number(existing?.extension_seconds ?? 60);
+            const owned = envelope.scope.units.find(unit => unit.token === exhausted.token)!;
+            const scope = { ...envelope.scope, executionId: id, tokens: [token], units: [{ ...owned, token, activeBudgetSeconds: seconds }],
+              continuation: { extensionId: exhausted.id, sourceResultAttemptId: raw.id, engineJobId: fallback.engineJobId,
+                engineCaseSlug: point.case_slug, extensionSeconds: seconds } };
+            const request: PolarRequest = { ...envelope.request, execution_id: id, aoa: { angles: [exhausted.alpha] },
+              continue_from: { engine_job_id: fallback.engineJobId, case_slug: point.case_slug }, budget_override_s: seconds,
+              expected_urans_recovery_version: 2, resources: { ...envelope.request.resources, case_solver_budget_seconds: seconds,
+                case_solver_allocations: [{ chord: polar.chord, speed: polar.speed, aoa_deg: exhausted.alpha, limit_seconds: seconds }] } };
+            const assigned = sealProgressiveRemoteExecution({ solverId, promiseId, scope, request });
+            await tx.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,parent_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,
+              campaign_id,reference_chord_m,status,engine_state,total_cases,completed_cases,request_payload,"ingestedAt")
+              SELECT ${id}::uuid,${id},id,airfoil_id,bc_ids,simulation_preset_revision_id,campaign_id,reference_chord_m,
+                'cancelled','cancelled',1,0,request_payload||${JSON.stringify({ engineRequest: request, progressive: assigned.scope })}::jsonb,
+                clock_timestamp() FROM sim_jobs WHERE id=${fallback.composed.jobId}::uuid`);
+            await tx.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,sim_job_id,lease_until,
+              outcome,active_seconds,finished_at,error) VALUES(${token}::uuid,${exhausted.id}::uuid,'never-started sibling fixture',
+              ${assigned.scope.recipeId},${id}::uuid,clock_timestamp(),'cancelled',0,clock_timestamp(),'cancelled without physical work')`);
+            await tx.execute(sql`UPDATE progressive_cfd_units SET attempts=attempts+1 WHERE id=${exhausted.id}::uuid`);
+            await tx.execute(sql`INSERT INTO progressive_cfd_budget_extensions(unit_id,source_attempt_token,source_result_attempt_id,
+              source_evidence_signature,source_engine_job_id,source_engine_case_slug,extension_seconds,policy_version,state,
+              claim_attempt_token,claimed_at,consumed_at)
+              SELECT ${exhausted.id}::uuid,${exhausted.token}::uuid,${raw.id}::uuid,evidence_signature,${fallback.engineJobId},
+                ${point.case_slug},${seconds},'progressive-precise-budget-extension-v1','exhausted',${token}::uuid,clock_timestamp(),clock_timestamp()
+              FROM progressive_cfd_evidence WHERE attempt_token=${exhausted.token}::uuid AND result_attempt_id=${raw.id}::uuid
+              ON CONFLICT(unit_id) DO UPDATE SET state='exhausted',claim_attempt_token=excluded.claim_attempt_token,
+                claimed_at=excluded.claimed_at,consumed_at=excluded.consumed_at`);
+            await tx.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
+              SELECT ${promiseId}::uuid,${solverId}::uuid,airfoil_id,simulation_preset_revision_id,1,clock_timestamp()+interval '1 hour'
+              FROM sim_jobs WHERE id=${id}::uuid`);
+            await tx.execute(sql`INSERT INTO sync_sweep_promise_points(promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+              SELECT ${promiseId}::uuid,airfoil_id,simulation_preset_revision_id,${exhausted.alpha},'cancelled' FROM sim_jobs WHERE id=${id}::uuid`);
+            await tx.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+              VALUES(${id}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${assigned.contentSignature},${JSON.stringify(assigned)}::jsonb)`);
+            const proof = { ...executionStopProof(id), observed_at: new Date().toISOString(),
+              ownership_basis: 'never_started_cancellation_fence' as const, fence: 'cancel_marker' as const };
+            const report: ProgressiveRemoteReport = { version: 1, solverId, promiseId, executionId: id,
+              assignmentSignature: assigned.contentSignature, sequence: 1,
+              status: { job_id: id, state: 'cancelled', completed_cases: 0, total_cases: 0 }, result: null, stopProof: proof };
+            changeReport?.(report);
+            await storeProgressiveRemoteReport(tx, { solverId, promiseId, executionId: id, report });
+            await acknowledgeProgressiveCfdExecutionStop(tx, { simJobId: id, proof });
+            await tx.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
+            await archiveRows(tx, 'jsonl', id);
+            return { id, token, promiseId, assigned, report };
+          };
+          const siblingCase = new Error('rollback independent never-started sibling proof');
+          await expect(db.transaction(async rawTx => {
+            const tx = rawTx as unknown as DB;
+            await archiveRows(tx);
+            const sibling = await addUnusedSibling(tx);
+            const reviewed = await recover(tx, chosen);
+            expect(reviewed).toMatchObject({ outcome: 'eligible', requeued: false });
+            expect(reviewed.manifest.source.siblingContinuation).toMatchObject({ executionId: sibling.id, unitId: exhausted.id,
+              attemptToken: sibling.token, sourceAttemptToken: exhausted.token, sourceResultAttemptId: raw.id,
+              producerExecutionId: fallback.engineJobId, solverId, promiseId: sibling.promiseId,
+              assignmentSignature: sibling.assigned.contentSignature });
+            await expect(recover(tx, chosen, { apply: true, manifest: preview.manifest })).rejects.toThrow('preview pins changed');
+            const siblingState = () => tx.execute(sql`SELECT
+              (SELECT to_jsonb(j) FROM sim_jobs j WHERE j.id=${sibling.id}::uuid) AS job,
+              (SELECT to_jsonb(a) FROM progressive_cfd_attempts a WHERE a.token=${sibling.token}::uuid) AS claim,
+              (SELECT to_jsonb(u) FROM progressive_cfd_units u WHERE u.id=${exhausted.id}::uuid) AS unit,
+              (SELECT to_jsonb(e) FROM progressive_cfd_budget_extensions e WHERE e.unit_id=${exhausted.id}::uuid) AS extension`);
+            const unchangedSibling = await siblingState();
+            const refuseSibling = async (name: string, mutation: SQL | ((connection: DB) => Promise<void>)) => {
+              const refused = new Error(name);
+              await expect(tx.transaction(async nested => {
+                const bad = nested as unknown as DB;
+                if (typeof mutation === 'function') await mutation(bad);
+                else await bad.execute(mutation);
+                await expect(recover(bad, chosen), `${name}: preview`).rejects.toThrow();
+                await expect(recover(bad, chosen, { apply: true, manifest: reviewed.manifest }), `${name}: apply`).rejects.toThrow();
+                expect(await bad.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
+                throw refused;
+              })).rejects.toBe(refused);
+            };
+            for (const [name, mutation] of [
+              ['running child', sql`UPDATE sim_jobs SET status='running' WHERE id=${sibling.id}::uuid`],
+              ['child completed a case', sql`UPDATE sim_jobs SET completed_cases=1 WHERE id=${sibling.id}::uuid`],
+              ['child has two cases', sql`UPDATE sim_jobs SET total_cases=2 WHERE id=${sibling.id}::uuid`],
+              ['child not ingested', sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${sibling.id}::uuid`],
+              ['child ingestion lease', sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()} WHERE id=${sibling.id}::uuid`],
+              ['positive child time', sql`UPDATE progressive_cfd_attempts SET active_seconds=1e-9 WHERE token=${sibling.token}::uuid`],
+              ['failed child instead of cancelled', sql`UPDATE progressive_cfd_attempts SET outcome='failed' WHERE token=${sibling.token}::uuid`],
+              ['foreign zero runtime', sql`INSERT INTO progressive_cfd_runtime_progress
+                SELECT (jsonb_populate_record(NULL::progressive_cfd_runtime_progress,to_jsonb(original)||
+                  jsonb_build_object('attempt_token',${sibling.token}::uuid))).*
+                FROM progressive_cfd_runtime_progress original WHERE original.attempt_token=${target.token}::uuid`],
+              ['child promise active', sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${sibling.promiseId}::uuid`],
+              ['child promise expired instead of cancelled', sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${sibling.promiseId}::uuid`],
+              ['child lacks registered promise owner', sql`UPDATE sync_sweep_promises SET registered_solver_id=NULL WHERE id=${sibling.promiseId}::uuid`],
+              ['extension still consumed', sql`UPDATE progressive_cfd_budget_extensions SET state='consumed' WHERE unit_id=${exhausted.id}::uuid`],
+              ['extension source signature drift', sql`UPDATE progressive_cfd_budget_extensions SET source_evidence_signature=${'0'.repeat(64)}
+                WHERE unit_id=${exhausted.id}::uuid`],
+              ['extension owns another claim', sql`UPDATE progressive_cfd_budget_extensions SET claim_attempt_token=${target.token}::uuid
+                WHERE unit_id=${exhausted.id}::uuid`],
+              ['sibling reacquired lease', sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${randomUUID()}::uuid,
+                lease_owner='new sibling owner',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${exhausted.id}::uuid`],
+              ['missing independent stop', sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${sibling.id}::uuid`],
+              ['missing independent report', sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${sibling.id}::uuid`],
+              ['child has a stored attempt', sql`INSERT INTO result_attempts
+                SELECT (jsonb_populate_record(NULL::result_attempts,to_jsonb(original)||jsonb_build_object('id',${randomUUID()}::uuid,
+                  'sim_job_id',${sibling.id}::uuid,'engine_job_id',${sibling.id}::text))).*
+                FROM result_attempts original WHERE original.id=${raw.id}::uuid`],
+              ['second child', sql`INSERT INTO sim_jobs(id,parent_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,status)
+                SELECT ${randomUUID()}::uuid,${fallback.composed.jobId}::uuid,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,'cancelled'
+                FROM sim_jobs WHERE id=${sibling.id}::uuid`],
+              ['child descendant', sql`INSERT INTO sim_jobs(id,parent_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,status)
+                SELECT ${randomUUID()}::uuid,${sibling.id}::uuid,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,'cancelled'
+                FROM sim_jobs WHERE id=${sibling.id}::uuid`],
+            ] as const) await refuseSibling(name, mutation);
+            for (const [name, change] of [
+              ['another epoch', (s: typeof sibling.assigned) => { s.scope.epochId = randomUUID(); }],
+              ['another generation', (s: typeof sibling.assigned) => { s.scope.generationId = randomUUID(); }],
+              ['another target', (s: typeof sibling.assigned) => { s.scope.targetId = 'f'.repeat(64); }],
+              ['the omitted angle', (s: typeof sibling.assigned) => {
+                s.scope.units[0].alpha = target.alpha; s.request.aoa = { angles: [target.alpha] };
+                s.request.resources!.case_solver_allocations![0].aoa_deg = target.alpha;
+              }],
+              ['another stage', (s: typeof sibling.assigned) => { s.scope.stage = 2; s.request.solver!.urans_fidelity = 'precalc'; }],
+            ] as const) await refuseSibling(`signed sibling scope: ${name}`, async bad => {
+              const next = structuredClone(sibling.assigned);
+              change(next);
+              const assigned = sealProgressiveRemoteExecution(next);
+              await bad.execute(sql`UPDATE progressive_remote_dispatches SET envelope=${JSON.stringify(assigned)}::jsonb,
+                content_signature=${assigned.contentSignature} WHERE sim_job_id=${sibling.id}::uuid`);
+              await bad.execute(sql`UPDATE sim_jobs SET request_payload=request_payload||
+                ${JSON.stringify({ engineRequest: assigned.request, progressive: assigned.scope })}::jsonb WHERE id=${sibling.id}::uuid`);
+            });
+            await refuseSibling('a second cancelled child claim', async bad => {
+              const extra = randomUUID();
+              await bad.execute(sql`INSERT INTO progressive_cfd_units
+                SELECT (jsonb_populate_record(NULL::progressive_cfd_units,to_jsonb(original)||
+                  jsonb_build_object('id',${extra}::uuid,'aoa_deg',4,'ordinal',99,'attempts',1))).*
+                FROM progressive_cfd_units original WHERE original.id=${exhausted.id}::uuid`);
+              await bad.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,sim_job_id,
+                lease_until,outcome,active_seconds,finished_at) VALUES(${randomUUID()}::uuid,${extra}::uuid,'extra cancelled fixture',
+                ${sibling.assigned.scope.recipeId},${sibling.id}::uuid,clock_timestamp(),'cancelled',0,clock_timestamp())`);
+            });
+            await refuseSibling('a second archived cancellation report', async bad => {
+              await storeProgressiveRemoteReport(bad, { solverId, promiseId: sibling.promiseId, executionId: sibling.id,
+                report: { ...sibling.report, sequence: 2 } });
+              await archiveRows(bad, 'jsonl', sibling.id);
+            });
+            await refuseSibling('independent stop has another ownership basis', async bad => {
+              const proof = { ...sibling.report.stopProof!, ownership_basis: 'recorded_execution_namespace' };
+              await bad.execute(sql`WITH removed AS (DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${sibling.id}::uuid RETURNING *)
+                INSERT INTO progressive_cfd_execution_stops SELECT (jsonb_populate_record(NULL::progressive_cfd_execution_stops,
+                  to_jsonb(removed)||jsonb_build_object('proof',${JSON.stringify(proof)}::jsonb,'proof_signature',${analysisContentHash(proof)}))).*
+                FROM removed`);
+            });
+            installProgressiveReportArchiveReader({ read, visitRemoteJsonl: async (...args) =>
+              args[0].executionId === sibling.id ? false : visit(...args) });
+            try {
+              await expect(recover(tx, chosen)).rejects.toThrow('sibling cancellation archive proof is incomplete');
+              await expect(recover(tx, chosen, { apply: true, manifest: reviewed.manifest })).rejects.toThrow('sibling cancellation archive proof is incomplete');
+            } finally { installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit }); }
+            const cas = new Error('rollback child change during archive read');
+            await expect(tx.transaction(async nested => {
+              const changed = nested as unknown as DB;
+              installProgressiveReportArchiveReader({ read, visitRemoteJsonl: async (...args) => {
+                const valid = await visit(...args);
+                if (args[0].executionId === sibling.id) await changed.execute(sql`UPDATE progressive_cfd_attempts
+                  SET error='changed after archive preparation' WHERE token=${sibling.token}::uuid`);
+                return valid;
+              } });
+              try {
+                await expect(recover(changed, chosen, { apply: true, manifest: reviewed.manifest })).rejects.toThrow('pins changed before apply');
+                throw cas;
+              } finally { installProgressiveReportArchiveReader({ read, visitRemoteJsonl: visit }); }
+            })).rejects.toBe(cas);
+            expect(await recover(tx, chosen, { apply: true, manifest: reviewed.manifest })).toMatchObject({ outcome: 'recorded', requeued: false });
+            expect(await retained()).toEqual(before);
+            expect(await siblingState()).toEqual(unchangedSibling);
+            expect(await tx.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${target.id}::uuid`)).toEqual([{ state: 'gap' }]);
+            expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${exhausted.id}::uuid`)).toEqual([]);
+            throw siblingCase;
+          })).rejects.toBe(siblingCase);
+          for (const [name, change] of [
+            ['signed child declares one case', (r: ProgressiveRemoteReport) => { r.status.total_cases = 1; }],
+            ['signed child has a result', (r: ProgressiveRemoteReport) => { r.result = { job_id: r.executionId, state: 'cancelled', polars: [] }; }],
+          ] as const) {
+            const refused = new Error(name);
+            await expect(db.transaction(async rawTx => {
+              const tx = rawTx as unknown as DB;
+              await archiveRows(tx);
+              await addUnusedSibling(tx, change);
+              await expect(recover(tx, chosen), name).rejects.toThrow('independently prove');
+              expect(await tx.execute(sql`SELECT id FROM progressive_unused_material_claims WHERE unit_id=${target.id}::uuid`)).toEqual([]);
+              throw refused;
+            })).rejects.toBe(refused);
+          }
           // Reproduce the measured largest history: 4345 reports across 34
           // roots, with a member near 6,462,700 bytes and about 53 MiB in all.
           // Report variants and immutable catalog rows roll back together.
