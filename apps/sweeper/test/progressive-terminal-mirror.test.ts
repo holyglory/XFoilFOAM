@@ -20,7 +20,7 @@ import { createMinimalSolverFixture } from "../../../packages/db/test/solver-fix
 import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { withArchiveFixture } from "./progressive-report-archive-fixture";
-import { verifyDiagnosticMirror } from "./progressive-terminal-diagnostic-fixture";
+import { verifyDiagnosticMirror, verifyDiagnosticRepeatChain } from "./progressive-terminal-diagnostic-fixture";
 import { verifyCompletedResultMirror } from "./progressive-terminal-result-fixture";
 import { persistClaimedRemotePromise } from "../src/remote-solver";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
@@ -1893,6 +1893,20 @@ describe("registered terminal progressive mirror reconciliation", () => {
                     repeat,
                   ),
                 );
+            if (normalized && metadataOnlyDiagnostic)
+              for (const shape of [
+                // Production HZ: receipt 9, delivered repeat 10, empty signed
+                // heartbeat 11, and all eight diagnostics plus stop at 12.
+                { points: 8, first: 9, delivery: 10, heartbeat: 11, gap: 3 },
+                { points: 1, first: 2, delivery: 7, gap: 5 },
+                { points: 1, first: 2, delivery: 6, heartbeat: 4, gap: 5 },
+                { points: 1, first: 2, delivery: 10, gap: 8 },
+                { points: 1, first: 2, delivery: 11, gap: 9, overBound: true },
+                { points: 1, first: 2, delivery: 3, gap: 9, overBound: true },
+              ] as const)
+                await fork((c) => verifyDiagnosticRepeatChain(c,
+                  envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
+                  fixture.reports.at(-1)!.text, url, token, shape));
             if (normalized)
               for (const count of [2, 3] as const)
                 await fork((c) =>
