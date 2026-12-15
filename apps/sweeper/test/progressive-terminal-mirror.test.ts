@@ -30,6 +30,9 @@ import { acknowledgeLatestProgressiveRemoteStop } from "../src/progressive-remot
 import { recoverProgressiveCancelledRuntimeCharge, type CancelledRuntimeChargeSelection } from "@aerodb/db/progressive-cancelled-runtime-charge";
 import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 import { POLAR_COMPATIBILITY_VERSION, resolveRevisionMethodCompatibilityHash } from "@aerodb/db/polar-compatibility-cache";
+import { refreshPolarCacheForRevision } from "@aerodb/db/polar-cache";
+import { METHOD_COMPATIBILITY_HASH_VERSION } from "@aerodb/db/solver-implementations";
+import { methodCompatibilityHashForSnapshot, type SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
 
 const client = createClient({ max: 1 });
 afterAll(() => client.sql.end());
@@ -628,11 +631,37 @@ async function retainIndependentCanonical(fixture: CancellationFixture & { chose
   return { resultId,attemptId };
 }
 
+/** Distinct immutable revisions can share one method without owning results.
+ * Registry, scheduling and output identities are deliberately not method keys. */
+async function retainCanonicalRevisions(fixture: CancellationFixture & { chosen: CancelledRuntimeChargeSelection },
+  count: number, differentMesh = false) {
+  const { db,chosen } = fixture;
+  const [source] = await db.execute(sql`SELECT r.snapshot FROM simulation_preset_revisions r
+    JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id WHERE j.id=${chosen.executionId}::uuid`);
+  const snapshot = structuredClone(source.snapshot) as SimulationSetupSnapshot;
+  if (differentMesh) snapshot.mesh = { ...snapshot.mesh,cells:999 };
+  const hash = methodCompatibilityHashForSnapshot(snapshot),prefix = randomUUID();
+  const revisions = await db.execute<{ id: string }>(sql`WITH source AS (
+      SELECT r.* FROM simulation_preset_revisions r JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id
+      WHERE j.id=${chosen.executionId}::uuid
+    ), latest AS (SELECT max(revision_number) AS number FROM simulation_preset_revisions
+      WHERE preset_id=(SELECT preset_id FROM source))
+    INSERT INTO simulation_preset_revisions
+    SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(source)||jsonb_build_object(
+      'id',gen_random_uuid(),'revision_number',latest.number+ordinal.n,'signature_hash',${prefix}::text||ordinal.n,
+      'method_compatibility_hash_version',${METHOD_COMPATIBILITY_HASH_VERSION},'method_compatibility_hash',${hash}::text,
+      'is_canonical_method',false,'is_canonical_physics',false,
+      'snapshot',${JSON.stringify(snapshot)}::jsonb||jsonb_build_object('output',jsonb_build_object('name',${prefix}::text||ordinal.n))))).*
+    FROM source CROSS JOIN latest CROSS JOIN generate_series(1,${count}::int) ordinal(n) RETURNING id`);
+  expect(revisions).toHaveLength(count);
+  return revisions.map(r => r.id);
+}
+
 /** Use committed copies of only this fixture's rows for actual independent
  * transactions. The ordinary cases above retain all migrated public guards;
  * this schema carries the real charge constraints, indexes and trigger too. */
 async function raceCancelledCharge(fixture: CancellationFixture & { chosen: CancelledRuntimeChargeSelection },
-  admission: boolean | "publication" | "import" = false) {
+  admission: boolean | "publication" | "import" | "compatible publication" | "pointerless promotion" = false) {
   const { db,chosen,envelope } = fixture;
   const schema = `cancel_charge_${randomUUID().replaceAll("-","")}`;
   const racing = createClient({ max:3,connection:{ search_path:`${schema},pg_catalog,public` } });
@@ -677,9 +706,40 @@ async function raceCancelledCharge(fixture: CancellationFixture & { chosen: Canc
     await racing.db.execute(sql.raw(definition));
     await racing.db.execute(sql`CREATE TRIGGER progressive_cancelled_runtime_charge_guard BEFORE INSERT OR UPDATE OR DELETE
       ON ${table("progressive_cancelled_runtime_charges")} FOR EACH ROW EXECUTE FUNCTION ${sql.identifier(schema)}.guard_progressive_cancelled_runtime_charge()`);
+    const pointerless = admission === "pointerless promotion"
+      ? await retainIndependentCanonical({ ...fixture,db:racing.db },{
+        revisionId:(await retainCanonicalRevisions({ ...fixture,db:racing.db },1))[0],accepted:false,
+      }) : null;
+    if (pointerless) await racing.db.execute(sql`UPDATE results SET current_result_attempt_id=NULL,status='failed'
+      WHERE id=${pointerless.resultId}::uuid`);
     const { manifest } = await recoverProgressiveCancelledRuntimeCharge(racing.db,chosen);
-    if (admission === "publication" || admission === "import") {
+    if (pointerless) {
+      let held!: () => void,release!: () => void;
+      const acquired = new Promise<void>(resolve => { held = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      const writer = racing.db.transaction(async raw => {
+        const tx = raw as unknown as DB;
+        // Archive selection locks an existing pointerless failed cell directly.
+        // It need not take the compatibility/revision publication mutexes.
+        await tx.execute(sql`SELECT id FROM results WHERE id=${pointerless.resultId}::uuid FOR UPDATE`);
+        held();await resume;
+      });
+      try {
+        await Promise.race([acquired,writer.then(() => { throw new Error("row owner ended before acquiring its lock"); })]);
+        await expect(recoverProgressiveCancelledRuntimeCharge(racing.db,chosen,{ apply:true,manifest })).rejects.toThrow(/lock/);
+        expect(await racing.db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges`)).toHaveLength(0);
+        expect((await racing.db.transaction(tx => tx.execute(sql`SELECT pg_try_advisory_xact_lock(
+          hashtextextended('progressive-cfd-admission',0)) AS acquired`)))[0]).toEqual({ acquired:true });
+      } finally { release();await writer; }
+      expect((await recoverProgressiveCancelledRuntimeCharge(racing.db,chosen,{ apply:true,manifest })).outcome).toBe("recorded");
+      return;
+    }
+    if (admission === "publication" || admission === "import" || admission === "compatible publication") {
       const [job] = await racing.db.execute(sql`SELECT airfoil_id,simulation_preset_revision_id FROM sim_jobs WHERE id=${jobId}::uuid`);
+      // Start the real publication entry on a revision with no evidence, after
+      // preview. Its aggregate lock must protect even an unseen compatible cell.
+      const revisionId = admission === "compatible publication"
+        ? (await retainCanonicalRevisions({ ...fixture,db:racing.db },1))[0] : String(job.simulation_preset_revision_id);
       const hash = await resolveRevisionMethodCompatibilityHash(racing.db,String(job.simulation_preset_revision_id));
       const key = admission === "publication"
         ? `polar-compatibility:${POLAR_COMPATIBILITY_VERSION}:${job.airfoil_id}:${hash}`
@@ -687,7 +747,12 @@ async function raceCancelledCharge(fixture: CancellationFixture & { chosen: Canc
       let held!: () => void,release!: () => void;
       const acquired = new Promise<void>(resolve => { held = resolve; });
       const resume = new Promise<void>(resolve => { release = resolve; });
-      const writer = racing.db.transaction(async raw => {
+      const stopPublisher = new Error("stop real publisher after its ordered lock boundary");
+      const writer = admission === "compatible publication"
+        ? refreshPolarCacheForRevision(racing.db,String(job.airfoil_id),revisionId,{
+          beforeEvidenceLoad:async () => { held();await resume;throw stopPublisher; },
+        }).then(() => { throw new Error("Expected bounded publisher fixture to roll back"); },error => { expect(error).toBe(stopPublisher); })
+        : racing.db.transaction(async raw => {
         const tx = raw as unknown as DB;
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key},0))`);
         held();
@@ -701,7 +766,11 @@ async function raceCancelledCharge(fixture: CancellationFixture & { chosen: Canc
         expect(await racing.db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges`)).toHaveLength(0);
         expect(await racing.db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts WHERE token=${chosen.attemptToken}::uuid`))
           .toEqual([{ active_seconds:12.15 }]);
+        expect((await racing.db.transaction(tx => tx.execute(sql`SELECT pg_try_advisory_xact_lock(
+          hashtextextended('progressive-cfd-admission',0)) AS acquired`)))[0]).toEqual({ acquired:true });
       } finally { release();await writer; }
+      if (admission === "compatible publication")
+        await retainIndependentCanonical({ ...fixture,db:racing.db },{ revisionId });
       await expect(recoverProgressiveCancelledRuntimeCharge(racing.db,chosen,{ apply:true,manifest }))
         .rejects.toThrow("accepted canonical result");
       return;
@@ -751,6 +820,46 @@ async function raceCancelledCharge(fixture: CancellationFixture & { chosen: Canc
 }
 
 describe("historical receipted cancellation accounting correction",() => {
+  it.each([false,true])("bounds cell evidence despite 1010 empty compatible revisions and 1001 unrelated winners (winner=%s)",async winner => {
+    await withHistoricalCancelledRuntime(async fixture => {
+      const { db,chosen } = fixture;
+      const compatible = await retainCanonicalRevisions(fixture,1010);
+      const unrelated = await retainCanonicalRevisions(fixture,1001,true);
+      const unrelatedIds = sql.join(unrelated.map(id => sql`${id}::uuid`),sql`,`);
+      await db.execute(sql`INSERT INTO results(airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source)
+        SELECT j.airfoil_id,(j.bc_ids->>0)::uuid,r.id,-4,'done','solved' FROM simulation_preset_revisions r
+        CROSS JOIN sim_jobs j WHERE j.id=${chosen.executionId}::uuid AND r.id IN (${unrelatedIds})`);
+      await db.execute(sql`INSERT INTO result_attempts(result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
+        engine_job_id,status,source,regime,valid_for_polar,converged,cl,cd)
+        SELECT id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,${`unrelated-${chosen.executionId}`},
+          'done','solved','rans',true,true,0.4,0.04 FROM results WHERE simulation_preset_revision_id IN (${unrelatedIds})`);
+      await db.execute(sql`UPDATE results r SET current_result_attempt_id=a.id FROM result_attempts a
+        WHERE a.result_id=r.id AND r.simulation_preset_revision_id IN (${unrelatedIds})`);
+      const stored = await db.execute(sql`SELECT to_jsonb(r) AS value FROM results r
+        WHERE simulation_preset_revision_id IN (${unrelatedIds}) ORDER BY id`);
+      expect(stored).toHaveLength(1001);
+      const before = await cancelledHistory(db,chosen.executionId);
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      // A late winner at a different compatible revision must still refuse
+      // apply; no truncation of the empty revision population may hide it.
+      if (winner) {
+        await retainIndependentCanonical(fixture,{ revisionId:compatible.at(-1)! });
+        await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest }))
+          .rejects.toThrow("accepted canonical result");
+        expect(await cancelledHistory(db,chosen.executionId)).toEqual(before);
+        expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges
+          WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(0);
+      } else {
+        const recorded = await recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest });
+        expect(recorded.outcome).toBe("recorded");
+        expect(await db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts WHERE token=${chosen.attemptToken}::uuid`))
+          .toEqual([{ active_seconds:manifest.counters.attemptAfter }]);
+      }
+      expect(await db.execute(sql`SELECT to_jsonb(r) AS value FROM results r
+        WHERE simulation_preset_revision_id IN (${unrelatedIds}) ORDER BY id`)).toEqual(stored);
+    });
+  });
+
   it.each(["exact","classification","same values","different mesh","rejected","other angle"])(
     "checks an older ledger-independent canonical winner (%s)",async kind => {
       await withHistoricalCancelledRuntime(async fixture => {
@@ -786,6 +895,127 @@ describe("historical receipted cancellation accounting correction",() => {
       });
     });
 
+  it.each(["current","stale","unresolved","missing revision"])("fails closed on a winner with %s setup identity",async kind => {
+    await withHistoricalCancelledRuntime(async fixture => {
+      const { db,chosen } = fixture;
+      const [revisionId] = await retainCanonicalRevisions(fixture,1);
+      if (kind === "stale") await db.execute(sql`UPDATE simulation_preset_revisions
+        SET method_compatibility_hash_version=${METHOD_COMPATIBILITY_HASH_VERSION+1},method_compatibility_hash=${"0".repeat(64)}
+        WHERE id=${revisionId}::uuid`);
+      if (kind === "unresolved") {
+        // A separate immutable malformed legacy snapshot must not be assigned
+        // today's method from its old cached hash or mutable setup rows.
+        const [legacy] = await db.execute(sql`INSERT INTO simulation_preset_revisions
+          SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(r)||jsonb_build_object(
+            'id',gen_random_uuid(),'revision_number',r.revision_number+1,'signature_hash',${randomUUID()}::text,
+            'snapshot','{}'::jsonb,'method_compatibility_hash',NULL,'method_compatibility_hash_version',NULL))).*
+          FROM simulation_preset_revisions r WHERE id=${revisionId}::uuid RETURNING id`);
+        const canonical = await retainIndependentCanonical(fixture,{ revisionId:String(legacy.id) });
+        const before = await cancelledHistory(db,chosen.executionId);
+        await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen)).rejects.toThrow("unresolved setup compatibility");
+        expect(await cancelledHistory(db,chosen.executionId)).toEqual(before);
+        expect(await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${canonical.resultId}::uuid`))
+          .toEqual([{ current_result_attempt_id:canonical.attemptId }]);
+        return;
+      }
+      const canonical = await retainIndependentCanonical(fixture,{ revisionId });
+      if (kind === "missing revision") await db.execute(sql`UPDATE results SET simulation_preset_revision_id=NULL
+        WHERE id=${canonical.resultId}::uuid`);
+      const before = await cancelledHistory(db,chosen.executionId);
+      await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen)).rejects.toThrow(
+        kind === "missing revision" ? "no immutable setup identity" : "accepted canonical result");
+      expect(await cancelledHistory(db,chosen.executionId)).toEqual(before);
+      expect(await db.execute(sql`SELECT method_compatibility_hash_version,method_compatibility_hash
+        FROM simulation_preset_revisions WHERE id=${revisionId}::uuid`)).toEqual([{
+          method_compatibility_hash_version:kind === "stale" ? METHOD_COMPATIBILITY_HASH_VERSION+1 : METHOD_COMPATIBILITY_HASH_VERSION,
+          method_compatibility_hash:kind === "stale" ? "0".repeat(64) : await resolveRevisionMethodCompatibilityHash(db,revisionId),
+        }]);
+    });
+  });
+
+  it.each(["staged import","older accepted attempt"])("retains %s evidence without treating it as the selected winner",async kind => {
+    await withHistoricalCancelledRuntime(async fixture => {
+      const { db,chosen } = fixture;
+      const { resultId,attemptId } = await retainIndependentCanonical(fixture);
+      let selected: string | null = null;
+      if (kind === "older accepted attempt") {
+        selected = randomUUID();
+        await db.execute(sql`INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,simulation_preset_revision_id,
+          aoa_deg,engine_job_id,status,source,regime,valid_for_polar,converged)
+          SELECT ${selected}::uuid,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
+            ${`rejected-${selected}`},'done','solved','rans',false,false FROM result_attempts WHERE id=${attemptId}::uuid`);
+        // The old classification may retain its result owner; that does not
+        // make its old attempt the newly selected canonical generation.
+        await db.execute(sql`UPDATE result_classifications SET result_id=${resultId}::uuid WHERE result_attempt_id=${attemptId}::uuid`);
+      }
+      await db.execute(sql`UPDATE results SET current_result_attempt_id=${selected}::uuid,
+        status=${kind === "staged import" ? "pending" : "done"}::result_status,
+        source=${kind === "staged import" ? "queued" : "solved"}::data_source WHERE id=${resultId}::uuid`);
+      const stored = await db.execute(sql`SELECT to_jsonb(a) AS value FROM result_attempts a WHERE result_id=${resultId}::uuid ORDER BY id`);
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      await recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest });
+      expect(await db.execute(sql`SELECT to_jsonb(a) AS value FROM result_attempts a WHERE result_id=${resultId}::uuid ORDER BY id`)).toEqual(stored);
+      expect(await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${resultId}::uuid`))
+        .toEqual([{ current_result_attempt_id:selected }]);
+    });
+  });
+
+  it.each([false,true])("checks only the current interpretation of the selected attempt (selected=%s)",async selected => {
+    await withHistoricalCancelledRuntime(async fixture => {
+      const { db,chosen } = fixture;
+      const { resultId,attemptId } = await retainIndependentCanonical(fixture,{ accepted:false });
+      const [reducer] = await db.execute(sql`INSERT INTO result_reducer_versions(reducer_key,reducer_version,build_id,policy_sha256)
+        VALUES('cancel-charge-interpretation','1',${chosen.executionId},${analysisContentHash({ chosen })}) RETURNING id`);
+      const [interpretation] = await db.execute(sql`INSERT INTO result_interpretations(result_id,result_attempt_id,reducer_version_id,
+        source,input_evidence_signature,state,regime,cl,cd,cm)
+        VALUES(${resultId}::uuid,${attemptId}::uuid,${reducer.id}::uuid,'engine_reported',${randomUUID()},
+          'accepted','periodic',0.4,0.04,0.01) RETURNING id`);
+      if (selected) {
+        const [selection] = await db.execute(sql`INSERT INTO result_canonical_selections(result_id,result_attempt_id,result_interpretation_id,
+          selection_namespace,reason) VALUES(${resultId}::uuid,${attemptId}::uuid,${interpretation.id}::uuid,
+          'cancel-charge-fixture','exact current interpretation') RETURNING id`);
+        await db.execute(sql`UPDATE results SET current_result_interpretation_id=${interpretation.id}::uuid,
+          current_canonical_selection_id=${selection.id}::uuid WHERE id=${resultId}::uuid`);
+      }
+      const stored = await db.execute(sql`SELECT to_jsonb(i) AS value FROM result_interpretations i WHERE id=${interpretation.id}::uuid`);
+      if (selected) await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen)).rejects.toThrow("accepted canonical result");
+      else {
+        const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+        await recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest });
+      }
+      expect(await db.execute(sql`SELECT to_jsonb(i) AS value FROM result_interpretations i WHERE id=${interpretation.id}::uuid`)).toEqual(stored);
+    });
+  });
+
+  it("pins the selected interpretation even when its acceptance state stays unchanged",async () => {
+    await withHistoricalCancelledRuntime(async fixture => {
+      const { db,chosen } = fixture;
+      const { resultId,attemptId } = await retainIndependentCanonical(fixture,{ accepted:false });
+      const [reducer] = await db.execute(sql`INSERT INTO result_reducer_versions(reducer_key,reducer_version,build_id,policy_sha256)
+        VALUES('cancel-charge-interpretation-pins','1',${chosen.executionId},${analysisContentHash({ chosen })}) RETURNING id`);
+      const interpretations = await db.execute<{ id: string }>(sql`INSERT INTO result_interpretations
+        (result_id,result_attempt_id,reducer_version_id,source,input_evidence_signature,state,regime)
+        SELECT ${resultId}::uuid,${attemptId}::uuid,${reducer.id}::uuid,'engine_reported',
+          ${chosen.executionId}::text||n,'legacy_uncertified','legacy_engine_reported' FROM generate_series(1,2) n RETURNING id`);
+      const selectInterpretation = async (id: string) => {
+        const [selection] = await db.execute(sql`INSERT INTO result_canonical_selections(result_id,result_attempt_id,result_interpretation_id,
+          selection_namespace,reason) VALUES(${resultId}::uuid,${attemptId}::uuid,${id}::uuid,
+          'cancel-charge-fixture','exact current interpretation') RETURNING id`);
+        await db.execute(sql`UPDATE results SET current_result_interpretation_id=${id}::uuid,
+          current_canonical_selection_id=${selection.id}::uuid WHERE id=${resultId}::uuid`);
+      };
+      await selectInterpretation(interpretations[0].id);
+      const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
+      await selectInterpretation(interpretations[1].id);
+      const before = await cancelledHistory(db,chosen.executionId);
+      await expect(recoverProgressiveCancelledRuntimeCharge(db,chosen,{ apply:true,manifest })).rejects.toThrow("preview pins changed");
+      expect(await cancelledHistory(db,chosen.executionId)).toEqual(before);
+      expect(await db.execute(sql`SELECT current_result_interpretation_id FROM results WHERE id=${resultId}::uuid`))
+        .toEqual([{ current_result_interpretation_id:interpretations[1].id }]);
+      expect(await db.execute(sql`SELECT id FROM progressive_cancelled_runtime_charges WHERE attempt_token=${chosen.attemptToken}::uuid`)).toHaveLength(0);
+    });
+  });
+
   it("refuses canonical acceptance between the authenticated read and the final transaction",async () => {
     await withHistoricalCancelledRuntime(async fixture => {
       const { db,chosen } = fixture;
@@ -803,7 +1033,7 @@ describe("historical receipted cancellation accounting correction",() => {
     });
   });
 
-  it.each(["publication","import"] as const)("refuses a concurrent %s without waiting for its writer",async kind => {
+  it.each(["publication","import","compatible publication","pointerless promotion"] as const)("refuses a concurrent %s without waiting for its writer",async kind => {
     await withHistoricalCancelledRuntime(fixture => raceCancelledCharge(fixture,kind),{ billed:12.15 });
   });
 

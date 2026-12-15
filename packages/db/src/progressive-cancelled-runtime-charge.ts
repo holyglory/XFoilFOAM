@@ -241,25 +241,35 @@ async function canonicalState(db: DB, prepared: Awaited<ReturnType<typeof state>
   };
   if (lock) for (const hash of hashes)
     await tryLock(`polar-compatibility:${POLAR_COMPATIBILITY_VERSION}:${airfoilId}:${hash}`);
-  const revisions = await db.execute<{ id: string }>(sql`SELECT id FROM simulation_preset_revisions
-    WHERE id IN (${sql.join(originals.map(id => sql`${id}::uuid`),sql`,`)}) OR
-      (method_compatibility_hash_version=${METHOD_COMPATIBILITY_HASH_VERSION} AND
-       method_compatibility_hash IN (${sql.join(hashes.map(hash => sql`${hash}`),sql`,`)})) ORDER BY id LIMIT 65`);
-  requireCharge(revisions.length <= 64,"canonical setup revision scope exceeds its bounded selection");
-  // The airfoil/angle restriction also finds historical same-value revisions
-  // whose compatibility cache has never been populated. Never update them.
+  // Bound evidence for this physical cell, not the global population of
+  // same-value revisions. Known unrelated setups cannot supply its winner.
+  // importPolarPush stages a pending row and immutable attempts; selection
+  // happens under refreshPolarCacheForRevision's compatibility -> revision
+  // locks, including a newly inserted revision.
+  // Legacy identities are derived only for bounded canonical result cells;
+  // never backfill them or silently truncate an unresolved candidate set.
+  // Keep pointerless cells too: archive recovery may select their exact
+  // terminal attempt under a result row lock rather than the aggregate lock.
   const readCells = () => db.execute<Row>(sql`SELECT r.id,r.simulation_preset_revision_id,r.current_result_attempt_id,
+    r.current_result_interpretation_id,revision.method_compatibility_hash_version,revision.method_compatibility_hash,
     (coalesce(a.valid_for_polar,false) OR EXISTS(SELECT FROM result_classifications c WHERE c.state='accepted'
-      AND (c.result_id=r.id OR c.result_attempt_id=r.current_result_attempt_id)) OR
+      AND (c.result_attempt_id=r.current_result_attempt_id OR
+        c.result_id=r.id AND c.result_attempt_id IS NULL)) OR
       EXISTS(SELECT FROM result_interpretations i WHERE i.id=r.current_result_interpretation_id
         AND i.result_id=r.id AND i.result_attempt_id=r.current_result_attempt_id AND i.state='accepted')) AS accepted
     FROM results r LEFT JOIN result_attempts a ON a.id=r.current_result_attempt_id AND a.result_id=r.id
-    WHERE r.airfoil_id=${airfoilId}::uuid AND r.aoa_deg=${alpha} ORDER BY r.id LIMIT 65`);
+    LEFT JOIN simulation_preset_revisions revision ON revision.id=r.simulation_preset_revision_id
+    WHERE r.airfoil_id=${airfoilId}::uuid AND r.aoa_deg=${alpha}
+      AND (r.simulation_preset_revision_id IN (${sql.join(originals.map(id => sql`${id}::uuid`),sql`,`)}) OR
+        revision.method_compatibility_hash_version IS DISTINCT FROM ${METHOD_COMPATIBILITY_HASH_VERSION} OR
+        revision.method_compatibility_hash IS NULL OR
+        revision.method_compatibility_hash IN (${sql.join(hashes.map(hash => sql`${hash}`),sql`,`)}))
+    ORDER BY r.id LIMIT 65`);
   const cells = await readCells();
   requireCharge(cells.length <= 64,"canonical result scope exceeds its bounded selection");
   requireCharge(!cells.some(row => row.accepted && !row.simulation_preset_revision_id),
     "existing accepted canonical cell has no immutable setup identity");
-  const ids = new Set(revisions.map(row => row.id));
+  const ids = new Set(originals);
   for (const id of new Set<string>(cells.map(row => row.simulation_preset_revision_id).filter(Boolean))) {
     if (ids.has(id)) continue;
     const hash = await resolveRevisionMethodCompatibilityHash(db,id);
@@ -267,8 +277,8 @@ async function canonicalState(db: DB, prepared: Awaited<ReturnType<typeof state>
     if (hashes.includes(hash)) ids.add(id);
   }
   const revisionIds = [...ids].sort();
-  requireCharge(revisionIds.length <= 64,"canonical setup revision scope exceeds its bounded selection");
   if (lock) {
+    // At most 64 evidence cells plus the two original revisions own locks.
     for (const id of revisionIds) {
       await tryLock(`polar-revision:${airfoilId}:${id}`);
       await tryLock(`sync-polar-cell:${airfoilId}:${id}:${alpha}`);
