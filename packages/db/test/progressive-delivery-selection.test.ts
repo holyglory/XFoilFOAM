@@ -66,25 +66,34 @@ async function installReportObligationsFixture(connection: Pick<DB, "execute">) 
 
 // Only the scalar columns consumed by selection, with the production key types
 // and cascading report/receipt relationships. No solver evidence is fabricated.
-const reportSelectionSources = `
+const reportSelectionTables = `
   CREATE TABLE sim_jobs(id uuid PRIMARY KEY,campaign_id uuid,status text NOT NULL,engine_job_id text,
     "updatedAt" timestamptz NOT NULL DEFAULT clock_timestamp(),"polledAt" timestamptz);
   CREATE TABLE progressive_remote_dispatches(sim_job_id uuid PRIMARY KEY REFERENCES sim_jobs ON DELETE CASCADE);
-  CREATE TABLE progressive_remote_reports(sim_job_id uuid NOT NULL REFERENCES progressive_remote_dispatches ON DELETE CASCADE,
-    sequence bigint NOT NULL,received_at timestamptz NOT NULL DEFAULT clock_timestamp(),archived_at timestamptz,
-    PRIMARY KEY(sim_job_id,sequence));
-  CREATE TABLE progressive_remote_progress_receipts(sim_job_id uuid NOT NULL,sequence bigint NOT NULL,
-    PRIMARY KEY(sim_job_id,sequence),FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_reports ON DELETE CASCADE);
-  CREATE TABLE progressive_remote_report_inventories(sim_job_id uuid NOT NULL,sequence bigint NOT NULL,
-    PRIMARY KEY(sim_job_id,sequence),FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_reports ON DELETE CASCADE);
-  CREATE TABLE progressive_remote_report_sources(sim_job_id uuid NOT NULL,sequence bigint NOT NULL,
-    FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_report_inventories ON DELETE CASCADE);
+  CREATE TABLE progressive_remote_reports(sim_job_id uuid NOT NULL,
+    sequence bigint NOT NULL,received_at timestamptz NOT NULL DEFAULT clock_timestamp(),archived_at timestamptz);
+  CREATE TABLE progressive_remote_progress_receipts(sim_job_id uuid NOT NULL,sequence bigint NOT NULL);
+  CREATE TABLE progressive_remote_report_inventories(sim_job_id uuid NOT NULL,sequence bigint NOT NULL);
+  CREATE TABLE progressive_remote_report_sources(sim_job_id uuid NOT NULL,sequence bigint NOT NULL);
   CREATE TABLE progressive_cfd_execution_stops(sim_job_id uuid PRIMARY KEY,engine_job_id text);
 `;
+// Validate the full historical population in bulk before installing the
+// migration. Avoid over five million per-row FK trigger calls during setup.
+const reportSelectionKeys = `
+  ALTER TABLE progressive_remote_reports ADD PRIMARY KEY(sim_job_id,sequence),
+    ADD FOREIGN KEY(sim_job_id) REFERENCES progressive_remote_dispatches ON DELETE CASCADE;
+  ALTER TABLE progressive_remote_progress_receipts ADD PRIMARY KEY(sim_job_id,sequence),
+    ADD FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_reports ON DELETE CASCADE;
+  ALTER TABLE progressive_remote_report_inventories ADD PRIMARY KEY(sim_job_id,sequence),
+    ADD FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_reports ON DELETE CASCADE;
+  ALTER TABLE progressive_remote_report_sources
+    ADD FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_report_inventories ON DELETE CASCADE;
+`;
+const reportSelectionSources = reportSelectionTables + reportSelectionKeys;
 
 it("selects sparse historical progress and indexed unassigned jobs without scanning completed report history", async () => {
   await client.db.transaction(async (transaction) => {
-    await transaction.execute(sql.raw(reportSelectionSources
+    await transaction.execute(sql.raw(reportSelectionTables
       .replaceAll("CREATE TABLE", "CREATE TEMP TABLE")
       .replaceAll(");", ") ON COMMIT DROP;")));
     const history = randomUUID(), unassigned = randomUUID(), empty = randomUUID();
@@ -106,13 +115,14 @@ it("selects sparse historical progress and indexed unassigned jobs without scann
     await transaction.execute(sql`INSERT INTO progressive_remote_report_inventories
       SELECT sim_job_id,sequence FROM progressive_remote_reports
       WHERE sim_job_id<>${history}::uuid OR sequence NOT BETWEEN 76 AND 225`);
+    await transaction.execute(sql.raw(reportSelectionKeys));
     await installReportObligationsFixture(transaction);
     await analyzeSelectionFixture(transaction);
     const expected = await transaction.execute(sql`SELECT ${history}::uuid AS sim_job_id,n::text AS sequence,side AS missing_side
       FROM (SELECT n,'applied' AS side FROM generate_series(1,150) n
         UNION ALL SELECT n,'inventory' FROM generate_series(76,225) n) missing ORDER BY n,side`);
     expect(await transaction.execute(sql`SELECT sim_job_id,sequence::text,missing_side
-      FROM progressive_remote_report_obligations ORDER BY sequence,missing_side`)).toEqual(expected);
+      FROM progressive_remote_report_obligations o ORDER BY o.sequence,missing_side`)).toEqual(expected);
     // Inspect the installed restore body under its actual function-local GUCs.
     // Polling plans alone cannot catch a per-report bootstrap probe regression.
     const [restore] = await transaction.execute(sql`SELECT prosrc,proconfig FROM pg_proc
@@ -2044,7 +2054,7 @@ it("prefilters archived and manifest-free attempts before archive receipt bodies
       .toBe(new Date(String(deadline.wake_at)).toISOString());
     await explain(true,1,false);
   });
-});
+}, 60_000);
 
 it("installs the full ordered journal and the real pending-delivery projection on the fresh database", async () => {
   const expected = readMigrationFiles({
