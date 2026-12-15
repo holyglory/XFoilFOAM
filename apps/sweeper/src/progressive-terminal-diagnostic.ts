@@ -344,5 +344,5 @@ export function provenTerminalDiagnostic(verified: TerminalDiagnostics) {
               OR (source."stagedVersion" IS NULL AND source."associationVersion" IS NULL
                 AND e.sim_job_id IS NULL AND r.result_payload_hash IS NULL AND r.report->'result'='null'::jsonb
                 AND NOT EXISTS(SELECT FROM progressive_worker_evidence_attempts link
-                  WHERE link.sim_job_id=r.sim_job_id AND link.sequence=r.sequence)))))`;
+                  WHERE link.sim_job_id=r.sim_job_id AND link.sequence=r.sequence))))))`;
 }
