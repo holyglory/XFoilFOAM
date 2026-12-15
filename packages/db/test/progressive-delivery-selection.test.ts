@@ -92,6 +92,8 @@ const reportSelectionKeys = `
 const reportSelectionSources = reportSelectionTables + reportSelectionKeys;
 
 it("selects sparse historical progress and indexed unassigned jobs without scanning completed report history", async () => {
+  const diagnostic = (name: string, assertion: string, plan: Record<string, unknown>, node: unknown = plan.Plan) =>
+    JSON.stringify({ component: "sparse-progress-selection", name, assertion, node, plan });
   await client.db.transaction(async (transaction) => {
     await transaction.execute(sql.raw(reportSelectionTables
       .replaceAll("CREATE TABLE", "CREATE TEMP TABLE")
@@ -146,16 +148,20 @@ it("selects sparse historical progress and indexed unassigned jobs without scann
         for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) visit(child);
       };
       visit(plan.Plan as Record<string, unknown>);
-      expect(nodes.filter((node) => node["Node Type"] === "Merge Join")).toHaveLength(2);
-      expect(nodes.filter((node) => ["Nested Loop", "Hash Join", "Seq Scan"]
-        .includes(String(node["Node Type"])))).toEqual([]);
+      const merges = nodes.filter((node) => node["Node Type"] === "Merge Join");
+      expect(merges, diagnostic("restore", "two merge joins", plan, merges)).toHaveLength(2);
+      const unbounded = nodes.filter((node) => ["Nested Loop", "Hash Join", "Seq Scan"]
+        .includes(String(node["Node Type"])));
+      expect(unbounded, diagnostic("restore", "no unbounded joins or scans", plan, unbounded)).toEqual([]);
       for (const table of ["progressive_remote_reports", "progressive_remote_progress_receipts",
         "progressive_remote_report_inventories"]) {
         const scans = nodes.filter((node) => node["Relation Name"] === table);
-        expect(scans).toHaveLength(1);
-        expect(scans[0]["Node Type"]).toBe("Index Only Scan");
+        expect(scans, diagnostic("restore", `one scan of ${table}`, plan, scans)).toHaveLength(1);
+        expect(scans[0]["Node Type"], diagnostic("restore", `${table} uses index-only scan`, plan, scans[0]))
+          .toBe("Index Only Scan");
       }
-      expect(nodes.filter((node) => node["CTE Name"] === "missing")).toHaveLength(2);
+      const missing = nodes.filter((node) => node["CTE Name"] === "missing");
+      expect(missing, diagnostic("restore", "two materialized missing-key reads", plan, missing)).toHaveLength(2);
       // A failure rolls this savepoint back, including every local setting.
       for (const [name, value] of previous)
         await planning.execute(sql`SELECT set_config(${name},${value},true)`);
@@ -189,19 +195,25 @@ it("selects sparse historical progress and indexed unassigned jobs without scann
       };
       visit(plan.Plan as Record<string, unknown>);
       const reportScans = nodes.filter((node) => node["Relation Name"] === "progressive_remote_reports");
-      expect(nodes.filter((node) => ["progressive_remote_progress_receipts", "progressive_remote_report_inventories"]
-        .includes(String(node["Relation Name"])))).toEqual([]);
-      if (name === "admission") expect(reportScans).toEqual([]);
+      const receiptScans = nodes.filter((node) => ["progressive_remote_progress_receipts", "progressive_remote_report_inventories"]
+        .includes(String(node["Relation Name"])));
+      expect(receiptScans, diagnostic(name, "no completed-receipt scans", plan, receiptScans)).toEqual([]);
+      if (name === "admission")
+        expect(reportScans, diagnostic(name, "no report scans for admission", plan, reportScans)).toEqual([]);
       else {
-        expect(reportScans.length).toBeGreaterThan(0);
+        expect(reportScans.length, diagnostic(name, "report probes are present", plan, reportScans)).toBeGreaterThan(0);
         for (const scan of reportScans) {
-          expect(scan["Node Type"]).not.toBe("Seq Scan");
-          expect(Number(scan["Actual Rows"]) * Number(scan["Actual Loops"])).toBeLessThanOrEqual(227);
-          expect(Number(scan["Rows Removed by Filter"] ?? 0)).toBe(0);
+          expect(scan["Node Type"], diagnostic(name, "report probe avoids sequential scan", plan, scan)).not.toBe("Seq Scan");
+          expect(Number(scan["Actual Rows"]) * Number(scan["Actual Loops"]),
+            diagnostic(name, "report probe visits at most 227 rows", plan, scan)).toBeLessThanOrEqual(227);
+          expect(Number(scan["Rows Removed by Filter"] ?? 0),
+            diagnostic(name, "report probe filters no history rows", plan, scan)).toBe(0);
         }
       }
       if (name === "jobs") expect(nodes.some((node) =>
-        node["Index Name"] === "sim_jobs_progressive_unassigned_pending_idx")).toBe(true);
+        node["Index Name"] === "sim_jobs_progressive_unassigned_pending_idx"),
+      diagnostic(name, "unassigned jobs use their partial index", plan,
+        nodes.filter((node) => node["Relation Name"] === "sim_jobs"))).toBe(true);
       console.info(JSON.stringify({ component: "sparse-progress-selection", name, historySize,
         pendingReports: 225, executionMs: plan["Execution Time"] }));
     }

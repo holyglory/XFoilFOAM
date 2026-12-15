@@ -77,13 +77,14 @@ export function progressiveReportJobsSql(jobIds?: string[], reportBudget = 8) {
       FROM (${pendingReportState}) pending
       UNION ALL
       -- Fully indexed reports can still owe the first job projection. Discover
-      -- those jobs through the small partial index, then probe one report key.
+      -- those jobs through the small partial index, then probe the first key.
+      -- An unordered EXISTS can choose a history scan when one owner dominates.
       SELECT job.id, NULL::timestamptz, false
       FROM sim_jobs job
       WHERE ${executionScope(jobIds)} AND job.status = 'pending' AND job.engine_job_id IS NULL
         AND NOT ${unappliedReports}
-        AND EXISTS (SELECT 1 FROM progressive_remote_reports report
-          WHERE report.sim_job_id = job.id OFFSET 0)
+        AND (SELECT report.sequence FROM progressive_remote_reports report
+          WHERE report.sim_job_id = job.id ORDER BY report.sequence LIMIT 1) IS NOT NULL
         AND EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = job.id)
     ), eligible AS MATERIALIZED (
       SELECT job.id AS sim_job_id, job.campaign_id,
