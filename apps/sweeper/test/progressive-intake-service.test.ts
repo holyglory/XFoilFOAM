@@ -369,7 +369,7 @@ it.each([
     provedResults: 0,
     reportBinding: "a".repeat(64),
   },
-] satisfies Awaited<ReturnType<typeof reconcileTerminalProgressiveMirror>>[])("keeps prior-promise backoff for $outcome without advancing proof", async report => {
+] as const satisfies readonly Awaited<ReturnType<typeof reconcileTerminalProgressiveMirror>>[])("keeps prior-promise backoff for $outcome without advancing proof", async report => {
   vi.useFakeTimers();
   vi.spyOn(console, "log").mockImplementation(() => {});
   const db = {} as DB;
