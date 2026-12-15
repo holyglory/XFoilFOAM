@@ -35,6 +35,7 @@ import {
 import {
   admitProgressiveCfdBudgetExtension,
   PROGRESSIVE_FAST_BUDGET_EXTENSION_SECONDS,
+  PROGRESSIVE_PRECISE_BUDGET_EXTENSION_SECONDS,
   progressiveCfdEffectiveBudgetSql,
 } from "./progressive-cfd-budget-extension";
 
@@ -1076,7 +1077,11 @@ export async function settleProgressiveCfdExecution(
         }));
       const effectiveBudget =
         Number(unit.effective_budget_seconds) +
-        (budgetExtensionAdmitted ? PROGRESSIVE_FAST_BUDGET_EXTENSION_SECONDS : 0);
+        (budgetExtensionAdmitted
+          ? unit.stage === 3
+            ? PROGRESSIVE_PRECISE_BUDGET_EXTENSION_SECONDS
+            : PROGRESSIVE_FAST_BUDGET_EXTENSION_SECONDS
+          : 0);
       const budgetExtensionPending =
         budgetExtensionAdmitted || unit.budget_extension_state === "pending";
       const exhausted =

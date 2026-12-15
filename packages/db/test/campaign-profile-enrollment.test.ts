@@ -7539,18 +7539,40 @@ describe("progressive execution stop and settlement", () => {
     ]);
   });
 
-  it.each([undefined, 0.8])("continues one bounded precise full-URANS case from settled wall-clock evidence (sonic margin %s)", async (minimumCriticalMach) => {
+  it.each([
+    { minimumCriticalMach: undefined, overrunSeconds: 0 },
+    { minimumCriticalMach: 0.8, overrunSeconds: 0 },
+    { minimumCriticalMach: undefined, overrunSeconds: 1_800.25 },
+    {
+      minimumCriticalMach: undefined,
+      overrunSeconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
+    },
+    {
+      minimumCriticalMach: undefined,
+      overrunSeconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds + 1,
+    },
+  ])("continues one bounded precise full-URANS case from settled wall-clock evidence or refuses an exhausted allowance (sonic margin $minimumCriticalMach, overrun $overrunSeconds s)", async ({ minimumCriticalMach, overrunSeconds }) => {
     const fixture = await cfdEvidenceFixture(
       33.187, 3, [], [-2, 0, 2], false, undefined, {}, 1, false, false, 1,
       { historicalTransient: true, minimumCriticalMach },
     );
     const lease = fixture.leases[0];
+    const measuredSeconds =
+      PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds + overrunSeconds;
+    const remainingSeconds =
+      PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds - overrunSeconds;
     const resultAttemptId = await fixture.save(
-      PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
+      measuredSeconds,
       "urans",
       lease.alpha,
       {
         fidelity: "urans_full",
+        solver_budget: {
+          version: 1,
+          scope: "physical_case_v1",
+          limit_seconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
+          exhausted: true,
+        },
         force_history: {
           t: [0, 1],
           cl: [0, 0],
@@ -7568,14 +7590,13 @@ describe("progressive execution stop and settlement", () => {
         qualityWarnings: ["stopped by the wall-clock budget guard"],
       })
       .where(eq(resultAttempts.id, resultAttemptId));
-    await fixture.record([resultAttemptId]);
-    await db.execute(sql`UPDATE progressive_cfd_attempts
-      SET outcome = 'running', active_seconds = ${PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds},
-        finished_at = NULL, error = 'active compute budget exhausted'
-      WHERE token = ${lease.token}`);
+    expect(await fixture.record([resultAttemptId])).toMatchObject({
+      progressive: true,
+      linked: 1,
+      stopRequired: false,
+    });
     await db.execute(sql`UPDATE progressive_cfd_units
-      SET attempts = 2, active_seconds = ${PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds},
-        state = 'blocked', lease_token = NULL, lease_owner = NULL, lease_until = NULL
+      SET attempts = 2
       WHERE id = ${lease.id}`);
     await acknowledgeProgressiveCfdExecutionStop(db, {
       simJobId: fixture.composed.jobId,
@@ -7588,9 +7609,26 @@ describe("progressive execution stop and settlement", () => {
 
     expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId)).toMatchObject({
       complete: 0,
-      retry: 1,
-      gaps: 0,
+      retry: remainingSeconds > 0 ? 1 : 0,
+      gaps: remainingSeconds > 0 ? 0 : 1,
     });
+    expect(await db.execute(sql`SELECT unit.active_seconds AS unit_seconds,
+      attempt.active_seconds AS attempt_seconds, receipt.solver_active_seconds AS evidence_seconds,
+      unit.state, unit.error
+      FROM progressive_cfd_units unit
+      JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id AND attempt.token = ${lease.token}::uuid
+      JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = attempt.token
+      WHERE unit.id = ${lease.id}::uuid`)).toEqual([
+      {
+        unit_seconds: measuredSeconds,
+        attempt_seconds: measuredSeconds,
+        evidence_seconds: measuredSeconds,
+        state: remainingSeconds > 0 ? "pending" : "gap",
+        error: remainingSeconds > 0
+          ? "bounded URANS budget continuation admitted"
+          : "active compute budget exhausted",
+      },
+    ]);
     expect(
       await db.execute(sql`SELECT source_attempt_token, source_result_attempt_id, extension_seconds, state
         FROM progressive_cfd_budget_extensions WHERE unit_id = ${lease.id}`),
@@ -7606,14 +7644,22 @@ describe("progressive execution stop and settlement", () => {
     const continuationLease = await claimProgressiveCfdUnit(db, {
       owner: "precise-continuation-test",
       leaseSeconds: 120,
+      checkpointContinuationsOnly: true,
       solverBudgetVersion: 2,
       localTimeStepVersion: 1,
     });
+    if (remainingSeconds <= 0) {
+      expect(continuationLease).toBeNull();
+      expect(await admitProgressiveCfdBudgetExtension(db, {
+        unitId: lease.id,
+        attemptToken: lease.token,
+      })).toBe(false);
+      return;
+    }
     expect(continuationLease).toMatchObject({
       id: lease.id,
       stage: 3,
-      remainingActiveSeconds:
-        PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
+      remainingActiveSeconds: remainingSeconds,
       budgetExtension: {
         sourceResultAttemptId: resultAttemptId,
         engineJobId: fixture.engineJobId,
@@ -7692,7 +7738,7 @@ describe("progressive execution stop and settlement", () => {
       case_slug: "c0p1_u30/a0",
     });
     expect(composed.request.budget_override_s).toBe(
-      PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
+      remainingSeconds,
     );
     expect(composed.request.expected_urans_recovery_version).toBe(2);
     expect(composed.request.solver).toEqual(fixture.composed.request.solver);
