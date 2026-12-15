@@ -777,6 +777,8 @@ def test_job_status_preserves_actual_budget_observation_time(client, naca0012_se
     store = JobStore()
     job_id = "budget-observation"
     store.create(job_id, PolarRequest(airfoil=AirfoilInput(name="budget", coordinates=naca0012_selig_text), aoa={"angles": [-2, 0]}))
+    assert store.read_status(job_id).requested_engine == OPENCFD_2606_IDENTITY
+    assert store.read_request(job_id).expected_engine is None
     progress = SolverBudgetProgress(version=1, job_id=job_id, observed_at=datetime(2026, 9, 6, tzinfo=timezone.utc), cases=[{
         "chord": 1, "speed": 30, "aoa_deg": -2, "solver_active_seconds": 8.25,
         "limit_seconds": 900, "solver_running": True,
@@ -837,6 +839,7 @@ def test_completed_worker_keeps_budget_observation_without_inventing_unexecuted_
     status = client.get(f"/jobs/{response.json()['job_id']}").json()
     assert status["state"] == "completed"
     assert status["solver_budget_progress"]["job_id"] == response.json()["job_id"]
+    assert status["requested_engine"] == OPENCFD_2606_IDENTITY.model_dump(mode="json")
     assert status["solver_budget_progress"]["cases"] == []
     assert status["solver_budget_progress"]["observed_at"]
     assert status["solver_budget_error"] is None

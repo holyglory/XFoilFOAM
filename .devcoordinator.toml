@@ -3238,7 +3238,7 @@ command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/
 name = "case-allocations"
 tier = "development"
 requires = ["dependencies"]
-command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_solver_budget.py","tests/test_api.py","-k","budget or health_and_capabilities","-q"]
+command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_solver_budget.py","tests/test_api.py","tests/test_submission.py","-k","budget or health_and_capabilities or test_submission","-q"]
 
 [[test.progressive.check]]
 name = "allocation-contract"

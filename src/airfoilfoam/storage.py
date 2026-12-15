@@ -78,7 +78,15 @@ class JobStore:
 
     # -- lifecycle ---------------------------------------------------------- #
     def create(self, job_id: str, request: PolarRequest) -> None:
-        from .openfoam.dialects import get_openfoam_dialect
+        from .openfoam.dialects import OPENCFD_2606_IDENTITY, get_openfoam_dialect
+
+        # Match the gateway and worker for new requests with no explicit
+        # route. EngineIdentity's schema default still decodes historical v1.
+        requested_engine = request.expected_engine or OPENCFD_2606_IDENTITY
+        requested_pool = (
+            request.expected_execution_pool
+            or get_openfoam_dialect(requested_engine).queue_name
+        )
 
         self.job_dir(job_id).mkdir(parents=True, exist_ok=True)
         cancel_path = self.job_dir(job_id) / "cancelled"
@@ -90,11 +98,6 @@ class JobStore:
             json.dumps({"version": 1, "job_id": job_id}),
         )
         total = len(request.cases())
-        requested_engine = request.expected_engine or EngineIdentity()
-        requested_pool = (
-            request.expected_execution_pool
-            or get_openfoam_dialect(requested_engine).queue_name
-        )
         self.write_status(
             JobStatus(
                 job_id=job_id,

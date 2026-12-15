@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from airfoilfoam.config import Settings
 from airfoilfoam.models import EngineIdentity, JobResult, JobState, PolarRequest
+from airfoilfoam.openfoam.dialects import OPENCFD_2606, OPENCFD_2606_IDENTITY
 from airfoilfoam.storage import JobStore
 from airfoilfoam.submission import SubmissionError, fence_stable_submission, register_stable_submission
 
@@ -119,7 +120,13 @@ def test_lost_broker_confirmation_retains_identity_without_an_automatic_duplicat
     assert store.read_result(replay.job_id) is None
     receipt = json.loads((store.submission_dir(replay.job_id) / ".submission-uncertain.json").read_text())
     assert receipt["error_kind"] == "ConnectionError"
-    fence_stable_submission(store, replay.job_id)
+    assert replay.requested_engine == OPENCFD_2606_IDENTITY
+    assert replay.requested_execution_pool == OPENCFD_2606.queue_name
+    with pytest.raises(SubmissionError) as wrong:
+        fence_stable_submission(store, replay.job_id, EngineIdentity())
+    assert wrong.value.code == "execution_identity_conflict"
+    assert not store.is_cancelled(replay.job_id)
+    assert fence_stable_submission(store, replay.job_id, OPENCFD_2606_IDENTITY) == OPENCFD_2606_IDENTITY
     assert store.is_cancelled(replay.job_id)
 
 

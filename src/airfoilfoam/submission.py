@@ -101,9 +101,11 @@ def fence_stable_submission(store: JobStore, job_id: str, expected_engine: Engin
         directory = store.job_dir(job_id)
         request = store.read_request(job_id)
         status = store.read_status(job_id)
-        known_engine = request.expected_engine if request else status.requested_engine if status else None
-        if known_engine is None and request is not None:
-            known_engine = EngineIdentity()
+        # An implicit request is immutable. Use the actual route recorded at
+        # registration, including jobs from a prior numerics revision.
+        known_engine = request.expected_engine if request else None
+        if known_engine is None and status is not None:
+            known_engine = status.requested_engine
         if known_engine is not None and expected_engine is not None and known_engine != expected_engine:
             raise SubmissionError("execution_identity_conflict", "Cancellation engine does not match the registered execution")
         if request is None and status is None:
