@@ -1720,6 +1720,63 @@ async function verifyUnstartedCancellation(
   });
 }
 
+/** A repeat chain owns independent result cells, even when it repeats the
+ * archive fixture's zero-degree angle. Its template attempt has no result row:
+ * only the chain creates canonical rows for this new immutable revision. */
+async function verifyIndependentDiagnosticRepeatChain(
+  ...args: Parameters<typeof verifyDiagnosticRepeatChain>
+) {
+  const [db, template, templateAttempt, runningText, stoppedText, base, authToken, shape] = args;
+  const revisionId = randomUUID(), executionId = randomUUID(), promiseId = randomUUID(), attemptId = randomUUID();
+  const units = template.scope.units.map((unit) => ({
+    ...unit, unitId: randomUUID(), token: randomUUID(),
+  }));
+  const envelope = sealProgressiveRemoteExecution({
+    solverId: template.solverId,
+    promiseId,
+    scope: { ...template.scope, executionId, generationId: randomUUID(), units, tokens: units.map(unit => unit.token) },
+    request: { ...template.request, execution_id: executionId },
+  });
+  await db.execute(sql`INSERT INTO simulation_preset_revisions
+    SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(r)||jsonb_build_object(
+      'id',${revisionId}::text,'revision_number',r.revision_number+1,'signature_hash',${`terminal-chain-${revisionId}`}::text,
+      'is_canonical_method',false,'is_canonical_physics',false,
+      'snapshot',r.snapshot||jsonb_build_object('output',coalesce(r.snapshot->'output','{}'::jsonb)||
+        jsonb_build_object('name',${`terminal-chain-${revisionId}`}::text))))).*
+    FROM simulation_preset_revisions r JOIN result_attempts a ON a.simulation_preset_revision_id=r.id
+    WHERE a.id=${templateAttempt}::uuid`);
+  await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
+      aoa_count,status,"expiresAt",source_base_url,request_payload,response_payload)
+    SELECT ${promiseId}::uuid,registered_solver_id,airfoil_id,${revisionId}::uuid,aoa_count,'active',"expiresAt",source_base_url,
+      request_payload||jsonb_build_object('progressiveExecutionId',${executionId}::text),'{}'::jsonb
+    FROM sync_sweep_promises WHERE id=${template.promiseId}::uuid`);
+  await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,simulation_preset_revision_id,reference_chord_m,
+      status,engine_state,total_cases,completed_cases,"ingestedAt",request_payload)
+    SELECT ${executionId}::uuid,${executionId},airfoil_id,bc_ids,${revisionId}::uuid,reference_chord_m,
+      status,engine_state,total_cases,completed_cases,clock_timestamp(),request_payload||jsonb_build_object(
+        'syncPromiseId',${promiseId}::text,'remoteProgressiveExecution',${JSON.stringify(envelope)}::jsonb,
+        'engineRequest',${JSON.stringify(envelope.request)}::jsonb)
+    FROM sim_jobs WHERE id=${template.scope.executionId}::uuid`);
+  await db.execute(sql`INSERT INTO result_attempts
+    SELECT (jsonb_populate_record(NULL::result_attempts,to_jsonb(a)||jsonb_build_object(
+      'id',${attemptId}::text,'result_id',NULL,'simulation_preset_revision_id',${revisionId}::text,
+      'sim_job_id',${executionId}::text,'engine_job_id',${executionId}::text))).*
+    FROM result_attempts a WHERE a.id=${templateAttempt}::uuid`);
+  const reassign = (text: string) => {
+    const report = structuredClone(validateProgressiveRemoteReport(JSON.parse(text), template).report);
+    report.executionId = executionId;
+    report.promiseId = promiseId;
+    report.assignmentSignature = envelope.contentSignature;
+    report.status.job_id = executionId;
+    if (report.status.solver_budget_progress) report.status.solver_budget_progress.job_id = executionId;
+    if (report.result) report.result.job_id = executionId;
+    if (report.stopProof) report.stopProof.job_id = executionId;
+    return JSON.stringify(validateProgressiveRemoteReport(report, envelope).report);
+  };
+  await verifyDiagnosticRepeatChain(db, envelope, attemptId, reassign(runningText), reassign(stoppedText),
+    base, authToken, shape);
+}
+
 describe("registered terminal progressive mirror reconciliation", () => {
   it.each([
     [true, true],
@@ -1904,7 +1961,7 @@ describe("registered terminal progressive mirror reconciliation", () => {
                 { points: 1, first: 2, delivery: 11, gap: 9, overBound: true },
                 { points: 1, first: 2, delivery: 3, gap: 9, overBound: true },
               ] as const)
-                await fork((c) => verifyDiagnosticRepeatChain(c,
+                await fork((c) => verifyIndependentDiagnosticRepeatChain(c,
                   envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
                   fixture.reports.at(-1)!.text, url, token, shape));
             if (normalized)
