@@ -7070,7 +7070,7 @@ describe("durable result media repair", () => {
           throw restore;
         })).rejects.toBe(restore);
 
-        configured.mockReturnValue({ putFile: async () => { throw new Error("replacement object upload failed"); } } as unknown as ResultMediaObjectStore);
+        configured.setStore({ putFile: async () => { throw new Error("replacement object upload failed"); } } as unknown as ResultMediaObjectStore);
         try {
           await expect(connection.transaction(async rawTx => {
             const tx = rawTx as unknown as DB;
@@ -7082,7 +7082,7 @@ describe("durable result media repair", () => {
             expect(await tx.select().from(results).where(eq(results.id, first.resultId))).toEqual(selectedBefore);
             throw restore;
           })).rejects.toBe(restore);
-        } finally { configured.mockReturnValue(store); }
+        } finally { configured.setStore(store); }
 
         expect(await requeueReclaimedRansScaleRepairs(connection, { ...pinned, mode: "apply" })).toMatchObject({ requeued: 1 });
         expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id, target.repairId)))[0])
