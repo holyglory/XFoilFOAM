@@ -12,10 +12,11 @@ it("preserves only unused precise allowances and exact never-started claims", as
       SELECT md5(variant)::uuid AS id,variant FROM unnest(ARRAY['missing','preliminary','unused','running',
         'cancelled-zero','cancelled-time','cancelled-evidence','cancelled-no-proof','cancelled-wrong-proof','settling']) variant`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_recovery_plans ON COMMIT DROP AS
-      SELECT id,id AS unit_id,CASE WHEN variant='preliminary' THEN 1 ELSE 2 END AS ordinal
+      SELECT id,id AS unit_id,CASE WHEN variant='preliminary' THEN 1 ELSE 2 END AS ordinal,
+        CASE WHEN variant='preliminary' THEN 'needs_urans' ELSE 'accepted_precalc' END AS reason
       FROM fixture_units WHERE variant<>'missing'`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_attempts ON COMMIT DROP AS
-      SELECT id AS token,id AS sim_job_id,CASE WHEN variant LIKE 'cancelled-%' THEN 'cancelled' ELSE 'running' END AS outcome,
+      SELECT id AS token,id AS unit_id,id AS sim_job_id,CASE WHEN variant LIKE 'cancelled-%' THEN 'cancelled' ELSE 'running' END AS outcome,
         CASE WHEN variant='cancelled-time' THEN 1 ELSE 0 END::double precision AS active_seconds FROM fixture_units`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_recovery_claims ON COMMIT DROP AS
       SELECT id AS recovery_plan_id,id AS attempt_token FROM fixture_units WHERE variant NOT IN ('missing','unused','preliminary')`);
