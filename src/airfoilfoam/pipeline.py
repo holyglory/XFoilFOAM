@@ -5499,9 +5499,15 @@ def _prepare_transient_case(
     quality_warnings: Optional[list[str]] = None,
     urans_mesh: Optional[MeshParams] = None,
     urans_precalc_mesh: Optional[MeshParams] = None,
+    fresh_precalc_march: bool = False,
 ) -> tuple[MeshParams, object]:
     _check_cancel(cancel_check)
     dialect = dialect_for_runner(runner)
+    if fresh_precalc_march and (tcase.exists() or tcase.is_symlink()):
+        raise InfrastructureError(
+            "preliminary URANS march requires a fresh transient directory; "
+            "refusing to overwrite an earlier generation"
+        )
     if tcase.exists():
         shutil.rmtree(tcase)
     tcase.mkdir(parents=True, exist_ok=True)
@@ -5617,7 +5623,7 @@ def _prepare_transient_case(
     except MaterialDomainError:
         if not is_compressible(runner) or potential_seed is None:
             raise
-        _isolate_failed_steady_initialization(tcase)
+        _isolate_failed_steady_initialization(tcase, preserve_processors=fresh_precalc_march)
         zero = tcase / "0"
         shutil.rmtree(zero)
         shutil.copytree(potential_seed, zero)
@@ -5627,7 +5633,7 @@ def _prepare_transient_case(
                 "transient fallback restarted from the potential-flow seed"
             )
     except HardSolverError as error:
-        _isolate_failed_steady_initialization(tcase)
+        _isolate_failed_steady_initialization(tcase, preserve_processors=fresh_precalc_march)
         zero = tcase / "0"
         shutil.rmtree(zero)
         shutil.copytree(potential_seed, zero)
@@ -5669,16 +5675,50 @@ def _isolate_steady_initialization_postprocessing(tcase: Path) -> None:
     os.replace(source, destination)
 
 
-def _isolate_failed_steady_initialization(tcase: Path) -> None:
+def _isolate_failed_steady_initialization(tcase: Path, *, preserve_processors: bool = False) -> None:
     evidence_dir = tcase / STEADY_INITIALIZATION_EVIDENCE_DIR
+    processors = []
+    if preserve_processors:
+        # A failed MPI initializer can leave newer decomposed fields than its
+        # reconstructed potential seed. Retain the complete failed partitions
+        # in the existing archived evidence tree before a fresh decomposePar.
+        processors = [
+            path for path in tcase.iterdir()
+            if re.fullmatch(r"processors?\d+(?:_\d+-\d+)?", path.name)
+        ]
+        times = [tcase / name for name in _numeric_time_names(tcase)]
+        destinations = [evidence_dir / path.name for path in processors]
+        destinations.extend(
+            evidence_dir / "time" / path.name for path in times
+        )
+        destinations.append(evidence_dir / "postProcessing")
+        if (
+            any(path.is_symlink() or (path.exists() and not path.is_dir())
+                for path in (evidence_dir, evidence_dir / "time"))
+            or any(path.is_symlink() or not path.is_dir() for path in processors)
+            or any(path.is_symlink() for path in times)
+            or (tcase / "postProcessing").is_symlink()
+            or any(path.exists() or path.is_symlink() for path in destinations)
+        ):
+            raise InfrastructureError(
+                "failed steady initialization isolation refused: unsafe processor state "
+                "or retained evidence destination already exists"
+            )
     _isolate_steady_initialization_postprocessing(tcase)
     times_dir = evidence_dir / "time"
+    if preserve_processors:
+        # The caller restores 0/ from potential flow after this handoff. Keep
+        # the failed serial seed too, alongside its exact processor copies.
+        shutil.copytree(tcase / "0", times_dir / "0")
     for name in _numeric_time_names(tcase):
         if name == "0":
             continue
         source = tcase / name
         times_dir.mkdir(parents=True, exist_ok=True)
         os.replace(source, times_dir / name)
+    for source in processors:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        os.replace(source, evidence_dir / source.name)
 
 
 def _complete_march_field(path: Path, name: str) -> bool:
@@ -7480,6 +7520,7 @@ def _run_transient(
     quality_warnings: Optional[list[str]] = None,
     urans_mesh: Optional[MeshParams] = None,
     urans_precalc_mesh: Optional[MeshParams] = None,
+    fresh_precalc_march: bool = False,
 ):
     """Run URANS and extend it until the tier's quality target is retained.
 
@@ -7610,6 +7651,7 @@ def _run_transient(
             quality_warnings=quality_warnings,
             urans_mesh=urans_mesh,
             urans_precalc_mesh=urans_precalc_mesh,
+            **({"fresh_precalc_march": True} if fresh_precalc_march else {}),
         )
         if solver_params.quiescent_initial_velocity:
             if resume is not None or not is_compressible(runner) or solver_params.flow_solver_family != "rhoPimpleFoam":
@@ -7741,6 +7783,10 @@ def _run_transient(
             return first
 
     refined_case = case_dir / f"{subdir}_refined"
+    if fresh_precalc_march and (refined_case.exists() or refined_case.is_symlink()):
+        raise InfrastructureError(
+            "preliminary URANS march refuses to overwrite an earlier refined generation"
+        )
     _copy_initialized_transient_case(tcase, refined_case, first.start_time)
     remaining_timeout = float(timeout)
     if tier_deadline is not None:
@@ -8441,6 +8487,7 @@ def _finalize_outcome(
     urans_budget_s: Optional[int] = None,
     urans_mesh: Optional[MeshParams] = None,
     urans_precalc_mesh: Optional[MeshParams] = None,
+    fresh_precalc_march: bool = False,
 ):
     """Parse forces, run the transient fallback if needed, compute y+ and images.
 
@@ -8585,6 +8632,7 @@ def _finalize_outcome(
                 quality_warnings=outcome.quality_warnings,
                 urans_mesh=urans_mesh,
                 urans_precalc_mesh=urans_precalc_mesh,
+                **({"fresh_precalc_march": True} if fresh_precalc_march else {}),
             )
         except JobCancelled:
             raise
@@ -10008,8 +10056,8 @@ def validate_shared_mesh(
 def _steady_rans_params(solver_params: SolverParams, rans_max_iterations: Optional[int]) -> SolverParams:
     """Worker-side steady-iteration cap, scoped to the URANS-INIT steady stage.
 
-    A force_transient (URANS-only) case runs its steady RANS stage purely as a
-    transient initialisation + evidence pass, so the worker cap
+    When a force_transient (URANS-only) case uses an outer steady RANS stage,
+    it runs purely as a transient initialisation + evidence pass, so the worker cap
     (settings.rans_max_iterations, default 600) keeps that warm-up from
     monopolising CPU — the warm-start fix this cap was built for.
 
@@ -10844,10 +10892,34 @@ def solve_polar_marched(
     they solve 0° upward, then restore the accepted 0° field before proceeding
     outward through negative AoA.  That prevents a cold low-negative solution
     branch from becoming the initial state for the entire attached range.
+    Default forced preliminary incompressible multi-angle work instead starts
+    each transient independently on the shared mesh with its existing inner
+    potential/SIMPLE initialization; no unused outer steady march is run.
     Returns final accepted points plus any rejected RANS attempts."""
     polar_dir.mkdir(parents=True, exist_ok=True)
     patches = mesher.patches(resolved)
     sorted_aoas = sorted(aoas)
+    # This preliminary-only path never hands an outer steady field to the
+    # transient. Each angle already runs its own potential/SIMPLE initializer
+    # on the shared mesh, so an unused outer SIMPLE failure must not gate it.
+    fresh_precalc_march = (
+        solver_params.force_transient
+        and solver_params.urans_fidelity == UransFidelity.precalc
+        and solver_params.urans_initialization_iterations is None
+        and solver_params.n_iterations == 3000
+        and solver_params.rans_failure_policy == RansFailurePolicy.continue_rans
+        and len(set(sorted_aoas)) > 1
+        and not is_compressible(runner)
+        and not is_density_based(runner)
+        and solver_params.flow_solver_family in (None, "pimpleFoam")
+        and dialect_for_runner(runner).steady_solver_command == "simpleFoam"
+        and dialect_for_runner(runner).transient_solver_command == "pimpleFoam"
+    )
+    if fresh_precalc_march and (polar_dir.is_symlink() or any(polar_dir.iterdir())):
+        raise InfrastructureError(
+            "preliminary URANS march requires a fresh polar directory; "
+            "refusing to reuse or overwrite existing solver state or evidence"
+        )
     final_points: list[StoredCaseOutcome] = []
     attempts: list[StoredCaseOutcome] = []
     rans_solver = solver_params
@@ -10955,7 +11027,7 @@ def solve_polar_marched(
                         n_proc=n_proc, dialect=dialect_for_runner(runner),
                     ).write(polar_dir)
                     _link_mesh(polar_dir, mesh_dir, runner)
-                else:
+                elif not fresh_precalc_march:
                     if use_cold_start or is_density_based(runner):
                         if is_density_based(runner):
                             _clear_steady_march_working_state(polar_dir)
@@ -10979,6 +11051,21 @@ def solve_polar_marched(
                     outcome.iterations = conv.iterations if is_density_based(runner) else log.count("\nTime = ") or conv.iterations
                     outcome.final_residual = conv.final_residual
                 _check_cancel(cancel_check)
+                if fresh_precalc_march and (
+                    _numeric_time_names(polar_dir)
+                    or (polar_dir / "postProcessing").exists()
+                    or (polar_dir / "postProcessing").is_symlink()
+                    or (polar_dir / f"a{case_index}").exists()
+                    or (polar_dir / f"a{case_index}").is_symlink()
+                    or any(
+                        re.fullmatch(r"processors?\d+(?:_\d+-\d+)?", path.name)
+                        for path in polar_dir.iterdir()
+                    )
+                ):
+                    raise InfrastructureError(
+                        "preliminary URANS march refused contaminated outer state "
+                        "or an existing angle evidence generation"
+                    )
                 _finalize_outcome(
                     polar_dir, outcome, airfoil, resolved, spec, fluid, roughness, rans_solver,
                     runner, n_proc, render_images, solver_timeout,
@@ -10987,6 +11074,7 @@ def solve_polar_marched(
                     phase_progress=phase_progress,
                     case_slug=f"{polar_dir.name}/a{case_index}",
                     media_budget_s=media_budget_s,
+                    **({"fresh_precalc_march": True} if fresh_precalc_march else {}),
                 )
             except JobCancelled:
                 raise
