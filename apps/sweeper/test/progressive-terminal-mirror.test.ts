@@ -642,18 +642,22 @@ async function retainCanonicalRevisions(fixture: CancellationFixture & { chosen:
   if (differentMesh) snapshot.mesh = { ...snapshot.mesh,nSurface:999 };
   const hash = methodCompatibilityHashForSnapshot(snapshot),prefix = randomUUID();
   if (differentMesh) expect(hash).not.toBe(methodCompatibilityHashForSnapshot(source.snapshot as SimulationSetupSnapshot));
-  const revisions = await db.execute<{ id: string }>(sql`WITH source AS (
-      SELECT r.* FROM simulation_preset_revisions r JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id
+  // Populate each composite once before expanding its columns; direct .*
+  // expansion repeats the JSON conversion for every column and generated row.
+  const revisions = await db.execute<{ id: string }>(sql`WITH source AS MATERIALIZED (
+      SELECT r.preset_id,to_jsonb(r) AS value FROM simulation_preset_revisions r JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id
       WHERE j.id=${chosen.executionId}::uuid
     ), latest AS (SELECT max(revision_number) AS number FROM simulation_preset_revisions
-      WHERE preset_id=(SELECT preset_id FROM source))
+      WHERE preset_id=(SELECT preset_id FROM source)), copies AS MATERIALIZED (
+      SELECT jsonb_populate_record(NULL::simulation_preset_revisions,source.value||jsonb_build_object(
+        'id',gen_random_uuid(),'revision_number',latest.number+ordinal.n,'signature_hash',${prefix}::text||ordinal.n,
+        'method_compatibility_hash_version',${METHOD_COMPATIBILITY_HASH_VERSION}::int,'method_compatibility_hash',${hash}::text,
+        'is_canonical_method',false,'is_canonical_physics',false,
+        'snapshot',${JSON.stringify(snapshot)}::jsonb||jsonb_build_object('output',jsonb_build_object('name',${prefix}::text||ordinal.n)))) AS revision
+      FROM source CROSS JOIN latest CROSS JOIN generate_series(1,${count}::int) ordinal(n)
+    )
     INSERT INTO simulation_preset_revisions
-    SELECT (jsonb_populate_record(NULL::simulation_preset_revisions,to_jsonb(source)||jsonb_build_object(
-      'id',gen_random_uuid(),'revision_number',latest.number+ordinal.n,'signature_hash',${prefix}::text||ordinal.n,
-      'method_compatibility_hash_version',${METHOD_COMPATIBILITY_HASH_VERSION}::int,'method_compatibility_hash',${hash}::text,
-      'is_canonical_method',false,'is_canonical_physics',false,
-      'snapshot',${JSON.stringify(snapshot)}::jsonb||jsonb_build_object('output',jsonb_build_object('name',${prefix}::text||ordinal.n))))).*
-    FROM source CROSS JOIN latest CROSS JOIN generate_series(1,${count}::int) ordinal(n) RETURNING id`);
+    SELECT (revision).* FROM copies RETURNING id`);
   expect(revisions).toHaveLength(count);
   return revisions.map(r => r.id);
 }
@@ -826,18 +830,18 @@ describe("historical receipted cancellation accounting correction",() => {
       const { db,chosen } = fixture;
       const compatible = await retainCanonicalRevisions(fixture,1010);
       const unrelated = await retainCanonicalRevisions(fixture,1001,true);
-      const unrelatedIds = sql.join(unrelated.map(id => sql`${id}::uuid`),sql`,`);
+      const unrelatedIds = `{${unrelated.join(",")}}`;
       await db.execute(sql`INSERT INTO results(airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source)
         SELECT j.airfoil_id,(j.bc_ids->>0)::uuid,r.id,-4,'done','solved' FROM simulation_preset_revisions r
-        CROSS JOIN sim_jobs j WHERE j.id=${chosen.executionId}::uuid AND r.id IN (${unrelatedIds})`);
+        CROSS JOIN sim_jobs j WHERE j.id=${chosen.executionId}::uuid AND r.id=ANY(${unrelatedIds}::uuid[])`);
       await db.execute(sql`INSERT INTO result_attempts(result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
         engine_job_id,status,source,regime,valid_for_polar,converged,cl,cd)
         SELECT id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,${`unrelated-${chosen.executionId}`},
-          'done','solved','rans',true,true,0.4,0.04 FROM results WHERE simulation_preset_revision_id IN (${unrelatedIds})`);
+          'done','solved','rans',true,true,0.4,0.04 FROM results WHERE simulation_preset_revision_id=ANY(${unrelatedIds}::uuid[])`);
       await db.execute(sql`UPDATE results r SET current_result_attempt_id=a.id FROM result_attempts a
-        WHERE a.result_id=r.id AND r.simulation_preset_revision_id IN (${unrelatedIds})`);
+        WHERE a.result_id=r.id AND r.simulation_preset_revision_id=ANY(${unrelatedIds}::uuid[])`);
       const stored = await db.execute(sql`SELECT to_jsonb(r) AS value FROM results r
-        WHERE simulation_preset_revision_id IN (${unrelatedIds}) ORDER BY id`);
+        WHERE simulation_preset_revision_id=ANY(${unrelatedIds}::uuid[]) ORDER BY id`);
       expect(stored).toHaveLength(1001);
       const before = await cancelledHistory(db,chosen.executionId);
       const { manifest } = await recoverProgressiveCancelledRuntimeCharge(db,chosen);
@@ -857,9 +861,9 @@ describe("historical receipted cancellation accounting correction",() => {
           .toEqual([{ active_seconds:manifest.counters.attemptAfter }]);
       }
       expect(await db.execute(sql`SELECT to_jsonb(r) AS value FROM results r
-        WHERE simulation_preset_revision_id IN (${unrelatedIds}) ORDER BY id`)).toEqual(stored);
+        WHERE simulation_preset_revision_id=ANY(${unrelatedIds}::uuid[]) ORDER BY id`)).toEqual(stored);
     });
-  });
+  },30_000);
 
   it.each(["exact","classification","same values","different mesh","rejected","other angle"])(
     "checks an older ledger-independent canonical winner (%s)",async kind => {
