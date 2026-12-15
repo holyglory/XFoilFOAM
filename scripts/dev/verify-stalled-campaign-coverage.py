@@ -271,6 +271,10 @@ REQUIRED = {
 _force_filenames = ("coefficient.dat", "coefficient_0.dat", "forceCoeffs.dat", "forceCoeffs_0.dat")
 _force_stems = ("coefficient", "forceCoeffs")
 R14 = [
+    ("engine", "marched-initializer", "tests.test_ladder_gate_regression",
+     "test_marched_initializer_caps_cold_and_warm_without_changing_transient[{variant}]",
+     ("True-3000-None-600-600", "True-3000-1200-600-1200", "True-3000-1200-None-1200",
+      "True-400-None-600-400", "True-3000-None-None-3000", "False-3000-1200-600-3000")),
     ("engine", "watchdog-marker", "tests.test_divergence_watchdog", "test_check_and_condemn_kills_case_and_writes_truthful_marker[{variant}]", _force_filenames),
     ("engine", "watchdog-stale", "tests.test_divergence_watchdog", "test_stale_coefficient_segments_are_ignored[{variant}]", _force_filenames),
     ("engine", "watchdog-restart", "tests.test_divergence_watchdog", "test_watchdog_restart_generation_resets_verdict_and_never_borrows_old[{variant}]", _force_stems),

@@ -212,6 +212,10 @@ def test_scratch_cli_keeps_pytest_arguments_and_failure_status(scratch_wrapper, 
 
 # Independent expected JUnit identities; do not derive these from REQUIRED.
 R14_CASES = [
+    *[("engine", f"r14-marched-initializer-{variant}", "tests.test_ladder_gate_regression",
+       f"test_marched_initializer_caps_cold_and_warm_without_changing_transient[{variant}]")
+      for variant in ("True-3000-None-600-600", "True-3000-1200-600-1200", "True-3000-1200-None-1200",
+                      "True-400-None-600-400", "True-3000-None-None-3000", "False-3000-1200-600-3000")],
     *[("engine", f"r14-{guard}-{filename}", module, f"{name}[{filename}]")
       for module, guard, name in (
           ("tests.test_divergence_watchdog", "watchdog-marker", "test_check_and_condemn_kills_case_and_writes_truthful_marker"),
@@ -1007,7 +1011,7 @@ def test_engine_profile_discovers_private_evidence_without_losing_portable_tests
     assert tests == ["tests/test_continuation.py", "tests/test_compressible_case.py", "tests/test_compressible_execution.py",
                      "tests/test_march_guard.py", "tests/test_solver_budget.py", "tests/test_rans_hold_continuation.py", "tests/test_no_shedding_urans.py",
                      "tests/test_archive_reduction.py", "tests/test_frame_track.py::test_continuation_budget_stop_grades_retained_periods_honestly",
-                     "tests/test_divergence_watchdog.py", "tests/test_media_grind_guardrails.py"]
+                     "tests/test_divergence_watchdog.py", "tests/test_media_grind_guardrails.py", "tests/test_ladder_gate_regression.py"]
 
 
 def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite(tmp_path):
