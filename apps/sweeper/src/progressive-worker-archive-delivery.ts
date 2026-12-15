@@ -1,6 +1,48 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
 import type { DB } from "@aerodb/db";
 import { sql } from "drizzle-orm";
+
+type ArchiveStep = "issue" | "verify" | "manifest" | "custody";
+
+class ArchiveStepBusy extends Error {
+  constructor(step: ArchiveStep, readonly retryAfterMs: number) {
+    super(`Progressive archive ${step} deferred by hub admission (503)`);
+  }
+}
+
+/** Only this response is emitted before the hub accepts the request body.
+ * A gateway failure or a missing acknowledgement still needs normal replay. */
+export async function checkArchiveAdmission(response: Response, step: ArchiveStep) {
+  const retryAfterMs = await registeredArchiveAdmissionDelay(response);
+  if (retryAfterMs === null) return;
+  await response.body?.cancel();
+  throw new ArchiveStepBusy(step, retryAfterMs);
+}
+
+/** One allowance shared by all hub requests for a single owned point.
+ * Retry the refused step only. Never wrap the upload to object storage. */
+export function archiveAdmissionRetry(lease: { signal: AbortSignal; throwIfFailed(): void }) {
+  let retries = 0;
+  return async function admitted<T>(request: () => Promise<T>): Promise<T> {
+    for (;;) {
+      lease.signal.throwIfAborted();
+      lease.throwIfFailed();
+      try {
+        return await request();
+      } catch (error) {
+        if (!(error instanceof ArchiveStepBusy) || error.retryAfterMs > 5_000 || retries >= 2)
+          throw error;
+        retries++;
+        // Stagger the four independent worker lanes after a common refusal.
+        await delay(error.retryAfterMs + Math.floor(Math.random() * 500), undefined, {
+          signal: lease.signal,
+        });
+      }
+    }
+  };
+}
 
 function archiveCandidates(waiting: boolean) {
   // Keep receipt bodies and classifications behind both filters. The first
@@ -180,10 +222,13 @@ export async function settleProgressiveWorkerArchiveClaim(
       );
     return;
   }
+  const retrySeconds = error instanceof ArchiveStepBusy
+    ? sql`${(error.retryAfterMs + Math.floor(Math.random() * 500)) / 1000}::double precision`
+    : sql`least(60, power(2, least(attempt_count + 1, 6)))::double precision`;
   await db.execute(sql`
     UPDATE progressive_worker_archive_deliveries delivery SET claim_token = NULL, claim_expires_at = NULL,
       attempt_count = attempt_count + 1,
-      retry_after = clock_timestamp() + make_interval(secs => least(60, power(2, least(attempt_count + 1, 6)))::double precision),
+      retry_after = clock_timestamp() + make_interval(secs => ${retrySeconds}),
       last_error = ${String(error instanceof Error ? error.message : error).slice(0, 700)}, updated_at = clock_timestamp()
     WHERE delivery.sim_job_id = ${claim.executionId}::uuid AND delivery.point_content_signature = ${claim.pointContentSignature}
       AND delivery.claim_token = ${claim.token}::uuid

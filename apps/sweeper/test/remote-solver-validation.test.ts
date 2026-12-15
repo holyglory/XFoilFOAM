@@ -6770,8 +6770,26 @@ describe("remote solver push validation regressions", () => {
       >();
       const deliveredArchives: ProgressiveEvidenceCustodyReceipt[] = [];
       let archiveReply: "missing" | "altered" | "valid" = "missing";
+      const refusals: { path: string; seconds: number; malformed?: boolean }[] = [];
+      let cloudUploads = 0;
       const fetchMock = vi.fn(
         async (input: string | URL, init?: RequestInit): Promise<Response> => {
+          if (String(input).startsWith("https://storage.googleapis.com/upload/")) cloudUploads++;
+          const refusal = refusals[0];
+          if (refusal && String(input).endsWith(refusal.path)) {
+            refusals.shift();
+            // A refused multipart stream must be replaced even when fully consumed.
+            await parsedRequestBody(init);
+            const busy = JSON.stringify({
+              code: "sync_capacity_busy",
+              retryAfterMs: refusal.malformed ? 0 : refusal.seconds * 1000,
+            });
+            return new Response(busy, { status: 503, headers: {
+              "content-type": "application/json",
+              "content-length": String(Buffer.byteLength(busy)),
+              "retry-after": String(refusal.seconds),
+            } });
+          }
           const broker = await brokerFixtureResponse(input, init);
           if (broker) return broker;
           if (String(input).endsWith("/polars")) {
@@ -6882,8 +6900,30 @@ describe("remote solver push validation regressions", () => {
       expect(
         (await readPromise(promiseId)).points.map((point) => point.status),
       ).toEqual(["active", "active"]);
+      // Only a consistent admission refusal may override ordinary delivery backoff.
+      for (const malformed of [true, false]) {
+        await db.execute(dsql`UPDATE progressive_worker_archive_deliveries SET retry_after=clock_timestamp()-interval '1 second'
+          WHERE sim_job_id=${job.id}::uuid`);
+        refusals.push({ path: "/evidence-uploads", seconds: 45, malformed });
+        expect(await deliverNextProgressiveWorkerArchive(db, {} as EngineClient)).toBe(false);
+        const [deferred] = await db.execute(dsql`SELECT claim_token,attempt_count,
+          extract(epoch FROM retry_after - updated_at)::float8 AS delay_seconds
+          FROM progressive_worker_archive_deliveries WHERE sim_job_id=${job.id}::uuid`);
+        expect(deferred).toMatchObject({ claim_token: null, attempt_count: malformed ? 1 : 2 });
+        if (malformed) expect(Number(deferred.delay_seconds)).toBeCloseTo(2, 1);
+        else {
+          expect(Number(deferred.delay_seconds)).toBeGreaterThan(44.9);
+          expect(Number(deferred.delay_seconds)).toBeLessThan(45.6);
+        }
+        expect(refusals).toHaveLength(0);
+        expect(cloudUploads).toBe(0);
+      }
       for (const reply of ["missing", "altered", "valid"] as const) {
         archiveReply = reply;
+        if (reply === "valid") refusals.push(
+          { path: "/verify", seconds: 1 }, { path: "/polars", seconds: 1 },
+        );
+        const started = performance.now(), priorUploads = cloudUploads;
         await db.execute(dsql`UPDATE progressive_worker_archive_deliveries SET retry_after=clock_timestamp()-interval '1 second'
             WHERE sim_job_id=${job.id}::uuid`);
         expect(
@@ -6895,6 +6935,15 @@ describe("remote solver push validation regressions", () => {
           ),
         ).toHaveLength(reply === "valid" ? 1 : 0);
         expect((await readPromise(promiseId)).promise.status).toBe("active");
+        expect(cloudUploads - priorUploads).toBe(1);
+        if (reply === "valid") {
+          expect(refusals).toHaveLength(0);
+          expect(performance.now() - started).toBeGreaterThanOrEqual(1_980);
+          const manifests = requests(fetchMock, "/polars").slice(-2);
+          expect(manifests[0].body).toEqual(manifests[1].body);
+          const verify = requests(fetchMock, "/verify").slice(-2);
+          expect(verify[0]).toEqual(verify[1]);
+        }
       }
       expect(
         await deliverNextProgressiveWorkerArchive(db, {} as EngineClient),
@@ -6909,7 +6958,7 @@ describe("remote solver push validation regressions", () => {
         await deliverNextProgressiveWorkerArchive(db, {} as EngineClient),
       ).toBe(false);
       await transferRemoteSolverTick(db, {} as EngineClient);
-      expect(requests(fetchMock, "/polars")).toHaveLength(6); // two reports, three first-archive tries, then its sibling
+      expect(requests(fetchMock, "/polars")).toHaveLength(7); // two reports, three tries, one refused manifest and the sibling
       expect(requests(fetchMock, `/sweeps/${promiseId}/cancel`)).toHaveLength(0);
       expect(
         await db.execute(

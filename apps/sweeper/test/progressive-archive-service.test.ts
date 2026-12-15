@@ -2,7 +2,9 @@ import type { DB, Sql } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
 import { afterEach, expect, it, vi } from "vitest";
 import { runProgressiveArchiveService } from "../src/progressive-archive-service";
-import { nextProgressiveArchiveWakeAt } from "../src/progressive-worker-archive-delivery";
+import {
+  archiveAdmissionRetry, checkArchiveAdmission, nextProgressiveArchiveWakeAt,
+} from "../src/progressive-worker-archive-delivery";
 import { deliverNextProgressiveWorkerArchive } from "../src/remote-solver";
 
 vi.mock("../src/remote-solver", () => ({
@@ -23,6 +25,37 @@ it("preserves fractional-millisecond input dates at JavaScript clock precision",
     } as unknown as DB;
     expect(await nextProgressiveArchiveWakeAt(db)).toEqual(date);
   }
+});
+
+it("shares two short waits across an archive claim and stops on lost ownership", async () => {
+  const owner = new AbortController();
+  const request = archiveAdmissionRetry({ signal: owner.signal, throwIfFailed: vi.fn() });
+  const refused = () => {
+    const body = JSON.stringify({ code: "sync_capacity_busy", retryAfterMs: 1000 });
+    return new Response(body, { status: 503, headers: {
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body)),
+      "retry-after": "1",
+    } });
+  };
+  for (const step of ["issue", "verify"] as const) {
+    const send = vi.fn()
+      .mockImplementationOnce(() => checkArchiveAdmission(refused(), step))
+      .mockResolvedValueOnce("ok");
+    await expect(request(send)).resolves.toBe("ok");
+    expect(send).toHaveBeenCalledTimes(2);
+  }
+  const custody = vi.fn(() => checkArchiveAdmission(refused(), "custody"));
+  await expect(request(custody)).rejects.toMatchObject({ retryAfterMs: 1000 });
+  expect(custody).toHaveBeenCalledTimes(1);
+
+  const retry = archiveAdmissionRetry({ signal: owner.signal, throwIfFailed: vi.fn() });
+  const send = vi.fn(async () => {
+    setTimeout(() => owner.abort(), 20);
+    await checkArchiveAdmission(refused(), "issue");
+  });
+  await expect(retry(send)).rejects.toMatchObject({ name: "AbortError" });
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it.each([

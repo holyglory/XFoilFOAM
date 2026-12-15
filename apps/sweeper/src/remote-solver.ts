@@ -76,6 +76,8 @@ import {
   runArchiveReclaimPass,
 } from "./progressive-archive-reclaim";
 import {
+  archiveAdmissionRetry,
+  checkArchiveAdmission,
   claimProgressiveWorkerArchive,
   renewProgressiveWorkerArchiveClaim,
   settleProgressiveWorkerArchiveClaim,
@@ -5095,29 +5097,28 @@ export async function deliverNextProgressiveWorkerArchive(
       () => renewProgressiveWorkerArchiveClaim(db, claim),
       { renewUpstreamPromise: false },
     );
-    const request = async (path: string, payload: unknown, timeout: number) => {
-      const response = await fetch(`${syncBase(settings)}${path}`, {
-        method: "POST",
-        headers: headers(settings),
-        body: JSON.stringify(payload),
-        signal: AbortSignal.any([
-          transferLease!.signal,
-          AbortSignal.timeout(timeout),
-        ]),
+    const lease = transferLease;
+    const admitted = archiveAdmissionRetry(lease);
+    const request = async (step: "issue" | "verify" | "custody", path: string, payload: unknown, timeout: number) => {
+      const signal = AbortSignal.any([lease.signal, AbortSignal.timeout(timeout)]);
+      const body = JSON.stringify(payload);
+      return admitted(async () => {
+        const response = await fetch(`${syncBase(settings)}${path}`, {
+          method: "POST",
+          headers: headers(settings),
+          body,
+          signal,
+        });
+        await checkArchiveAdmission(response, step);
+        const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!response.ok || !data) {
+          throw new Error(`Progressive archive broker ${step} failed (${response.status})`);
+        }
+        return data;
       });
-      const body = (await response.json().catch(() => null)) as Record<
-        string,
-        unknown
-      > | null;
-      if (!response.ok || !body) {
-        const detail = typeof body?.error === "string" ? `: ${body.error}` : "";
-        throw new Error(
-          `Progressive archive broker ${path} failed (${response.status})${detail}`,
-        );
-      }
-      return body;
     };
     let broker = await request(
+      "issue",
       "/evidence-uploads",
       brokerRequest,
       REMOTE_POLL_TIMEOUT_MS,
@@ -5145,6 +5146,7 @@ export async function deliverNextProgressiveWorkerArchive(
         transferLease.signal,
       );
       broker = await request(
+        "verify",
         `/evidence-uploads/${broker.id}/verify`,
         { generation },
         REMOTE_PUSH_ABSOLUTE_TIMEOUT_MS,
@@ -5217,67 +5219,60 @@ export async function deliverNextProgressiveWorkerArchive(
     };
     const boundary = `progressive-archive-${randomUUID()}`;
     const manifestJson = JSON.stringify(payload);
-    const uploadAbort = createProgressAwareAbort();
-    let body: {
-      conflictIds?: unknown[];
-      progressiveArchiveReceipts?: unknown[];
-    } | null;
-    const requestBody = ownReadable(Readable.from(
-      multipartPolarBody(boundary, manifestJson, uploads, async () => {
-        uploadAbort.progress();
-        transferLease!.throwIfFailed();
-      }),
-    ));
-    try {
-      const response = await fetch(`${syncBase(settings)}/polars`, {
-        method: "POST",
-        duplex: "half",
-        signal: AbortSignal.any([transferLease.signal, uploadAbort.signal]),
-        headers: {
-          ...headers(settings),
-          "content-type": `multipart/form-data; boundary=${boundary}`,
-          "content-length": String(
-            multipartPolarContentLength(boundary, manifestJson, uploads),
-          ),
-        },
-        body: requestBody.stream as unknown as RequestInit["body"],
-      } as RequestInit & { duplex: "half" });
-      body = (await response.json().catch(() => null)) as typeof body;
-      if (!response.ok)
-        throw new Error(
-          `Progressive archive import failed (${response.status})`,
-        );
-      requestBody.throwIfFailed();
-    } finally {
+    // A refused POST can have consumed its entire stream. Close it before
+    // waiting and reopen just the manifest against the same verified object.
+    const body = await admitted(async () => {
+      const uploadAbort = createProgressAwareAbort();
+      const requestBody = ownReadable(Readable.from(
+        multipartPolarBody(boundary, manifestJson, uploads, async () => {
+          uploadAbort.progress();
+          lease.throwIfFailed();
+        }),
+      ));
       try {
-        await requestBody.close();
+        const response = await fetch(`${syncBase(settings)}/polars`, {
+          method: "POST",
+          duplex: "half",
+          signal: AbortSignal.any([lease.signal, uploadAbort.signal]),
+          headers: {
+            ...headers(settings),
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+            "content-length": String(
+              multipartPolarContentLength(boundary, manifestJson, uploads),
+            ),
+          },
+          body: requestBody.stream as unknown as RequestInit["body"],
+        } as RequestInit & { duplex: "half" });
+        await checkArchiveAdmission(response, "manifest");
+        const data = (await response.json().catch(() => null)) as {
+          progressiveArchiveReceipts?: unknown[];
+        } | null;
+        if (!response.ok)
+          throw new Error(
+            `Progressive archive import failed (${response.status})`,
+          );
+        requestBody.throwIfFailed();
+        return data;
       } finally {
-        uploadAbort.dispose();
+        try {
+          await requestBody.close();
+        } finally {
+          uploadAbort.dispose();
+        }
       }
-    }
+    });
     let custodyReceipt =
       body?.progressiveArchiveReceipts?.length === 1
         ? body.progressiveArchiveReceipts[0]
         : null;
     if (!custodyReceipt) {
-      const custodyResponse = await fetch(
-        `${syncBase(settings)}/evidence-uploads/${broker.id}/custody`,
-        {
-          method: "POST",
-          signal: AbortSignal.any([
-            transferLease.signal,
-            AbortSignal.timeout(REMOTE_POLL_TIMEOUT_MS),
-          ]),
-          headers: headers(settings),
-          body: "{}",
-        },
+      const custodyBody = await request(
+        "custody",
+        `/evidence-uploads/${broker.id}/custody`,
+        {},
+        REMOTE_POLL_TIMEOUT_MS,
       );
-      const custodyBody = (await custodyResponse.json().catch(() => null)) as {
-        progressiveArchiveReceipt?: unknown;
-        error?: unknown;
-      } | null;
-      if (custodyResponse.ok && custodyBody?.progressiveArchiveReceipt)
-        custodyReceipt = custodyBody.progressiveArchiveReceipt;
+      custodyReceipt = custodyBody.progressiveArchiveReceipt;
     }
     if (!custodyReceipt)
       throw new Error(
