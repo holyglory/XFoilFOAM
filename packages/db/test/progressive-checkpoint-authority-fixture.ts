@@ -62,7 +62,7 @@ export async function verifyProgressiveCheckpointAuthority(
       await tx.execute(sql`UPDATE solver_execution_pools SET enabled=true WHERE id=(
         SELECT solver_execution_pool_id FROM sim_jobs WHERE id=${source.composed.jobId}::uuid)`);
       const capability = {
-        version: 1, solverBudgetVersion: 2, meshRecoveryVersion: 1,
+        version: 1, solverBudgetVersion: 2, meshRecoveryVersion: 1, checkpointArchiveVersion: 1,
         uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, localTimeStepVersion: 1,
         engine: source.composed.request.expected_engine,
         executionPools: [source.composed.request.expected_execution_pool],
@@ -157,6 +157,20 @@ export async function verifyProgressiveCheckpointAuthority(
       let childId: string;
       let request: PolarRequest;
       if (remoteSource) {
+        // Even the exact owner must advertise the archived-checkpoint reader
+        // before admission can spend this continuation's single claim.
+        await tx.execute(sql`UPDATE registered_remote_solvers
+          SET metadata=metadata #- '{progressiveExecution,checkpointArchiveVersion}'
+          WHERE id=${solverId}::uuid`);
+        expect(await prepareProgressiveRemoteDispatch(tx, solverId)).toMatchObject({ kind: "waiting" });
+        expect(await history()).toEqual(beforeClaims);
+        expect(await tx.execute(sql`SELECT * FROM progressive_cfd_budget_extensions WHERE unit_id=${lease.id}::uuid`))
+          .toEqual([extension]);
+        expect(await tx.execute(sql`SELECT id FROM sim_jobs WHERE parent_job_id=${source.composed.jobId}::uuid`))
+          .toEqual([]);
+        await tx.execute(sql`UPDATE registered_remote_solvers
+          SET metadata=jsonb_set(metadata,'{progressiveExecution,checkpointArchiveVersion}','1'::jsonb)
+          WHERE id=${solverId}::uuid`);
         const prepared = await prepareProgressiveRemoteDispatch(tx, solverId);
         expect(prepared.kind).toBe("prepared");
         if (prepared.kind !== "prepared") throw new Error("Original checkpoint owner did not receive its continuation");
