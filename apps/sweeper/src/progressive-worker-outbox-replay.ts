@@ -66,7 +66,8 @@ function parseDiagnosticReplay(value: unknown, executionId: string, points: Prog
       receipt.kind !== "retained-progressive-diagnostic" || receipt.executionId !== executionId ||
       (receipt.failureKind !== "hard_solver" && receipt.failureKind !== "infrastructure") ||
       receipt.pointContentSignature !== points[0].pointContentSignature ||
-      !Number.isSafeInteger(receipt.sequence) || typeof receipt.receivedAt !== "string" ||
+      typeof receipt.sequence !== "number" || !Number.isSafeInteger(receipt.sequence) ||
+      typeof receipt.receivedAt !== "string" ||
       !Number.isFinite(Date.parse(receipt.receivedAt)) || typeof receipt.reportContentSignature !== "string") throw invalid();
   let prior = 0;
   const reports = value.reports.map(row => {
@@ -79,7 +80,17 @@ function parseDiagnosticReplay(value: unknown, executionId: string, points: Prog
   if (prior !== points[0].sequence ||
       !reports.some(row => row.sequence === receipt.sequence && row.reportContentSignature === receipt.reportContentSignature) ||
       !reports.some(row => row.sequence === value.failedSequence && row.sequence > Number(receipt.sequence))) throw invalid();
-  return { receipt: receipt as Extract<ProgressiveRemoteDiagnosticReceipt, { version: 2 }>,
+  const validatedReceipt: Extract<ProgressiveRemoteDiagnosticReceipt, { version: 2 }> = {
+    version: receipt.version,
+    kind: receipt.kind,
+    executionId: receipt.executionId,
+    sequence: receipt.sequence,
+    reportContentSignature: receipt.reportContentSignature,
+    pointContentSignature: receipt.pointContentSignature,
+    receivedAt: receipt.receivedAt,
+    failureKind: receipt.failureKind,
+  };
+  return { receipt: validatedReceipt,
     reports, failedSequence: Number(value.failedSequence) };
 }
 
