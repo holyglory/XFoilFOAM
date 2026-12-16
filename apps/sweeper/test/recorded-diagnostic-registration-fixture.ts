@@ -117,14 +117,17 @@ async function setup(db: DB, prefix: string) {
   const [output] = await db.insert(schema.outputProfiles).values({ slug: prefix, name: prefix }).returning();
   const [sweep] = await db.insert(schema.sweepDefinitions).values({ slug: prefix, name: prefix, aoaList: [-4] }).returning();
   const [bc] = await db.insert(schema.boundaryConditions).values({ slug: prefix, name: prefix, mediumId: medium.id,
-    reynolds: 260211.66666666666, referenceChordM: geometry.referenceLengthM, speedMps: 25 }).returning();
+    reynolds: Math.round(flow.speedMps * geometry.referenceLengthM / flow.kinematicViscosity),
+    referenceChordM: geometry.referenceLengthM, temperatureK: flow.temperatureK, pressurePa: flow.pressurePa,
+    speedMps: flow.speedMps, density: flow.density, dynamicViscosity: flow.dynamicViscosity,
+    kinematicViscosity: flow.kinematicViscosity, mach: flow.mach }).returning();
   const [preset] = await db.insert(schema.simulationPresets).values({ slug: prefix, name: prefix,
     flowConditionId: flow.id, referenceGeometryProfileId: geometry.id, boundaryProfileId: boundary.id, meshProfileId: mesh.id,
     solverProfileId: solver.id, schedulingProfileId: scheduling.id, outputProfileId: output.id,
     sweepDefinitionId: sweep.id, legacyBoundaryConditionId: bc.id, enabled: false }).returning();
   const resolved = await ensureSimulationPresetRevision(db, preset.id);
   if (!resolved?.revision.solverImplementationId) throw new Error("Recorded diagnostic fixture requires seeded solver implementations");
-  return { bcId: bc.id, revision: resolved.revision };
+  return { bcId: bc.id, revision: resolved.revision, speedMps: resolved.snapshot.flowState.speedMps };
 }
 
 type FixtureOptions = {
@@ -139,18 +142,25 @@ type FixtureOptions = {
 };
 
 async function createFixture(db: DB, directory: string, options: FixtureOptions) {
-  const prefix = `recorded-registration-${randomUUID()}`, { bcId, revision } = await setup(db, prefix);
+  const prefix = `recorded-registration-${randomUUID()}`, { bcId, revision, speedMps } = await setup(db, prefix);
   const [category] = await db.insert(schema.categories).values({ slug: prefix, name: prefix, path: prefix, depth: 0 }).returning();
   const [foil] = await db.insert(schema.airfoils).values({ slug: prefix, name: prefix, categoryId: category.id, source: "test",
     points: [{ x: 1, y: 0 }, { x: 0.5, y: 0.07 }, { x: 0, y: 0 }, { x: 0.5, y: -0.07 }, { x: 1, y: 0 }] }).returning();
-  const jobId = randomUUID(), attemptId = randomUUID();
+  const jobId = randomUUID(), selectedJobId = randomUUID(), attemptId = randomUUID();
   await db.insert(schema.simJobs).values({ id: jobId, airfoilId: foil.id, bcIds: [bcId],
-    simulationPresetRevisionId: revision.id, status: "failed", engineJobId: jobId, finishedAt: new Date(), ingestedAt: new Date(),
+    simulationPresetRevisionId: revision.id, referenceChordM: revision.referenceLengthM,
+    status: "failed", engineJobId: jobId, finishedAt: new Date(), ingestedAt: new Date(),
+    requestPayload: { setupSnapshot: revision.snapshot } });
+  // The exact-attempt uniqueness key includes the job, result, AoA and regime,
+  // but not the case slug. The accepted sentinel is a separate calculation.
+  await db.insert(schema.simJobs).values({ id: selectedJobId, airfoilId: foil.id, bcIds: [bcId],
+    simulationPresetRevisionId: revision.id, referenceChordM: revision.referenceLengthM,
+    status: "done", engineJobId: selectedJobId, finishedAt: new Date(), ingestedAt: new Date(),
     requestPayload: { setupSnapshot: revision.snapshot } });
   const [result] = await db.insert(schema.results).values({ airfoilId: foil.id, bcId, simulationPresetRevisionId: revision.id,
     aoaDeg: -4, status: "done", source: "solved", regime: "urans", unsteady: true, converged: true,
     cl: -0.4, cd: 0.02, cm: -0.03, clCd: -20, methodKey: "openfoam.urans", solverImplementationId: revision.solverImplementationId,
-    engineJobId: jobId, engineCaseSlug: "accepted-fixture", simJobId: jobId }).returning();
+    engineJobId: selectedJobId, engineCaseSlug: "accepted-fixture", simJobId: selectedJobId }).returning();
   // A separately classified exact attempt is an acceptance/pointer sentinel.
   // Registering diagnostic pictures must preserve this row and its verdict.
   const selectedAttemptId = await createAcceptedPrecalcAttemptFixture(db, result.id);
@@ -211,7 +221,8 @@ async function createFixture(db: DB, directory: string, options: FixtureOptions)
       : [{ archiveId: archive.id, artifactId: member.id, memberPath: entries[index].path }])]);
   await db.execute(sql`UPDATE sync_brokered_evidence_uploads SET state='bound',bound_at=clock_timestamp(),canonical_result_id=${result.id}::uuid,
     canonical_result_attempt_id=${attemptId}::uuid,canonical_artifact_id=${bundle.id}::uuid WHERE id=${uploadId}::uuid`);
-  return { db, directory, resultId: result.id, attemptId, selectedAttemptId, jobId, airfoilId: foil.id, revisionId: revision.id,
+  return { db, directory, resultId: result.id, attemptId, selectedAttemptId, jobId, selectedJobId,
+    referenceChordM: revision.referenceLengthM, speedMps, airfoilId: foil.id, revisionId: revision.id,
     archiveId: archive.id, blobId: blob.id, bundleId: bundle.id, manifestId: manifest.id, uploadId, times, rawFields, manifestBytes, remote };
 }
 
@@ -246,7 +257,7 @@ async function attachMedia(f: Awaited<ReturnType<typeof createFixture>>, rendere
     attemptId: f.attemptId, provenanceSignature: String(pins.provenance), archiveSha256: f.remote.storedSha256,
     sourceManifestSha256: diagnosticSha(f.manifestBytes), referenceSha256: diagnosticSha(`reference ${f.attemptId}`),
     conversionMetadataSha256: diagnosticSha(`native conversion ${f.attemptId}`), nativeExecutableSha256: diagnosticSha("test-only native executable"),
-    geometrySha256: diagnosticSha("test-only geometry"), reference: { schemaVersion: 1, setupSha256: String(pins.setup), chord: 0.156127, freestreamSpeed: 25, reportedCoefficients: null },
+    geometrySha256: diagnosticSha("test-only geometry"), reference: { schemaVersion: 1, setupSha256: String(pins.setup), chord: f.referenceChordM, freestreamSpeed: f.speedMps, reportedCoefficients: null },
     initialOwner: { uid: process.geteuid!(), gid: process.getegid!() }, frameCount: instants.length,
     frames: instants.map((instant, index) => ({ ...instant, path: `VTK/state_${index}/internal.vtu`, byteSize: 1, sha256: diagnosticSha(`native-frame-${index}`), fields: native })),
     playback: { fps: 0.5, secondsPerFrame: 2, timing: "uniform_hold_with_exact_source_time_captions", repeatedFrames: false, interpolatedFrames: false },

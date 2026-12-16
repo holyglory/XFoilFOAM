@@ -85,6 +85,26 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
   it("previews an exact public failed attempt without uploads, scientific writes, or rendering", async () => {
     await withRecordedRegistrationFixture(client.db, async f => {
       const science = await scientificState(f), media = await mediaState(f);
+      expect(f.selectedJobId).not.toBe(f.jobId);
+      expect(science).toMatchObject({
+        results: [{ id: f.resultId, current_result_attempt_id: f.selectedAttemptId, sim_job_id: f.selectedJobId, engine_job_id: f.selectedJobId }],
+        attempts: expect.arrayContaining([
+          { id: f.selectedAttemptId, result_id: f.resultId, sim_job_id: f.selectedJobId, engine_job_id: f.selectedJobId, status: "done", valid_for_polar: true },
+          { id: f.attemptId, result_id: f.resultId, sim_job_id: f.jobId, engine_job_id: f.jobId, status: "failed", valid_for_polar: false },
+        ].map(attempt => expect.objectContaining(attempt))),
+        jobs: expect.arrayContaining([
+          expect.objectContaining({ id: f.selectedJobId, reference_chord_m: f.referenceChordM }),
+          expect.objectContaining({ id: f.jobId, reference_chord_m: f.referenceChordM }),
+        ]),
+      });
+      const [physical] = await f.db.execute(sql`SELECT bc.reynolds::float8 AS legacy_reynolds,revision.reynolds::float8 AS revision_reynolds,
+        revision.reference_length_m,revision.snapshot->'flowState' AS flow
+        FROM results r JOIN boundary_conditions bc ON bc.id=r.bc_id
+        JOIN simulation_preset_revisions revision ON revision.id=r.simulation_preset_revision_id WHERE r.id=${f.resultId}::uuid`);
+      expect(Number.isSafeInteger(physical.legacy_reynolds)).toBe(true);
+      expect(physical.legacy_reynolds).toBe(physical.revision_reynolds);
+      expect(physical.reference_length_m).toBe(f.referenceChordM);
+      expect(physical.flow).toMatchObject({ speedMps: f.speedMps });
       const preview = await register(f);
       expect(preview).toMatchObject({ mode: "dry-run", idempotent: false, media: [], plan: {
         kind: "recorded-diagnostic-registration-v1", resultId: f.resultId, attemptId: f.attemptId,
