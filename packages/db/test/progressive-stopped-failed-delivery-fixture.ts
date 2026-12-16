@@ -601,7 +601,7 @@ export async function verifyDiagnosticOnlyPromotionRecovery(
     const partial: ProgressiveRemoteReport = {
       version: 1, solverId: envelope.solverId, promiseId: envelope.promiseId, executionId,
       assignmentSignature: envelope.contentSignature, sequence: 1,
-      status: { job_id: executionId, state: "running", completed_cases: 1, total_cases: angles.length },
+      status: { job_id: executionId, state: "running", completed_cases: 1, total_cases: angles.length, engine: result.engine },
       result: { ...result, polars: [{ ...polar, attempts: polar.attempts.slice(0, 1), rans_precalc_promotion: undefined }] },
       stopProof: null,
     };
@@ -648,6 +648,61 @@ export async function verifyDiagnosticOnlyPromotionRecovery(
     expect(diagnostics).toHaveLength(attempted.length);
     // The first attempted diagnostic is anchored to the earlier running report.
     expect(diagnostics.some((receipt) => receipt.sequence === 1)).toBe(true);
+    const firstPoint = partial.result!.polars[0].attempts![0];
+    const originalReceipt = diagnostics.find((receipt) => receipt.sequence === partial.sequence)!;
+    const [repeatedReport] = await connection.execute(sql`SELECT content_signature FROM progressive_remote_reports
+      WHERE sim_job_id=${executionId}::uuid AND sequence=${promotionReport.sequence}`);
+    const repeatedDelivery = {
+      solverId: envelope.solverId, promiseId: envelope.promiseId, engineJobId: executionId,
+      aoaDeg: firstPoint.aoa_deg, engineCaseSlug: firstPoint.case_slug ?? null,
+      progressiveEvidence: { sequence: promotionReport.sequence, reportContentSignature: String(repeatedReport.content_signature),
+        pointContentSignature: originalReceipt.pointContentSignature },
+    };
+    const originalDelivery = { ...repeatedDelivery, progressiveEvidence: {
+      sequence: originalReceipt.sequence, reportContentSignature: originalReceipt.reportContentSignature,
+      pointContentSignature: originalReceipt.pointContentSignature,
+    } };
+    expect(originalReceipt.sequence).toBe(partial.sequence);
+    expect(await recordProgressiveRemoteDiagnosticReceipt(connection, repeatedDelivery)).toEqual(originalReceipt);
+    const originalSignedSource = await resolveProgressiveRemoteEvidence(connection, originalDelivery);
+    const repeatedSignedSource = await resolveProgressiveRemoteEvidence(connection, repeatedDelivery);
+    expect(originalSignedSource).not.toBeNull();
+    expect(repeatedSignedSource).not.toBeNull();
+    const repeatedSource = originalSignedSource!;
+    const originalProjection = progressiveRemotePointProjection(originalSignedSource!);
+    expect(progressiveRemotePointProjection(repeatedSignedSource!)).toEqual(originalProjection);
+    expect(repeatedSignedSource!.point.engine).toEqual(repeatedSignedSource!.report.result!.engine);
+    for (const changed of ["result.engine", "status.engine", "mesh_recovery_version"] as const) {
+      await withRollbackFixture(connection, `Restore repeated diagnostic identity ${changed}`, async (scoped) => {
+        const altered = structuredClone(repeatedSignedSource!.report);
+        if (changed === "result.engine") altered.result!.engine = { ...altered.result!.engine!, build_id: "changed-report-engine" };
+        else if (changed === "status.engine") altered.status.engine = { ...altered.status.engine!, build_id: "changed-status-engine" };
+        else altered.result!.mesh_recovery_version = 4;
+        const alteredSource = progressiveReportedPointSources(altered.result!).find((source) =>
+          source.point.aoa_deg === repeatedSource.point.aoa_deg)!;
+        expect(alteredSource.contentSignature).toBe(repeatedSource.contentSignature);
+        await scoped.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS
+          SELECT * FROM public.progressive_remote_reports WHERE sim_job_id=${executionId}::uuid`);
+        await scoped.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(altered)}::jsonb,
+          content_signature=${analysisContentHash(altered)} WHERE sim_job_id=${executionId}::uuid AND sequence=${altered.sequence}`);
+        const alteredDelivery = { ...repeatedDelivery, progressiveEvidence: {
+          ...repeatedDelivery.progressiveEvidence, reportContentSignature: analysisContentHash(altered),
+        } };
+        // Prove the changed report and unchanged point still authenticate;
+        // rejection must come from the diagnostic replay identity guard.
+        const authenticated = await resolveProgressiveRemoteEvidence(scoped, alteredDelivery);
+        expect(authenticated?.report).toEqual(altered);
+        const alteredProjection = progressiveRemotePointProjection(authenticated!);
+        // The point-level override hides a result engine change from the
+        // projection, and status.engine never enters that projection at all.
+        if (changed !== "mesh_recovery_version") expect(alteredProjection).toEqual(originalProjection);
+        else expect(alteredProjection.evidencePayload.mesh_recovery_version).toBe(4);
+        await expect(recordProgressiveRemoteDiagnosticReceipt(scoped, alteredDelivery)).rejects.toThrow(
+          "Diagnostic receipt replay changed its exact retained source identity");
+        expect(await recordProgressiveRemoteDiagnosticReceipt(scoped, originalDelivery)).toEqual(originalReceipt);
+      });
+    }
+    expect(await recordProgressiveRemoteDiagnosticReceipt(connection, repeatedDelivery)).toEqual(originalReceipt);
     if (earlyState) {
       await connection.execute(sql`UPDATE progressive_cfd_attempts attempt SET outcome='failed',finished_at=clock_timestamp(),
         active_seconds=CASE WHEN unit.aoa_deg IN (${sql.join(attempted.map((alpha) => sql`${alpha}`), sql`, `)}) THEN 7 ELSE 0 END

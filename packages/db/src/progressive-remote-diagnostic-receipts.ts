@@ -4,7 +4,7 @@ import { analysisContentHash } from "./analysis-target";
 import { resolveProgressiveRemoteEvidence, ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
 import type { ProgressiveRemoteEvidenceDelivery } from "./progressive-remote-evidence-receipts";
 import { readProgressiveRemoteSourceClassifications, progressiveReportedDiagnosticFailureKind } from "./progressive-remote-retention";
-import { assertProgressiveRemotePhysicalCase } from "./progressive-remote-point-projection";
+import { assertProgressiveRemotePhysicalCase, progressiveRemotePointProjection } from "./progressive-remote-point-projection";
 import { ProgressiveCfdEvidenceScopePending } from "./progressive-storage-recovery-scope";
 
 interface ProgressiveRemoteDiagnosticReceiptIdentity {
@@ -40,7 +40,19 @@ export async function recordProgressiveRemoteDiagnosticReceipt(
           pointContentSignature: receipt.pointContentSignature,
         },
       });
-      if (!anchor || (receipt.version !== 1 && receipt.version !== 2 && receipt.version !== 3) ||
+      // Point signatures omit report-level engine and mesh versions. A point
+      // engine override also masks result.engine in the projection, so retain
+      // both signed report engine identities as well as the projected evidence.
+      if (!anchor ||
+        analysisContentHash(progressiveRemotePointProjection(anchor).evidencePayload) !==
+          analysisContentHash(progressiveRemotePointProjection(source).evidencePayload) ||
+        analysisContentHash(anchor.report.result?.mesh_recovery_version ?? null) !==
+          analysisContentHash(source.report.result?.mesh_recovery_version ?? null) ||
+        analysisContentHash(anchor.report.result?.engine ?? null) !==
+          analysisContentHash(source.report.result?.engine ?? null) ||
+        analysisContentHash(anchor.report.status.engine ?? null) !==
+          analysisContentHash(source.report.status.engine ?? null) ||
+        (receipt.version !== 1 && receipt.version !== 2 && receipt.version !== 3) ||
         (receipt.version === 2 && !["infrastructure", "hard_solver"].includes(receipt.failureKind)) ||
         (receipt.version === 3 && (receipt.failureKind !== "infrastructure" || receipt.custody !== "terminal_history" ||
           progressiveReportedDiagnosticFailureKind(source.point) !== "infrastructure" ||
