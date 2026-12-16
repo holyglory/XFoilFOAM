@@ -17,13 +17,19 @@ case "$1" in
     fi
     test -x "$python"
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
-    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py -q; fi
+    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi
     if [ "$1" = custody ]; then
       corepack pnpm --filter @aerodb/db migrate
       corepack pnpm --filter @aerodb/db seed
-      exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts
+      # This graph's ordinary native suite is a separate registered check.
+      # Run processor source/consumer suites once here, not again per workspace.
+      "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q
+      "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- corepack pnpm --filter @aerodb/api exec vitest run --no-file-parallelism test/processor-working-file-source.test.ts test/processor-working-file-journey.test.ts
+      exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts test/processor-working-file-probe.test.ts test/registered-retention-owner.test.ts
     fi
-    "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- corepack pnpm --filter @aerodb/sweeper exec vitest run --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts
+    # The sibling engine check owns native pytest coverage in this graph.
+    "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- corepack pnpm --filter @aerodb/sweeper exec vitest run --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts test/processor-working-file-probe.test.ts test/registered-retention-owner.test.ts
+    "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- corepack pnpm --filter @aerodb/api exec vitest run --no-file-parallelism test/processor-working-file-source.test.ts test/processor-working-file-journey.test.ts
     exec corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t "delivers an exact physical case beside a retained terminal material diagnostic" ;;
   *) exit 2 ;;
 esac

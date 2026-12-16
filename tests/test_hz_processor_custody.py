@@ -1272,3 +1272,499 @@ def test_hz_stage_cli_refusals_never_echo_untrusted_contents(pilot, tmp_path, mo
     assert not output.out and secret not in output.err and "INJECTED" not in output.err
     assert output.err.startswith("Processor staging refused [") and len(output.err) < 256
     assert _source_snapshot(state) == before and not pilot.client.objects
+
+
+@pytest.fixture
+def processor_source_pilot(pilot, tmp_path, monkeypatch):
+    """Use the genuine pilot upload, with UUID source identity and large pins.
+
+    This is a new copy of the test-owned tree; neither the original pilot nor
+    its fixture files are changed. Only the provider transport is substituted.
+    Native packing, custody, extraction, filesystem IO and FastAPI stay real.
+    """
+    from fastapi.testclient import TestClient
+    from airfoilfoam import processor_file_source as source
+    from airfoilfoam.api import main as api
+    from airfoilfoam.config import Settings
+
+    state = SimpleNamespace(**vars(pilot))
+    state.source = {**pilot.source, "instanceId": "00000001-1111-4111-8111-111111111111"}
+    state.scope = {**deepcopy(pilot.scope), "source": state.source}
+    state.manifest = {**deepcopy(pilot.manifest), "source": state.source}
+    tree = tmp_path / "processor-source-copy"
+    shutil.copytree(pilot.tree, tree)
+    manifest_raw = pilot.hub._json_bytes(state.manifest)
+    (tree / pilot.hub.MANIFEST).write_bytes(manifest_raw)
+    record = native.create_tar_zst(tree, tmp_path / "source-copy.tar.zst", level=10)
+    _stage(state, manifest_raw, record.path.read_bytes(), record)
+    # Native JSON must preserve these strings and nanoseconds above JS's safe
+    # integer range through the opaque TypeScript gateways.
+    state.client.next_generation = 2**53 + 101
+    backup = _backup(state)
+    state.receipt_raw = Path(backup["localProof"]).read_bytes()
+    state.receipt = json.loads(state.receipt_raw)
+    state.request = {"source": state.source, "scopeSha256": state.digest,
+                     "receiptSha256": backup["receiptSha256"], "generation": backup["generation"],
+                     "proofGeneration": state.receipt["proofObject"]["generation"]}
+    state.settings = Settings(_env_file=None, data_dir=tmp_path / "api-data", evidence_bucket="test-bucket",
+                              control_plane_token="processor-source-test-control-token-00000000")
+    state.auth = {"authorization": "Bearer " + state.settings.control_plane_token}
+    state.route = "/internal/processor-working-files/source"
+    state.source_module = source
+    state.workspace = tmp_path / "native-source-scratch"
+    state.workspace.mkdir(mode=0o700)
+    state.reads = []
+    state.upload_attempts = state.client.upload_attempts
+    real_temporary = source.TemporaryDirectory
+    monkeypatch.setattr(source, "TemporaryDirectory", lambda **kw: real_temporary(dir=state.workspace, **kw))
+
+    def configured(settings, work, guard):
+        assert settings is state.settings and work.parent == state.workspace
+        assert stat.S_IMODE(work.stat().st_mode) == 0o700
+        return native.EvidenceObjectStore("test-bucket", work / "store", client=state.client,
+                                         object_prefix=source.contract.PREFIX, timeout_seconds=guard.timeout())
+
+    monkeypatch.setattr(source, "_configured_store", configured)
+    reload_blob = _FakeBlob.reload
+
+    def reload_with_no_retry(blob, *, timeout, retry=None):
+        assert retry is None and 0 < timeout <= source.PROVIDER_TIMEOUT_SECONDS
+        reload_blob(blob, timeout=timeout)
+
+    def download_to_file(blob, file_obj, *, if_generation_match, checksum, timeout, raw_download, retry):
+        assert checksum == "crc32c" and raw_download is True and retry is None
+        assert 0 < timeout <= source.PROVIDER_TIMEOUT_SECONDS
+        obj = blob.client.objects[blob._identity]
+        if obj.generation != if_generation_match:
+            raise RuntimeError("provider generation precondition failed")
+        state.reads.append((blob.name, str(if_generation_match)))
+        blob.client.downloads += 1
+        for offset in range(0, len(obj.data), 31):
+            file_obj.write(obj.data[offset:offset + 31])
+
+    monkeypatch.setattr(_FakeBlob, "reload", reload_with_no_retry)
+    monkeypatch.setattr(_FakeBlob, "download_to_file", download_to_file, raising=False)
+    monkeypatch.setattr(api, "get_settings", lambda: state.settings)
+    state.app = api.create_app()
+    state.client_http = TestClient(state.app)
+    yield state
+    state.client_http.close()
+    assert state.client.upload_attempts == state.upload_attempts
+    assert not list(state.workspace.iterdir())
+    _originals_unchanged(pilot)
+
+
+def _source_post(state, payload=None, **kwargs):
+    return state.client_http.post(state.route, json=state.request if payload is None else payload,
+                                  headers=state.auth, **kwargs)
+
+
+def test_processor_source_cold_fastapi_read_reconstructs_exact_receipt_and_frame(processor_source_pilot, tmp_path, monkeypatch):
+    import struct
+    state = processor_source_pilot
+    # No receipt, staged scope or staged archive is available at its old path.
+    for name in ("proofs", "scopes", "staging"):
+        (state.root / name).rename(state.root / (name + ".unavailable"))
+    extracted = []
+    extract = native.extract_verified_evidence_archive
+
+    def real_restore(path, destination, **kwargs):
+        assert Path(path).read_bytes() == state.archive_bytes
+        assert destination.resolve().is_relative_to(state.workspace)
+        assert not kwargs.get("include_prefixes")
+        count = extract(path, destination, **kwargs)
+        assert count == len(state.members)
+        assert {p.relative_to(destination).as_posix() for p in destination.rglob("*") if p.is_file()} == set(state.members) | {state.hub.MANIFEST}
+        for name, raw in state.members.items():
+            assert (destination / name).read_bytes() == raw
+        extracted.append(count)
+        return count
+
+    monkeypatch.setattr(native, "extract_verified_evidence_archive", real_restore)
+    response = _source_post(state)
+    assert response.status_code == 200 and extracted == [len(state.members)]
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["cache-control"].replace(" ", "") == "private,no-store"
+    assert "content-encoding" not in response.headers
+    assert response.headers["content-length"] == str(len(response.content))
+    prefix = struct.unpack(">4sIIIQ", response.content[:24])
+    assert prefix == (b"XFP1", len(state.scope_raw), len(state.receipt_raw), len(state.manifest_raw), len(state.archive_bytes))
+    position, components = 24, []
+    for size in prefix[1:]:
+        components.append(response.content[position:position + size])
+        position += size
+    assert position == len(response.content)
+    assert components == [state.scope_raw, state.receipt_raw, state.manifest_raw, state.archive_bytes]
+    assert json.loads(components[1])["proofObject"]["generation"] == state.request["proofGeneration"]
+    assert int(state.request["generation"]) > 2**53
+    assert json.loads(components[2])["files"][0]["mtimeNs"] == state.manifest["files"][0]["mtimeNs"]
+    assert len(state.reads) == 4 and len(state.client.objects) == 4
+    assert not list(state.workspace.iterdir())
+
+
+@pytest.mark.parametrize("authorization", [None, "Bearer invalid", "Basic invalid"])
+def test_processor_source_uses_existing_fastapi_auth_before_storage(processor_source_pilot, monkeypatch, authorization):
+    state = processor_source_pilot
+
+    def forbidden(*args):
+        pytest.fail("unauthenticated source request reached storage")
+
+    monkeypatch.setattr(state.source_module, "_configured_store", forbidden)
+    headers = {} if authorization is None else {"authorization": authorization}
+    response = state.client_http.post(state.route, json=state.request, headers=headers)
+    assert response.status_code == 401 and response.headers["www-authenticate"] == "Bearer"
+    assert not state.reads
+    state.settings.control_plane_token = None
+    response = state.client_http.post(state.route, json=state.request, headers=state.auth)
+    assert response.status_code == 401 and not state.reads
+
+
+@pytest.mark.parametrize("fault", ["missing", "extra", "source-extra", "source-type", "instance", "uppercase",
+    "hash", "integer", "boolean", "zero", "leading-zero", "uint64-overflow", "proof-uint64-overflow", "negative",
+    "case-traversal", "duplicate", "encoding", "content-type", "oversized"])
+def test_processor_source_strict_request_refuses_before_storage(processor_source_pilot, monkeypatch, fault):
+    state = processor_source_pilot
+    value = deepcopy(state.request)
+    if fault == "missing":
+        value.pop("proofGeneration")
+    elif fault == "extra":
+        value["providerUrl"] = "https://untrusted.invalid/private-value"
+    elif fault == "source-extra":
+        value["source"]["bucket"] = "untrusted-private-bucket"
+    elif fault == "source-type":
+        value["source"] = []
+    elif fault == "instance":
+        value["source"]["instanceId"] = "hz-solver2"
+    elif fault == "uppercase":
+        value["source"]["instanceId"] = "AAAAAAAA-1111-4111-8111-111111111111"
+    elif fault == "hash":
+        value["source"]["readbackSha256"] = "B" * 64
+    elif fault == "integer":
+        value["generation"] = 1
+    elif fault == "boolean":
+        value["proofGeneration"] = True
+    elif fault in {"zero", "leading-zero", "uint64-overflow", "negative"}:
+        value["generation"] = {"zero": "0", "leading-zero": "01", "uint64-overflow": str(2**64), "negative": "-1"}[fault]
+    elif fault == "proof-uint64-overflow":
+        value["proofGeneration"] = str(2**64)
+    elif fault == "case-traversal":
+        value["source"]["casePath"] = "cases/../transient_a0"
+    raw = json.dumps(value).encode()
+    if fault == "duplicate":
+        raw = raw[:-1] + b',"generation":"1"}'
+    if fault == "oversized":
+        raw += b" " * state.source_module.MAX_REQUEST_BYTES
+    headers = {**state.auth, "content-type": "text/plain" if fault == "content-type" else "application/json"}
+    if fault == "encoding":
+        headers["content-encoding"] = "gzip"
+
+    def forbidden(*args):
+        pytest.fail("invalid request reached native storage")
+
+    monkeypatch.setattr(state.source_module, "_configured_store", forbidden)
+    response = state.client_http.post(state.route, content=raw, headers=headers)
+    assert response.status_code == 400 and response.json() == {"detail": "Invalid processor source request"}
+    assert not state.reads
+
+
+@pytest.mark.parametrize("field", ["planSha256", "readbackSha256", "scientificSha256", "instanceId", "solverId", "engineJobId", "casePath",
+                                   "scopeSha256", "receiptSha256", "generation", "proofGeneration"])
+def test_processor_source_independent_pins_cannot_be_substituted(processor_source_pilot, field):
+    state = processor_source_pilot
+    value = deepcopy(state.request)
+    if field in {"generation", "proofGeneration"}:
+        value[field] = str(int(value[field]) + 1)
+    elif field in {"scopeSha256", "receiptSha256"}:
+        value[field] = "0" * 64
+    elif field == "casePath":
+        value["source"][field] = "cases/foreign/transient_a0"
+    elif field.endswith("Id"):
+        value["source"][field] = "99999999-1111-4111-8111-111111111111"
+    else:
+        value["source"][field] = "0" * 64
+    response = _source_post(state, value)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Processor source immutable proof differs"}
+    assert not any(name.endswith(".tar.zst") for name, _ in state.reads)
+
+
+def _replace_source_proof(state, proof):
+    """Re-sign test-owned outer pins so tests reach the inner contract checks."""
+    ref = deepcopy(state.receipt["proofObject"])
+    obj = state.client.objects[(ref["bucket"], ref["objectKey"])]
+    raw = state.hub._json_bytes(proof)
+    obj.data, obj.crc32c = raw, _crc32c(raw)
+    obj.metadata = {"purpose": state.hub.PURPOSE, "scope-sha256": state.digest,
+                    "sha256": _sha(raw), "byte-size": str(len(raw))}
+    ref.update(sha256=_sha(raw), byteSize=len(raw), crc32c=obj.crc32c)
+    state.request["receiptSha256"] = _sha(state.hub._json_bytes({**proof, "proofObject": ref}))
+
+
+@pytest.mark.parametrize("part,field,value", [
+    (None, "authorizesRegistration", True), (None, "authorizesCleanup", True),
+    (None, "proofObject", {}), ("verification", "fullScratchRestore", 1),
+    ("archive", "objectKey", "solver-evidence/v1/sha256/foreign.tar.zst"),
+    ("archive", "bucket", "foreign-bucket"), ("archive", "generation", "01"),
+    ("manifest", "bucket", "foreign-bucket"), ("manifest", "generation", str(2**64)),
+    ("scopeObject", "objectKey", "private/foreign.json"), ("scopeObject", "sha256", "0" * 64),
+])
+def test_processor_source_rehashed_proof_cannot_redirect_reads_or_grant_authority(processor_source_pilot, part, field, value):
+    state = processor_source_pilot
+    proof = {k: deepcopy(v) for k, v in state.receipt.items() if k != "proofObject"}
+    (proof[part] if part else proof)[field] = value
+    _replace_source_proof(state, proof)
+    response = _source_post(state)
+    assert response.status_code == 409
+    assert state.reads == [(state.receipt["proofObject"]["objectKey"], state.request["proofGeneration"])]
+    assert "foreign" not in response.text
+
+
+@pytest.mark.parametrize("object_name", ["proofObject", "scopeObject", "manifest", "archive"])
+@pytest.mark.parametrize("fault", ["bytes", "crc", "metadata", "content-type", "encoding", "generation"])
+def test_processor_source_authenticates_all_remote_objects_before_sharing(processor_source_pilot, monkeypatch, object_name, fault):
+    state = processor_source_pilot
+    ref = state.receipt[object_name]
+    obj = state.client.objects[(ref["bucket"], ref["objectKey"])]
+    if fault == "bytes":
+        obj.data = obj.data[:-1] + (b"X" if obj.data[-1:] != b"X" else b"Y")
+    elif fault == "crc":
+        obj.crc32c = "AQAAAA==" if obj.crc32c != "AQAAAA==" else "AAAAAA=="
+    elif fault == "metadata":
+        obj.metadata["purpose" if object_name != "archive" else "tar-sha256"] = "private-provider-diagnostic"
+    elif fault == "content-type":
+        obj.content_type = "application/json" if object_name == "archive" else "application/octet-stream"
+    elif fault == "encoding":
+        # The fake's persisted model lacks content_encoding; reflect it on each
+        # metadata read, as the real provider does.
+        pass
+    else:
+        obj.generation += 1
+    if fault == "encoding":
+        original = _FakeBlob.reload
+
+        def encoded(blob, **kwargs):
+            original(blob, **kwargs)
+            if blob.name == ref["objectKey"]:
+                blob.content_encoding = "gzip"
+
+        monkeypatch.setattr(_FakeBlob, "reload", encoded)
+    response = _source_post(state)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Processor source immutable proof differs"}
+    assert "private-provider" not in response.text and "test-bucket" not in response.text
+    assert response.headers["content-type"] == "application/json"
+
+
+@pytest.mark.parametrize("object_name", ["proofObject", "scopeObject", "manifest", "archive"])
+@pytest.mark.parametrize("fault", ["truncated", "extra-byte"])
+def test_processor_source_caps_actual_provider_bytes_not_only_metadata(processor_source_pilot, monkeypatch, object_name, fault):
+    state = processor_source_pilot
+    name = state.receipt[object_name]["objectKey"]
+    download = _FakeBlob.download_to_file
+
+    def corrupt_wire(blob, sink, **kwargs):
+        if blob.name != name:
+            return download(blob, sink, **kwargs)
+        obj = blob.client.objects[blob._identity]
+        assert kwargs["if_generation_match"] == obj.generation
+        if fault == "truncated":
+            sink.write(obj.data[:-1])
+        else:
+            download(blob, sink, **kwargs)
+            sink.write(b"X")
+
+    monkeypatch.setattr(_FakeBlob, "download_to_file", corrupt_wire)
+    response = _source_post(state)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Processor source immutable proof differs"}
+    assert not response.content.startswith(b"XFP1")
+
+
+@pytest.mark.parametrize("object_name", ["proofObject", "scopeObject", "manifest", "archive"])
+@pytest.mark.parametrize("when", ["before-download", "after-download", "during-restore"])
+def test_processor_source_generation_races_never_share_a_frame(processor_source_pilot, monkeypatch, object_name, when):
+    state = processor_source_pilot
+    ref = state.receipt[object_name]
+    obj = state.client.objects[(ref["bucket"], ref["objectKey"])]
+    if when == "during-restore":
+        extract = native.extract_verified_evidence_archive
+
+        def race(*args, **kwargs):
+            count = extract(*args, **kwargs)
+            obj.generation += 1
+            return count
+
+        monkeypatch.setattr(native, "extract_verified_evidence_archive", race)
+    else:
+        download = _FakeBlob.download_to_file
+
+        def race(blob, *args, **kwargs):
+            selected = blob.name == ref["objectKey"]
+            if selected and when == "before-download":
+                obj.generation += 1
+            result = download(blob, *args, **kwargs)
+            if selected and when == "after-download":
+                obj.generation += 1
+            return result
+
+        monkeypatch.setattr(_FakeBlob, "download_to_file", race)
+    response = _source_post(state)
+    assert response.status_code == (503 if when == "before-download" else 409)
+    assert not response.content.startswith(b"XFP1")
+    assert "provider" not in response.text and "test-bucket" not in response.text
+
+
+def test_processor_source_checks_full_restored_disk_bytes_before_response(processor_source_pilot, monkeypatch):
+    state = processor_source_pilot
+    extract = native.extract_verified_evidence_archive
+
+    def damage(path, destination, **kwargs):
+        count = extract(path, destination, **kwargs)
+        name = next(iter(state.members))
+        file = destination / name
+        file.write_bytes(b"X" + file.read_bytes()[1:])
+        return count
+
+    monkeypatch.setattr(native, "extract_verified_evidence_archive", damage)
+    response = _source_post(state)
+    assert response.status_code == 409 and not response.content.startswith(b"XFP1")
+
+
+def test_processor_source_reserves_peak_restore_space_before_archive_download(processor_source_pilot, monkeypatch):
+    state = processor_source_pilot
+    capacity = max(map(len, (state.archive_bytes, state.manifest_raw, state.receipt_raw))) + 1
+    monkeypatch.setattr(native, "_safe_extraction_capacity", lambda _: capacity)
+    response = _source_post(state)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Processor source restore capacity unavailable"}
+    assert not any(name.endswith(".tar.zst") for name, _ in state.reads)
+
+
+def test_processor_source_one_cold_transfer_is_reserved_before_storage(processor_source_pilot, monkeypatch):
+    state = processor_source_pilot
+
+    def forbidden(*args):
+        pytest.fail("busy gateway started another native cloud transfer")
+
+    monkeypatch.setattr(state.source_module, "_configured_store", forbidden)
+    assert state.source_module._COLD_READ.acquire(blocking=False)
+    try:
+        response = _source_post(state)
+        assert response.status_code == 503 and response.headers["retry-after"] == "2"
+        assert not state.reads
+    finally:
+        state.source_module._COLD_READ.release()
+
+
+def _source_asgi_scope(state):
+    raw = json.dumps(state.request).encode()
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+             "http_version": "1.1", "method": "POST", "scheme": "http", "path": state.route,
+             "raw_path": state.route.encode(), "root_path": "", "query_string": b"",
+             "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(raw)).encode()),
+                         (b"authorization", state.auth["authorization"].encode())],
+             "client": ("testclient", 50000), "server": ("testserver", 80)}
+    return scope, raw
+
+
+@pytest.mark.parametrize("stop", ["disconnect", "deadline", "task-cancel"])
+def test_processor_source_aborts_cold_io_and_keeps_slot_until_thread_cleanup(processor_source_pilot, monkeypatch, stop):
+    import asyncio
+    from threading import Event
+    state = processor_source_pilot
+    entered, release = Event(), Event()
+    download = _FakeBlob.download_to_file
+
+    def held(blob, *args, **kwargs):
+        if blob.name.endswith(".tar.zst"):
+            entered.set()
+            assert release.wait(15), "test did not release its own provider call"
+        return download(blob, *args, **kwargs)
+
+    monkeypatch.setattr(_FakeBlob, "download_to_file", held)
+
+    async def scenario():
+        scope, raw = _source_asgi_scope(state)
+        incoming = asyncio.Queue()
+        await incoming.put({"type": "http.request", "body": raw, "more_body": False})
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        expiry = asyncio.Event()
+        if stop == "deadline":
+            async def deadline(guard):
+                await expiry.wait()
+                guard.deadline = state.source_module.time.monotonic() - 1
+
+            monkeypatch.setattr(state.source_module, "_deadline", deadline)
+        task = asyncio.create_task(state.app(scope, incoming.get, send))
+        try:
+            assert await asyncio.to_thread(entered.wait, 15), "native download did not start"
+            if stop == "disconnect":
+                await incoming.put({"type": "http.disconnect"})
+            elif stop == "deadline":
+                # Wake the deadline task while real provider IO is held. The
+                # production stream-deadline test below uses its real timer.
+                expiry.set()
+            else:
+                task.cancel()
+            if stop == "task-cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                assert not sent
+            else:
+                await asyncio.wait_for(task, 5)
+                assert sent[0]["status"] == (499 if stop == "disconnect" else 504)
+            assert not state.source_module._COLD_READ.acquire(blocking=False)
+            assert list(state.workspace.iterdir())
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tuple(state.source_module._PENDING)), 15)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert not list(state.workspace.iterdir())
+        assert state.source_module._COLD_READ.acquire(blocking=False)
+        state.source_module._COLD_READ.release()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stop", ["disconnect", "deadline"])
+def test_processor_source_stream_stop_closes_private_lease(processor_source_pilot, monkeypatch, stop):
+    import asyncio
+    state = processor_source_pilot
+    prepare = state.source_module._prepare
+
+    def short_stream_deadline(*args):
+        item = prepare(*args)
+        if stop == "deadline":
+            item.guard.deadline = state.source_module.time.monotonic() + 1.0
+        return item
+
+    monkeypatch.setattr(state.source_module, "_prepare", short_stream_deadline)
+
+    async def scenario():
+        scope, raw = _source_asgi_scope(state)
+        incoming = asyncio.Queue()
+        await incoming.put({"type": "http.request", "body": raw, "more_body": False})
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body" and message.get("body"):
+                if stop == "disconnect":
+                    await incoming.put({"type": "http.disconnect"})
+                await asyncio.Event().wait()  # Backpressure until cancel/deadline.
+
+        await asyncio.wait_for(state.app(scope, incoming.get, send), 15)
+        assert sent[0]["status"] == 200
+        assert sum(len(m.get("body", b"")) for m in sent) == 24
+        assert not any(m["type"] == "http.response.body" and not m.get("more_body", False) for m in sent)
+        assert not list(state.workspace.iterdir())
+        assert state.source_module._COLD_READ.acquire(blocking=False)
+        state.source_module._COLD_READ.release()
+
+    asyncio.run(scenario())

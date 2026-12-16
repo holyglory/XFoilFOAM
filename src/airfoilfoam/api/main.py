@@ -856,6 +856,7 @@ def _evidence_hydration_cache_maintenance_loop(
 
 def create_app() -> FastAPI:
     from .predictions import prediction_router
+    from ..processor_file_source import processor_source_router
 
     settings = get_settings()
 
@@ -883,6 +884,7 @@ def create_app() -> FastAPI:
     )
     store = JobStore(settings)
     app.include_router(prediction_router(settings.control_plane_token, _require_control_plane_bearer))
+    app.include_router(processor_source_router(settings, _require_control_plane_bearer))
     # Worker runtime identity is immutable for the lifetime of one exact
     # worker/queue binding. Celery's `inspect.conf()` handler creates a Kombu
     # transport on the worker; polling it on every /queue request leaked
