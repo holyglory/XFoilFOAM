@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { createRequire } from "node:module";
-import { Worker } from "node:worker_threads";
+import { ChildProcess, spawn } from "node:child_process";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { createClient, type DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
@@ -627,6 +627,40 @@ const sqlState = (error: unknown): string | undefined => {
   return detail.code ?? sqlState(detail.cause);
 };
 
+// Kill only the actual optional child, after it reads a real authenticated
+// archive. This reproduces a fatal process exit without allocating an OOM load
+// or installing a process-wide error handler in the parent test runner.
+function killColdChildAfterPageRead() {
+  const emit = ChildProcess.prototype.emit;
+  let child: ChildProcess | undefined;
+  let killed = false;
+  let closed = false;
+  const transport = vi
+    .spyOn(ChildProcess.prototype, "emit")
+    .mockImplementation(function (this: ChildProcess, event, ...args) {
+      if (this === child && event === "close") closed = true;
+      // Buffered replies from the killed child cannot supply a late success.
+      if (this === child && event === "message") return true;
+      if (!child && event === "message" && args[0]?.kind === "page-read") {
+        child = this;
+        killed = child.kill("SIGKILL");
+        return true;
+      }
+      return Reflect.apply(emit, this, [event, ...args]);
+    });
+  return {
+    restore: () => transport.mockRestore(),
+    assertJoined() {
+      expect(killed).toBe(true);
+      expect(closed).toBe(true);
+      expect(child?.pid).toBeGreaterThan(0);
+      expect(child?.pid).not.toBe(process.pid);
+      expect(child?.signalCode).toBe("SIGKILL");
+      expect(child?.connected).toBe(false);
+    },
+  };
+}
+
 it.each(["statement", "lock"] as const)(
   "cancels a slow cold %s recheck, releases its transaction locks and restores caller/pool limits",
   async (kind) => {
@@ -1178,6 +1212,46 @@ it("cancels real cold authentication without blocking the front thread or retain
   );
 }, 120000);
 
+it("contains a killed RPC cold child, preserves ordinary eligibility and retries exact archived evidence", async () => {
+  await fixture(async (f) => {
+    await prepareBackground(f);
+    const page = await pageFor(f, [3473, f.sourceSequence]);
+    await apply(f, page);
+    const before = await retainedArchiveState(f);
+    const failure = killColdChildAfterPageRead();
+    try {
+      await expect(
+        prepareHistoricalWorkerStagingCopies(f.db, f.executionId, 3473),
+      ).rejects.toThrow("Historical staging process did not confirm coverage");
+      failure.assertJoined();
+    } finally {
+      failure.restore();
+    }
+    expect(await coveredRows(f)).toEqual([]);
+    expect(await retainedArchiveState(f)).toEqual(before);
+    expect(hash(await readFile(volumePath(f, page)))).toBe(page.object.sha256);
+    expect(
+      await f.db.execute(progressiveStagingSelectionSql(false)),
+    ).toHaveLength(1);
+    expect(
+      await f.db.execute(sql`SELECT * FROM progressive_worker_staging_failures
+        WHERE sim_job_id=${f.executionId}::uuid`),
+    ).toEqual([]);
+    const fresh = await prepareHistoricalWorkerStagingCopies(
+      f.db,
+      f.executionId,
+      3473,
+    );
+    if (!fresh) throw new Error("A killed cold child retained its admission slot");
+    expect(await commitPrepared(f, fresh)).toBe(1);
+    expect((await coveredRows(f)).map((r) => r.sequence)).toEqual([3473]);
+    expect(await retainedArchiveState(f)).toEqual(before);
+    expect(
+      await f.db.execute(progressiveStagingSelectionSql(false)),
+    ).toEqual([]);
+  }, false, [0], { minimalReports: true });
+}, 120000);
+
 it("refuses an expired historical preparation without reopening its original", async () => {
   await fixture(async (f) => {
     await prepareBackground(f);
@@ -1204,20 +1278,35 @@ it("refuses an expired historical preparation without reopening its original", a
 it.each([
   { members: 2, resultBytes: 18_000_000, points: 1, inline: false },
   { members: 12, resultBytes: 10_793_003, points: 3, inline: true },
+  // The production failure shape: a small compressed page repeats one large
+  // authentic result 19 times, just below the unchanged 256 MiB logical cap.
+  { members: 19, resultBytes: 13_820_000, points: 1, inline: false },
   { members: 120, resultBytes: 2_229_041, points: 1, inline: false },
 ])(
   "covers the complete $members-member archived workload near $resultBytes result bytes ($points points, inline=$inline)",
   async ({ members, resultBytes, points, inline }) => {
     await fixture(
       async (f) => {
+        const separateSource = members === 19;
         const targets = [
           3473,
-          ...Array.from({ length: members - 2 }, (_, i) => 3330 + i),
+          ...Array.from(
+            { length: members - (separateSource ? 1 : 2) },
+            (_, i) => 3330 + i,
+          ),
         ];
         for (const sequence of targets)
           if (sequence !== 3473) await f.append(sequence);
         await prepareBackground(f);
-        const p = await pageFor(f, [...targets, f.sourceSequence]);
+        const p = await pageFor(
+          f,
+          separateSource ? targets : [...targets, f.sourceSequence],
+        );
+        // Match the incident's two real page reads: the 19 target copies and
+        // their independently archived, genuinely staged scientific source.
+        const sourcePage = separateSource
+          ? await pageFor(f, [f.sourceSequence])
+          : null;
         expect(p.page.members).toHaveLength(members);
         // Measure the actual PG text without reparsing another full JS copy.
         const [size] = await f.db
@@ -1230,8 +1319,13 @@ it.each([
           0,
         );
         expect(logicalPage).toBeLessThanOrEqual(256 * 1024 ** 2);
-        if (members === 120)
+        if (members === 19 || members === 120)
           expect(logicalPage).toBeGreaterThan(250 * 1024 ** 2);
+        if (members === 19) {
+          expect(p.object.byteSize).toBeLessThan(1024 * 1024);
+          expect(logicalPage / p.object.byteSize).toBeGreaterThan(200);
+        }
+        if (sourcePage) await apply(f, sourcePage);
         await apply(f, p);
         const before = await retainedArchiveState(f),
           claimed = vi.fn();
@@ -1250,9 +1344,14 @@ it.each([
         expect(preparation).toHaveBeenCalledOnce();
         const token = await preparation.mock.results[0].value;
         expect(token?.metrics).toMatchObject({
-          pages: 1,
-          decoderPasses: 1,
-          logical: logicalPage,
+          pages: separateSource ? 2 : 1,
+          decoderPasses: separateSource ? 2 : 1,
+          logical:
+            logicalPage +
+            (sourcePage?.page.members.reduce(
+              (n, m) => n + m.reportByteSize + Buffer.byteLength(m.rowText),
+              0,
+            ) ?? 0),
         });
         expect(elapsedMs).toBeLessThan(30_000);
         expect((await coveredRows(f)).map((r) => r.sequence)).toEqual(
@@ -1265,8 +1364,17 @@ it.each([
         ).toBe(true);
         expect(await retainedArchiveState(f)).toEqual(before);
         expect(hash(await readFile(volumePath(f, p)))).toBe(p.object.sha256);
+        if (sourcePage) {
+          expect(hash(await readFile(volumePath(f, sourcePage)))).toBe(
+            sourcePage.object.sha256,
+          );
+          expect(
+            new Set((await coveredRows(f)).map((r) => r.source_sequence)),
+          ).toEqual(new Set([f.sourceSequence]));
+        }
         // Retained by the parent's governed log. maxRSS is the process peak,
-        // including fixture construction; the worker's heap has a hard cap.
+        // including fixture construction; child failure containment is tested
+        // separately without exhausting the host or this parent heap.
         console.info(
           "cold-page-workload",
           JSON.stringify({
@@ -2485,24 +2593,56 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
         expect(await coveredRows(f)).toEqual([]);
         expect(await retainedArchiveState(f)).toEqual(before);
 
-        // Pause the ACTUAL dedicated worker after its first transaction reads
+        // Holding this row in the independent observer proves the child can
+        // finish archive I/O before it needs the short owner transaction. It
+        // also prevents a fast child from committing before SIGKILL arrives.
+        await observer.db.transaction(async (tx) => {
+          expect(
+            await tx.execute(sql`SELECT id FROM sim_jobs
+              WHERE id=${f.executionId}::uuid FOR UPDATE NOWAIT`),
+          ).toHaveLength(1);
+          const childFailure = killColdChildAfterPageRead();
+          try {
+            await expect(
+              coverIsolatedHistoricalWorkerStagingCopies(
+                root.db,
+                f.executionId,
+                3473,
+              ),
+            ).rejects.toThrow("Historical staging process did not confirm coverage");
+            childFailure.assertJoined();
+          } finally {
+            childFailure.restore();
+          }
+        });
+        expect(await coveredRows(f)).toEqual([]);
+        expect(await retainedArchiveState(f)).toEqual(before);
+        expect(
+          await root.db.execute(progressiveStagingSelectionSql(false)),
+        ).toHaveLength(1);
+        expect(await root.db.execute(limits)).toEqual(poolLimits);
+
+        // Pause the ACTUAL dedicated child after its first transaction reads
         // pg_settings and executes the local limits query. Count that boundary
-        // without importing a second Drizzle package identity into the worker.
+        // without importing a second Drizzle package identity into the child.
         // PostgreSQL drops the idle transaction at 250ms; postgres-js then resumes
         // on its stale socket in this heap only. No global process-error handler.
         const source = new URL(
           "../../../apps/sweeper/src/progressive-worker-cold-staging-copies.ts",
           import.meta.url,
         ).href;
-        const worker = new Worker(
-          `
-        const {parentPort,workerData}=require('node:worker_threads');
+        const worker = spawn(
+          process.execPath,
+          [
+            "-e",
+            `
+        const [source,loader,job,probe]=process.argv.slice(1);
         let phase='loader',transactions=0,statements=0;
-        const report=(kind,extra={})=>parentPort.postMessage({kind,phase,transactions,statements,...extra});
+        const report=(kind,extra={})=>process.send({kind,phase,transactions,statements,...extra});
         Promise.resolve().then(()=>{
-          const {tsImport}=require(workerData.loader);
+          const {tsImport}=require(loader);
           phase='source-import';report('progress');
-          return tsImport(workerData.source,workerData.source);
+          return tsImport(source,source);
         })
           .then(async m=>{
             phase='database';report('progress');
@@ -2522,7 +2662,7 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
                   // execute(string) builds SQL with this transaction's own
                   // Drizzle instance. The probe key is a parent-generated UUID.
                   const [row]=await target.execute("SELECT pg_backend_pid() AS pid, "+
-                    "pg_advisory_xact_lock(hashtextextended('"+workerData.probe+"',0)), "+
+                    "pg_advisory_xact_lock(hashtextextended('"+probe+"',0)), "+
                     "current_setting('idle_in_transaction_session_timeout') AS idle");
                   phase='parked';report('parked',{pid:row.pid,idle:row.idle});
                   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1200);
@@ -2532,7 +2672,7 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
               };
               const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
             }});
-            return m.coverHistoricalWorkerStagingPageInWorker(workerData.job,3473,Date.now()+30000,wrap);
+            return m.coverHistoricalWorkerStagingPageInWorker(job,3473,Date.now()+30000,wrap);
           })
           .then(()=>report('unexpected-success'),error=>{
             // Error messages/SQL/connection details may contain secrets. Keep
@@ -2545,18 +2685,14 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
             }
             report('failed',{errors});
           })
-          .finally(()=>parentPort.close());
+          .finally(()=>process.disconnect());
       `,
-          {
-            eval: true,
-            execArgv: [],
-            workerData: {
-              source,
-              loader: createRequire(import.meta.url).resolve("tsx/esm/api"),
-              job: f.executionId,
-              probe,
-            },
-          },
+            source,
+            createRequire(import.meta.url).resolve("tsx/esm/api"),
+            f.executionId,
+            probe,
+          ],
+          { stdio: ["ignore", "ignore", "ignore", "ipc"] },
         );
         type ColdWorkerMessage = {
           kind: string;
@@ -2603,8 +2739,8 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
           });
           failParking("crashed before idle probe");
         });
-        const exited = new Promise<number>((resolve) => {
-          worker.once("exit", (code) => {
+        const exited = new Promise<number | null>((resolve) => {
+          worker.once("close", (code) => {
             failParking(`exited before idle probe (code ${code})`);
             resolve(code);
           });
@@ -2622,10 +2758,9 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
           failParking("did not reach idle probe within 15000ms");
         }, 15_000);
         let timedOut = false;
-        let forcedJoin: Promise<number> | undefined;
         const workerDeadline = setTimeout(() => {
           timedOut = true;
-          forcedJoin = worker.terminate();
+          worker.kill("SIGKILL");
         }, 30_000);
         try {
           const parked = await parking;
@@ -2647,10 +2782,13 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
             sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${probe},0)) AS available`,
           );
           expect(releasedLock.available).toBe(true);
-          await exited;
+          const exitCode = await exited;
           expect(timedOut).toBe(false);
+          // An uncaught driver failure is now a child exit, rather than a
+          // worker-thread error event in this surviving parent process.
           expect(
-            Boolean(failure) || messages.some((m) => m.kind === "failed"),
+            Boolean(failure) || exitCode !== 0 ||
+            messages.some((m) => m.kind === "failed"),
           ).toBe(true);
           expect(messages.some((m) => m.kind === "unexpected-success")).toBe(
             false,
@@ -2658,7 +2796,8 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
         } finally {
           clearTimeout(parkingDeadline);
           clearTimeout(workerDeadline);
-          await (forcedJoin ?? worker.terminate());
+          if (worker.exitCode === null && worker.signalCode === null)
+            worker.kill("SIGKILL");
           await exited;
         }
         // The parent and its original pool are still usable after the real drop.
@@ -2692,11 +2831,11 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
         // Lose the real post-COMMIT response at the transport boundary. The
         // worker exits without confirmation; ordinary claim rechecks committed
         // coverage instead of creating a lease, science or a success receipt.
-        const emit = Worker.prototype.emit;
+        const emit = ChildProcess.prototype.emit;
         let lost = false;
         const transport = vi
-          .spyOn(Worker.prototype, "emit")
-          .mockImplementation(function (this: Worker, event, ...args) {
+          .spyOn(ChildProcess.prototype, "emit")
+          .mockImplementation(function (this: ChildProcess, event, ...args) {
             if (
               !lost &&
               event === "message" &&
@@ -2706,7 +2845,7 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
               lost = true;
               return true;
             }
-            return emit.call(this, event, ...args);
+            return Reflect.apply(emit, this, [event, ...args]);
           });
         try {
           expect(
