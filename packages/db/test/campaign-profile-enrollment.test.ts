@@ -11177,6 +11177,49 @@ describe("bounded progressive numerical recovery", () => {
       verifyDiagnosticOnlyPromotionRecovery(db, envelope, triggerAoaDeg, earlyState));
   }, 240_000);
 
+  it.each([
+    { label: "simpleFoam hard failure", speed: 32.19471, failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: true },
+    { label: "rhoSimpleFoam hard failure", speed: 166.19472, failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
+    { label: "first rhoSimpleFoam material failure", speed: 166.19473, failure: "material_domain" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
+    { label: "one trailing proven cancellation", speed: 32.19474, failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: true, guards: false },
+    { label: "latest of two hard failures", speed: 32.19478, failure: "hard_solver" as const, physicalFailures: 2 as const, trailingNoStart: false, guards: false },
+    { label: "second material failure remains ineligible", speed: 166.19480, failure: "material_domain" as const, physicalFailures: 2 as const, expectIneligible: true, guards: false },
+    { label: "two proven cancellations exhaust the limit", speed: 32.19481, failure: "hard_solver" as const, trailingNoStart: true, secondNoStart: true, expectIneligible: true, guards: false },
+  ])("uses only eligible targeted diagnostics through real claim and composition ($label)", async options => {
+    const { verifyTargetedDiagnosticRetries } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    // Both angles lie outside the original-sweep promotion interval.
+    await withFreshDiagnosticExecution(options.speed, [-4, 9], envelope =>
+      verifyTargetedDiagnosticRetries(db,envelope,options));
+  }, 240_000);
+
+  it.each(["infrastructure", "deterministic_mesh"] as const)(
+    "refuses targeted diagnostic recovery for a signed %s failure",
+    async failure => {
+      const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+      await withFreshDiagnosticExecution(failure === "infrastructure" ? 32.19475 : 32.19476, [-4, 9], envelope =>
+        verifyTargetedDiagnosticRefusal(db,envelope,{ failure }));
+    },
+    240_000,
+  );
+
+  it("preserves an authenticated original-sweep plan during targeted diagnostic recovery", async () => {
+    const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19477, [0, 9], envelope =>
+      verifyTargetedDiagnosticRefusal(db,envelope,{ failure: "hard_solver",originalSweep: true }));
+  }, 240_000);
+
+  it.each([
+    { label: "material failure from simpleFoam", speed: 32.19482, failure: "material_domain" as const },
+    { label: "supersonic target", speed: 400.19483, failure: "hard_solver" as const },
+    { label: "unstructured error text", speed: 32.19484, failure: "hard_solver" as const, unstructured: true },
+    { label: "omitted angle", speed: 32.19479, failure: "hard_solver" as const, omitLast: true },
+    { label: "omitted terminal point", speed: 32.19485, failure: "hard_solver" as const, omitTerminal: true },
+  ])("refuses an ineligible targeted diagnostic ($label)", async options => {
+    const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(options.speed, [-4, 9], envelope =>
+      verifyTargetedDiagnosticRefusal(db,envelope,options));
+  }, 240_000);
+
   it.each(["inline","jsonl","shared-result-v1"] as const)("recovers an authenticated mixed RANS promotion from a fresh stage-2 execution (archived=%s)", async (format) => {
     const { verifyDiagnosticMixedPromotionRecovery } = await import("./progressive-stopped-failed-delivery-fixture");
     await withFreshDiagnosticExecution(format==="shared-result-v1"?34.19462:format==="jsonl"?34.19461:34.1946, [0, 1], (envelope) =>

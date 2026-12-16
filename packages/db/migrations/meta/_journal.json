@@ -1779,6 +1779,13 @@
       "when": 1797495120000,
       "tag": "0253_ambiguous_rans_retry_authorizations",
       "breakpoints": true
+    },
+    {
+      "idx": 254,
+      "version": "7",
+      "when": 1797499800000,
+      "tag": "0254_targeted_diagnostic_recovery",
+      "breakpoints": true
     }
   ]
 }

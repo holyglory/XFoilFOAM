@@ -1,0 +1,248 @@
+import type { EngineExecutionStopProof } from "../../engine-client/src/types";
+import type { DB } from "./client";
+import { analysisContentHash, createAnalysisTarget, type AnalysisPhysical } from "./analysis-target";
+import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
+import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
+import {
+  verifyProgressiveRemoteExecution,
+  type ProgressiveRemoteExecutionEnvelope,
+} from "./progressive-remote-execution";
+import { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
+import type { ProgressiveRemoteDiagnosticReceipt } from "./progressive-remote-diagnostic-receipts";
+import {
+  assertProgressiveRemotePhysicalCase,
+  progressiveRemotePointProjection,
+} from "./progressive-remote-point-projection";
+import {
+  isFinalProgressiveRemoteReport,
+  progressiveReportedPointSources,
+  validateProgressiveRemoteReport,
+  type ProgressiveRemoteReport,
+} from "./progressive-remote-report";
+import {
+  progressiveReportedDiagnosticFailureKind,
+  progressiveRetentionReader,
+  readProgressiveRemoteSourceClassifications,
+  validatePreparedProgressiveRemoteReport,
+  withPreparedProgressiveRemoteRetention,
+} from "./progressive-remote-retention";
+import { readProgressiveReport } from "./progressive-report-reader";
+import type { SimulationSetupSnapshot } from "./simulation-setup";
+import {
+  diagnosticJson,
+  requireTargetedDiagnostic as requireProof,
+  sameDiagnosticValue as same,
+  type DiagnosticRow,
+  type TargetedDiagnosticState,
+} from "./progressive-targeted-diagnostic-state";
+
+export interface TargetedDiagnosticSource {
+  attemptToken: string;
+  executionId: string;
+  pointContentSignature: string;
+  receiptSignature: string;
+  failureKind: "hard_solver" | "material_domain";
+  recipe: Record<string, unknown>;
+  signature: string;
+}
+
+export function diagnosticPhysicalTarget(physical: AnalysisPhysical, snapshot: SimulationSetupSnapshot) {
+  requireProof(snapshot.material && snapshot.engine, "the immutable physical setup is incomplete");
+  return createAnalysisTarget({
+    airfoilId: physical.airfoilId,
+    points: physical.geometry.map(([x,y]) => ({ x,y })),
+    snapshot,material: { ...snapshot.material,speedOfSound:snapshot.material.speedOfSound ?? null },
+    transition: physical.transition,branch: physical.branch,
+  }).signature;
+}
+
+/** Validate every execution's stopped identity without assuming an old receipt
+ * still owns the current recipe or physical target. No external I/O is done. */
+export function diagnosticExecution(state: TargetedDiagnosticState, jobId: string) {
+  const context = state.context!;
+  const job = state.jobs.find(row => row.id===jobId);
+  const dispatch = state.dispatches.find(row => row.sim_job_id===jobId);
+  const stop = state.stops.find(row => row.sim_job_id===jobId);
+  requireProof(job && dispatch && stop, "a historical execution lost its job, registered dispatch or stop");
+  requireProof(["done","failed","cancelled"].includes(job.status) && job.ingested_at!==null &&
+    job.ingest_lease_token===null && job.ingest_lease_expires_at===null && !job.unsettled_sibling &&
+    !job.pending_report && !job.archive_tail && !job.conflict && !job.result_owner && !job.child && !job.runtime_owner && !job.runtime_charge,
+  "an execution is not fully settled or has competing ownership, reports, evidence or a conflict");
+  requireProof(dispatch.solver.revoked_at===null && dispatch.promise.registered_solver_id===dispatch.solver_id &&
+    ["cancelled","expired","fulfilled"].includes(dispatch.promise.status) && !dispatch.active_point && !dispatch.cancellation_pending &&
+    dispatch.promise.airfoil_id===job.airfoil_id && dispatch.promise.simulation_preset_revision_id===job.simulation_preset_revision_id,
+  "the registered solver or settled promise changed ownership");
+  assertProgressiveExecutionIdentity(jobId,job.engine_job_id,job.request_payload);
+  const envelope = verifyProgressiveRemoteExecution(dispatch.envelope, {
+    executionId:jobId,solverId:dispatch.solver_id,promiseId:dispatch.promise_id,contentSignature:dispatch.content_signature,
+  });
+  requireProof(same(envelope.request,job.request_payload.engineRequest) && same(envelope.scope,job.request_payload.progressive) &&
+    envelope.scope.epochId===state.epoch?.id && envelope.scope.generationId===context.generation.id &&
+    envelope.scope.targetId===context.target.id && envelope.scope.stage===2 && !envelope.scope.continuation &&
+    dispatch.promise.aoa_count===envelope.scope.units.length &&
+    job.campaign_id===state.campaign?.id && job.airfoil_id===context.target.airfoil_id &&
+    job.reference_chord_m===envelope.request.chord_lengths![0] &&
+    envelope.request.speeds![0]===context.target.physical.flow.speedMps &&
+    envelope.request.chord_lengths![0]===context.target.physical.reference.referenceLengthM,
+  "the signed execution changed its current stage, plan, target or physical request");
+  const owned = job.owned_units as DiagnosticRow[] | null;
+  requireProof(owned && owned.length===envelope.scope.units.length && owned.every(attempt =>
+    attempt.generation_id===context.generation.id && attempt.target_id===context.target.id && attempt.stage===2 &&
+    attempt.execution_recipe_id===envelope.scope.recipeId && envelope.scope.units.some(unit =>
+      unit.unitId===attempt.unit_id && unit.token===attempt.token && unit.alpha===attempt.aoa_deg)) &&
+    (jobId!==state.simJobId || (owned.length===state.units.length && state.units.every(row =>
+      owned.some(attempt => attempt.token===row.parent_attempt_token && attempt.unit_id===row.unit.id)))),
+  "the signed group differs from the exact stored unit and attempt owners");
+  validateProgressiveExecutionStopProof(stop.proof as EngineExecutionStopProof);
+  requireProof(stop.engine_job_id===jobId && stop.epoch_id===state.epoch?.id && stop.proof.job_id===jobId &&
+    analysisContentHash(stop.proof)===stop.proof_signature, "the exact stopped execution proof changed");
+  const recipe = state.recipes.find(row => row.id===envelope.scope.recipeId);
+  requireProof(recipe && recipe.source_revision_id===context.scope.revision_id &&
+    recipe.execution_revision_id===job.simulation_preset_revision_id &&
+    analysisContentHash({ sourceRevisionId:recipe.source_revision_id,recipe:recipe.recipe })===recipe.id &&
+    diagnosticPhysicalTarget(context.target.physical,recipe.snapshot)===context.target.id,
+  "the immutable executed recipe no longer matches the original physical setup");
+  requireProof(["simpleFoam","rhoSimpleFoam"].includes(envelope.request.solver?.flow_solver_family ?? "") &&
+    envelope.request.solver?.flow_solver_family===recipe.recipe.selection?.solver &&
+    envelope.request.solver?.force_transient!==true,
+  "the physical failure did not run the exact original steady recipe");
+  const reports = state.reports.filter(row => row.sim_job_id===jobId);
+  requireProof(reports.length>0 && reports.every((row,index) => Number(row.sequence)===index+1 && row.inventory && row.applied &&
+    row.applied.content_signature===row.content_signature && row.inventory.report_content_signature===row.content_signature &&
+    Number(row.inventory.source_count)===Number(row.source_count) &&
+    ((row.archive_bundle_id===null && row.archived_at===null) || (row.bundle && row.member && row.archived_at!==null))),
+  "signed report history is missing, unapplied, inconsistent or lacks archive custody");
+  return { job,dispatch,stop,recipe,envelope,reports };
+}
+
+type Execution = ReturnType<typeof diagnosticExecution>;
+function finalReport(report: ProgressiveRemoteReport, execution: Execution) {
+  const last = execution.reports.at(-1)!;
+  requireProof(report.sequence===Number(last.sequence) && isFinalProgressiveRemoteReport(report) &&
+    same(report.stopProof,execution.stop.proof) && report.status.completed_cases===execution.job.completed_cases,
+  "the final signed report changed its stopped execution or completed-case count");
+}
+
+function isOriginalSweep(envelope: ProgressiveRemoteExecutionEnvelope, report: ProgressiveRemoteReport, alpha: number) {
+  return report.result?.polars.some(polar => polar.rans_precalc_promotion!=null) ||
+    (envelope.scope.units.length>1 && envelope.request.solver?.rans_failure_policy==="abort_for_precalc" && alpha>=0 && alpha<=5);
+}
+
+/** Authenticate zero-work history independently, including every report rather
+ * than treating a null terminal result or an old stop row as proof of no work. */
+export async function prepareDiagnosticNoStart(db: DB, state: TargetedDiagnosticState, jobId: string) {
+  const execution = diagnosticExecution(state,jobId);
+  requireProof(execution.stop.proof.ownership_basis==="never_started_cancellation_fence" && execution.job.status==="cancelled" &&
+    execution.job.engine_state==="cancelled" && execution.job.completed_cases===0 && !execution.job.no_start_contradiction &&
+    state.diagnostics.every(row => row.sim_job_id!==jobId), "the later execution is not an exact never-started cancellation");
+  const attempts = state.attempts.filter(row => row.sim_job_id===jobId);
+  requireProof(attempts.length===execution.envelope.scope.units.length && attempts.every(attempt =>
+    attempt.outcome==="cancelled" && attempt.active_seconds===0 && attempt.finished_at!==null &&
+    execution.envelope.scope.units.some(unit => unit.unitId===attempt.unit_id && unit.token===attempt.token &&
+      attempt.execution_recipe_id===execution.envelope.scope.recipeId)), "no-start history changed its exact zero-work attempts");
+  const signed: Array<{ sequence:number; signature:string }> = [];
+  for (const header of execution.reports) {
+    const report = await readProgressiveReport(db, { sourceKind:"remote",executionId:jobId,
+      sequence:Number(header.sequence),contentSignature:header.content_signature });
+    const validated = validateProgressiveRemoteReport(report,execution.envelope);
+    requireProof(validated.contentSignature===header.content_signature && report.sequence===Number(header.sequence) &&
+      report.status.completed_cases===0 && (report.result===null ||
+        report.result.polars.every(polar => polar.points.length===0 && (polar.attempts?.length ?? 0)===0)) &&
+      (report.status.solver_budget_progress==null || report.status.solver_budget_progress.cases.every(entry =>
+        entry.solver_active_seconds===0 && entry.solver_running===false)),
+    "a signed no-start report contains work, unknown accounting or solver evidence");
+    if (header===execution.reports.at(-1)) {
+      finalReport(report,execution);
+      requireProof(report.status.state==="cancelled" && (report.result===null || report.result.state==="cancelled"),
+        "the last report is not the exact cancelled terminal generation");
+    }
+    signed.push({ sequence:report.sequence,signature:validated.contentSignature });
+  }
+  return analysisContentHash({ jobId,assignmentSignature:execution.envelope.contentSignature,
+    stopSignature:execution.stop.proof_signature,reports:signed });
+}
+
+/** The outer operation supplies the installed archive readers. All full report
+ * restoration and validation completes before the final admission transaction.
+ * Resolving both the earliest point and its receipt anchor preserves the normal
+ * replay checks for report-level engine identities that point hashes omit. */
+export async function prepareTargetedDiagnosticSources(
+  db: DB,
+  state: TargetedDiagnosticState,
+  jobId: string,
+  attempts: DiagnosticRow[],
+): Promise<TargetedDiagnosticSource[]> {
+  const execution = diagnosticExecution(state,jobId);
+  requireProof(execution.stop.proof.ownership_basis!=="never_started_cancellation_fence",
+    "a no-start cancellation cannot establish a physical diagnosis");
+  return withPreparedProgressiveRemoteRetention(db,jobId,progressiveRetentionReader(),async () => {
+    const classifications = await readProgressiveRemoteSourceClassifications(db,jobId);
+    const last = execution.reports.at(-1)!;
+    const terminal = await readProgressiveReport(db, { sourceKind:"remote",executionId:jobId,
+      sequence:Number(last.sequence),contentSignature:last.content_signature });
+    const checked = validatePreparedProgressiveRemoteReport(terminal,execution.envelope);
+    requireProof(checked.contentSignature===last.content_signature, "the terminal signed bytes changed");
+    finalReport(terminal,execution);
+    const currentSources = terminal.result ? progressiveReportedPointSources(terminal.result) : [];
+    const prepared: TargetedDiagnosticSource[] = [];
+    for (const attempt of attempts) {
+      const unit = state.units.find(row => row.unit.id===attempt.unit_id)!.unit;
+      const assigned = execution.envelope.scope.units.find(owned => owned.unitId===unit.id && owned.token===attempt.token && owned.alpha===unit.aoa_deg);
+      requireProof(assigned && attempt.execution_recipe_id===execution.envelope.scope.recipeId &&
+        attempt.outcome==="failed" && attempt.finished_at!==null && same(execution.recipe.recipe,unit.recipe) &&
+        attempt.active_seconds<=assigned.activeBudgetSeconds,
+      "the physical attempt changed its exact unit, recipe or allocation");
+      const sources = classifications.filter(entry => entry.aoaDeg===unit.aoa_deg);
+      requireProof(sources.length===1 && sources[0].kind!=="requires_evidence" &&
+        ["hard_solver","material_domain"].includes(sources[0].failureKind ?? ""),
+      "the attempted angle has omitted, competing, raw or ineligible diagnostic history");
+      const source = sources[0];
+      const stored = state.diagnostics.filter(row => row.sim_job_id===jobId && row.point_content_signature===source.pointContentSignature);
+      requireProof(stored.length===1, "the exact attempted point has no unique diagnostic receipt");
+      const receipt = stored[0].receipt as ProgressiveRemoteDiagnosticReceipt;
+      requireProof(receipt.kind==="retained-progressive-diagnostic" && receipt.executionId===jobId &&
+        receipt.sequence===Number(stored[0].sequence) && receipt.pointContentSignature===source.pointContentSignature &&
+        typeof receipt.receivedAt==="string" && Number.isFinite(Date.parse(receipt.receivedAt)) &&
+        ((receipt.version===2 && receipt.failureKind==="hard_solver" && source.failureKind==="hard_solver") ||
+          (receipt.version===1 && source.failureKind==="material_domain" && execution.recipe.recipe.selection.solver==="rhoSimpleFoam")),
+      "the receipt version, structured failure kind or original solver is ineligible");
+      const input = { engineJobId:jobId,solverId:execution.dispatch.solver_id,promiseId:execution.dispatch.promise_id,
+        aoaDeg:unit.aoa_deg,engineCaseSlug:source.engineCaseSlug };
+      // A later cumulative progress sample may charge more than the retained
+      // point. It may never charge less: recovery cannot spend unaccounted time.
+      const anchor = await resolveProgressiveRemoteEvidence(db,{ ...input,progressiveEvidence:receipt });
+      const first = await resolveProgressiveRemoteEvidence(db,{ ...input,progressiveEvidence:source });
+      requireProof(anchor && first && source.sequence<=receipt.sequence &&
+        anchor.contentSignature===receipt.pointContentSignature &&
+        progressiveReportedDiagnosticFailureKind(anchor.point)===source.failureKind &&
+        progressiveRemotePointProjection(anchor).regime==="rans" && anchor.point.unsteady===false &&
+        typeof anchor.point.solver_active_seconds==="number" && Number.isFinite(anchor.point.solver_active_seconds) &&
+        anchor.point.solver_active_seconds<=attempt.active_seconds &&
+        same(progressiveRemotePointProjection(anchor).evidencePayload,progressiveRemotePointProjection(first).evidencePayload) &&
+        same(anchor.report.result?.engine ?? null,first.report.result?.engine ?? null) &&
+        same(anchor.report.status.engine ?? null,first.report.status.engine ?? null) &&
+        same(anchor.report.result?.mesh_recovery_version ?? null,first.report.result?.mesh_recovery_version ?? null) &&
+        same(anchor.report.result?.engine ?? null,terminal.result?.engine ?? null) &&
+        same(anchor.report.status.engine ?? null,terminal.status.engine ?? null) &&
+        same(anchor.report.result?.mesh_recovery_version ?? null,terminal.result?.mesh_recovery_version ?? null),
+      "diagnostic replay changed its exact RANS point, engine or report context");
+      assertProgressiveRemotePhysicalCase(anchor,execution.recipe.snapshot as SimulationSetupSnapshot);
+      const current = currentSources.filter(entry => entry.point.aoa_deg===unit.aoa_deg);
+      requireProof(current.length===1 && current[0].contentSignature===source.pointContentSignature &&
+        !isOriginalSweep(execution.envelope,terminal,unit.aoa_deg) &&
+        !isOriginalSweep(execution.envelope,anchor.report,unit.aoa_deg) &&
+        !isOriginalSweep(execution.envelope,first.report,unit.aoa_deg),
+      "the diagnostic was omitted, superseded or belongs to original-sweep promotion");
+      const receiptSignature = analysisContentHash(receipt);
+      const unsigned = { attemptToken:String(attempt.token),executionId:jobId,
+        pointContentSignature:receipt.pointContentSignature,receiptSignature,
+        failureKind:source.failureKind as "hard_solver" | "material_domain",recipe:execution.recipe.recipe,
+        reference:source,receipt,assignmentSignature:execution.envelope.contentSignature,
+        stopSignature:execution.stop.proof_signature };
+      prepared.push(diagnosticJson({ attemptToken:unsigned.attemptToken,executionId:jobId,
+        pointContentSignature:unsigned.pointContentSignature,receiptSignature,failureKind:unsigned.failureKind,
+        recipe:unsigned.recipe,signature:analysisContentHash(unsigned) }));
+    }
+    return prepared;
+  });
+}
