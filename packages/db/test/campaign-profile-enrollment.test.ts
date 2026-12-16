@@ -220,6 +220,7 @@ import { createClient, type DB } from "../src/client";
 import { databaseUrl } from "../src/env";
 import {
   campaignAirfoilRows,
+  campaignEnrollmentScope,
   campaignSummary,
   listCampaigns,
   listCampaignsFast,
@@ -5961,14 +5962,22 @@ describe("progressive CPU admission", () => {
   }, 120_000);
 
   it("retires only the exact finished fast-v2 benchmark while preserving evidence and normal publication", async () => {
-    await ready(({ campaignId, generationId }) =>
-      verifyFinishedFastV2BenchmarkRetirement(db, {
+    await ready(async ({ campaignId, generationId }) => {
+      // Fresh launches read active angles from the plan; the benchmark fixture
+      // also needs their persisted condition scope for its exact source copy.
+      const { cellsByCondition, revisionId } = await campaignEnrollmentScope(db, campaignId);
+      expect(cellsByCondition.size).toBe(1);
+      for (const [conditionId, { angles }] of cellsByCondition) {
+        await db.execute(sql`INSERT INTO campaign_condition_scopes (condition_id, angles, source_plan_revision_id)
+          VALUES (${conditionId}::uuid, ${sql.param(angles)}::float8[], ${revisionId}::uuid)`);
+      }
+      await verifyFinishedFastV2BenchmarkRetirement(db, {
         sourceCampaignId: campaignId,
         sourceGenerationId: generationId,
         airfoilId: originalId,
         executionStopProof,
-      }),
-    );
+      });
+    });
   }, 120_000);
 
   // This journey also clones the hub and worker databases and starts the

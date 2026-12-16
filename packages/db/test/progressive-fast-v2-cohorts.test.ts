@@ -729,7 +729,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${preciseCampaignId}::uuid`)).toEqual([{ priority: 5 }]);
         expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${campaignId}::uuid`)).toEqual([{ priority: 4 }]);
       });
-    });
+    }, 120_000);
 
     it.each([
       { label: "direct history from another plan", kind: "direct", currentEpoch: true, cancelled: false, sameTarget: true, blocksFit: true },

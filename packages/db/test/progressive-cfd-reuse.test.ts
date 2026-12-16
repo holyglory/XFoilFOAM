@@ -126,6 +126,7 @@ it("reuses only a completed stage-2 source with a verified informative contribut
       SELECT result_id AS id, result_id, airfoil_id, ${executionRevisionId}::uuid AS simulation_preset_revision_id,
         0.0::double precision AS aoa_deg, job_id AS sim_job_id,
         ('engine-' || variant)::text AS engine_job_id, 'failed'::text AS status,
+        NULL::uuid AS evidence_archive_id, NULL::uuid AS evidence_storage_event_id,
         CASE
           WHEN variant = 'divergent' THEN jsonb_build_object('converged', false, 'error', 'FOAM FATAL ERROR: solver diverged')
           WHEN variant = 'startup-only' THEN jsonb_build_object('converged', false, 'force_history', jsonb_build_object('t', jsonb_build_array(0.0, 0.01, 0.02, 0.03), 'source_start_time', 0.0, 'window_start', 0.0, 'window_end', 0.03))
