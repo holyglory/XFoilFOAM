@@ -4,7 +4,8 @@ import {
   POLAR_CLASSIFIER_VERSION,
   PROGRESSIVE_COMPUTE_POLICY,
 } from "@aerodb/core";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { progressiveAmbiguousRansRetryAuthorizations } from "./schema";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
@@ -372,6 +373,55 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
   return { plan, pins: json({ epoch, campaign, units: pins }) };
 }
 
+/** Retain only the reviewed scheduling identity, not another result or a
+ * mutable retry marker. Existing manifests retain their original signatures:
+ * this receipt is written only after their unchanged inspection succeeds. */
+async function retainRetryAuthorization(
+  tx: DB,
+  inspected: Awaited<ReturnType<typeof inspect>>,
+  manifest: AmbiguousRansRetryManifest,
+  verification: CorrectedRansEngineVerification,
+) {
+  for (const [index, item] of inspected.plan.entries()) {
+    const pin = inspected.pins.units[index];
+    const source = manifest.selection.withdrawal.plan.find(row => row.resultAttemptId === item.resultAttemptId)!;
+    const [payload] = await tx.execute<{ digest: string; job_digest: string; physical_digest: string }>(sql`SELECT
+      encode(sha256(convert_to(raw.evidence_payload::text,'UTF8')),'hex') AS digest,
+      encode(sha256(convert_to(job.request_payload::text,'UTF8')),'hex') AS job_digest,
+      encode(sha256(convert_to(target.physical::text,'UTF8')),'hex') AS physical_digest
+      FROM result_attempts raw JOIN sim_jobs job ON job.id=${item.simJobId}::uuid
+      JOIN polar_analysis_targets target ON target.id=${pin.context.work.target_id}
+      WHERE raw.id=${item.resultAttemptId}::uuid`);
+    requireRetry(payload, "Reviewed retry source disappeared before authorization");
+    const identity = {
+      unitId: item.unitId, workId: item.workId, targetId: pin.context.work.target_id,
+      resultId: item.resultId, sourceAttemptToken: item.attemptToken,
+      sourceResultAttemptId: item.resultAttemptId, sourceJobId: item.simJobId,
+      executionRecipeId: pin.recipe.id, nextAttemptOrdinal: item.attempts + 1,
+      activeSeconds: item.activeSeconds, activeBudgetSeconds: item.activeBudgetSeconds,
+      evidenceSignature: manifest.selection.withdrawal.selection.attempts
+        .find(row => row.resultAttemptId === item.resultAttemptId)!.evidenceSignature,
+      rawPayloadSha256: payload.digest, reviewSignature: manifest.signature,
+      withdrawalSignature: manifest.selection.withdrawal.signature,
+      lineage: { kind: manifest.kind, campaignId: manifest.selection.campaignId,
+        epochId: manifest.selection.epochId, generationId: manifest.selection.generationId,
+        planRevisionId: manifest.selection.planRevisionId, sourceSignature: source.sourceSignature,
+        stopProofSignature: pin.jobs.at(-1)!.proof_signature,
+        jobPayloadSha256: payload.job_digest, physicalSha256: payload.physical_digest,
+        historicalAcceptance: source.historicalAcceptance ?? null },
+    };
+    const [existing] = await tx.select().from(progressiveAmbiguousRansRetryAuthorizations)
+      .where(eq(progressiveAmbiguousRansRetryAuthorizations.unitId, item.unitId));
+    if (existing) {
+      const { createdAt: _createdAt, databaseActor: _actor, operatorVerification: _verification, ...retained } = existing;
+      requireRetry(same(retained, identity), "Unit already has a different immutable reviewed retry authorization");
+    } else {
+      await tx.insert(progressiveAmbiguousRansRetryAuthorizations)
+        .values({ ...identity, operatorVerification: json(verification) });
+    }
+  }
+}
+
 function admittedPins(before: Row) {
   const after = json(before);
   for (const pin of after.units) {
@@ -412,8 +462,10 @@ export async function retryWithdrawnAmbiguousRans(
     if (options.apply) await acquireProgressiveAdmissionLock(tx);
     const inspected = await inspect(tx, chosen, options.apply === true, Boolean(options.apply && reviewed));
     const stateSignature = analysisContentHash(inspected.pins);
-    if (reviewed && options.apply && stateSignature === reviewed.admittedStateSignature && same(inspected.plan, reviewed.plan))
+    if (reviewed && options.apply && stateSignature === reviewed.admittedStateSignature && same(inspected.plan, reviewed.plan)) {
+      await retainRetryAuthorization(tx, inspected, reviewed, options.engineVerification!);
       return { applied: true, unchanged: true, manifest: reviewed };
+    }
     requireRetry(inspected.pins.units.every((pin: Row) => pin.context.unit.state === "gap"), "Admission was already consumed or changed; preview again");
     const unsigned: Omit<AmbiguousRansRetryManifest, "signature"> = {
       kind, selection: chosen, plan: inspected.plan, stateSignature,
@@ -423,6 +475,7 @@ export async function retryWithdrawnAmbiguousRans(
     requireRetry(same(manifest, reviewed), "Reviewed retry state changed; preview again");
     // Recheck freshness immediately before the short atomic mutation too.
     verifyEngines(chosen, options.engineVerification);
+    await retainRetryAuthorization(tx, inspected, manifest, options.engineVerification!);
     for (const item of inspected.plan) {
       const changed = await tx.execute(sql`UPDATE progressive_cfd_units SET state='pending',error=${RETRY_REASON},retry_after=NULL
         WHERE id=${item.unitId}::uuid AND state='gap' AND error=${REASON} AND attempts=${item.attempts}

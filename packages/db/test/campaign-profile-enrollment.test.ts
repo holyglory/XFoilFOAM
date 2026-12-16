@@ -158,6 +158,7 @@ import {
   runProgressiveFitBatch,
 } from "../../../apps/sweeper/src/progressive-fitting";
 import { claimAoas } from "../../../apps/sweeper/src/claim";
+import { ProgressiveEvidenceCellOwned } from "../../../apps/sweeper/src/progressive-claim-deferral";
 import {
   submitPendingJobWithLifecycleGuard,
   solverQueuePressure,
@@ -20888,8 +20889,185 @@ describe("exact ambiguous RANS maintenance", () => {
     return { ...source, withdrawalSelection, projection, inputSignature, selectHistorical, state };
   }
 
+  type WithdrawnRetrySource = Awaited<ReturnType<typeof withdrawnRetrySource>>;
+
+  // Compare persisted ownership and history, including all campaign jobs, so a
+  // refused composition cannot hide a leaked job, claim, receipt or projection.
+  // Deliberately use existing public records rather than a retry-grant schema.
+  async function ransRetryOwnershipState(connection: DB, source: WithdrawnRetrySource) {
+    const [state] = await connection.execute<MaintenanceRow>(sql`SELECT to_jsonb(cell) AS cell,
+      (SELECT jsonb_agg(to_jsonb(raw) ORDER BY raw.id) FROM result_attempts raw
+        WHERE raw.result_id=cell.id) AS raw,
+      (SELECT jsonb_agg(to_jsonb(quality) ORDER BY quality.id) FROM result_classifications quality
+        WHERE quality.result_id=cell.id OR quality.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE result_id=cell.id)) AS classifications,
+      (SELECT jsonb_agg(to_jsonb(selection) ORDER BY selection.id) FROM result_canonical_selections selection
+        WHERE selection.result_id=cell.id) AS selections,
+      (SELECT jsonb_agg(to_jsonb(interpretation) ORDER BY interpretation.id) FROM result_interpretations interpretation
+        WHERE interpretation.result_id=cell.id) AS interpretations,
+      (SELECT jsonb_agg(to_jsonb(unit) ORDER BY unit.id) FROM progressive_cfd_units unit
+        WHERE unit.work_id=${source.lease.workId}::uuid) AS units,
+      (SELECT to_jsonb(work) FROM progressive_work work WHERE work.id=${source.lease.workId}::uuid) AS work,
+      (SELECT jsonb_agg(to_jsonb(attempt) ORDER BY attempt.token) FROM progressive_cfd_attempts attempt
+        JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+        WHERE unit.work_id=${source.lease.workId}::uuid) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(receipt) ORDER BY receipt.result_attempt_id) FROM progressive_cfd_evidence receipt
+        JOIN progressive_cfd_attempts attempt ON attempt.token=receipt.attempt_token
+        JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+        WHERE unit.work_id=${source.lease.workId}::uuid) AS receipts,
+      (SELECT jsonb_agg(to_jsonb(job) ORDER BY job.id) FROM sim_jobs job
+        WHERE job.campaign_id=${source.lease.campaignId}::uuid) AS jobs,
+      (SELECT jsonb_agg(to_jsonb(stopped) ORDER BY stopped.sim_job_id) FROM progressive_cfd_execution_stops stopped
+        JOIN sim_jobs job ON job.id=stopped.sim_job_id
+        WHERE job.campaign_id=${source.lease.campaignId}::uuid) AS stops,
+      (SELECT jsonb_agg(to_jsonb(recipe) ORDER BY recipe.id) FROM progressive_cfd_execution_recipes recipe
+        WHERE recipe.source_revision_id=${source.lease.revisionId}::uuid) AS recipes,
+      (SELECT to_jsonb(fit) FROM progressive_polar_fit_work fit
+        WHERE fit.prediction_id=${source.fixture.predictionId}) AS fit
+      FROM results cell WHERE cell.id=${source.resultId}::uuid`);
+    expect(state).toBeDefined();
+    return state;
+  }
+
+  const ransRetryComposeOptions = { cpuSlots: 1, meshRecoveryVersion: 1, solverBudgetVersion: 2, localTimeStepVersion: 1 };
+
+  async function withRansRetryClaim(source: WithdrawnRetrySource, unreviewed: boolean,
+    check: (connection: DB, retry: ProgressiveCfdLease) => Promise<void>) {
+    const before = await ransRetryOwnershipState(db, source);
+    const unit = before.units.find((row: MaintenanceRow) => row.id === source.lease.id);
+    expect(unit).toBeDefined();
+    const rollback = new Error("restore isolated RANS retry ownership check");
+    await expect(db.transaction(async transaction => {
+      const connection = transaction as unknown as DB;
+      if (unreviewed) {
+        // Negative scheduling fault: pending flags and a familiar error must
+        // never authorize consuming a genuine complete attempt. Leave the
+        // completed job, raw evidence, receipts and attempt history untouched.
+        await connection.execute(sql`UPDATE progressive_cfd_units SET state='pending',
+          error='precise evidence remains unresolved' WHERE id=${source.lease.id}::uuid`);
+        await connection.execute(sql`UPDATE progressive_work SET state='pending',completed_at=NULL
+          WHERE id=${source.lease.workId}::uuid`);
+      }
+      await connection.update(sweeperState).set({ enabled: true }).where(eq(sweeperState.id, 1));
+      await connection.update(solverExecutionPools).set({ enabled: true }).where(eq(
+        solverExecutionPools.solverImplementationId, source.fixture.execution.revision.solverImplementationId!));
+      const retry = await claimProgressiveCfdUnit(connection, { owner: "isolated-rans-retry-ownership", leaseSeconds: 120,
+        localTimeStepVersion: 1, preferredWorkId: source.lease.workId });
+      expect(retry).toMatchObject({ id: source.lease.id, stage: 3, alpha: source.lease.alpha,
+        remainingActiveSeconds: unit.active_budget_seconds - unit.active_seconds });
+      expect(retry!.token).not.toBe(source.lease.token);
+      await check(connection, retry!);
+      throw rollback;
+    })).rejects.toBe(rollback);
+    expect(await ransRetryOwnershipState(db, source)).toEqual(before);
+  }
+
+  async function expectUnreviewedRansCompletionRefused(source: WithdrawnRetrySource) {
+    await withRansRetryClaim(source, true, async (connection, retry) => {
+      const before = await ransRetryOwnershipState(connection, source);
+      await expect(composeProgressiveCfdJob(connection, [retry], ransRetryComposeOptions))
+        .rejects.toBeInstanceOf(ProgressiveEvidenceCellOwned);
+      expect(await ransRetryOwnershipState(connection, source)).toEqual(before);
+    });
+  }
+
+  async function expectReviewedRansRetryOwnershipGuards(source: WithdrawnRetrySource, foreign: WithdrawnRetrySource) {
+    const foreignBefore = await ransRetryOwnershipState(db, foreign);
+    expect(foreign.lease.id).not.toBe(source.lease.id);
+    expect(foreign.resultId).not.toBe(source.resultId);
+    expect(foreignBefore.cell).toMatchObject({ status: "done", sim_job_id: foreign.fixture.composed.jobId });
+    expect(foreignBefore.attempts.find((row: MaintenanceRow) => row.token === foreign.lease.token))
+      .toMatchObject({ outcome: "complete", sim_job_id: foreign.fixture.composed.jobId });
+    const projection = source.retrySelection.withdrawal.plan[0].clearCurrentProjection!;
+    await withRansRetryClaim(source, false, async (connection, retry) => {
+      // The authorized claim is real. Only then inject each competing owner or
+      // changed source in a savepoint; none becomes the positive retry history.
+      const before = await ransRetryOwnershipState(connection, source);
+      const guards: Array<{ name: string; change: SQL }> = [
+        { name: "foreign completed cell owner", change: sql`UPDATE results
+          SET sim_job_id=${foreign.fixture.composed.jobId}::uuid WHERE id=${source.resultId}::uuid` },
+        { name: "detached completed cell owner", change: sql`UPDATE results SET sim_job_id=NULL WHERE id=${source.resultId}::uuid` },
+        { name: "foreign completed attempt lineage", change: sql`UPDATE progressive_cfd_attempts
+          SET sim_job_id=${foreign.fixture.composed.jobId}::uuid WHERE token=${source.lease.token}::uuid` },
+        { name: "different raw evidence owner", change: sql`UPDATE result_attempts
+          SET sim_job_id=${foreign.fixture.composed.jobId}::uuid WHERE id=${source.id}::uuid` },
+        { name: "different result lineage", change: sql`UPDATE result_attempts
+          SET result_id=${foreign.resultId}::uuid WHERE id=${source.id}::uuid` },
+        { name: "changed raw evidence content", change: sql`UPDATE result_attempts
+          SET evidence_payload=jsonb_set(evidence_payload,'{cl}','0.9'::jsonb) WHERE id=${source.id}::uuid` },
+        { name: "source no longer finished", change: sql`UPDATE progressive_cfd_attempts
+          SET finished_at=NULL WHERE token=${source.lease.token}::uuid` },
+        { name: "source no longer ingested", change: sql`UPDATE sim_jobs SET "ingestedAt"=NULL
+          WHERE id=${source.fixture.composed.jobId}::uuid` },
+        { name: "missing physical stop", change: sql`DELETE FROM progressive_cfd_execution_stops
+          WHERE sim_job_id=${source.fixture.composed.jobId}::uuid` },
+        { name: "changed attempt ordinal", change: sql`UPDATE progressive_cfd_units SET attempts=attempts+1
+          WHERE id=${source.lease.id}::uuid` },
+        { name: "changed immutable target", change: sql`UPDATE sim_jobs SET request_payload=jsonb_set(
+          request_payload,'{progressive,targetId}',to_jsonb(${foreign.lease.targetId}::text))
+          WHERE id=${source.fixture.composed.jobId}::uuid` },
+        { name: "reattached raw pointer", change: sql`UPDATE results SET current_result_attempt_id=${source.id}::uuid
+          WHERE id=${source.resultId}::uuid` },
+        { name: "reattached interpretation", change: sql`UPDATE results
+          SET current_result_interpretation_id=${projection.resultInterpretationId}::uuid WHERE id=${source.resultId}::uuid` },
+        { name: "reattached selection", change: sql`UPDATE results
+          SET current_canonical_selection_id=${projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid` },
+        { name: "accepted raw classification", change: sql`UPDATE result_classifications SET state='accepted'
+          WHERE result_attempt_id=${source.id}::uuid` },
+        { name: "accepted result classification", change: sql`UPDATE result_classifications SET state='accepted'
+          WHERE result_id=${source.resultId}::uuid AND result_attempt_id IS NULL` },
+      ];
+      for (const guard of guards) {
+        const rollback = new Error(`restore ${guard.name}`);
+        await expect(connection.transaction(async changed => {
+          const candidate = changed as unknown as DB;
+          await candidate.execute(guard.change);
+          const changedState = await ransRetryOwnershipState(candidate, source);
+          const foreignState = await ransRetryOwnershipState(candidate, foreign);
+          expect(changedState, guard.name).not.toEqual(before);
+          await expect(composeProgressiveCfdJob(candidate, [retry], ransRetryComposeOptions), guard.name)
+            .rejects.toBeInstanceOf(ProgressiveEvidenceCellOwned);
+          expect(await ransRetryOwnershipState(candidate, source), guard.name).toEqual(changedState);
+          expect(await ransRetryOwnershipState(candidate, foreign), guard.name).toEqual(foreignState);
+          throw rollback;
+        }), guard.name).rejects.toBe(rollback);
+        expect(await ransRetryOwnershipState(connection, source), guard.name).toEqual(before);
+        expect(await ransRetryOwnershipState(connection, foreign), guard.name).toEqual(foreignBefore);
+      }
+    });
+    expect(await ransRetryOwnershipState(db, foreign)).toEqual(foreignBefore);
+    // A grant for source must not admit another unit with the same rejection
+    // and its own genuine completed execution, even after source was admitted.
+    await expectUnreviewedRansCompletionRefused(foreign);
+  }
+
+  async function expectIndependentRansRetryEvidence(source: WithdrawnRetrySource,
+    next: Awaited<ReturnType<typeof cfdEvidenceFixture>>, retry: ProgressiveCfdLease) {
+    const before = (await source.immutable())[0];
+    const id = await next.save(15, "rans", retry.alpha);
+    expect(id).not.toBe(source.id);
+    await next.record([id]);
+    expect(await db.execute(sql`SELECT raw.id,raw.result_id,raw.sim_job_id,raw.engine_job_id,
+      raw.valid_for_polar,receipt.attempt_token FROM result_attempts raw
+      JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id WHERE raw.id=${id}::uuid`))
+      .toEqual([{ id, result_id: source.resultId, sim_job_id: next.composed.jobId,
+        engine_job_id: next.engineJobId, valid_for_polar: false, attempt_token: retry.token }]);
+    expect(await db.execute(sql`SELECT sim_job_id,status,current_result_attempt_id,
+      current_result_interpretation_id,current_canonical_selection_id FROM results WHERE id=${source.resultId}::uuid`))
+      .toEqual([{ sim_job_id: next.composed.jobId, status: "queued", current_result_attempt_id: null,
+        current_result_interpretation_id: null, current_canonical_selection_id: null }]);
+    expect(await settleProgressiveCfdExecution(db, source.fixture.composed.jobId)).toMatchObject({ complete: 0 });
+    expect(await db.execute(sql`SELECT outcome,sim_job_id,active_seconds FROM progressive_cfd_attempts WHERE token=${retry.token}::uuid`))
+      .toEqual([{ outcome: "running", sim_job_id: next.composed.jobId, active_seconds: 15 }]);
+    const after = (await source.immutable())[0];
+    expect(after).toEqual({ ...before, active_seconds: before.active_seconds + 15 });
+    expect(await db.execute(sql`SELECT id FROM result_attempts WHERE result_id=${source.resultId}::uuid`))
+      .toEqual(expect.arrayContaining([{ id: source.id }, { id }]));
+  }
+
   it.each([1, 2] as const)("withdraws ambiguous RANS force generations with explicit stale-pair recovery and a fresh ordinary RANS retry (%s attempts)", async attempts => {
     const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const foreign = await withdrawnRetrySource();
     const source = await staleSelectedRansSource(attempts), before = await source.state();
     const immutable = await source.immutable();
     const siblings = () => db.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
@@ -20938,6 +21116,8 @@ describe("exact ambiguous RANS maintenance", () => {
     // Old completed containment replays are no-ops too, without new authority.
     expect(await recover(db, source.selection, { apply: true, manifest: source.retrySelection.withdrawal })).toMatchObject({ unchanged: true });
     expect(await source.state()).toEqual(withdrawn);
+    const ownership = await ransRetryOwnershipState(db, source);
+    await expectUnreviewedRansCompletionRefused(source);
     const selection = { ...source.retrySelection, withdrawal: preview.manifest };
     const retryPreview = await retryWithdrawnAmbiguousRans(db, selection);
     expect(retryPreview.manifest.kind).toBe("retry-stale-selected-ambiguous-rans-v2");
@@ -20955,7 +21135,9 @@ describe("exact ambiguous RANS maintenance", () => {
       engineVerification: source.verification() });
     expect(await applyRetry()).toMatchObject({ unchanged: false });
     expect(await applyRetry()).toMatchObject({ unchanged: true });
+    expect((await ransRetryOwnershipState(db, source)).cell).toEqual(ownership.cell);
     expect(await source.immutable()).toEqual(immutable);
+    await expectReviewedRansRetryOwnershipGuards(source, foreign);
     expect(await siblings()).toEqual(otherUnits);
     const retry = (await claimProgressiveCfdUnit(db, { owner: "stale-selected-rans-retry", leaseSeconds: 120,
       localTimeStepVersion: 1, preferredWorkId: source.lease.workId }))!;
@@ -20965,12 +21147,18 @@ describe("exact ambiguous RANS maintenance", () => {
     const next = await cfdEvidenceFixture(undefined, 3, [], [0, 2], false,
       { campaignId: source.lease.campaignId, leases: [retry] }, {}, 1);
     expect(next.composed.jobId).not.toBe(source.fixture.composed.jobId);
+    expect(await db.execute(sql`SELECT id,sim_job_id,status FROM results WHERE id=${source.resultId}::uuid`))
+      .toEqual([{ id: source.resultId, sim_job_id: next.composed.jobId, status: "queued" }]);
+    expect(await db.execute(sql`SELECT outcome,sim_job_id FROM progressive_cfd_attempts WHERE token=${retry.token}::uuid`))
+      .toEqual([{ outcome: "running", sim_job_id: next.composed.jobId }]);
     expect(next.composed.request.continue_from).toBeUndefined();
     expect(next.composed.request.solver?.force_transient).toBe(false);
     expect(next.composed.request.execution_id).toBe(next.composed.jobId);
     expect((await source.mutable())[0].unit).toMatchObject({ attempts: attempts + 1,
       active_seconds: immutable[0].active_seconds, active_budget_seconds: immutable[0].active_budget_seconds });
+    const composedState = await ransRetryOwnershipState(db, source);
     await expect(applyRetry()).rejects.toBeInstanceOf(AmbiguousRansRetryRefused);
+    expect(await ransRetryOwnershipState(db, source)).toEqual(composedState);
     expect(await settleProgressiveCfdExecution(db, source.fixture.composed.jobId)).toMatchObject({ complete: 0 });
     const fit = (await source.fixture.acquire())!, request = buildProgressiveFitRequest(fit);
     expect(request.observations.find(row => row.attempt_id === source.id)).toMatchObject({ eligible: false,
@@ -20982,6 +21170,7 @@ describe("exact ambiguous RANS maintenance", () => {
       .flatMap(curve => curve.explanation.contributors ?? []).some(row => row.attemptId === source.id)).toBe(false);
     const [retained] = await source.immutable();
     expect({ ...retained, attempts: immutable[0].attempts }).toEqual(immutable[0]);
+    await expectIndependentRansRetryEvidence(source, next, retry);
   }, 120_000);
 
   it("withdraws ambiguous RANS force generations with stale-pair authority only for unchanged exact lineage and atomic projection CAS", async () => {
@@ -21140,13 +21329,16 @@ describe("exact ambiguous RANS maintenance", () => {
     }
   }, 120_000);
 
-  it.each([1, 2] as const)("admits exactly one reviewed withdrawn RANS retry through the normal claim with %s historical attempts", async attempts => {
+  it.each([1, 2] as const)("withdraws ambiguous RANS force generations and admits exactly one reviewed withdrawn RANS retry through the normal claim with %s historical attempts", async attempts => {
+    const foreign = await withdrawnRetrySource();
     const source = await withdrawnRetrySource(attempts);
     const { retrySelection: selection, lease } = source;
     const before = await source.immutable(), beforeMutable = await source.mutable();
     const siblings = () => db.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
       WHERE work_id=${lease.workId}::uuid AND id<>${lease.id}::uuid ORDER BY id`);
     const siblingBefore = await siblings();
+    const ownership = await ransRetryOwnershipState(db, source);
+    await expectUnreviewedRansCompletionRefused(source);
     const preview = await retryWithdrawnAmbiguousRans(db, selection);
     expect(preview.applied).toBe(false);
     expect(preview.manifest.plan).toEqual([expect.objectContaining({ unitId: lease.id, attemptToken: lease.token,
@@ -21165,6 +21357,8 @@ describe("exact ambiguous RANS maintenance", () => {
       work: { state: "pending", completed_at: null } });
     expect(await apply()).toMatchObject({ applied: true, unchanged: true });
     expect(await source.mutable()).toEqual(admitted);
+    expect((await ransRetryOwnershipState(db, source)).cell).toEqual(ownership.cell);
+    await expectReviewedRansRetryOwnershipGuards(source, foreign);
     expect(await siblings()).toEqual(siblingBefore);
     const retry = (await claimProgressiveCfdUnit(db, { owner: "normal-withdrawn-rans-retry", leaseSeconds: 120,
       localTimeStepVersion: 1, preferredWorkId: lease.workId }))!;
@@ -21175,12 +21369,19 @@ describe("exact ambiguous RANS maintenance", () => {
     const next = await cfdEvidenceFixture(undefined, 3, [], [0, 2], false,
       { campaignId: lease.campaignId, leases: [retry] }, {}, 1);
     expect(next.composed.jobId).not.toBe(source.fixture.composed.jobId);
+    expect(next.composed.request.continue_from).toBeUndefined();
+    expect(next.composed.request.solver?.force_transient).toBe(false);
+    expect(next.composed.request.execution_id).toBe(next.composed.jobId);
+    expect(await db.execute(sql`SELECT id,sim_job_id,status FROM results WHERE id=${source.resultId}::uuid`))
+      .toEqual([{ id: source.resultId, sim_job_id: next.composed.jobId, status: "queued" }]);
     expect(await db.execute(sql`SELECT outcome,sim_job_id FROM progressive_cfd_attempts WHERE token=${retry.token}::uuid`))
       .toEqual([{ outcome: "running", sim_job_id: next.composed.jobId }]);
     expect((await source.mutable())[0].unit).toMatchObject({ attempts: attempts + 1,
       active_seconds: attempts === 1 ? 60 : 180, active_budget_seconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds });
+    const composedState = await ransRetryOwnershipState(db, source);
     await expect(apply()).rejects.toBeInstanceOf(AmbiguousRansRetryRefused);
     await expect(retryWithdrawnAmbiguousRans(db, selection)).rejects.toBeInstanceOf(AmbiguousRansRetryRefused);
+    expect(await ransRetryOwnershipState(db, source)).toEqual(composedState);
     expect(await settleProgressiveCfdExecution(db, source.fixture.composed.jobId)).toMatchObject({ complete: 0 });
     expect(await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${source.resultId}::uuid`))
       .toEqual([{ current_result_attempt_id: null }]);
@@ -21195,6 +21396,7 @@ describe("exact ambiguous RANS maintenance", () => {
       .flatMap(curve => curve.explanation.contributors ?? []).some(row => row.attemptId === source.id)).toBe(false);
     const [retained] = await source.immutable();
     expect({ ...retained, attempts: before[0].attempts }).toEqual(before[0]);
+    await expectIndependentRansRetryEvidence(source, next, retry);
   }, 120_000);
 
   it("refuses stale or edited retry reviews and corrected-engine attestations without changing any history", async () => {

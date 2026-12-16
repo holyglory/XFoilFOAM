@@ -1622,12 +1622,13 @@ describe("revision polar cache transaction boundary", () => {
         currentCanonicalSelectionId: null,
         updatedAt: expect.any(Date),
       });
-      expect(
-        await tx
-          .select()
-          .from(resultAttempts)
-          .where(eq(resultAttempts.id, attempt.id)),
-      ).toEqual([attempt]);
+      const retainedAttempts = await tx
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, attempt.id));
+      expect(retainedAttempts).toEqual([attempt]);
+      // The point-story DTO omits cm; verify it on the stored raw evidence.
+      expect(retainedAttempts[0]?.cm).toBe(-0.03);
       expect(
         await tx
           .select()
@@ -1677,7 +1678,6 @@ describe("revision polar cache transaction boundary", () => {
       expect(story.attempts.find((row) => row.id === attempt.id)).toMatchObject({
         cl: attempt.cl,
         cd: attempt.cd,
-        cm: attempt.cm,
         classification: { state: "rejected" },
       });
       await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
