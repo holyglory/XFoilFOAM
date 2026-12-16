@@ -16,6 +16,7 @@ import type {
   EngineMaintenanceDiskResponse,
   EngineMaintenanceJobsResponse,
   EngineQueueState,
+  EngineCoveredStripJobResponse,
   EngineStripJobRequest,
   EngineStripJobResponse,
   FieldExtentsRequest,
@@ -51,6 +52,7 @@ export const MESH_RECOVERY_CAPABILITY_MISMATCH_CODE =
 export const URANS_RECOVERY_CAPABILITY_MISMATCH_CODE =
   "urans_recovery_version_mismatch";
 export const ENGINE_IDENTITY_MISMATCH_CODE = "engine_identity_mismatch";
+export const COVERED_STRIP_UNSUPPORTED_CODE = "covered_strip_unsupported";
 
 export class EngineError extends Error {
   constructor(
@@ -626,11 +628,42 @@ export class EngineClient {
     request: EngineStripJobRequest = {},
     opts?: EngineCallOptions,
   ): Promise<EngineStripJobResponse> {
-    return this.json<EngineStripJobResponse>(
-      `/jobs/${encodeURIComponent(jobId)}/strip`,
-      opts?.timeoutMs ?? ENGINE_SUBMIT_TIMEOUT_MS,
-      { method: "POST", body: JSON.stringify(request) },
-    );
+    // Keep existing callers safe too. Never downgrade to the legacy URL: an
+    // installed older engine can answer it without proving every target file.
+    return this.stripCoveredJob(jobId, request, opts);
+  }
+
+  async stripCoveredJob(
+    jobId: string,
+    request: EngineStripJobRequest = {},
+    opts?: EngineCallOptions,
+  ): Promise<EngineCoveredStripJobResponse> {
+    try {
+      const receipt = await this.json<EngineCoveredStripJobResponse>(
+        `/jobs/${encodeURIComponent(jobId)}/strip-covered-v1`,
+        opts?.timeoutMs ?? ENGINE_SUBMIT_TIMEOUT_MS,
+        { method: "POST", body: JSON.stringify(request) },
+      );
+      if (receipt?.covered_strip_version !== 1)
+        throw new EngineError(
+          "Engine does not support covered-only strip version 1",
+          undefined,
+          COVERED_STRIP_UNSUPPORTED_CODE,
+        );
+      return receipt;
+    } catch (error) {
+      if (
+        error instanceof EngineError &&
+        (error.code === COVERED_STRIP_UNSUPPORTED_CODE ||
+          [404, 405, 501].includes(error.status ?? 0))
+      )
+        throw new EngineError(
+          "Engine does not support covered-only strip version 1",
+          error.status,
+          COVERED_STRIP_UNSUPPORTED_CODE,
+        );
+      throw error;
+    }
   }
 
   deleteJob(

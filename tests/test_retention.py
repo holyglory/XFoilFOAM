@@ -58,6 +58,17 @@ def _write_gzip_evidence_archive(
     return path
 
 
+def _retention_snapshot(root: Path) -> dict:
+    return {
+        path.relative_to(root).as_posix(): (
+            ("link", os.readlink(path)) if path.is_symlink()
+            else ("directory", None) if path.is_dir()
+            else ("file", path.read_bytes())
+        )
+        for path in root.rglob("*") if path.name != ".execute.lock"
+    }
+
+
 def _make_realistic_job(job_root: Path, *, unknown: bool = False) -> dict[str, Path]:
     job_root.mkdir(parents=True, exist_ok=True)
     job_id = job_root.name
@@ -72,12 +83,14 @@ def _make_realistic_job(job_root: Path, *, unknown: bool = False) -> dict[str, P
     _write(case / "0" / "U", b"U0")
     _write(case / "141" / "U", b"U141")
     _write(case / "3.5" / "p", b"p3.5")
-    _write(case / "constant" / "polyMesh" / "points", b"case-mesh")
+    (case / "constant").mkdir()
+    (case / "constant" / "polyMesh").symlink_to(
+        job_root / "meshes" / "c1" / "constant" / "polyMesh", target_is_directory=True
+    )
     _write(case / "system" / "controlDict", b"control")
     _write(case / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat", b"coeffs")
     _write(case / "VTK" / "case.vtu", b"case-vtk")
     _write(case / "dynamicCode" / "code.C", b"code")
-    _write(case / "processor0" / "141" / "U", b"decomposed")
     _write(case / "log.simpleFoam", b"log")
     # Production finalization snapshots this evidence into the canonical
     # engine archive under openfoam/mesh_evidence.  The live case copy is
@@ -100,8 +113,8 @@ def _make_realistic_job(job_root: Path, *, unknown: bool = False) -> dict[str, P
     rerender_vtk = _write(evidence / "VTK" / "window.vtu", b"vtk-window")
     rerender_series = _write(evidence / "VTK" / "window.series", b"series")
     archived_frame = _write(evidence / "frames" / "vorticity" / "f0000.png", b"\x89PNG archived-frame")
-    redundant_openfoam = _write(evidence / "openfoam" / "system" / "controlDict", b"redundant-control")
-    redundant_time = _write(evidence / "time_directories" / "141" / "U", b"redundant-time")
+    redundant_openfoam = _write(evidence / "openfoam" / "system" / "controlDict", b"control")
+    redundant_time = _write(evidence / "time_directories" / "141" / "U", b"U141")
     incomplete_quarantine_controls = [
         _write(evidence / name, f"retained-{name}".encode("utf-8"))
         for name in (
@@ -118,11 +131,26 @@ def _make_realistic_job(job_root: Path, *, unknown: bool = False) -> dict[str, P
         "openfoam/system/controlDict": redundant_openfoam.read_bytes(),
         "time_directories/141/U": redundant_time.read_bytes(),
     }
+    # A successful full strip needs exact custody of *all* removed science.
+    # Earlier times and MPI partitions omitted by normal finalization are
+    # tested separately as refusals, never declared disposable by this fixture.
+    for source, member in (
+        ("0/U", "time_directories/0/U"),
+        ("3.5/p", "time_directories/3.5/p"),
+        ("constant/polyMesh/points", "openfoam/constant/polyMesh/points"),
+        ("postProcessing/forceCoeffs1/0/coefficient.dat", "openfoam/postProcessing/forceCoeffs1/0/coefficient.dat"),
+        ("mesh-evidence/system/blockMeshDict", "openfoam/mesh_evidence/system/blockMeshDict"),
+        ("log.simpleFoam", "openfoam/logs/c1_u25/log.simpleFoam"),
+        ("VTK/case.vtu", "VTK/case.vtu"),
+    ):
+        archive_members[member] = (case / source).read_bytes()
     manifest = _write_json(
         evidence / "evidence_manifest.json",
         {
-            "windowStart": 1.0,
-            "windowEnd": 2.0,
+            "casePath": str(case),
+            "postPath": str(case),
+            "windowStart": 0.0,
+            "windowEnd": 141.0,
             "bundleExcludes": ["frames"],
             "files": [
                 {
@@ -235,15 +263,16 @@ def test_strip_preserves_material_failure_logs_without_an_archive(tmp_path, keep
         ordinary_logs.append(_write(directory / "log.rhoCentralFoam", b"ordinary solver output"))
         ordinary_logs.append(_write(directory / "log.material-domain-unrelated", b"unrelated log"))
     assert not list(job_root.rglob("evidence_manifest.json"))
-    report = strip_job_dir(job_root, keep_case_state=keep_case_state)
-    assert report.unknown_entries == []
+    if keep_case_state:
+        report = strip_job_dir(job_root, keep_case_state=True)
+        assert report.unknown_entries == []
+    # The old test allowed ordinary raw logs to disappear without custody.
+    # Full strip now also protects those logs, including early failed jobs
+    # which never reached archive finalization.
+    with pytest.raises(JobRetentionRefused, match="no exact authenticated archive coverage"):
+        strip_job_dir(job_root, keep_case_state=False)
     assert {path: path.read_bytes() for path in retained} == retained
-    assert all(path.exists() == keep_case_state for path in ordinary_logs)
-    final_report = strip_job_dir(job_root, keep_case_state=False)
-    assert final_report.unknown_entries == []
-    assert {path: path.read_bytes() for path in retained} == retained
-    assert not any(path.exists() for path in ordinary_logs)
-    assert strip_job_dir(job_root).no_op
+    assert all(path.is_file() for path in ordinary_logs)
 
 
 def test_material_log_preservation_does_not_classify_a_directory_as_a_diagnostic(tmp_path):
@@ -269,7 +298,7 @@ def test_strip_removes_bulk_and_keeps_consumed_files(tmp_path: Path):
     assert report.files_removed > 0
     assert report.kept_case_state is False
     assert not (job_root / "meshes").exists()
-    for rel in ("0", "141", "3.5", "constant", "system", "postProcessing", "VTK", "dynamicCode", "processor0"):
+    for rel in ("0", "141", "3.5", "constant", "system", "postProcessing", "VTK", "dynamicCode"):
         assert not (case / rel).exists()
     assert not (case / "log.simpleFoam").exists()
     # MUST-CATCH (2026-07-17 production canary): a full strip must not leave
@@ -484,11 +513,8 @@ def test_keep_case_state_preserves_continuation_and_packaged_evidence(tmp_path: 
     # store (jobs.py mesh_reuse_mode="symlink"); a dangling link makes the
     # saved case not restartable, so this mode MUST keep meshes/ alive.
     poly = case / "constant" / "polyMesh"
-    if poly.exists():
-        import shutil
-
-        shutil.rmtree(poly)
-    poly.symlink_to(job_root / "meshes" / "c1" / "constant" / "polyMesh")
+    assert poly.is_symlink()
+    _write(case / "processor0" / "141" / "U", b"decomposed")
 
     report = strip_job_dir(job_root, keep_case_state=True)
 
@@ -608,6 +634,7 @@ def test_truncated_production_style_gzip_preserves_all_live_and_raw_evidence(
     job_root = tmp_path / "7dcc-retention-regression"
     paths = _make_realistic_job(job_root)
     case = paths["case"]
+    _write(case / "processor0" / "141" / "U", b"decomposed")
     (case / "a0").rename(case / "a19")
     evidence = case / "a19" / "evidence"
     gzip_archive = evidence / "openfoam_evidence.tar.gz"
@@ -682,6 +709,123 @@ def test_every_evidence_directory_passes_before_full_strip_mutates_job(
     assert not (job_root / ".stripped.json").exists()
 
 
+@pytest.mark.parametrize("state", ["completed", "failed", "cancelled"])
+@pytest.mark.parametrize("relative", [
+    "cases/c1_u25/1e-2/U",
+    "cases/c1_u25/processor0/141/U",
+    "cases/c1_u25/processors4/141/U",
+    "cases/c1_u25/transient_a0/0.1/U",
+    "cases/c1_u25/transient_a0/transient_retry/0.2/p",
+    "cases/c1_u25/constant/transportProperties",
+    "cases/c1_u25/system/fvSchemes",
+    "cases/c1_u25/postProcessing/yPlus/0/yPlus.dat",
+    "cases/c1_u25/mesh-evidence/system/meshDict",
+    "cases/c1_u25/VTK/earlier.vtu",
+    "cases/c1_u25/log.pimpleFoam",
+    "meshes/unused/constant/polyMesh/points",
+])
+def test_full_strip_covers_every_scientific_deletion_target_before_any_removal(
+    tmp_path: Path, state: str, relative: str,
+) -> None:
+    root = tmp_path / "partial-job"
+    _make_realistic_job(root)
+    _write_json(root / "status.json", {"state": state, "completed_cases": 1})
+    _write_json(root / "result.json", {"state": state, "polars": []})
+    _write(root / relative, b"unpackaged scientific state")
+    # Even known disposable state must survive a refused whole-job preflight.
+    _write(root / "cases/c1_u25/transient_a0/march_budget.json", b"process arming")
+    before = _retention_snapshot(root)
+
+    with pytest.raises(JobRetentionRefused, match="no exact authenticated archive coverage"):
+        strip_job_dir(root)
+
+    assert _retention_snapshot(root) == before
+
+
+@pytest.mark.parametrize("relative", [
+    "cases/sibling/141/U",
+    "cases/c1_u25/transient_a1/141/U",
+    "cases/c1_u25/processor0/141/U",
+    "meshes/sibling/constant/polyMesh/points",
+])
+def test_equal_bytes_in_a_sibling_archive_do_not_prove_source_custody(tmp_path: Path, relative: str):
+    root = tmp_path / "sibling-scope"
+    paths = _make_realistic_job(root)
+    # Matching an archive checksum somewhere in the job is insufficient: the
+    # file must belong to the exact source identified by that manifest.
+    payload = (paths["case"] / "141/U").read_bytes() if relative.endswith("/U") else b"mesh-points"
+    _write(root / relative, payload)
+    before = _retention_snapshot(root)
+    with pytest.raises(JobRetentionRefused, match="no exact authenticated archive coverage"):
+        strip_job_dir(root)
+    assert _retention_snapshot(root) == before
+
+
+@pytest.mark.parametrize("fault", [
+    "missing-manifest", "missing-archive", "empty-bundle", "missing-source",
+    "wrong-case", "wrong-post", "excluded-fields", "changed-live-bytes", "linked-time",
+])
+def test_full_strip_refuses_missing_stale_or_ambiguous_coverage(tmp_path: Path, fault: str):
+    root = tmp_path / "damaged-proof"
+    paths = _make_realistic_job(root)
+    manifest = json.loads(paths["manifest"].read_bytes())
+    with tarfile.open(paths["bundle"], "r:gz") as archive:
+        members = {
+            member.name: archive.extractfile(member).read()
+            for member in archive if member.isfile() and member.name != "evidence_manifest.json"
+        }
+    if fault == "missing-manifest":
+        paths["manifest"].unlink()
+    elif fault == "missing-archive":
+        paths["bundle"].unlink()
+    elif fault == "changed-live-bytes":
+        # Same length, different bytes: a size-only proof would lose this state.
+        (paths["case"] / "141/U").write_bytes(b"V141")
+    elif fault == "linked-time":
+        saved = tmp_path / "saved-time"
+        (paths["case"] / "141").rename(saved)
+        (paths["case"] / "141").symlink_to(saved, target_is_directory=True)
+    else:
+        if fault == "empty-bundle":
+            manifest["files"] = []
+            members = {}
+        elif fault == "missing-source":
+            manifest.pop("casePath")
+        elif fault == "wrong-case":
+            manifest["casePath"] = str(root / "cases/sibling")
+            manifest["postPath"] = manifest["casePath"]
+        elif fault == "wrong-post":
+            manifest["postPath"] = str(paths["case"] / "transient_a0")
+        elif fault == "excluded-fields":
+            manifest["bundleExcludes"].append("time_directories")
+            members = {name: data for name, data in members.items() if not name.startswith("time_directories/")}
+        _write_json(paths["manifest"], manifest)
+        _write_gzip_evidence_archive(paths["bundle"], paths["manifest"], members)
+    before = _retention_snapshot(root)
+
+    with pytest.raises(JobRetentionRefused, match="full strip refused"):
+        strip_job_dir(root)
+
+    assert _retention_snapshot(root) == before
+    if fault == "linked-time":
+        assert (saved / "U").read_bytes() == b"U141"
+
+
+def test_full_strip_still_removes_only_disposable_process_state_without_an_archive(tmp_path):
+    root = tmp_path / "disposable"
+    _write_json(root / "status.json", {"state": "cancelled", "completed_cases": 0})
+    compiler = _write(root / "cases/case/dynamicCode/code.C", b"generated code")
+    budget = _write(root / "cases/case/transient/march_budget.json", b"mutable watchdog")
+    diagnostic = _write(root / "cases/case/material-domain-diagnostic.json", b"retained diagnostic")
+
+    report = strip_job_dir(root)
+
+    assert not compiler.exists() and not budget.exists()
+    assert diagnostic.read_bytes() == b"retained diagnostic"
+    assert report.unknown_entries == []
+    assert strip_job_dir(root).no_op
+
+
 def test_case_state_strip_does_not_require_complete_local_archive(
     tmp_path: Path,
 ) -> None:
@@ -695,6 +839,20 @@ def test_case_state_strip_does_not_require_complete_local_archive(
     assert (job_root / "meshes").is_dir()
     assert (paths["case"] / "141" / "U").is_file()
     assert paths["bundle"].is_file()
+
+
+def test_uncovered_full_upgrade_preserves_the_continuation_strip_and_all_remaining_state(tmp_path):
+    root = tmp_path / "continuation-upgrade"
+    paths = _make_realistic_job(root)
+    _write(paths["case"] / "processor0/141/U", b"unarchived restart")
+    strip_job_dir(root, keep_case_state=True)
+    before = _retention_snapshot(root)
+
+    with pytest.raises(JobRetentionRefused, match="processor0/141/U.*no exact authenticated archive coverage"):
+        strip_job_dir(root)
+
+    assert _retention_snapshot(root) == before
+    assert strip_job_dir(root, keep_case_state=True).no_op
 
 
 def test_strip_idempotency_uses_marker(tmp_path: Path):
@@ -870,7 +1028,9 @@ def test_full_strip_retains_immutable_markers_without_exact_archive_members(
 def test_windowless_evidence_keeps_only_the_latest_real_field_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    case = tmp_path / "case"
+    job_root = tmp_path / "cancelled-windowless"
+    _write_json(job_root / "status.json", {"state": "cancelled", "completed_cases": 1})
+    case = job_root / "cases" / "case"
     transient = case / "transient"
     _write(case / "system" / "controlDict", b"application simpleFoam;\n")
     _write(transient / "system" / "controlDict", b"application pimpleFoam;\n")
@@ -907,12 +1067,18 @@ def test_windowless_evidence_keeps_only_the_latest_real_field_time(
         "time_directories/0.3/U",
         "time_directories/0.3/p",
     ]
+    before = _retention_snapshot(job_root)
+    with pytest.raises(JobRetentionRefused, match="0.1/U.*no exact authenticated archive coverage"):
+        strip_job_dir(job_root)
+    assert _retention_snapshot(job_root) == before
 
 
 def test_exact_evidence_window_is_independent_of_media_rendering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    case = tmp_path / "case"
+    job_root = tmp_path / "selected-window"
+    _write_json(job_root / "status.json", {"state": "completed"})
+    case = job_root / "cases" / "case"
     transient = case / "transient"
     _write(case / "system" / "controlDict", b"application simpleFoam;\n")
     _write(transient / "system" / "controlDict", b"application pimpleFoam;\n")
@@ -962,6 +1128,10 @@ def test_exact_evidence_window_is_independent_of_media_rendering(
         for entry in manifest["files"]
         if entry["role"] == "time_directory"
     ) == ["time_directories/0.2/U", "time_directories/0.3/U"]
+    before = _retention_snapshot(job_root)
+    with pytest.raises(JobRetentionRefused, match="0.1/U.*no exact authenticated archive coverage"):
+        strip_job_dir(job_root)
+    assert _retention_snapshot(job_root) == before
 
 
 def test_running_guard_refuses_strip_and_delete(tmp_path: Path):
@@ -989,7 +1159,16 @@ def test_api_strip_preserves_served_media_and_reports_maintenance():
     client = TestClient(app)
     job_id = "retention-api-strip"
     job_root = _clean_store_job(job_id)
-    _make_realistic_job(job_root)
+    paths = _make_realistic_job(job_root)
+    uncovered = _write(paths["case"] / "transient_a13/0.1/U", b"partial cancelled attempt")
+    before = _retention_snapshot(job_root)
+    refused = client.post(f"/jobs/{job_id}/strip", json={"keep_case_state": False})
+    assert refused.status_code == 409
+    assert "no exact authenticated archive coverage" in refused.json()["detail"]
+    assert _retention_snapshot(job_root) == before
+    # Remove only this deliberately unarchived test input, then exercise the
+    # unchanged successful HTTP/media/maintenance journey below.
+    uncovered.unlink()
 
     response = client.post(f"/jobs/{job_id}/strip", json={"keep_case_state": False})
 

@@ -450,6 +450,11 @@ export interface EngineStripJobResponse {
   kept_case_state: boolean;
 }
 
+/** Versioned endpoint backed by exact per-file full-strip archive coverage. */
+export interface EngineCoveredStripJobResponse extends EngineStripJobResponse {
+  covered_strip_version: 1;
+}
+
 export interface EngineDeleteJobResponse {
   bytes_freed: number;
 }

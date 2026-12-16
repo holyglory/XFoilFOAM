@@ -48,6 +48,13 @@ Keep-set derivation:
   immutable record only after proving exact manifest and tar.zst membership;
   case-state-preserving strip retains all three.
 
+Full strip can also remove all job-root shared meshes and case/transient
+numeric times, processor partitions, constant/system dictionaries, function
+outputs, VTK and ordinary logs. Before its first deletion, every such file
+must have an exact source-bound member in a fully authenticated local archive.
+Uncovered earlier times, partitions and partial/cancelled attempts block the
+whole strip. Generated dynamicCode and mutable watchdog arming are disposable.
+
 Unknown entries are fail-safe: they are retained and reported instead of being
 deleted by a broad "everything not in the keep set" rule.
 """
@@ -66,13 +73,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import zstandard
 
 from .evidence_store import (
     MAX_EVIDENCE_MANIFEST_BYTES,
     EvidenceStoreError,
+    _manifest_bundle_excludes_payload,
+    _manifest_expected_files_payload,
     extract_verified_evidence_archive,
     read_remote_pointer,
 )
@@ -315,10 +324,14 @@ def _require_full_strip_archive_integrity(job_root: Path) -> None:
     against the bundled manifest.  A deliberately impossible include prefix
     materializes only ``evidence_manifest.json`` in a temporary directory; the
     remaining members are still read and authenticated without being written.
-    Any one valid local archive is sufficient, preserving mixed legacy/current
-    migration layouts while failing closed when every local copy is corrupt.
+    Any one valid local archive can authenticate a directory, but only its
+    bundled, source-bound members can protect deletion targets. Latest-field
+    and selected-window archives do not cover earlier times or processor
+    partitions. A remote pointer alone cannot supply fresh custody proof here.
     """
 
+    job_root = job_root.absolute()
+    protected: dict[Path, set[tuple[int, str]]] = {}
     for manifest_path in sorted(job_root.rglob("evidence_manifest.json")):
         evidence_dir = manifest_path.parent
         candidates = [
@@ -330,7 +343,7 @@ def _require_full_strip_archive_integrity(job_root: Path) -> None:
         if not candidates:
             continue
         try:
-            if manifest_path.is_symlink() or not manifest_path.is_file():
+            if manifest_path.resolve() != manifest_path or not manifest_path.is_file():
                 raise OSError("manifest is not a regular local file")
             if manifest_path.stat().st_size > MAX_EVIDENCE_MANIFEST_BYTES:
                 raise OSError(
@@ -338,7 +351,7 @@ def _require_full_strip_archive_integrity(job_root: Path) -> None:
                     f"{MAX_EVIDENCE_MANIFEST_BYTES}-byte size"
                 )
             manifest_bytes = manifest_path.read_bytes()
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             relative = _relative_retention_path(job_root, evidence_dir)
             raise JobRetentionRefused(
                 f"full strip refused for {relative}: cannot authenticate the "
@@ -374,6 +387,128 @@ def _require_full_strip_archive_integrity(job_root: Path) -> None:
                 f"streamed and authenticated every bundled manifest member"
                 + (f" ({detail})" if detail else "")
             )
+        try:
+            for path, identity in _full_strip_manifest_members(job_root, evidence_dir, manifest_bytes):
+                protected.setdefault(path.resolve(), set()).add(identity)
+        except (OSError, RuntimeError) as exc:
+            raise JobRetentionRefused(f"full strip refused: cannot resolve scientific custody: {exc}") from exc
+
+    # These are exactly the recursive deletion roots used by full strip, not
+    # just directories which happened to publish a manifest. Unknown entries,
+    # retained diagnostics and immutable transient markers keep their existing
+    # per-entry preservation rules. dynamicCode and march_budget.json are
+    # generated compilation/process state, not scientific custody.
+    def require_covered(path: Path) -> None:
+        relative = _relative_retention_path(job_root, path)
+        if path.is_symlink():
+            if not (
+                path.name == "polyMesh"
+                and path.parent.name == "constant"
+                and path.resolve().is_relative_to(job_root / "meshes")
+                and path.is_dir()
+            ):
+                raise JobRetentionRefused(f"full strip refused for {relative}: ambiguous linked state")
+        if path.is_dir():
+            for child in sorted(path.iterdir()):
+                require_covered(child)
+        elif not path.is_file() or _file_size_sha256(path) not in protected.get(path.resolve(), set()):
+            raise JobRetentionRefused(f"full strip refused for {relative}: no exact authenticated archive coverage")
+
+    def require_solver(directory: Path) -> None:
+        if directory.is_symlink():
+            raise JobRetentionRefused("full strip refused: ambiguous linked solver directory")
+        for child in sorted(directory.iterdir()):
+            if (
+                child.name in _CASE_KEEP_DIRS
+                or child.name in _ROOT_JSON_KEEP
+                or _is_case_diagnostic(child)
+            ):
+                continue
+            if _is_transient_solver_dir(child):
+                require_solver(child)
+            elif _is_case_solver_artifact(child) and child.name != "dynamicCode":
+                require_covered(child)
+
+    try:
+        meshes = job_root / "meshes"
+        if meshes.exists() or meshes.is_symlink():
+            require_covered(meshes)
+        cases = job_root / "cases"
+        if cases.is_symlink():
+            raise JobRetentionRefused("full strip refused: ambiguous linked cases directory")
+        if cases.is_dir():
+            for case in sorted(path for path in cases.iterdir() if path.is_dir()):
+                require_solver(case)
+    except JobRetentionRefused:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise JobRetentionRefused(f"full strip refused: cannot inventory scientific state: {exc}") from exc
+
+
+def _full_strip_manifest_members(
+    job_root: Path, evidence_dir: Path, raw: bytes,
+) -> Iterator[tuple[Path, tuple[int, str]]]:
+    """Map only native, authenticated archive members to their exact live source.
+
+    A copied/moved job may retain the original absolute /jobs/<id> prefix.
+    Other ownership mismatches, missing source metadata and processor state
+    have no unambiguous native mapping and therefore confer no deletion proof.
+    """
+    parts = evidence_dir.relative_to(job_root).parts
+    if not (
+        len(parts) in {3, 4}
+        and parts[0] == "cases"
+        and parts[-1] == "evidence"
+        and (len(parts) == 3 or re.fullmatch(r"a[0-9]+", parts[2]))
+    ):
+        return
+    case = job_root / "cases" / parts[1]
+    manifest = json.loads(raw)
+    case_value, post_value = manifest.get("casePath"), manifest.get("postPath")
+    if not isinstance(case_value, str) or not isinstance(post_value, str):
+        return
+    recorded_case, recorded_post = Path(case_value), Path(post_value)
+    if (
+        ".." in recorded_case.parts
+        or ".." in recorded_post.parts
+        or not recorded_case.is_absolute()
+        or not recorded_post.is_absolute()
+        or (
+            recorded_case != case
+            and recorded_case.parts[-4:] != ("jobs", job_root.name, "cases", case.name)
+        )
+    ):
+        return
+    try:
+        post_relative = recorded_post.relative_to(recorded_case)
+    except ValueError:
+        return
+    if any(not name.startswith("transient") for name in post_relative.parts):
+        return
+    post = case / post_relative
+    excluded = _manifest_bundle_excludes_payload(raw)
+    for member, identity in _manifest_expected_files_payload(raw).items():
+        entry = Path(member)
+        if not entry.parts:
+            raise JobRetentionRefused("full strip refused: ambiguous archive member")
+        if entry.parts[0] in excluded:
+            continue
+        if entry.parts[:2] in {("openfoam", "system"), ("openfoam", "constant")}:
+            yield case / Path(*entry.parts[1:]), identity
+        elif entry.parts[:2] == ("openfoam", "mesh_evidence"):
+            yield case / "mesh-evidence" / Path(*entry.parts[2:]), identity
+        elif post != case and entry.parts[:2] == ("openfoam", "transient"):
+            yield post / Path(*entry.parts[2:]), identity
+        elif entry.parts[:2] == ("openfoam", "logs") and len(entry.parts) == 4:
+            for directory in {case, post}:
+                if entry.parts[2] == directory.name:
+                    yield directory / entry.name, identity
+        elif entry.parts[:2] == ("openfoam", "postProcessing"):
+            yield post / Path(*entry.parts[1:]), identity
+        elif entry.parts[0] == "time_directories":
+            yield post / Path(*entry.parts[1:]), identity
+        elif entry.parts[0] == "VTK":
+            yield post / entry, identity
 
 
 def _relative_retention_path(job_root: Path, path: Path) -> str:

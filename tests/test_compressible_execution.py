@@ -1051,11 +1051,43 @@ def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
         assert not retained.parent.exists()
         payload = case_dir / "evidence/openfoam" / steady_retry.STEADY_RETRY_EVIDENCE_DIR / retained.name / "failed-pass.archive.tar.zst"
         assert hashlib.sha256(payload.read_bytes()).hexdigest() == custody["files"]["engine_evidence.tar.zst"]["sha256"]
-    # Run the existing full-strip path against this small isolated fixture;
-    # exclude only the deliberately incomplete prior-angle history fixture.
-    from airfoilfoam.retention import strip_job_dir
+    # A complete finalized bundle is not full custody of every live file.
+    # Copying the case preserves its original manifest ownership and external
+    # mesh link; windowless finalization also leaves the initial fields loose.
+    # Full strip must refuse before deleting any original or copied bytes.
+    from airfoilfoam.retention import JobRetentionRefused, strip_job_dir
     job = tmp_path / "retention-fixture"
-    shutil.copytree(case_dir, job / "cases/case", symlinks=True,
+    copied_case = job / "cases/case"
+    shutil.copytree(case_dir, copied_case, symlinks=True,
                     ignore=lambda parent, _names: ["a9"] if Path(parent) == case_dir else [])
-    report = strip_job_dir(job)
-    assert not report.unknown_entries
+    copied_manifest = (copied_case / "evidence/evidence_manifest.json").read_bytes()
+    copied_archive = copied_case / "evidence/engine_evidence.tar.zst"
+    verify_local_archive_manifest_members(copied_archive, expected_manifest=copied_manifest, level=1)
+    copied_metadata = json.loads(copied_manifest)
+    assert copied_metadata["casePath"] == str(case_dir)
+    assert not case_dir.is_relative_to(job)
+    assert (copied_case / "constant/polyMesh").is_symlink()
+    assert (copied_case / "constant/polyMesh").resolve() == mesh_dir
+    assert not mesh_dir.is_relative_to(job)
+    assert (copied_case / "0/U").is_file()
+    assert not any(item["path"].startswith("time_directories/0/") for item in copied_metadata["files"])
+
+    def retention_snapshot():
+        # Include the source case, shared mesh, restored evidence and copied
+        # job. Record link objects without following them outside this tree.
+        return {
+            path.relative_to(tmp_path).as_posix(): (
+                ("link", os.readlink(path)) if path.is_symlink()
+                else ("directory", None) if path.is_dir()
+                else ("file", path.read_bytes())
+            )
+            for path in tmp_path.rglob("*")
+        }
+
+    # The retention lock is operational state, created even for a refusal.
+    (job / ".execute.lock").touch()
+    before = retention_snapshot()
+    with pytest.raises(JobRetentionRefused, match="no exact authenticated archive coverage"):
+        strip_job_dir(job)
+    assert retention_snapshot() == before
+    assert not (job / ".stripped.json").exists()

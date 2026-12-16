@@ -1024,3 +1024,142 @@ def test_file_traversal_blocked(client, fake_run_case, naca0012_selig_text):
     job_id = client.post("/polars", json=request).json()["job_id"]
     r = client.get(f"/jobs/{job_id}/files/../../../etc/passwd")
     assert r.status_code in (400, 404)
+
+
+@pytest.fixture
+def covered_strip_job(tmp_path, monkeypatch):
+    """An exact remote-sweep job with a real, fully authenticated local tar."""
+    import hashlib
+    import io
+    import tarfile
+
+    from airfoilfoam.api import main as api_main
+    from airfoilfoam.config import get_settings
+
+    settings = get_settings().model_copy(update={"data_dir": tmp_path})
+    monkeypatch.setattr(api_main, "get_settings", lambda: settings)
+    job_id = "covered-strip-remote-sweep"
+    root = settings.job_dir(job_id)
+    case = root / "cases/c1_u25"
+
+    def write(path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    write(root / "request.json", json.dumps({"execution_id": job_id}).encode())
+    write(root / "status.json", json.dumps({"job_id": job_id, "state": "completed"}).encode())
+    write(root / "result.json", json.dumps({"job_id": job_id, "state": "completed", "polars": []}).encode())
+    write(root / "meshes/c1/constant/polyMesh/points", b"exact shared mesh")
+    (case / "constant").mkdir(parents=True)
+    (case / "constant/polyMesh").symlink_to(root / "meshes/c1/constant/polyMesh", target_is_directory=True)
+    members = {}
+    for relative, member, payload in (
+        ("0/U", "time_directories/0/U", b"initial field"),
+        ("141/U", "time_directories/141/U", b"latest field"),
+        ("system/controlDict", "openfoam/system/controlDict", b"solver dictionary"),
+    ):
+        write(case / relative, payload)
+        members[member] = payload
+    members["openfoam/constant/polyMesh/points"] = (case / "constant/polyMesh/points").read_bytes()
+    media = write(case / "a0/images/velocity_magnitude.png", b"\x89PNG\r\n\x1a\nfixture-media")
+    evidence = case / "a0/evidence"
+    manifest = json.dumps({
+        "casePath": str(case), "postPath": str(case),
+        "files": [
+            {"path": name, "byteSize": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+            for name, payload in members.items()
+        ],
+    }).encode()
+    write(evidence / "evidence_manifest.json", manifest)
+    archive_path = evidence / "openfoam_evidence.tar.gz"
+    with tarfile.open(archive_path, "w:gz", format=tarfile.PAX_FORMAT) as archive:
+        for name, payload in {"evidence_manifest.json": manifest, **members}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+
+    def snapshot():
+        return {
+            path.relative_to(root).as_posix(): (
+                ("link", str(path.readlink())) if path.is_symlink()
+                else ("directory", None) if path.is_dir()
+                else ("file", path.read_bytes())
+            )
+            for path in root.rglob("*") if path.name != ".execute.lock"
+        }
+
+    yield TestClient(api_main.create_app()), job_id, root, case, media, snapshot
+
+
+@pytest.mark.parametrize("route", ["strip", "strip-covered-v1"])
+@pytest.mark.parametrize("uncovered_path", ["7/U", "processor0/141/U", "transient_a13/0.1/U"])
+def test_covered_strip_api_refuses_before_mutation_then_retries_same_job(covered_strip_job, route, uncovered_path):
+    api, job_id, root, case, media, snapshot = covered_strip_job
+    uncovered = case / uncovered_path
+    uncovered.parent.mkdir(parents=True)
+    uncovered.write_bytes(b"unarchived earlier, partitioned or partial solver state")
+    before = snapshot()
+    refused = api.post(f"/jobs/{job_id}/{route}", json={"keep_case_state": False})
+    assert refused.status_code == 409
+    assert "no exact authenticated archive coverage" in refused.json()["detail"]
+    assert snapshot() == before
+    assert not (root / ".stripped.json").exists()
+
+    # Remove only the deliberately uncovered test input. The original archive,
+    # terminal result and media stay in place throughout the same retry journey.
+    uncovered.unlink()
+    response = api.post(f"/jobs/{job_id}/{route}", json={"keep_case_state": False})
+    assert response.status_code == 200
+    assert response.json()["covered_strip_version"] == 1
+    assert response.json()["job_id"] == job_id
+    assert response.json()["kept_case_state"] is False
+    assert response.json()["bytes_freed"] > 0
+    assert response.json()["unknown_entries"] == []
+    assert not (root / "meshes").exists()
+    assert not (case / "0").exists() and not (case / "141").exists()
+    assert (root / "result.json").read_bytes() == before["result.json"][1]
+    stored_media = api.get(f"/jobs/{job_id}/files/{media.relative_to(root).as_posix()}")
+    assert stored_media.status_code == 200 and stored_media.content == media.read_bytes()
+    repeated = api.post(f"/jobs/{job_id}/{route}", json={"keep_case_state": False})
+    assert repeated.status_code == 200
+    assert repeated.json()["no_op"] is True
+    assert repeated.json()["covered_strip_version"] == 1
+    assert repeated.json()["bytes_freed"] == 0
+
+
+@pytest.mark.parametrize("route", ["strip", "strip-covered-v1"])
+@pytest.mark.parametrize("running_source", ["status.json", "result.json"])
+def test_covered_strip_api_keeps_the_execution_lock_and_running_guard(covered_strip_job, route, running_source):
+    import fcntl
+
+    api, job_id, root, _case, _media, snapshot = covered_strip_job
+    before = snapshot()
+    with (root / ".execute.lock").open("a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        response = api.post(f"/jobs/{job_id}/{route}", json={})
+        assert response.status_code == 409
+        assert ".execute.lock is held" in response.json()["detail"]
+        assert snapshot() == before
+
+    (root / running_source).write_text(json.dumps({"job_id": job_id, "state": "running"}))
+    before = snapshot()
+    response = api.post(f"/jobs/{job_id}/{route}", json={})
+    assert response.status_code == 409
+    assert f"{running_source} state is running" in response.json()["detail"]
+    assert snapshot() == before
+    assert api.post(f"/jobs/missing-covered-strip/{route}", json={}).status_code == 404
+
+
+@pytest.mark.parametrize("route", ["strip", "strip-covered-v1"])
+def test_covered_strip_api_preserves_case_state_without_requiring_full_coverage(covered_strip_job, route):
+    api, job_id, root, case, _media, _snapshot = covered_strip_job
+    uncovered = case / "7/U"
+    uncovered.parent.mkdir()
+    uncovered.write_bytes(b"unarchived continuation state")
+    response = api.post(f"/jobs/{job_id}/{route}", json={"keep_case_state": True})
+    assert response.status_code == 200
+    assert response.json()["covered_strip_version"] == 1
+    assert response.json()["kept_case_state"] is True
+    assert uncovered.read_bytes() == b"unarchived continuation state"
+    assert (root / "meshes/c1/constant/polyMesh/points").read_bytes() == b"exact shared mesh"
