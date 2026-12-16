@@ -17,6 +17,7 @@ import {
 } from "@aerodb/db";
 import { OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
 import { storeProgressiveRemoteReport } from "@aerodb/db/progressive-remote-reports";
+import type { ProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { createMinimalSolverFixture } from "../../../packages/db/test/solver-fixture";
 import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -1845,7 +1846,7 @@ async function verifyLongDiagnosticRepeatChain(
   const lastSequence = shape.first + shape.gap;
   const occurrences = new Set([...originals, shape.delivery, lastSequence,
     ...(shape.first === 8 ? [9, 10, 13, 16, 18] : [8, 10, 12, 15, 16])]);
-  const reports = [];
+  const reports: ReturnType<typeof validateProgressiveRemoteReport>[] = [];
   for (let sequence = 1; sequence <= lastSequence; sequence++) {
     const final = sequence === lastSequence;
     const count = originals.filter(first => first <= sequence).length;
@@ -1869,13 +1870,13 @@ async function verifyLongDiagnosticRepeatChain(
       await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
         VALUES(${executionId}::uuid,${sequence},${attemptIds[source.point.aoa_deg]}::uuid,${source.contentSignature})`);
   }
-  const receipts = [];
+  const receipts: ProgressiveRemoteDiagnosticReceipt[] = [];
   for (const [index, original] of originals.entries()) {
     const first = reports[original - 1]!;
     const source = progressiveReportedPointSources(first.report.result!).find(source => source.point.aoa_deg === index)!;
     const receipt = { kind: "retained-progressive-diagnostic", version: 2, failureKind: "infrastructure",
       executionId, sequence: original, pointContentSignature: source.contentSignature,
-      reportContentSignature: first.contentSignature, receivedAt: "2026-11-10T10:01:00Z" };
+      reportContentSignature: first.contentSignature, receivedAt: "2026-11-10T10:01:00Z" } satisfies ProgressiveRemoteDiagnosticReceipt;
     receipts.push(receipt);
     const payload = progressiveRemotePointProjection({ ...source, envelope, report: first.report }).evidencePayload;
     await db.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(payload)}::jsonb WHERE id=${attemptIds[index]}::uuid`);
@@ -1960,7 +1961,9 @@ async function verifyLongDiagnosticRepeatChain(
       const statement = dialect.sqlToQuery(query);
       if (statement.sql.includes(" AS original")) {
         proofReads++;
-        sequences.add(statement.params.find(value => typeof value === "number") as number);
+        const sequence = statement.params.find(value => typeof value === "number");
+        if (typeof sequence !== "number") throw new Error("Diagnostic report query must identify its sequence");
+        sequences.add(sequence);
       }
       return target.execute(query);
     };
@@ -1974,7 +1977,10 @@ async function verifyLongDiagnosticRepeatChain(
   expect(proofReads).toBe(sequences.size);
   expect(proofReads).toBeLessThanOrEqual(64);
   for (const pin of proved.pins) {
-    const original = (pin.receipt as { sequence: number }).sequence;
+    const receipt = receipts.find(receipt => receipt.pointContentSignature === pin.point);
+    if (!receipt) throw new Error("Diagnostic proof must match an expected receipt");
+    expect(pin.receipt).toEqual(receipt);
+    const original = receipt.sequence;
     expect(pin.reports.map(report => report.sequence)).toEqual(Array.from({ length: lastSequence - original + 1 }, (_, index) => original + index));
   }
   expect(await run(db, true)).toMatchObject({ outcome: "eligible", reports: lastSequence, diagnosticReceipts: points.length,

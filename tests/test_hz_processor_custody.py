@@ -248,36 +248,43 @@ def test_every_provenance_pin_is_independent_of_staging(pilot, field):
     _originals_unchanged(pilot)
 
 
-@pytest.mark.parametrize("fault", ["duplicate", "extra", "noncanonical", "no-newline", "bom", "utf16", "nan", "scope-size", "schema-bool", "rank-bool", "tar-bool"])
-def test_scope_is_bounded_canonical_and_strict_before_any_cloud_copy(pilot, fault):
-    raw = pilot.scope_raw
+@pytest.mark.parametrize("fault", ["duplicate", "extra", "noncanonical", "no-newline", "bom", "utf16", "nan", "scope-size",
+                                  "schema-bool", "schema-float", "rank-bool", "rank-float", "tar-bool", "tar-float"])
+def test_scope_is_bounded_canonical_and_strict_before_any_cloud_copy(pilot, monkeypatch, fault):
+    raw = None
     scope = deepcopy(pilot.scope)
     if fault == "duplicate":
-        raw = raw.replace(b'"schemaVersion":1', b'"schemaVersion":1,"schemaVersion":1')
+        raw = pilot.scope_raw.replace(b'"schemaVersion":1', b'"schemaVersion":1,"schemaVersion":1')
     elif fault == "extra":
         scope["extra"] = "forbidden"
     elif fault == "noncanonical":
         raw = json.dumps(scope, indent=2).encode() + b"\n"
     elif fault == "no-newline":
-        raw = raw.rstrip(b"\n")
+        raw = pilot.scope_raw.rstrip(b"\n")
     elif fault == "bom":
-        raw = b"\xef\xbb\xbf" + raw
+        raw = b"\xef\xbb\xbf" + pilot.scope_raw
     elif fault == "utf16":
-        raw = raw.decode().encode("utf-16")
+        raw = pilot.scope_raw.decode().encode("utf-16")
     elif fault == "nan":
-        raw = raw.replace(b'"rankCount":2', b'"rankCount":NaN')
+        raw = pilot.scope_raw.replace(b'"rankCount":2', b'"rankCount":NaN')
     elif fault == "scope-size":
         raw = b" " * (pilot.hub.MAX_SCOPE_BYTES + 1)
-    elif fault == "schema-bool":
-        scope["schemaVersion"] = True
-    elif fault == "rank-bool":
-        scope["rankCount"] = True
+    elif fault in {"schema-bool", "schema-float"}:
+        scope["schemaVersion"] = True if fault == "schema-bool" else 1.0
+    elif fault in {"rank-bool", "rank-float"}:
+        scope["rankCount"] = True if fault == "rank-bool" else float(scope["rankCount"])
     else:
-        scope["archive"]["tarByteSize"] = True
-    if scope != pilot.scope:
-        raw = pilot.hub._json_bytes(scope)
+        scope["archive"]["tarByteSize"] = True if fault == "tar-bool" else float(scope["archive"]["tarByteSize"])
+    # Let _pin_scope serialize every object mutation: Python equality treats
+    # True and 1, and integral floats and integers, as the same value.
     _pin_scope(pilot, scope, raw)
-    with pytest.raises(ValueError):
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid scope must fail before archive IO or storage initialization")
+
+    monkeypatch.setattr(pilot.hub, "_file_digests", forbidden)
+    monkeypatch.setattr(pilot.hub, "_configured_store", forbidden)
+    with pytest.raises(pilot.hub.CustodyRefused):
         _backup(pilot)
     assert not pilot.client.objects and not list((pilot.root / "proofs").iterdir())
     _originals_unchanged(pilot)
