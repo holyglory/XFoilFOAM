@@ -1,17 +1,20 @@
 import { noSheddingCertificate } from "./no-shedding-fixture";
-// Fidelity-ladder classifier gates (POLAR_CLASSIFIER_VERSION fidelity-ladder-v7):
+// Fidelity-ladder classifier gates (POLAR_CLASSIFIER_VERSION fidelity-ladder-v9):
 //   1. FIDELITY-AWARE frame-track period bar — urans_precalc accepts at >= 3
 //      retained periods, urans_full / legacy keeps the strict >= 5 bar.
 //   2. Oscillating-steady acceptance — a STEADY row with converged=false but
 //      steady_history.mean_stable === true is valid RANS evidence (the
 //      not-converged / solver-stalled verdicts are waived for exactly that
 //      shape, fail-closed on anything else).
+//   3. Source-geometry compatibility — incompatible evidence stays in history
+//      but cannot enter accepted polar curves, even with enough URANS periods.
 // MUST-CATCH rows are built with the sweeper's exact ingest semantics
 // (stalled = unsteady || converged === false) — the shape real rows have.
 
 import { describe, expect, it } from "vitest";
 
 import {
+  buildPolarFit,
   classifyPolarEvidence,
   FRAME_TRACK_MIN_PERIODS,
   FRAME_TRACK_MIN_PERIODS_FULL,
@@ -80,9 +83,9 @@ const oscillatingSteadyRow: PolarEvidencePoint = {
   steadyHistory,
 };
 
-describe("fidelity-aware frame-track period bar (v6)", () => {
+describe("fidelity-aware frame-track period bar and source geometry", () => {
   it("pins the version stamp and the per-tier bars", () => {
-    expect(POLAR_CLASSIFIER_VERSION).toBe("fidelity-ladder-v8");
+    expect(POLAR_CLASSIFIER_VERSION).toBe("fidelity-ladder-v9");
     expect(FRAME_TRACK_MIN_PERIODS_PRECALC).toBe(3);
     expect(FRAME_TRACK_MIN_PERIODS_FULL).toBe(5);
     expect(FRAME_TRACK_MIN_PERIODS).toBe(FRAME_TRACK_MIN_PERIODS_FULL);
@@ -94,13 +97,31 @@ describe("fidelity-aware frame-track period bar (v6)", () => {
     expect(frameTrackMinPeriodsFor("PRECALC")).toBe(5); // unknown → strict
   });
 
-  it("MUST-CATCH: a precalc row with 3 retained periods ACCEPTS; the same track at full/legacy fidelity REJECTS", () => {
+  it("MUST-CATCH: a precalc row with 3 retained periods accepts unless source geometry is incompatible; full/legacy fidelity still rejects", () => {
     const threePeriods = { ...contractFrameTrack, periods_retained: 3 };
-    const precalc = classifyPolarEvidence([
-      { ...uransRow, fidelity: "urans_precalc", frameTrack: threePeriods },
+    const precalcRow: PolarEvidencePoint = {
+      ...uransRow, fidelity: "urans_precalc", frameTrack: threePeriods,
+    };
+    for (const sourceGeometryCompatible of [undefined, true] as const) {
+      const precalc = classifyPolarEvidence([
+        { ...precalcRow, sourceGeometryCompatible },
+      ]);
+      expect(precalc.classifications[0].state).toBe("accepted");
+      expect(precalc.classifications[0].reasons).toEqual([]);
+    }
+
+    const incompatible = { ...precalcRow, sourceGeometryCompatible: false };
+    const rejected = classifyPolarEvidence([incompatible]);
+    expect(rejected.classifications[0].state).toBe("rejected");
+    expect(rejected.classifications[0].reasons).toEqual([
+      "unverified-source-geometry",
     ]);
-    expect(precalc.classifications[0].state).toBe("accepted");
-    expect(precalc.classifications[0].reasons).toEqual([]);
+    expect(rejected.classifications[0].evidence).toEqual(incompatible);
+    expect(buildPolarFit(rejected.classifications)).toMatchObject({
+      acceptedPointCount: 0,
+      points: [],
+      metrics: null,
+    });
 
     for (const fidelity of ["urans_full", null, undefined] as const) {
       const full = classifyPolarEvidence([

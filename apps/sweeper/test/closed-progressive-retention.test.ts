@@ -813,9 +813,10 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     await db.execute(sql`ALTER TABLE result_attempts ADD evidence_archive_id uuid,ADD evidence_storage_event_id uuid`);
     await db.execute(sql`ALTER TABLE progressive_worker_reports ADD sequence bigint,ADD content_signature text,ADD assignment_signature text`);
     await db.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD sequence bigint`);
-    for (const name of ["attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections"])
+    // The checkpoint-retention guard reads the receipt's full identity even
+    // when this isolated fixture has no CFD receipts.
+    for (const name of ["attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections", "progressive_cfd_evidence"])
       await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
-    await db.execute(sql`CREATE TEMP TABLE progressive_cfd_evidence(result_attempt_id uuid) ON COMMIT DROP`);
     // Use the real native decoders, including packed proofs. Only this test's
     // isolated tables stand in for storage; no shared fixture rows are changed.
     await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
