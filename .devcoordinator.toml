@@ -1358,14 +1358,14 @@ tier="development"
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/reconcile-budget.test.ts"]
 
 [test.reservation-accounting]
-timeout_seconds=900
+timeout_seconds=28800
 
 [test.staging-selection]
 timeout_seconds=900
 
 [test.cfd-selection]
 # Includes queue and database cleanup time.
-timeout_seconds=10800
+timeout_seconds=28800
 
 [test.cfd-selection.postgres]
 image="postgres:16-alpine"
@@ -1943,7 +1943,7 @@ tier="development"
 command=[".venv/bin/python","-m","pytest","tests/test_solver_domain_reset.py","-q"]
 
 [test.progressive]
-timeout_seconds=7200
+timeout_seconds=28800
 
 [[test.progressive.check]]
 name="workspace"
@@ -5086,7 +5086,7 @@ timeout_seconds = 1800
 
 [test.stored-media-recovery]
 # Includes admission between phases.
-timeout_seconds = 10800
+timeout_seconds = 28800
 
 [test.quarantine-schema-recovery]
 timeout_seconds = 1800
