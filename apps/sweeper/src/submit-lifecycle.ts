@@ -136,7 +136,12 @@ export async function solverQueuePressure(
   db: DB,
   opts: { jobIds?: string[] } = {},
 ): Promise<number> {
-  const filters = [solverCpuReservationSql(), solverLocalExecutionSql()];
+  const filters = [
+    opts.jobIds?.length
+      ? solverCpuReservationSql()
+      : sql`${simJobs.id} IN (${solverCpuReservedJobIdsSql()})`,
+    solverLocalExecutionSql(),
+  ];
   if (opts.jobIds?.length) filters.push(inArray(simJobs.id, opts.jobIds));
   const [row] = await db
     .select({

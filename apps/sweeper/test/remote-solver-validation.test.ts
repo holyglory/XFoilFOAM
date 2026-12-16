@@ -2022,6 +2022,82 @@ describe("remote solver submit lifecycle", () => {
 
   it("MUST-CATCH: reports fleet liveness while a promise renewal holds the scheduler tick", async () => {
     const promise = await seedMirroredPromise("held-lease-renewal", [900.451]);
+    const legacyOwner = await seedMirroredPromise("fleet-legacy-owner", [900.452]);
+    const foreignOwner = await seedMirroredPromise("fleet-foreign-owner", [900.453]);
+    const [settings] = await db
+      .select()
+      .from(syncApiSettings)
+      .where(eq(syncApiSettings.id, 1));
+    const foreignSolverId = randomUUID();
+    await db
+      .update(syncSweepPromises)
+      .set({ registeredSolverId: null })
+      .where(eq(syncSweepPromises.id, legacyOwner.id));
+    await db
+      .update(syncSweepPromises)
+      .set({
+        registeredSolverId: null,
+        requestPayload: {
+          ...foreignOwner.requestPayload,
+          solverId: foreignSolverId,
+        },
+      })
+      .where(eq(syncSweepPromises.id, foreignOwner.id));
+    await db
+      .update(syncApiSettings)
+      .set({ remoteSolverCpuBudget: 64 })
+      .where(eq(syncApiSettings.id, 1));
+    const remote = { remoteSolver: true, upstreamBaseUrl: UPSTREAM };
+    const owned = { ...remote, syncPromiseId: promise.id };
+    // Pending work stays active even without a CPU reservation. Promise
+    // ownership takes precedence over a conflicting job-level solver id.
+    const jobs = [
+      ["pending", null, 2, 3, owned],
+      ["running", null, 3, 5, owned],
+      ["cancelled", "cancelling", 5, 7, owned],
+      ["cancelled", "cancel_pending", 7, 11, owned],
+      ["cancelled", "cancelled", 11, 13, owned],
+      ["failed", null, 13, 17, owned],
+      ["done", null, 17, 19, owned],
+      [
+        "submitted", null, 19, 23,
+        { ...remote, solverId: settings.remoteSolverRegisteredId },
+      ],
+      ["running", null, 23, 29, { ...remote, solverId: null }],
+      ["running", null, 29, 31, { ...remote, solverId: foreignSolverId }],
+      [
+        "running", null, 31, 37,
+        { ...owned, upstreamBaseUrl: "https://foreign.example.test" },
+      ],
+      ["running", null, 37, 41, {}],
+      ["pending", null, 41, 43, { ...owned, solverId: foreignSolverId }],
+      [
+        "running", null, 43, 47,
+        {
+          ...remote,
+          syncPromiseId: foreignOwner.id,
+          solverId: settings.remoteSolverRegisteredId,
+        },
+      ],
+      ["pending", null, 47, 53, { ...remote, syncPromiseId: legacyOwner.id }],
+    ] as const;
+    await db.insert(simJobs).values(
+      jobs.map(
+        ([status, engineState, admissionCpuSlots, totalCases, requestPayload]) => ({
+          airfoilId,
+          bcIds: [bcId],
+          simulationPresetRevisionId: revisionId,
+          referenceChordM: CHORD,
+          wave: 1,
+          jobKind: "sweep" as const,
+          status,
+          engineState,
+          admissionCpuSlots,
+          totalCases,
+          requestPayload,
+        }),
+      ),
+    );
     await db
       .update(syncSweepPromises)
       .set({
@@ -2101,6 +2177,19 @@ describe("remote solver submit lifecycle", () => {
       );
       for (const [, init] of heartbeats) {
         const payload = JSON.parse(String(init?.body));
+        expect(payload).toMatchObject({
+          status: "solving",
+          activePromiseCount: 7,
+          activeAoaCount: 145,
+          health: {
+            execution: {
+              activeJobs: 7,
+              reservedCpuSlots: 34,
+              capacityCpuSlots: 64,
+              activeAoaCount: 145,
+            },
+          },
+        });
         expect(payload.metadata.progressiveExecution).toMatchObject({
           solverBudgetVersion: 2,
           engine: OPENCFD_2606_NUMERICS2_ENGINE,

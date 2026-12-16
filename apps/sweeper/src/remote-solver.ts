@@ -1343,7 +1343,7 @@ async function activeRemoteJobs(db: DB, settings: Settings) {
   const jobs = await db.execute(sql`
     WITH active_jobs AS MATERIALIZED (
       SELECT job.request_payload, job.total_cases FROM sim_jobs job
-      WHERE ${solverCpuReservationSql("job")}
+      WHERE job.id IN (${solverCpuReservedJobIdsSql()})
         OR job.status IN ('pending', 'submitted', 'running', 'ingesting')
         OR (job.status = 'cancelled' AND job.engine_state IN ('cancelling', 'cancel_pending'))
     )

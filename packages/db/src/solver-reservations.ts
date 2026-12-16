@@ -29,6 +29,7 @@ export function solverCpuReservationSql(alias = "sim_jobs"): SQL {
       JOIN progressive_worker_submission_intents intent ON intent.sim_job_id = report.sim_job_id
       WHERE report.sim_job_id = ${job}.id
         AND report.assignment_signature = intent.assignment_signature
+        AND report.stopped_engine_job_id IS NOT NULL
         AND report.stopped_engine_job_id = ${job}.id::text
     )
   ) ELSE (
@@ -55,6 +56,7 @@ export function solverCpuReservedJobIdsSql(): SQL {
     AND ((job.engine_job_id IS NOT NULL AND job.engine_job_id<>job.id::text)
       OR NOT EXISTS (SELECT 1 FROM progressive_worker_reports report
         WHERE report.sim_job_id=job.id AND report.assignment_signature=owner.assignment_signature
+          AND report.stopped_engine_job_id IS NOT NULL
           AND report.stopped_engine_job_id=job.id::text))
   UNION ALL
   SELECT job.id FROM sim_jobs job

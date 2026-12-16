@@ -1,9 +1,11 @@
 import { afterAll, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
-import { createClient } from "../src/client";
+import { createClient, type DB } from "../src/client";
+import { solverQueuePressure } from "../../../apps/sweeper/src/submit-lifecycle";
 import {
   solverCpuReservationSql,
   solverCpuReservedJobIdsSql,
+  solverLocalExecutionSql,
 } from "../src/solver-reservations";
 
 const client = createClient({ max: 1 });
@@ -19,7 +21,8 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
       FROM unnest(ARRAY['pending','submitted','running','ingesting','done','failed','cancelled']) state
       CROSS JOIN unnest(ARRAY[NULL::text,'submitting','submission_cancel_pending','submission_identity_conflict','cancelling','cancel_pending','cancelled']) engine_state
       CROSS JOIN unnest(ARRAY['legacy','cfd','worker','both']) owner
-      CROSS JOIN unnest(ARRAY['none','both','cfd','worker','wrong']) proof
+      CROSS JOIN unnest(ARRAY['none','both','cfd','worker','wrong','wrong_engine','wrong_job',
+        'null_engine','null_assignment','null_job','conflicting','conflicting_wrong']) proof
       CROSS JOIN unnest(ARRAY['none','exact','foreign']) engine_kind`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_attempts ON COMMIT DROP AS
       SELECT id AS sim_job_id FROM sim_jobs WHERE owner IN ('cfd','both')
@@ -30,12 +33,23 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
       SELECT id AS sim_job_id,CASE WHEN proof='wrong' THEN 'unrelated-engine' ELSE engine_job_id END AS engine_job_id
       FROM sim_jobs WHERE proof IN ('both','cfd','wrong')`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
-      SELECT id AS sim_job_id,CASE WHEN proof='wrong' THEN 'unrelated-signature' ELSE 'owned-signature' END AS assignment_signature,
-        id::text AS stopped_engine_job_id FROM sim_jobs WHERE proof IN ('both','worker','wrong')`);
+      SELECT CASE proof WHEN 'wrong_job' THEN md5(id::text||':unrelated')::uuid
+          WHEN 'null_job' THEN NULL ELSE id END AS sim_job_id,
+        CASE proof WHEN 'null_assignment' THEN NULL WHEN 'wrong' THEN 'unrelated-signature'
+          WHEN 'conflicting_wrong' THEN 'unrelated-signature' ELSE 'owned-signature' END AS assignment_signature,
+        CASE proof WHEN 'null_engine' THEN NULL WHEN 'wrong_engine' THEN 'unrelated-engine'
+          ELSE id::text END AS stopped_engine_job_id
+      FROM sim_jobs WHERE proof IN ('both','worker','wrong','wrong_engine','wrong_job',
+        'null_engine','null_assignment','null_job','conflicting','conflicting_wrong')
+      UNION ALL SELECT id,'owned-signature','unrelated-engine' FROM sim_jobs WHERE proof IN ('conflicting','conflicting_wrong')
+      UNION ALL SELECT id,'unrelated-signature',id::text FROM sim_jobs WHERE proof IN ('conflicting','conflicting_wrong')
+      UNION ALL SELECT id,'owned-signature',NULL FROM sim_jobs WHERE proof IN ('conflicting','conflicting_wrong')
+      UNION ALL SELECT id,NULL,id::text FROM sim_jobs WHERE proof IN ('conflicting','conflicting_wrong')
+      UNION ALL SELECT id,'owned-signature',id::text FROM sim_jobs WHERE proof='conflicting'`);
     const rows = await transaction.execute(sql`SELECT job.*,
       ${solverCpuReservationSql("job")} AS original,
       job.id IN (${solverCpuReservedJobIdsSql()}) AS candidate FROM sim_jobs job`);
-    expect(rows).toHaveLength(2940);
+    expect(rows).toHaveLength(7056);
     for (const row of rows) {
       let expected: boolean;
       if (row.owner === "cfd" || row.owner === "both") {
@@ -46,7 +60,7 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
       } else if (row.owner === "worker") {
         expected =
           row.engine_kind === "foreign" ||
-          !["both", "worker"].includes(String(row.proof));
+          !["both", "worker", "conflicting"].includes(String(row.proof));
       } else {
         expected =
           ["submitted", "running", "ingesting"].includes(String(row.status)) ||
@@ -61,14 +75,92 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
               String(row.engine_state),
             ));
       }
-      expect(row.original === true, JSON.stringify(row)).toBe(expected);
-      expect(row.candidate === true, JSON.stringify(row)).toBe(expected);
+      const expectedScalar =
+        row.owner === "legacy" &&
+        ["pending", "cancelled"].includes(String(row.status)) &&
+        row.engine_state === null
+          ? null
+          : expected;
+      expect(row.original, JSON.stringify(row)).toBe(expectedScalar);
+      expect(row.candidate, JSON.stringify(row)).toBe(expected);
     }
+    const differences = await transaction.execute(sql`
+      WITH legacy AS (
+        SELECT job.id FROM sim_jobs job WHERE ${solverCpuReservationSql("job")}
+      ), candidate AS (${solverCpuReservedJobIdsSql()})
+      (SELECT id FROM legacy EXCEPT ALL SELECT id FROM candidate)
+      UNION ALL
+      (SELECT id FROM candidate EXCEPT ALL SELECT id FROM legacy)
+    `);
+    expect(differences).toEqual([]);
     const [counts] =
       await transaction.execute(sql`WITH selected AS (${solverCpuReservedJobIdsSql()})
       SELECT count(*)::int AS total,count(DISTINCT id)::int AS unique FROM selected`);
     expect(counts.total).toBe(counts.unique);
     expect(Number(counts.total)).toBeGreaterThan(0);
     expect(Number(counts.total)).toBeLessThan(rows.length);
+  });
+});
+
+it("keeps broad and scoped queue pressure exact across local ownership and worker stop proofs", async () => {
+  await client.db.transaction(async (transaction) => {
+    await transaction.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
+      SELECT md5(label)::uuid AS id,label,status,engine_state,admission_cpu_slots,dispatched,worker,stopped,
+        CASE WHEN label='worker-foreign-engine' THEN 'foreign-engine' ELSE md5(label)::uuid::text END AS engine_job_id,
+        CASE WHEN label='remote-payload-local' THEN '{"remoteProgressiveExecution":{}}'::jsonb ELSE NULL::jsonb END AS request_payload
+      FROM (VALUES
+        ('legacy-running','running',NULL::text,2,false,false,false),
+        ('legacy-pending','pending',NULL,3,false,false,false),
+        ('legacy-submitting','pending','submitting',3,false,false,false),
+        ('legacy-cancelling','cancelled','cancel_pending',4,false,false,false),
+        ('legacy-stopped','cancelled','cancelled',7,false,false,false),
+        ('worker-running','failed',NULL,5,false,true,false),
+        ('worker-stopped','ingesting',NULL,11,false,true,true),
+        ('worker-foreign-engine','failed',NULL,13,false,true,true),
+        ('dispatched','running',NULL,17,true,false,false),
+        ('dispatched-stopped','ingesting',NULL,19,true,true,true),
+        ('remote-payload-local','submitted',NULL,23,false,false,false)
+      ) fixture(label,status,engine_state,admission_cpu_slots,dispatched,worker,stopped)`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_dispatches ON COMMIT DROP AS
+      SELECT id AS sim_job_id FROM sim_jobs WHERE dispatched`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_attempts ON COMMIT DROP AS
+      SELECT id AS sim_job_id FROM sim_jobs WHERE false`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_execution_stops ON COMMIT DROP AS
+      SELECT id AS sim_job_id,engine_job_id FROM sim_jobs WHERE false`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_submission_intents ON COMMIT DROP AS
+      SELECT id AS sim_job_id,'owned-signature'::text AS assignment_signature FROM sim_jobs WHERE worker`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
+      SELECT id AS sim_job_id,'owned-signature'::text AS assignment_signature,id::text AS stopped_engine_job_id
+      FROM sim_jobs WHERE stopped`);
+
+    const db = transaction as unknown as DB;
+    const [legacy] = await transaction.execute(sql`
+      SELECT coalesce(sum(job.admission_cpu_slots),0)::int AS slots FROM sim_jobs job
+      WHERE ${solverCpuReservationSql("job")} AND ${solverLocalExecutionSql("job")}
+    `);
+    expect(legacy.slots).toBe(50);
+    expect(await solverQueuePressure(db)).toBe(legacy.slots);
+    expect(await solverQueuePressure(db, { jobIds: [] })).toBe(legacy.slots);
+    const jobs = await transaction.execute(sql`SELECT id FROM sim_jobs`);
+    expect(
+      await solverQueuePressure(db, { jobIds: jobs.map((job) => String(job.id)) }),
+    ).toBe(legacy.slots);
+    const scoped = await transaction.execute(sql`SELECT id FROM sim_jobs
+      WHERE label IN ('worker-running','dispatched','legacy-pending')`);
+    expect(
+      await solverQueuePressure(db, { jobIds: scoped.map((job) => String(job.id)) }),
+    ).toBe(5);
+    const stopped = await transaction.execute(sql`SELECT id FROM sim_jobs
+      WHERE label IN ('worker-stopped','dispatched-stopped','legacy-stopped')`);
+    expect(
+      await solverQueuePressure(db, { jobIds: stopped.map((job) => String(job.id)) }),
+    ).toBe(0);
+    const [running] = await transaction.execute(sql`SELECT id FROM sim_jobs WHERE label='legacy-running'`);
+    expect(
+      await solverQueuePressure(db, { jobIds: [String(running.id), String(running.id)] }),
+    ).toBe(2);
+    expect(
+      await solverQueuePressure(db, { jobIds: ["00000000-0000-4000-8000-000000000001"] }),
+    ).toBe(0);
   });
 });
