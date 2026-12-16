@@ -310,9 +310,11 @@ export async function reclaimProgressiveRestartState(
     try {
       // Keep the selected job lock outside the savepoint. Report resolution and
       // proof queries can fail in PostgreSQL too; roll those back before moving
-      // this exact job to the end of the existing retry order. Use the same
-      // connection so an archive reader's closed scope stays closed.
-      return await transaction.transaction(async () => {
+      // this exact job to the end of the existing retry order. Use the actual
+      // savepoint handle: postgres-js retains query errors on the issuing handle
+      // even after a child rolls back. The archive reader's async scope still applies.
+      return await transaction.transaction(async (savepoint) => {
+        const connection = savepoint as unknown as DB;
         const [source] = await connection.execute(sql`
           SELECT content_signature,public.resolve_progressive_report(to_jsonb(progressive_worker_reports.*)) AS report
           FROM progressive_worker_reports WHERE sim_job_id=${id}::uuid AND sequence=${Number(candidate.sequence)}`);

@@ -405,8 +405,8 @@ it.each(["stored payload", "ownership query", "covered strip unsupported"])(
               ${id === executionId && failure === "stored payload" ? "0".repeat(64) : null})`);
         }
         if (failure === "ownership query") {
-          state.owned.mockImplementation(async (_db, input) => {
-            if (input.simJobId === executionId) await connection.execute(sql`SELECT 1 / 0`);
+          state.owned.mockImplementation(async (db, input) => {
+            if (input.simJobId === executionId) await db.execute(sql`SELECT 1 / 0`);
             return true;
           });
         }
@@ -421,8 +421,19 @@ it.each(["stored payload", "ownership query", "covered strip unsupported"])(
         const beforeReports = await connection.execute(sql`SELECT to_jsonb(report) AS value FROM progressive_worker_reports report
           ORDER BY sim_job_id,sequence`);
 
-        expect(await reclaimProgressiveRestartState(connection, { stripCoveredJob }))
-          .toMatchObject({ stripped: 0, bytesFreed: 0, error: expect.any(String) });
+        const refusal = await reclaimProgressiveRestartState(connection, { stripCoveredJob });
+        expect(refusal).toEqual(unsupported ? {
+          stripped: 0,
+          bytesFreed: 0,
+          error: "Covered-only stripping requires an updated engine and client",
+          hold: { code: COVERED_STRIP_UNSUPPORTED_CODE, requiredVersion: 1 },
+        } : {
+          stripped: 0,
+          bytesFreed: 0,
+          error: failure === "stored payload"
+            ? "Missing or inconsistent progressive report result payload"
+            : "division by zero",
+        });
         const refusedCall = [executionId, { keep_case_state: false }, { timeoutMs: 30000 }];
         expect(stripCoveredJob.mock.calls).toEqual(unsupported ? [refusedCall] : []);
         if (unsupported) expect(state.released).toHaveBeenCalledOnce();
@@ -440,7 +451,7 @@ it.each(["stored payload", "ownership query", "covered strip unsupported"])(
           [healthyId, { keep_case_state: false }, { timeoutMs: 30000 }],
         ]);
         expect(await reclaimProgressiveRestartState(connection, { stripCoveredJob }))
-          .toMatchObject({ stripped: 0, bytesFreed: 0, error: expect.any(String) });
+          .toEqual(refusal);
         expect(stripCoveredJob.mock.calls).toEqual([
           ...(unsupported ? [refusedCall] : []),
           [healthyId, { keep_case_state: false }, { timeoutMs: 30000 }],
