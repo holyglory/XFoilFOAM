@@ -4,6 +4,7 @@ import { prepareReportPayloadReferenceIndexes } from "../src/report-payload-refe
 import {
   prepareProgressiveArchiveSelectionIndexes,
   prepareProgressiveUnresolvedPreciseIndex,
+  prepareRecentMediaIngestionIndex,
   prepareRetentionDirectoryIndexes,
 } from "../src/online-partial-indexes";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -1258,6 +1259,9 @@ it("normal migrate prepares 0223 online, recovers an interrupted build and prese
     });
     expect((await prepareProgressiveUnresolvedPreciseIndex(db)).indexes).toEqual([
       { name: "progressive_cfd_units_unresolved_precise_idx", action: "existing" },
+    ]);
+    expect((await prepareRecentMediaIngestionIndex(db)).indexes).toEqual([
+      { name: "sim_jobs_recent_media_ingestion_idx", action: "existing" },
     ]);
     expect((await prepareRetentionDirectoryIndexes(db)).indexes).toEqual([
       { name: "solver_evidence_artifacts_path_job_idx", action: "existing" },

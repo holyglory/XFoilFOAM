@@ -4496,6 +4496,9 @@ export const simJobs = pgTable(
       sql`${t.ingestLeasePreviousStatus} IS NULL OR ${t.ingestLeasePreviousStatus} <> 'ingesting'`,
     ),
     engineJobIdx: index("sim_jobs_engine_job_idx").on(t.engineJobId),
+    recentlyIngestedIdx: index("sim_jobs_recent_media_ingestion_idx")
+      .on(t.ingestedAt, t.id)
+      .where(sql`${t.ingestedAt} IS NOT NULL`),
     directTerminalRetentionIdx: index("sim_jobs_direct_terminal_retention_idx")
       .on(sql`COALESCE(${t.finishedAt}, ${t.ingestedAt}, ${t.updatedAt}, ${t.createdAt})`, t.id)
       .where(sql`${t.status} IN ('done', 'failed', 'cancelled')
