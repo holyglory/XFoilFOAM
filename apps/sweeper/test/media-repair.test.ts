@@ -59,9 +59,12 @@ import {
   solverEvidenceArtifactMembers,
   solverEvidenceBlobs,
   sweepDefinitions,
+  syncRemoteResultDeliveries,
+  syncSweepPromises,
   type DB,
   type LegacyResultMediaPhysicalRecoveryTarget,
   type ResultMediaRepairDiscoveryCursor,
+  type RecentlyIngestedResultMediaRepairCursor,
   type ReclaimedRansScaleRepairTarget,
   refreshPolarCacheForRevision,
   requeueLegacyResultMediaRenderTimeouts,
@@ -126,6 +129,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, v
 import { classifyRetainedProgressiveEvidence, type RetainedProgressiveClassificationCursor } from "../src/progressive-service";
 
 import {
+  discoverRecentlyIngestedResultMediaRepairs,
   finalizeSatisfiedResultMediaRepairs,
   repairNextResultMediaClaim,
   repairSelectedResultMediaRepairs,
@@ -540,7 +544,7 @@ async function createImportedManifestArchive(
       crc32c: "AAAAAA==",
       uncompressedTarSha256: "d".repeat(64),
       uncompressedTarByteSize: 8192,
-      verifiedAt: new Date(),
+      verifiedAt: scenario === "unverified" ? null : new Date(),
       metadata: {
         fixture: "verified-imported-archive",
         archiveFormat: "tar+zstd",
@@ -7094,6 +7098,448 @@ describe("durable result media repair", () => {
         resultIds: [first.resultId, sameScope.resultId],
       }),
     ).toBeNull();
+  });
+
+  describe("recently ingested result media discovery", () => {
+    // A historical window isolates the unscoped worker entry point from other
+    // suites sharing the dev database. Every row below rolls back together.
+    const now = new Date("2001-02-03T12:00:00.000Z");
+    const at = (offsetMs: number) => new Date(now.getTime() + offsetMs);
+
+    async function withDiscovery(
+      label: string,
+      verify: (connection: DB, airfoilId: string) => Promise<void>,
+    ) {
+      const restore = new Error(`restore recent media discovery ${label}`);
+      await db.transaction(async transaction => {
+        const connection = transaction as unknown as DB;
+        const airfoilId = await createAirfoil(`recent-${label}`, connection);
+        await verify(connection, airfoilId);
+        throw restore;
+      }).catch(error => { if (error !== restore) throw error; });
+    }
+
+    async function freshResult(
+      connection: DB,
+      airfoilId: string,
+      label: string,
+      options: Parameters<typeof createSolvedResult>[1] & {
+        ingestedAt?: Date;
+        archive?: boolean;
+        archiveScenario?: string;
+        beforeArchive?: (fixture: Fixture) => Promise<void>;
+      } = {},
+    ) {
+      let jobId = options.simJobId;
+      if (!jobId) {
+        const engineJobId = randomUUID();
+        const [job] = await connection.insert(simJobs).values({
+          id: engineJobId, engineJobId,
+          airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+          referenceChordM: 0.15, status: "done", ingestedAt: options.ingestedAt ?? at(-1_000),
+        }).returning({ id: simJobs.id });
+        jobId = job.id;
+      }
+      const fixture = await createSolvedResult(`recent-${label}`, {
+        unsteady: false, fidelity: "rans", regime: "rans", ...options,
+        connection, airfoilId, simJobId: jobId, engineJobId: jobId,
+      });
+      await options.beforeArchive?.(fixture);
+      if (options.archive !== false) {
+        await createImportedManifestArchive(fixture, options.archiveScenario ?? "valid", { connection });
+      }
+      return { ...fixture, jobId };
+    }
+
+    async function scientificState(connection: DB, airfoilId: string) {
+      return {
+        results: await connection.select().from(results).where(eq(results.airfoilId, airfoilId)).orderBy(results.id),
+        attempts: await connection.select().from(resultAttempts).where(eq(resultAttempts.airfoilId, airfoilId)).orderBy(resultAttempts.id),
+        classifications: await connection.select().from(resultClassifications)
+          .where(eq(resultClassifications.airfoilId, airfoilId)).orderBy(resultClassifications.id),
+        artifacts: await connection.select().from(solverEvidenceArtifacts)
+          .where(eq(solverEvidenceArtifacts.airfoilId, airfoilId)).orderBy(solverEvidenceArtifacts.id),
+        archives: await connection.select({ archive: solverEvidenceArchives, blob: solverEvidenceBlobs })
+          .from(solverEvidenceArchives).innerJoin(results, eq(results.id, solverEvidenceArchives.resultId))
+          .innerJoin(solverEvidenceBlobs, eq(solverEvidenceBlobs.id, solverEvidenceArchives.blobId))
+          .where(eq(results.airfoilId, airfoilId)).orderBy(solverEvidenceArchives.id),
+      };
+    }
+
+    it("discovers newly ingested remote campaign output within a minute without catalog maintenance", async () => {
+      await withDiscovery("remote-campaign", async (connection, airfoilId) => {
+        const fixture = await freshResult(connection, airfoilId, "remote-campaign");
+        const [promise] = await connection.insert(syncSweepPromises).values({
+          airfoilId, simulationPresetRevisionId: revisionId, aoaCount: 1,
+          sourceInstanceId: "recent-media-upstream-fixture", expiresAt: at(3_600_000),
+        }).returning();
+        await connection.update(simJobs).set({ requestPayload: {
+          remoteSolver: true, syncPromiseId: promise.id,
+          executionContract: "progressive-cfd-v1", progressiveExecutionId: fixture.engineJobId,
+        } }).where(eq(simJobs.id, fixture.jobId));
+        const before = await scientificState(connection, airfoilId);
+
+        expect(await discoverRecentlyIngestedResultMediaRepairs(connection, { now: at(15_000) })).toBe(1);
+        const [repair] = await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, fixture.resultId));
+        expect(repair).toMatchObject({
+          resultId: fixture.resultId, resultAttemptId: fixture.resultAttemptId, state: "pending",
+          evidenceSignature: `${fixture.engineJobId}:${fixture.caseSlug}:${fixture.manifestSha}`,
+          attemptCount: 0, maxAttempts: 3, claimToken: null, downstreamFinalizedAt: null,
+        });
+        expect(repair.nextAttemptAt).toEqual(at(15_000));
+        expect(repair.updatedAt).toEqual(at(15_000));
+        expect(await discoverRecentlyIngestedResultMediaRepairs(connection, { now: at(30_000) })).toBe(0);
+        expect((await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, fixture.resultId)))[0]).toEqual(repair);
+        expect(await scientificState(connection, airfoilId)).toEqual(before);
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultId, fixture.resultId))).toEqual([]);
+      });
+    });
+
+    it("continues past ineligible heads while refreshing newly finished work and preserving the catalog position", async () => {
+      await withDiscovery("ineligible-head", async (connection, airfoilId) => {
+        const suffix = randomUUID().slice(9);
+        const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+        const first = await freshResult(connection, airfoilId, "head-a", { resultId: id(3), aoa: 3, archive: false });
+        const second = await freshResult(connection, airfoilId, "head-b", {
+          simJobId: first.jobId, resultId: id(2), aoa: 2, archive: false,
+        });
+        const tail = await freshResult(connection, airfoilId, "head-tail", { simJobId: first.jobId, resultId: id(1), aoa: 1 });
+        const cursor: ResultMediaRepairDiscoveryCursor = { afterResultId: randomUUID(), throughResultId: randomUUID() };
+        const catalogBefore = structuredClone(cursor);
+        const recentCursor: RecentlyIngestedResultMediaRepairCursor = {};
+        const discover = (offsetMs: number) => discoverMissingResultMediaRepairs(connection, {
+          airfoilId, now: at(offsetMs), limit: 1, cursor, recentCursor,
+        });
+
+        expect(await discover(0)).toBe(0);
+        expect(recentCursor.after).toMatchObject({ jobId: first.jobId, resultId: first.resultId });
+        expect(await discover(15_000)).toBe(0);
+        expect(recentCursor.after).toMatchObject({ jobId: first.jobId, resultId: second.resultId });
+        expect(recentCursor.checkHeadNext).toBe(true);
+        const continuation = structuredClone(recentCursor.after);
+        const fresh = await freshResult(connection, airfoilId, "new-head", { aoa: 4, ingestedAt: at(20_000) });
+        expect(await discover(30_000)).toBe(1);
+        expect(recentCursor.after).toEqual(continuation);
+        expect(recentCursor.checkHeadNext).toBe(false);
+        expect(await discover(45_000)).toBe(1);
+        const repairs = await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, fresh.resultId));
+        expect(repairs).toHaveLength(1);
+        expect(repairs[0]).toMatchObject({ resultAttemptId: fresh.resultAttemptId, attemptCount: 0, maxAttempts: 3 });
+        expect((await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, tail.resultId)))[0]).toMatchObject({ resultAttemptId: tail.resultAttemptId });
+        expect(await connection.select().from(resultMediaRepairs)
+          .where(inArray(resultMediaRepairs.resultId, [first.resultId, second.resultId]))).toEqual([]);
+        expect(cursor).toEqual(catalogBefore);
+      });
+    });
+
+    it("retains the worker entry point's own cursor across ticks with an ineligible head", async () => {
+      await withDiscovery("worker-cursor", async (connection, airfoilId) => {
+        const suffix = randomUUID().slice(9);
+        const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+        const head = await freshResult(connection, airfoilId, "worker-head", { resultId: id(3), aoa: 3, archive: false });
+        await freshResult(connection, airfoilId, "worker-middle", { simJobId: head.jobId, resultId: id(2), aoa: 2, archive: false });
+        const tail = await freshResult(connection, airfoilId, "worker-tail", { simJobId: head.jobId, resultId: id(1), aoa: 1 });
+        const discoveries = [];
+        for (const offset of [0, 15_000, 30_000, 45_000]) {
+          discoveries.push(await discoverRecentlyIngestedResultMediaRepairs(connection, { now: at(offset), discoveryLimit: 1 }));
+        }
+        expect(discoveries).toEqual([0, 0, 0, 1]);
+        expect((await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, tail.resultId)))[0]).toMatchObject({ resultAttemptId: tail.resultAttemptId });
+        expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, head.resultId))).toEqual([]);
+      });
+    });
+
+    it("bounds empty job pages at 32 and retains timestamp precision when reaching an older eligible job", async () => {
+      await withDiscovery("job-page", async (connection, airfoilId) => {
+        const suffix = randomUUID().slice(9);
+        const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+        await connection.insert(simJobs).values(Array.from({ length: 33 }, (_, index) => ({
+          id: id(index + 1), engineJobId: id(index + 1), airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+          referenceChordM: 0.15, status: "done" as const, ingestedAt: at(-1_000),
+        })));
+        const target = await freshResult(connection, airfoilId, "job-page-target", { simJobId: id(1) });
+        await connection.execute(querySql`UPDATE sim_jobs SET "ingestedAt"='2001-02-03 11:59:59.123456+00'::timestamptz
+          WHERE airfoil_id=${airfoilId}::uuid`);
+        const [stamp] = await connection.execute(querySql`SELECT "ingestedAt"::text AS value FROM sim_jobs WHERE id=${id(2)}::uuid`);
+        const recentCursor: RecentlyIngestedResultMediaRepairCursor = {};
+        expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, limit: 1_000, recentCursor })).toBe(0);
+        expect(recentCursor).toEqual({ after: { ingestedAt: stamp.value, jobId: id(2) }, checkHeadNext: false });
+        expect(String(stamp.value)).toContain(".123456");
+        expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, limit: 1_000, recentCursor })).toBe(1);
+        expect(recentCursor).toEqual({});
+        expect((await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, target.resultId)))[0]).toMatchObject({ resultAttemptId: target.resultAttemptId });
+      });
+    });
+
+    it.each([false, true])("bounds a full result page at 256 and preserves its eligible tail (page has archive proof: %s)", async pageHasProof => {
+      await withDiscovery(`result-page-${pageHasProof}`, async (connection, airfoilId) => {
+        const suffix = randomUUID().slice(9);
+        const id = (ordinal: number) => `${ordinal.toString(16).padStart(8, "0")}-${suffix}`;
+        const template = await freshResult(connection, airfoilId, "result-page-template", {
+          resultId: id(257), aoa: 2.57, cl: 0.357, archive: false,
+        });
+        const [cell] = await connection.select().from(results).where(eq(results.id, template.resultId));
+        const [attempt] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, template.resultAttemptId));
+        const [manifest] = await connection.select().from(solverEvidenceArtifacts)
+          .where(and(eq(solverEvidenceArtifacts.resultAttemptId, template.resultAttemptId), eq(solverEvidenceArtifacts.kind, "manifest")));
+        const copies = Array.from({ length: 256 }, (_, index) => ({
+          resultId: id(index + 1), resultAttemptId: randomUUID(), aoa: (index + 1) / 100,
+          caseSlug: `${template.caseSlug}-${index + 1}`,
+        }));
+        await connection.insert(results).values(copies.map(copy => ({
+          ...cell, id: copy.resultId, currentResultAttemptId: null,
+          currentResultInterpretationId: null, currentCanonicalSelectionId: null, aoaDeg: copy.aoa,
+          cl: 0.1 + copy.aoa * 0.1, clCd: (0.1 + copy.aoa * 0.1) / 0.041, engineCaseSlug: copy.caseSlug,
+        })));
+        await connection.insert(resultAttempts).values(copies.map(copy => ({
+          ...attempt, id: copy.resultAttemptId, resultId: copy.resultId, aoaDeg: copy.aoa,
+          cl: 0.1 + copy.aoa * 0.1, clCd: (0.1 + copy.aoa * 0.1) / 0.041, engineCaseSlug: copy.caseSlug,
+        })));
+        await connection.insert(solverEvidenceArtifacts).values(copies.map(copy => ({
+          ...manifest, id: randomUUID(), resultId: copy.resultId, resultAttemptId: copy.resultAttemptId,
+          aoaDeg: copy.aoa, engineCaseSlug: copy.caseSlug, storageKey: `${PREFIX}/recent-page/${copy.resultAttemptId}/manifest.json`,
+        })));
+        await refreshPolarCacheForRevision(connection, airfoilId, revisionId);
+        const classifications = await connection.select().from(resultClassifications)
+          .where(eq(resultClassifications.airfoilId, airfoilId));
+        expect(classifications).toHaveLength(257);
+        expect(classifications.every(row => row.state === "accepted")).toBe(true);
+        await connection.execute(querySql`UPDATE results r SET current_result_attempt_id=attempt.id
+          FROM result_attempts attempt WHERE attempt.result_id=r.id AND r.airfoil_id=${airfoilId}::uuid`);
+        const tail = { ...template, ...copies[0] };
+        const tailArchive = await createImportedManifestArchive(tail, "valid", { connection });
+        if (pageHasProof) {
+          const [source] = await connection.select().from(solverEvidenceArtifacts).where(eq(solverEvidenceArtifacts.id, tailArchive.sourceId));
+          const [archive] = await connection.select().from(solverEvidenceArchives).where(eq(solverEvidenceArchives.id, tailArchive.archiveId));
+          const manifests = await connection.select().from(solverEvidenceArtifacts)
+            .where(and(eq(solverEvidenceArtifacts.airfoilId, airfoilId), eq(solverEvidenceArtifacts.kind, "manifest")));
+          const owners = [template, ...copies.slice(1)].map(fixture => ({ ...fixture, sourceId: randomUUID(), archiveId: randomUUID() }));
+          // Use the same imported-manifest representation as the existing
+          // archive fixture; a stale local evidenceBase must not conflict
+          // with the exact archived source when its owner is rendered later.
+          await connection.update(solverEvidenceArtifacts).set({
+            storageKey: `sync-imports/${template.manifestSha}.json`,
+            metadata: { sourceInstanceId: "exact-import-source" },
+          }).where(and(eq(solverEvidenceArtifacts.kind, "manifest"),
+            inArray(solverEvidenceArtifacts.resultAttemptId, owners.map(owner => owner.resultAttemptId))));
+          await connection.insert(solverEvidenceArtifacts).values(owners.map(owner => ({
+            ...source, id: owner.sourceId, resultId: owner.resultId, resultAttemptId: owner.resultAttemptId,
+            engineCaseSlug: owner.caseSlug,
+            aoaDeg: owner.resultId === template.resultId ? 2.57 : copies.find(copy => copy.resultId === owner.resultId)!.aoa,
+          })));
+          await connection.insert(solverEvidenceArchives).values(owners.map(owner => ({
+            ...archive, id: owner.archiveId, resultId: owner.resultId, resultAttemptId: owner.resultAttemptId, sourceArtifactId: owner.sourceId,
+          })));
+          await connection.insert(solverEvidenceArtifactMembers).values(owners.map(owner => ({
+            archiveId: owner.archiveId, artifactId: manifests.find(manifest => manifest.resultAttemptId === owner.resultAttemptId)!.id,
+            memberPath: "evidence_manifest.json",
+          })));
+        }
+        const before = await scientificState(connection, airfoilId);
+        const recentCursor: RecentlyIngestedResultMediaRepairCursor = {};
+        expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, limit: 1_000, recentCursor })).toBe(pageHasProof ? 256 : 0);
+        expect(recentCursor.after).toMatchObject({ jobId: template.jobId, resultId: id(2) });
+        expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, limit: 1_000, recentCursor })).toBe(1);
+        expect(recentCursor).toEqual({});
+        const repairs = await connection.select({ repair: resultMediaRepairs }).from(resultMediaRepairs)
+          .innerJoin(results, eq(results.id, resultMediaRepairs.resultId)).where(eq(results.airfoilId, airfoilId));
+        expect(repairs).toHaveLength(pageHasProof ? 257 : 1);
+        expect(repairs.find(row => row.repair.resultId === tail.resultId)?.repair)
+          .toMatchObject({ resultId: tail.resultId, resultAttemptId: tail.resultAttemptId });
+        expect(await scientificState(connection, airfoilId)).toEqual(before);
+      });
+    });
+
+    it.each(["missing-archive", "missing-member", "wrong-member", "unverified", "wrong-owner", "wrong-sha", "wrong-size"])(
+      "requires exact verified archived manifest proof before discovering recent output (%s)", async archiveScenario => {
+        await withDiscovery(`proof-${archiveScenario}`, async (connection, airfoilId) => {
+          const fixture = await freshResult(connection, airfoilId, `proof-${archiveScenario}`, { archiveScenario });
+          const before = await scientificState(connection, airfoilId);
+          expect((await connection.select().from(results).where(eq(results.id, fixture.resultId)))[0]
+            .currentResultAttemptId).toBe(fixture.resultAttemptId);
+          const recentCursor: RecentlyIngestedResultMediaRepairCursor = {};
+          expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, recentCursor })).toBe(0);
+          expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, fixture.resultId))).toEqual([]);
+          expect(await scientificState(connection, airfoilId)).toEqual(before);
+        });
+      },
+    );
+
+    it.each(["running", "not-ingested", "expired-window", "future-ingestion", "live-ingestion", "indefinite-ingestion", "unselected", "rejected", "wrong-manifest-aoa", "ambiguous-manifest"])(
+      "keeps ineligible evidence out of recent discovery without changing it (%s)", async scenario => {
+        await withDiscovery(`eligibility-${scenario}`, async (connection, airfoilId) => {
+          const fixture = await freshResult(connection, airfoilId, `eligibility-${scenario}`, {
+            ...(scenario === "rejected" ? { unsteady: true, fidelity: "urans_full" as const, regime: "urans" as const } : {}),
+            beforeArchive: async fixture => {
+              if (scenario === "wrong-manifest-aoa") await connection.update(solverEvidenceArtifacts).set({ aoaDeg: 7 })
+                .where(eq(solverEvidenceArtifacts.resultAttemptId, fixture.resultAttemptId));
+              if (scenario === "ambiguous-manifest") {
+                const [manifest] = await connection.select().from(solverEvidenceArtifacts)
+                  .where(and(eq(solverEvidenceArtifacts.resultAttemptId, fixture.resultAttemptId), eq(solverEvidenceArtifacts.kind, "manifest")));
+                await connection.insert(solverEvidenceArtifacts).values({
+                  ...manifest, id: randomUUID(), engineCaseSlug: "different-case",
+                  storageKey: `${PREFIX}/ambiguous-recent/${fixture.resultAttemptId}/manifest.json`,
+                });
+              }
+            },
+          });
+          if (scenario === "running") await connection.update(simJobs).set({ status: "running" }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "not-ingested") await connection.update(simJobs).set({ ingestedAt: null }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "expired-window") await connection.update(simJobs).set({ ingestedAt: at(-86_400_001) }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "future-ingestion") await connection.update(simJobs).set({ ingestedAt: at(1) }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "live-ingestion" || scenario === "indefinite-ingestion") await connection.update(simJobs).set({
+            ingestLeaseToken: "fixture-ingest-owner", ingestLeaseExpiresAt: scenario === "live-ingestion" ? new Date(Date.now() + 60_000) : null,
+          }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "unselected") await connection.update(results).set({ currentResultAttemptId: null }).where(eq(results.id, fixture.resultId));
+          if (scenario === "rejected") expect((await connection.select().from(resultClassifications)
+            .where(eq(resultClassifications.resultAttemptId, fixture.resultAttemptId)))[0].state).toBe("rejected");
+          const before = await scientificState(connection, airfoilId);
+          expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, recentCursor: {} })).toBe(0);
+          expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, fixture.resultId))).toEqual([]);
+          expect(await scientificState(connection, airfoilId)).toEqual(before);
+        });
+      },
+    );
+
+    it.each(["failed-job", "cancelled-job", "window-boundary", "expired-ingest-lease", "provisional-rans", "campaign-job"])(
+      "preserves genuine output eligibility without granting more solver or repair work (%s)", async scenario => {
+        await withDiscovery(`eligible-${scenario}`, async (connection, airfoilId) => {
+          const fixture = await freshResult(connection, airfoilId, `eligible-${scenario}`, {
+            ...(scenario === "provisional-rans" ? { ransHoldCertificate: null } : {}),
+          });
+          if (scenario === "provisional-rans") expect((await connection.select().from(resultClassifications)
+            .where(eq(resultClassifications.resultAttemptId, fixture.resultAttemptId)))[0].state).toBe("needs_urans");
+          if (scenario === "campaign-job") {
+            const [campaign] = await connection.insert(simCampaigns).values({
+              slug: `${PREFIX}-recent-campaign`, name: "Recent media campaign fixture",
+              idempotencyKey: `${PREFIX}-recent-campaign`, status: "active",
+            }).returning();
+            await connection.update(simJobs).set({ campaignId: campaign.id }).where(eq(simJobs.id, fixture.jobId));
+          }
+          if (scenario === "failed-job") await connection.update(simJobs).set({ status: "failed" }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "cancelled-job") await connection.update(simJobs).set({ status: "cancelled" }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "window-boundary") await connection.update(simJobs).set({ ingestedAt: at(-86_400_000) }).where(eq(simJobs.id, fixture.jobId));
+          if (scenario === "expired-ingest-lease") await connection.update(simJobs).set({
+            ingestLeaseToken: "expired-fixture-owner", ingestLeaseExpiresAt: new Date(0),
+          }).where(eq(simJobs.id, fixture.jobId));
+          const before = await scientificState(connection, airfoilId);
+          expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, recentCursor: {} })).toBe(1);
+          expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, fixture.resultId)))[0])
+            .toMatchObject({ resultAttemptId: fixture.resultAttemptId, attemptCount: 0, maxAttempts: 3, state: "pending",
+              backgroundOwner: scenario !== "campaign-job" });
+          expect(await scientificState(connection, airfoilId)).toEqual(before);
+        });
+      },
+    );
+
+    it("preserves every existing repair state, retry allowance, deadline and claim while enrolling new work", async () => {
+      await withDiscovery("existing-owners", async (connection, airfoilId) => {
+        const fixtures = [];
+        for (const [index, state] of ["pending", "running", "retry_wait", "blocked", "done"].entries()) {
+          const fixture = await freshResult(connection, airfoilId, `existing-${state}`, { aoa: index });
+          fixtures.push(fixture);
+          await connection.insert(resultMediaRepairs).values({
+            resultId: fixture.resultId, resultAttemptId: fixture.resultAttemptId, state,
+            evidenceSignature: `${fixture.engineJobId}:${fixture.caseSlug}:${fixture.manifestSha}`,
+            attemptCount: state === "blocked" ? 3 : 1, maxAttempts: 3,
+            nextAttemptAt: at(3_600_000), lastError: `retained ${state} history`,
+            ...(state === "running" ? { claimToken: randomUUID(), claimedAt: now, claimExpiresAt: at(3_600_000) } : {}),
+            ...(state === "done" ? { completedAt: now, downstreamFinalizedAt: now } : {}),
+          });
+        }
+        const ids = fixtures.map(fixture => fixture.resultId);
+        const before = await connection.select().from(resultMediaRepairs)
+          .where(inArray(resultMediaRepairs.resultId, ids)).orderBy(resultMediaRepairs.id);
+        const fresh = await freshResult(connection, airfoilId, "existing-fresh", { aoa: 5 });
+        expect(await discoverRecentlyIngestedResultMediaRepairs(connection, { now })).toBe(1);
+        expect(await discoverRecentlyIngestedResultMediaRepairs(connection, { now: at(15_000) })).toBe(0);
+        expect(await connection.select().from(resultMediaRepairs)
+          .where(inArray(resultMediaRepairs.resultId, ids)).orderBy(resultMediaRepairs.id)).toEqual(before);
+        expect((await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, fresh.resultId)))[0]).toMatchObject({ attemptCount: 0, maxAttempts: 3 });
+      });
+    });
+
+    it("retries a failed recent page without advancing either cursor and keeps exact repair discovery independent", async () => {
+      await withDiscovery("page-retry", async (connection, airfoilId) => {
+        const fixture = await freshResult(connection, airfoilId, "page-retry");
+        const exact = await freshResult(connection, airfoilId, "exact-unselected", {
+          aoa: 7, unsteady: true, fidelity: "urans_full", regime: "urans",
+        });
+        const failure = new Error("recent media discovery interrupted");
+        const dialect = new PgDialect();
+        const interrupted = { execute: async (statement: Parameters<DB["execute"]>[0]) => {
+          const query = typeof statement === "string" ? statement : dialect.sqlToQuery(statement.getSQL()).sql;
+          if (query.includes("INSERT INTO result_media_repairs")) throw failure;
+          return connection.execute(statement);
+        } } as unknown as DB;
+        const cursor: ResultMediaRepairDiscoveryCursor = { afterResultId: randomUUID(), throughResultId: randomUUID() };
+        const catalogBefore = structuredClone(cursor);
+        const recentCursor: RecentlyIngestedResultMediaRepairCursor = {};
+        await expect(discoverMissingResultMediaRepairs(interrupted, { airfoilId, now, limit: 1, recentCursor, cursor })).rejects.toBe(failure);
+        expect(recentCursor).toEqual({});
+        expect(cursor).toEqual(catalogBefore);
+        expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, limit: 1, recentCursor, cursor })).toBe(1);
+        const recentBefore = structuredClone(recentCursor);
+        expect(await discoverMissingResultMediaRepairs(connection, { resultId: exact.resultId, now, recentCursor, cursor })).toBe(1);
+        expect(recentCursor).toEqual(recentBefore);
+        expect(cursor).toEqual(catalogBefore);
+        for (const target of [fixture, exact]) expect((await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, target.resultId)))[0]).toMatchObject({ resultAttemptId: target.resultAttemptId });
+      });
+    });
+
+    it.each(["result", "airfoil"] as const)("retires delivered work only within the exact requested %s scope", async scope => {
+      await withDiscovery(`delivered-${scope}`, async (connection, airfoilId) => {
+        const otherAirfoilId = await createAirfoil(`recent-delivered-other-${scope}`, connection);
+        const inside = await freshResult(connection, airfoilId, `delivered-inside-${scope}`);
+        const outside = await freshResult(connection, otherAirfoilId, `delivered-outside-${scope}`);
+        const running = await freshResult(connection, airfoilId, `delivered-running-${scope}`, { aoa: 7 });
+        const otherGeneration = await freshResult(connection, airfoilId, `delivered-generation-${scope}`, { aoa: 8 });
+        const targets = [inside, outside, running, otherGeneration];
+        for (const fixture of targets) {
+          await connection.insert(resultMediaRepairs).values({
+            resultId: fixture.resultId, resultAttemptId: fixture.resultAttemptId,
+            evidenceSignature: `${fixture.engineJobId}:${fixture.caseSlug}:${fixture.manifestSha}`,
+            state: fixture === running ? "running" : "retry_wait", attemptCount: 2, maxAttempts: 3,
+            lastError: "retained delivery history", nextAttemptAt: at(3_600_000),
+            ...(fixture === running ? { claimToken: randomUUID(), claimedAt: now, claimExpiresAt: at(3_600_000) } : {}),
+          });
+          const [promise] = await connection.insert(syncSweepPromises).values({
+            airfoilId: fixture.airfoilId, simulationPresetRevisionId: revisionId, aoaCount: 1, expiresAt: at(3_600_000),
+          }).returning();
+          let deliveredAttemptId = fixture.resultAttemptId;
+          if (fixture === otherGeneration) {
+            const [raw] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, fixture.resultAttemptId));
+            deliveredAttemptId = randomUUID();
+            await connection.insert(resultAttempts).values({ ...raw, id: deliveredAttemptId });
+          }
+          const [raw] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, deliveredAttemptId));
+          await connection.insert(syncRemoteResultDeliveries).values({
+            promiseId: promise.id, simJobId: fixture.jobId, resultId: fixture.resultId,
+            resultAttemptId: deliveredAttemptId, aoaDeg: raw.aoaDeg!, generationKey: deliveredAttemptId,
+            state: fixture === outside ? "superseded" : "delivered", deliveredAt: now,
+          });
+        }
+        const retainedIds = [outside, running, otherGeneration].map(fixture => fixture.resultId);
+        const retainedBefore = await connection.select().from(resultMediaRepairs)
+          .where(inArray(resultMediaRepairs.resultId, retainedIds)).orderBy(resultMediaRepairs.id);
+        const before = await scientificState(connection, airfoilId);
+        expect(await discoverMissingResultMediaRepairs(connection, {
+          now, ...(scope === "result" ? { resultId: inside.resultId } : { airfoilId }),
+        })).toBe(0);
+        expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId, inside.resultId))).toEqual([]);
+        expect(await connection.select().from(resultMediaRepairs)
+          .where(inArray(resultMediaRepairs.resultId, retainedIds)).orderBy(resultMediaRepairs.id)).toEqual(retainedBefore);
+        expect(await scientificState(connection, airfoilId)).toEqual(before);
+      });
+    });
   });
 
   it("does not let an unchanged blocked prefix consume the discovery limit", async () => {

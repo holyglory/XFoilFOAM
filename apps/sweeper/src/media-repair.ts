@@ -9,6 +9,7 @@ import {
   completeSatisfiedResultMediaRepair,
   type DB,
   type ResultMediaRepairDiscoveryCursor,
+  type RecentlyIngestedResultMediaRepairCursor,
   discoverMissingResultMediaRepairs,
   deferClaimedResultMediaRepairForStorage,
   enqueuePrecalcVerifications,
@@ -80,6 +81,24 @@ export interface ResultMediaRepairTickOptions {
 // wrapping revisits earlier results whose evidence/media eligibility changed.
 const discoveryCursors = new WeakMap<DB, ResultMediaRepairDiscoveryCursor>();
 const finalizationCursors = new WeakMap<DB, ResultMediaRepairDiscoveryCursor>();
+const recentDiscoveryCursors = new WeakMap<DB, RecentlyIngestedResultMediaRepairCursor>();
+
+/** Discover fresh output debt without running or advancing catalog maintenance. */
+export async function discoverRecentlyIngestedResultMediaRepairs(
+  db: DB,
+  opts: { discoveryLimit?: number; now?: Date } = {},
+): Promise<number> {
+  let cursor = recentDiscoveryCursors.get(db);
+  if (!cursor) {
+    cursor = {};
+    recentDiscoveryCursors.set(db, cursor);
+  }
+  return discoverMissingResultMediaRepairs(db, {
+    limit: opts.discoveryLimit ?? 256,
+    now: opts.now,
+    recentCursor: cursor,
+  });
+}
 
 /** Resolve ownership one row at a time, then run only those fenced owners in
  * parallel. Sequential claiming makes each committed running scale scope

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { runBoundedClaimBatch } from "../src/media-repair";
 import {
@@ -6,6 +6,7 @@ import {
   MEDIA_REPAIR_ACTIVE_DELAY_MS,
   MEDIA_REPAIR_IDLE_DELAY_MS,
   MEDIA_REPAIR_MAINTENANCE_DELAY_MS,
+  MEDIA_REPAIR_RECENT_DISCOVERY_DELAY_MS,
   nextMediaRepairDelayMs,
   runUntilAborted,
 } from "../src/media-repair-worker-policy";
@@ -61,6 +62,103 @@ describe("durable media repair worker policy", () => {
 
   it("keeps broad discovery scans on a background cadence", () => {
     expect(MEDIA_REPAIR_MAINTENANCE_DELAY_MS).toBe(120_000);
+  });
+
+  it("enrolls fresh output on 15-second ticks while catalog maintenance and both render lanes are still busy", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(new Date(0));
+    const ticks: number[] = [];
+    let freshOutput = false;
+    let enrolledAt: number | undefined;
+    const discover = vi.fn(async (_connection: unknown) => {
+      ticks.push(Date.now());
+      if (!freshOutput) return 0;
+      freshOutput = false;
+      enrolledAt = Date.now();
+      return 1;
+    });
+    let releaseMaintenance!: () => void;
+    const maintenanceGate = new Promise<void>(resolve => { releaseMaintenance = resolve; });
+    const maintenance = vi.fn(async () => {
+      await maintenanceGate;
+      return { discovered: 0, finalized: 0, retrying: 0, blocked: 0 };
+    });
+    let releaseRendering!: () => void;
+    const renderGate = new Promise<void>(resolve => { releaseRendering = resolve; });
+    const render = vi.fn(async () => {
+      await renderGate;
+      return { claimed: false, finalized: 0, retrying: 0, blocked: 0 };
+    });
+    const close = vi.fn(async () => undefined);
+    let contextStarted!: () => void;
+    const started = new Promise<void>(resolve => { contextStarted = resolve; });
+    const connection = {};
+    const engine = { baseUrl: "http://media-repair-worker.fixture.invalid" };
+    const signals = new Map<string, () => void>();
+    const originalOn = process.on.bind(process);
+    const signalSpy = vi.spyOn(process, "on").mockImplementation((event, listener) => {
+      if (event === "SIGTERM" || event === "SIGINT") signals.set(event, listener as () => void);
+      else originalOn(event, listener);
+      return process;
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const previousConcurrency = process.env.AIRFOILFOAM_MEDIA_REPAIR_CONCURRENCY;
+    process.env.AIRFOILFOAM_MEDIA_REPAIR_CONCURRENCY = "2";
+    vi.doMock("../src/config", () => ({ makeContext: () => {
+      contextStarted();
+      return { db: connection, sql: { end: close }, engine };
+    } }));
+    vi.doMock("../src/media-repair", () => ({
+      discoverRecentlyIngestedResultMediaRepairs: discover,
+      prepareResultMediaRepairPass: maintenance,
+      repairNextResultMediaClaim: render,
+    }));
+    // Import the actual executable so this catches a discovery loop accidentally
+    // placed behind maintenance, rendering, or the two-minute sleep.
+    const worker = import("../src/media-repair-worker");
+    try {
+      await Promise.race([started, worker.then(() => { throw new Error("worker exited before starting"); })]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ticks).toEqual([0]);
+      expect(maintenance).toHaveBeenCalledTimes(1);
+      expect(render).toHaveBeenCalledTimes(2);
+      expect(render).toHaveBeenNthCalledWith(1, connection, engine, { preferNewestLive: true, preferUnavailable: false });
+      expect(render).toHaveBeenNthCalledWith(2, connection, engine, { preferNewestLive: false, preferUnavailable: true });
+      await vi.advanceTimersByTimeAsync(1);
+      freshOutput = true;
+      await vi.advanceTimersByTimeAsync(14_998);
+      expect(enrolledAt).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(enrolledAt).toBe(15_000);
+      expect(enrolledAt! - 1).toBeLessThan(60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(ticks).toEqual([0, 15_000, 30_000, 45_000]);
+      expect(MEDIA_REPAIR_RECENT_DISCOVERY_DELAY_MS).toBe(15_000);
+      expect(maintenance).toHaveBeenCalledTimes(1);
+      expect(render).toHaveBeenCalledTimes(2);
+      expect(discover.mock.calls.every(args => args.length === 1 && args[0] === connection)).toBe(true);
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      releaseMaintenance();
+      releaseRendering();
+      await vi.advanceTimersByTimeAsync(0);
+      signals.get("SIGTERM")?.();
+      await vi.runOnlyPendingTimersAsync();
+      try {
+        await worker;
+        expect(close).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.doUnmock("../src/config");
+        vi.doUnmock("../src/media-repair");
+        signalSpy.mockRestore();
+        log.mockRestore();
+        error.mockRestore();
+        if (previousConcurrency === undefined) delete process.env.AIRFOILFOAM_MEDIA_REPAIR_CONCURRENCY;
+        else process.env.AIRFOILFOAM_MEDIA_REPAIR_CONCURRENCY = previousConcurrency;
+        vi.useRealTimers();
+      }
+    }
   });
 
   it("accepts only the bounded production concurrency range", () => {

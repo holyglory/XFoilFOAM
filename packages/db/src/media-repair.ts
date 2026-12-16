@@ -1379,13 +1379,18 @@ const exactAttemptMediaComplete = sql`
       WHERE artifact.result_id = r.id
         AND artifact.result_attempt_id = attempt.id
         AND artifact.kind = 'manifest'
-        AND artifact.engine_job_id IS NOT DISTINCT FROM attempt.engine_job_id
-        AND artifact.engine_case_slug IS NOT DISTINCT FROM attempt.engine_case_slug
-        AND artifact.sha256 ~ '^[0-9a-fA-F]{64}$'
-        AND artifact.byte_size > 0
-        AND length(trim(artifact.storage_key)) > 0
-        AND length(trim(artifact.mime_type)) > 0
       HAVING count(*) = 1
+        AND bool_and(
+          artifact.airfoil_id = attempt.airfoil_id
+          AND artifact.sim_job_id IS NOT DISTINCT FROM attempt.sim_job_id
+          AND artifact.engine_job_id IS NOT DISTINCT FROM attempt.engine_job_id
+          AND artifact.engine_case_slug IS NOT DISTINCT FROM attempt.engine_case_slug
+          AND artifact.aoa_deg IS NOT DISTINCT FROM attempt.aoa_deg
+          AND artifact.sha256 ~ '^[0-9a-fA-F]{64}$'
+          AND artifact.byte_size > 0
+          AND length(trim(artifact.storage_key)) > 0
+          AND length(trim(artifact.mime_type)) > 0
+        )
     ) manifest ON true
     WHERE r.id = repair.result_id
       AND attempt.status = 'done'
@@ -1500,7 +1505,82 @@ export interface ResultMediaRepairDiscoveryCursor {
   throughResultId?: string;
 }
 
+/** Independent recent-job scan position; timestamps retain database precision. */
+export interface RecentlyIngestedResultMediaRepairCursor {
+  /** Without resultId, the entire job has been scanned. */
+  after?: { ingestedAt: string; jobId: string; resultId?: string };
+  checkHeadNext?: boolean;
+}
+
 const MAX_MEDIA_DISCOVERY_PAGE_RESULTS = 256;
+const MAX_RECENT_MEDIA_DISCOVERY_JOBS = 32;
+const RECENT_MEDIA_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1_000;
+
+async function readRecentlyIngestedResultMediaRepairPage(
+  db: DB,
+  cursor: RecentlyIngestedResultMediaRepairCursor,
+  limit: number,
+  now: Date,
+  airfoilId?: string,
+): Promise<{
+  resultIds: string[];
+  next: RecentlyIngestedResultMediaRepairCursor["after"];
+  checkHeadNext: boolean;
+}> {
+  const pageLimit = Math.min(limit, MAX_MEDIA_DISCOVERY_PAGE_RESULTS);
+  const since = new Date(now.getTime() - RECENT_MEDIA_DISCOVERY_WINDOW_MS);
+  // Alternate a newest-job refresh with continuation through an ineligible
+  // prefix. Even a slow refresh must be followed by a continuation pass.
+  const refreshHead = Boolean(cursor.after && cursor.checkHeadNext);
+  const after = refreshHead ? undefined : cursor.after;
+  // The ingestion-time index bounds job selection before indexed attempt
+  // lookups. Include remote campaigns; output eligibility is checked below.
+  const jobs = (await db.execute(sql`
+    SELECT id, "ingestedAt"::text AS ingested_at FROM sim_jobs
+    WHERE "ingestedAt" >= ${since.toISOString()}::timestamptz
+      AND "ingestedAt" <= ${now.toISOString()}::timestamptz
+      AND status IN ('done', 'failed', 'cancelled')
+      ${airfoilId ? sql`AND airfoil_id = ${airfoilId}::uuid` : sql``}
+      ${after ? sql`AND ("ingestedAt", id) ${after.resultId ? sql`<=` : sql`<`} (
+        ${after.ingestedAt}::timestamptz, ${after.jobId}::uuid
+      )` : sql``}
+    ORDER BY "ingestedAt" DESC, id DESC
+    LIMIT ${MAX_RECENT_MEDIA_DISCOVERY_JOBS}
+  `)) as unknown as Array<{ id: string; ingested_at: string }>;
+  const jobKeys = sql.join(
+    jobs.map((job) => sql`(${job.id}::uuid, ${job.ingested_at}::timestamptz)`),
+    sql`, `,
+  );
+  const rows = jobs.length ? (await db.execute(sql`
+    WITH recent_jobs(id, ingested_at) AS (VALUES ${jobKeys})
+    SELECT r.id, job.id AS job_id, job.ingested_at::text AS ingested_at
+    FROM recent_jobs job
+    JOIN result_attempts attempt ON attempt.sim_job_id = job.id
+    JOIN results r ON r.id = attempt.result_id
+      AND r.current_result_attempt_id = attempt.id
+    JOIN result_classifications classification ON classification.result_attempt_id = attempt.id
+    WHERE attempt.status = 'done' AND attempt.source = 'solved'
+      AND classification.state IN ('accepted', 'needs_urans')
+      AND NOT EXISTS (SELECT 1 FROM result_media_repairs repair WHERE repair.result_id = r.id)
+      ${after?.resultId ? sql`AND (job.ingested_at, job.id, r.id) < (
+        ${after.ingestedAt}::timestamptz, ${after.jobId}::uuid, ${after.resultId}::uuid
+      )` : sql``}
+    ORDER BY job.ingested_at DESC, job.id DESC, r.id DESC
+    LIMIT ${pageLimit}
+  `)) as unknown as Array<{ id: string; job_id: string; ingested_at: string }> : [];
+  const last = rows[rows.length - 1];
+  const lastJob = jobs[jobs.length - 1];
+  return {
+    resultIds: rows.map((row) => row.id),
+    next: refreshHead ? cursor.after
+      : rows.length === pageLimit && last
+        ? { ingestedAt: last.ingested_at, jobId: last.job_id, resultId: last.id }
+        : jobs.length === MAX_RECENT_MEDIA_DISCOVERY_JOBS && lastJob
+          ? { ingestedAt: lastJob.ingested_at, jobId: lastJob.id }
+          : undefined,
+    checkHeadNext: Boolean(after),
+  };
+}
 
 interface ResultMediaRepairScanPage {
   resultIds: string[];
@@ -1564,6 +1644,8 @@ export async function discoverMissingResultMediaRepairs(
     resultId?: string;
     airfoilId?: string;
     cursor?: ResultMediaRepairDiscoveryCursor;
+    /** Independent recent-job lane; explicit resultId keeps exact discovery. */
+    recentCursor?: RecentlyIngestedResultMediaRepairCursor;
   } = {},
 ): Promise<number> {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 1_000));
@@ -1573,14 +1655,29 @@ export async function discoverMissingResultMediaRepairs(
   // repair_source CTE contains volatile lease checks and is materialized by
   // PostgreSQL: a LIMIT after it otherwise repeats the entire catalog scan.
   // Exact operator scopes retain their existing selection/limit semantics.
-  const cursor = opts.resultId ? undefined : opts.cursor;
+  const recentCursor = opts.resultId ? undefined : opts.recentCursor;
+  const recentPage = recentCursor
+    ? await readRecentlyIngestedResultMediaRepairPage(
+        db, recentCursor, limit, now, opts.airfoilId,
+      )
+    : undefined;
+  const cursor = opts.resultId || recentCursor ? undefined : opts.cursor;
   const page = cursor ? await readResultMediaRepairScanPage(db, sql`
     SELECT id FROM results
     WHERE true ${opts.airfoilId ? sql`AND airfoil_id = ${opts.airfoilId}::uuid` : sql``}
   `, cursor, limit) : undefined;
-  const pageIds = page?.resultIds;
-  if (cursor && page && !pageIds?.length) {
-    advanceResultMediaRepairScan(cursor, page);
+  const pageIds = recentPage?.resultIds ?? page?.resultIds;
+  if (pageIds?.length === 0) {
+    if (cursor && page) advanceResultMediaRepairScan(cursor, page);
+    if (recentCursor && recentPage) {
+      if (recentPage.next) {
+        recentCursor.after = recentPage.next;
+        recentCursor.checkHeadNext = recentPage.checkHeadNext;
+      } else {
+        delete recentCursor.after;
+        delete recentCursor.checkHeadNext;
+      }
+    }
     return 0;
   }
   const pageKeys = sql.join((pageIds ?? []).map((id) => sql`${id}::uuid`), sql`, `);
@@ -1599,6 +1696,10 @@ export async function discoverMissingResultMediaRepairs(
       AND repair.state <> 'running'
       AND repair.selected_recovery_receipt_id IS NULL
       ${pageIds ? sql`AND repair.result_id IN (${pageKeys})` : sql``}
+      ${opts.resultId ? sql`AND repair.result_id = ${opts.resultId}::uuid` : sql``}
+      ${opts.airfoilId ? sql`AND EXISTS (
+        SELECT 1 FROM results r WHERE r.id = repair.result_id AND r.airfoil_id = ${opts.airfoilId}::uuid
+      )` : sql``}
   `);
   const rows = (await db.execute(sql`
     WITH ${pageIds ? sql`discovery_page AS MATERIALIZED (
@@ -1650,6 +1751,10 @@ export async function discoverMissingResultMediaRepairs(
         WHERE attempt.result_id = r.id
           AND attempt.status = 'done'
           AND attempt.source = 'solved'
+          ${recentCursor ? sql`AND attempt.id = r.current_result_attempt_id
+            AND classification.state IN ('accepted', 'needs_urans')
+            AND NOT EXISTS (SELECT 1 FROM result_media_repairs repair WHERE repair.result_id = r.id)
+          ` : sql``}
           AND (
             attempt.id = r.current_result_attempt_id
             OR (
@@ -1712,8 +1817,18 @@ export async function discoverMissingResultMediaRepairs(
                 JOIN solver_evidence_archives archive ON archive.result_id = r.id
                   AND archive.result_attempt_id = attempt.id AND archive.state = 'current'
                 JOIN solver_evidence_blobs blob ON blob.id = archive.blob_id AND blob."verifiedAt" IS NOT NULL
+                JOIN solver_evidence_artifacts bundle ON bundle.id = archive.source_artifact_id
+                  AND bundle.result_id = r.id AND bundle.result_attempt_id = attempt.id
+                  AND bundle.kind IN ('engine_bundle', 'openfoam_bundle')
+                  AND bundle.airfoil_id = attempt.airfoil_id
+                  AND bundle.sim_job_id IS NOT DISTINCT FROM attempt.sim_job_id
+                  AND bundle.engine_job_id IS NOT DISTINCT FROM attempt.engine_job_id
+                  AND bundle.engine_case_slug IS NOT DISTINCT FROM attempt.engine_case_slug
+                  AND bundle.aoa_deg IS NOT DISTINCT FROM attempt.aoa_deg
                 JOIN solver_evidence_artifacts manifest ON manifest.result_id = r.id
                   AND manifest.result_attempt_id = attempt.id AND manifest.kind = 'manifest'
+                  AND bundle.metadata ->> 'manifestSha256' = manifest.sha256
+                  AND bundle.metadata ->> 'manifestByteSize' = manifest.byte_size::text
                 JOIN solver_evidence_artifact_members member ON member.archive_id = archive.id
                   AND member.artifact_id = manifest.id AND member.member_path = 'evidence_manifest.json'
                 WHERE evidence.result_attempt_id = attempt.id AND work.stage = 3
@@ -1770,6 +1885,16 @@ export async function discoverMissingResultMediaRepairs(
                 JOIN solver_evidence_archives archive ON archive.result_id = r.id
                   AND archive.result_attempt_id = attempt.id AND archive.state = 'current'
                 JOIN solver_evidence_blobs blob ON blob.id = archive.blob_id AND blob."verifiedAt" IS NOT NULL
+                JOIN solver_evidence_artifacts bundle ON bundle.id = archive.source_artifact_id
+                  AND bundle.result_id = r.id AND bundle.result_attempt_id = attempt.id
+                  AND bundle.kind IN ('engine_bundle', 'openfoam_bundle')
+                  AND bundle.airfoil_id = attempt.airfoil_id
+                  AND bundle.sim_job_id IS NOT DISTINCT FROM attempt.sim_job_id
+                  AND bundle.engine_job_id IS NOT DISTINCT FROM attempt.engine_job_id
+                  AND bundle.engine_case_slug IS NOT DISTINCT FROM attempt.engine_case_slug
+                  AND bundle.aoa_deg IS NOT DISTINCT FROM attempt.aoa_deg
+                  AND bundle.metadata ->> 'manifestSha256' = manifest.sha256
+                  AND bundle.metadata ->> 'manifestByteSize' = manifest.byte_size::text
                 JOIN solver_evidence_artifact_members member ON member.artifact_id = manifest.id
                   AND member.archive_id = archive.id AND member.member_path = 'evidence_manifest.json'
                 WHERE unfinished.result_id = r.id AND unfinished.result_attempt_id = attempt.id
@@ -1839,16 +1964,46 @@ export async function discoverMissingResultMediaRepairs(
         WHERE artifact.result_id = r.id
           AND artifact.result_attempt_id = candidate.id
           AND artifact.kind = 'manifest'
-          AND artifact.engine_job_id IS NOT DISTINCT FROM candidate.engine_job_id
-          AND artifact.engine_case_slug IS NOT DISTINCT FROM candidate.engine_case_slug
-          AND artifact.sha256 ~ '^[0-9a-fA-F]{64}$'
-          AND artifact.byte_size > 0
-          AND length(trim(artifact.storage_key)) > 0
-          AND length(trim(artifact.mime_type)) > 0
         HAVING count(*) = 1
+          AND bool_and(
+            artifact.airfoil_id = candidate.airfoil_id
+            AND artifact.sim_job_id IS NOT DISTINCT FROM candidate.sim_job_id
+            AND artifact.engine_job_id IS NOT DISTINCT FROM candidate.engine_job_id
+            AND artifact.engine_case_slug IS NOT DISTINCT FROM candidate.engine_case_slug
+            AND artifact.aoa_deg IS NOT DISTINCT FROM candidate.aoa_deg
+            AND artifact.sha256 ~ '^[0-9a-fA-F]{64}$'
+            AND artifact.byte_size > 0
+            AND length(trim(artifact.storage_key)) > 0
+            AND length(trim(artifact.mime_type)) > 0
+          )
       ) manifest ON true
       LEFT JOIN sim_jobs producing_job ON producing_job.id = candidate.sim_job_id
       WHERE r.simulation_preset_revision_id IS NOT NULL
+        ${recentCursor ? sql`AND producing_job."ingestedAt" IS NOT NULL
+          AND (producing_job.ingest_lease_expires_at <= clock_timestamp()
+            OR (producing_job.ingest_lease_token IS NULL AND producing_job.ingest_lease_expires_at IS NULL))
+          AND ${exactValidSolverManifestSql(sql`r.id`, sql`candidate.id`)}
+          AND EXISTS (
+            SELECT 1 FROM solver_evidence_archives archive
+            JOIN solver_evidence_blobs blob ON blob.id = archive.blob_id AND blob."verifiedAt" IS NOT NULL
+            JOIN solver_evidence_artifacts bundle ON bundle.id = archive.source_artifact_id
+              AND bundle.result_id = r.id AND bundle.result_attempt_id = candidate.id
+              AND bundle.kind IN ('engine_bundle', 'openfoam_bundle')
+              AND bundle.airfoil_id = candidate.airfoil_id
+              AND bundle.sim_job_id IS NOT DISTINCT FROM candidate.sim_job_id
+              AND bundle.engine_job_id IS NOT DISTINCT FROM candidate.engine_job_id
+              AND bundle.engine_case_slug IS NOT DISTINCT FROM candidate.engine_case_slug
+              AND bundle.aoa_deg IS NOT DISTINCT FROM candidate.aoa_deg
+            JOIN solver_evidence_artifact_members member ON member.archive_id = archive.id
+              AND member.member_path = 'evidence_manifest.json'
+            JOIN solver_evidence_artifacts archived_manifest ON archived_manifest.id = member.artifact_id
+              AND archived_manifest.result_id = r.id AND archived_manifest.result_attempt_id = candidate.id
+              AND archived_manifest.kind = 'manifest' AND archived_manifest.sha256 = manifest.sha256
+              AND bundle.metadata ->> 'manifestSha256' = archived_manifest.sha256
+              AND bundle.metadata ->> 'manifestByteSize' = archived_manifest.byte_size::text
+            WHERE archive.result_id = r.id AND archive.result_attempt_id = candidate.id AND archive.state = 'current'
+          )
+        ` : sql``}
         AND NOT EXISTS (
           SELECT 1
           FROM sync_remote_result_deliveries delivered_generation
@@ -2052,7 +2207,10 @@ export async function discoverMissingResultMediaRepairs(
                                           OR result_media_repairs.state = 'done'
                                      THEN NULL ELSE result_media_repairs.downstream_finalized_at END,
       "updatedAt" = ${nowIso}::timestamptz
-    WHERE (result_media_repairs.selected_recovery_receipt_id IS NULL OR (
+    -- Fresh discovery never reopens an existing owner, including a concurrent
+    -- insert after page selection. Catalog/exact discovery retains that duty.
+    WHERE ${!recentCursor}
+      AND (result_media_repairs.selected_recovery_receipt_id IS NULL OR (
       result_media_repairs.result_attempt_id IS DISTINCT FROM EXCLUDED.result_attempt_id
       AND result_media_repairs.state<>'running' AND result_media_repairs.claim_token IS NULL
       AND result_media_repairs.claim_expires_at IS NULL))
@@ -2077,6 +2235,17 @@ export async function discoverMissingResultMediaRepairs(
     // successful discovery. At most one candidate exists per result and the
     // page is no larger than the output limit, so no page tail is discarded.
     advanceResultMediaRepairScan(cursor, page);
+  }
+  if (recentCursor && recentPage) {
+    // Advance on scanned keys even if archive/media eligibility rejected the
+    // whole page. Existing repair rows and ordinary scan positions are untouched.
+    if (recentPage.next) {
+      recentCursor.after = recentPage.next;
+      recentCursor.checkHeadNext = recentPage.checkHeadNext;
+    } else {
+      delete recentCursor.after;
+      delete recentCursor.checkHeadNext;
+    }
   }
   return rows.length;
 }

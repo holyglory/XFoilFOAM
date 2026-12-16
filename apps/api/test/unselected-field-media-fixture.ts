@@ -63,7 +63,7 @@ export async function verifyUnselectedFieldMedia(
         WHERE id=${source.attemptId}::uuid`);
       await connection.execute(sql`UPDATE solver_evidence_artifacts SET sim_job_id=${job}::uuid
         WHERE result_attempt_id=${source.attemptId}::uuid`);
-      await connection.execute(sql`UPDATE result_classifications SET state='invalid'
+      await connection.execute(sql`UPDATE result_classifications SET state='rejected'
         WHERE result_attempt_id=${source.attemptId}::uuid`);
       await connection.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${epoch}::uuid,true,'media read fixture')`);
       await connection.execute(sql`INSERT INTO sim_campaigns(id,status,current_plan_revision_id)
@@ -150,7 +150,7 @@ export async function verifyUnselectedFieldMedia(
         expect(detail).toMatchObject({
           resultId: source.resultId, resultAttemptId: source.attemptId,
           status: "evidence", cl: null, cd: null, renderTarget: null,
-          observation: { classification: "invalid", error: "retained diagnostic failure" },
+          observation: { classification: "rejected", error: "retained diagnostic failure" },
         });
         expect(detail?.availableFields.slice().sort()).toEqual([...ALL_IMAGE_FIELDS].sort());
         const response = await app.inject({ url: simUrl });
