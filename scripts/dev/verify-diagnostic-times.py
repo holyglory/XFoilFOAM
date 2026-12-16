@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -77,6 +78,7 @@ PACKAGE_HASHES = {
     "amd64": "aa20712a33e41ad7cbe5ee895355aedd7fcbdaf456ae1d4f33db3135827bc07d",
     "arm64": "8d395ac52c284bc74c0aed774f692004d47ad7088596fabde5efc1f71991548a",
 }
+NATIVE_UTILITY_PROOF = Path("/etc/airfoilfoam-engine-foam-to-vtk-sha256")
 MEDIA_FIELDS = {
     "velocity_magnitude": (("U",), "magnitude_of_recorded_velocity"),
     "velocity_x": (("U",), "recorded_velocity_x"),
@@ -111,7 +113,7 @@ def plain(path):
     return path
 
 
-def strict_json(data):
+def strict_json(data, *, parse_float=float):
     def pairs(rows):
         result = {}
         for key, value in rows:
@@ -122,7 +124,7 @@ def strict_json(data):
     def constant(value):
         raise ValueError(f"Non-finite JSON constant: {value}")
 
-    return json.loads(data, object_pairs_hook=pairs, parse_constant=constant)
+    return json.loads(data, object_pairs_hook=pairs, parse_constant=constant, parse_float=parse_float)
 
 
 def serialized(value):
@@ -328,7 +330,7 @@ def materialize(archive, operator):
     return evidence, members
 
 
-def native_utility():
+def native_utility(output):
     installation = Path("/usr/lib/openfoam/openfoam2606").resolve(strict=True)
     executable = Path(shutil.which("foamToVTK") or "/missing-foamToVTK").resolve(strict=True)
     with executable.open("rb") as stream:
@@ -346,11 +348,16 @@ def native_utility():
     package_sha = Path("/etc/airfoilfoam-engine-package-sha256").read_text().strip()
     require(package_version == "2606.0~rc2-1" and package_sha == PACKAGE_HASHES.get(architecture),
             "Installed OpenCFD package pin differs from the worker recipe")
-    installed = Path("/var/lib/dpkg/info/openfoam2606.md5sums").read_text().splitlines()
-    sums = [row.split()[0] for row in installed if row.split()[1] == executable.as_posix().lstrip("/")]
-    with executable.open("rb") as stream:
-        md5 = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
-    require(sums == [md5], "foamToVTK differs from its pinned installed package member")
+    # The worker compares this installed ELF against the member extracted from
+    # its digest-verified .deb before retaining this path-bound SHA-256 proof.
+    # Debian's optional md5sums metadata is not present in the stock base image.
+    binary = record(executable)
+    proof = plain(NATIVE_UTILITY_PROOF).read_bytes()
+    retained_proof = output / "native-utility.sha256"
+    with retained_proof.open("xb") as stream:
+        stream.write(proof)
+    require(proof == f"{binary['sha256']}  {executable.as_posix()}\n".encode("utf-8"),
+            "foamToVTK differs from its SHA-256-pinned package member or path")
     environment = {"WM_PROJECT": "OpenFOAM", "WM_PROJECT_VERSION": "v2606",
                    "WM_OPTIONS": executable.parent.parent.name, "WM_PROJECT_DIR": str(installation),
                    "FOAM_ETC": str(installation / "etc"), "FOAM_APPBIN": str(executable.parent),
@@ -364,73 +371,250 @@ def native_utility():
             libraries.append(str(path))
     require(libraries, "No installed native OpenCFD library paths")
     environment["LD_LIBRARY_PATH"] = ":".join(libraries)
-    return executable, environment, {"path": str(executable), **record(executable),
+    return executable, environment, {"path": str(executable), **binary,
                                      "package_version": package_version, "architecture": architecture,
-                                     "package_sha256": package_sha, "installed_member_md5": md5}
+                                     "package_sha256": package_sha, "installed_member_sha256": binary["sha256"],
+                                     "installed_member_proof": record(retained_proof)}
+
+
+def native_time(text):
+    require(isinstance(text, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", text),
+            "Invalid native physical-time spelling")
+    value = float(text)
+    require(math.isfinite(value) and value > 0, "Invalid, zero, or non-finite native physical time")
+    return value
+
+
+def native_input(path):
+    """Bind independent XML parsing and its digest to one stable regular-file read."""
+    path = plain(path)
+
+    def identity(value):
+        return (value.st_dev, value.st_ino, value.st_mode, value.st_uid, value.st_gid,
+                value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode), "Native XML input is not a regular file")
+        raw = stream.read()
+        require(len(raw) == before.st_size
+                and identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
+                "Native XML bytes changed during independent read")
+    return raw, {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def native_xml(raw, suffix):
+    # Independent acceptance parsing: never use the application's time reader,
+    # a filename index, or the requested times to reconstruct native metadata.
+    require(raw.isascii() and b"\x00" not in raw and suffix in {".vtu", ".vtm"},
+            "Native XML is not a supported plain ASCII document")
+    prolog = re.match(rb"\A(?:<\?xml version=(['\"])1\.0\1\?>)?[ \t\r\n]*", raw)
+    body = raw[prolog.end():]
+    evidence = {"header": None, "array": None}
+    if body.startswith(b"<!--"):
+        end = body.find(b"-->")
+        comment = body[:end + 3] if end >= 0 else b""
+        if suffix == ".vtu":
+            header = re.fullmatch(
+                rb"<!-- case='([A-Za-z0-9_.-]+)' region='region0' time='([0-9.eE+-]+)' index='([0-9]+)' -->",
+                comment,
+            )
+            require(header is not None, "Unrecognized native frame header")
+            evidence["header"] = {"kind": "exact", "time": header[2].decode("ascii"),
+                                  "case": header[1].decode("ascii"), "region": "region0",
+                                  "index": header[3].decode("ascii")}
+        else:
+            header = re.fullmatch(rb"<!-- time='([0-9.eE+-]+)' -->", comment)
+            require(header is not None, "Unrecognized native collection header")
+            evidence["header"] = {"kind": "display", "time": header[1].decode("ascii")}
+        native_time(evidence["header"]["time"])
+        body = body[end + 3:]
+    require(b"<!" not in body and b"<?" not in body and b"&" not in raw,
+            "Native XML contains an unexpected declaration/entity/comment")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as error:
+        raise RuntimeError("Malformed native XML") from error
+    require(root.tag == "VTKFile" and root.get("type") == (
+        "UnstructuredGrid" if suffix == ".vtu" else "vtkMultiBlockDataSet"
+    ), "Unexpected native XML dataset type")
+    arrays = [array for array in root.iter("DataArray") if array.get("Name") == "TimeValue"]
+    allowed = root.findall("UnstructuredGrid/FieldData/DataArray" if suffix == ".vtu" else "FieldData/DataArray")
+    require(len(arrays) <= 1 and all(array in allowed for array in arrays),
+            "Native XML contains repeated or misplaced physical-time metadata")
+    for array in arrays:
+        tokens = (array.text or "").split()
+        require(not list(array) and array.get("format", "ascii") == "ascii" and len(tokens) == 1
+                and array.get("NumberOfComponents", "1") == array.get("NumberOfTuples", "1") == "1"
+                and array.get("type") in {"Float32", "Float64"},
+                "Unreadable, ambiguous, or unsupported XML physical time")
+        native_time(tokens[0])
+        evidence["array"] = {"type": array.get("type"), "time": tokens[0]}
+    return root, evidence
 
 
 def xml_proof(case, frames, fields_by_time, *, times=TIMES):
     vtk = plain(case / "VTK")
-    inventory, roots, series = {}, {}, []
+    expected = {value: native_time(value) for value in times}
+    require(expected and len(expected) == len(times) == len(set(expected.values()))
+            and isinstance(frames, list) and len(frames) == len(times)
+            and [frame["sourceTime"] for frame in frames] == list(times),
+            "Missing, repeated, or indistinguishable exact frame identities")
+    inventory, roots, native_times, series = {}, {}, {}, []
     for path in sorted(vtk.rglob("*")):
         require(not path.is_symlink(), "Linked native XML output")
         if path.is_dir():
             continue
-        require(path.suffix in {".vtu", ".vtm", ".series"}, "Unexpected native output artifact")
+        require(stat.S_ISREG(path.lstat().st_mode) and path.suffix in {".vtu", ".vtm", ".series"},
+                "Unexpected native output artifact")
         name = relative(path.relative_to(case).as_posix())
-        inventory[name] = record(path)
-        raw = path.read_bytes()
+        raw, inventory[name] = native_input(path)
+        # The digest, time metadata, and field checks all describe this read.
         if path.suffix == ".series":
-            document = strict_json(raw)
-            require(isinstance(document["files"], list), "Invalid native series map")
-            seen = set()
+            document = strict_json(raw, parse_float=Decimal)
+            require(isinstance(document, dict) and isinstance(document.get("files"), list),
+                    "Invalid native series map")
+            seen, seen_times = set(), set()
             for row in document["files"]:
+                require(isinstance(row, dict) and set(row) == {"name", "time"}
+                        and type(row["time"]) in {int, Decimal}, "Invalid native series entry")
                 reference = relative(row["name"])
-                require(reference not in seen and row["time"] in {float(value) for value in times}
+                text = str(row["time"])
+                value = native_time(text)
+                require(reference not in seen and value not in seen_times and value in expected.values()
                         and (vtk / reference).is_file(), "Invalid, duplicate, or zero/unrequested native series frame")
                 seen.add(reference)
-                series.append((reference, row["time"]))
+                seen_times.add(value)
+                series.append({"path": name, "reference": reference, "time": text})
         else:
-            require(b"<!" not in raw, "Native XML contains a declaration/entity")
-            roots[name] = ET.fromstring(raw)
+            roots[name], native_times[name] = native_xml(raw, path.suffix)
     require({name for name in roots if name.endswith(".vtu")} == {frame["path"] for frame in frames},
             "Native XML has omitted or extra VTU frames")
-    proof = []
+    proof, used_collections, used_series, frame_paths = [], set(), set(), set()
     for frame in frames:
+        require(isinstance(frame, dict)
+                and set(frame) == {"path", "sourceTime", "actualTime", "byteSize", "sha256", "fields"}
+                and type(frame["actualTime"]) in {int, float} and math.isfinite(frame["actualTime"])
+                and type(frame["byteSize"]) is int and frame["byteSize"] > 0
+                and isinstance(frame["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", frame["sha256"]),
+                "Forged or malformed native frame metadata")
         fields = fields_by_time[frame["sourceTime"]]
         require(frame["fields"] == list(fields), "Frame fields differ from that exact saved time")
         name = relative(frame["path"])
+        require(name not in frame_paths, "Repeated native frame path")
+        frame_paths.add(name)
         path, root = case / name, roots[name]
         require(inventory[name] == {"bytes": frame["byteSize"], "sha256": frame["sha256"]},
                 "Frame bytes differ from successful conversion metadata")
-        piece = root.find(".//Piece")
-        require(root.tag == "VTKFile" and root.get("type") == "UnstructuredGrid" and piece is not None
-                and int(piece.get("NumberOfPoints", "0")) > 0 and int(piece.get("NumberOfCells", "0")) > 0,
-                "Native XML has no real mesh")
-        for association in ("PointData", "CellData"):
+        pieces = root.findall("UnstructuredGrid/Piece")
+        require(len(root.findall("UnstructuredGrid")) == 1 and len(pieces) == 1
+                and pieces == list(root.iter("Piece")), "Native XML has missing or spliced mesh pieces")
+        piece = pieces[0]
+        points, cells = int(piece.get("NumberOfPoints", "0")), int(piece.get("NumberOfCells", "0"))
+        require(points > 0 and cells > 0, "Native XML has no real mesh")
+        coordinates = piece.findall("Points/DataArray")
+        require(len(piece.findall("Points")) == 1 and len(coordinates) == 1
+                and len(piece.find("Points")) == 1, "Native XML has missing or repeated coordinates")
+        array = coordinates[0]
+        require(not list(array) and array.get("format", "ascii") == "ascii"
+                and array.get("type") in {"Float32", "Float64"}
+                and int(array.get("NumberOfComponents", "1")) == 3
+                and int(array.get("NumberOfTuples", str(points))) == points,
+                "Native XML coordinate encoding/component count differs")
+        values = (array.text or "").split()
+        require(len(values) == points * 3 and all(math.isfinite(float(value)) for value in values),
+                "Native XML has missing or non-finite coordinates")
+        topology = piece.findall("Cells/DataArray")
+        require(len(piece.findall("Cells")) == 1 and len(piece.find("Cells")) == len(topology) == 3
+                and {array.get("Name") for array in topology} == {"connectivity", "offsets", "types"},
+                "Native XML has missing, repeated, or unsupported cell arrays")
+        topology_values = {}
+        for array in topology:
+            tokens = (array.text or "").split()
+            require(not list(array) and array.get("format", "ascii") == "ascii"
+                    and array.get("type") in {"Int32", "Int64", "UInt8", "UInt32", "UInt64"}
+                    and int(array.get("NumberOfComponents", "1")) == 1 and bool(tokens)
+                    and all(re.fullmatch(r"[+-]?[0-9]+", value) for value in tokens),
+                    "Native XML cell array encoding differs")
+            topology_values[array.get("Name")] = list(map(int, tokens))
+        connectivity, offsets, types = (topology_values[name] for name in ("connectivity", "offsets", "types"))
+        require(len(offsets) == len(types) == cells and offsets[-1] == len(connectivity)
+                and all(left < right for left, right in zip([0, *offsets[:-1]], offsets))
+                and all(0 <= value < points for value in connectivity), "Native XML cell connectivity differs")
+        for association, count in (("PointData", points), ("CellData", cells)):
             arrays = piece.findall(f"{association}/DataArray")
-            require(len(arrays) == len(fields) and {array.get("Name") for array in arrays} == set(fields),
+            require(len(piece.findall(association)) == 1 and len(arrays) == len(fields)
+                    and {array.get("Name") for array in arrays} == set(fields),
                     "Native XML field IDs differ from the complete saved volume-field request")
-            require(all(array.get("format", "ascii") == "ascii" and int(array.get("NumberOfComponents", "1"))
-                        == (3 if array.get("Name") in {"U", "vorticity"} else 1) for array in arrays),
-                    "Native XML field encoding/component count differs")
+            for array in arrays:
+                width = 3 if array.get("Name") in {"U", "vorticity"} else 1
+                require(not list(array) and array.get("format", "ascii") == "ascii"
+                        and array.get("type") in {"Float32", "Float64"}
+                        and int(array.get("NumberOfComponents", "1")) == width
+                        and int(array.get("NumberOfTuples", str(count))) == count,
+                        "Native XML field encoding/component count differs")
+                values = (array.text or "").split()
+                require(len(values) == count * width and all(math.isfinite(float(value)) for value in values),
+                        "Native XML has missing, spliced, or non-finite field values")
         key = path.stem if path.parent == vtk else path.parent.name
-        names = {path.relative_to(vtk).as_posix(), f"{key}.vtm"}
-        actual = []
-        for candidate in (name, f"VTK/{key}.vtm"):
-            if candidate in roots:
-                for array in roots[candidate].iter("DataArray"):
-                    if array.get("Name") == "TimeValue":
-                        require(array.get("format", "ascii") == "ascii" and len((array.text or "").split()) == 1,
-                                "Unreadable or ambiguous XML physical time")
-                        actual.append(float(array.text))
-        actual += [value for reference, value in series if reference in names]
-        require(actual and all(value == float(frame["sourceTime"]) > 0 for value in actual)
-                and frame["actualTime"] == float(frame["sourceTime"]), "XML time does not equal the exact saved time")
-        proof.append({"path": name, "source_time": frame["sourceTime"], "xml_times": actual,
-                      "fields": list(fields), "points": int(piece.get("NumberOfPoints")),
-                      "cells": int(piece.get("NumberOfCells")), **inventory[name]})
+        reference = path.relative_to(vtk).as_posix()
+        names, documents = {reference}, [name]
+        collection = f"VTK/{key}.vtm"
+        if collection in roots:
+            datasets = roots[collection].findall("vtkMultiBlockDataSet/DataSet")
+            require(len(roots[collection].findall("vtkMultiBlockDataSet")) == 1
+                    and len(datasets) == 1 and datasets == list(roots[collection].iter("DataSet"))
+                    and datasets[0].get("name") == "internal"
+                    and relative(datasets[0].get("file")) == reference
+                    and collection not in used_collections, "VTM references a different, repeated, or spliced frame")
+            used_collections.add(collection)
+            documents.append(collection)
+            names.add(f"{key}.vtm")
+        exact, rounded, display = [], [], []
+        for candidate in documents:
+            header, array = native_times[candidate]["header"], native_times[candidate]["array"]
+            if header is not None:
+                require(header["kind"] != "exact" or header["case"] == case.name,
+                        "Native frame header names a different conversion case")
+                (exact if header["kind"] == "exact" else display).append(
+                    {"path": candidate, "source": "header", "time": header["time"]})
+            if array is not None:
+                (exact if array["type"] == "Float64" else rounded).append(
+                    {"path": candidate, "source": array["type"], "time": array["time"]})
+        for index, row in enumerate(series):
+            if row["reference"] in names:
+                require(index not in used_series, "Native series row identifies more than one frame")
+                used_series.add(index)
+                exact.append({**row, "source": "series"})
+        source_time = frame["sourceTime"]
+        actual = expected[source_time]
+        # Float64/series writers may spell the same binary64 time differently;
+        # the case header retains the full original directory-time spelling.
+        require(exact and all(native_time(row["time"]) == actual for row in exact)
+                and all(row["source"] != "header" or Decimal(row["time"]) == Decimal(source_time) for row in exact)
+                and frame["actualTime"] == actual, "XML time does not equal the exact saved time")
+        # Rounded arrays are corroboration only. Even colliding Float32 values
+        # cannot establish identity or select a nearby requested timestamp.
+        if rounded:
+            try:
+                stored = struct.unpack("!f", struct.pack("!f", actual))[0]
+            except (OverflowError, struct.error) as error:
+                raise RuntimeError("Exact native time cannot be represented as Float32") from error
+            require(math.isfinite(stored) and stored > 0, "Invalid native Float32 time")
+            representations = {stored, float(format(stored, ".6g"))}
+            require(all(native_time(row["time"]) in representations for row in rounded),
+                    "Native Float32 time contradicts the exact saved time")
+        require(all(native_time(row["time"]) == float(format(actual, ".6g")) for row in display),
+                "Native collection display time contradicts the exact saved time")
+        proof.append({"path": name, "source_time": source_time, "xml_times": [native_time(row["time"]) for row in exact],
+                      "exact_time_evidence": exact, "float32_time_evidence": rounded, "display_time_evidence": display,
+                      "native_headers": {candidate: native_times[candidate]["header"] for candidate in documents},
+                      "fields": list(fields), "points": points, "cells": cells, **inventory[name]})
+    require(used_collections == {name for name in roots if name.endswith(".vtm")}
+            and used_series == set(range(len(series))), "Native output contains unbound VTM/series metadata")
     require([row["source_time"] for row in proof] == list(times), "Exact attempt-time coverage differs")
+    require({f"VTK/{name}": pin for name, pin in file_tree(vtk).items()} == inventory,
+            "Native XML bytes or inventory changed during independent validation")
     return {"files": inventory, "frames": proof}
 
 
@@ -818,11 +1002,13 @@ def native():
         fields, raw_fields = time_fields(members, DIAGNOSTIC_FIELD_IDS)
         optional_fields = tuple(name for name in fields if name not in REQUIRED_FIELDS)
         fields_by_time = {time: tuple(name for name in fields if name in raw_fields[time]) for time in TIMES}
-        executable, environment, utility = native_utility()
         report.update({"members": members, "fields": list(fields), "raw_time_fields": raw_fields,
-                       "native_utility": utility, "native_environment": environment,
                        "unconverted_fields": {"phi": "Stored surface field; no volume-field substitution"}
                            if "phi" in raw_fields[TIMES[0]] else {}})
+        report["phase"] = "native-identity"
+        write(output / "report.json", report)
+        executable, environment, utility = native_utility(output)
+        report.update({"native_utility": utility, "native_environment": environment})
         report["phase"] = "conversion"
         write(output / "report.json", report)
         converted = convert_diagnostic_times(
@@ -866,6 +1052,8 @@ def native():
                 and record(operator / "evidence.tar.zst") == PINS["archive"]
                 and record(Path("/fixture/evidence.tar.zst")) == PINS["archive"]
                 and record(executable) == {key: utility[key] for key in ("bytes", "sha256")}
+                and record(NATIVE_UTILITY_PROOF) == utility["installed_member_proof"]
+                and record(output / "native-utility.sha256") == utility["installed_member_proof"]
                 and record(converted.metadata_path) == report["conversion_metadata"]
                 and xml_proof(converted.case_dir, metadata["frames"], fields_by_time) == report["xml"],
                 "Original archive/conversion/native utility changed during rendering")
@@ -935,9 +1123,15 @@ def verify(current):
     require(utility["package_version"] == "2606.0~rc2-1"
             and utility["package_sha256"] == PACKAGE_HASHES.get(utility["architecture"])
             and re.fullmatch(r"[0-9a-f]{64}", utility["sha256"])
-            and re.fullmatch(r"[0-9a-f]{32}", utility["installed_member_md5"])
+            and utility["installed_member_sha256"] == utility["sha256"]
+            and type(utility["bytes"]) is int and utility["bytes"] > 0
             and PurePosixPath(utility["path"]).is_relative_to("/usr/lib/openfoam/openfoam2606")
+            and relative(utility["path"].removeprefix("/")) == utility["path"].removeprefix("/")
             and PurePosixPath(utility["path"]).name == "foamToVTK", "Pinned native utility provenance differs")
+    proof = plain(root / "output/native-utility.sha256")
+    require(record(proof) == utility["installed_member_proof"]
+            and proof.read_bytes() == f"{utility['sha256']}  {utility['path']}\n".encode("utf-8"),
+            "Retained package-member SHA-256 proof differs from the native utility")
     metadata, converted_proof = conversion_proof(case, report["conversion_metadata"], members, utility, fields, raw_fields)
     require(converted_proof["xml"] == report["xml"], "Retained XML frame proof changed")
     require(media_proof(operator / "media", report["media_manifest"], reference, metadata,
@@ -962,9 +1156,11 @@ def verify(current):
         "DC2_DEPLOYMENT": state["deployment_id"], "DC2_COMPONENT": "native", "DC2_GENERATION": "1"},
         "Conversion/rendering did not finish in the exact signed private generation")
     write(root / "receipt/verification.json", {"owner": owner, "report": record(root / "output/report.json"),
+          "output": file_tree(root / "output"),
           "two_recorded_times_verified": list(TIMES), "fields": list(fields),
           "unchanged_converted_inputs": converted_proof["unchanged_converted_inputs"],
           "reference": report["reference"], "media_manifest": report["media_manifest"],
+          "native_utility": utility,
           "single_still": single, "rejected_changed_inputs": report["rejected_changed_inputs"],
           "media_artifacts": report["media_proof"]["files"], "latest_png_time": TIMES[-1],
           "video_frame_count": len(TIMES), "temporal_statistic": "none",
@@ -975,27 +1171,113 @@ def run(current):
     prepare(current)
     root, owner = owned(current)
     ref = {"path": current["path"], "name": NAME}
-    preflight = coordinator("deployment.preflight", ref)
-    write(root / "receipt/preflight.json", preflight)
-    require(preflight["ready"] and not preflight["blockers"], "Private finite deployment preflight is blocked")
-    write(root / "apply-intent.json", {"owner": owner, "expected_generation": 1})
-    state = coordinator("deployment.apply", ref, timeout=6600)
-    write(root / "receipt/deployment.json", state)
-    require(state["state"] == "completed", "Native recorded-field proof failed; preserve every output")
-    verify(current)
+    phase = "preflight"
+    try:
+        preflight = coordinator("deployment.preflight", ref)
+        write(root / "receipt/preflight.json", preflight)
+        require(preflight["ready"] and not preflight["blockers"], "Private finite deployment preflight is blocked")
+        write(root / "apply-intent.json", {"owner": owner, "expected_generation": 1})
+        phase = "apply"
+        state = coordinator("deployment.apply", ref, timeout=6600)
+        write(root / "receipt/deployment.json", state)
+        require(state["state"] == "completed", "Native recorded-field proof failed; preserve every output")
+        phase = "verification"
+        verify(current)
+    except Exception as error:
+        write(root / "receipt/host-error.json", {"owner": owner, "phase": phase,
+              "error": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()})
+        raise
     print('{"two_original_recorded_times_verified":true,"diagnostic_media_verified":true,"scientific_acceptance":"not_assessed"}', flush=True)
 
 
-def collect(current):
+def collect(current, *, receipt_name="evidence"):
     root = plain(CHECKOUT / ROOT)
     if not (root / "input/owner.json").exists():
         print('{"diagnostic_evidence":"unavailable_before_capture"}', flush=True)
         return
     root, owner = owned(current, live=False)
-    write(root / "receipt/evidence.json", {"owner": owner, "output": file_tree(root / "output"),
-          "conversion_verified": (root / "receipt/verification.json").exists(),
-          "media_verified": (root / "receipt/verification.json").exists()})
+    observation_errors = []
+    native_report, native_pin, retained_report = None, None, None
+    report_path = plain(root / "output/report.json")
+    if report_path.exists():
+        require(stat.S_ISREG(report_path.lstat().st_mode), "Native report is not a regular file")
+        raw_report = report_path.read_bytes()
+        native_pin = {"bytes": len(raw_report), "sha256": hashlib.sha256(raw_report).hexdigest()}
+        destination = plain(root / "receipt" / f"{receipt_name}-native-report.json")
+        if not destination.exists():
+            with destination.open("xb") as target:
+                target.write(raw_report)
+        require(record(destination) == native_pin, "Previously retained native report differs; preserve that snapshot")
+        retained_report = {"path": destination.name, **native_pin}
+        try:
+            native_report = strict_json(destination.read_bytes())
+            require(isinstance(native_report, dict), "Native report is not an object")
+        except Exception as error:
+            native_report = None
+            observation_errors.append(f"Native report: {type(error).__name__}: {error}")
+    else:
+        observation_errors.append("Native report unavailable; no native success is proven")
+    try:
+        state = coordinator("deployment.status", {"path": current["path"], "name": NAME}, absent=True)
+    except Exception as error:
+        state = None
+        observation_errors.append(f"Runtime state: {type(error).__name__}: {error}")
+    native_errors = native_report.get("errors") if native_report is not None else None
+    # The artifact exporter needs its declared directory even when no media was
+    # produced. Create only an empty directory after failure/termination, never
+    # while the renderer may still be about to reserve its new output tree.
+    media = plain(root / "output/operator/media")
+    if not media.exists() and (
+        not (root / "apply-intent.json").exists() or native_errors
+        or (state is not None and state["state"] in {"completed", "failed", "stopped"})
+    ):
+        media.mkdir(mode=0o700, parents=True)
+    verified = False
+    verification_pin = None
+    verified_output = None
+    verification = root / "receipt/verification.json"
+    if verification.exists():
+        try:
+            verification_pin = record(verification)
+            proof = strict_json(verification.read_bytes())
+            verified_output = proof["output"]
+            verified = (proof["owner"] == owner and proof["report"] == native_pin
+                        and native_report is not None and native_report.get("owner") == owner
+                        and native_report.get("phase") == "complete" and native_errors == [])
+        except Exception as error:
+            observation_errors.append(f"Host verification: {type(error).__name__}: {error}")
+        if not verified:
+            observation_errors.append("Retained verification does not match the current native report")
+    retained_utility = None
+    utility_proof = plain(root / "output/native-utility.sha256")
+    if utility_proof.exists():
+        utility_pin = record(utility_proof)
+        destination = plain(root / "receipt" / f"{receipt_name}-native-utility.sha256")
+        if not destination.exists():
+            with utility_proof.open("rb") as source, destination.open("xb") as target:
+                shutil.copyfileobj(source, target)
+        require(record(destination) == utility_pin and record(utility_proof) == utility_pin,
+                "Native package-member proof changed during retention")
+        retained_utility = {"path": destination.name, **utility_pin}
+    try:
+        output = file_tree(root / "output")
+    except Exception as error:
+        output = None
+        observation_errors.append(f"Output inventory: {type(error).__name__}: {error}")
+    if output is None or output.get("report.json") != native_pin:
+        verified = False
+        observation_errors.append("Output changed or could not be inventoried; retain final bytes after stopping")
+    elif verified and output != verified_output:
+        verified = False
+        observation_errors.append("Output differs from the exact successfully verified inventory")
+    evidence = {"owner": owner, "output": output, "native_report": retained_report,
+                "native_utility_proof": retained_utility, "host_verification": verification_pin,
+                "native_phase": native_report.get("phase") if native_report is not None else None,
+                "native_errors": native_errors, "runtime_state": state, "observation_errors": observation_errors,
+                "conversion_verified": verified, "media_verified": verified}
+    write(root / "receipt" / f"{receipt_name}.json", evidence)
     print('{"available_private_diagnostic_bytes_captured":true}', flush=True)
+    return evidence
 
 
 def cleanup(current):
@@ -1005,13 +1287,16 @@ def cleanup(current):
         return
     root, owner = owned(current, live=False)
     require(read(root / "apply-intent.json") == {"owner": owner, "expected_generation": 1}, "Apply intent differs")
-    retained = read(root / "receipt/evidence.json")
-    require(retained["owner"] == owner and retained["output"] == file_tree(root / "output"),
-            "Private output evidence changed before cleanup")
+    retention = root / "receipt/evidence.json"
+    retained = read(retention) if retention.exists() else None
+    require(retained is None or retained["owner"] == owner, "Private output evidence belongs to another run")
     ref = {"path": current["path"], "name": NAME}
     state = coordinator("deployment.status", ref, absent=True)
     if state is None:
-        write(root / "receipt/cleanup.json", {"verified_absent": True, "evidence_retained": True})
+        final = collect(current, receipt_name="cleanup-evidence")
+        require(final["output"] is not None, "Final diagnostic evidence could not be inventoried")
+        write(root / "receipt/cleanup.json", {"verified_absent": True, "evidence_retained": True,
+              "final_evidence": "cleanup-evidence.json"})
         return
     components = state["components"]
     require(state["name"] == NAME and not state["public"] and not state.get("route_port")
@@ -1034,13 +1319,24 @@ def cleanup(current):
                 "deployment.logs", {**exact, "component": component, "tail_lines": 100}, timeout=15))
         except Exception as error:
             write(root / f"receipt/{component}-log-error.json", {"error": str(error)})
-    coordinator("deployment.stop", exact)
-    require(retained["output"] == file_tree(root / "output"),
-            "Outputs changed while stopping; retain the generation and recapture before removal")
-    removed = coordinator("deployment.remove", {**exact, "delete_data": True})
-    require(removed["removed"] and coordinator("deployment.status", exact, absent=True) is None,
-            "Owned finite deployment removal was not verified")
-    write(root / "receipt/cleanup.json", {"verified_absent": True, "removed": removed, "evidence_retained": True})
+    try:
+        coordinator("deployment.stop", exact)
+        # A timeout/interruption can leave a writer active after the first
+        # retention pass. Keep that receipt and its exact report, then capture
+        # the final stopped output before removing only the owned runtime.
+        final = collect(current, receipt_name="cleanup-evidence")
+        require(final["output"] is not None, "Final diagnostic evidence could not be inventoried")
+        removed = coordinator("deployment.remove", {**exact, "delete_data": True})
+        require(removed["removed"] and coordinator("deployment.status", exact, absent=True) is None,
+                "Owned finite deployment removal was not verified")
+        require(final["output"] == file_tree(root / "output"), "Final diagnostic evidence changed during runtime removal")
+    except Exception as error:
+        write(root / "receipt/cleanup-error.json", {"owner": owner, **exact,
+              "error": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()})
+        raise
+    write(root / "receipt/cleanup.json", {"verified_absent": True, "removed": removed, "evidence_retained": True,
+          "final_evidence": "cleanup-evidence.json",
+          "output_changed_since_retain": None if retained is None else retained["output"] != final["output"]})
     print(json.dumps({"cleanup": "verified_absent", **exact}), flush=True)
 
 
