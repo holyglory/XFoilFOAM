@@ -17,7 +17,7 @@ import {
   type ProgressiveEvidenceCustodyReceipt,
   type DB,
 } from "@aerodb/db";
-import { OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
+import { OPENCFD_2606_ENGINE, resolveSolverCaseAllocations, solverBudgetCaseKey, type EngineClient } from "@aerodb/engine-client";
 import { storeProgressiveRemoteReport } from "@aerodb/db/progressive-remote-reports";
 import type { ProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { createMinimalSolverFixture } from "../../../packages/db/test/solver-fixture";
@@ -28,7 +28,7 @@ import { verifyDiagnosticMirror, verifyDiagnosticRepeatChain } from "./progressi
 import { verifyCompletedResultMirror } from "./progressive-terminal-result-fixture";
 import { persistClaimedRemotePromise } from "../src/remote-solver";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
-import { readExtendedTerminalDiagnostics, readLongTerminalDiagnostics, readTerminalDiagnostics } from "../src/progressive-terminal-diagnostic";
+import { readCompleteTerminalDiagnostics, readExtendedTerminalDiagnostics, readLongTerminalDiagnostics, readTerminalDiagnostics } from "../src/progressive-terminal-diagnostic";
 import { indexProgressiveRemoteReport } from "@aerodb/db/progressive-remote-inventory";
 import { applyProgressiveRemoteProgress } from "../src/progressive-remote-progress";
 import { settleProgressiveRemoteJob } from "../src/progressive-remote-settlement";
@@ -1787,16 +1787,28 @@ async function verifyIndependentDiagnosticRepeatChain(
     base, authToken, shape);
 }
 
+type DiagnosticChainHistory = {
+  extended?: boolean;
+  complete?: boolean;
+  originals?: number[];
+  deliveries?: number[];
+  repeats?: number[];
+  raw?: boolean;
+  adjacentFailure?: "quiet" | "active-solver" | "active-pids" | "running-budget";
+};
+
 /** Use the existing isolated revision and real database constraints. Each report
  * is signed once: cumulative failed attempts alternate with empty heartbeats. */
 async function verifyLongDiagnosticRepeatChain(
-  options: { extended?: boolean; deliveries?: number[]; repeats?: number[]; raw?: boolean },
+  options: DiagnosticChainHistory,
   ...args: Parameters<typeof verifyDiagnosticRepeatChain>
 ) {
   const [db, template, templateAttempt, runningText, stoppedText, base, authToken, shape] = args;
-  const mode = options.extended ? { extendedDiagnosticChain: true } : { longDiagnosticChain: true };
-  const readMaintenance = options.extended ? readExtendedTerminalDiagnostics : readLongTerminalDiagnostics;
-  const maxDistance = options.extended ? 32 : 16;
+  const mode = options.complete ? { completeDiagnosticChain: true }
+    : options.extended ? { extendedDiagnosticChain: true } : { longDiagnosticChain: true };
+  const readMaintenance = options.complete ? readCompleteTerminalDiagnostics
+    : options.extended ? readExtendedTerminalDiagnostics : readLongTerminalDiagnostics;
+  const maxDistance = options.complete ? 63 : options.extended ? 32 : 16;
   const unacknowledged = new Set(options.extended && shape.points === 8 && shape.gap === 21
     ? [2, shape.first + 8, shape.first + 17] : []);
   const executionId = randomUUID(), promiseId = randomUUID();
@@ -1866,22 +1878,35 @@ async function verifyLongDiagnosticRepeatChain(
       ${analysisContentHash(stop)},${stop.observed_at}::timestamptz)`);
   // GOE63 repeats eight failures from sequence 8. GOE415 first observes its
   // three failures separately at 3/4/5, then delivers them together at 8.
-  const originals = points.map((_, index) => shape.first + (shape.points === 3 ? index : 0));
+  const originals = options.originals ?? points.map((_, index) => shape.first + (shape.points === 3 ? index : 0));
+  expect(originals).toHaveLength(points.length);
+  expect(Math.min(...originals)).toBe(shape.first);
   const lastSequence = shape.first + shape.gap;
   const deliveries = options.deliveries ?? points.map(() => shape.delivery);
   expect(deliveries).toHaveLength(points.length);
   const occurrences = new Set([...originals, ...deliveries, lastSequence,
     ...(options.repeats ?? (shape.first === 8 ? [9, 10, 13, 16, 18] : [8, 10, 12, 15, 16]))]);
+  const physicalCase = { chord: envelope.request.chord_lengths![0]!, speed: envelope.request.speeds![0]!, aoa_deg: units[0]!.alpha };
+  const budget = options.adjacentFailure ? resolveSolverCaseAllocations(envelope.request.resources,
+    units.map(unit => ({ ...physicalCase, aoa_deg: unit.alpha })), 2).get(solverBudgetCaseKey(physicalCase)) : undefined;
   const reports: ReturnType<typeof validateProgressiveRemoteReport>[] = [];
   for (let sequence = 1; sequence <= lastSequence; sequence++) {
     const final = sequence === lastSequence;
+    const failed = final || Boolean(options.adjacentFailure && sequence === lastSequence - 1);
     const count = originals.filter(first => first <= sequence).length;
     const sealed = validateProgressiveRemoteReport({
       ...running, executionId, promiseId, assignmentSignature: envelope.contentSignature, sequence,
       status: { ...running.status, job_id: executionId, total_cases: caseCount, completed_cases: count + Number(Boolean(raw)),
-        started_at: "2026-11-10T10:00:00Z", state: final ? "failed" : "running" },
+        started_at: "2026-11-10T10:00:00Z", state: failed ? "failed" : "running",
+        ...(options.adjacentFailure && failed ? {
+          active_solver: options.adjacentFailure === "active-solver" ? "simpleFoam" : null,
+          active_pids: options.adjacentFailure === "active-pids" ? [12345] : [],
+          solver_budget_progress: { version: 1, job_id: executionId, observed_at: "2026-11-10T10:30:00Z",
+            cases: [{ ...physicalCase, solver_active_seconds: 1, limit_seconds: budget!,
+              solver_running: options.adjacentFailure === "running-budget" }] },
+        } : {}) },
       result: (raw && sequence === 1) || (count && occurrences.has(sequence)) ? {
-        ...running.result!, job_id: executionId, state: final ? "failed" : "running",
+        ...running.result!, job_id: executionId, state: failed ? "failed" : "running",
         polars: [{ ...running.result!.polars[0]!, points: [], attempts: [...points.slice(0, count), ...(raw ? [raw] : [])] }],
       } : null,
       stopProof: final ? stop : null,
@@ -1987,6 +2012,31 @@ async function verifyLongDiagnosticRepeatChain(
       sequence, contentSignature: reports[sequence - 1]!.contentSignature });
   }
   const before = await snapshot();
+  if (options.adjacentFailure) {
+    expect(reports[7]!.report.status).toMatchObject({ state: "running", completed_cases: 7, total_cases: 8 });
+    const [observed] = await db.execute(sql`SELECT
+      early.report->'status'=last.report->'status' AS same_status,
+      early.report->'result'=last.report->'result' AS same_result,
+      early.stopped_engine_job_id IS NULL AND early.report->'stopProof'='null'::jsonb AS not_stopped,
+      last.stopped_engine_job_id=${executionId} AND last.report#>>'{stopProof,fence}'='terminal_result' AS real_stop,
+      early.acknowledged_at IS NOT NULL AND last.acknowledged_at IS NOT NULL
+        AND staged_early.content_signature=early.content_signature AND staged_last.content_signature=last.content_signature AS staged,
+      (SELECT count(*)::int FROM progressive_worker_evidence_attempts link
+        WHERE link.sim_job_id=early.sim_job_id AND link.sequence=early.sequence) AS early_points,
+      (SELECT count(*)::int FROM progressive_worker_evidence_attempts link
+        WHERE link.sim_job_id=last.sim_job_id AND link.sequence=last.sequence) AS last_points,
+      (SELECT jsonb_agg(jsonb_build_array(link.result_attempt_id,link.point_content_signature) ORDER BY link.result_attempt_id)
+        FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=early.sim_job_id AND link.sequence=early.sequence)=
+      (SELECT jsonb_agg(jsonb_build_array(link.result_attempt_id,link.point_content_signature) ORDER BY link.result_attempt_id)
+        FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=last.sim_job_id AND link.sequence=last.sequence) AS same_points
+      FROM progressive_worker_reports early JOIN progressive_worker_reports last ON last.sim_job_id=early.sim_job_id
+      JOIN progressive_worker_evidence_receipts staged_early ON (staged_early.sim_job_id,staged_early.sequence)=(early.sim_job_id,early.sequence)
+      JOIN progressive_worker_evidence_receipts staged_last ON (staged_last.sim_job_id,staged_last.sequence)=(last.sim_job_id,last.sequence)
+      WHERE early.sim_job_id=${executionId}::uuid AND early.sequence=${lastSequence - 1} AND last.sequence=${lastSequence}`);
+    expect(observed).toEqual({ same_status: true, same_result: true, not_stopped: true, real_stop: true,
+      staged: true, early_points: 8, last_points: 8, same_points: true });
+    expect(reports[lastSequence - 2]!.report.status).toMatchObject({ state: "failed", completed_cases: 8, total_cases: 8 });
+  }
   const unchangedOwnership = async (connection: DB) => {
     const [current] = await connection.execute(sql`SELECT to_jsonb(p) AS promise,
       (SELECT jsonb_agg(to_jsonb(point) ORDER BY point.aoa_deg) FROM sync_sweep_promise_points point WHERE point.promise_id=p.id) AS points
@@ -1995,7 +2045,25 @@ async function verifyLongDiagnosticRepeatChain(
   };
   const firstOccurrenceOnly = deliveries.every((delivery, index) => delivery === originals[index]);
   const online = await readTerminalDiagnostics(db, executionId, envelope, terminal);
-  if (firstOccurrenceOnly) expect(online.pins).toHaveLength(points.length);
+  if (options.complete) {
+    // Mixed first/delivered sequences must preserve the exact eligibility of
+    // every existing lane, including their different first-occurrence rules.
+    for (const [proof, limit, throughStop, priorMode] of [
+      [online, 8, false, {}],
+      [await readLongTerminalDiagnostics(db, executionId, envelope, terminal, promiseId), 16, false, { longDiagnosticChain: true }],
+      [await readExtendedTerminalDiagnostics(db, executionId, envelope, terminal, promiseId), 32, true, { extendedDiagnosticChain: true }],
+    ] as const) {
+      const expected = attemptIds.slice(0, points.length).filter((_, index) => !options.adjacentFailure &&
+        deliveries[index]! - originals[index]! <= limit &&
+        ((!throughStop && deliveries[index] === originals[index]) || lastSequence - originals[index]! <= limit));
+      expect(proof.pins.map(pin => pin.attempt).sort()).toEqual([...expected].sort());
+      if (expected.length !== points.length) {
+        expect((await reconcileTerminalProgressiveMirror(db, { promiseId, ...priorMode, fetcher: noFetch })).outcome)
+          .toBe("unsettled");
+        expect(await snapshot()).toEqual(before);
+      }
+    }
+  } else if (firstOccurrenceOnly) expect(online.pins).toHaveLength(points.length);
   else {
     expect(online).toEqual({ pins: [], signature: null });
     expect((await reconcileTerminalProgressiveMirror(db, { promiseId, fetcher: noFetch })).outcome).toBe("unsettled");
@@ -2005,6 +2073,14 @@ async function verifyLongDiagnosticRepeatChain(
       .toEqual({ pins: [], signature: null });
     expect((await reconcileTerminalProgressiveMirror(db, { promiseId, longDiagnosticChain: true, fetcher: noFetch })).outcome)
       .toBe("unsettled");
+  }
+  if (options.adjacentFailure && options.adjacentFailure !== "quiet") {
+    // Both reports really carry the same status/result, but an active process
+    // or live measured solver must independently reject the exception.
+    expect(await readMaintenance(db, executionId, envelope, terminal, promiseId)).toEqual({ pins: [], signature: null });
+    expect((await reconcileTerminalProgressiveMirror(db, { promiseId, ...mode, fetcher: noFetch })).outcome).toBe("unsettled");
+    expect(await snapshot()).toEqual(before);
+    return;
   }
   if (shape.gap > maxDistance) {
     let reads = 0;
@@ -2100,18 +2176,34 @@ async function verifyLongDiagnosticRepeatChain(
       expect((await reconcileTerminalProgressiveMirror(altered, { promiseId, ...mode, fetcher: noFetch })).outcome).toBe("unsettled");
     }
   }
-  if ((shape.first === 3 && shape.gap === 13) || (options.extended && shape.gap === 21 && shape.points === 8)) {
+  if ((shape.first === 3 && shape.gap === 13) || (options.extended && shape.gap === 21 && shape.points === 8) ||
+    (options.complete && options.originals && shape.points === 8 && !options.adjacentFailure)) {
     // Admission cannot turn either an ordinary or a named background pass into
     // the operator lane. A mismatched local identity also fails before reads.
     await expect(reconcileTerminalProgressiveMirror(db, { ...mode, fetcher: noFetch }))
       .rejects.toThrow("one explicit maintenance promise ID");
     await expect(reconcileTerminalProgressiveMirror(db, { promiseId, bounded: true, ...mode, fetcher: noFetch }))
       .rejects.toThrow("outside background passes");
-    if (options.extended) {
-      for (const preview of [true, false])
-        await expect(reconcileTerminalProgressiveMirror(db, { promiseId, preview,
-          longDiagnosticChain: true, extendedDiagnosticChain: true, fetcher: noFetch }))
-          .rejects.toThrow("cannot be combined");
+    if (options.extended || options.complete) {
+      const combinations = [
+        { longDiagnosticChain: true, extendedDiagnosticChain: true },
+        ...(options.complete ? [
+          { longDiagnosticChain: true, completeDiagnosticChain: true },
+          { extendedDiagnosticChain: true, completeDiagnosticChain: true },
+          { longDiagnosticChain: true, extendedDiagnosticChain: true, completeDiagnosticChain: true },
+        ] : []),
+      ];
+      for (const preview of [true, false]) {
+        for (const combination of combinations)
+          await expect(reconcileTerminalProgressiveMirror(db, { promiseId, preview, ...combination, fetcher: noFetch }))
+            .rejects.toThrow("cannot be combined");
+        if (options.complete) {
+          await expect(reconcileTerminalProgressiveMirror(db, { preview, ...mode, fetcher: noFetch }))
+            .rejects.toThrow("one explicit maintenance promise ID");
+          await expect(reconcileTerminalProgressiveMirror(db, { promiseId, preview, bounded: true, ...mode, fetcher: noFetch }))
+            .rejects.toThrow("outside background passes");
+        }
+      }
       await expect(reconcileTerminalProgressiveMirror(db, { promiseId: "arbitrary-job-name", ...mode, fetcher: noFetch }))
         .rejects.toThrow("Invalid progressive promise ID");
     }
@@ -2139,7 +2231,7 @@ async function verifyLongDiagnosticRepeatChain(
     for (const status of [403, 404, 503])
       expect((await reconcileTerminalProgressiveMirror(db, { promiseId, ...mode,
         fetcher: async () => new Response(null, { status }) })).outcome).toBe("no-terminal-proof");
-    if (options.extended) {
+    if (options.extended || options.complete) {
       for (const afterProof of [false, true]) await fork(async connection => {
         const claim = () => connection.execute(sql`INSERT INTO sync_remote_result_deliveries
           (promise_id,sim_job_id,result_id,result_attempt_id,aoa_deg,generation_key,state,claim_token,claimed_at,claim_expires_at)
@@ -2164,14 +2256,26 @@ async function verifyLongDiagnosticRepeatChain(
     // Every sequence on both sides of the eight-step boundary must be read and
     // authenticated. Fault injection changes only returned reads, never the
     // immutable source rows or constraints used by the acceptance transaction.
-    const faultSequences = options.extended
+    // Exercise the new mixed history at its original/delivery joins and stop
+    // without multiplying the full existing fault matrix by 43 reports.
+    const completeFaults = new Map<number, readonly string[]>(options.complete ? [
+      [shape.first, ["signature", "association"]],
+      [shape.first + 8, ["missing", "body"]],
+      [originals[3]!, ["payload", "assignment"]],
+      [deliveries[3]!, ["staging", "projection"]],
+      [deliveries[3]! + 1, ["progress", "status engine"]],
+      [originals[6]!, ["restart", "result job"]],
+      [lastSequence, ["missing", "signature", "association"]],
+    ] : []);
+    const faultSequences = options.complete ? [...completeFaults.keys()] : options.extended
       ? [shape.first, ...[8, 16].flatMap(offset => [offset - 1, offset, offset + 1].map(n => shape.first + n)), lastSequence - 1, lastSequence]
       : Array.from({ length: lastSequence - shape.first + 1 }, (_, index) => shape.first + index);
     for (const sequence of faultSequences) {
       for (const fault of ["missing", "body", "signature", "staging", "progress", "restart",
-        "projection", "status engine", "mesh projection", ...(options.extended
+        "projection", "status engine", "mesh projection", ...(options.extended || options.complete
           ? ["assignment", "execution", "promise", "solver", "status job", "result job", "association", "payload"] as const
           : [])] as const) {
+        if (options.complete && !completeFaults.get(sequence)!.includes(fault)) continue;
         if (fault === "progress" && sequence === shape.first) continue;
         if ((fault === "projection" || fault === "mesh projection") && !reports[sequence - 1]!.report.result) continue;
         if (["result job", "association", "payload"].includes(fault) && !reports[sequence - 1]!.report.result) continue;
@@ -2224,7 +2328,9 @@ async function verifyLongDiagnosticRepeatChain(
     }
     // Staging must remain identical in physical generation, including the
     // unstaged empty heartbeat at the join and the repeat after that join.
-    for (const sequence of (options.extended
+    for (const sequence of (options.complete
+      ? [shape.first + 8, shape.first + 9, deliveries[3]!, deliveries[3]! + 1, lastSequence]
+      : options.extended
       ? [shape.first + 8, shape.first + 9, shape.first + 16, shape.first + 17]
       : [shape.first + 8, shape.first + 9])) {
       const sealed = reports[sequence - 1]!;
@@ -2341,6 +2447,96 @@ async function verifyLongDiagnosticRepeatChain(
     } });
     await expect(run(interrupted)).rejects.toBe(failure);
     expect(await snapshot()).toEqual(before);
+  }
+  if (options.adjacentFailure === "quiet") {
+    const penultimate = lastSequence - 1;
+    // Keep the real sealed rows and constraints intact. Authenticate modified
+    // read observations so a refusal cannot depend solely on a stale checksum.
+    for (const [sequence, fault] of [
+      [penultimate, "missing"], [lastSequence, "missing"],
+      [penultimate, "staging"], [lastSequence, "staging"],
+      [penultimate, "association"], [lastSequence, "association"],
+      [penultimate, "stop"], [penultimate - 1, "earlier-terminal"],
+      [penultimate, "cancelled"], [penultimate, "running-result"],
+      [penultimate, "progress"], [penultimate, "time"],
+      [penultimate, "status-engine"], [penultimate, "result-engine"],
+      [penultimate, "result-order"], [penultimate, "stopped-marker"],
+      [lastSequence, "no-stop"], [lastSequence, "cancel-fence"],
+    ] as const) {
+      let alteredTerminal = terminal;
+      const altered = new Proxy(db, { get(target, property) {
+        if (property === "execute") return async (query: SQL) => {
+          const rows = await target.execute(query);
+          if (!dialect.sqlToQuery(query).sql.includes(" AS original")) return rows;
+          return rows.flatMap(row => {
+            const original = row.original as ProgressiveRemoteReport;
+            if (original.sequence !== sequence) return [row];
+            if (fault === "missing") return [];
+            if (fault === "staging") return [{ ...row, staged_signature: null, staged_version: null }];
+            if (fault === "association") return [{ ...row, associations: [] }];
+            if (fault === "stopped-marker") return [{ ...row, stopped_engine_job_id: executionId }];
+            const changed = structuredClone(original);
+            if (fault === "stop") changed.stopProof = stop;
+            else if (fault === "earlier-terminal") {
+              changed.status.state = "failed";
+              changed.result!.state = "failed";
+              changed.status.completed_cases = caseCount;
+            } else if (fault === "cancelled") {
+              changed.status.state = "cancelled";
+              changed.result!.state = "cancelled";
+            } else if (fault === "running-result") changed.result!.state = "running";
+            else if (fault === "progress") changed.status.completed_cases--;
+            else if (fault === "time") changed.status.updated_at = "2026-11-10T12:59:59Z";
+            else if (fault === "status-engine") changed.status.engine = { ...changed.status.engine!, source_revision: "different-status" };
+            else if (fault === "result-engine") changed.result!.engine = { ...changed.result!.engine!, source_revision: "different-result" };
+            else if (fault === "result-order") changed.result!.polars[0]!.attempts!.reverse();
+            else if (fault === "no-stop") changed.stopProof = null;
+            else changed.stopProof = { ...changed.stopProof!, fence: "cancel_marker" };
+            const signature = analysisContentHash(changed);
+            if (sequence === lastSequence) alteredTerminal = {
+              ...terminal, signature, stopSignature: analysisContentHash(changed.stopProof),
+            };
+            return [{ ...row, original: changed, content_signature: signature,
+              staged_signature: row.staged_signature == null ? null : signature }];
+          });
+        };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
+      // Read once to obtain a self-consistent changed final signature where
+      // applicable, then require the fully authenticated variant to fail too.
+      // An earlier failure leaves only the last point's shorter chain proved;
+      // the complete mirror must still decline without changing ownership.
+      const expectedPins = fault === "earlier-terminal" ? 1 : 0;
+      expect((await readMaintenance(altered, executionId, envelope, terminal, promiseId)).pins).toHaveLength(expectedPins);
+      expect((await readMaintenance(altered, executionId, envelope, alteredTerminal, promiseId)).pins).toHaveLength(expectedPins);
+      expect((await reconcileTerminalProgressiveMirror(altered, { promiseId, ...mode, fetcher: noFetch })).outcome).toBe("unsettled");
+      expect(await snapshot()).toEqual(before);
+    }
+    for (const sequence of [penultimate, lastSequence]) await fork(async connection => {
+      expect((await run(connection, false, hub, async () => {
+        await connection.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=acknowledged_at
+          WHERE sim_job_id=${executionId}::uuid AND sequence=${sequence}`);
+      })).outcome).toBe("changed");
+      await unchangedOwnership(connection);
+    });
+    for (const sequence of [penultimate, lastSequence]) await fork(async connection => {
+      expect((await run(connection, false, hub, async () => {
+        const tables = ["progressive_worker_evidence_receipts", "progressive_worker_evidence_attempts", "progressive_worker_hub_receipts"] as const;
+        const rows: unknown[][] = [];
+        for (const table of tables) rows.push((await connection.execute(sql`SELECT to_jsonb(stored) AS row
+          FROM ${sql.identifier(table)} stored WHERE sim_job_id=${executionId}::uuid AND sequence=${sequence}`)).map(row => row.row));
+        await connection.execute(sql`DELETE FROM progressive_worker_evidence_receipts
+          WHERE sim_job_id=${executionId}::uuid AND sequence=${sequence}`);
+        for (const [index, table] of tables.entries())
+          await connection.execute(sql`INSERT INTO ${sql.identifier(table)}
+            SELECT * FROM jsonb_populate_recordset(NULL::${sql.identifier(table)},${JSON.stringify(rows[index])}::jsonb)`);
+        // All stored values and receipts are conserved. Only the immutable
+        // physical staging/association generations changed after the hub read.
+        expect(await snapshot()).toEqual(before);
+      })).outcome).toBe("changed");
+      await unchangedOwnership(connection);
+    });
   }
   if (raw) {
     expect(before[0]!.artifacts).toHaveLength(2);
@@ -2530,7 +2726,7 @@ async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, p
 describe("registered terminal progressive mirror reconciliation", () => {
   type MirrorScenario =
     | { kind: "base" }
-    | { kind: "diagnostic-repeat"; shape: Parameters<typeof verifyDiagnosticRepeatChain>[7]; maintenance?: boolean; extended?: boolean; deliveries?: number[]; repeats?: number[]; raw?: boolean }
+    | ({ kind: "diagnostic-repeat"; shape: Parameters<typeof verifyDiagnosticRepeatChain>[7]; maintenance?: boolean } & DiagnosticChainHistory)
     | { kind: "completed-result"; count: 2 | 3 };
 
   // Every named case owns the same real worker transaction and role teardown.
@@ -2683,7 +2879,7 @@ describe("registered terminal progressive mirror reconciliation", () => {
               await fork((c) => verifyIndependentDiagnosticRepeatChain(c,
                   envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
                   fixture.reports.at(-1)!.text, url, token, scenario.shape,
-                  (scenario.maintenance || scenario.extended)
+                  (scenario.maintenance || scenario.extended || scenario.complete)
                     ? (...args) => verifyLongDiagnosticRepeatChain(scenario, ...args)
                     : verifyDiagnosticRepeatChain));
               return;
@@ -3012,6 +3208,37 @@ describe("registered terminal progressive mirror reconciliation", () => {
     it(
       `settles independent extended maintenance diagnostic repeats (${name})`,
       () => verifyMirror(true, true, { kind: "diagnostic-repeat", shape, extended: true, ...history }),
+      120_000,
+    );
+  }
+
+  for (const { name, shape, ...history } of [
+    { name: "FX79W660A, 43 reports with mixed first and late deliveries", shape: { points: 8, first: 5, delivery: 5, gap: 38 },
+      originals: [5, 11, 16, 22, 27, 32, 37, 43], deliveries: [5, 11, 16, 32, 32, 32, 37, 43],
+      repeats: [5, 11, 16, 22, 27, 32, 37, 43], raw: true },
+    { name: "direct delivery with a sixty-three-step tail", shape: { points: 1, first: 1, delivery: 1, gap: 63 },
+      repeats: [1, 9, 17, 25, 33, 41, 49, 57, 64] },
+    { name: "eight points share sixty-four reads at distance sixty-three", shape: { points: 8, first: 1, delivery: 64, gap: 63 },
+      repeats: [1, 9, 17, 25, 33, 41, 49, 57, 64] },
+    { name: "direct delivery with a sixty-four-step tail refusal", shape: { points: 1, first: 1, delivery: 1, gap: 64 },
+      repeats: [1, 9, 17, 25, 33, 41, 49, 57, 65] },
+    { name: "sixty-four-step delivery refusal", shape: { points: 1, first: 1, delivery: 65, gap: 64 },
+      repeats: [1, 9, 17, 25, 33, 41, 49, 57, 65] },
+  ]) {
+    it(
+      `settles independent complete maintenance diagnostic repeats (${name})`,
+      () => verifyMirror(true, true, { kind: "diagnostic-repeat", shape, complete: true, ...history }),
+      120_000,
+    );
+  }
+
+  for (const adjacentFailure of ["quiet", "active-solver", "active-pids", "running-budget"] as const) {
+    it(
+      `authenticates one adjacent failed observation before the real stop (${adjacentFailure})`,
+      () => verifyMirror(true, true, { kind: "diagnostic-repeat", complete: true, adjacentFailure,
+        shape: { points: 8, first: 1, delivery: 10, gap: 9 },
+        originals: [1, 2, 3, 4, 5, 6, 8, 9], deliveries: Array(8).fill(10),
+        repeats: [1, 2, 3, 4, 5, 6, 8, 9, 10] }),
       120_000,
     );
   }
