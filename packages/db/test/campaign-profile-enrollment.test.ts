@@ -11183,6 +11183,7 @@ describe("bounded progressive numerical recovery", () => {
     { label: "first rhoSimpleFoam material failure", speed: 166.19473, failure: "material_domain" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
     { label: "one trailing proven cancellation", speed: 32.19474, failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: true, guards: false },
     { label: "latest of two hard failures", speed: 32.19478, failure: "hard_solver" as const, physicalFailures: 2 as const, trailingNoStart: false, guards: false },
+    { label: "reported sibling recovers while an omitted angle remains ineligible", speed: 32.19479, failure: "hard_solver" as const, omitLast: true, guards: false },
     { label: "second material failure remains ineligible", speed: 166.19480, failure: "material_domain" as const, physicalFailures: 2 as const, expectIneligible: true, guards: false },
     { label: "two proven cancellations exhaust the limit", speed: 32.19481, failure: "hard_solver" as const, trailingNoStart: true, secondNoStart: true, expectIneligible: true, guards: false },
   ])("uses only eligible targeted diagnostics through real claim and composition ($label)", async options => {
@@ -11212,7 +11213,6 @@ describe("bounded progressive numerical recovery", () => {
     { label: "material failure from simpleFoam", speed: 32.19482, failure: "material_domain" as const },
     { label: "supersonic target", speed: 400.19483, failure: "hard_solver" as const },
     { label: "unstructured error text", speed: 32.19484, failure: "hard_solver" as const, unstructured: true },
-    { label: "omitted angle", speed: 32.19479, failure: "hard_solver" as const, omitLast: true },
     { label: "omitted terminal point", speed: 32.19485, failure: "hard_solver" as const, omitTerminal: true },
   ])("refuses an ineligible targeted diagnostic ($label)", async options => {
     const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
@@ -11708,18 +11708,19 @@ describe("bounded progressive numerical recovery", () => {
           sql`UPDATE progressive_cfd_recovery_plans SET reason = 'needs_urans' WHERE id = ${plans[0].id}`,
         ),
       ).rejects.toThrow();
-      for (const scenario of ["neither", "both", "missing-receipt", "diagnostic-targeted"]) {
+      for (const scenario of ["neither", "both", "missing-receipt", "targeted-missing-receipt", "unsupported-targeted-reason"]) {
         const invalid = { ...plans[0],
           diagnostic_attempt_id: scenario === "both" ? ids.at(-1) : null,
           diagnostic_point_content_signature: scenario === "neither" ? null : "0".repeat(64),
-          ...(scenario === "diagnostic-targeted" ? { scope: "targeted" } : {}),
+          ...(scenario === "targeted-missing-receipt" || scenario === "unsupported-targeted-reason" ? { scope: "targeted" } : {}),
+          ...(scenario === "unsupported-targeted-reason" ? { reason: "needs_urans" } : {}),
         };
         await expect(db.transaction(async (transaction) => {
           await transaction.execute(sql`DELETE FROM progressive_cfd_recovery_plans WHERE id=${plans[0].id}::uuid`);
           await transaction.execute(sql`INSERT INTO progressive_cfd_recovery_plans
             SELECT * FROM jsonb_populate_record(NULL::progressive_cfd_recovery_plans,${JSON.stringify(invalid)}::jsonb)`);
-        })).rejects.toThrow(scenario === "missing-receipt" ? "progressive_cfd_recovery_plans_diagnostic_source_fk"
-          : scenario === "diagnostic-targeted" ? "progressive_cfd_recovery_plans_diagnostic_receipt_check"
+        })).rejects.toThrow(scenario === "missing-receipt" || scenario === "targeted-missing-receipt" ? "progressive_cfd_recovery_plans_diagnostic_source_fk"
+          : scenario === "unsupported-targeted-reason" ? "progressive_cfd_recovery_plans_diagnostic_receipt_check"
           : "progressive_cfd_recovery_plans_diagnostic_source_check");
       }
       expect(

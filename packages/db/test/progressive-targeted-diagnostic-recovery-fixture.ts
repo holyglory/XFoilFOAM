@@ -201,7 +201,10 @@ async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
   const earlier: ProgressiveRemoteReport = {
     version: 1,solverId: envelope.solverId,promiseId: envelope.promiseId,executionId,
     assignmentSignature: envelope.contentSignature,sequence: 1,
-    status: { job_id: executionId,state: "running",completed_cases: attempted.length,total_cases: envelope.scope.units.length,engine: result.engine },
+    status: { job_id: executionId,state: "running",completed_cases: attempted.length,total_cases: envelope.scope.units.length,engine: result.engine,
+      solver_budget_progress: { version: 1,job_id: executionId,observed_at: new Date().toISOString(),
+        cases: attempted.map(unit => ({ chord: polar.chord,speed: polar.speed,aoa_deg: unit.alpha,
+          solver_active_seconds: 7,limit_seconds: unit.activeBudgetSeconds,solver_running: false })) } },
     result,stopProof: null,
   };
   // The receipt anchors the earlier signed running report. The terminal report
@@ -216,6 +219,19 @@ async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
     namespace_verified: true,remaining: [],observed_at: new Date().toISOString(),error: null,
     fence: "terminal_result",ownership_basis: "recorded_execution_namespace" };
   await deliver(db,envelope,[earlier,final]);
+  // The repeated signed observation charges each physical attempt once. An
+  // omitted angle has neither measured runtime nor a diagnostic point.
+  const charged = await db.execute(sql`SELECT unit_id,active_seconds FROM progressive_cfd_attempts
+    WHERE sim_job_id=${executionId}::uuid ORDER BY unit_id`);
+  expect(charged).toEqual(envelope.scope.units.map(unit => ({ unit_id: unit.unitId,
+    active_seconds: attempted.some(source => source.unitId === unit.unitId) ? 7 : 0 }))
+    .sort((left,right) => left.unit_id.localeCompare(right.unit_id)));
+  const runtime = await db.execute(sql`SELECT progress.attempt_token,progress.active_seconds,progress.limit_seconds,progress.solver_running
+    FROM progressive_cfd_runtime_progress progress JOIN progressive_cfd_attempts attempt ON attempt.token=progress.attempt_token
+    WHERE attempt.sim_job_id=${executionId}::uuid ORDER BY progress.attempt_token`);
+  expect(runtime).toEqual(attempted.map(unit => ({ attempt_token: unit.token,active_seconds: 7,
+    limit_seconds: unit.activeBudgetSeconds,solver_running: false }))
+    .sort((left,right) => left.attempt_token.localeCompare(right.attempt_token)));
   const receipts = await issueProgressiveRemoteDiagnosticReceipts(db,executionId);
   expect(receipts).toHaveLength(failure === "deterministic_mesh" || options.unstructured ? 0 : attempted.length);
   for (const receipt of receipts) expect(receipt).toMatchObject({
@@ -298,12 +314,12 @@ export async function verifyTargetedDiagnosticRetries(
   db: DB,
   initial: Envelope,
   options: { failure: "hard_solver" | "material_domain"; physicalFailures?: 1 | 2; trailingNoStart?: boolean;
-    secondNoStart?: boolean; expectIneligible?: boolean; guards?: boolean },
+    secondNoStart?: boolean; expectIneligible?: boolean; guards?: boolean; omitLast?: boolean },
 ) {
   await rollback(db,"Restore targeted diagnostic retry journey",async connection => {
     expect(initial.scope.stage).toBe(2);
     const originalRecipes = await connection.execute(sql`SELECT id,recipe FROM progressive_cfd_units WHERE id IN (${unitIds(initial)}) ORDER BY id`);
-    let parent = await diagnosticParent(connection,initial,options.failure);
+    let parent = await diagnosticParent(connection,initial,options.failure,options);
     await pending(connection,parent.envelope);
     if (options.physicalFailures === 2) {
       const unchanged = await claim(connection,parent.envelope);
@@ -340,7 +356,8 @@ export async function verifyTargetedDiagnosticRetries(
       await assertNoDiagnosticPublication(connection,envelope);
       return;
     }
-    const expectedEligible = envelope.scope.units.length;
+    const eligibleUnits = options.omitLast ? envelope.scope.units.slice(0,-1) : envelope.scope.units;
+    const expectedEligible = eligibleUnits.length;
     const operation = { simJobId: envelope.scope.executionId,mode: "dry-run" as const };
     const before = await protectedState(connection,envelope);
     expect(await plans(connection,envelope)).toEqual([]);
@@ -369,6 +386,7 @@ export async function verifyTargetedDiagnosticRetries(
     expect(await protectedState(connection,envelope)).toEqual(before);
     const created = await plans(connection,envelope);
     expect(created).toHaveLength(expectedEligible);
+    expect(created.map(plan => plan.unit_id).sort()).toEqual(eligibleUnits.map(unit => unit.unitId).sort());
     for (const plan of created) {
       const original = originalRecipes.find(unit => unit.id === plan.unit_id)!;
       const source = envelope.scope.units.find(unit => unit.unitId === plan.unit_id)!;
@@ -391,10 +409,12 @@ export async function verifyTargetedDiagnosticRetries(
     expect(await protectedState(connection,envelope)).toEqual(before);
     const leases = await claim(connection,envelope,true);
     expect(leases).toHaveLength(expectedEligible);
+    expect(leases.map(lease => lease.id).sort()).toEqual(eligibleUnits.map(unit => unit.unitId).sort());
     for (const lease of leases) {
       const plan = created.find(plan => plan.unit_id === lease.id)!;
       expect(lease).toMatchObject({ recoveryPlanId: plan.id,recoveryParentJobId: envelope.scope.executionId,recipe: plan.recipe });
       const [unit] = await connection.execute(sql`SELECT active_seconds,active_budget_seconds FROM progressive_cfd_units WHERE id=${lease.id}::uuid`);
+      expect(Number(unit.active_seconds)).toBe(7 * (options.physicalFailures ?? 1));
       expect(lease.remainingActiveSeconds).toBe(Number(unit.active_budget_seconds)-Number(unit.active_seconds));
       expect(lease.physical).toEqual(leases[0].physical);
     }
@@ -411,6 +431,9 @@ export async function verifyTargetedDiagnosticRetries(
     expect(composed.request.roughness).toEqual(initial.request.roughness);
     expect(composed.request.aoa?.angles).toEqual(leases.map(unit => unit.alpha).sort((a,b) => a-b));
     expect(composed.request.resources?.case_solver_budget_seconds).toBe(leases[0].remainingActiveSeconds);
+    if (options.omitLast) expect(await connection.execute(sql`SELECT state,active_seconds,lease_owner,lease_token,lease_until
+      FROM progressive_cfd_units WHERE id=${envelope.scope.units.at(-1)!.unitId}::uuid`))
+      .toEqual([{ state: "pending",active_seconds: 0,lease_owner: null,lease_token: null,lease_until: null }]);
     expect(await connection.execute(sql`SELECT id,recipe FROM progressive_cfd_units WHERE id IN (${unitIds(initial)}) ORDER BY id`)).toEqual(originalRecipes);
     expect(await plans(connection,envelope)).toEqual(created);
     await assertNoDiagnosticPublication(connection,envelope);
@@ -434,6 +457,7 @@ async function verifyGuards(db: DB, parent: Awaited<ReturnType<typeof diagnostic
     ["live lease owner",db => db.execute(sql`UPDATE progressive_cfd_units SET lease_owner='new-owner' WHERE id IN (${unitIds(envelope)})`)],
     ["deferred retry",db => db.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id IN (${unitIds(envelope)})`)],
     ["remaining allocation exhausted",db => db.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id IN (${unitIds(envelope)})`)],
+    ["diagnostic time exceeds charged attempt",db => db.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=6 WHERE sim_job_id=${executionId}::uuid`)],
     ["hard attempt ceiling",db => db.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id IN (${unitIds(envelope)})`)],
     ["unknown missing attempt history",db => db.execute(sql`UPDATE progressive_cfd_units SET attempts=attempts+1 WHERE id IN (${unitIds(envelope)})`)],
     ["precise work",db => db.execute(sql`UPDATE progressive_work SET stage=3 WHERE id=(SELECT work_id FROM progressive_cfd_units WHERE id=${unitId}::uuid)`)],
@@ -664,7 +688,7 @@ async function verifyNoStartGuards(db: DB,parent: Envelope,cancelled: Envelope) 
 }
 
 export async function verifyTargetedDiagnosticRefusal(
-  db: DB,envelope: Envelope,options: { failure: Failure; originalSweep?: boolean; unstructured?: boolean; omitLast?: boolean; omitTerminal?: boolean },
+  db: DB,envelope: Envelope,options: { failure: Failure; originalSweep?: boolean; unstructured?: boolean; omitTerminal?: boolean },
 ) {
   await rollback(db,"Restore ineligible diagnostic retry journey",async connection => {
     const parent = await diagnosticParent(connection,envelope,options.failure,options);
