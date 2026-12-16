@@ -80,12 +80,67 @@ type Ordinary = { remote: Remote; memberSetSha256: string; memberCount: number;
   sample: { path: string; sha256: string; byteSize: number }; files: number; bytes: number };
 type Ready = { port: number; pins: ProcessorProbePins; manifestSha256: string; archiveSha256: string; memberSetSha256: string };
 
+type JourneyStep = "probe" | "worker-route" | "hub-route" | "hub-snapshot" | "hub-dispatch"
+  | "hub-reports" | "hub-progress" | "hub-promise-open" | "hub-point" | "hub-upload"
+  | "hub-artifact" | "hub-bind" | "hub-promise-close" | "hub-point-close" | "hub-fetch" | "hub-body"
+  | "db-snapshot" | "db-read-only-enable" | "db-read-only-check" | "db-authority"
+  | "db-read" | "db-preview" | "ordinary-download" | "ordinary-replay" | "ordinary-restore"
+  | "worker-fetch" | "processor-fetch" | "processor-body" | "processor-frame" | "processor-native" | "after-native";
+type JourneyDiagnostic = { step: JourneyStep; state: "entered" | "passed" | "failed"; status?: number; pgCode?: string };
+// Only return literals from this whitelist, including through Drizzle's cause.
+// Never retain error messages, SQL/parameters, child output, URLs or stacks.
+function safePgCode(error: unknown): string {
+  for (let depth = 0; depth < 4 && error && typeof error === "object"; depth++) {
+    const { code, cause } = error as { code?: unknown; cause?: unknown };
+    switch (code) {
+      case "22003": return "22003";
+      case "22023": return "22023";
+      case "22P02": return "22P02";
+      case "23502": return "23502";
+      case "23503": return "23503";
+      case "23505": return "23505";
+      case "23514": return "23514";
+      case "25001": return "25001";
+      case "25006": return "25006";
+      case "25P02": return "25P02";
+      case "40001": return "40001";
+      case "40P01": return "40P01";
+      case "42501": return "42501";
+      case "42601": return "42601";
+      case "42703": return "42703";
+      case "42804": return "42804";
+      case "42883": return "42883";
+      case "42P01": return "42P01";
+      case "42P18": return "42P18";
+      case "55P03": return "55P03";
+      case "57014": return "57014";
+      case "P0001": return "P0001";
+    }
+    error = cause;
+  }
+  return "unclassified";
+}
+
 afterAll(async () => {
   await client.sql.end();
   const { closeDatabasePools } = await import("../src/db");
   await closeDatabasePools();
 });
 afterEach(() => { connection.db = null; vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+it("keeps journey PostgreSQL diagnostics limited to fixed codes through bounded causes", () => {
+  const privateFields = { message: "private fixture detail", stack: "private fixture stack",
+    query: "private fixture SQL", parameters: ["private fixture payload"] };
+  expect(safePgCode({ ...privateFields, code: "42501" })).toBe("42501");
+  expect(safePgCode({ ...privateFields, cause: { ...privateFields, code: "25006" } })).toBe("25006");
+  expect(safePgCode({ ...privateFields, code: "private fixture code" })).toBe("unclassified");
+  expect(safePgCode({ ...privateFields, code: { toString: () => "42501" } })).toBe("unclassified");
+  expect(safePgCode({ code: "ZZ999" })).toBe("unclassified");
+  expect(safePgCode(null)).toBe("unclassified");
+  const cyclic: { cause?: unknown } = {};
+  cyclic.cause = cyclic;
+  expect(safePgCode(cyclic)).toBe("unclassified");
+});
 
 it("proves one exact registered processor bundle across both Node gateways and both real native restores, then fails closed on tampering and post-transfer changes", async () => {
   if (!process.env.DEVCOORDINATOR_RUN_ID || !process.env.DEVCOORDINATOR_DIAGNOSTICS_DIR)
@@ -124,10 +179,22 @@ it("proves one exact registered processor bundle across both Node gateways and b
   vi.stubEnv("AIRFOILFOAM_RETENTION_PYTHON", python);
   const savedEngine = env.engineUrl, savedControl = env.engineControlPlaneToken;
   env.engineControlPlaneToken = processorControlToken;
+  let diagnostics: JourneyDiagnostic[] | undefined;
+  const note = (step: JourneyStep, state: JourneyDiagnostic["state"], status?: number, error?: unknown) => {
+    diagnostics?.push({ step, state, ...(status === undefined ? {} : { status }),
+      ...(state === "failed" ? { pgCode: safePgCode(error) } : {}) });
+  };
+  const step = async <T>(label: JourneyStep, operation: () => Promise<T>): Promise<T> => {
+    note(label, "entered");
+    try { const result = await operation(); note(label, "passed"); return result; }
+    catch (error) { note(label, "failed", undefined, error); throw error; }
+  };
   const hub = Fastify({ logger: false, forceCloseConnections: true });
   const worker = Fastify({ logger: false, forceCloseConnections: true });
-  hub.addHook("onRequest", (_req, _reply, done) => service.run("hub", done));
-  worker.addHook("onRequest", (_req, _reply, done) => service.run("remote-solver", done));
+  hub.addHook("onRequest", (_req, _reply, done) => { note("hub-route", "entered"); service.run("hub", done); });
+  worker.addHook("onRequest", (_req, _reply, done) => { note("worker-route", "entered"); service.run("remote-solver", done); });
+  hub.addHook("onError", async (_req, _reply, error) => { note("hub-route", "failed", undefined, error); });
+  worker.addHook("onError", async (_req, _reply, error) => { note("worker-route", "failed", undefined, error); });
   let engine: ReturnType<typeof spawn> | undefined;
   let engineExit: Promise<unknown> | undefined;
   let lines: ReturnType<typeof createInterface> | undefined;
@@ -231,23 +298,31 @@ it("proves one exact registered processor bundle across both Node gateways and b
       async function hubRequest(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
         const rollback = new Error("Rollback independent hub role snapshot");
         let response: Response | undefined;
+        let hubStep: JourneyStep = "hub-snapshot";
+        note(hubStep, "entered");
         try {
           await db.transaction(async raw => {
             const tx = raw as unknown as DB;
             connection.db = tx;
+            hubStep = "hub-dispatch"; note(hubStep, "entered");
             await tx.execute(sql`INSERT INTO progressive_remote_dispatches
               (sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
               VALUES(${jobId}::uuid,${f.promise}::uuid,${solver}::uuid,1,${assignment},${JSON.stringify(envelope)}::jsonb)`);
+            hubStep = "hub-reports"; note(hubStep, "entered");
             await tx.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
               SELECT sim_job_id,sequence,content_signature,public.resolve_progressive_report(report,result_payload_hash)
               FROM progressive_worker_reports WHERE sim_job_id=${jobId}::uuid ORDER BY sequence`);
+            hubStep = "hub-progress"; note(hubStep, "entered");
             await tx.execute(sql`INSERT INTO progressive_remote_progress_receipts(sim_job_id,sequence,content_signature)
               SELECT sim_job_id,sequence,content_signature FROM progressive_remote_reports WHERE sim_job_id=${jobId}::uuid`);
+            hubStep = "hub-promise-open"; note(hubStep, "entered");
             await tx.execute(sql`UPDATE sync_sweep_promises SET status='active',"expiresAt"=clock_timestamp()+interval '1 hour' WHERE id=${f.promise}::uuid`);
             const pointId = randomUUID();
+            hubStep = "hub-point"; note(hubStep, "entered");
             await tx.execute(sql`INSERT INTO sync_sweep_promise_points(id,promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
               SELECT ${pointId}::uuid,id,airfoil_id,simulation_preset_revision_id,${receipt.source.aoaDeg},'active'
               FROM sync_sweep_promises WHERE id=${f.promise}::uuid`);
+            hubStep = "hub-upload"; note(hubStep, "entered");
             await tx.insert(syncBrokeredEvidenceUploads).values({ id: upload, idempotencyKey: randomUUID(), promiseId: f.promise,
               promisePointId: pointId, solverId: solver, sourceInstanceId: instance, remoteResultId: canonical.resultId,
               remoteResultAttemptId: canonical.resultAttemptId, aoaDeg: receipt.source.aoaDeg, engineJobId: jobId,
@@ -256,20 +331,29 @@ it("proves one exact registered processor bundle across both Node gateways and b
               objectKey: ordinary.remote.objectKey, generation: ordinary.remote.generation, crc32c: ordinary.remote.crc32c,
               tarSha256: ordinary.remote.tarSha256, tarByteSize: ordinary.remote.tarByteSize,
               manifestSha256: ordinary.remote.manifestSha256, manifestByteSize: ordinary.remote.manifestByteSize };
+            hubStep = "hub-artifact"; note(hubStep, "entered");
             await tx.execute(sql`UPDATE solver_evidence_artifacts SET storage_key=${ordinary.remote.objectKey},metadata=${JSON.stringify(metadata)}::jsonb
               WHERE id=${artifact}::uuid`);
+            hubStep = "hub-bind"; note(hubStep, "entered");
             await tx.execute(sql`UPDATE sync_brokered_evidence_uploads SET state='bound',bound_at=clock_timestamp(),
               canonical_result_id=${canonical.resultId}::uuid,canonical_result_attempt_id=${canonical.resultAttemptId}::uuid,
               canonical_artifact_id=${artifact}::uuid WHERE id=${upload}::uuid`);
+            hubStep = "hub-promise-close"; note(hubStep, "entered");
             await tx.execute(sql`UPDATE sync_sweep_promises SET status='expired',"expiresAt"='2026-01-01'::timestamptz WHERE id=${f.promise}::uuid`);
+            hubStep = "hub-point-close"; note(hubStep, "entered");
             await tx.execute(sql`UPDATE sync_sweep_promise_points SET status='expired' WHERE id=${pointId}::uuid`);
+            hubStep = "hub-fetch"; note(hubStep, "entered");
             const incoming = await networkFetch(input, init);
+            note(hubStep, "passed", incoming.status);
+            hubStep = "hub-body"; note(hubStep, "entered");
             const bytes = await incoming.arrayBuffer();
+            note(hubStep, "passed");
             response = new Response(bytes, { status: incoming.status, headers: incoming.headers });
             throw rollback;
           });
-        } catch (error) { if (error !== rollback) throw error; }
-        finally { connection.db = db; }
+        } catch (error) {
+          if (error !== rollback) { note(hubStep, "failed", undefined, error); throw error; }
+        } finally { connection.db = db; }
         if (!response) throw Error("Hub did not finish its exact role snapshot");
         return response;
       }
@@ -337,17 +421,21 @@ it("proves one exact registered processor bundle across both Node gateways and b
         if (url === hubOrigin + "/api/sync/v1/evidence-uploads/" + f.upload + "/download") {
           expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(processorFixtureToken);
           ordinaryReads++;
+          note("ordinary-download", "passed", 200);
           return new Response(ordinaryBytes, { headers: { "content-type": "application/zstd",
             "content-length": String(ordinaryBytes.length), "x-content-sha256": ordinary.remote.storedSha256,
             "x-gcs-generation": ordinary.remote.generation } });
         }
-        if (url.endsWith("/processor-working-files/read")) processorReads++;
+        if (url.endsWith("/processor-working-files/read")) { processorReads++; note("processor-fetch", "entered"); }
         if (url.startsWith(hubOrigin + "/api/sync/v1/progressive-executions/")) return hubRequest(input, init);
-        return networkFetch(input, init);
+        const response = await step("processor-fetch", () => networkFetch(input, init));
+        note("processor-fetch", "passed", response.status);
+        return response;
       });
       const backend: ClosedProgressiveBackend = {
         async reclaimClosedProgressiveFiles(jobId, manifests, apply, readbacks) {
           replayCalls++;
+          note("ordinary-replay", "entered");
           expect(jobId).toBe(f.job);
           expect(apply).toBeUndefined();
           expect(readbacks).toBeUndefined();
@@ -371,7 +459,8 @@ it("proves one exact registered processor bundle across both Node gateways and b
           expect(bytes).toEqual(ordinaryBytes);
           const path = join(work, "ordinary-transfer-" + restored++ + ".tar.zst");
           await writeFile(path, bytes);
-          try { return JSON.parse((await nativeCommand("restore", path)).stdout) as VerifiedArchiveRestore; }
+          try { return await step("ordinary-restore", async () =>
+            JSON.parse((await nativeCommand("restore", path)).stdout) as VerifiedArchiveRestore); }
           finally { await rm(path); }
         },
       };
@@ -383,6 +472,7 @@ it("proves one exact registered processor bundle across both Node gateways and b
       const dbQueries: string[] = [];
       async function run(options: { tamper?: boolean; afterNative?: () => Promise<void>; pins?: ProcessorProbePins } = {}) {
         let result: ProcessorProbeResult | undefined, failure: unknown;
+        diagnostics = [];
         // This read-only connection facade runs every actual SQL operation and
         // preview transaction with PostgreSQL transaction_read_only=on. Role
         // fixture setup happens outside that facade and is always rolled back.
@@ -390,29 +480,34 @@ it("proves one exact registered processor bundle across both Node gateways and b
           const savepoint = new Error("Rollback read-only query snapshot");
           let value: T | undefined, error: unknown;
           try {
+            note("db-snapshot", "entered");
             await f.db.transaction(async transaction => {
               const tx = transaction as unknown as DB;
-              await tx.execute(sql`SELECT set_config('transaction_read_only','on',true)`);
-              const [mode] = await tx.execute(sql`SELECT current_setting('transaction_read_only') AS mode`);
+              await step("db-read-only-enable", () => Promise.resolve(tx.execute(sql`SELECT set_config('transaction_read_only','on',true)`)));
+              const [mode] = await step("db-read-only-check", () => Promise.resolve(tx.execute(sql`SELECT current_setting('transaction_read_only') AS mode`)));
               expect(mode.mode).toBe("on");
               try { value = await operation(tx); } catch (caught) { error = caught; }
               throw savepoint;
             });
-          } catch (caught) { if (caught !== savepoint) throw caught; }
+          } catch (caught) {
+            if (caught !== savepoint) { note("db-snapshot", "failed", undefined, caught); throw caught; }
+          }
           if (error) throw error;
           return value as T;
         }
         const guarded = new Proxy(f.db, { get(target, key) {
           if (key === "execute") return async (...args: Parameters<DB["execute"]>) => {
             const query = new PgDialect().sqlToQuery(args[0]);
-            if (query.sql.includes("current_setting('transaction_read_only')='on'")) dbQueries.push(query.sql);
-            return readOnly(tx => Promise.resolve(tx.execute(...args)));
+            const authority = query.sql.includes("current_setting('transaction_read_only')='on'");
+            if (authority) dbQueries.push(query.sql);
+            return step(authority ? "db-authority" : "db-read", () => readOnly(tx => Promise.resolve(tx.execute(...args))));
           };
-          if (key === "transaction") return (callback: (tx: DB) => Promise<unknown>) => readOnly(callback);
+          if (key === "transaction") return (callback: (tx: DB) => Promise<unknown>) => step("db-preview", () => readOnly(callback));
           return Reflect.get(target, key);
         } });
         const verify = async (pins: ProcessorProbePins, response: Response, signal: AbortSignal) => {
-          const bytes = Buffer.from(await response.arrayBuffer());
+          const bytes = Buffer.from(await step("processor-body", () => response.arrayBuffer()));
+          note("processor-frame", "entered", response.status);
           expect(bytes).toEqual(expectedFrame);
           expect(response.status).toBe(200);
           expect(response.headers.get("content-type")).toBe("application/octet-stream");
@@ -422,20 +517,31 @@ it("proves one exact registered processor bundle across both Node gateways and b
           expect([...response.headers.keys()].some(key => /bucket|object-key|gcs|authorization|solver-token/.test(key))).toBe(false);
           const supplied = Buffer.from(bytes);
           if (options.tamper) supplied[archiveOffset + 8] = supplied[archiveOffset + 8]! ^ 1;
-          const proof = await native.verify(pins, new Response(supplied, { status: 200, headers: response.headers }), signal);
+          const proof = await step("processor-native", () => native.verify(pins, new Response(supplied, { status: 200, headers: response.headers }), signal));
           nativeProofs.push(proof);
-          await options.afterNative?.();
+          await step("after-native", async () => { await options.afterNative?.(); });
           return proof;
         };
         try {
+          note("probe", "entered");
           result = await probeProcessorWorkingFiles(guarded, backend, options.pins ?? request,
             { available: () => native.available(), verify }, AbortSignal.timeout(90_000), async (input, init) => {
               expect(String(input)).toBe(PROCESSOR_PROBE_URL);
               expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + processorControlToken);
-              return globalThis.fetch(workerOrigin + "/internal/processor-working-files/source", init);
+              const response = await step("worker-fetch", () => globalThis.fetch(workerOrigin + "/internal/processor-working-files/source", init));
+              note("worker-fetch", "passed", response.status);
+              return response;
             });
         } catch (error) { failure = error; }
-        if (failure) throw failure;
+        const trace = diagnostics;
+        diagnostics = undefined;
+        if (failure) {
+          // Only unexpected positive-path refusals emit this literal-only trace.
+          // The original sanitized product exception and all strict assertions survive.
+          if (!options.tamper && !options.afterNative && !options.pins)
+            console.error("Processor journey unexpected refusal " + JSON.stringify(trace));
+          throw failure;
+        }
         return result;
       }
       const expected: ProcessorProbeResult = { version: 1, preview: true, verified: true,
