@@ -260,7 +260,11 @@ export async function verifyDiagnosticMirror(
         "assignment",
         "point",
         "missing",
-        ...(chain ? ["restart", "early terminal", "regressed progress", "projection"] : []),
+        ...(chain ? ["restart", "early terminal", "regressed progress"] : []),
+        "projection",
+        "result engine metadata",
+        "status engine",
+        "mesh projection",
       ];
       for (const fault of faults) {
         const context = `diagnostic shape=${shape}, sequence=${sequence}, fault=${fault}`;
@@ -271,10 +275,42 @@ export async function verifyDiagnosticMirror(
           if (competing.result) competing.result.state = "failed";
           competing.stopProof = last.report.stopProof;
         } else if (fault === "regressed progress") competing.status.completed_cases = 0;
-        else if (fault === "projection") {
+        else if (fault === "projection" || fault === "result engine metadata") {
           // Point identity stays exact while its report-level provenance drifts.
-          if (competing.result) competing.result.engine = { ...competing.result.engine!, build_id: "different-runtime" };
+          if (competing.result) competing.result.engine = { ...competing.result.engine!,
+            ...(fault === "projection" ? { build_id: "different-runtime" } : { source_revision: "different-source" }) };
           else competing.result = staged.report.result;
+          if (!heartbeat) {
+            const before = progressiveReportedPointSources(sealed.report.result!);
+            const after = progressiveReportedPointSources(competing.result!);
+            expect(after.map(s => s.contentSignature), `${context}: unchanged point identities`)
+              .toEqual(before.map(s => s.contentSignature));
+            expect(analysisContentHash(competing.status.engine), `${context}: unchanged status engine`)
+              .toBe(analysisContentHash(sealed.report.status.engine));
+            for (const [index, s] of after.entries()) {
+              const original = progressiveRemotePointProjection({ ...before[index]!, envelope, report: sealed.report });
+              const changed = progressiveRemotePointProjection({ ...s, envelope, report: competing });
+              expect(changed.evidencePayload, `${context}: unchanged evidence payload`).toEqual(original.evidencePayload);
+              expect(changed.engine, `${context}: point engine overrides result engine`).toEqual(s.point.engine);
+            }
+          }
+        } else if (fault === "status engine") {
+          competing.status.engine = { ...competing.status.engine!, source_revision: "different-status-source" };
+        } else if (fault === "mesh projection") {
+          if (competing.result) competing.result.mesh_recovery_version = (competing.result.mesh_recovery_version ?? 0) + 1;
+          else competing.result = staged.report.result;
+          if (!heartbeat) {
+            const before = progressiveReportedPointSources(sealed.report.result!);
+            const after = progressiveReportedPointSources(competing.result!);
+            expect(after.map(s => s.contentSignature), `${context}: unchanged point identities`)
+              .toEqual(before.map(s => s.contentSignature));
+            expect(competing.result!.engine, `${context}: unchanged result engine`).toEqual(sealed.report.result!.engine);
+            for (const [index, s] of after.entries()) {
+              const original = progressiveRemotePointProjection({ ...before[index]!, envelope, report: sealed.report });
+              const changed = progressiveRemotePointProjection({ ...s, envelope, report: competing });
+              expect(changed.evidencePayload, `${context}: changed mesh projection`).not.toEqual(original.evidencePayload);
+            }
+          }
         } else if (heartbeat) competing.result = staged.report.result;
         else competing.result!.polars[0]!.attempts![0]!.error = "different signed failure";
         const competingSignature = analysisContentHash(competing);
@@ -285,7 +321,7 @@ export async function verifyDiagnosticMirror(
                 const rows = await target.execute(query);
                 const text = dialect.sqlToQuery(query).sql;
                 if (
-                  fault === "point" &&
+                  ["point", "projection", "result engine metadata", "status engine", "mesh projection"].includes(fault) &&
                   sequence === deliverySequence &&
                   text.includes(" AS receipt_sha")
                 )
@@ -305,7 +341,8 @@ export async function verifyDiagnosticMirror(
                   const changed = structuredClone(original);
                   if (fault === "assignment")
                     changed.assignmentSignature = "0".repeat(64);
-                  else if (["point", "restart", "early terminal", "regressed progress", "projection"].includes(fault))
+                  else if (["point", "restart", "early terminal", "regressed progress", "projection",
+                    "result engine metadata", "status engine", "mesh projection"].includes(fault))
                     return [
                       {
                         ...row,
@@ -331,7 +368,12 @@ export async function verifyDiagnosticMirror(
         // at zero progress; those are not corruptions of their own position.
         if ((fault === "early terminal" && sequence === last.report.sequence) ||
           (fault === "regressed progress" && sequence === staged.report.sequence)) continue;
-        const rejected = await readTerminalDiagnostics(altered(db), id, envelope, terminal);
+        // Repin a changed endpoint so provenance/projection rejection cannot
+        // be supplied only by the caller's old terminal report signature.
+        const checkedTerminal = sequence === terminal.sequence &&
+          ["projection", "result engine metadata", "status engine", "mesh projection"].includes(fault)
+          ? { ...terminal, signature: competingSignature } : terminal;
+        const rejected = await readTerminalDiagnostics(altered(db), id, envelope, checkedTerminal);
         if (fault === "point" && !heartbeat && sources.length > 1 &&
           sequence !== staged.report.sequence && sequence !== last.report.sequence) {
           // Changing one repeated point leaves its siblings proved. Their

@@ -304,6 +304,12 @@ async function readDiagnostics(
           (next.status.task_id ?? null) !== (report.status.task_id ?? null) ||
           analysisContentHash(next.status.engine ?? null) !==
             analysisContentHash(report.status.engine ?? null) ||
+          // A point may override the projected engine, and evidencePayload
+          // does not inherit result.engine. Authenticate the entire signed
+          // report-level identity on every result-bearing repeat, including stop.
+          (next.result !== null &&
+            analysisContentHash(next.result.engine ?? null) !==
+              analysisContentHash(report.result?.engine ?? null)) ||
           (current < terminal.sequence
             ? next.status.state !== "running" || next.stopProof !== null
             : !isFinalProgressiveRemoteReport(next) ||

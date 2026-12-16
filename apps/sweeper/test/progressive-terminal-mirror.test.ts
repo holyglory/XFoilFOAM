@@ -2021,8 +2021,10 @@ async function verifyLongDiagnosticRepeatChain(
     // authenticated. Fault injection changes only returned reads, never the
     // immutable source rows or constraints used by the acceptance transaction.
     for (let sequence = shape.first; sequence <= lastSequence; sequence++) {
-      for (const fault of ["missing", "body", "signature", "staging", "progress", "restart"] as const) {
+      for (const fault of ["missing", "body", "signature", "staging", "progress", "restart",
+        "projection", "status engine", "mesh projection"] as const) {
         if (fault === "progress" && sequence === shape.first) continue;
+        if ((fault === "projection" || fault === "mesh projection") && !reports[sequence - 1]!.report.result) continue;
         const altered = new Proxy(db, { get(target, property) {
           if (property === "execute") return async (query: SQL) => {
             const rows = await target.execute(query);
@@ -2039,6 +2041,9 @@ async function verifyLongDiagnosticRepeatChain(
                 return [{ ...row, original: changed }];
               }
               if (fault === "progress") changed.status.completed_cases = 0;
+              else if (fault === "projection") changed.result!.engine = { ...changed.result!.engine!, source_revision: "different-source" };
+              else if (fault === "status engine") changed.status.engine = { ...changed.status.engine!, source_revision: "different-status-source" };
+              else if (fault === "mesh projection") changed.result!.mesh_recovery_version = (changed.result!.mesh_recovery_version ?? 0) + 1;
               else changed.status.started_at = "2026-11-10T11:00:00Z";
               const signature = analysisContentHash(changed);
               return [{ ...row, original: changed, content_signature: signature,
