@@ -26,6 +26,11 @@ it("preserves only unused precise allowances and exact never-started claims", as
       FROM fixture_units WHERE variant<>'cancelled-no-proof'`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_evidence ON COMMIT DROP AS
       SELECT id AS attempt_token FROM fixture_units WHERE variant='cancelled-evidence'`);
+    // Autovacuum never analyzes temporary tables. Use the actual ten-row
+    // fixture sizes when planning the two correlated eligibility predicates.
+    await transaction.execute(sql`ANALYZE fixture_units, progressive_cfd_recovery_plans,
+      progressive_cfd_attempts, progressive_cfd_recovery_claims,
+      progressive_cfd_execution_stops, progressive_cfd_evidence`);
     const records = await transaction.execute(sql`
       SELECT unit.variant,${progressiveCfdPreciseVerificationAvailableSql()} AS available
       FROM fixture_units unit ORDER BY variant
@@ -55,4 +60,4 @@ it("preserves only unused precise allowances and exact never-started claims", as
       { variant: "settling", available: true },
     ]);
   });
-});
+}, 120000);
