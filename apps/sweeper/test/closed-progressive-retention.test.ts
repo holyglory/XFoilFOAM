@@ -957,6 +957,8 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         expect(await savedReceipt()).toEqual(saved);
         expect(removes).toBe(1);
       };
+      // Bind each path segment separately; Drizzle expands JS arrays as SQL rows.
+      const jsonPath = (path: readonly string[]) => sql`ARRAY[${sql.join(path.map(segment => sql`${segment}`),sql`, `)}]::text[]`;
       // Test each predicate against genuine PG projections/expanded receipts,
       // rather than teaching a mock to accept the new fallback.
       for (const [path,value] of [
@@ -978,7 +980,7 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         [["dependencies","workerScope","selectionSha256"],"missing"],[["dependencies","workerScope","storageOnly"],false],
       ] as [string[],unknown][]) {
         await db.execute(sql`UPDATE attempt_evidence_storage_events SET verification=jsonb_set(
-          (SELECT verification FROM attempt_evidence_read_events WHERE id=${late.event}::uuid),${path}::text[],${JSON.stringify(value)}::jsonb)
+          (SELECT verification FROM attempt_evidence_read_events WHERE id=${late.event}::uuid),${jsonPath(path)},${JSON.stringify(value)}::jsonb)
           WHERE id=${late.event}::uuid`);
         await fail();
         await db.execute(sql`UPDATE attempt_evidence_storage_events SET verification=${JSON.stringify(snapshot!.verification)}::jsonb WHERE id=${late.event}::uuid`);
@@ -988,7 +990,7 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         [["values","[]","byteSize"],1],[["values","[]","sourceSha256"],sha("wrong root")],[["removedPaths"],[]],
       ] as [string[],unknown][]) {
         await db.execute(sql`UPDATE attempt_evidence_history_projections SET projection=jsonb_set(
-          (SELECT projection FROM attempt_evidence_read_projections WHERE archive_id=${late.archive}::uuid),${path}::text[],${JSON.stringify(value)}::jsonb)
+          (SELECT projection FROM attempt_evidence_read_projections WHERE archive_id=${late.archive}::uuid),${jsonPath(path)},${JSON.stringify(value)}::jsonb)
           WHERE archive_id=${late.archive}::uuid`);
         await fail();
         await db.execute(sql`UPDATE attempt_evidence_history_projections SET projection=${JSON.stringify(snapshot!.projection)}::jsonb WHERE archive_id=${late.archive}::uuid`);
@@ -1032,7 +1034,7 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       for (const path of [["scientificSha256"],["automaticVerification","restoreSha256"],["automaticVerification","owner","lock"]]) {
         const value = path.at(-1) === "lock" ? ["different","owner"] : sha("changed receipt binding");
         await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
-          ${["closedProgressiveFiles",...path]}::text[],${JSON.stringify(value)}::jsonb) WHERE id=${id}::uuid`);
+          ${jsonPath(["closedProgressiveFiles",...path])},${JSON.stringify(value)}::jsonb) WHERE id=${id}::uuid`);
         await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/pinned proof/);
         await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveFiles}',${JSON.stringify(saved)}::jsonb) WHERE id=${id}::uuid`);
       }

@@ -284,23 +284,25 @@ def test_explicit_urans_initializer_is_independent_of_primary_and_worker_limits(
 
 
 @pytest.mark.parametrize("forced,iterations,initializer,worker_cap,expected,fidelity,aoas", [
-    (True, 3000, None, 600, 600, "full", [6.0, 7.0]),
-    (True, 3000, 1200, 600, 1200, "full", [6.0, 7.0]),
-    (True, 3000, 1200, None, 1200, "full", [6.0, 7.0]),
-    (True, 400, None, 600, 400, "full", [6.0, 7.0]),
-    (True, 3000, None, None, 3000, "full", [6.0, 7.0]),
-    (False, 3000, 1200, 600, 3000, "full", [6.0, 7.0]),
-    (True, 3000, 1200, 600, 1200, "precalc", [6.0, 7.0]),
-    (True, 3000, 1200, None, 1200, "precalc", [6.0, 7.0]),
-    (True, 400, None, 600, 400, "precalc", [6.0, 7.0]),
-    (False, 3000, None, 600, 3000, "precalc", [6.0, 7.0]),
-    (True, 3000, None, 600, 600, "precalc", [6.0]),
-    (True, 3000, None, 600, 600, "precalc", [6.0, 6.0]),
+    # Preserve the original precise JUnit identities as the matrix grows.
+    pytest.param(True, 3000, None, 600, 600, "full", [6.0, 7.0], id="True-3000-None-600-600"),
+    pytest.param(True, 3000, 1200, 600, 1200, "full", [6.0, 7.0], id="True-3000-1200-600-1200"),
+    pytest.param(True, 3000, 1200, None, 1200, "full", [6.0, 7.0], id="True-3000-1200-None-1200"),
+    pytest.param(True, 400, None, 600, 400, "full", [6.0, 7.0], id="True-400-None-600-400"),
+    pytest.param(True, 3000, None, None, 3000, "full", [6.0, 7.0], id="True-3000-None-None-3000"),
+    pytest.param(False, 3000, 1200, 600, 3000, "full", [6.0, 7.0], id="False-3000-1200-600-3000"),
+    pytest.param(True, 3000, 1200, 600, 1200, "precalc", [6.0, 7.0], id="precalc-explicit-init-worker-cap"),
+    pytest.param(True, 3000, 1200, None, 1200, "precalc", [6.0, 7.0], id="precalc-explicit-init-no-worker-cap"),
+    pytest.param(True, 400, None, 600, 400, "precalc", [6.0, 7.0], id="precalc-short-profile"),
+    pytest.param(False, 3000, None, 600, 3000, "precalc", [6.0, 7.0], id="precalc-primary-rans-uncapped"),
+    pytest.param(True, 3000, None, 600, 600, "precalc", [6.0], id="precalc-single-angle"),
+    pytest.param(True, 3000, None, 600, 600, "precalc", [6.0, 6.0], id="precalc-repeated-angle"),
+    pytest.param(True, 3000, None, 600, None, "precalc", [6.0, 7.0], id="precalc-default-skips-duplicate-initializer"),
 ])
 def test_marched_initializer_caps_cold_and_warm_without_changing_transient(
     tmp_path, monkeypatch, forced, iterations, initializer, worker_cap, expected, fidelity, aoas,
 ):
-    """Exercise the marcher and both real steady launch paths, including warm endTime."""
+    """Exercise cold/warm launch limits and the default PRECALC outer-stage skip."""
     from airfoilfoam.case.builder import CaseBuilder
     from airfoilfoam.openfoam.runner import RunResult
 
@@ -359,6 +361,7 @@ def test_marched_initializer_caps_cold_and_warm_without_changing_transient(
             assert params is profile
         # Preserve the deployed inner initializer: do not introduce a seed handoff.
         assert kwargs.get("steady_field_dir") is None
+        assert kwargs.get("fresh_precalc_march", False) is (expected is None)
         outcome.converged = True
         outcome.cl, outcome.cd, outcome.cm = 0.2, 0.02, -0.01
         outcome.unsteady = forced
@@ -380,13 +383,18 @@ def test_marched_initializer_caps_cold_and_warm_without_changing_transient(
         outcome_progress=lambda item, accepted: published.append((item.outcome.spec.aoa_deg, accepted, item.outcome.iterations)),
     )
     timeout = 1234 if forced else 77
-    assert runner.solves == [
-        ("simpleFoam", index * expected, (index + 1) * expected, 2, timeout)
-        for index in range(len(aoas))
-    ]
-    assert warm_fields == [(aoa, str(index * expected)) for index, aoa in enumerate(aoas) if index]
-    assert runner.commands.count("potentialFoam") == 1
-    assert (tmp_path / "polar/constant/polyMesh").resolve() == shared
+    if expected is None:
+        # Default PRECALC keeps only the real per-angle inner initializer.
+        assert runner.solves == runner.commands == warm_fields == []
+        assert list((tmp_path / "polar").iterdir()) == []
+    else:
+        assert runner.solves == [
+            ("simpleFoam", index * expected, (index + 1) * expected, 2, timeout)
+            for index in range(len(aoas))
+        ]
+        assert warm_fields == [(aoa, str(index * expected)) for index, aoa in enumerate(aoas) if index]
+        assert runner.commands.count("potentialFoam") == 1
+        assert (tmp_path / "polar/constant/polyMesh").resolve() == shared
     assert (shared / "points").read_text() == "immutable shared mesh fixture"
     expected_final = original if forced else {**original, "force_transient": False, "transient_fallback": False}
     assert finalized == [expected_final] * len(aoas)
@@ -574,7 +582,11 @@ def _precalc_march_journey(
     )
 
 
-@pytest.mark.parametrize("init_failure", [None, "watchdog", "sigfpe"])
+@pytest.mark.parametrize("init_failure", [
+    pytest.param(None, id="successful-initializers"),
+    pytest.param("watchdog", id="watchdog-fallback"),
+    pytest.param("sigfpe", id="sigfpe-fallback"),
+])
 def test_default_precalc_march_launches_real_per_angle_transients_and_archives(
     tmp_path, monkeypatch, naca0012_selig_text, init_failure,
 ):
@@ -638,9 +650,12 @@ def test_default_precalc_march_launches_real_per_angle_transients_and_archives(
 
 
 @pytest.mark.parametrize("contaminant", [
-    "600/U", "processor0/600/U", "processors2_0-1/600/U",
-    "postProcessing/forceCoeffs1/600/coefficient_1.dat", "transient_a0/600/U",
-    "a1/evidence/evidence_manifest.json",
+    pytest.param("600/U", id="root-time"),
+    pytest.param("processor0/600/U", id="rank-time"),
+    pytest.param("processors2_0-1/600/U", id="collated-rank-time"),
+    pytest.param("postProcessing/forceCoeffs1/600/coefficient_1.dat", id="root-force-history"),
+    pytest.param("transient_a0/600/U", id="transient-time"),
+    pytest.param("a1/evidence/evidence_manifest.json", id="angle-evidence"),
 ])
 def test_default_precalc_march_refuses_prior_generations_without_mutation(
     tmp_path, monkeypatch, naca0012_selig_text, contaminant,
@@ -658,8 +673,10 @@ def test_default_precalc_march_refuses_prior_generations_without_mutation(
 
 
 @pytest.mark.parametrize("contaminant", [
-    "postProcessing/forceCoeffs1/600/coefficient_1.dat", "transient_a1/600/U",
-    "a1/evidence/evidence_manifest.json", "processor0/600/U",
+    pytest.param("postProcessing/forceCoeffs1/600/coefficient_1.dat", id="root-force-history"),
+    pytest.param("transient_a1/600/U", id="next-transient-time"),
+    pytest.param("a1/evidence/evidence_manifest.json", id="next-angle-evidence"),
+    pytest.param("processor0/600/U", id="rank-time"),
 ])
 def test_default_precalc_march_refuses_contamination_before_next_angle(
     tmp_path, monkeypatch, naca0012_selig_text, contaminant,
@@ -688,7 +705,11 @@ def test_default_precalc_march_refuses_contamination_before_next_angle(
         assert (journey.polar_dir / "a0/evidence" / relative).read_bytes() == content
 
 
-@pytest.mark.parametrize("failure", ["mpi136", "isolation-collision", "sparse-frames"])
+@pytest.mark.parametrize("failure", [
+    pytest.param("mpi136", id="mpi136"),
+    pytest.param("isolation-collision", id="isolation-collision"),
+    pytest.param("sparse-frames", id="sparse-frames"),
+])
 def test_default_precalc_march_keeps_failed_evidence_ineligible(
     tmp_path, monkeypatch, naca0012_selig_text, failure,
 ):

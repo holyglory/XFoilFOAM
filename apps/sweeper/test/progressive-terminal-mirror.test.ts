@@ -1887,10 +1887,14 @@ async function verifyLongDiagnosticRepeatChain(
   const terminal = { sequence: lastSequence, signature: last.contentSignature, stopSignature: analysisContentHash(stop) };
   const rollback = new Error("restore independent long diagnostic snapshot");
   const fork = async (operation: (connection: DB) => Promise<void>) => {
-    await expect(db.transaction(async transaction => {
-      await operation(transaction as unknown as DB);
-      throw rollback;
-    })).rejects.toBe(rollback);
+    try {
+      await db.transaction(async transaction => {
+        await operation(transaction as unknown as DB);
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
   };
   const snapshot = () => db.execute(sql`SELECT to_jsonb(p) AS promise,to_jsonb(j) AS job,
     (SELECT jsonb_agg(to_jsonb(i)) FROM progressive_worker_submission_intents i WHERE i.sim_job_id=j.id) AS intent,
@@ -2021,8 +2025,10 @@ async function verifyLongDiagnosticRepeatChain(
     // authenticated. Fault injection changes only returned reads, never the
     // immutable source rows or constraints used by the acceptance transaction.
     for (let sequence = shape.first; sequence <= lastSequence; sequence++) {
-      for (const fault of ["missing", "body", "signature", "staging", "progress", "restart"] as const) {
+      for (const fault of ["missing", "body", "signature", "staging", "progress", "restart",
+        "projection", "status engine", "mesh projection"] as const) {
         if (fault === "progress" && sequence === shape.first) continue;
+        if ((fault === "projection" || fault === "mesh projection") && !reports[sequence - 1]!.report.result) continue;
         const altered = new Proxy(db, { get(target, property) {
           if (property === "execute") return async (query: SQL) => {
             const rows = await target.execute(query);
@@ -2039,6 +2045,9 @@ async function verifyLongDiagnosticRepeatChain(
                 return [{ ...row, original: changed }];
               }
               if (fault === "progress") changed.status.completed_cases = 0;
+              else if (fault === "projection") changed.result!.engine = { ...changed.result!.engine!, source_revision: "different-source" };
+              else if (fault === "status engine") changed.status.engine = { ...changed.status.engine!, source_revision: "different-status-source" };
+              else if (fault === "mesh projection") changed.result!.mesh_recovery_version = (changed.result!.mesh_recovery_version ?? 0) + 1;
               else changed.status.started_at = "2026-11-10T11:00:00Z";
               const signature = analysisContentHash(changed);
               return [{ ...row, original: changed, content_signature: signature,
@@ -2097,9 +2106,48 @@ async function verifyLongDiagnosticRepeatChain(
       await unchangedOwnership(connection);
     });
     await fork(async connection => {
-      expect((await run(connection, false, hub, async () => {
-        await connection.execute(sql`UPDATE progressive_worker_submission_intents SET token=gen_random_uuid() WHERE sim_job_id=${executionId}::uuid`);
-      })).outcome).toBe("changed");
+      // 0122 forbids changing this token. Keep that real database guarantee
+      // separate from the reconciler's stale-observation rejection below.
+      await expect(connection.transaction(async transaction => {
+        await transaction.execute(sql`UPDATE progressive_worker_submission_intents SET token=gen_random_uuid()
+          WHERE sim_job_id=${executionId}::uuid`);
+      })).rejects.toMatchObject({ code: "P0001", message: "progressive artifacts and sealed scope are immutable" });
+      await unchangedOwnership(connection);
+    });
+    await fork(async connection => {
+      // Rebind a stale token only at the final ownership write, after the real
+      // preflight and hub read. All database rows and other predicates stay real.
+      const intentToken = (before[0]!.intent as Array<{ token: string }>)[0]!.token;
+      let bindingChecks = 0, hubReads = 0;
+      const altered = new Proxy(connection, { get(target, property) {
+        if (property === "transaction") return (operation: (transaction: DB) => Promise<unknown>) =>
+          target.transaction(transaction => operation(new Proxy(transaction, { get(tx, key) {
+            if (key === "execute") return (query: SQL) => {
+              const statement = dialect.sqlToQuery(query);
+              if (!statement.sql.includes("UPDATE sync_sweep_promises")) return tx.execute(query);
+              const binding = /i\.token IS NOT DISTINCT FROM \$(\d+)::uuid/.exec(statement.sql);
+              if (!binding) throw new Error("Ownership write must bind the observed submission token");
+              const index = Number(binding[1]) - 1;
+              expect(statement.params[index]).toBe(intentToken);
+              const parameters = [...statement.params];
+              parameters[index] = randomUUID();
+              bindingChecks++;
+              const rebound = sql.join(statement.sql.split(/(\$\d+)/).map(part => {
+                const parameter = /^\$(\d+)$/.exec(part);
+                return parameter ? sql`${parameters[Number(parameter[1]) - 1]}` : sql.raw(part);
+              }), sql``);
+              expect(dialect.sqlToQuery(rebound)).toEqual({ ...statement, params: parameters });
+              return tx.execute(rebound);
+            };
+            const value = Reflect.get(tx, key);
+            return typeof value === "function" ? value.bind(tx) : value;
+          } }) as unknown as DB));
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
+      expect((await run(altered, false, hub, async () => { hubReads++; })).outcome).toBe("changed");
+      expect(hubReads).toBe(1);
+      expect(bindingChecks).toBe(1);
       await unchangedOwnership(connection);
     });
     // The global read budget is shared even when many different anchors are
@@ -2147,6 +2195,7 @@ async function verifyLongDiagnosticRepeatChain(
   expect(nextScience).toEqual(priorScience);
   expect(nextPromise).toMatchObject({ status: "cancelled", expiresAt: (priorPromise as Record<string, unknown>).expiresAt,
     lastHeartbeatAt: (priorPromise as Record<string, unknown>).lastHeartbeatAt });
+  expect(nextPoints).toHaveLength(points.length);
   expect((nextPoints as Array<Record<string, unknown>>).every(point => point.status === "cancelled")).toBe(true);
   expect(priorPoints).toHaveLength(points.length);
   expect((priorScience.attempts as Array<Record<string, unknown>>).every(attempt =>
@@ -2200,10 +2249,14 @@ async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, p
   expect([...stopped.resultAttemptIds].sort()).toEqual([...reusable!.bySignature.values()].sort());
   const rollback = new Error("restore registered hub snapshot");
   const fork = async (operation: (connection: DB) => Promise<void>) => {
-    await expect(db.transaction(async transaction => {
-      await operation(transaction as unknown as DB);
-      throw rollback;
-    })).rejects.toBe(rollback);
+    try {
+      await db.transaction(async transaction => {
+        await operation(transaction as unknown as DB);
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
   };
   let hub!: NonNullable<Awaited<ReturnType<typeof readProgressiveRemoteAssignment>>>;
   await fork(async connection => {
@@ -2262,8 +2315,10 @@ async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, p
     await acknowledgeProgressiveWorkerReport(db,{ executionId:streamId,solverId:stream.solverId,
       sequence:report.sequence,contentSignature:valid.contentSignature });
     expect(priority.next(true)).toBeUndefined();
-    expect((await db.execute(progressiveStagingSelectionSql(true)))[0])
-      .toMatchObject({ sim_job_id:streamId,sequence:report.sequence });
+    const [selected] = await db.execute(progressiveStagingSelectionSql(true));
+    expect(selected?.sim_job_id).toBe(streamId);
+    // The raw PostgreSQL bigint comes back as decimal text. Compare exactly.
+    expect(String(selected.sequence)).toBe(String(report.sequence));
     expect(priority.next(false)).toBeUndefined();
     expect((await db.execute(progressiveStagingSelectionSql(false)))[0].sim_job_id).not.toBe(executionId);
   }

@@ -613,9 +613,10 @@ def test_publish_steady_seed_skips_unsolved_cases(tmp_path, naca0012_selig_text)
 
 
 # Exercise the maintenance operator through the same on-disk manifests, mesh
-# materializer and seed lookup as a running worker. The two filesystems are real.
+# materializer and seed lookup as a running worker. The two filesystems are real;
+# only the capacity input is isolated from other tests using the same volume.
 @pytest.fixture
-def parking_case(tmp_path):
+def parking_case(tmp_path, monkeypatch):
     import importlib.util
     import tempfile
 
@@ -641,6 +642,24 @@ def parking_case(tmp_path):
         os.utime(entry / "manifest.json", ns=(epoch_ns, epoch_ns))
         item = op.inventory(entry)
 
+        # A half-entry gap cannot be based on global /dev/shm free space: a
+        # concurrent test can erase it (skipping retirement) or enlarge it beyond
+        # the sealed page. Model a private capacity using actual allocated blocks,
+        # including held originals, restore staging and reader-fence metadata.
+        # All files, hashes, device checks, renames and worker RPCs remain real.
+        volume_capacity = 16 * 1024**2
+        real_free = op.free
+
+        def private_free(path):
+            path = Path(path)
+            if path == base or base in path.parents:
+                allocated = base.stat().st_blocks * 512
+                allocated += sum(p.lstat().st_blocks * 512 for p in base.rglob("*"))
+                return max(0, volume_capacity - allocated)
+            return real_free(path)
+
+        monkeypatch.setattr(op, "free", private_free)
+
         class Case:
             def plan(self, wanted=None, protected=()):
                 if wanted is None:
@@ -664,17 +683,38 @@ def _isolated_parking_fence(keys):
 
 
 def test_parking_roundtrip_budget_and_scientific_sidecars(parking_case, tmp_path):
+    import tempfile
+
     c = parking_case
     p = c.plan()
     assert [i["key"] for i in p["entries"]] == [c.key]
     prior = c.op.free(c.root)
+    # Competing writers on the real shared filesystem must not alter this
+    # fixture's capacity boundary in either direction.
+    with tempfile.TemporaryFile(dir=c.root.parent.parent) as competing:
+        competing.write(b"x" * (2 * c.item["allocated"]))
+        competing.flush()
+        assert c.op.free(c.root) == prior
+        competing.truncate(0)
+        assert c.op.free(c.root) == prior
     c.op.prepare(c.run, p)
     sealed = (c.run / "prepared.json").read_bytes()
     assert c.op.prepare(c.run, p)["reusedSealedCopy"] and (c.run / "prepared.json").read_bytes() == sealed
     with pytest.raises(ValueError, match="falls short"):
         c.plan(protected={c.key})
+    # Genuine growth inside the fixture still invalidates an undersized page.
+    pressure = c.root.parent / "local-growth"
+    try:
+        pressure.write_bytes(b"x" * (2 * c.item["allocated"]))
+        with pytest.raises(ValueError, match="Fresh data-volume gap exceeds prepared page"):
+            c.op.park(c.run, _isolated_parking_fence)
+        c.op.same_restored(c.entry, c.item)
+        assert not (c.run / "retiring.json").exists()
+    finally:
+        pressure.unlink()
     parked = c.op.park(c.run, _isolated_parking_fence)
     assert parked["parkedEntries"] == 1 and parked["meetsRequiredBytes"]
+    assert parked["sourceAllocatedBytes"] == c.item["allocated"]
     assert not c.entry.exists() and c.op.free(c.root) > prior
     assert c.op.park(c.run, _isolated_parking_fence) == parked
     restored = c.op.restore(c.run, 65536, _isolated_parking_fence)
@@ -811,7 +851,20 @@ def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_p
     def rpc(owner, action, prior=None):
         if action == "fence":
             epochs.append(dict(prior))
-        return reader.control(action, prior)
+        # Production runs each reader RPC in a fresh interpreter. In particular,
+        # the forked recovery watchdog must not reuse its parent's broker reply
+        # mailbox or connection pool. Keep the actual filesystem transport and
+        # prefork worker, with a separate real client for every operator call.
+        with service.make_app() as client, monkeypatch.context() as rpc_patch:
+            rpc_patch.setattr(production_celery, "celery_app", client)
+            try:
+                return reader.control(action, prior)
+            except BaseException:
+                # live_fence's watchdog exits without propagating its exception;
+                # retain the real cause in pytest's captured stderr as well.
+                import traceback
+                traceback.print_exc()
+                raise
     monkeypatch.setattr(c.op, "worker_call", rpc)
     deadline = time.monotonic() + 20
     try:

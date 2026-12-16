@@ -29,6 +29,7 @@ import shutil
 import tarfile
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -2715,8 +2716,9 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
             pass
 
     def make(*, family="pimpleFoam", fidelity="full", mode="saved",
-             budgeted=True, n_proc=2, budget_seconds=10.0, resume=True):
-        case_dir = tmp_path / "source" / "cases" / "publication"
+             budgeted=True, n_proc=2, budget_seconds=10.0, resume=True,
+             checkpoint_count=1, reconstruction_seconds=None, history_damage=None):
+        case_dir = Path(scratch) / "source" / "cases" / "publication"
         if family == "rhoPimpleFoam":
             request = _make_compressible_saved_case(case_dir, naca0012_selig_text)
             solver = SolverParams.model_validate({**request.solver.model_dump(), "urans_fidelity": fidelity})
@@ -2745,6 +2747,11 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
             fields |= {"T", "rho"}
         commands, solver_timeouts, reconstruction_timeouts = [], [], []
         cancelled = [False]
+        checkpoint_names = (
+            [f"{0.1 + i * 0.0004:.8g}" for i in range(1, 117)]
+            if mode == "many-times"
+            else [f"{0.1 + 0.05 * i / checkpoint_count:.12g}" for i in range(1, checkpoint_count)]
+        ) + ["0.15"]
 
         def native_time(directory, name):
             saved = directory / name
@@ -2797,21 +2804,29 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
                 if command.startswith("reconstructPar"):
                     reconstruction_timeouts.append(timeout)
                     # All failures keep the exact native log for diagnosis.
-                    reconstruction_seconds = 0.5 if mode == "healthy" else 4.0
-                    clock[0] += min(reconstruction_seconds, timeout)
+                    publication_seconds = (
+                        reconstruction_seconds if reconstruction_seconds is not None
+                        else 0.5 if mode == "healthy" else 4.0
+                    )
+                    clock[0] += min(publication_seconds, timeout)
                     if mode == "cancel-during-reconstruction":
                         cancelled[0] = True
                     if mode == "bad-reconstruction":
                         return RunResult(command, 1, "native reconstructPar parse failure")
-                    if mode in {"reconstruction-timeout", "timeout-returncode"} or timeout < reconstruction_seconds:
+                    if mode == "partial-reconstruction-timeout":
+                        for name in checkpoint_names[:206]:
+                            native_time(root, name)
+                        # Even a complete latest restart cannot turn an interrupted
+                        # reconstructPar into a successful publication.
+                        native_time(root, "0.15")
+                    if mode in {"reconstruction-timeout", "timeout-returncode", "partial-reconstruction-timeout"} or timeout < publication_seconds:
                         return RunResult(
                             command, 124, "native reconstructPar timeout",
                             timed_out=mode != "timeout-returncode",
                         )
                     if mode != "missing-root":
-                        if mode == "many-times":
-                            for i in range(1, 117):
-                                native_time(root, f"{0.1 + i * 0.0004:.8g}")
+                        for name in checkpoint_names[:-1]:
+                            native_time(root, name)
                         native_time(root, "0.16" if mode == "different-root-time" else "0.15")
                         if mode == "incomplete-root":
                             field = root / "0.15" / "omega"
@@ -2834,9 +2849,22 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
                 roots = [root / f"processor{rank}" for rank in range(n_proc)] if n_proc > 1 else [root]
                 for rank, rank_root in enumerate(roots):
                     native_time(rank_root, "0.1")
-                    if mode == "many-times":
-                        for i in range(1, 117):
-                            native_time(rank_root, f"{0.1 + i * 0.0004:.8g}")
+                    if history_damage == "initial-times":
+                        for i in range(1, 301):
+                            native_time(rank_root, f"{i / 10000:.6g}")
+                    for name in checkpoint_names[:-1]:
+                        native_time(rank_root, name)
+                    if history_damage is not None:
+                        for name in checkpoint_names[:150]:
+                            if history_damage == "missing-rank" and rank == n_proc - 1:
+                                shutil.rmtree(rank_root / name)
+                            elif history_damage == "incomplete-field" and rank == 0:
+                                field = rank_root / name / "omega"
+                                field.write_bytes(field.read_bytes()[:-30])
+                            elif history_damage == "corrupt-gzip" and rank == 0:
+                                damage_gzip(rank_root / name / "omega", "late-corrupt-gzip")
+                            elif history_damage == "duplicate-times":
+                                shutil.copytree(rank_root / name, rank_root / (name + "0"))
                     if mode == "no-evolved-fields" or (mode == "missing-rank" and rank == n_proc - 1):
                         continue
                     saved_time = "0.16" if mode == "different-rank-times" and rank == n_proc - 1 else "0.15"
@@ -2870,12 +2898,13 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
             configure_flow_execution(inner, request)
         runner = BudgetedRunner(inner, budget_seconds) if budgeted else inner
         begin_case_budget(runner, SPEC)
-        if mode == "cancel-during-proof":
+        if mode in {"cancel-during-proof", "cancel-during-history-proof"}:
             original_verify = pipeline._complete_march_field
 
             def cancel_after_field_read(path, name):
                 valid = original_verify(path, name)
-                cancelled[0] = True
+                if mode == "cancel-during-proof" or path.parent.name != "0.15":
+                    cancelled[0] = True
                 return valid
 
             monkeypatch.setattr(pipeline, "_complete_march_field", cancel_after_field_read)
@@ -2903,10 +2932,13 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
             commands=commands, solver_timeouts=solver_timeouts,
             reconstruction_timeouts=reconstruction_timeouts, clock=clock,
             controls_before=controls_before, solver_before=solver_before,
-            restart_fields=fields,
+            restart_fields=fields, checkpoint_names=checkpoint_names,
         )
 
-    return make
+    # Each parameter can create over 100,000 real field files. Release this
+    # fixture's tree at teardown instead of retaining every rank until pytest exits.
+    with TemporaryDirectory(dir=tmp_path, prefix="mpi-") as scratch:
+        yield make
 
 
 @pytest.mark.parametrize("family", ["pimpleFoam", "rhoPimpleFoam"])
@@ -2957,8 +2989,134 @@ def test_precise_mpi_spent_solver_deadline_publishes_restart_without_more_solver
     assert case_solver_seconds(case.runner, SPEC) == 10.0
 
 
-def test_healthy_precise_mpi_keeps_its_existing_shared_timing(precise_mpi_publication):
-    case = precise_mpi_publication(mode="healthy")
+@pytest.mark.parametrize("checkpoint_count,expected_timeout,publication_seconds", [
+    (240, 300.0, 4.0),
+    (241, 301.0, 300.5),
+    (461, 521.0, 220.0),
+    (1054, 1114.0, 700.0),
+    (2000, 1800.0, 1799.0),
+], ids=["small", "first-scaled", "TEMPEST3", "S4095", "capped"])
+def test_precise_mpi_publication_scales_only_with_complete_common_output(
+    precise_mpi_publication, monkeypatch, checkpoint_count, expected_timeout, publication_seconds,
+):
+    """Real time folders, native fields and the real budget/stopped-publication seam."""
+    case = precise_mpi_publication(
+        family="rhoPimpleFoam", n_proc=4, checkpoint_count=checkpoint_count,
+        reconstruction_seconds=publication_seconds,
+    )
+    original_verify = pipeline._complete_march_field
+    verified = []
+
+    def verify(path, name):
+        valid = original_verify(path, name)
+        verified.append((path, valid))
+        return valid
+
+    monkeypatch.setattr(pipeline, "_complete_march_field", verify)
+    result = case.call()
+    assert result is not None and not result.quality.ok and not result.quality.can_refine
+    assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    assert case.reconstruction_timeouts == [expected_timeout]
+    assert case.clock[0] == 110.0 + publication_seconds
+    assert case.solver_timeouts == [10.0]
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+    assert case.runner.progress("publication").cases[0].solver_running is False
+    assert case.solver.model_dump() == case.solver_before
+    assert {p.name: p.read_bytes() for p in (case.tcase / "system").iterdir() if p.is_file()} == case.controls_before
+    # All fields authorizing a larger allowance are actually streamed. The
+    # selected latest restart is reused, and proof stops once the cap is earned.
+    proven_times = min(checkpoint_count, 1740) if checkpoint_count > 240 else 1
+    for rank in range(4):
+        root = case.tcase / f"processor{rank}"
+        rank_fields = [path for path, _valid in verified if path.parent.parent == root]
+        assert len(rank_fields) == proven_times * len(case.restart_fields)
+        assert len(set(rank_fields)) == len(rank_fields)
+        assert pipeline._numeric_time_names(root) == ["0.1", *case.checkpoint_names]
+        for time_name in (case.checkpoint_names[0], "0.15"):
+            for field in case.restart_fields:
+                assert (root / time_name / field).read_bytes() == (case.tcase / time_name / field).read_bytes()
+    assert all(valid for _path, valid in verified)
+    assert "native reconstructed time 0.15" in (case.tcase / "log.reconstructPar").read_text()
+    assert not (case.tcase / pipeline.URANS_RECOVERY_CHECKPOINT_DIR).exists()
+
+
+@pytest.mark.parametrize("damage,checkpoint_count,expected_timeout", [
+    ("missing-rank", 461, 371.0),
+    ("incomplete-field", 461, 371.0),
+    ("corrupt-gzip", 461, 371.0),
+    ("duplicate-times", 461, 521.0),
+    ("initial-times", 117, 300.0),
+])
+def test_precise_mpi_publication_counts_only_distinct_evolved_complete_common_times(
+    precise_mpi_publication, damage, checkpoint_count, expected_timeout,
+):
+    case = precise_mpi_publication(
+        family="rhoPimpleFoam", checkpoint_count=checkpoint_count, history_damage=damage,
+    )
+    result = case.call()
+    assert result is not None and not result.quality.ok and not result.quality.can_refine
+    assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+    assert case.reconstruction_timeouts == [expected_timeout]
+    assert case.solver_timeouts == [10.0]
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+    damaged = case.tcase / "processor0" / case.checkpoint_names[0]
+    if damage == "incomplete-field":
+        assert not pipeline._complete_march_field(damaged / "omega", "omega")
+    elif damage == "corrupt-gzip":
+        assert (damaged / "omega.gz").is_file()
+        assert not pipeline._complete_march_field(damaged / "omega.gz", "omega")
+    elif damage == "missing-rank":
+        assert damaged.is_dir()
+        assert not (case.tcase / "processor1" / case.checkpoint_names[0]).exists()
+    elif damage == "duplicate-times":
+        assert (case.tcase / "processor0" / (case.checkpoint_names[0] + "0") / "U").is_file()
+    else:
+        assert (case.tcase / "processor0/0.0001/U").is_file()
+
+
+@pytest.mark.parametrize("proof_seconds,outer_deadline,expected_timeout", [
+    (300.0, None, 221.0),
+    (500.0, 610.0, None),
+    (1800.0, None, None),
+])
+def test_precise_mpi_publication_proof_consumes_allowance_and_obeys_deadlines(
+    precise_mpi_publication, monkeypatch, proof_seconds, outer_deadline, expected_timeout,
+):
+    case = precise_mpi_publication(
+        family="rhoPimpleFoam", checkpoint_count=461, reconstruction_seconds=220.0,
+    )
+    original_verify = pipeline._complete_march_field
+    delayed = [False]
+
+    def verify(path, name):
+        valid = original_verify(path, name)
+        if path.parent.name != "0.15" and not delayed[0]:
+            case.clock[0] += proof_seconds
+            delayed[0] = True
+        return valid
+
+    monkeypatch.setattr(pipeline, "_complete_march_field", verify)
+    if expected_timeout is None:
+        with pytest.raises(InfrastructureError, match="MPI reconstruction.*publication deadline"):
+            case.call(outer_deadline=outer_deadline)
+        assert case.reconstruction_timeouts == []
+        assert case.clock[0] == 110.0 + proof_seconds
+    else:
+        result = case.call()
+        assert result is not None and not result.quality.ok and not result.quality.can_refine
+        assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
+        assert case.reconstruction_timeouts == [expected_timeout]
+        assert case.clock[0] == 110.0 + proof_seconds + 220.0
+    assert delayed[0]
+    assert case.solver_timeouts == [10.0]
+    assert case_solver_seconds(case.runner, SPEC) == 10.0
+    assert (case.tcase / "processor1/0.15/U").is_file()
+    assert not (case.tcase / pipeline.URANS_RECOVERY_CHECKPOINT_DIR).exists()
+
+
+@pytest.mark.parametrize("checkpoint_count", [1, 461])
+def test_healthy_precise_mpi_keeps_its_existing_shared_timing(precise_mpi_publication, checkpoint_count):
+    case = precise_mpi_publication(mode="healthy", checkpoint_count=checkpoint_count)
     result = case.call(outer_deadline=110.0)
     assert result is not None
     assert pipeline.URANS_BUDGET_STOP_MARKER not in result.quality.reason
@@ -3038,26 +3196,37 @@ def test_precise_mpi_streams_every_selected_restart_field_without_rereading_116_
         assert (directory / "0.1464" / "U").is_file()
 
 
-@pytest.mark.parametrize("mode", ["bad-reconstruction", "reconstruction-timeout", "timeout-returncode"])
+@pytest.mark.parametrize("mode,checkpoint_count", [
+    ("bad-reconstruction", 1), ("reconstruction-timeout", 1), ("timeout-returncode", 1),
+    ("partial-reconstruction-timeout", 1054),
+])
 def test_precise_mpi_independent_publication_failure_never_claims_continuation(
-    precise_mpi_publication, mode,
+    precise_mpi_publication, mode, checkpoint_count,
 ):
-    case = precise_mpi_publication(mode=mode)
+    case = precise_mpi_publication(mode=mode, checkpoint_count=checkpoint_count)
     with pytest.raises(InfrastructureError, match="MPI reconstruction") as caught:
         case.call()
     assert pipeline.URANS_BUDGET_STOP_MARKER not in str(caught.value)
-    assert case.reconstruction_timeouts == [300.0]
+    assert case.reconstruction_timeouts == [1114.0 if checkpoint_count == 1054 else 300.0]
     assert case_solver_seconds(case.runner, SPEC) == 10.0
     assert "native reconstructPar" in (case.tcase / "log.reconstructPar").read_text()
     assert (case.tcase / "processor1/0.15/U").is_file()
     assert not (case.tcase / pipeline.URANS_RECOVERY_CHECKPOINT_DIR).exists()
+    if mode == "partial-reconstruction-timeout":
+        assert (case.tcase / "0.15/U").is_file()
+        assert not (case.tcase / case.checkpoint_names[206]).exists()
 
 
-@pytest.mark.parametrize("outer_deadline,expected_timeout", [(110.0, None), (111.5, 1.5)])
+@pytest.mark.parametrize("checkpoint_count,outer_deadline,expected_timeout", [
+    (1, 110.0, None), (1, 111.5, 1.5), (1054, 110.0, None), (1054, 610.0, 500.0),
+])
 def test_precise_mpi_publication_never_extends_explicit_infrastructure_deadline(
-    precise_mpi_publication, outer_deadline, expected_timeout,
+    precise_mpi_publication, checkpoint_count, outer_deadline, expected_timeout,
 ):
-    case = precise_mpi_publication()
+    case = precise_mpi_publication(
+        checkpoint_count=checkpoint_count,
+        reconstruction_seconds=700.0 if checkpoint_count > 1 else 4.0,
+    )
     with pytest.raises(InfrastructureError, match="MPI reconstruction"):
         case.call(outer_deadline=outer_deadline)
     assert case.reconstruction_timeouts == ([] if expected_timeout is None else [expected_timeout])
@@ -3065,22 +3234,27 @@ def test_precise_mpi_publication_never_extends_explicit_infrastructure_deadline(
     assert case_solver_seconds(case.runner, SPEC) == 10.0
 
 
-@pytest.mark.parametrize("mode", ["cancel-after-solve", "cancel-during-proof", "cancel-during-reconstruction"])
+@pytest.mark.parametrize("checkpoint_count,mode", [
+    (count, mode) for count in (1, 461)
+    for mode in ("cancel-after-solve", "cancel-during-proof", "cancel-during-reconstruction")
+] + [(461, "cancel-during-history-proof")])
 def test_precise_mpi_publication_preserves_cancellation(
-    precise_mpi_publication, mode,
+    precise_mpi_publication, checkpoint_count, mode,
 ):
-    case = precise_mpi_publication(mode=mode)
+    case = precise_mpi_publication(mode=mode, checkpoint_count=checkpoint_count)
     with pytest.raises(pipeline.JobCancelled):
         case.call()
-    assert case.reconstruction_timeouts == ([300.0] if mode == "cancel-during-reconstruction" else [])
+    expected_timeout = 521.0 if checkpoint_count == 461 else 300.0
+    assert case.reconstruction_timeouts == ([expected_timeout] if mode == "cancel-during-reconstruction" else [])
     assert case_solver_seconds(case.runner, SPEC) == 10.0
 
 
 @pytest.mark.parametrize("fidelity,budgeted", [("precalc", True), ("full", False)])
+@pytest.mark.parametrize("checkpoint_count", [1, 461])
 def test_fast_and_unbudgeted_mpi_keep_the_original_shared_deadline(
-    precise_mpi_publication, fidelity, budgeted,
+    precise_mpi_publication, fidelity, budgeted, checkpoint_count,
 ):
-    case = precise_mpi_publication(fidelity=fidelity, budgeted=budgeted)
+    case = precise_mpi_publication(fidelity=fidelity, budgeted=budgeted, checkpoint_count=checkpoint_count)
     with pytest.raises(InfrastructureError, match="could not start before the shared tier deadline"):
         case.call()
     assert case.reconstruction_timeouts == []
