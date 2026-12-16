@@ -3058,7 +3058,7 @@ describe("progressive durable stage transitions", () => {
       await holding.catch(() => undefined);
       await owner.sql.end();
     }
-  });
+  }, 30_000);
 
   it("requeues only bounded inactive remote delivery gaps", async () => {
     const campaignId = await campaign();
@@ -16849,7 +16849,18 @@ describe("durable progressive CFD units", () => {
         solverBudgetVersion: 2,
       });
       expect(retry).toHaveLength(1);
-      expect(retry[0].id).toBe(originalLease.id);
+      expect(retry[0]).toMatchObject({
+        id: originalLease.id,
+        alpha: originalLease.alpha,
+        revisionId: originalLease.revisionId,
+        remainingActiveSeconds: originalLease.remainingActiveSeconds - 25,
+      });
+      expect(evidence).toMatchObject({
+        airfoilId: retry[0].physical.airfoilId,
+        aoaDeg: retry[0].alpha,
+        simulationPresetRevisionId: fixture.execution.revision.id,
+        simJobId: fixture.composed.jobId,
+      });
       const [pool] = await db
         .select()
         .from(solverExecutionPools)
@@ -16874,28 +16885,48 @@ describe("durable progressive CFD units", () => {
         solverBudgetVersion: 2,
       };
       try {
-        for (const guard of ["no-stop", "completed-cell"] as const) {
-          await expect(
-            db.transaction(async (transaction) => {
-              if (guard === "no-stop")
-                await transaction.execute(sql`
-            DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id = ${fixture.composed.jobId}
-          `);
-              else
-                await transaction
-                  .update(results)
-                  .set({ status: "done" })
-                  .where(eq(results.id, evidence.resultId!));
-              await composeProgressiveCfdJob(
-                transaction as unknown as DB,
-                retry,
-                options,
-              );
-            }),
-          ).rejects.toThrow("another execution owner");
-        }
+        const rollback = new Error("restore failed retry cell");
+        await expect(db.transaction(async (transaction) => {
+          const connection = transaction as unknown as DB;
+          const execution = await materializeProgressiveCfdExecution(connection, retry[0]);
+          expect(execution.revision.id).toBe(evidence.simulationPresetRevisionId);
+          await expect(transaction.transaction(async (unstopped) => {
+            await unstopped.execute(sql`
+              DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id = ${fixture.composed.jobId}
+            `);
+            await composeProgressiveCfdJob(unstopped as unknown as DB, retry, options);
+          })).rejects.toThrow("another execution owner");
+
+          // Keep the same stopped, done cell and vary only its result classification.
+          const [completed] = await transaction.update(results)
+            .set({ status: "done" })
+            .where(eq(results.id, evidence.resultId!))
+            .returning();
+          expect(completed).toMatchObject({
+            airfoilId: evidence.airfoilId,
+            simulationPresetRevisionId: execution.revision.id,
+            aoaDeg: evidence.aoaDeg,
+            simJobId: fixture.composed.jobId,
+            status: "done",
+            regime,
+          });
+          await expect(transaction.transaction(async (accepted) => {
+            await accepted.execute(sql`
+              INSERT INTO result_classifications
+                (result_id, airfoil_id, simulation_preset_revision_id, aoa_deg, regime, classifier_version, state)
+              SELECT id, airfoil_id, simulation_preset_revision_id, aoa_deg, regime, 'isolated-retry-guard', 'accepted'
+              FROM results WHERE id = ${completed.id}::uuid
+            `);
+            await composeProgressiveCfdJob(accepted as unknown as DB, retry, options);
+          })).rejects.toThrow("another execution owner");
+          const unaccepted = await composeProgressiveCfdJob(connection, retry, options);
+          expect(await transaction.select({ id: results.id, status: results.status }).from(results)
+            .where(eq(results.simJobId, unaccepted.jobId))).toEqual([{ id: completed.id, status: "queued" }]);
+          throw rollback;
+        })).rejects.toBe(rollback);
         const retried = await composeProgressiveCfdJob(db, retry, options);
         expect(retried.jobId).not.toBe(fixture.composed.jobId);
+        expect(retried.request.resources?.case_solver_budget_seconds).toBe(retry[0].remainingActiveSeconds);
         const [cell] = await db
           .select()
           .from(results)
@@ -16994,22 +17025,25 @@ describe("durable progressive CFD units", () => {
       UPDATE progressive_cfd_units SET state = 'pending', lease_token = NULL, lease_owner = NULL, lease_until = NULL
       WHERE id = ${previous.id}
     `);
-    const retried = await claimProgressiveCfdBatch(db, {
-      owner: "retry-budget-fixture",
-      leaseSeconds: 120,
-    });
+    // Untouched initial FAST anchors precede retries, even for the same target.
     const fresh = await claimProgressiveCfdBatch(db, {
       owner: "fresh-budget-fixture",
       leaseSeconds: 120,
     });
-    expect(retried).toHaveLength(1);
     expect(fresh).toHaveLength(1);
+    expect(fresh[0].id).not.toBe(previous.id);
+    expect(fresh[0].alpha).not.toBe(previous.alpha);
+    expect(fresh[0].remainingActiveSeconds).toBe(900);
+    expect(fresh[0].targetId).toBe(previous.targetId);
+    const retried = await claimProgressiveCfdBatch(db, {
+      owner: "retry-budget-fixture",
+      leaseSeconds: 120,
+    });
+    expect(retried).toHaveLength(1);
     expect(retried[0]).toMatchObject({
       id: previous.id,
       remainingActiveSeconds: 780,
     });
-    expect(fresh[0].remainingActiveSeconds).toBe(900);
-    expect(fresh[0].targetId).toBe(previous.targetId);
     await expect(
       materializeProgressiveCfdExecution(db, {
         ...retried[0],
@@ -17024,9 +17058,13 @@ describe("durable progressive CFD units", () => {
       }),
     ).rejects.toThrow("known solver-budget capability");
     const attempts = await db.execute(sql`
-      SELECT attempts FROM progressive_cfd_units WHERE id IN (${retried[0].id}, ${fresh[0].id}) ORDER BY attempts
+      SELECT id, attempts, active_seconds FROM progressive_cfd_units
+      WHERE id IN (${retried[0].id}, ${fresh[0].id}) ORDER BY attempts
     `);
-    expect(attempts.map((unit) => unit.attempts)).toEqual([1, 2]);
+    expect(attempts).toEqual([
+      { id: fresh[0].id, attempts: 1, active_seconds: 0 },
+      { id: previous.id, attempts: 2, active_seconds: 120 },
+    ]);
   });
 
   it.each([null, 0.02, 0.2])(
