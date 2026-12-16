@@ -8,23 +8,28 @@ No database, solver fixtures, credentials, live cloud or source cleanup.
 """
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
 import fcntl
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tarfile
 from types import SimpleNamespace
 
+import google_crc32c
 import pytest
 import zstandard
 
 from airfoilfoam import evidence_store as native
+from airfoilfoam.processor_file_restore import verified_processor_archive
 from test_evidence_store import _FakeBlob, _FakeStorageClient, _toy_archive_volume  # noqa: F401
 
 
@@ -128,6 +133,25 @@ def _backup(pilot, backup=True):
 def _verify(pilot, result, **pins):
     return pilot.hub.verify_existing(pilot.digest, pilot.source,
                                      pins.get("receipt", result["receiptSha256"]), pins.get("generation", result["generation"]))
+
+
+def _supplied_objects(pilot, backup, folder):
+    """Supply the exact pinned archive, JSON objects and full local receipt."""
+    receipt_raw = Path(backup["localProof"]).read_bytes()
+    receipt = json.loads(receipt_raw)
+
+    def read(key):
+        ref = receipt[key]
+        obj = pilot.client.objects[(ref["bucket"], ref["objectKey"])]
+        assert str(obj.generation) == ref["generation"]
+        return obj.data
+
+    assert read("proofObject") == pilot.hub._json_bytes({k: v for k, v in receipt.items() if k != "proofObject"})
+    archive_path = folder / "download" / pilot.hub.ARCHIVE
+    _write_private(archive_path, read("archive"))
+    return dict(archive_path=archive_path, manifest_raw=read("manifest"), scope_raw=read("scopeObject"),
+                receipt_raw=receipt_raw, source=dict(pilot.source), scope_sha256=pilot.digest,
+                receipt_sha256=backup["receiptSha256"], generation=backup["generation"], work=folder / "scratch")
 
 
 def _originals_unchanged(pilot):
@@ -435,6 +459,8 @@ def _rewrite_archive(pilot, fault):
     elif fault == "mtime":
         target.mtime = 123
         target.pax_headers.pop("mtime", None)
+    elif fault in {"pax", "oversized-pax"}:
+        target.pax_headers["comment"] = "x" * (16_385 if fault == "oversized-pax" else 1)
     elif fault == "sidecar":
         members = [(member, data + b"\n" if member.name == pilot.hub.MANIFEST else data) for member, data in members]
     output = io.BytesIO()
@@ -843,7 +869,238 @@ def test_hz_stage_real_prepare_to_hub_backup_scratch_and_pinned_verify(pilot, tm
     receipt = json.loads(Path(first["localProof"]).read_bytes())
     assert receipt["scope"] == scope and receipt["verification"]["fullScratchRestore"]
     assert receipt["verification"]["closedMemberCount"] == len(pilot.members) + 1
+    # The runtime consumes only the independently supplied bytes. Keep the
+    # actual prepared case, staged pair and receipt available for comparison.
+    supplied = _supplied_objects(pilot, first, tmp_path)
+    assert supplied["scope_raw"] == scope_raw and supplied["manifest_raw"] == raw
+    assert supplied["archive_path"].read_bytes() == record.path.read_bytes()
+    retained = [record.path, state.staging / pilot.hub.MANIFEST, Path(first["localProof"]),
+                pilot.scope_path, supplied["archive_path"], pilot.stage / pilot.hub.ARCHIVE, pilot.stage / pilot.hub.MANIFEST]
+    identities = {path: (path.read_bytes(), pilot.hub._identity(path.stat())) for path in retained}
+    destination = supplied["work"] / "restore"
+
+    def offline_extract(path, target, **kwargs):
+        assert Path(path).samefile(supplied["archive_path"])
+        assert target.resolve() == destination and not target.exists()
+        assert kwargs["compression"] == "zstd" and kwargs["expected_manifest"] == raw
+        assert not kwargs.get("include_prefixes") and kwargs.get("verify_stored_pointer", True)
+        assert kwargs["pointer"].generation == int(first["generation"])
+        restores.append(kwargs["pointer"].generation)
+        return extract(path, target, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("the runtime must not contact a store or discover cloud configuration")
+
+    monkeypatch.setattr(native, "extract_verified_evidence_archive", offline_extract)
+    monkeypatch.setattr(native, "EvidenceObjectStore", forbidden)
+    monkeypatch.setattr(pilot.client, "bucket", forbidden)
+    monkeypatch.setattr(pilot.hub, "_configured_store", forbidden)
+    recovered = verified_processor_archive(**supplied)
+    assert recovered == manifest and restores == [int(first["generation"])] * 3
+    assert not ({"authorizesCleanup", "authorizesRegistration"} & recovered.keys())
+    files = {path.relative_to(destination).as_posix(): path for path in destination.rglob("*") if path.is_file()}
+    assert set(files) == set(pilot.members) | {pilot.hub.MANIFEST}
+    for name, expected in {**pilot.members, pilot.hub.MANIFEST: raw}.items():
+        assert files[name].read_bytes() == expected
+        assert stat.S_IMODE(files[name].stat().st_mode) == 0o600
+        assert files[name].stat().st_nlink == 1 and not files[name].is_symlink()
+    with pytest.raises(ValueError, match="empty"):
+        verified_processor_archive(**supplied)
+    with pytest.raises(ValueError, match="outside"):
+        verified_processor_archive(**{**supplied, "work": state.case / "scratch"})
+    assert not (state.case / "scratch").exists()
+    assert pilot.client.upload_attempts == uploads and pilot.client.downloads == 8
+    for path, identity in identities.items():
+        assert (path.read_bytes(), pilot.hub._identity(path.stat())) == identity
     assert _source_snapshot(state) == before
+    _originals_unchanged(pilot)
+
+
+@pytest.mark.parametrize("fault", ["scope-digest", "receipt-digest", "source", "generation", "manifest",
+                                   "archive", "archive-link", "scratch-link", "receipt-size", "duplicate-key",
+                                   "proof-only", "proof-crc"])
+def test_processor_restore_refuses_untrusted_inputs_without_touching_originals(pilot, tmp_path, fault):
+    supplied = _supplied_objects(pilot, _backup(pilot), tmp_path)
+    if fault == "source":
+        supplied["source"]["casePath"] = "cases/c23_u17/transient_a1"
+    elif fault == "generation":
+        supplied["generation"] = str(int(supplied["generation"]) + 1)
+    elif fault in {"scope-digest", "receipt-digest"}:
+        supplied[fault.split("-")[0] + "_sha256"] = "0" * 64
+    elif fault == "manifest":
+        supplied["manifest_raw"] = supplied["manifest_raw"][:-1] + b" "
+    elif fault == "archive":
+        supplied["archive_path"] = tmp_path / "corrupt.tar.zst"
+        _write_private(supplied["archive_path"], bytes([pilot.archive_bytes[0] ^ 1]) + pilot.archive_bytes[1:])
+    elif fault == "archive-link":
+        link = tmp_path / "linked.tar.zst"
+        link.symlink_to(supplied["archive_path"])
+        supplied["archive_path"] = link
+    elif fault == "scratch-link":
+        supplied["work"].symlink_to(pilot.tree, target_is_directory=True)
+    elif fault in {"proof-only", "proof-crc"}:
+        receipt = json.loads(supplied["receipt_raw"])
+        if fault == "proof-only":
+            ref = receipt["proofObject"]
+            raw = pilot.client.objects[(ref["bucket"], ref["objectKey"])].data
+        else:
+            ref = receipt["proofObject"]
+            ref["crc32c"] = "AAAAAA==" if ref["crc32c"] != "AAAAAA==" else "AQAAAA=="
+            raw = pilot.hub._json_bytes(receipt)
+        supplied.update(receipt_raw=raw, receipt_sha256=_sha(raw))
+    else:
+        raw = (b" " * (pilot.hub.MAX_RECEIPT_BYTES + 1) if fault == "receipt-size" else
+               supplied["receipt_raw"].replace(b'"schemaVersion":1', b'"schemaVersion":1,"schemaVersion":1', 1))
+        supplied.update(receipt_raw=raw, receipt_sha256=_sha(raw))
+    with pytest.raises((ValueError, OSError)):
+        verified_processor_archive(**supplied)
+    assert not (supplied["work"] / "restore").exists()
+    _originals_unchanged(pilot)
+
+
+def _crc32c(raw):
+    return base64.b64encode(google_crc32c.Checksum(raw).digest()).decode("ascii")
+
+
+def _repin_receipt(pilot, supplied, receipt):
+    # Recompute the test proof over the modified body, so rejection cannot
+    # come merely from a stale outer checksum. Never change the stored objects.
+    body = pilot.hub._json_bytes({k: v for k, v in receipt.items() if k != "proofObject"})
+    receipt["proofObject"].update(byteSize=len(body), sha256=_sha(body), crc32c=_crc32c(body))
+    raw = pilot.hub._json_bytes(receipt)
+    supplied.update(receipt_raw=raw, receipt_sha256=_sha(raw))
+
+
+@pytest.mark.parametrize("part,field,value,reason", [
+    ("archive", "crc32c", "AAAAAA==", "archive identity or CRC32C"),
+    ("archive", "schemaVersion", True, "integer"),
+    ("archive", "objectKey", "solver-evidence/v1/foreign.tar.zst", "namespace"),
+    ("manifest", "crc32c", "AAAAAA==", "JSON bytes"),
+    ("manifest", "generation", "01", "generation"),
+    ("scopeObject", "sha256", "0" * 64, "JSON bytes"),
+    ("scopeObject", "bucket", "foreign-bucket", "foreign JSON"),
+    ("proofObject", "unexpected", True, "fields differ"),
+    ("proofObject", "generation", "1" * 41, "generation"),
+    ("verification", "fullScratchRestore", 1, "receipt binding"),
+    ("verification", "closedMemberCount", 5, "receipt binding"),
+    (None, "authorizesRegistration", True, "receipt binding"),
+    (None, "authorizesCleanup", True, "receipt binding"),
+])
+def test_processor_restore_rejects_rehashed_receipt_and_pointer_changes(pilot, tmp_path, part, field, value, reason):
+    supplied = _supplied_objects(pilot, _backup(pilot), tmp_path)
+    receipt = json.loads(supplied["receipt_raw"])
+    target = receipt[part] if part else receipt
+    assert target.get(field) != value or type(target.get(field)) is not type(value)
+    target[field] = value
+    _repin_receipt(pilot, supplied, receipt)
+    with pytest.raises(ValueError, match=reason):
+        verified_processor_archive(**supplied)
+    assert not (supplied["work"] / "restore").exists()
+    _originals_unchanged(pilot)
+
+
+def _repin_scope(pilot, supplied, scope, receipt):
+    raw = pilot.hub._json_bytes(scope)
+    digest = _sha(raw)
+    supplied.update(scope_raw=raw, scope_sha256=digest)
+    receipt.update(scope=scope, scopeSha256=digest)
+    receipt["scopeObject"].update(byteSize=len(raw), sha256=digest, crc32c=_crc32c(raw))
+    for key in ("scopeObject", "manifest", "proofObject"):
+        ref = receipt[key]
+        ref["objectKey"] = ref["objectKey"].replace(pilot.digest, digest)
+    receipt["verification"].update({key: scope["manifest"][key]
+                                    for key in ("closedMemberCount", "closedMemberSetSha256")})
+    _repin_receipt(pilot, supplied, receipt)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("closedMemberCount", "closed membership"), ("closedMemberSetSha256", "closed membership"),
+    ("rankCount", "time/rank pins"), ("latestTime", "time/rank pins"),
+    ("missing", "tar members missing"), ("duplicate", "duplicate tar name"),
+    ("alias", "aliased"), ("foreign-directory", "tar directory"), ("symlink", "tar"),
+    ("mode", "metadata"), ("mtime", "metadata"), ("wrong-data", "failed manifest verification"),
+    ("sidecar", "manifest does not match"), ("after-end", "after tar terminator"),
+    ("pax", "unsupported native tar metadata"), ("oversized-pax", "invalid native tar extension"),
+])
+def test_processor_restore_checks_members_and_headers_even_with_matching_outer_pins(pilot, tmp_path, fault, reason):
+    supplied = _supplied_objects(pilot, _backup(pilot), tmp_path)
+    scope, receipt = json.loads(supplied["scope_raw"]), json.loads(supplied["receipt_raw"])
+    if fault == "closedMemberCount":
+        scope["manifest"][fault] += 1
+    elif fault == "closedMemberSetSha256":
+        scope["manifest"][fault] = "0" * 64
+    elif fault in {"rankCount", "latestTime"}:
+        scope[fault] = 3 if fault == "rankCount" else "0.75"
+    else:
+        if fault == "after-end":
+            with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(pilot.archive_bytes)) as reader:
+                archive = zstandard.ZstdCompressor(level=10).compress(reader.read() + tarfile.TarInfo("hidden").tobuf())
+        else:
+            archive = _rewrite_archive(pilot, fault)
+        path = tmp_path / "rebound.tar.zst"
+        _write_private(path, archive)
+        supplied["archive_path"] = path
+        record = native.inspect_tar_zst(path, level=10)
+        digest = record.stored_sha256
+        scope["archive"].update(sha256=digest, byteSize=record.stored_size,
+                                tarSha256=record.tar_sha256, tarByteSize=record.tar_size)
+        receipt["archive"].update(storedSha256=digest, storedSize=record.stored_size, crc32c=_crc32c(archive),
+                                  tarSha256=record.tar_sha256, tarSize=record.tar_size,
+                                  objectKey=f"{pilot.hub.PREFIX}/sha256/{digest[:2]}/{digest}.tar.zst")
+    _repin_scope(pilot, supplied, scope, receipt)
+    with pytest.raises((ValueError, native.EvidenceIntegrityError), match=reason):
+        verified_processor_archive(**supplied)
+    _originals_unchanged(pilot)
+
+
+def test_processor_restore_checks_late_disk_damage_after_native_extraction(pilot, tmp_path, monkeypatch):
+    supplied = _supplied_objects(pilot, _backup(pilot), tmp_path)
+    supplied["work"].mkdir(mode=0o700)
+    extract = native.extract_verified_evidence_archive
+    name = f"{pilot.source['casePath']}/processor1/0.25/uniform/functionObjects/functionObjectProperties"
+
+    def damage(path, destination, **kwargs):
+        count = extract(path, destination, **kwargs)
+        recovered = destination / name
+        assert recovered.read_bytes() == pilot.members[name]
+        recovered.write_bytes(pilot.members[name][:-1] + b"X")
+        return count
+
+    monkeypatch.setattr(native, "extract_verified_evidence_archive", damage)
+    with pytest.raises(ValueError, match="scratch restored bytes"):
+        verified_processor_archive(**supplied)
+    assert supplied["archive_path"].read_bytes() == pilot.archive_bytes
+    _originals_unchanged(pilot)
+
+
+def test_native_standalone_scripts_use_the_supplied_sibling_contract(pilot, tmp_path, monkeypatch):
+    # A native operator stage can have the evidence store installed without
+    # the new runtime module. Exercise exactly the reviewed flat source inputs.
+    root = Path(__file__).resolve().parents[1]
+    stage = tmp_path / "standalone"
+    stage.mkdir(mode=0o700)
+    for name in ("hz_processor_times", "hz_processor_stage", "hz_processor_custody", "processor_file_restore"):
+        parent = root / ("src/airfoilfoam" if name == "processor_file_restore" else "scripts/deploy")
+        shutil.copyfile(parent / f"{name}.py", stage / f"{name}.py")
+    monkeypatch.syspath_prepend(str(stage))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, stage / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    shared = load("processor_file_restore")
+    companion = load("hz_processor_times")
+    entry = load("hz_processor_stage")
+    hub = load("hz_processor_custody")
+    assert entry.processor is hub.hz_processor_times is companion
+    assert companion.validate_manifest is shared.validate_manifest
+    assert hub.validate_scope is shared.validate_scope
+    assert hub.validate_scope(pilot.scope_raw, pilot.digest, pilot.source) == pilot.scope
+    assert hub._manifest(pilot.manifest_raw, pilot.scope) == pilot.manifest
     _originals_unchanged(pilot)
 
 
