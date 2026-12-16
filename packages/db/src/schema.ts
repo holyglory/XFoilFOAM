@@ -8126,7 +8126,8 @@ export const progressiveCfdRecoveryPlans = pgTable(
     diagnosticReceiptCheck: check(
       "progressive_cfd_recovery_plans_diagnostic_receipt_check",
       sql`${table.diagnosticPointContentSignature} IS NULL OR (${table.diagnosticPointContentSignature} ~ '^[a-f0-9]{64}$'
-        AND ${table.ordinal} = 1 AND ${table.scope} = 'original_sweep' AND ${table.reason} = 'hard_solver')`,
+        AND ${table.ordinal} = 1 AND ((${table.scope} = 'original_sweep' AND ${table.reason} = 'hard_solver')
+          OR (${table.scope} = 'targeted' AND ${table.reason} IN ('hard_solver', 'material_domain'))))`,
     ),
     signatureCheck: check(
       "progressive_cfd_recovery_plans_diagnostic_signature_check",

@@ -1,8 +1,11 @@
 import { sql, type SQL } from "drizzle-orm";
 import { CasingCache } from "drizzle-orm/casing";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
-import { createRequire } from "node:module";
-import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import {
+  runHistoricalStagingProcess,
+  historicalStagingSqlState,
+  type HistoricalStagingWireQuery,
+} from "./progressive-worker-cold-staging-supervisor";
 import { createClient, type DB } from "@aerodb/db/client";
 import { databaseUrl } from "@aerodb/db/env";
 import {
@@ -248,7 +251,7 @@ async function authenticatedPage(
     signal,
   );
   budget.decoderPasses += proof.decoderPasses;
-  if (!isMainThread) parentPort?.postMessage({ kind: "page-read" });
+  coldPreparationPort()?.postMessage({ kind: "page-read" });
   if (
     catalog.rows.some(
       (r) => (r.bundle as Row).legacy_local_storage_key !== proof.storageKey,
@@ -729,8 +732,27 @@ async function coverPreparedHistoricalWorkerStagingPage(
   return count;
 }
 
-type WireQuery = { text: string; params: unknown[] };
-type SqlReply = { id: number; rows?: Row[]; error?: string };
+type WireQuery = HistoricalStagingWireQuery;
+type SqlReply = { id: number; rows?: Row[]; error?: string; code?: string };
+
+/** Both production and direct driver-failure diagnostics require process IPC.
+ * The historical adapter export names are retained for existing callers. */
+function coldPreparationPort() {
+  if (typeof process.send !== "function" || !process.connected) return null;
+  return {
+    postMessage(message: object) {
+      process.send!(message, (error: Error | null) => {
+        if (error) process.exit(1);
+      });
+    },
+    on(_event: "message", listener: (message: SqlReply) => void) {
+      process.on("message", listener);
+    },
+    off(_event: "message", listener: (message: SqlReply) => void) {
+      process.off("message", listener);
+    },
+  };
+}
 
 // Render SQL with impossible-in-PostgreSQL NUL parameter markers, keeping every
 // value separate. Rebinding does not parse $n inside quoted SQL/identifiers or
@@ -841,9 +863,9 @@ async function withHistoricalSql<T>(
   });
 }
 
-// One optional cold CPU task at a time bounds aggregate heap/decoded buffers in
-// this process. Busy, failed and oversized tasks preserve ordinary ingestion;
-// active/warm selection and explicit recovery never wait for this worker.
+// One optional cold process at a time bounds aggregate heap/decoded buffers.
+// Busy, failed and oversized tasks preserve ordinary ingestion; active/warm
+// selection and explicit recovery never wait for this process.
 let coldPreparationRunning = false;
 
 // Only this factory's root pool can opt in. In particular, a transaction,
@@ -865,7 +887,7 @@ export async function coverIsolatedHistoricalWorkerStagingCopies(
 ): Promise<number | null> {
   if (!defaultHistoricalDatabases.has(db) || db instanceof PgTransaction)
     return null;
-  options.signal?.throwIfAborted();
+  if (options.signal?.aborted) throw new Error("Historical preparation aborted");
   if (
     defaultHistoricalDatabases.get(db) !== databaseUrl() ||
     coldPreparationRunning
@@ -873,128 +895,41 @@ export async function coverIsolatedHistoricalWorkerStagingCopies(
     return 0;
   coldPreparationRunning = true;
   const expires = Date.now() + PREPARATION_MS;
-  let worker: Worker | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
   try {
-    // Inherit the exact configured environment. No URL, password, SQL or DB
-    // handle crosses workerData/messages. This heap owns BOTH preparation SQL
-    // and the guarded commit, including postgres-js's asynchronous callbacks.
-    worker = new Worker(
-      `
-      const { parentPort, workerData } = require('node:worker_threads');
-      const { tsImport } = require(workerData.loader);
-      tsImport(workerData.source, workerData.source)
-        .then(m => m.coverHistoricalWorkerStagingPageInWorker(workerData.job, workerData.sequence, workerData.expires))
-        .then(covered => parentPort.postMessage({kind:'done',covered}),
-          error => {
-            let code;
-            for(let depth=0;error && depth<8;depth++,error=error.cause) {
-              if(typeof error.code==='string' && /^[0-9A-Z]{5}$/.test(error.code)) {code=error.code;break;}
-            }
-            parentPort.postMessage({kind:'failed',code});
-          })
-        .finally(() => parentPort.close());
-    `,
+    // Only the exact installer-created default pool opts in. The child uses
+    // its inherited configuration for preparation AND guarded publication;
+    // no URL, password, SQL, DB handle or parent execArgv is serialized.
+    return await runHistoricalStagingProcess(
+      { kind: "start", operation: "cover", job, sequence, expires },
       {
-        eval: true,
-        execArgv: [],
-        workerData: {
-          source: import.meta.url,
-          loader: createRequire(import.meta.url).resolve("tsx/esm/api"),
-          job,
-          sequence,
-          expires,
-        },
-        resourceLimits: {
-          maxOldGenerationSizeMb: 512,
-          maxYoungGenerationSizeMb: 16,
-          stackSizeMb: 4,
+        ...options,
+        result(message) {
+          const covered = message.covered;
+          if (
+            typeof covered !== "number" || !Number.isSafeInteger(covered) ||
+            covered < 0 || covered > MAX_MEMBERS
+          )
+            throw new Error("Invalid historical staging coverage");
+          return covered;
         },
       },
     );
-    const running = worker;
-    return await new Promise<number>((resolve, reject) => {
-      let settled = false;
-      const finish = (error?: Error, covered = 0) => {
-        if (settled) return;
-        settled = true;
-        error ? reject(error) : resolve(covered);
-      };
-      onAbort = () => finish(new Error("Historical preparation aborted"));
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(
-        () => finish(new Error("Historical preparation deadline exceeded")),
-        Math.max(1, expires - Date.now()),
-      );
-      // Do not suppress uncaught process errors. An uncaught driver error is
-      // local to this worker and its error/exit is an ordinary optional miss.
-      running.once("error", () =>
-        finish(new Error("Historical staging worker failed")),
-      );
-      running.once("exit", () =>
-        finish(new Error("Historical staging worker exited before completion")),
-      );
-      running.on("message", (message) => {
-        if (settled) return;
-        if (Date.now() >= expires) {
-          finish(new Error("Historical preparation deadline exceeded"));
-          return;
-        }
-        if (message?.kind === "page-read") {
-          try {
-            options.onPageRead?.();
-          } catch {
-            finish(new Error("Historical staging observer failed"));
-          }
-        } else if (
-          message?.kind === "done" &&
-          Number.isSafeInteger(message.covered) &&
-          message.covered >= 0 &&
-          message.covered <= MAX_MEMBERS
-        ) {
-          finish(undefined, message.covered);
-        } else if (message?.kind === "failed") {
-          // Retain only a validated SQLSTATE, never driver messages/parameters.
-          const error = new Error(
-            "Historical staging worker did not confirm coverage",
-          );
-          if (
-            typeof message.code === "string" &&
-            /^[0-9A-Z]{5}$/.test(message.code)
-          )
-            Object.assign(error, { code: message.code });
-          finish(error);
-        } else {
-          finish(
-            new Error("Historical staging worker did not confirm coverage"),
-          );
-        }
-      });
-      if (options.signal?.aborted) onAbort();
-    });
   } finally {
-    if (timer) clearTimeout(timer);
-    if (onAbort) options.signal?.removeEventListener("abort", onAbort);
-    try {
-      // Join on success, abort, timeout AND crash before releasing admission.
-      await worker?.terminate();
-    } finally {
-      coldPreparationRunning = false;
-    }
+    // The supervisor has reaped the process before this shared slot is free.
+    coldPreparationRunning = false;
   }
 }
 
-/** One heap and one connection for the complete optional operation. The
- * adapter is an in-worker diagnostic seam; production never serializes one. */
+/** One process and one connection for the complete optional operation. The
+ * adapter remains a direct diagnostic seam; production never serializes one. */
 export async function coverHistoricalWorkerStagingPageInWorker(
   job: string,
   sequence: number,
   expires: number,
   adapt: (db: DB) => DB = (db) => db,
 ): Promise<number> {
-  if (isMainThread || !parentPort)
-    throw new Error("Cold staging requires its isolated worker");
+  if (!coldPreparationPort())
+    throw new Error("Cold staging requires its isolated process");
   remaining(expires);
   const client = createClient({
     max: 1,
@@ -1028,7 +963,7 @@ export async function coverHistoricalWorkerStagingPageInWorker(
       coverPreparedHistoricalWorkerStagingPage(connection, page, signal),
     );
   } finally {
-    // No pool or late driver callback may outlive the worker's result message.
+    // No pool or late driver callback may outlive the process's result message.
     await client.sql.end({ timeout: 0 });
   }
 }
@@ -1039,119 +974,35 @@ export async function prepareHistoricalWorkerStagingCopies(
   sequence: number,
   options: { signal?: AbortSignal; onPageRead?: () => void } = {},
 ): Promise<HistoricalWorkerStagingPreparation | null> {
-  options.signal?.throwIfAborted();
+  if (options.signal?.aborted) throw new Error("Historical preparation aborted");
   if (coldPreparationRunning) return null;
   coldPreparationRunning = true;
   const started = Date.now(),
     expires = started + PREPARATION_MS;
-  let worker: Worker | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let inFlight: Promise<void> | null = null;
-  let onAbort: (() => void) | undefined;
   try {
-    // tsImport is the installed runtime's scoped TS loader. SQL runs only on
-    // the caller's connection; workerData/RPC carries no database credentials.
-    worker = new Worker(
-      `
-      const { parentPort, workerData } = require('node:worker_threads');
-      const { tsImport } = require(workerData.loader);
-      tsImport(workerData.source, workerData.source)
-        .then(m => m.prepareHistoricalWorkerStagingPageInWorker(workerData.job, workerData.sequence, workerData.expires))
-        .then(page => parentPort.postMessage({kind:'done',page}),
-          error => parentPort.postMessage({kind:'failed',error:String(error?.message ?? error)}));
-    `,
+    // Custom pools, proxies and transactions retain their own SQL path. Only
+    // parameterized requests and a small prepared identity set cross IPC;
+    // this variant never opens an environment-selected DB in the child.
+    const page = await runHistoricalStagingProcess<PreparedPage | null>(
+      { kind: "start", operation: "prepare", job, sequence, expires },
       {
-        eval: true,
-        execArgv: [],
-        workerData: {
-          source: import.meta.url,
-          loader: createRequire(import.meta.url).resolve("tsx/esm/api"),
-          job,
-          sequence,
-          expires,
-        },
-        resourceLimits: {
-          maxOldGenerationSizeMb: 512,
-          maxYoungGenerationSizeMb: 16,
-          stackSizeMb: 4,
+        ...options,
+        execute: (query) =>
+          withHistoricalSql(db, expires, async (connection) => [
+            ...(await connection.execute(localQuery(query))),
+          ]),
+        result(message) {
+          if (message.page === null) return null;
+          const page = message.page as PreparedPage | undefined;
+          if (
+            !page || page.job !== job || page.sequence !== sequence ||
+            page.expires !== expires
+          )
+            throw new Error("Invalid historical staging preparation");
+          return page;
         },
       },
     );
-    const running = worker;
-    const page = await new Promise<PreparedPage | null>((resolve, reject) => {
-      let settled = false;
-      const finish = (error?: Error, value: PreparedPage | null = null) => {
-        if (settled) return;
-        settled = true;
-        error ? reject(error) : resolve(value);
-      };
-      onAbort = () => finish(new Error("Historical preparation aborted"));
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(
-        () => finish(new Error("Historical preparation deadline exceeded")),
-        remaining(expires),
-      );
-      running.once("error", (error) => finish(error));
-      running.once("exit", () =>
-        finish(
-          new Error("Historical preparation worker exited before completion"),
-        ),
-      );
-      running.on(
-        "message",
-        (message: {
-          kind: "sql" | "done" | "failed" | "page-read";
-          id?: number;
-          query?: WireQuery;
-          page?: PreparedPage | null;
-          error?: string;
-        }) => {
-          if (settled) return;
-          if (message.kind === "page-read") {
-            try {
-              options.onPageRead?.();
-            } catch (error) {
-              finish(error instanceof Error ? error : new Error(String(error)));
-            }
-            return;
-          }
-          if (message.kind === "done") {
-            finish(undefined, message.page ?? null);
-            return;
-          }
-          if (message.kind === "failed") {
-            finish(new Error(message.error));
-            return;
-          }
-          if (message.kind !== "sql" || !message.query || inFlight) {
-            finish(
-              new Error("Invalid concurrent cold preparation SQL request"),
-            );
-            return;
-          }
-          const query = message.query;
-          inFlight = withHistoricalSql(db, expires, async (connection) => [
-            ...(await connection.execute(localQuery(query))),
-          ])
-            .then(
-              (rows) => {
-                if (!settled) running.postMessage({ id: message.id, rows });
-              },
-              (error) => {
-                if (!settled)
-                  running.postMessage({
-                    id: message.id,
-                    error: String(error?.message ?? error),
-                  });
-              },
-            )
-            .finally(() => {
-              inFlight = null;
-            });
-        },
-      );
-      if (options.signal?.aborted) onAbort();
-    });
     if (!page) return null;
     remaining(expires);
     const metrics = Object.freeze({
@@ -1162,33 +1013,21 @@ export async function prepareHistoricalWorkerStagingCopies(
     preparations.set(token, { ...page, metrics });
     return token;
   } finally {
-    if (timer) clearTimeout(timer);
-    if (onAbort) options.signal?.removeEventListener("abort", onAbort);
-    // The per-statement server timeout drains this exact query before rollback
-    // or returning to ordinary staging. A timer never cancels another borrower.
-    try {
-      await inFlight;
-    } finally {
-      try {
-        await worker?.terminate();
-      } finally {
-        coldPreparationRunning = false;
-      }
-    }
+    // Includes termination/reaping and any caller-owned SQL rollback/drain.
+    coldPreparationRunning = false;
   }
 }
 
-/** Worker-only adapter. All codecs, lossless parsing, validation, projection
- * comparisons and hashing run in this cancellable heap. Only parameterized SQL
- * requests and the small prepared identity set cross the thread boundary. */
+/** Isolated adapter. All codecs, lossless parsing, validation, projection
+ * comparisons and hashing run in a cancellable process. Only parameterized SQL
+ * requests and the small prepared identity set cross the process boundary. */
 export async function prepareHistoricalWorkerStagingPageInWorker(
   job: string,
   sequence: number,
   expires: number,
 ): Promise<PreparedPage | null> {
-  if (isMainThread || !parentPort)
-    throw new Error("Cold preparation requires its isolated worker");
-  const port = parentPort;
+  const port = coldPreparationPort();
+  if (!port) throw new Error("Cold preparation requires its isolated process");
   let id = 0;
   const pending = new Map<
     number,
@@ -1198,9 +1037,12 @@ export async function prepareHistoricalWorkerStagingPageInWorker(
     const request = pending.get(message.id);
     if (!request) return;
     pending.delete(message.id);
-    message.error
-      ? request.reject(new Error(message.error))
-      : request.resolve(message.rows ?? []);
+    if (message.error) {
+      const error = new Error("Historical preparation SQL failed");
+      const code = historicalStagingSqlState(message);
+      if (code) Object.assign(error, { code });
+      request.reject(error);
+    } else request.resolve(message.rows ?? []);
   };
   port.on("message", reply);
   const db = {

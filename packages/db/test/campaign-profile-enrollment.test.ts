@@ -1815,7 +1815,14 @@ async function cfdEvidenceFixture(
   } else {
     const baseline = (await claim([1]))!;
     generationId = baseline.generationId;
-    await storeNeuralFoilPrediction(db, baseline, predictionFixture(baseline));
+    await storeNeuralFoilPrediction(db, baseline, {
+      ...predictionFixture(baseline),
+      ...(dispatchFixture.minimumCriticalMach != null ? {
+        compressibility_diagnostics: {
+          critical_mach: baseline.angles.map(() => dispatchFixture.minimumCriticalMach),
+        },
+      } : {}),
+    });
     for (let remaining = extraSpeeds.length; remaining > 0; remaining -= 1) {
       const nextBaseline = (await claim([1]))!;
       await storeNeuralFoilPrediction(
@@ -11143,8 +11150,10 @@ describe("bounded progressive numerical recovery", () => {
     speed: number,
     angles: number[],
     verify: (envelope: Awaited<ReturnType<typeof bindProgressiveRemoteDispatch>>["envelope"]) => Promise<void>,
+    minimumCriticalMach?: number,
   ) {
-    const fixture = await cfdEvidenceFixture(speed, 2, [], angles, false, undefined, { chordM: 1.19402 }, angles.length, true);
+    const fixture = await cfdEvidenceFixture(speed, 2, [], angles, false, undefined, { chordM: 1.19402 }, angles.length,
+      true, false, 1, { minimumCriticalMach });
     expect(fixture.leases.map((unit) => unit.alpha).sort((a, b) => a - b)).toEqual(angles);
     const [job] = await db.select().from(simJobs).where(eq(simJobs.id, fixture.composed.jobId));
     const [admission] = await db.select({ enabled: sweeperState.enabled }).from(sweeperState).where(eq(sweeperState.id, 1));
@@ -11184,6 +11193,63 @@ describe("bounded progressive numerical recovery", () => {
     const { verifyDiagnosticOnlyPromotionRecovery } = await import("./progressive-stopped-failed-delivery-fixture");
     await withFreshDiagnosticExecution(speed, angles, (envelope) =>
       verifyDiagnosticOnlyPromotionRecovery(db, envelope, triggerAoaDeg, earlyState));
+  }, 240_000);
+
+  it.each([
+    { label: "simpleFoam hard failure", speed: 32.19471, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: true },
+    { label: "rhoSimpleFoam hard failure", speed: 166.19472, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
+    { label: "first rhoSimpleFoam material failure", speed: 166.19473, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
+    { label: "low-Mach rhoSimpleFoam material failure with unknown sonic margin", speed: 32.19486, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, physicalFailures: 1 as const, guards: false },
+    { label: "one trailing proven cancellation", speed: 32.19474, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: true, guards: false },
+    { label: "latest of two hard failures", speed: 32.19478, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, physicalFailures: 2 as const, trailingNoStart: false, guards: false },
+    { label: "reported sibling recovers while an omitted angle remains ineligible", speed: 32.19479, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, omitLast: true, guards: false },
+    { label: "second material failure remains ineligible", speed: 166.19480, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, physicalFailures: 2 as const, expectIneligible: true, guards: false },
+    { label: "two proven cancellations exhaust the limit", speed: 32.19481, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, trailingNoStart: true, secondNoStart: true, expectIneligible: true, guards: false },
+  ])("uses only eligible targeted diagnostics through real claim and composition ($label)", async options => {
+    const { verifyTargetedDiagnosticRetries } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    // Both angles lie outside the original-sweep promotion interval.
+    await withFreshDiagnosticExecution(options.speed, [-4, 9], async envelope => {
+      expect(envelope.request.solver?.flow_solver_family).toBe(options.solverFamily);
+      await verifyTargetedDiagnosticRetries(db,envelope,options);
+    }, options.minimumCriticalMach);
+  }, 240_000);
+
+  it.each(["infrastructure", "deterministic_mesh"] as const)(
+    "refuses targeted diagnostic recovery for a signed %s failure",
+    async failure => {
+      const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+      await withFreshDiagnosticExecution(failure === "infrastructure" ? 32.19475 : 32.19476, [-4, 9], envelope =>
+        verifyTargetedDiagnosticRefusal(db,envelope,{ failure }));
+    },
+    240_000,
+  );
+
+  it("preserves an authenticated original-sweep plan during targeted diagnostic recovery", async () => {
+    const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19477, [0, 9], envelope =>
+      verifyTargetedDiagnosticRefusal(db,envelope,{ failure: "hard_solver",originalSweep: true }));
+  }, 240_000);
+
+  it.each([
+    { label: "material failure from simpleFoam", speed: 32.19482, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "material_domain" as const },
+    { label: "supersonic target", speed: 400.19483, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "hard_solver" as const,
+      machRange: [1, PROGRESSIVE_COMPUTE_POLICY.densityBasedMachThreshold] as const },
+    { label: "unstructured error text", speed: 32.19484, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, unstructured: true },
+    { label: "omitted terminal point", speed: 32.19485, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, omitTerminal: true },
+  ])("refuses an ineligible targeted diagnostic ($label)", async options => {
+    const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(options.speed, [-4, 9], async envelope => {
+      if ("machRange" in options && options.machRange) {
+        // This is a genuine supersonic steady request below the family switch,
+        // so refusal must come from the physical Mach limit for recovery.
+        const [target] = await db.execute(sql`SELECT (physical->'derived'->>'mach')::double precision AS mach
+          FROM polar_analysis_targets WHERE id=${envelope.scope.targetId}`);
+        expect(target.mach).toBeGreaterThanOrEqual(options.machRange[0]);
+        expect(target.mach).toBeLessThan(options.machRange[1]);
+      }
+      expect(envelope.request.solver?.flow_solver_family).toBe(options.solverFamily);
+      await verifyTargetedDiagnosticRefusal(db,envelope,options);
+    }, options.minimumCriticalMach);
   }, 240_000);
 
   it.each(["inline","jsonl","shared-result-v1"] as const)("recovers an authenticated mixed RANS promotion from a fresh stage-2 execution (archived=%s)", async (format) => {
@@ -11674,18 +11740,19 @@ describe("bounded progressive numerical recovery", () => {
           sql`UPDATE progressive_cfd_recovery_plans SET reason = 'needs_urans' WHERE id = ${plans[0].id}`,
         ),
       ).rejects.toThrow();
-      for (const scenario of ["neither", "both", "missing-receipt", "diagnostic-targeted"]) {
+      for (const scenario of ["neither", "both", "missing-receipt", "targeted-missing-receipt", "unsupported-targeted-reason"]) {
         const invalid = { ...plans[0],
           diagnostic_attempt_id: scenario === "both" ? ids.at(-1) : null,
           diagnostic_point_content_signature: scenario === "neither" ? null : "0".repeat(64),
-          ...(scenario === "diagnostic-targeted" ? { scope: "targeted" } : {}),
+          ...(scenario === "targeted-missing-receipt" || scenario === "unsupported-targeted-reason" ? { scope: "targeted" } : {}),
+          ...(scenario === "unsupported-targeted-reason" ? { reason: "needs_urans" } : {}),
         };
         await expect(db.transaction(async (transaction) => {
           await transaction.execute(sql`DELETE FROM progressive_cfd_recovery_plans WHERE id=${plans[0].id}::uuid`);
           await transaction.execute(sql`INSERT INTO progressive_cfd_recovery_plans
             SELECT * FROM jsonb_populate_record(NULL::progressive_cfd_recovery_plans,${JSON.stringify(invalid)}::jsonb)`);
-        })).rejects.toThrow(scenario === "missing-receipt" ? "progressive_cfd_recovery_plans_diagnostic_source_fk"
-          : scenario === "diagnostic-targeted" ? "progressive_cfd_recovery_plans_diagnostic_receipt_check"
+        })).rejects.toThrow(scenario === "missing-receipt" || scenario === "targeted-missing-receipt" ? "progressive_cfd_recovery_plans_diagnostic_source_fk"
+          : scenario === "unsupported-targeted-reason" ? "progressive_cfd_recovery_plans_diagnostic_receipt_check"
           : "progressive_cfd_recovery_plans_diagnostic_source_check");
       }
       expect(
@@ -20657,6 +20724,7 @@ describe("exact ambiguous RANS maintenance", () => {
   const reason = "ambiguous-rans-force-generation";
   type MaintenanceRow = Record<string, any>;
   type LegacyState = "accepted" | "needs_urans" | "rejected" | "unclassified" | "superseded_by_urans";
+  type RansInputVersion = "pre-5b0fb88d" | "current";
 
   async function legacySource(state: LegacyState = "accepted", historyModel = false, attempts: 1 | 2 = 1) {
     let fixture = await ambiguousRansFitFixture();
@@ -20840,33 +20908,78 @@ describe("exact ambiguous RANS maintenance", () => {
   // Incident-only setup: reuse the existing archive/closed-execution setup,
   // then reproduce the OLD retirement writer's incomplete projection update.
   // No production classifier is asked to accept this ambiguous evidence.
-  async function staleSelectedRansSource(attempts: 1 | 2 = 1) {
+  async function staleSelectedRansSource(attempts: 1 | 2 = 1, inputVersion: RansInputVersion = "current") {
     const source = await withdrawnRetrySource(attempts);
     const { POLAR_CLASSIFIER_VERSION } = await import("@aerodb/core");
-    const { stableSha256 } = await import("../../../apps/sweeper/src/result-interpretations");
-    const point = source.payload;
-    // Derive the historical input using the engine writer's hash contract,
-    // independently of the maintenance verifier and whole-point digest.
-    const inputSignature = stableSha256({ fidelity: "rans", unsteady: point.unsteady ?? null,
-      firstOrderFallback: null, iterations: point.iterations, forceHistory: null, frameTrack: null,
-      cycleCertificate: null, noSheddingCertificatePresent: false, noSheddingCertificate: null,
-      ransHoldCertificatePresent: true, ransHoldCertificate: point.rans_hold_certificate,
-      evidenceArtifacts: point.evidence_artifacts.map(artifact => ({ kind: artifact.kind, path: artifact.path,
-        sha256: undefined, byteSize: undefined })) });
+    const { stableSha256, RESULT_INTERPRETATION_REDUCER_POLICY, RESULT_INTERPRETATION_REDUCER_BUILD_ID } =
+      await import("../../../apps/sweeper/src/result-interpretations");
+    // Full policy from 5b0fb88d^, independent of the current writer and the
+    // maintenance verifier. A made-up policy/random build hid this mismatch.
+    const policies = {
+      "pre-5b0fb88d": {
+        contract: "result-interpretation-v1",
+        urans: { certificate: "clean-cycle-v3", fastMinimumCleanCycles: 3, finalMinimumCleanCycles: 5,
+          minCoefficientSamplesPerCycle: 20, minFieldFramesPerCycle: 20 },
+        rans: { certificate: "rans-hold-v1", dedicatedHoldRequired: true, requiredFinalWindowSamples: 200 },
+        noShedding: { certificate: "no-shedding-v1", minSourceSamples: 20, minTransportSamples: 20,
+          allChannelAmplitudeProof: true },
+      },
+      current: RESULT_INTERPRETATION_REDUCER_POLICY,
+    };
+    expect(stableSha256(policies["pre-5b0fb88d"]))
+      .toBe("32c7ed4673e3587aa756b846e7fe4ab8ae5e643223af3bece5dd666d7b55335b");
+    expect(stableSha256(policies.current))
+      .toBe("de915449a953d7cf5b5eb27c1125992b7c204b00ce0cc9f8bd43ab41368f6c88");
+    expect(RESULT_INTERPRETATION_REDUCER_BUILD_ID).toBe("clean-cycle-v3");
+    const point: MaintenanceRow = source.payload;
+    // Reproduce each writer's exact fields, including property presence and
+    // artifact metadata. The older writer excluded ONLY the four new fields.
+    const historicalInputs = {
+      forceHistory: point.force_history ?? null, frameTrack: point.frame_track ?? null,
+      cycleCertificate: point.urans_cycle_certificate ?? null,
+      noSheddingCertificatePresent: Object.hasOwn(point, "no_shedding_certificate"),
+      noSheddingCertificate: point.no_shedding_certificate ?? null,
+      ransHoldCertificatePresent: Object.hasOwn(point, "rans_hold_certificate"),
+      ransHoldCertificate: point.rans_hold_certificate ?? null,
+      evidenceArtifacts: (point.evidence_artifacts ?? []).map((artifact: MaintenanceRow) => ({
+        kind: artifact.kind, path: artifact.path, sha256: artifact.sha256, byteSize: artifact.byte_size,
+      })),
+    };
+    const inputSignatures = {
+      "pre-5b0fb88d": stableSha256(historicalInputs),
+      current: stableSha256({ ...historicalInputs, fidelity: "rans", unsteady: point.unsteady ?? null,
+        firstOrderFallback: point.first_order_fallback ?? null, iterations: point.iterations ?? null }),
+    };
+    expect(inputSignatures["pre-5b0fb88d"]).not.toBe(inputSignatures.current);
+    const inputSignature = inputSignatures[inputVersion];
     const selectHistorical = async (overrides: { signature?: string; namespace?: string; regime?: string;
-      state?: "accepted" | "legacy_uncertified"; policySignature?: string } = {}) => {
-      const policy = { historicalRansHold: "isolated-before-force-generation-guard" };
-      const [reducer] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_reducer_versions
+      state?: "accepted" | "legacy_uncertified"; policySignature?: string; policyVersion?: RansInputVersion;
+      policy?: Record<string, unknown>; buildId?: string } = {}) => {
+      const policy = overrides.policy ?? policies[overrides.policyVersion ?? inputVersion];
+      const policySignature = overrides.policySignature ?? stableSha256(policy);
+      const buildId = overrides.buildId ?? RESULT_INTERPRETATION_REDUCER_BUILD_ID;
+      let [reducer] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_reducer_versions
         (reducer_key,reducer_version,build_id,policy_sha256,policy)
-        VALUES('airfoilfoam','result-interpretation-v1',${`${PREFIX}-${randomUUID()}`},
-          ${overrides.policySignature ?? stableSha256(policy)},${JSON.stringify(policy)}::jsonb) RETURNING id`);
+        VALUES('airfoilfoam','result-interpretation-v1',${buildId},${policySignature},${JSON.stringify(policy)}::jsonb)
+        ON CONFLICT (reducer_key,reducer_version,build_id,policy_sha256) DO NOTHING RETURNING id,policy`);
+      if (!reducer) [reducer] = await db.execute<MaintenanceRow>(sql`SELECT id,policy FROM result_reducer_versions
+        WHERE reducer_key='airfoilfoam' AND reducer_version='result-interpretation-v1'
+          AND build_id=${buildId} AND policy_sha256=${policySignature}`);
+      expect(reducer.policy).toEqual(policy);
       const state = overrides.state ?? "accepted";
-      const [interpretation] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_interpretations
+      const regime = state === "legacy_uncertified" ? "legacy_engine_reported" : overrides.regime ?? "rans_hold";
+      const signature = overrides.signature ?? inputSignature;
+      let [interpretation] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_interpretations
         (result_id,result_attempt_id,reducer_version_id,source,input_evidence_signature,state,regime,cl,cd,cm)
         VALUES(${source.resultId}::uuid,${source.id}::uuid,${reducer.id}::uuid,'engine_reported',
-          ${overrides.signature ?? inputSignature},${state}::result_interpretation_state,
-          ${state === "legacy_uncertified" ? "legacy_engine_reported" : overrides.regime ?? "rans_hold"}::result_interpretation_regime,
-          ${state === "accepted" ? 0.7 : null},${state === "accepted" ? 0.025 : null},${state === "accepted" ? -0.03 : null}) RETURNING id`);
+          ${signature},${state}::result_interpretation_state,${regime}::result_interpretation_regime,
+          ${state === "accepted" ? 0.7 : null},${state === "accepted" ? 0.025 : null},${state === "accepted" ? -0.03 : null})
+        ON CONFLICT (result_attempt_id,reducer_version_id,input_evidence_signature) DO NOTHING RETURNING id,state,regime,cl,cd,cm`);
+      if (!interpretation) [interpretation] = await db.execute<MaintenanceRow>(sql`SELECT id,state,regime,cl,cd,cm
+        FROM result_interpretations WHERE result_attempt_id=${source.id}::uuid AND reducer_version_id=${reducer.id}::uuid
+          AND input_evidence_signature=${signature}`);
+      expect(interpretation).toMatchObject({ state, regime, cl: state === "accepted" ? 0.7 : null,
+        cd: state === "accepted" ? 0.025 : null, cm: state === "accepted" ? -0.03 : null });
       const [selected] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_canonical_selections
         (result_id,result_attempt_id,result_interpretation_id,selection_namespace,reason,actor)
         VALUES(${source.resultId}::uuid,${source.id}::uuid,${interpretation.id}::uuid,
@@ -20878,6 +20991,17 @@ describe("exact ambiguous RANS maintenance", () => {
         reasons=ARRAY[${reason}],"updatedAt"=clock_timestamp() WHERE result_attempt_id=${source.id}::uuid`);
       return { resultInterpretationId: String(interpretation.id), canonicalSelectionId: String(selected.id) };
     };
+    const otherVersion: RansInputVersion = inputVersion === "current" ? "pre-5b0fb88d" : "current";
+    const inputLineageDrifts: Array<{ name: string; overrides: NonNullable<Parameters<typeof selectHistorical>[0]> }> = [
+      { name: "other signature under the selected policy", overrides: { signature: inputSignatures[otherVersion] } },
+      { name: "other policy with the selected signature", overrides: { policyVersion: otherVersion } },
+      { name: "changed complete policy with its own valid checksum", overrides: {
+        policy: { ...policies[inputVersion], urans: { ...policies[inputVersion].urans, finalMinimumCleanCycles: 4 } } } },
+      { name: "incomplete policy with its own valid checksum", overrides: {
+        policy: { contract: "result-interpretation-v1", rans: policies[inputVersion].rans } } },
+      { name: "unknown build for the exact policy", overrides: { buildId: "unrecognized-rans-input-build" } },
+      { name: "incorrect policy checksum", overrides: { policySignature: analysisContentHash({ inputVersion, invalid: "reducer checksum" }) } },
+    ];
     const projection = await selectHistorical();
     await db.execute(sql`UPDATE progressive_cfd_units SET state='complete',error=NULL WHERE id=${source.lease.id}::uuid`);
     await db.execute(sql`UPDATE progressive_work SET state='complete',error=NULL,completed_at=clock_timestamp()
@@ -20895,7 +21019,8 @@ describe("exact ambiguous RANS maintenance", () => {
       (SELECT to_jsonb(work) FROM progressive_work work WHERE work.id=${source.lease.workId}::uuid) AS work,
       (SELECT to_jsonb(fit) FROM progressive_polar_fit_work fit WHERE fit.prediction_id=${source.fixture.predictionId}) AS fit
       FROM results cell WHERE cell.id=${source.resultId}::uuid`);
-    return { ...source, withdrawalSelection, projection, inputSignature, selectHistorical, state };
+    return { ...source, withdrawalSelection, projection, inputSignature, inputSignatures, otherVersion,
+      inputLineageDrifts, selectHistorical, state };
   }
 
   type WithdrawnRetrySource = Awaited<ReturnType<typeof withdrawnRetrySource>>;
@@ -21220,10 +21345,11 @@ describe("exact ambiguous RANS maintenance", () => {
     expect(await db.execute(sql`SELECT id FROM results WHERE id=${source.resultId}::uuid`)).toEqual([]);
   }, 120_000);
 
-  it.each([1, 2] as const)("withdraws ambiguous RANS force generations with explicit stale-pair recovery and a fresh ordinary RANS retry (%s attempts)", async attempts => {
+  it.each([[1, "current"], [2, "current"], [1, "pre-5b0fb88d"], [2, "pre-5b0fb88d"]] as const)(
+    "withdraws ambiguous RANS force generations with explicit stale-pair recovery and a fresh ordinary RANS retry (%s attempts, %s inputs)", async (attempts, inputVersion) => {
     const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
     const foreign = await withdrawnRetrySource();
-    const source = await staleSelectedRansSource(attempts), before = await source.state();
+    const source = await staleSelectedRansSource(attempts, inputVersion), before = await source.state();
     const immutable = await source.immutable();
     const siblings = () => db.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
       WHERE work_id=${source.lease.workId}::uuid AND id<>${source.lease.id}::uuid ORDER BY id`);
@@ -21328,9 +21454,11 @@ describe("exact ambiguous RANS maintenance", () => {
     await expectIndependentRansRetryEvidence(source, next, retry);
   }, 120_000);
 
-  it("withdraws ambiguous RANS force generations with stale-pair authority only for unchanged exact lineage and atomic projection CAS", async () => {
+  it.each([["current", "periodic"], ["current", "legacy_uncertified"],
+    ["pre-5b0fb88d", "periodic"], ["pre-5b0fb88d", "legacy_uncertified"]] as const)(
+    "withdraws ambiguous RANS force generations with stale-pair authority only for unchanged exact lineage and atomic projection CAS (%s inputs, %s refusal)", async (inputVersion, invalidReduction) => {
     const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
-    const source = await staleSelectedRansSource(), preview = await recover(db, source.withdrawalSelection);
+    const source = await staleSelectedRansSource(1, inputVersion), preview = await recover(db, source.withdrawalSelection);
     const before = await source.state(), immutable = await source.immutable();
     const edited = structuredClone(preview.manifest);
     edited.plan[0].historicalAcceptance!.lineageSignature = analysisContentHash("unreviewed lineage");
@@ -21366,11 +21494,18 @@ describe("exact ambiguous RANS maintenance", () => {
       expect(injected).toBe(true);
       expect(await source.state()).toEqual(casBefore);
     }
+    // A second supported policy with its MATCHING input signature gives the
+    // invalid state/regime its own immutable identity, without a duplicate or
+    // a checksum mismatch masking the acceptance-state gate being tested.
+    const invalidInterpretation = { policyVersion: source.otherVersion, signature: source.inputSignatures[source.otherVersion],
+      ...(invalidReduction === "periodic" ? { regime: "periodic" } : { state: "legacy_uncertified" as const }) };
     for (const invalid of [{ signature: analysisContentHash("different input") }, { namespace: "unrelated-selection" },
-      { regime: "periodic" }, { state: "legacy_uncertified" as const }, { policySignature: analysisContentHash("different reducer") }]) {
+      invalidInterpretation, ...source.inputLineageDrifts.map(drift => drift.overrides)]) {
       await source.selectHistorical(invalid);
       const invalidBefore = await source.state();
       await expect(recover(db, source.withdrawalSelection)).rejects.toThrow("exact verified input lineage");
+      await expect(recover(db, source.withdrawalSelection, { apply: true, manifest: fresh.manifest }))
+        .rejects.toThrow("exact verified input lineage");
       expect(await source.state()).toEqual(invalidBefore);
     }
     const latest = await source.selectHistorical();
@@ -21380,6 +21515,36 @@ describe("exact ambiguous RANS maintenance", () => {
     await expect(recover(db, source.withdrawalSelection)).rejects.toThrow("exact verified input lineage");
     await db.execute(sql`UPDATE results SET current_result_interpretation_id=${latest.resultInterpretationId}::uuid,
       current_canonical_selection_id=${latest.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+    const withdrawal = (await recover(db, source.withdrawalSelection)).manifest;
+    await recover(db, source.withdrawalSelection, { apply: true, manifest: withdrawal });
+    const selection = { ...source.retrySelection, withdrawal };
+    const retry = await retryWithdrawnAmbiguousRans(db, selection);
+    for (const drift of source.inputLineageDrifts) {
+      // Append a real bad historical pair and clear only the fixture's
+      // projection. No immutable reducer/interpretation/evidence is rewritten.
+      const pair = await source.selectHistorical(drift.overrides);
+      await db.execute(sql`UPDATE results SET current_result_interpretation_id=NULL,
+        current_canonical_selection_id=NULL WHERE id=${source.resultId}::uuid`);
+      const invalidBefore = await source.state(), retainedBefore = await source.immutable();
+      // Even a freshly signed manifest naming the bad pair cannot switch
+      // input contracts or authorize an unknown policy/build in the retry.
+      const altered = structuredClone(withdrawal);
+      altered.plan[0].clearCurrentProjection = pair;
+      altered.plan[0].historicalAcceptance = { ...altered.plan[0].historicalAcceptance!, ...pair,
+        inputEvidenceSignature: drift.overrides.signature ?? source.inputSignature };
+      const { signature: _withdrawalSignature, ...unsignedWithdrawal } = altered;
+      altered.signature = analysisContentHash(unsignedWithdrawal);
+      const invalidSelection = { ...selection, withdrawal: altered };
+      const editedRetry = { ...retry.manifest, selection: invalidSelection };
+      const { signature: _retrySignature, ...unsignedRetry } = editedRetry;
+      editedRetry.signature = analysisContentHash(unsignedRetry);
+      await expect(retryWithdrawnAmbiguousRans(db, invalidSelection), drift.name)
+        .rejects.toThrow("exact verified input lineage");
+      await expect(retryWithdrawnAmbiguousRans(db, invalidSelection, { apply: true, manifest: editedRetry,
+        engineVerification: source.verification() }), drift.name).rejects.toThrow("exact verified input lineage");
+      expect(await source.state(), drift.name).toEqual(invalidBefore);
+      expect(await source.immutable(), drift.name).toEqual(retainedBefore);
+    }
     const other = await source.fixture.save(70, "urans", 0, { ...periodicPoint(0, 70, true) });
     await attachCurrentInterpretationProjection(other);
     const foreign = await source.state();
@@ -21438,7 +21603,8 @@ describe("exact ambiguous RANS maintenance", () => {
     expect(await source.state()).toEqual(stale);
   }, 120_000);
 
-  it("withdraws ambiguous RANS force generations with stale-pair recovery after verified history shortening", async () => {
+  it.each(["current", "pre-5b0fb88d"] as const)(
+    "withdraws ambiguous RANS force generations with stale-pair recovery after verified history shortening (%s inputs)", async inputVersion => {
     const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
     const { archiveAttemptEvidence } = await import("../../../apps/sweeper/src/attempt-evidence-service");
     const { AttemptEvidenceStore } = await import("../../../apps/sweeper/src/attempt-evidence-store");
@@ -21447,7 +21613,7 @@ describe("exact ambiguous RANS maintenance", () => {
       await import("../../../apps/sweeper/src/attempt-evidence-settlement");
     const { setAttemptEvidenceStoragePolicy } = await import("../src/attempt-evidence-projection");
     const { env } = await import("../../../apps/api/src/env");
-    const source = await staleSelectedRansSource();
+    const source = await staleSelectedRansSource(1, inputVersion);
     const memory = new SettlementGcs();
     const store = new AttemptEvidenceStore(memory as unknown as ConstructorParameters<typeof AttemptEvidenceStore>[0]);
     const realRead = store.read.bind(store);
