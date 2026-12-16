@@ -1786,6 +1786,20 @@
       "when": 1797499800000,
       "tag": "0254_targeted_diagnostic_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 255,
+      "version": "7",
+      "when": 1797506700000,
+      "tag": "0255_progressive_diagnostic_retry_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 256,
+      "version": "7",
+      "when": 1797506800000,
+      "tag": "0256_retained_fast_v2_benchmarks",
+      "breakpoints": true
     }
   ]
 }

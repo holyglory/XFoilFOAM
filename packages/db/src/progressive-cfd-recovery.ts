@@ -12,6 +12,8 @@ import {
   progressiveCfdOrdinaryRetryHistoryAvailableSql,
   progressiveCfdCompletionRetryAvailableSql,
   progressiveCfdMaterialPlanAllowsAttemptSql,
+  progressiveCfdMaterialPlanConsumptionAllowsAttemptSql,
+  progressiveCfdRepeatedMaterialFailureSql,
   progressiveCfdPreciseVerificationAvailableSql,
 } from "./progressive-attempt-budget";
 import { progressiveCfdMaterialGapRecoveryAvailableSql, verifyProgressiveCfdMaterialGap } from "./progressive-cfd-material-gap";
@@ -179,7 +181,7 @@ const SPENT_MATERIAL_CAMPAIGNS_PER_PASS = 8;
 type SpentMaterialPage = { settled: number; busy: boolean; continueAfter?: string };
 
 /** Inspect bounded current campaign keys. Each candidate has its own transaction
- * and only one campaign can commit up to 64 existing gaps in a call. */
+ * and only one campaign can close up to 64 spent pending units in a call. */
 export async function settleSpentProgressiveMaterialGaps(db: DB, afterCampaign?: string): Promise<SpentMaterialPage> {
   const campaigns = await db.execute<{ id: string; epoch: string }>(sql`
     SELECT campaign.id, epoch.id AS epoch FROM calculation_epochs epoch CROSS JOIN sim_campaigns campaign
@@ -205,17 +207,34 @@ async function settleSpentMaterialCampaign(db: DB, campaignId: string, epochId: 
   // A bound campaign key lets PostgreSQL seek the corresponding generations
   // on a large live ledger. All eligibility facts are checked again after locking.
   const pending = sql`pending_material AS MATERIALIZED (
+    WITH candidate AS MATERIALIZED (
+      SELECT plan.id, plan.unit_id FROM progressive_cfd_recovery_plans plan
+      WHERE plan.reason='material_domain' AND plan.ordinal=1 AND plan.scope='targeted'
+      UNION ALL
+      SELECT NULL::uuid, history.unit_id FROM progressive_cfd_attempts history
+      JOIN (SELECT DISTINCT diagnostic.sim_job_id FROM progressive_remote_diagnostic_receipts diagnostic
+            WHERE diagnostic.receipt->>'kind'='retained-progressive-diagnostic'
+              AND diagnostic.receipt->>'version'='1' AND NOT (diagnostic.receipt ? 'failureKind')) material
+        ON material.sim_job_id=history.sim_job_id
+      WHERE history.outcome='failed' AND history.finished_at IS NOT NULL
+      GROUP BY history.unit_id HAVING COUNT(*)>=2
+    )
     SELECT plan.id AS plan_id, unit.id AS unit_id, generation.campaign_id
-    FROM progressive_cfd_recovery_plans plan
-    JOIN progressive_cfd_units unit ON unit.id=plan.unit_id
-    JOIN progressive_work work ON work.id=unit.work_id
-    JOIN progressive_generations generation ON generation.id=work.generation_id
+    FROM progressive_generations generation
     JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
-    WHERE plan.reason='material_domain' AND plan.ordinal=1 AND plan.scope='targeted'
-      AND unit.state='pending' AND unit.lease_token IS NULL AND work.state IN ('pending','gap')
+    JOIN progressive_work work ON work.generation_id=generation.id
+    JOIN progressive_cfd_units unit ON unit.work_id=work.id
+    JOIN candidate plan ON plan.unit_id=unit.id AND unit.id=ANY(ARRAY(SELECT unit_id FROM candidate))
+    WHERE unit.state='pending' AND unit.lease_token IS NULL AND work.state IN ('pending','gap')
       AND generation.epoch_id=${epochId}::uuid AND generation.status='active'
       AND campaign.id=${campaignId}::uuid AND campaign.current_plan_revision_id=generation.plan_revision_id
       AND campaign.status IN ('active','attention','paused')
+      AND (plan.id IS NOT NULL OR (
+        -- Historical ordinary retries have no numerical recovery plan. Two
+        -- authenticated material failures still exhaust this exact unit.
+        NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans planned WHERE planned.unit_id=unit.id)
+        AND ${progressiveCfdRepeatedMaterialFailureSql()}
+      ))
   )`;
   const key = sql`${campaignId}::uuid`;
   return db.transaction(async tx => {
@@ -252,14 +271,18 @@ function spentMaterialUnits(epochId: string, campaign: SQL, lock: boolean) {
       JOIN progressive_work work ON work.id = unit.work_id
       JOIN progressive_generations generation ON generation.id = work.generation_id
       JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
-      JOIN progressive_cfd_recovery_claims claim ON claim.recovery_plan_id = material.plan_id
-      JOIN progressive_cfd_attempts attempt ON attempt.token = claim.attempt_token AND attempt.unit_id = unit.id
+      JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id
       JOIN sim_jobs job ON job.id = attempt.sim_job_id
       JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = job.id AND stopped.engine_job_id = job.engine_job_id
       WHERE unit.id=material.unit_id AND generation.epoch_id = ${epochId} AND campaign.id=material.campaign_id
         AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
         AND ${effectiveProgressiveStageSql()} = work.stage AND work.state IN ('pending','gap')
         AND unit.state = 'pending' AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
+        AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
+        AND (material.plan_id IS NULL OR EXISTS (
+          SELECT FROM progressive_cfd_recovery_claims claim
+          WHERE claim.recovery_plan_id=material.plan_id AND claim.attempt_token=attempt.token
+        ))
         AND attempt.outcome IN ('failed','cancelled') AND attempt.finished_at IS NOT NULL
         AND attempt.error IN ${RECOVERABLE_TERMINAL_GAP_REASONS_SQL}
         AND job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL
@@ -529,7 +552,10 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         AND ${pendingBudgetExtension}
       )
     )`;
-    const materialPlanAllowsAttempt = progressiveCfdMaterialPlanAllowsAttemptSql();
+    // Keep the existing plan predicate reusable without repeating diagnostic
+    // receipt probes in each branch. The candidate and final transitions check
+    // the exact material history once each, within this existing recovery page.
+    const materialPlanAllowsAttempt = progressiveCfdMaterialPlanConsumptionAllowsAttemptSql();
     // Apply ordinary history guards before LIMIT and again at the transition.
     // An independently authenticated material plan may still reopen its exact
     // diagnostic gap; it does not grant generic no-evidence retries.
@@ -560,6 +586,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         AND work.state IN ('pending', 'gap')
         AND campaign.status IN ('active', 'attention', 'paused')
         AND unit.state IN ('gap', 'pending')
+        AND NOT ${progressiveCfdRepeatedMaterialFailureSql()}
         AND (work.stage <> 3 OR ${progressiveFastTargetSettledSql()})
         AND (
           (unit.state = 'gap' AND unit.error IN ${RECOVERABLE_TERMINAL_GAP_REASONS_SQL})
@@ -655,6 +682,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         WHERE unit.id = ${unit.id}::uuid
           AND work.id = unit.work_id
           AND unit.state = 'gap'
+          AND NOT ${progressiveCfdRepeatedMaterialFailureSql()}
           AND ${requeueEligible(unit.has_evidence === true)}
         RETURNING unit.id
       `);
@@ -676,6 +704,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         WHERE unit.id = ${unit.id}::uuid
           AND work.id = unit.work_id
           AND unit.state = 'pending'
+          AND NOT ${progressiveCfdRepeatedMaterialFailureSql()}
           AND NOT (${claimEligible})
         RETURNING unit.id
       `);

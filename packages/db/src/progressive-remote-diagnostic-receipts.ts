@@ -30,10 +30,8 @@ export async function recordProgressiveRemoteDiagnosticReceipt(
     const connection = transaction as unknown as DB;
     const source = await resolveProgressiveRemoteEvidence(connection, delivery);
     if (!source) throw new ProgressiveRemoteEvidenceConflict("Diagnostic receipt requires its exact retained report source");
-    const [existing] = await connection.execute(sql`SELECT receipt FROM progressive_remote_diagnostic_receipts
-      WHERE sim_job_id=${delivery.engineJobId}::uuid AND point_content_signature=${delivery.progressiveEvidence.pointContentSignature}`);
-    if (existing) {
-      const receipt = existing.receipt as ProgressiveRemoteDiagnosticReceipt;
+    const authenticateExistingReceipt = async (receipt: ProgressiveRemoteDiagnosticReceipt) => {
+      const failureKind = progressiveReportedDiagnosticFailureKind(source.point);
       const anchor = await resolveProgressiveRemoteEvidence(connection, {
         ...delivery, progressiveEvidence: {
           sequence: receipt.sequence, reportContentSignature: receipt.reportContentSignature,
@@ -53,15 +51,20 @@ export async function recordProgressiveRemoteDiagnosticReceipt(
         analysisContentHash(anchor.report.status.engine ?? null) !==
           analysisContentHash(source.report.status.engine ?? null) ||
         (receipt.version !== 1 && receipt.version !== 2 && receipt.version !== 3) ||
-        (receipt.version === 2 && !["infrastructure", "hard_solver"].includes(receipt.failureKind)) ||
+        (receipt.version === 1 && failureKind !== "material_domain") ||
+        (receipt.version === 2 && (receipt.failureKind !== failureKind ||
+          !["infrastructure", "hard_solver"].includes(receipt.failureKind))) ||
         (receipt.version === 3 && (receipt.failureKind !== "infrastructure" || receipt.custody !== "terminal_history" ||
-          progressiveReportedDiagnosticFailureKind(source.point) !== "infrastructure" ||
+          failureKind !== "infrastructure" ||
           !source.envelope.scope.units.some((unit) => unit.alpha === delivery.aoaDeg && unit.token === receipt.attemptToken))) ||
         receipt.kind !== "retained-progressive-diagnostic" ||
         receipt.executionId !== delivery.engineJobId || receipt.pointContentSignature !== source.contentSignature)
         throw new ProgressiveRemoteEvidenceConflict("Diagnostic receipt replay changed its exact retained source identity");
       return receipt;
-    }
+    };
+    const [existing] = await connection.execute(sql`SELECT receipt FROM progressive_remote_diagnostic_receipts
+      WHERE sim_job_id=${delivery.engineJobId}::uuid AND point_content_signature=${delivery.progressiveEvidence.pointContentSignature}`);
+    if (existing) return authenticateExistingReceipt(existing.receipt as ProgressiveRemoteDiagnosticReceipt);
     const [physical] = await connection.execute(sql`SELECT result_attempt_id FROM progressive_remote_evidence_receipts
       WHERE sim_job_id=${delivery.engineJobId}::uuid AND point_content_signature=${source.contentSignature}`);
     if (physical) throw new ProgressiveRemoteEvidenceConflict("Diagnostic source already has an immutable retained-attempt receipt");
@@ -134,16 +137,19 @@ export async function recordProgressiveRemoteDiagnosticReceipt(
       pointContentSignature: delivery.progressiveEvidence.pointContentSignature,
       receivedAt: new Date(clock.at as string | Date).toISOString(),
     };
-    await connection.execute(sql`INSERT INTO progressive_remote_diagnostic_receipts
+    const [inserted] = await connection.execute(sql`INSERT INTO progressive_remote_diagnostic_receipts
       (sim_job_id,sequence,point_content_signature,receipt)
       VALUES (${delivery.engineJobId}::uuid,${receipt.sequence},${receipt.pointContentSignature},${JSON.stringify(receipt)}::jsonb)
-      ON CONFLICT (sim_job_id,point_content_signature) DO NOTHING`);
+      ON CONFLICT (sim_job_id,point_content_signature) DO NOTHING RETURNING receipt`);
+    if (inserted) return inserted.receipt as ProgressiveRemoteDiagnosticReceipt;
+    // Another authenticated delivery may have retained this point under an
+    // earlier report while our first lookup saw no row. Authenticate its exact
+    // original source just as for an existing replay; never rewrite its anchor.
     const [stored] = await connection.execute(sql`SELECT receipt FROM progressive_remote_diagnostic_receipts
       WHERE sim_job_id=${delivery.engineJobId}::uuid AND point_content_signature=${receipt.pointContentSignature}`);
-    if (stored) receipt.receivedAt = (stored.receipt as ProgressiveRemoteDiagnosticReceipt).receivedAt;
-    if (!stored || analysisContentHash(stored.receipt) !== analysisContentHash(receipt))
+    if (!stored)
       throw new ProgressiveRemoteEvidenceConflict("Diagnostic receipt replay changed its exact retained source identity");
-    return stored.receipt as ProgressiveRemoteDiagnosticReceipt;
+    return authenticateExistingReceipt(stored.receipt as ProgressiveRemoteDiagnosticReceipt);
   });
 }
 

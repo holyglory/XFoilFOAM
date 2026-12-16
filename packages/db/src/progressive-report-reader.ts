@@ -18,6 +18,25 @@ import type { ProgressiveRemoteReport } from "./progressive-remote-report";
 
 export const DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS = 15_000;
 
+// An outer bounded review may have less time than an individual archive read.
+// This scope only limits I/O lifetime; it cannot establish source eligibility.
+const reportReadSignal = new AsyncLocalStorage<AbortSignal>();
+async function abortableReportRead<T>(signal: AbortSignal | undefined, action: () => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
+  if (!signal) return action();
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort",abort,{ once:true });
+    if (signal.aborted) abort();
+  });
+  try { return await Promise.race([action(),cancelled]); }
+  finally { signal.removeEventListener("abort",abort); }
+}
+export function withProgressiveReportReadSignal<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T> {
+  return reportReadSignal.run(signal,() => abortableReportRead(signal,action));
+}
+
 export type ProgressiveReportSourceKind = "remote" | "worker";
 
 export interface ProgressiveReportReference {
@@ -123,8 +142,10 @@ export async function visitInstalledRemoteJsonl(
   const adapter = installed?.reader;
   if (!adapter?.visitRemoteJsonl || root.archiveFormat !== "jsonl") return false;
   const timeout = AbortSignal.timeout(installed!.timeoutMs);
-  await adapter.visitRemoteJsonl(root, owner, visit, timeout);
-  timeout.throwIfAborted();
+  const outer = reportReadSignal.getStore();
+  const signal = outer ? AbortSignal.any([timeout,outer]) : timeout;
+  await abortableReportRead(outer,() => adapter.visitRemoteJsonl!(root, owner, visit, signal));
+  signal.throwIfAborted();
   return true;
 }
 
@@ -278,12 +299,20 @@ export function installProgressiveReportArchiveReader(
     workerPendingCount: 0, workerPendingBytes: 0 } : null;
 }
 
+/** A locally verified signature/owner mismatch, distinct from transport or
+ * unknown archive failures. Callers may refuse this exact changed source. */
+export class ProgressiveReportIdentityConflict extends Error {}
+export function progressiveReportIdentityError(error: Error): Error {
+  // Preserve existing consumers' exact errors outside the opted-in reviewer.
+  return reportReadSignal.getStore() ? new ProgressiveReportIdentityConflict(error.message) : error;
+}
+
 function verifyBody(value: unknown, reference: ProgressiveReportReference, signature = analysisContentHash(value)): ProgressiveRemoteReport {
   const report = value as (Partial<ProgressiveRemoteReport> & { archivedReport?: unknown }) | null;
   if (!report || typeof report !== "object" || report.archivedReport === true ||
     report.executionId !== reference.executionId || report.sequence !== reference.sequence ||
     signature !== reference.contentSignature)
-    throw new Error("Progressive full report differs from its exact stored identity");
+    throw progressiveReportIdentityError(new Error("Progressive full report differs from its exact stored identity"));
   return report as ProgressiveRemoteReport;
 }
 
@@ -340,7 +369,7 @@ export function readProgressiveReport(
   reference: ProgressiveReportReference,
   preparedOwner?: ReportOwner,
 ): Promise<ProgressiveRemoteReport> {
-  return materializeProgressiveReport(db, reference, preparedOwner);
+  return abortableReportRead(reportReadSignal.getStore(),() => materializeProgressiveReport(db, reference, preparedOwner));
 }
 
 interface ArchivedReportText {
@@ -368,6 +397,8 @@ async function materializeProgressiveReport(
   preparedOwner?: ReportOwner,
   capture?: (member: ArchivedReportText) => void,
 ): Promise<ProgressiveRemoteReport> {
+  const outerSignal = reportReadSignal.getStore();
+  outerSignal?.throwIfAborted();
   if (!["remote", "worker"].includes(reference.sourceKind) || !UUID.test(reference.executionId) ||
     !Number.isSafeInteger(reference.sequence) || reference.sequence < 1 || !SHA256.test(reference.contentSignature))
     throw new Error("Progressive full report requires an exact execution, sequence and signature");
@@ -402,6 +433,7 @@ async function materializeProgressiveReport(
     WHERE report.sim_job_id=${reference.executionId}::uuid AND report.sequence=${reference.sequence}
       AND report.content_signature=${reference.contentSignature} LIMIT 1
   `);
+  outerSignal?.throwIfAborted();
   if (!stored) throw new Error("Exact progressive full report was not found");
   if (stored.archived_at == null && stored.archive_bundle_id == null)
     return verifyBody(stored.report, reference);
@@ -456,7 +488,7 @@ async function materializeProgressiveReport(
     (header.solverId !== undefined && header.solverId !== preparedOwner.solverId) ||
     (header.promiseId !== undefined && header.promiseId !== preparedOwner.promiseId) ||
     (header.assignmentSignature !== undefined && header.assignmentSignature !== preparedOwner.assignmentSignature)
-  )) throw new Error("Archived report header belongs to another dispatch");
+  )) throw progressiveReportIdentityError(new Error("Archived report header belongs to another dispatch"));
   const scoped = reference.sourceKind === "remote" && preparedOwner &&
     header?.executionId === reference.executionId && header.sequence === reference.sequence &&
     header.solverId === preparedOwner.solverId && header.promiseId === preparedOwner.promiseId &&
@@ -468,7 +500,7 @@ async function materializeProgressiveReport(
       throw new Error("Archived progressive full report reader must return exact JSON text");
     const raw = reportTextIdentity(body);
     if (raw.byteSize !== reportByteSize || raw.sha256 !== stored.report_sha256)
-      throw new Error("Archived progressive full report member bytes changed");
+      throw progressiveReportIdentityError(new Error("Archived progressive full report member bytes changed"));
     let report: ProgressiveRemoteReport;
     const page = storedIdentity.archiveFormat === "worker-result-ref-v1" && owner ? workerPage.getStore() : undefined;
     if (page && owner && storedIdentity.workerResultSha256) {
@@ -480,7 +512,7 @@ async function materializeProgressiveReport(
     }
     if (owner && (report.solverId !== owner.solverId || report.promiseId !== owner.promiseId ||
       report.assignmentSignature !== owner.assignmentSignature))
-      throw new Error("Verified report belongs to another dispatch");
+      throw progressiveReportIdentityError(new Error("Verified report belongs to another dispatch"));
     if (identity.sourceKind === "remote")
       archivedMembers.set(report, Object.freeze({ bundleId: String(stored.archive_bundle_id), identity: Object.freeze(storedIdentity) }));
     if (immutable) freezeProgressiveReport(report);
@@ -521,7 +553,7 @@ async function materializeProgressiveReport(
         (header && ((header.solverId !== undefined && header.solverId !== owner.solverId) ||
           (header.promiseId !== undefined && header.promiseId !== owner.promiseId) ||
           (header.assignmentSignature !== undefined && header.assignmentSignature !== owner.assignmentSignature))))
-        throw new Error("Archived report header belongs to another dispatch");
+        throw progressiveReportIdentityError(new Error("Archived report header belongs to another dispatch"));
       const key = JSON.stringify([proof.key, stored.archive_bundle_id, storedIdentity]);
       preparedKey = key;
       let prepared = delivery.prepared.get(key);
@@ -592,8 +624,10 @@ async function materializeProgressiveReport(
   }
 
   const restore = async () => {
+    outerSignal?.throwIfAborted();
     const controller = new AbortController();
-    const identity = Object.freeze({ ...storedIdentity, signal: controller.signal });
+    const signal = outerSignal ? AbortSignal.any([controller.signal,outerSignal]) : controller.signal;
+    const identity = Object.freeze({ ...storedIdentity, signal });
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         const body = await Promise.race([
@@ -605,13 +639,14 @@ async function materializeProgressiveReport(
           }, active.timeoutMs);
         }),
       ]);
+      signal.throwIfAborted();
       return verifyRestored(body, identity);
     } finally {
       clearTimeout(timer);
       controller.abort();
     }
   };
-  if (!scoped || capture) return restore();
+  if (!scoped || capture || outerSignal) return restore();
   // Each preparer has independently selected this signed owner and catalog
   // member. Share only concurrent work of this installed reader, with the
   // original deadline. Nothing is reusable after success, abort or failure.
@@ -655,6 +690,7 @@ export async function resolveStoredProgressiveReport(
   executionId: string,
   preparedOwner?: ReportOwner,
 ): Promise<ProgressiveRemoteReport> {
+  reportReadSignal.getStore()?.throwIfAborted();
   const value = stored.report as (Partial<ProgressiveRemoteReport> & { archivedReport?: unknown }) | null;
   // New headers carry an explicit marker, including null-result snapshots.
   // Retain detection for older headers that stripped null fields and polars.
@@ -666,7 +702,7 @@ export async function resolveStoredProgressiveReport(
         (value.result !== null && !Array.isArray(value.result?.polars))));
   if (!compact) return stored.report as ProgressiveRemoteReport;
   if (value?.executionId !== executionId)
-    throw new Error("Stored progressive report has a foreign execution identity");
+    throw progressiveReportIdentityError(new Error("Stored progressive report has a foreign execution identity"));
   const scoped = preparedRemoteReads.getStore();
   if (sourceKind === "remote" && scoped &&
       (scoped.executionId === executionId || scoped.additionalExecutionIds?.has(executionId))) {
@@ -676,7 +712,7 @@ export async function resolveStoredProgressiveReport(
         (value.assignmentSignature !== undefined && value.assignmentSignature !== report.assignmentSignature) ||
         (preparedOwner && (report.solverId!==preparedOwner.solverId || report.promiseId!==preparedOwner.promiseId ||
         report.assignmentSignature!==preparedOwner.assignmentSignature)))
-      throw new Error("Archived report header belongs to another dispatch");
+      throw progressiveReportIdentityError(new Error("Archived report header belongs to another dispatch"));
     return report;
   }
   if (sourceKind === "remote" && scoped?.requirePrepared)

@@ -2,12 +2,14 @@ import type { EngineExecutionStopProof } from "../../engine-client/src/types";
 import type { DB } from "./client";
 import { analysisContentHash, createAnalysisTarget, type AnalysisPhysical } from "./analysis-target";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
+import { progressiveMaterialDomainRecipe, progressiveUnsteadyRecipe } from "./progressive-cfd-numerical-recovery";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import {
   verifyProgressiveRemoteExecution,
   type ProgressiveRemoteExecutionEnvelope,
 } from "./progressive-remote-execution";
 import { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
+import { progressiveRemoteReportInventory } from "./progressive-remote-inventory";
 import type { ProgressiveRemoteDiagnosticReceipt } from "./progressive-remote-diagnostic-receipts";
 import {
   assertProgressiveRemotePhysicalCase,
@@ -78,7 +80,7 @@ export function diagnosticExecution(state: TargetedDiagnosticState, jobId: strin
   });
   requireProof(same(envelope.request,job.request_payload.engineRequest) && same(envelope.scope,job.request_payload.progressive) &&
     envelope.scope.epochId===state.epoch?.id && envelope.scope.generationId===context.generation.id &&
-    envelope.scope.targetId===context.target.id && envelope.scope.stage===2 && !envelope.scope.continuation &&
+    envelope.scope.targetId===context.target.id && envelope.scope.stage===context.work.stage && !envelope.scope.continuation &&
     dispatch.promise.aoa_count===envelope.scope.units.length &&
     job.campaign_id===state.campaign?.id && job.airfoil_id===context.target.airfoil_id &&
     job.reference_chord_m===envelope.request.chord_lengths![0] &&
@@ -87,7 +89,7 @@ export function diagnosticExecution(state: TargetedDiagnosticState, jobId: strin
   "the signed execution changed its current stage, plan, target or physical request");
   const owned = job.owned_units as DiagnosticRow[] | null;
   requireProof(owned && owned.length===envelope.scope.units.length && owned.every(attempt =>
-    attempt.generation_id===context.generation.id && attempt.target_id===context.target.id && attempt.stage===2 &&
+    attempt.generation_id===context.generation.id && attempt.target_id===context.target.id && attempt.stage===context.work.stage &&
     attempt.execution_recipe_id===envelope.scope.recipeId && envelope.scope.units.some(unit =>
       unit.unitId===attempt.unit_id && unit.token===attempt.token && unit.alpha===attempt.aoa_deg)) &&
     (jobId!==state.simJobId || (owned.length===state.units.length && state.units.every(row =>
@@ -123,9 +125,111 @@ function finalReport(report: ProgressiveRemoteReport, execution: Execution) {
   "the final signed report changed its stopped execution or completed-case count");
 }
 
-function isOriginalSweep(envelope: ProgressiveRemoteExecutionEnvelope, report: ProgressiveRemoteReport, alpha: number) {
+function isOriginalSweep(envelope: ProgressiveRemoteExecutionEnvelope, report: ProgressiveRemoteReport, alpha: number,
+  materialSweepProven = false) {
   return report.result?.polars.some(polar => polar.rans_precalc_promotion!=null) ||
-    (envelope.scope.units.length>1 && envelope.request.solver?.rans_failure_policy==="abort_for_precalc" && alpha>=0 && alpha<=5);
+    (!materialSweepProven && envelope.scope.units.length>1 && envelope.request.solver?.rans_failure_policy==="abort_for_precalc" && alpha>=0 && alpha<=5);
+}
+
+function targetedDiagnosticSource(
+  execution: Execution, attemptToken: string,
+  source: Awaited<ReturnType<typeof readProgressiveRemoteSourceClassifications>>[number],
+  receipt: ProgressiveRemoteDiagnosticReceipt,
+): TargetedDiagnosticSource {
+  const receiptSignature = analysisContentHash(receipt);
+  const unsigned = { attemptToken,executionId:execution.job.id,
+    pointContentSignature:receipt.pointContentSignature,receiptSignature,
+    failureKind:source.failureKind as TargetedDiagnosticSource["failureKind"],recipe:execution.recipe.recipe,
+    reference:source,receipt,assignmentSignature:execution.envelope.contentSignature,
+    stopSignature:execution.stop.proof_signature };
+  return diagnosticJson({ attemptToken,executionId:unsigned.executionId,
+    pointContentSignature:unsigned.pointContentSignature,receiptSignature,failureKind:unsigned.failureKind,
+    recipe:unsigned.recipe,signature:analysisContentHash(unsigned) });
+}
+
+/** A material failure does not trigger hard-solver promotion. Prove the whole
+ * original sweep instead of inferring that distinction from a missing marker.
+ * Every report is authenticated outside admission locks, including intermediate
+ * reports whose promotion markers need not survive into the final result. */
+async function prepareMaterialSweep(
+  db: DB, state: TargetedDiagnosticState, execution: Execution,
+  classifications: Awaited<ReturnType<typeof readProgressiveRemoteSourceClassifications>>,
+  terminal: ProgressiveRemoteReport, requireCompleteSweep: boolean,
+) {
+  const { envelope,job } = execution;
+  const completeSweepRequired = requireCompleteSweep && envelope.scope.units.length>1 &&
+    envelope.request.solver?.rans_failure_policy==="abort_for_precalc";
+  requireProof(!job.child && !state.plans.some(plan => plan.scope==="original_sweep" ||
+    (plan.reason==="hard_solver" && !completeSweepRequired)),
+  "the material sweep has a competing hard-solver promotion");
+  const current = terminal.result ? progressiveReportedPointSources(terminal.result) : [];
+  const original = envelope.scope.units;
+  requireProof(!completeSweepRequired || (classifications.length===original.length && current.length===original.length && original.every(unit => {
+    const sources = classifications.filter(source => source.aoaDeg===unit.alpha);
+    const points = current.filter(source => source.point.aoa_deg===unit.alpha);
+    return sources.length===1 && points.length===1 && sources[0].kind!=="requires_evidence" &&
+      (["material_domain","infrastructure"].includes(sources[0].failureKind ?? "") ||
+        (sources[0].failureKind==="hard_solver" && (unit.alpha<0 || unit.alpha>5))) &&
+      points[0].contentSignature===sources[0].pointContentSignature;
+  }) && state.units.every(row => !row.physical_receipt && !row.raw_attempt && !row.artifact)),
+  "the material sweep lacks complete unambiguous original diagnostic coverage");
+  if (completeSweepRequired) for (const source of classifications) {
+    const stored = state.diagnostics.filter(row => row.sim_job_id===job.id && row.aoa_deg===source.aoaDeg &&
+      row.point_content_signature===source.pointContentSignature);
+    requireProof(stored.length===1, "an original-sweep position lacks its exact diagnostic acknowledgement");
+    const receipt = stored[0].receipt as ProgressiveRemoteDiagnosticReceipt;
+    requireProof(receipt.kind==="retained-progressive-diagnostic" && receipt.executionId===job.id &&
+      receipt.sequence===Number(stored[0].sequence) && receipt.pointContentSignature===source.pointContentSignature &&
+      typeof receipt.receivedAt==="string" && Number.isFinite(Date.parse(receipt.receivedAt)) &&
+      ((source.failureKind==="material_domain" && receipt.version===1 && !Object.hasOwn(receipt,"failureKind")) ||
+        (receipt.version===2 && receipt.failureKind===source.failureKind &&
+          (source.failureKind==="infrastructure" || (source.failureKind==="hard_solver" && (source.aoaDeg<0 || source.aoaDeg>5))))),
+    "an original-sweep diagnostic acknowledgement changed its identity or failure kind");
+    const anchor = await resolveProgressiveRemoteEvidence(db,{ engineJobId:job.id,solverId:execution.dispatch.solver_id,
+      promiseId:execution.dispatch.promise_id,aoaDeg:source.aoaDeg,engineCaseSlug:source.engineCaseSlug,progressiveEvidence:receipt });
+    requireProof(anchor && anchor.contentSignature===source.pointContentSignature &&
+      progressiveReportedDiagnosticFailureKind(anchor.point)===source.failureKind,
+    "an original-sweep position lacks its authenticated diagnostic source");
+    assertProgressiveRemotePhysicalCase(anchor,execution.recipe.snapshot as SimulationSetupSnapshot);
+    // A previous bounded page may already have planned a sibling. Reconstruct
+    // its exact proof and recipe; a targeted hard failure is not promotion, and
+    // neither a changed plan nor a consumed plan can authorize this recovery.
+    const assigned = original.find(unit => unit.alpha===source.aoaDeg)!;
+    const plans = state.plans.filter(plan => plan.unit_id===assigned.unitId);
+    requireProof(plans.length<=1, "an original-sweep position has competing recovery plans");
+    if (plans.length) {
+      const plan = plans[0];
+      const stage = envelope.scope.stage as 2 | 3;
+      const proof = targetedDiagnosticSource(execution,assigned.token,source,receipt);
+      const recipe = source.failureKind==="material_domain"
+        ? progressiveMaterialDomainRecipe(execution.recipe.recipe,stage)
+        : stage===2 && source.failureKind==="hard_solver" && (assigned.alpha<0 || assigned.alpha>5)
+          ? progressiveUnsteadyRecipe(execution.recipe.recipe,"hard_solver") : null;
+      if (recipe && stage===2) recipe.uransFidelity="precalc";
+      requireProof(plan.ordinal===1 && plan.scope==="targeted" && plan.reason===source.failureKind &&
+        plan.parent_job_id===job.id && plan.parent_attempt_token===assigned.token && plan.diagnostic_attempt_id===null &&
+        plan.diagnostic_point_content_signature===source.pointContentSignature && plan.diagnostic_signature===proof.signature &&
+        recipe && same(recipe,plan.recipe) && !state.claims.some(claim => claim.recovery_plan_id===plan.id),
+      "an original-sweep sibling plan changed its authenticated targeted source or bounded recipe, or has competing work");
+    }
+  }
+  for (const header of execution.reports) {
+    const report = await readProgressiveReport(db,{ sourceKind:"remote",executionId:job.id,
+      sequence:Number(header.sequence),contentSignature:header.content_signature });
+    const validated = validatePreparedProgressiveRemoteReport(report,envelope);
+    const inventory = progressiveRemoteReportInventory(report);
+    requireProof(validated.contentSignature===header.content_signature && report.sequence===Number(header.sequence) &&
+      inventory.inventorySignature===header.inventory.inventory_signature && inventory.sources.length===Number(header.source_count) &&
+      !report.result?.polars.some(polar => polar.rans_precalc_promotion!=null) &&
+      (!report.result || progressiveReportedPointSources(report.result).every(source =>
+        classifications.some(classification => classification.pointContentSignature===source.contentSignature))) &&
+      (!completeSweepRequired || !report.result || (
+        same(report.result.engine ?? null,terminal.result?.engine ?? null) &&
+        same(report.status.engine ?? null,terminal.status.engine ?? null) &&
+        same(report.result.mesh_recovery_version ?? null,terminal.result?.mesh_recovery_version ?? null))),
+    "the signed original sweep has a promotion, changed source or incomplete report history");
+  }
+  return completeSweepRequired;
 }
 
 /** Authenticate zero-work history independently, including every report rather
@@ -184,6 +288,15 @@ export async function prepareTargetedDiagnosticSources(
     requireProof(checked.contentSignature===last.content_signature, "the terminal signed bytes changed");
     finalReport(terminal,execution);
     const currentSources = terminal.result ? progressiveReportedPointSources(terminal.result) : [];
+    // Preserve existing stage-two eligibility outside the promotion interval.
+    // The new precise path and a material-specific interval exemption require
+    // complete original coverage, rather than permission from an absent point.
+    // Attempt history owns unit IDs and tokens; its exact AoA belongs to the
+    // authenticated assignment, not to the progressive_cfd_attempts row.
+    const requireCompleteSweep = execution.envelope.scope.stage===3 || execution.envelope.scope.units.some(unit =>
+      unit.alpha>=0 && unit.alpha<=5 && attempts.some(attempt => attempt.unit_id===unit.unitId && attempt.token===unit.token) &&
+      classifications.some(source => source.aoaDeg===unit.alpha && source.failureKind==="material_domain"));
+    let materialSweepProven: boolean | undefined;
     const prepared: TargetedDiagnosticSource[] = [];
     for (const attempt of attempts) {
       const unit = state.units.find(row => row.unit.id===attempt.unit_id)!.unit;
@@ -203,8 +316,9 @@ export async function prepareTargetedDiagnosticSources(
       requireProof(receipt.kind==="retained-progressive-diagnostic" && receipt.executionId===jobId &&
         receipt.sequence===Number(stored[0].sequence) && receipt.pointContentSignature===source.pointContentSignature &&
         typeof receipt.receivedAt==="string" && Number.isFinite(Date.parse(receipt.receivedAt)) &&
-        ((receipt.version===2 && receipt.failureKind==="hard_solver" && source.failureKind==="hard_solver") ||
-          (receipt.version===1 && source.failureKind==="material_domain" && execution.recipe.recipe.selection.solver==="rhoSimpleFoam")),
+        ((execution.envelope.scope.stage===2 && receipt.version===2 && receipt.failureKind==="hard_solver" && source.failureKind==="hard_solver") ||
+          (receipt.version===1 && !Object.hasOwn(receipt,"failureKind") && source.failureKind==="material_domain" &&
+            execution.recipe.recipe.selection.solver==="rhoSimpleFoam")),
       "the receipt version, structured failure kind or original solver is ineligible");
       const input = { engineJobId:jobId,solverId:execution.dispatch.solver_id,promiseId:execution.dispatch.promise_id,
         aoaDeg:unit.aoa_deg,engineCaseSlug:source.engineCaseSlug };
@@ -227,21 +341,15 @@ export async function prepareTargetedDiagnosticSources(
         same(anchor.report.result?.mesh_recovery_version ?? null,terminal.result?.mesh_recovery_version ?? null),
       "diagnostic replay changed its exact RANS point, engine or report context");
       assertProgressiveRemotePhysicalCase(anchor,execution.recipe.snapshot as SimulationSetupSnapshot);
+      if (source.failureKind==="material_domain" && materialSweepProven===undefined)
+        materialSweepProven = await prepareMaterialSweep(db,state,execution,classifications,terminal,requireCompleteSweep);
       const current = currentSources.filter(entry => entry.point.aoa_deg===unit.aoa_deg);
       requireProof(current.length===1 && current[0].contentSignature===source.pointContentSignature &&
-        !isOriginalSweep(execution.envelope,terminal,unit.aoa_deg) &&
-        !isOriginalSweep(execution.envelope,anchor.report,unit.aoa_deg) &&
-        !isOriginalSweep(execution.envelope,first.report,unit.aoa_deg),
+        !isOriginalSweep(execution.envelope,terminal,unit.aoa_deg,source.failureKind==="material_domain" && materialSweepProven) &&
+        !isOriginalSweep(execution.envelope,anchor.report,unit.aoa_deg,source.failureKind==="material_domain" && materialSweepProven) &&
+        !isOriginalSweep(execution.envelope,first.report,unit.aoa_deg,source.failureKind==="material_domain" && materialSweepProven),
       "the diagnostic was omitted, superseded or belongs to original-sweep promotion");
-      const receiptSignature = analysisContentHash(receipt);
-      const unsigned = { attemptToken:String(attempt.token),executionId:jobId,
-        pointContentSignature:receipt.pointContentSignature,receiptSignature,
-        failureKind:source.failureKind as "hard_solver" | "material_domain",recipe:execution.recipe.recipe,
-        reference:source,receipt,assignmentSignature:execution.envelope.contentSignature,
-        stopSignature:execution.stop.proof_signature };
-      prepared.push(diagnosticJson({ attemptToken:unsigned.attemptToken,executionId:jobId,
-        pointContentSignature:unsigned.pointContentSignature,receiptSignature,failureKind:unsigned.failureKind,
-        recipe:unsigned.recipe,signature:analysisContentHash(unsigned) }));
+      prepared.push(targetedDiagnosticSource(execution,String(attempt.token),source,receipt));
     }
     return prepared;
   });
