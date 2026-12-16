@@ -10,11 +10,16 @@ import { createRequire } from "node:module";
 import { ChildProcess, spawn } from "node:child_process";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { createClient, type DB } from "../src/client";
-import { analysisContentHash } from "../src/analysis-target";
+import {
+  analysisContentHash,
+  canonicalAnalysisJson,
+} from "../src/analysis-target";
+import { canonicalLegacyResultSlot } from "../src/legacy-report-signature";
 import {
   canonicalReportJson,
   parseReportJson,
   reportTextIdentity,
+  reportJsonObject,
 } from "../src/progressive-report-archive";
 import { encodeLegacyPage } from "../src/legacy-report-storage-codec";
 import * as legacyPageCodec from "../src/legacy-report-storage-codec";
@@ -249,7 +254,7 @@ async function prepare(
 }
 
 // Each integration case includes database setup, archive I/O and rollback.
-// Its 120-second timeout is separate from the production timing assertions.
+// Its end-to-end ceiling is separate from the production timing assertions.
 async function fixture(
   run: (f: Fixture) => Promise<void>,
   inline = false,
@@ -424,6 +429,58 @@ async function prepareBackground(f: Fixture) {
     }),
   ).toMatchObject({ kind: "staged" });
 }
+// Build repeated normalized fixture reports from the genuine stored source.
+// Keep every full report resolvable, with its own canonical signature, while
+// avoiding repeated cloning, serialization and normalization of the same large
+// history in the parent test heap. Custody and cold authentication still reopen
+// every original through the real readers and verify its complete stored bytes.
+async function appendNormalizedCopies(f: Fixture, sequences: number[]) {
+  if (!sequences.length) return;
+  const [source] = await f.db
+    .execute(sql`SELECT content_signature,result_payload_hash FROM progressive_worker_reports
+    WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence}`);
+  if (typeof source?.result_payload_hash !== "string")
+    throw new Error("Expected a genuinely normalized scientific source");
+  const slotFor = (sequence: number) => {
+    const slot = canonicalLegacyResultSlot(
+      reportJsonObject(parseReportJson(
+        JSON.stringify({ ...f.scientific, sequence, result: null }),
+      )),
+    );
+    if (!slot) throw new Error("Expected an unambiguous canonical result slot");
+    return slot;
+  };
+  const sourceSlot = slotFor(f.sourceSequence);
+  const signedResult = createHash("sha256")
+    .update(sourceSlot.prefix)
+    .update(canonicalAnalysisJson(f.scientific.result));
+  expect(signedResult.copy().update(sourceSlot.suffix).digest("hex")).toBe(
+    source.content_signature,
+  );
+  const copies = sequences.map((sequence) => {
+    const slot = slotFor(sequence);
+    if (slot.prefix !== sourceSlot.prefix)
+      throw new Error("Duplicate fixture changed before the canonical result");
+    return {
+      sequence,
+      signature: signedResult.copy().update(slot.suffix).digest("hex"),
+    };
+  });
+  // Explicit payload references use the ordinary normalization trigger's full
+  // header/payload consistency check. No trigger or proof gate is bypassed.
+  const inserted = await f.db.execute(sql`INSERT INTO progressive_worker_reports
+    (sim_job_id,sequence,content_signature,report,result_payload_hash,acknowledged_at)
+    SELECT r.sim_job_id,c.sequence,c.signature,jsonb_set(r.report,'{sequence}',to_jsonb(c.sequence),false),
+      r.result_payload_hash,clock_timestamp()
+    FROM progressive_worker_reports r
+    CROSS JOIN jsonb_to_recordset(${JSON.stringify(copies)}::jsonb) c(sequence bigint,signature text)
+    WHERE r.sim_job_id=${f.executionId}::uuid AND r.sequence=${f.sourceSequence}
+    RETURNING sequence::int`);
+  expect(inserted.map((r) => Number(r.sequence)).sort((a, b) => a - b)).toEqual(
+    [...sequences].sort((a, b) => a - b),
+  );
+}
+
 const coveredRows = (f: Fixture) =>
   f.db
     .execute(sql`SELECT sequence::int,source_sequence::int,result_sha256,result_byte_size::int,point_signatures
@@ -1275,154 +1332,188 @@ it("refuses an expired historical preparation without reopening its original", a
   }, true);
 }, 120000);
 
-it.each([
+for (const { members, resultBytes, points, inline } of [
   { members: 2, resultBytes: 18_000_000, points: 1, inline: false },
   { members: 12, resultBytes: 10_793_003, points: 3, inline: true },
   // The production failure shape: a small compressed page repeats one large
   // authentic result 19 times, just below the unchanged 256 MiB logical cap.
   { members: 19, resultBytes: 13_820_000, points: 1, inline: false },
   { members: 120, resultBytes: 2_229_041, points: 1, inline: false },
-])(
-  "covers the complete $members-member archived workload near $resultBytes result bytes ($points points, inline=$inline)",
-  async ({ members, resultBytes, points, inline }) => {
-    await fixture(
-      async (f) => {
-        const separateSource = members === 19;
-        const targets = [
-          3473,
-          ...Array.from(
-            { length: members - (separateSource ? 1 : 2) },
-            (_, i) => 3330 + i,
-          ),
-        ];
-        for (const sequence of targets)
-          if (sequence !== 3473) await f.append(sequence);
-        await prepareBackground(f);
-        const p = await pageFor(
-          f,
-          separateSource ? targets : [...targets, f.sourceSequence],
-        );
-        // Match the incident's two real page reads: the 19 target copies and
-        // their independently archived, genuinely staged scientific source.
-        const sourcePage = separateSource
-          ? await pageFor(f, [f.sourceSequence])
-          : null;
-        expect(p.page.members).toHaveLength(members);
-        // Measure the actual PG text without reparsing another full JS copy.
-        const [size] = await f.db
-          .execute(sql`SELECT octet_length((public.resolve_progressive_report(r.report,r.result_payload_hash)->'result')::text)::int AS bytes
-          FROM progressive_worker_reports r WHERE r.sim_job_id=${f.executionId}::uuid AND r.sequence=${f.sourceSequence}`);
-        expect(Number(size.bytes)).toBeGreaterThan(resultBytes * 0.985);
-        expect(Number(size.bytes)).toBeLessThan(resultBytes * 1.005);
-        const logicalPage = p.page.members.reduce(
-          (n, m) => n + m.reportByteSize + Buffer.byteLength(m.rowText),
-          0,
-        );
-        expect(logicalPage).toBeLessThanOrEqual(256 * 1024 ** 2);
-        if (members === 19 || members === 120)
-          expect(logicalPage).toBeGreaterThan(250 * 1024 ** 2);
-        if (members === 19) {
-          expect(p.object.byteSize).toBeLessThan(1024 * 1024);
-          expect(logicalPage / p.object.byteSize).toBeGreaterThan(200);
-        }
-        if (sourcePage) await apply(f, sourcePage);
-        await apply(f, p);
-        const before = await retainedArchiveState(f),
-          claimed = vi.fn();
-        const preparation = vi.spyOn(
-          coldStaging,
-          "prepareHistoricalWorkerStagingCopies",
-        );
-        const started = performance.now();
-        expect(
-          await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
-            afterEvidenceClaimed: claimed,
-          }),
-        ).toBe(true);
-        const elapsedMs = performance.now() - started;
-        expect(claimed).not.toHaveBeenCalled();
-        expect(preparation).toHaveBeenCalledOnce();
-        const token = await preparation.mock.results[0].value;
-        expect(token?.metrics).toMatchObject({
-          pages: separateSource ? 2 : 1,
-          decoderPasses: separateSource ? 2 : 1,
-          logical:
-            logicalPage +
-            (sourcePage?.page.members.reduce(
-              (n, m) => n + m.reportByteSize + Buffer.byteLength(m.rowText),
-              0,
-            ) ?? 0),
-        });
-        expect(elapsedMs).toBeLessThan(30_000);
-        expect((await coveredRows(f)).map((r) => r.sequence)).toEqual(
-          [...targets].sort((a, b) => a - b),
-        );
-        expect(
-          (await coveredRows(f)).every(
-            (r) => (r.point_signatures as string[]).length === points,
-          ),
-        ).toBe(true);
-        expect(await retainedArchiveState(f)).toEqual(before);
-        expect(hash(await readFile(volumePath(f, p)))).toBe(p.object.sha256);
-        if (sourcePage) {
-          expect(hash(await readFile(volumePath(f, sourcePage)))).toBe(
-            sourcePage.object.sha256,
-          );
-          expect(
-            new Set((await coveredRows(f)).map((r) => r.source_sequence)),
-          ).toEqual(new Set([f.sourceSequence]));
-        }
-        // Retained by the parent's governed log. maxRSS is the process peak,
-        // including fixture construction; child failure containment is tested
-        // separately without exhausting the host or this parent heap.
+]) {
+  it(
+    `covers the complete ${members}-member archived workload near ${resultBytes} result bytes (${points} points, inline=${inline})`,
+    async () => {
+      const workloadStarted = performance.now();
+      let phaseStarted = workloadStarted;
+      const phases: Record<string, number> = {};
+      const checkpoint = (phase: string) => {
+        const now = performance.now();
+        phases[phase] = now - phaseStarted;
+        phaseStarted = now;
         console.info(
-          "cold-page-workload",
+          "cold-page-workload-phase",
           JSON.stringify({
             members,
-            resultBytes: Number(size.bytes),
-            points,
-            elapsedMs,
-            processMaxRssKiB: process.resourceUsage().maxRSS,
-            preparation: token?.metrics,
-            fallbackClaims: claimed.mock.calls.length,
+            phase,
+            phaseMs: phases[phase],
+            totalMs: now - workloadStarted,
           }),
         );
-      },
-      inline,
-      Array.from({ length: points }, (_, i) => i),
-      {
-        minimalReports: true,
-        scientific(r) {
-          const point = r.result!.polars[0].attempts![0];
-          const values = [0.125, 0.4200000000000001, 0.0300000000000001, -0.02];
-          const bytesPerSample = values.reduce(
-            (n, v) => n + JSON.stringify(v).length + 2,
+      };
+      await fixture(
+        async (f) => {
+          checkpoint("fixture");
+          const separateSource = members === 19;
+          const targets = [
+            3473,
+            ...Array.from(
+              { length: members - (separateSource ? 1 : 2) },
+              (_, i) => 3330 + i,
+            ),
+          ];
+          const copies = targets.filter((sequence) => sequence !== 3473);
+          if (inline) {
+            for (const sequence of copies) await f.append(sequence);
+          } else await appendNormalizedCopies(f, copies);
+          checkpoint("copies");
+          await prepareBackground(f);
+          checkpoint("staged-source");
+          const p = await pageFor(
+            f,
+            separateSource ? targets : [...targets, f.sourceSequence],
+          );
+          checkpoint("target-archive");
+          // Match the incident's two real page reads: the 19 target copies and
+          // their independently archived, genuinely staged scientific source.
+          const sourcePage = separateSource
+            ? await pageFor(f, [f.sourceSequence])
+            : null;
+          if (sourcePage) checkpoint("source-archive");
+          expect(p.page.members).toHaveLength(members);
+          // Measure the actual PG text without reparsing another full JS copy.
+          const [size] = await f.db
+            .execute(sql`SELECT octet_length((public.resolve_progressive_report(r.report,r.result_payload_hash)->'result')::text)::int AS bytes
+            FROM progressive_worker_reports r WHERE r.sim_job_id=${f.executionId}::uuid AND r.sequence=${f.sourceSequence}`);
+          expect(Number(size.bytes)).toBeGreaterThan(resultBytes * 0.985);
+          expect(Number(size.bytes)).toBeLessThan(resultBytes * 1.005);
+          const logicalPage = p.page.members.reduce(
+            (n, m) => n + m.reportByteSize + Buffer.byteLength(m.rowText),
             0,
           );
-          const samples = Math.floor(
-            (resultBytes - 16_384) / (points * bytesPerSample),
+          expect(logicalPage).toBeLessThanOrEqual(256 * 1024 ** 2);
+          if (members === 19 || members === 120)
+            expect(logicalPage).toBeGreaterThan(250 * 1024 ** 2);
+          if (members === 19) {
+            expect(p.object.byteSize).toBeLessThan(1024 * 1024);
+            expect(logicalPage / p.object.byteSize).toBeGreaterThan(200);
+          }
+          if (sourcePage) await apply(f, sourcePage);
+          await apply(f, p);
+          checkpoint("custody");
+          const before = await retainedArchiveState(f),
+            claimed = vi.fn();
+          const preparation = vi.spyOn(
+            coldStaging,
+            "prepareHistoricalWorkerStagingCopies",
           );
-          r.result!.polars[0].attempts = Array.from(
-            { length: points },
-            (_, i) => ({
-              ...structuredClone(point),
-              aoa_deg: i,
-              case_slug: `isolated-reported-case-${i}`,
-              force_history: {
-                t: Array<number>(samples).fill(values[0]),
-                cl: Array<number>(samples).fill(values[1]),
-                cd: Array<number>(samples).fill(values[2]),
-                cm: Array<number>(samples).fill(values[3]),
-              },
+          const started = performance.now();
+          expect(
+            await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+              afterEvidenceClaimed: claimed,
+            }),
+          ).toBe(true);
+          const elapsedMs = performance.now() - started;
+          checkpoint("cold-staging");
+          expect(claimed).not.toHaveBeenCalled();
+          expect(preparation).toHaveBeenCalledOnce();
+          const token = await preparation.mock.results[0].value;
+          expect(token?.metrics).toMatchObject({
+            pages: separateSource ? 2 : 1,
+            decoderPasses: separateSource ? 2 : 1,
+            logical:
+              logicalPage +
+              (sourcePage?.page.members.reduce(
+                (n, m) => n + m.reportByteSize + Buffer.byteLength(m.rowText),
+                0,
+              ) ?? 0),
+          });
+          expect(elapsedMs).toBeLessThan(30_000);
+          expect((await coveredRows(f)).map((r) => r.sequence)).toEqual(
+            [...targets].sort((a, b) => a - b),
+          );
+          expect(
+            (await coveredRows(f)).every(
+              (r) => (r.point_signatures as string[]).length === points,
+            ),
+          ).toBe(true);
+          expect(await retainedArchiveState(f)).toEqual(before);
+          expect(hash(await readFile(volumePath(f, p)))).toBe(p.object.sha256);
+          if (sourcePage) {
+            expect(hash(await readFile(volumePath(f, sourcePage)))).toBe(
+              sourcePage.object.sha256,
+            );
+            expect(
+              new Set((await coveredRows(f)).map((r) => r.source_sequence)),
+            ).toEqual(new Set([f.sourceSequence]));
+          }
+          // Retained by the parent's governed log. maxRSS is the process peak,
+          // including fixture construction; child failure containment is tested
+          // separately without exhausting the host or this parent heap.
+          console.info(
+            "cold-page-workload",
+            JSON.stringify({
+              members,
+              resultBytes: Number(size.bytes),
+              points,
+              elapsedMs,
+              phases,
+              totalMs: performance.now() - workloadStarted,
+              processMaxRssKiB: process.resourceUsage().maxRSS,
+              preparation: token?.metrics,
+              fallbackClaims: claimed.mock.calls.length,
             }),
           );
-          r.status.completed_cases = points;
         },
-      },
-    );
-  },
-  120000,
-);
+        inline,
+        Array.from({ length: points }, (_, i) => i),
+        {
+          minimalReports: true,
+          scientific(r) {
+            const point = r.result!.polars[0].attempts![0];
+            const values = [0.125, 0.4200000000000001, 0.0300000000000001, -0.02];
+            const bytesPerSample = values.reduce(
+              (n, v) => n + JSON.stringify(v).length + 2,
+              0,
+            );
+            const samples = Math.floor(
+              (resultBytes - 16_384) / (points * bytesPerSample),
+            );
+            r.result!.polars[0].attempts = Array.from(
+              { length: points },
+              (_, i) => ({
+                ...structuredClone(point),
+                aoa_deg: i,
+                case_slug: `isolated-reported-case-${i}`,
+                force_history: {
+                  t: Array<number>(samples).fill(values[0]),
+                  cl: Array<number>(samples).fill(values[1]),
+                  cd: Array<number>(samples).fill(values[2]),
+                  cm: Array<number>(samples).fill(values[3]),
+                },
+              }),
+            );
+            r.status.completed_cases = points;
+          },
+        },
+      );
+    },
+    // The failed integrated run reached 120 s while sibling workloads took
+    // 64-87 s including setup. This two-archive case additionally verifies a
+    // separate large source; allow setup/rollback headroom without changing
+    // its measured <30 s production path or any reader/SQL/heap limit.
+    members === 19 ? 180_000 : 120_000,
+  );
+}
 
 it("refuses an authenticated archived history after one stored evidence sample changes", async () => {
   await fixture(
