@@ -55,6 +55,7 @@ import { readAttemptEvidenceText } from "@aerodb/db/attempt-evidence-reader";
 import { archiveAttemptEvidence } from "../src/attempt-evidence-service";
 import { createAttemptEvidenceSettlementDependencies, settleAttemptEvidenceHistory } from "../src/attempt-evidence-settlement";
 import { setAttemptEvidenceStoragePolicy } from "@aerodb/db/attempt-evidence-projection";
+import { createAttemptServerDependencyVerifier } from "@aerodb/db/attempt-evidence-dependency-verifier";
 import { withRegisteredRoundDatabases } from "../../../packages/db/test/registered-replacement-db-fixture";
 import { databaseUrl } from "../../../packages/db/src/env";
 import { AttemptEvidenceStore } from "../src/attempt-evidence-store";
@@ -2811,6 +2812,11 @@ type FailedRenderShape = {
   diagnosticOnly?: boolean;
 };
 
+const failedRenderErrorMessages = {
+  ATTEMPT_HISTORY_CUSTODY_REQUIRED: "Attempt history arrays require exact archive custody before omission",
+  ATTEMPT_SOURCE_ARCHIVE_UNAVAILABLE: "Attempt evidence source archive is unavailable on this solver",
+} as const;
+
 /** Separate committed PostgreSQL databases let the hub authenticate originals
  * outside worker transactions. The standard two-server fixture owns disposal;
  * these tests never touch the shared catalog or leave campaign/profile rows. */
@@ -3018,6 +3024,10 @@ async function withFailedRenderMirror(
           await setAttemptEvidenceStoragePolicy(hub, { enabled: true, consumerContractVersion: 1, receiptBearing: true, canaryAttemptId: canonical.id });
           const originalText = await readAttemptEvidenceText(hub, store, canonical.id);
           const deps = createAttemptEvidenceSettlementDependencies(hub, request => readApiAttemptEvidenceForApp(hub, request), store);
+          // The factory's dependency verifier uses the configured sweeper
+          // reader independently of its store argument. Exercise the real
+          // server verifier against this fixture's generation-pinned store too.
+          deps.verifyDependencies = createAttemptServerDependencyVerifier(hub, store);
           await settleAttemptEvidenceHistory(hub, deps, { attemptId: canonical.id, archiveId: archive.id });
           const [current] = await hub.execute(sql`SELECT evidence_archive_id,evidence_payload FROM result_attempts WHERE id=${canonical.id}::uuid`);
           expect(current.evidence_archive_id).toBe(archive.id);
@@ -3119,6 +3129,11 @@ async function failedRenderState(db: DB, executionId: string, promiseId: string)
   return db.execute(sql`SELECT to_jsonb(p) AS promise,to_jsonb(j) AS job,
     (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id=j.id) AS attempts,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id=j.id) AS results,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM attempt_evidence_archives r WHERE r.sim_job_id=j.id) AS attempt_archives,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.result_attempt_id,r.archive_id) FROM attempt_evidence_history_projections r
+      JOIN result_attempts a ON a.id=r.result_attempt_id WHERE a.sim_job_id=j.id) AS attempt_projections,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM attempt_evidence_storage_events r
+      JOIN result_attempts a ON a.id=r.result_attempt_id WHERE a.sim_job_id=j.id) AS attempt_storage_events,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_reports r WHERE r.sim_job_id=j.id) AS reports,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_remote_reports r WHERE r.sim_job_id=j.id) AS hub_reports,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_remote_evidence_receipts r WHERE r.sim_job_id=j.id) AS hub_receipts,
@@ -3126,6 +3141,10 @@ async function failedRenderState(db: DB, executionId: string, promiseId: string)
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_evidence_receipts r WHERE r.sim_job_id=j.id) AS staging,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence,r.result_attempt_id) FROM progressive_worker_evidence_attempts r WHERE r.sim_job_id=j.id) AS links,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_hub_receipts r WHERE r.sim_job_id=j.id) AS receipts,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_delivery_points r WHERE r.sim_job_id=j.id) AS delivery_points,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence,r.result_attempt_id) FROM progressive_worker_delivery_order r WHERE r.sim_job_id=j.id) AS delivery_order,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.result_attempt_id) FROM progressive_worker_delivery_diagnostics r
+      JOIN result_attempts a ON a.id=r.result_attempt_id WHERE a.sim_job_id=j.id) AS delivery_diagnostics,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_receipts r WHERE r.sim_job_id=j.id) AS archives,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_reclaims r WHERE r.sim_job_id=j.id) AS cleanup,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM solver_evidence_artifacts r WHERE r.sim_job_id=j.id) AS artifacts,
@@ -3314,10 +3333,17 @@ async function verifyFailedRenderJourney(fixture: FailedRenderFixture, mixed: bo
     expect((await run(connection, false, noFetch)).outcome).toBe("unsettled-reports");
     expect(await snapshot(connection)).toEqual(changed);
   });
+  // 0227's native transition guard refuses to omit inline history arrays.
+  // Require that exact refusal and a full rollback, instead of assuming this
+  // invalid source can reach the terminal proof reader.
+  await expect(fork(async connection => {
+    await connection.execute(sql`UPDATE result_attempts SET evidence_payload=evidence_payload-'steady_history'
+      WHERE id=${raw.id}::uuid`);
+  })).rejects.toMatchObject({ code: "P0001", message: failedRenderErrorMessages.ATTEMPT_HISTORY_CUSTODY_REQUIRED });
+  expect(await snapshot()).toEqual(before);
   const rejects: Array<[SQL, string]> = [
     [sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{steady_history,cl,1}','0.999'::jsonb)
       WHERE id=${raw.id}::uuid`, "unsettled-reports"],
-    [sql`UPDATE result_attempts SET evidence_payload=evidence_payload-'steady_history' WHERE id=${raw.id}::uuid`, "unsettled-reports"],
     [sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${raw.id}::uuid`, "unsettled-reports"],
     [sql`UPDATE result_attempts SET converged=true,status='done' WHERE id=${raw.id}::uuid`, "unsettled-reports"],
     [sql`UPDATE result_attempts SET error='another infrastructure error' WHERE id=${raw.id}::uuid`, "unsettled-reports"],
@@ -3462,6 +3488,7 @@ function failedRenderFailure(label: string, cause: unknown): Error {
     "23502": "not-null violation", "23503": "foreign-key violation", "23505": "unique violation",
     "23514": "check violation", "22P02": "invalid input syntax", "42703": "undefined column",
     "42P01": "undefined table", "42804": "datatype mismatch", "25P02": "transaction already failed",
+    "P0001": "raised exception",
   };
   const details: string[] = [];
   const seen = new Set<unknown>();
@@ -3478,6 +3505,8 @@ function failedRenderFailure(label: string, cause: unknown): Error {
       ["Error", "AssertionError", "AggregateError", "TypeError", "RangeError", "SyntaxError", "PostgresError"].includes(error.name)
       ? error.name : "Error";
     const fields = [name];
+    const knownFailure = Object.entries(failedRenderErrorMessages).find(([, message]) => message === error.message);
+    if (knownFailure) fields.push(`contract=${knownFailure[0]}`);
     if (typeof error.code === "string" && /^[0-9A-Z]{5}$/.test(error.code))
       fields.push(`SQLSTATE=${error.code}${databaseErrors[error.code] ? ` (${databaseErrors[error.code]})` : ""}`);
     else if (typeof error.code === "number") fields.push(`exit=${error.code}`);
@@ -3549,6 +3578,17 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
     expect(truncated.message).toContain("[cause chain truncated]");
     expect(truncated.message).not.toContain(privateText);
     expect(truncated.message.length).toBeLessThanOrEqual(4096);
+    for (const [contract, message] of Object.entries(failedRenderErrorMessages)) {
+      const known = failedRenderFailure("known custody failure", Object.assign(new Error(message), {
+        detail: privateText, query: privateText,
+      }));
+      expect(known.message).toContain(`contract=${contract}`);
+      expect(known.message).not.toContain(message);
+      expect(known.message).not.toContain(privateText);
+      const unknown = failedRenderFailure("unrecognized custody failure", new Error(message + privateText));
+      expect(unknown.message).not.toContain(`contract=${contract}`);
+      expect(unknown.message).not.toContain(privateText);
+    }
   });
 
   it("preserves warm GOE29B and cold mixed GOE369 failures, enforces both independent proofs and all bounded maintenance controls", async () => {
