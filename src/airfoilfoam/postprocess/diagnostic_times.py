@@ -20,7 +20,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
-from io import BytesIO
 import json
 import math
 import os
@@ -29,6 +28,7 @@ import re
 import stat
 import struct
 import subprocess
+import tempfile
 from typing import Mapping, Sequence
 import xml.etree.ElementTree as ET
 
@@ -672,15 +672,14 @@ class _NativeTimes:
     display: tuple[float, ...]
 
 
-def _xml_times(path: Path) -> _NativeTimes:
-    raw = _read(path)
+def _xml_times_bytes(raw: bytes, suffix: str) -> _NativeTimes:
     _require(raw.isascii() and b"\x00" not in raw, "Native XML must be plain ASCII")
     # Only the native, leading time comment is admitted. Remove that one exact
     # grammar before the declaration check; arbitrary comments, DTDs, entities
     # and processing instructions remain forbidden, including inside the body.
     body = raw[_XML_PROLOG.match(raw).end():]
-    frame = path.suffix == ".vtu"
-    _require(frame or path.suffix == ".vtm", "Unsupported native XML output")
+    frame = suffix == ".vtu"
+    _require(frame or suffix == ".vtm", "Unsupported native XML output")
     header = (_XML_FRAME_HEADER if frame else _XML_COLLECTION_HEADER).match(body)
     exact, float32, display = [], [], []
     if header is not None:
@@ -712,6 +711,44 @@ def _xml_times(path: Path) -> _NativeTimes:
         _require(kind in {"Float32", "Float64"}, "Unsupported native time precision")
         (float32 if kind == "Float32" else exact).append(value)
     return _NativeTimes(raw, root, tuple(exact), tuple(float32), tuple(display))
+
+
+def _xml_times(path: Path) -> _NativeTimes:
+    return _xml_times_bytes(_read(path), path.suffix)
+
+
+def _read_vtu(raw: bytes):
+    import meshio
+
+    root = _xml_times_bytes(raw, ".vtu").root
+    pieces = root.findall("UnstructuredGrid/Piece")
+    _require(len(root.findall("UnstructuredGrid")) == 1 and len(pieces) == 1
+             and pieces == list(root.iter("Piece")), "Native VTU has missing or spliced mesh pieces")
+    for association in ("PointData", "CellData"):
+        sections = pieces[0].findall(association)
+        arrays = pieces[0].findall(f"{association}/DataArray")
+        names = [array.get("Name") for array in arrays]
+        # meshio stores arrays in a dict and would silently replace a duplicate.
+        _require(len(sections) == 1 and len(arrays) == len(sections[0]) and bool(arrays)
+                 and len(set(names)) == len(names) and all(name in DIAGNOSTIC_FIELD_IDS for name in names),
+                 "Native VTU has missing, repeated, or unsupported field arrays")
+        _require(all(not list(array) and array.get("format", "ascii") == "ascii"
+                     and array.get("type") in {"Float32", "Float64"} for array in arrays),
+                 "Native VTU has unsupported field encoding")
+    # meshio 5.3's VtuReader calls ET.parse(str(filename)); even a file object
+    # becomes a bogus filename. Keep one exclusive, anonymous 0600 file open
+    # while its Linux fd path is read. Do not reopen the original output or
+    # reserialize XML: time validation, parser input and SHA must use raw bytes.
+    with tempfile.TemporaryFile(mode="w+b") as stream:
+        _require(stream.write(raw) == len(raw), "Incomplete private VTU copy")
+        stream.flush()
+        stream.seek(0)
+        try:
+            return meshio.read(f"/proc/self/fd/{stream.fileno()}", file_format="vtu")
+        except (meshio.ReadError, OSError, ValueError, TypeError, KeyError, IndexError,
+                AttributeError, RuntimeError, OverflowError, AssertionError, SystemExit) as error:
+            # meshio's path dispatcher exits after an exhausted ReadError.
+            raise DiagnosticConversionError("Native VTU cannot be read as genuine mesh/field data") from error
 
 
 def _exported_frame(path: Path, vtk: Path, series: list[dict]) -> tuple[float, bytes]:
@@ -767,7 +804,6 @@ def _frames(
 ) -> tuple[DiagnosticFrame, ...]:
     # Do not use images._vtu_time: its legacy filename fallback can interpret a
     # timestep index as physical time. Every frame here needs native metadata.
-    import meshio
     import numpy as np
 
     vtk = case / "VTK"
@@ -794,12 +830,15 @@ def _frames(
         actual, raw = _exported_frame(path, vtk, series)
         _require(actual in expected and actual not in found, "Native tool exported an extra, duplicate, or changed time")
         fields = fields_by_time[expected[actual]]
-        try:
-            # Time identity and mesh/field data come from one checked read.
-            mesh = meshio.read(BytesIO(raw), file_format="vtu")
-        except (meshio.ReadError, OSError, ValueError) as error:
-            raise DiagnosticConversionError("Native VTU cannot be read as genuine mesh/field data") from error
-        _require(len(mesh.points) > 0 and bool(mesh.cells) and np.isfinite(mesh.points).all(), "Native output has missing/non-finite mesh data")
+        mesh = _read_vtu(raw)
+        points = np.asarray(mesh.points)
+        _require(points.dtype.kind in "fiu" and points.ndim == 2 and points.shape[1] == 3
+                 and len(points) > 0 and bool(mesh.cells) and np.isfinite(points).all(),
+                 "Native output has missing/non-finite mesh data")
+        for block in mesh.cells:
+            cells = np.asarray(block.data)
+            _require(cells.dtype.kind in "iu" and cells.ndim == 2 and cells.size > 0
+                     and cells.min() >= 0 and cells.max() < len(points), "Invalid native cell connectivity")
         _require(set(mesh.point_data) == set(fields) and set(mesh.cell_data) == set(fields), "Native output field IDs differ from the explicit request")
         for name in fields:
             width = 3 if _FIELD_SPECS[name][0] == "volVectorField" else 1

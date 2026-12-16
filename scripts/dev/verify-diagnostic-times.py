@@ -385,6 +385,24 @@ def native_time(text):
     return value
 
 
+def native_input(path):
+    """Bind independent XML parsing and its digest to one stable regular-file read."""
+    path = plain(path)
+
+    def identity(value):
+        return (value.st_dev, value.st_ino, value.st_mode, value.st_uid, value.st_gid,
+                value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode), "Native XML input is not a regular file")
+        raw = stream.read()
+        require(len(raw) == before.st_size
+                and identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
+                "Native XML bytes changed during independent read")
+    return raw, {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def native_xml(raw, suffix):
     # Independent acceptance parsing: never use the application's time reader,
     # a filename index, or the requested times to reconstruct native metadata.
@@ -450,9 +468,8 @@ def xml_proof(case, frames, fields_by_time, *, times=TIMES):
         require(stat.S_ISREG(path.lstat().st_mode) and path.suffix in {".vtu", ".vtm", ".series"},
                 "Unexpected native output artifact")
         name = relative(path.relative_to(case).as_posix())
-        raw = path.read_bytes()
+        raw, inventory[name] = native_input(path)
         # The digest, time metadata, and field checks all describe this read.
-        inventory[name] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         if path.suffix == ".series":
             document = strict_json(raw, parse_float=Decimal)
             require(isinstance(document, dict) and isinstance(document.get("files"), list),
@@ -495,6 +512,35 @@ def xml_proof(case, frames, fields_by_time, *, times=TIMES):
         piece = pieces[0]
         points, cells = int(piece.get("NumberOfPoints", "0")), int(piece.get("NumberOfCells", "0"))
         require(points > 0 and cells > 0, "Native XML has no real mesh")
+        coordinates = piece.findall("Points/DataArray")
+        require(len(piece.findall("Points")) == 1 and len(coordinates) == 1
+                and len(piece.find("Points")) == 1, "Native XML has missing or repeated coordinates")
+        array = coordinates[0]
+        require(not list(array) and array.get("format", "ascii") == "ascii"
+                and array.get("type") in {"Float32", "Float64"}
+                and int(array.get("NumberOfComponents", "1")) == 3
+                and int(array.get("NumberOfTuples", str(points))) == points,
+                "Native XML coordinate encoding/component count differs")
+        values = (array.text or "").split()
+        require(len(values) == points * 3 and all(math.isfinite(float(value)) for value in values),
+                "Native XML has missing or non-finite coordinates")
+        topology = piece.findall("Cells/DataArray")
+        require(len(piece.findall("Cells")) == 1 and len(piece.find("Cells")) == len(topology) == 3
+                and {array.get("Name") for array in topology} == {"connectivity", "offsets", "types"},
+                "Native XML has missing, repeated, or unsupported cell arrays")
+        topology_values = {}
+        for array in topology:
+            tokens = (array.text or "").split()
+            require(not list(array) and array.get("format", "ascii") == "ascii"
+                    and array.get("type") in {"Int32", "Int64", "UInt8", "UInt32", "UInt64"}
+                    and int(array.get("NumberOfComponents", "1")) == 1 and bool(tokens)
+                    and all(re.fullmatch(r"[+-]?[0-9]+", value) for value in tokens),
+                    "Native XML cell array encoding differs")
+            topology_values[array.get("Name")] = list(map(int, tokens))
+        connectivity, offsets, types = (topology_values[name] for name in ("connectivity", "offsets", "types"))
+        require(len(offsets) == len(types) == cells and offsets[-1] == len(connectivity)
+                and all(left < right for left, right in zip([0, *offsets[:-1]], offsets))
+                and all(0 <= value < points for value in connectivity), "Native XML cell connectivity differs")
         for association, count in (("PointData", points), ("CellData", cells)):
             arrays = piece.findall(f"{association}/DataArray")
             require(len(piece.findall(association)) == 1 and len(arrays) == len(fields)

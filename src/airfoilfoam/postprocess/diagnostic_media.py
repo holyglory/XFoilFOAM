@@ -40,11 +40,12 @@ from .diagnostic_times import (
     DiagnosticMember,
     _absolute,
     _digest,
-    _export_time,
+    _exported_frame,
     _hash_file,
     _json,
     _plain_directory,
     _read,
+    _read_vtu,
     _relative,
     _time,
     _write,
@@ -287,8 +288,11 @@ def _conversion_inputs(conversion: DiagnosticConversion, metadata_sha256: str) -
         if os.path.lexists(sibling):
             data = _read(sibling)
             snapshots[sibling] = _pinned_file(sibling, len(data), hashlib.sha256(data).hexdigest())
-        _require(_export_time(frame.vtu_path, vtk, series) == frame.actual_time,
+        actual, raw = _exported_frame(frame.vtu_path, vtk, series)
+        _require(actual == frame.actual_time,
                  "Native physical time differs from the selected source instant")
+        _require(len(raw) == frame.byte_size and hashlib.sha256(raw).hexdigest() == frame.sha256,
+                 "Native time metadata differs from the pinned frame bytes")
     return expected, snapshots
 
 
@@ -296,7 +300,7 @@ def _mesh(frame: DiagnosticFrame):
     raw = _read(frame.vtu_path)
     _require(len(raw) == frame.byte_size and hashlib.sha256(raw).hexdigest() == frame.sha256,
              "Frame changed before rendering")
-    mesh = meshio.read(BytesIO(raw), file_format="vtu")
+    mesh = _read_vtu(raw)
     points = np.asarray(mesh.points)
     _require(points.dtype.kind in "fiu" and points.ndim == 2 and points.shape[1] == 3
              and len(points) >= 3 and np.isfinite(points).all() and bool(mesh.cells), "Corrupt/non-finite mesh geometry")

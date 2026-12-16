@@ -1,6 +1,12 @@
+import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
+import re
+import stat
 
+import numpy as np
 import pytest
 
 from airfoilfoam.postprocess.diagnostic_times import (
@@ -208,7 +214,7 @@ def test_diagnostic_saved_fields_reject_pattern_or_unknown_patch_names(patch_nam
         _field(data, "p", "1", 2, patches)
 
 
-def _diagnostic_native_output(tmp_path, rows):
+def _diagnostic_native_output(tmp_path, rows, *, scalar_components=False):
     # Synthetic tiny mesh, never solver evidence. Only the native header/array
     # layouts and time spellings mirror the recorded output. Full native proof
     # belongs to the existing governed diagnostic-times journey.
@@ -218,7 +224,7 @@ def _diagnostic_native_output(tmp_path, rows):
     series = {"file-series-version": "1.0", "files": []}
     fields_by_time = {}
     for index, (time_name, displayed, stored) in enumerate(rows):
-        fields = ("U", "p", "T", "rho", "k", "omega", "nut", "alphat")
+        fields = ("U", "p", "T", "rho", "k", "omega", "epsilon", "nut", "nuTilda", "alphat", "vorticity")
         if index:
             fields += ("yPlus",)
         fields_by_time[time_name] = fields
@@ -228,9 +234,13 @@ def _diagnostic_native_output(tmp_path, rows):
         def arrays(count):
             return "".join(
                 f"<DataArray type='Float32' Name='{name}' format='ascii'"
-                + (" NumberOfComponents='3'" if name == "U" else "")
-                + ">" + " ".join(["1 0 0" if name == "U" else "1"] * count)
-                + "</DataArray>" for name in fields
+                + (" NumberOfComponents='3'" if name in {"U", "vorticity"}
+                   else " NumberOfComponents='1'" if scalar_components else "")
+                + ">" + " ".join([
+                    f"{position + 1} {index + 2} {-position - 1}" if name in {"U", "vorticity"}
+                    else str((index + 1) * (position + 1))
+                ] * count)
+                + "</DataArray>" for position, name in enumerate(fields)
             )
 
         (directory / "internal.vtu").write_text(f"""<?xml version='1.0'?>
@@ -267,30 +277,192 @@ _NATIVE_DIAGNOSTIC_TIMES = (
 )
 
 
+@pytest.fixture
+def diagnostic_verifier():
+    # Load definitions only; never invoke main/native or access private evidence.
+    path = Path(__file__).resolve().parents[1] / "scripts/dev/verify-diagnostic-times.py"
+    spec = importlib.util.spec_from_file_location("diagnostic_times_verifier_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _diagnostic_frame_metadata(case, frames):
+    return [{"path": frame.vtu_path.relative_to(case).as_posix(), "sourceTime": frame.source_time,
+             "actualTime": frame.actual_time, "byteSize": frame.byte_size, "sha256": frame.sha256,
+             "fields": list(frame.fields)} for frame in frames]
+
+
 @pytest.mark.parametrize("rows", [
     _NATIVE_DIAGNOSTIC_TIMES,
     # Both times have the same Float32/printed value. Keep both exact frames.
     (_NATIVE_DIAGNOSTIC_TIMES[1], ("0.0240962958188", "0.0240963", "0.024096295237541199")),
 ])
-def test_diagnostic_native_frames_keep_exact_times_and_real_field_shapes(tmp_path, rows):
+@pytest.mark.parametrize("scalar_components", [False, True])
+def test_diagnostic_native_frames_keep_exact_times_and_real_field_shapes(tmp_path, rows, scalar_components):
+    import meshio
+
     from airfoilfoam.postprocess.diagnostic_media import _mesh as media_mesh
 
-    case, fields_by_time, series = _diagnostic_native_output(tmp_path, rows)
+    case, fields_by_time, series = _diagnostic_native_output(tmp_path, rows, scalar_components=scalar_components)
     times = tuple(fields_by_time)
     frames = _frames(case, times, fields_by_time)
     assert tuple(frame.source_time for frame in frames) == times
     assert tuple(frame.actual_time for frame in frames) == tuple(map(float, times))
     assert len({frame.actual_time for frame in frames}) == len(times)
-    for frame in frames:
+    for index, frame in enumerate(frames):
         assert frame.fields == fields_by_time[frame.source_time]
-        # This is the same exact-time check and genuine mesh reader used by
-        # diagnostic_media; no renderer or native process is started here.
+        raw = frame.vtu_path.read_bytes()
+        assert frame.byte_size == len(raw)
+        assert frame.sha256 == hashlib.sha256(raw).hexdigest()
+        # Both call the real meshio VTU reader, without mocking its path/buffer
+        # handling. No renderer or native process is started here.
         assert _export_time(frame.vtu_path, case / "VTK", [series]) == frame.actual_time
         mesh = media_mesh(frame)
+        assert isinstance(mesh, meshio.Mesh)
         assert mesh.points.shape == (3, 3)
         assert len(mesh.cells) == 1
+        np.testing.assert_array_equal(mesh.cells[0].data, [[0, 1, 2]])
         assert set(mesh.point_data) == set(mesh.cell_data) == set(frame.fields)
+        for position, name in enumerate(frame.fields):
+            expected = ([position + 1, index + 2, -position - 1] if name in {"U", "vorticity"}
+                        else (index + 1) * (position + 1))
+            np.testing.assert_array_equal(mesh.point_data[name], np.tile(expected, (3, 1))
+                                          if isinstance(expected, list) else np.full(3, expected))
+            np.testing.assert_array_equal(np.asarray(mesh.cell_data[name][0]).reshape(1, -1),
+                                          np.asarray(expected).reshape(1, -1))
     assert "yPlus" not in frames[0].fields and "yPlus" in frames[1].fields
+
+
+def test_diagnostic_independent_verifier_reads_the_native_fixture_directly(tmp_path, diagnostic_verifier):
+    case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES, scalar_components=True)
+    frames = _frames(case, tuple(fields), fields)
+    proof = diagnostic_verifier.xml_proof(case, _diagnostic_frame_metadata(case, frames), fields, times=tuple(fields))
+    assert [row["source_time"] for row in proof["frames"]] == list(fields)
+    for frame, row in zip(frames, proof["frames"]):
+        raw, pin = diagnostic_verifier.native_input(frame.vtu_path)
+        assert raw == frame.vtu_path.read_bytes()
+        assert pin == {"bytes": frame.byte_size, "sha256": frame.sha256}
+        assert row["fields"] == list(frame.fields) and (row["points"], row["cells"]) == (3, 1)
+        assert {evidence["source"] for evidence in row["exact_time_evidence"]} == {"header", "series"}
+        assert row["xml_times"] == [frame.actual_time, frame.actual_time]
+        assert proof["files"][row["path"]] == pin
+
+
+@pytest.mark.parametrize("version", ["0.1", "unsupported"])
+def test_diagnostic_meshio_gets_only_a_private_fd_path_to_exact_bytes(tmp_path, monkeypatch, version):
+    import meshio
+
+    from airfoilfoam.postprocess.diagnostic_media import _mesh as media_mesh
+
+    case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    path = case / "VTK/converted_0/internal.vtu"
+    raw = path.read_bytes().replace(b"version='0.1'", f"version='{version}'".encode("ascii"))
+    path.write_bytes(raw)
+    original_read = meshio.read
+    readers = []
+
+    def checked_read(filename, *, file_format):
+        # A fake read accepting any object would hide the original BytesIO bug.
+        # Inspect the actual file, then delegate to the unmodified VTU reader.
+        assert type(filename) is str and re.fullmatch(r"/proc/self/fd/[0-9]+", filename)
+        assert file_format == "vtu"
+        private = Path(filename)
+        info = private.stat()
+        assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+        assert info.st_uid == os.geteuid() and info.st_nlink == 0
+        assert (info.st_dev, info.st_ino) != (path.stat().st_dev, path.stat().st_ino)
+        assert private.read_bytes() == raw
+        readers.append(filename)
+        return original_read(filename, file_format=file_format)
+
+    monkeypatch.setattr(meshio, "read", checked_read)
+    if version == "0.1":
+        frames = _frames(case, tuple(fields), fields)
+        assert len(frames) == 1
+        assert frames[0].sha256 == hashlib.sha256(raw).hexdigest()
+        assert media_mesh(frames[0]).points.shape == (3, 3)
+        assert len(readers) == 2
+    else:
+        # The real path dispatcher raises SystemExit after its ReadError.
+        with pytest.raises(DiagnosticConversionError, match="genuine mesh/field data"):
+            _frames(case, tuple(fields), fields)
+        assert len(readers) == 1
+    assert all(not Path(filename).exists() for filename in readers)
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("old,new", [
+    ("Name='p'", "Name='k'"),  # dict readers must not erase duplicate arrays
+    ("Name='p'", "Name='unrecorded'"),
+    ("Name='U' format='ascii' NumberOfComponents='3'", "Name='U' format='ascii' NumberOfComponents='2'"),
+    ("Name='p' format='ascii'>2</DataArray>", "Name='p' format='ascii'>nan</DataArray>"),
+    ("NumberOfPoints='3'", "NumberOfPoints='4'"),
+    (">0 0 0 1 0 0 0 1 0</DataArray>", ">nan 0 0 1 0 0 0 1 0</DataArray>"),
+    ("Name='connectivity' format='ascii'>0 1 2", "Name='connectivity' format='ascii'>0 1 3"),
+])
+def test_diagnostic_native_field_and_mesh_corruption_is_rejected(
+    tmp_path, old, new, diagnostic_verifier,
+):
+    from dataclasses import replace
+
+    from airfoilfoam.postprocess.diagnostic_media import DiagnosticMediaError, _mesh as media_mesh
+
+    case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    frame, = _frames(case, tuple(fields), fields)
+    raw = frame.vtu_path.read_text(encoding="ascii")
+    assert old in raw
+    changed = raw.replace(old, new).encode("ascii")
+    frame.vtu_path.write_bytes(changed)
+    # Even freshly matching test pins cannot make malformed contents valid.
+    forged = replace(frame, byte_size=len(changed), sha256=hashlib.sha256(changed).hexdigest())
+    with pytest.raises(DiagnosticConversionError):
+        _frames(case, tuple(fields), fields)
+    with pytest.raises((DiagnosticConversionError, DiagnosticMediaError)):
+        media_mesh(forged)
+    with pytest.raises(RuntimeError):
+        diagnostic_verifier.xml_proof(case, _diagnostic_frame_metadata(case, (forged,)), fields, times=tuple(fields))
+
+
+def test_diagnostic_media_refuses_dtd_even_with_matching_test_pins(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import meshio
+
+    from airfoilfoam.postprocess.diagnostic_media import _mesh as media_mesh
+
+    case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    frame, = _frames(case, tuple(fields), fields)
+    raw = frame.vtu_path.read_bytes().replace(b"<VTKFile", b"<!DOCTYPE VTKFile><VTKFile", 1)
+    frame.vtu_path.write_bytes(raw)
+    forged = replace(frame, byte_size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("A DTD reached meshio before XML validation")
+
+    monkeypatch.setattr(meshio, "read", unexpected_read)
+    with pytest.raises(DiagnosticConversionError, match="XML declaration/entity"):
+        media_mesh(forged)
+
+
+def test_diagnostic_media_and_verifier_reject_changed_bytes_before_parsing(tmp_path, monkeypatch, diagnostic_verifier):
+    import meshio
+
+    from airfoilfoam.postprocess.diagnostic_media import DiagnosticMediaError, _mesh as media_mesh
+
+    case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    frame, = _frames(case, tuple(fields), fields)
+    raw = frame.vtu_path.read_bytes()
+    frame.vtu_path.write_bytes(raw.replace(b"time='0.0160643059331'", b"time='0.0160643059332'"))
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("Changed bytes reached meshio before pin validation")
+
+    monkeypatch.setattr(meshio, "read", unexpected_read)
+    with pytest.raises(DiagnosticMediaError, match="Frame changed before rendering"):
+        media_mesh(frame)
+    with pytest.raises(RuntimeError, match="Frame bytes differ"):
+        diagnostic_verifier.xml_proof(case, _diagnostic_frame_metadata(case, (frame,)), fields, times=tuple(fields))
 
 
 @pytest.mark.parametrize("anchor", ["header", "series-vtm", "series-vtu", "float64", "none"])
@@ -327,7 +499,9 @@ def test_diagnostic_rounded_native_times_need_independent_exact_identity(tmp_pat
     "<?native arbitrary?>",
     "&time;", "&#49;", "&amp;",
 ])
-def test_diagnostic_native_headers_preserve_xml_declaration_and_entity_refusal(tmp_path, suffix, payload):
+def test_diagnostic_native_headers_preserve_xml_declaration_and_entity_refusal(
+    tmp_path, suffix, payload, diagnostic_verifier,
+):
     case, _, series = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
     vtk = case / "VTK"
     frame = vtk / "converted_0/internal.vtu"
@@ -336,6 +510,8 @@ def test_diagnostic_native_headers_preserve_xml_declaration_and_entity_refusal(t
     path.write_text(raw, encoding="ascii")
     with pytest.raises(DiagnosticConversionError, match="XML declaration/entity"):
         _export_time(frame, vtk, [series])
+    with pytest.raises(RuntimeError, match="declaration/entity/comment"):
+        diagnostic_verifier.native_xml(path.read_bytes(), path.suffix)
 
 
 @pytest.mark.parametrize("target,old,new", [
@@ -402,19 +578,31 @@ def test_diagnostic_native_frames_never_select_a_nearby_requested_time(tmp_path)
         _frames(case, (nearby,), {nearby: next(iter(fields.values()))})
 
 
-def test_diagnostic_native_frame_bytes_cannot_change_after_time_validation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("when", ["before-read", "after-read"])
+def test_diagnostic_native_frame_bytes_cannot_change_after_time_validation(tmp_path, monkeypatch, when):
     import meshio
 
     case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
     path = case / "VTK/converted_0/internal.vtu"
+    validated = path.read_bytes()
     original_read = meshio.read
+    readers = []
 
-    def replace_after_read(*args, **kwargs):
-        mesh = original_read(*args, **kwargs)
+    def replace_after_read(filename, *, file_format):
+        assert type(filename) is str and filename.startswith("/proc/self/fd/")
+        assert file_format == "vtu"
+        assert Path(filename).read_bytes() == validated
+        readers.append(filename)
         raw = path.read_text(encoding="ascii")
-        path.write_text(raw.replace("time='0.0160643059331'", "time='0.0160643059332'"), encoding="ascii")
+        changed = raw.replace("time='0.0160643059331'", "time='0.0160643059332'")
+        if when == "before-read":
+            path.write_text(changed, encoding="ascii")
+        mesh = original_read(filename, file_format=file_format)
+        if when == "after-read":
+            path.write_text(changed, encoding="ascii")
         return mesh
 
     monkeypatch.setattr(meshio, "read", replace_after_read)
     with pytest.raises(DiagnosticConversionError, match="Native frame changed during validation"):
         _frames(case, tuple(fields), fields)
+    assert len(readers) == 1 and not Path(readers[0]).exists()
