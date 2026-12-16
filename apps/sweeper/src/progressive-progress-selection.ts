@@ -452,6 +452,8 @@ export function progressiveSettlementJobsSql(
     WHERE NOT ${unappliedReports}
   ), ${automatic ? sql`historical_head AS MATERIALIZED (
       SELECT eligible.* FROM eligible WHERE historical_only
+        -- Only fully proven unchanged history waits; changed obligations stay urgent.
+        AND last_polled_at <= statement_timestamp() - interval '6 hours'
       ORDER BY last_polled_at, sim_job_id
       LIMIT ${PROGRESSIVE_HISTORICAL_SETTLEMENT_JOB_RESERVE}
     ), paced AS MATERIALIZED (

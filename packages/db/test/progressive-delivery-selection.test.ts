@@ -1131,7 +1131,7 @@ it.each([8, 48])(
   30_000,
 );
 
-it.each([false, true])("paces only unchanged historical settlement, rotates all 48 jobs and preserves live overlap (pressure=%s)", async (pressured) => {
+it.each([false, true])("paces only unchanged historical settlement at six hours, rotates all 48 jobs and preserves live overlap (pressure=%s)", async (pressured) => {
   // Parse/plan against the migrated production types before shadowing any
   // tables. The narrow projections below must not hide a SQL contract error.
   await client.db.execute(sql`EXPLAIN (COSTS OFF) ${progressiveSettlementJobsSql(undefined, { automatic: true })}`);
@@ -1410,18 +1410,57 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
       expect(terminalJobs.slice(0,terminalLimit).filter((row) => row.historical_only)).toHaveLength(2);
       expect(terminalJobs.slice(0,terminalLimit).filter((row) => closedIds.includes(String(row.sim_job_id)))).toHaveLength(2);
       for (const row of historical) {
+        expect(seen.has(String(row.sim_job_id))).toBe(false);
         seen.add(String(row.sim_job_id));
         await transaction.execute(sql`UPDATE sim_jobs SET "polledAt"=${row.review_started_at}::timestamptz WHERE id=${row.sim_job_id}::uuid`);
       }
     }
     expect([...seen]).toEqual(historyIds);
     const afterRotation = await selection();
-    expect(afterRotation.terminalJobs.filter((row) => row.historical_only).map((row) => row.sim_job_id)).toEqual(historyIds.slice(0,2));
+    expect(afterRotation.terminalJobs.filter((row) => historyIds.includes(String(row.sim_job_id)))).toEqual([]);
+    expect(afterRotation.terminalJobs).toHaveLength(128);
+    expect(afterRotation.terminalJobs.slice(4,6).map((row) => String(row.sim_job_id)).sort()).toEqual(closedIds);
+    // Explicit scopes and supervised selection still see the exact legacy set
+    // and order, including jobs that automatic history is now cooling down.
+    const cooledManual = await selectProgressiveRemoteProgressJobs(transaction as unknown as DB, manualIds, reportLimit, { automatic: true });
+    expect(cooledManual.terminalJobs).toEqual(await transaction.execute(previousProgressiveSettlementJobsSql(manualIds)));
+    expect(cooledManual.terminalJobs).toHaveLength(32);
+    expect(await selectSettlementJobs(transaction)).toHaveLength(128);
+    const cooldown = new Error("Restore deterministic historical poll ages");
+    await expect(transaction.transaction(async (nested) => {
+      // PostgreSQL owns all ages: no sleeps or JavaScript clock rounding.
+      await nested.execute(sql`UPDATE sim_jobs job
+        SET "polledAt"=statement_timestamp()-interval '5 hours 59 minutes'+fixture.ordinal*interval '1 second'
+        FROM automatic_jobs fixture WHERE fixture.id=job.id AND fixture.kind='history'`);
+      const recent = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
+      expect(recent.terminalJobs.filter((row) => historyIds.includes(String(row.sim_job_id)))).toEqual([]);
+      expect(recent.terminalJobs).toHaveLength(128);
+      expect(recent.terminalJobs.slice(4,6).map((row) => String(row.sim_job_id)).sort()).toEqual(closedIds);
+      // The oldest due jobs belong to the high cohort/inactive campaign. A
+      // younger low-cohort job at the cutoff must wait for that bounded head.
+      await nested.execute(sql`UPDATE sim_jobs job SET "polledAt"=statement_timestamp()-
+        CASE fixture.ordinal WHEN 47 THEN interval '8 hours' WHEN 48 THEN interval '7 hours' ELSE interval '6 hours' END
+        FROM automatic_jobs fixture WHERE fixture.id=job.id AND fixture.kind='history' AND fixture.ordinal IN (3,47,48)`);
+      for (const expected of [historyIds.slice(46,48),[historyIds[2]]]) {
+        const due = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
+        const historical = due.terminalJobs.filter((row) => row.historical_only);
+        expect(historical.map((row) => row.sim_job_id)).toEqual(expected);
+        expect(due.terminalJobs.slice(6,6+expected.length).map((row) => row.sim_job_id)).toEqual(expected);
+        expect(due.terminalJobs.slice(0,terminalLimit).filter((row) => closedIds.includes(String(row.sim_job_id)))).toHaveLength(2);
+        expect(due.terminalJobs).toHaveLength(128);
+        expect(new Set(due.terminalJobs.map((row) => row.sim_job_id)).size).toBe(128);
+        for (const row of historical)
+          await nested.execute(sql`UPDATE sim_jobs SET "polledAt"=${row.review_started_at}::timestamptz WHERE id=${row.sim_job_id}::uuid`);
+      }
+      const drained = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
+      expect(drained.terminalJobs.filter((row) => historyIds.includes(String(row.sim_job_id)))).toEqual([]);
+      throw cooldown;
+    })).rejects.toBe(cooldown);
     const retirementTouch = new Error("Restore idempotent promise retirement timestamp");
     await expect(transaction.transaction(async (nested) => {
       await nested.execute(sql`UPDATE sync_sweep_promises SET "updatedAt"=clock_timestamp() WHERE id=${historyIds[0]}::uuid`);
       const { terminalJobs } = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
-      expect(terminalJobs.filter((row) => row.historical_only).map((row) => row.sim_job_id)).toEqual(historyIds.slice(0,2));
+      expect(terminalJobs.filter((row) => historyIds.includes(String(row.sim_job_id)))).toEqual([]);
       throw retirementTouch;
     })).rejects.toBe(retirementTouch);
     // Inspect independent urgent reasons without hiding a late/high-cohort job
@@ -1429,6 +1468,7 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
     await transaction.execute(sql`UPDATE sim_jobs SET status='running' WHERE id IN (SELECT id FROM automatic_jobs WHERE kind='urgent')`);
     const probeId = historyIds[46];
     const cases = [
+      sql`UPDATE sim_jobs SET "polledAt"=NULL WHERE id=${probeId}::uuid`,
       sql`UPDATE sim_jobs SET status='ingesting' WHERE id=${probeId}::uuid`,
       sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE sim_job_id=${probeId}::uuid`,
       sql`UPDATE progressive_cfd_units SET state='leased',lease_token=id,lease_until=timestamptz '2000-01-01' WHERE id=${probeId}::uuid`,
@@ -1480,7 +1520,7 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
         const matched = selected.terminalJobs.filter((row) => row.sim_job_id===probeId);
         expect(matched).toMatchObject([{ sim_job_id: probeId,historical_only: false }]);
         expect(matched).toHaveLength(1);
-        expect(selected.terminalJobs.filter((row) => row.historical_only)).toHaveLength(2);
+        expect(selected.terminalJobs.filter((row) => row.historical_only)).toEqual([]);
         throw restore;
       })).rejects.toBe(restore);
     }
@@ -1538,7 +1578,7 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
         const selected = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
         expect(selected.terminalJobs.filter((row) => row.sim_job_id===rawProbeId), name)
           .toMatchObject([{ sim_job_id: rawProbeId,historical_only: false }]);
-        expect(selected.terminalJobs.filter((row) => row.historical_only)).toHaveLength(2);
+        expect(selected.terminalJobs.filter((row) => row.historical_only)).toEqual([]);
         throw restore;
       })).rejects.toBe(restore);
     }
@@ -1554,6 +1594,7 @@ it.each([false, true])("paces only unchanged historical settlement, rotates all 
     }
     const rawRace = new Error("Restore raw custody arriving during a review");
     await expect(transaction.transaction(async (nested) => {
+      await nested.execute(sql`UPDATE sim_jobs SET "polledAt"=statement_timestamp()-interval '6 hours' WHERE id=${rawProbeId}::uuid`);
       const { terminalJobs: before } = await selectProgressiveRemoteProgressJobs(nested as unknown as DB, undefined, reportLimit, { automatic: true });
       const reviewed = before.find((row) => row.sim_job_id===rawProbeId)!;
       expect(reviewed.historical_only).toBe(true);
