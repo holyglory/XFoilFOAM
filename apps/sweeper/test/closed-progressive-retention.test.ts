@@ -862,14 +862,14 @@ it("reads an automatic removal's original science across mixed before/after HZ c
             'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
           'dependencies',jsonb_build_object('contractVersion',1,'attemptId',a.id,'archiveId',ar.id,'sourceSha256',ar.source_sha256,
             'verifier','server-consumers/hz-settled-receipt-v3','classificationEquivalent',true,'equalityEquivalent',true,
-            'scientificEquivalent',true,'readDependenciesSatisfied',true,'applicationSha256',${sha("application")},
-            'jobDecisionsSha256',${sha("decisions")},'workerScope',jsonb_build_object('contract','settled-receipt-v3',
+            'scientificEquivalent',true,'readDependenciesSatisfied',true,'applicationSha256',${sha("application")}::text,
+            'jobDecisionsSha256',${sha("decisions")}::text,'workerScope',jsonb_build_object('contract','settled-receipt-v3',
               'job',a.sim_job_id,'attempt',a.id,'result',a.result_id,'archive',ar.id,'instance',ar.source_instance,
               'solver',cfg.remote_solver_registered_id,'promise',j.request_payload->>'syncPromiseId',
               'assignment',j.request_payload#>>'{remoteProgressiveExecution,contentSignature}',
               'point',h.point_content_signature,'hubAttempt',h.receipt->>'resultAttemptId','hubResult',h.receipt->>'resultId',
-              'storageOnly',h.receipt->'storageOnly','sequence',1,'report',${sha("r")},'stopSequence',1,'stopReport',${sha("r")},
-              'selectionSha256',${sha("selection")}))),
+              'storageOnly',h.receipt->'storageOnly','sequence',1,'report',${sha("r")}::text,'stopSequence',1,'stopReport',${sha("r")}::text,
+              'selectionSha256',${sha("selection")}::text))),
           pg_current_xact_id()::text,pg_column_size(a.evidence_payload),true,
           CASE WHEN ${after} THEN (j.strip_report#>>'{closedProgressiveFiles,checkedAt}')::timestamptz+interval '1 microsecond'
             ELSE '2001-01-01'::timestamptz END,clock_timestamp()+interval '1 second'
