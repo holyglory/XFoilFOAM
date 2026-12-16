@@ -11,6 +11,8 @@ import {
   validateProgressiveRemoteReport,
 } from "@aerodb/db/progressive-remote-report";
 import { progressiveRemotePointProjection } from "@aerodb/db/progressive-remote-point-projection";
+import { progressiveReportedDiagnosticFailureKind } from "@aerodb/db/progressive-remote-retention";
+import type { ProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { verifyProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-execution";
 import { sql } from "drizzle-orm";
 import { configuredDeploymentRole } from "./config";
@@ -38,10 +40,58 @@ export interface ProgressiveWorkerOutboxReplayInput {
   points: ProgressiveWorkerOutboxReplayPoint[];
   expectedCount?: number;
   manifestSignature?: string;
+  diagnosticReplay?: {
+    // The operator provides the original acknowledgement as a comparison pin.
+    // Only the ordinary authenticated delivery exchange can store a receipt.
+    receipt: Extract<ProgressiveRemoteDiagnosticReceipt, { version: 2 }>;
+    failedSequence: number;
+    reports: Array<{ sequence: number; reportContentSignature: string }>;
+  };
 }
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const DUPLICATE_DIAGNOSTIC =
+  "Progressive evidence delivery failed (409): progressive_diagnostic_scope_closed Diagnostic receipt replay changed its exact retained source identity";
+
+function parseDiagnosticReplay(value: unknown, executionId: string, points: ProgressiveWorkerOutboxReplayPoint[]) {
+  const invalid = () => new ProgressiveWorkerOutboxReplayRefused("Diagnostic replay requires one exact v2 failure, its original receipt and every signed source");
+  if (!record(value) || Object.keys(value).length !== 3 || points.length !== 1 ||
+      !Array.isArray(value.reports) || value.reports.length < 2 || value.reports.length > 16 ||
+      !Number.isSafeInteger(value.failedSequence) || !record(value.receipt)) throw invalid();
+  const receipt = value.receipt;
+  if (Object.keys(receipt).length !== 8 || receipt.version !== 2 ||
+      receipt.kind !== "retained-progressive-diagnostic" || receipt.executionId !== executionId ||
+      (receipt.failureKind !== "hard_solver" && receipt.failureKind !== "infrastructure") ||
+      receipt.pointContentSignature !== points[0].pointContentSignature ||
+      typeof receipt.sequence !== "number" || !Number.isSafeInteger(receipt.sequence) ||
+      typeof receipt.receivedAt !== "string" ||
+      !Number.isFinite(Date.parse(receipt.receivedAt)) || typeof receipt.reportContentSignature !== "string") throw invalid();
+  let prior = 0;
+  const reports = value.reports.map(row => {
+    if (!record(row) || Object.keys(row).length !== 2 || !Number.isSafeInteger(row.sequence) ||
+        Number(row.sequence) <= prior || typeof row.reportContentSignature !== "string" ||
+        !SIGNATURE.test(row.reportContentSignature)) throw invalid();
+    prior = Number(row.sequence);
+    return { sequence: prior, reportContentSignature: row.reportContentSignature };
+  });
+  if (prior !== points[0].sequence ||
+      !reports.some(row => row.sequence === receipt.sequence && row.reportContentSignature === receipt.reportContentSignature) ||
+      !reports.some(row => row.sequence === value.failedSequence && row.sequence > Number(receipt.sequence))) throw invalid();
+  const validatedReceipt: Extract<ProgressiveRemoteDiagnosticReceipt, { version: 2 }> = {
+    version: receipt.version,
+    kind: receipt.kind,
+    executionId: receipt.executionId,
+    sequence: receipt.sequence,
+    reportContentSignature: receipt.reportContentSignature,
+    pointContentSignature: receipt.pointContentSignature,
+    receivedAt: receipt.receivedAt,
+    failureKind: receipt.failureKind,
+  };
+  return { receipt: validatedReceipt,
+    reports, failedSequence: Number(value.failedSequence) };
 }
 
 export function parseProgressiveWorkerOutboxReplayInput(
@@ -56,6 +106,7 @@ export function parseProgressiveWorkerOutboxReplayInput(
           "points",
           "expectedCount",
           "manifestSignature",
+          "diagnosticReplay",
         ].includes(key),
     ) ||
     typeof value.executionId !== "string" ||
@@ -111,6 +162,9 @@ export function parseProgressiveWorkerOutboxReplayInput(
   });
   return {
     executionId: value.executionId,
+    ...(value.diagnosticReplay === undefined ? {} : {
+      diagnosticReplay: parseDiagnosticReplay(value.diagnosticReplay, value.executionId, points),
+    }),
     points: points.sort((left, right) =>
       left.pointContentSignature.localeCompare(right.pointContentSignature),
     ),
@@ -133,11 +187,15 @@ export async function replayProgressiveWorkerOutbox(
     throw new ProgressiveWorkerOutboxReplayRefused(
       "Worker outbox replay requires the current remote-solver deployment role",
     );
+  const diagnostic = input.diagnosticReplay;
+  if (diagnostic && options.apply && !input.manifestSignature)
+    throw new ProgressiveWorkerOutboxReplayRefused("Apply the exact inspected diagnostic replay manifest signature");
   const manifestSignature = analysisContentHash({
     version: 1,
     kind: "progressive-worker-outbox-replay",
     executionId: input.executionId,
     points: input.points,
+    ...(diagnostic ? { diagnosticReplay: diagnostic } : {}),
   });
   if (
     input.manifestSignature !== undefined &&
@@ -154,8 +212,9 @@ export async function replayProgressiveWorkerOutbox(
     AND evidence_archive_id IS NOT NULL`) : [];
   const pins = await loadAttemptSourcePins(db,cold.map((row) => String(row.id)));
   const prepared = await prepareAttemptSources(db,sweeperAttemptArchiveReader(),[...pins.values()],{signal:AbortSignal.timeout(30_000)});
+  const sources = diagnostic ? diagnostic.reports.map(({ sequence }) => ({ ...input.points[0], sequence })) : input.points;
   const archivedReports = columns.reports ? await db.execute(sql`SELECT r.sequence,r.report,r.content_signature FROM progressive_worker_reports r
-    WHERE r.sim_job_id=${input.executionId}::uuid AND r.sequence IN (${sql.join(input.points.map(p=>sql`${p.sequence}::bigint`),sql`,`)})
+    WHERE r.sim_job_id=${input.executionId}::uuid AND r.sequence IN (${sql.join(sources.map(p=>sql`${p.sequence}::bigint`),sql`,`)})
     AND r.archived_at IS NOT NULL AND r.acknowledged_at IS NOT NULL`) : [];
   const reports = new Map<string,Awaited<ReturnType<typeof resolveStoredProgressiveReport>>>();
   for (const row of archivedReports) reports.set(String(row.content_signature),await resolveStoredProgressiveReport(db,"worker",row,input.executionId));
@@ -245,7 +304,19 @@ export async function replayProgressiveWorkerOutbox(
     const points: (ProgressiveWorkerOutboxReplayPoint & {
       outcome: "would_requeue" | "requeued" | "already_delivered";
     })[] = [];
-    for (const point of input.points) {
+    if (diagnostic) {
+      const [point] = input.points;
+      const aliases = await connection.execute(sql`
+        SELECT sequence, result_attempt_id FROM progressive_worker_evidence_attempts
+        WHERE sim_job_id = ${input.executionId}::uuid AND point_content_signature = ${point.pointContentSignature}
+        ORDER BY sequence LIMIT 17 FOR SHARE
+      `);
+      if (aliases.length !== sources.length || aliases.some((row, i) =>
+        Number(row.sequence) !== sources[i].sequence || row.result_attempt_id !== point.resultAttemptId))
+        throw new ProgressiveWorkerOutboxReplayRefused("Diagnostic report associations changed after inspection");
+    }
+    let diagnosticIdentity: string | undefined;
+    for (const point of sources) {
       const [source] = await connection.execute(sql`
         SELECT resolve_progressive_report(to_jsonb(report.*)) AS report, report.content_signature,${columns.reports ? sql`report.archived_at` : sql`NULL::timestamptz`} AS archived_at,
           staged.content_signature AS staged_signature,
@@ -291,7 +362,9 @@ export async function replayProgressiveWorkerOutbox(
         throw new ProgressiveWorkerOutboxReplayRefused(
           "Replay requires its unchanged acknowledged final report and staging receipt",
         );
-      if (!isFinalProgressiveRemoteReport(report))
+      const destination = !diagnostic || point.sequence === input.points[0].sequence;
+      const finalReport = isFinalProgressiveRemoteReport(report);
+      if (destination && !finalReport)
         throw new ProgressiveWorkerReplayNeedsFinalReport(
           "Replay requires its unchanged acknowledged final report and staging receipt",
         );
@@ -339,6 +412,23 @@ export async function replayProgressiveWorkerOutbox(
           "Replay local attempt or physical source differs from its immutable reported point",
         );
 
+      if (diagnostic) {
+        const identity = analysisContentHash({
+          engine: report.status.engine ?? null,
+          resultEngine: report.result.engine ?? null,
+          mesh: report.result.mesh_recovery_version ?? null,
+          evidence: projection.evidencePayload,
+        });
+        if (progressiveReportedDiagnosticFailureKind(reported.point) !== diagnostic.receipt.failureKind ||
+            !diagnostic.reports.some(r => r.sequence === point.sequence && r.reportContentSignature === validated.contentSignature) ||
+            (diagnosticIdentity !== undefined && diagnosticIdentity !== identity) ||
+            // The original receipt and later aliases may already be stopped.
+            // Other acknowledged intermediates must remain running, unstopped reports.
+            (!finalReport && (report.stopProof !== null || report.status.state !== "running")))
+          throw new ProgressiveWorkerOutboxReplayRefused("Diagnostic reports differ from the selected failed source");
+        diagnosticIdentity = identity;
+        if (!destination) continue;
+      }
       const claims = await connection.execute(sql`
         SELECT claim_token, claim_expires_at,
           (claim_expires_at IS NULL OR claim_expires_at > clock_timestamp()) AS active
@@ -357,6 +447,14 @@ export async function replayProgressiveWorkerOutbox(
       `);
       if (receipt) {
         const retained = receipt.receipt;
+        if (diagnostic) {
+          if (receipt.result_attempt_id !== point.resultAttemptId ||
+              !sources.some(source => source.sequence === Number(receipt.sequence)) ||
+              !record(retained) || analysisContentHash(retained) !== analysisContentHash(diagnostic.receipt))
+            throw new ProgressiveWorkerOutboxReplayRefused("Delivered acknowledgement differs from the original diagnostic receipt");
+          points.push({ ...point, outcome: "already_delivered" });
+          continue;
+        }
         if (
           Number(receipt.sequence) !== point.sequence ||
           receipt.result_attempt_id !== point.resultAttemptId ||
@@ -397,7 +495,10 @@ export async function replayProgressiveWorkerOutbox(
         (!exactFailure && !staleFailure) ||
         failure.state !== "conflict" ||
         failure.last_http_status !== 409 ||
-        !SCOPE_CLOSED.test(String(failure.last_error)) ||
+        (diagnostic ? failure.last_error !== DUPLICATE_DIAGNOSTIC ||
+          failure.result_attempt_id !== point.resultAttemptId ||
+          Number(failure.sequence) !== diagnostic.failedSequence
+          : !SCOPE_CLOSED.test(String(failure.last_error))) ||
         !Array.isArray(failure.remote_conflict_ids) ||
         failure.remote_conflict_ids.length !== 0
       )

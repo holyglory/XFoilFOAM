@@ -105,6 +105,7 @@ async function withFixture(
   {
     pendingCount = 2,
     runningDiagnostics = false,
+    diagnosticFailureKind = "hard_solver",
     failedPoints = false,
     unconvergedMeasured = false,
     includeManifest = false,
@@ -119,6 +120,7 @@ async function withFixture(
   }: {
     pendingCount?: number;
     runningDiagnostics?: boolean;
+    diagnosticFailureKind?: "infrastructure" | "hard_solver";
     failedPoints?: boolean;
     unconvergedMeasured?: boolean;
     includeManifest?: boolean;
@@ -436,7 +438,7 @@ async function withFixture(
         ...point, cl: null, cd: null, cm: null, converged: false,
         fidelity: index === 0 ? "rans" : "urans_precalc",
         error: "Solver failed without physical evidence",
-        failure_disposition: "hard_solver", evidence_artifacts: [],
+        failure_disposition: diagnosticFailureKind, evidence_artifacts: [],
       }));
       polar.points = polar.points.slice(3, 4);
     }
@@ -1169,6 +1171,452 @@ const stopPending = {
   error: "Diagnostic receipt awaits the exact terminal stop acknowledgement",
 };
 const stopPendingError = `Progressive evidence delivery failed (503): ${stopPending.code} ${stopPending.error}`;
+
+const duplicateDiagnosticError = "Progressive evidence delivery failed (409): progressive_diagnostic_scope_closed Diagnostic receipt replay changed its exact retained source identity";
+const diagnosticReplayHistories = [
+  { failureKind: "infrastructure", sequences: [3, 5, 9, 11], receiptSequence: 9, omittedSequence: 4 },
+  { failureKind: "hard_solver", sequences: [1, 2, 3, 4, 6, 7], receiptSequence: 6, omittedSequence: 5 },
+] as const;
+type DiagnosticReplayInput = ProgressiveWorkerOutboxReplayInput & {
+  diagnosticReplay: NonNullable<ProgressiveWorkerOutboxReplayInput["diagnosticReplay"]>;
+};
+
+async function storeDiagnosticReplayReport(connection: DB, report: ProgressiveRemoteReport) {
+  const signature = analysisContentHash(report);
+  await connection.execute(sql`INSERT INTO progressive_worker_reports
+    (sim_job_id,sequence,content_signature,report,acknowledged_at,created_at)
+    VALUES (${report.executionId}::uuid,${report.sequence},${signature},${JSON.stringify(report)}::jsonb,
+      clock_timestamp(),'2026-12-16T00:00:00Z'::timestamptz+${report.sequence}*interval '1 second')
+    ON CONFLICT (sim_job_id,sequence) DO UPDATE SET content_signature=excluded.content_signature,
+      report=excluded.report,acknowledged_at=excluded.acknowledged_at,created_at=excluded.created_at`);
+  await connection.execute(sql`INSERT INTO progressive_worker_evidence_receipts
+    VALUES (${report.executionId}::uuid,${report.sequence},${signature})
+    ON CONFLICT (sim_job_id,sequence) DO UPDATE SET content_signature=excluded.content_signature`);
+  return { sequence: report.sequence, reportContentSignature: signature };
+}
+
+async function diagnosticReplaySnapshot(connection: DB): Promise<Record<string, unknown>> {
+  return {
+    ...await snapshot(connection, [...TABLES, "sync_import_conflicts", "progressive_worker_delivery_points",
+      "progressive_worker_delivery_order", "progressive_worker_delivery_diagnostics"]),
+    // Custody of a metadata-only failure must never become physical credit or
+    // a hub diagnostic acknowledgement just because the operator requeues it.
+    progressive_cfd_evidence: await connection.execute(sql`SELECT to_jsonb(e) AS row
+      FROM progressive_cfd_evidence e WHERE result_attempt_id IN (SELECT id FROM result_attempts)
+      ORDER BY to_jsonb(e)::text`),
+    progressive_remote_diagnostic_receipts: await connection.execute(sql`SELECT to_jsonb(r) AS row
+      FROM progressive_remote_diagnostic_receipts r WHERE sim_job_id=(SELECT id FROM replay_target)
+      ORDER BY to_jsonb(r)::text`),
+  };
+}
+
+async function withDiagnosticReplayFixture(
+  history: (typeof diagnosticReplayHistories)[number],
+  run: (fixture: {
+    connection: DB;
+    input: DiagnosticReplayInput;
+    reports: ProgressiveRemoteReport[];
+    omitted: ProgressiveRemoteReport;
+    physical: ProgressiveWorkerOutboxReplayInput["points"][number];
+    otherDiagnostic: ProgressiveWorkerOutboxReplayInput["points"][number];
+    importConflictId: string;
+  }) => Promise<void>,
+) {
+  await withFixture(async ({ connection, input: staged, stopProof, receipt }) => {
+    const [row] = await connection.execute(sql`SELECT report FROM progressive_worker_reports`);
+    const running = row.report as unknown as ProgressiveRemoteReport;
+    const selected = staged.points[0]!;
+    const physical = staged.points[3]!;
+    const reports: ProgressiveRemoteReport[] = [];
+    const pins: DiagnosticReplayInput["diagnosticReplay"]["reports"] = [];
+    // The original receipt was issued for a stopped report. Later stopped
+    // aliases keep exactly those bytes; earlier observations may be running.
+    for (const sequence of history.sequences) {
+      const report = structuredClone(running);
+      report.sequence = sequence;
+      if (sequence >= history.receiptSequence) {
+        report.status.state = "cancelled";
+        report.result!.state = "cancelled";
+        report.stopProof = stopProof;
+      }
+      reports.push(report);
+      pins.push(await storeDiagnosticReplayReport(connection, report));
+      await connection.execute(sql`INSERT INTO progressive_worker_evidence_attempts VALUES
+        (${staged.executionId}::uuid,${sequence},${selected.resultAttemptId}::uuid,${selected.pointContentSignature})
+        ON CONFLICT (sim_job_id,sequence,result_attempt_id) DO NOTHING`);
+    }
+    // A real intermediate publication need not repeat every angle. It is not
+    // an association for this point and must not be fabricated into one.
+    const omitted = structuredClone(running);
+    omitted.sequence = history.omittedSequence;
+    omitted.result!.polars[0]!.attempts = omitted.result!.polars[0]!.attempts!
+      .filter(point => point.aoa_deg !== 0);
+    await storeDiagnosticReplayReport(connection, omitted);
+
+    const importConflictId = randomUUID();
+    await connection.execute(sql`CREATE TEMP TABLE sync_import_conflicts
+      (LIKE public.sync_import_conflicts INCLUDING DEFAULTS) ON COMMIT DROP`);
+    await connection.execute(sql`INSERT INTO sync_import_conflicts
+      (id,data_type,natural_key,status,incoming_payload,local_snapshot)
+      VALUES (${importConflictId}::uuid,'polars',${`unrelated-replay-${staged.executionId}`},'pending',
+        '{"source":"conflicting-import"}'::jsonb,'{"source":"local-canonical"}'::jsonb)`);
+    await connection.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES
+      (${staged.executionId}::uuid,${physical.sequence},${physical.resultAttemptId}::uuid,
+        ${physical.pointContentSignature},${JSON.stringify(receipt(physical))}::jsonb)`);
+    for (const point of staged.points.slice(0, 3)) {
+      await connection.execute(sql`INSERT INTO progressive_worker_delivery_failures
+        (sim_job_id,sequence,result_attempt_id,point_content_signature,state,attempt_count,retry_after,
+          last_http_status,last_error,remote_conflict_ids)
+        VALUES (${staged.executionId}::uuid,${point === selected ? reports.at(-1)!.sequence : point.sequence},
+          ${point.resultAttemptId}::uuid,${point.pointContentSignature},'conflict',5,NULL,409,
+          ${duplicateDiagnosticError},${JSON.stringify(point === selected ? [] : [importConflictId])}::jsonb)`);
+    }
+    await connection.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${staged.executionId}::uuid`);
+    const original = pins.find(pin => pin.sequence === history.receiptSequence)!;
+    const input: DiagnosticReplayInput = {
+      executionId: staged.executionId,
+      points: [{ ...selected, sequence: reports.at(-1)!.sequence }],
+      expectedCount: 1,
+      diagnosticReplay: {
+        failedSequence: reports.at(-1)!.sequence,
+        reports: pins,
+        receipt: {
+          version: 2, kind: "retained-progressive-diagnostic", failureKind: history.failureKind,
+          executionId: staged.executionId, ...original, pointContentSignature: selected.pointContentSignature,
+          receivedAt: "2026-12-16T00:01:00Z",
+        },
+      },
+    };
+    await run({ connection, input, reports, omitted, physical, otherDiagnostic: staged.points[1]!, importConflictId });
+  }, { runningDiagnostics: true, pendingCount: 1, diagnosticFailureKind: history.failureKind });
+}
+
+it.each(diagnosticReplayHistories)(
+  "previews and signature-fences one exact stopped v2 $failureKind diagnostic without minting custody or credit",
+  async history => {
+    await withDiagnosticReplayFixture(history, async ({ connection, input, reports, omitted }) => {
+      const point = input.points[0]!;
+      expect(reports.filter(report => report.status.state === "running").length).toBeGreaterThan(0);
+      expect(reports.find(report => report.sequence === input.diagnosticReplay.receipt.sequence)!.stopProof)
+        .toMatchObject({ execution_stopped: true });
+      expect(omitted.result!.polars[0]!.attempts!.some(point => point.aoa_deg === 0)).toBe(false);
+      expect(await connection.execute(sql`SELECT FROM progressive_worker_evidence_attempts
+        WHERE sequence=${omitted.sequence} AND point_content_signature=${point.pointContentSignature}`)).toHaveLength(0);
+      expect(await connection.execute(progressiveDeliverySelectionSql(false))).toHaveLength(0);
+      const before = await diagnosticReplaySnapshot(connection);
+      const ordinary: ProgressiveWorkerOutboxReplayInput = {
+        executionId: input.executionId, points: input.points, expectedCount: 1,
+      };
+      for (const apply of [false, true]) {
+        await expect(replayProgressiveWorkerOutbox(connection, ordinary, { apply })).rejects.toThrow("exact 409");
+        expect(await diagnosticReplaySnapshot(connection)).toEqual(before);
+      }
+      await expect(replayProgressiveWorkerOutbox(connection, input, { apply: true }))
+        .rejects.toThrow("manifest signature");
+      const preview = await replayProgressiveWorkerOutbox(connection, input);
+      expect(preview).toMatchObject({ mode: "dry-run", selectedCount: 1, requeuedCount: 0,
+        points: [{ ...point, outcome: "would_requeue" }] });
+      expect(await diagnosticReplaySnapshot(connection)).toEqual(before);
+      await expect(replayProgressiveWorkerOutbox(connection, { ...input, manifestSignature: "f".repeat(64) }, { apply: true }))
+        .rejects.toThrow("manifest signature differs");
+      expect(await diagnosticReplaySnapshot(connection)).toEqual(before);
+      expect(await replayProgressiveWorkerOutbox(connection, {
+        ...input, expectedCount: undefined, manifestSignature: preview.manifestSignature,
+      }, { apply: true })).toMatchObject({ mode: "apply", selectedCount: 1, requeuedCount: 1,
+        points: [{ ...point, outcome: "requeued" }] });
+      const after = await diagnosticReplaySnapshot(connection);
+      expect({ ...after, progressive_worker_delivery_failures: before.progressive_worker_delivery_failures }).toEqual(before);
+      const originalFailures = before.progressive_worker_delivery_failures as { row: Record<string, unknown> }[];
+      const failures = after.progressive_worker_delivery_failures as { row: Record<string, unknown> }[];
+      expect(failures).toHaveLength(originalFailures.length);
+      for (const { row } of failures) {
+        const original = originalFailures.find(({ row: prior }) => prior.point_content_signature === row.point_content_signature)!.row;
+        if (row.point_content_signature !== point.pointContentSignature) expect(row).toEqual(original);
+        else {
+          expect({ ...row, state: original.state, retry_after: original.retry_after }).toEqual(original);
+          expect(row.state).toBe("retry");
+          expect(row.retry_after).not.toBeNull();
+        }
+      }
+      expect(await connection.execute(sql`SELECT cl,cd,cm,status,valid_for_polar FROM result_attempts
+        WHERE id=${point.resultAttemptId}::uuid`)).toEqual([{ cl: null, cd: null, cm: null, status: "failed", valid_for_polar: false }]);
+      expect(after.progressive_cfd_evidence).toHaveLength(0);
+      expect(after.progressive_remote_diagnostic_receipts).toHaveLength(0);
+      expect(await connection.execute(progressiveDeliverySelectionSql(false)))
+        .toMatchObject([{ result_attempt_id: point.resultAttemptId, point_content_signature: point.pointContentSignature }]);
+    });
+  },
+);
+
+it.each(diagnosticReplayHistories)(
+  "recovers the original v2 $failureKind acknowledgement through normal delivery and accepts a different worker alias idempotently",
+  async history => {
+    await withDiagnosticReplayFixture(history, async ({ connection, input }) => {
+      const point = input.points[0]!;
+      const preview = await replayProgressiveWorkerOutbox(connection, input);
+      const approved = { ...input, manifestSignature: preview.manifestSignature };
+      await replayProgressiveWorkerOutbox(connection, approved, { apply: true });
+      const custody = await snapshot(connection, TABLES.filter(table => ![
+        "progressive_worker_delivery_failures", "progressive_worker_hub_receipts", "progressive_worker_evidence_delivery_claims",
+      ].includes(table)));
+      const [unrelated] = await connection.execute(sql`SELECT jsonb_agg(to_jsonb(f) ORDER BY point_content_signature) AS rows
+        FROM progressive_worker_delivery_failures f WHERE point_content_signature<>${point.pointContentSignature}`);
+      const imports = await snapshot(connection, ["sync_import_conflicts"]);
+      const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+        expect(String(url)).toBe(`https://worker-replay.invalid/api/sync/v1/progressive-executions/${input.executionId}/reports`);
+        const body = JSON.parse(String(init?.body));
+        expect(body.diagnostic).toMatchObject({ remoteResultAttemptId: point.resultAttemptId,
+          pointContentSignature: point.pointContentSignature });
+        expect(body.results).toBeUndefined();
+        expect(body.report.sequence).not.toBe(input.diagnosticReplay.receipt.sequence);
+        return Response.json({ received: true, receipt: { executionId: input.executionId,
+          sequence: body.report.sequence, contentSignature: analysisContentHash(body.report) },
+          diagnosticReceipt: input.diagnosticReplay.receipt });
+      });
+      expect(await deliverNextProgressiveWorkerEvidence(connection, fetcher)).toBe(true);
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(await snapshot(connection, Object.keys(custody))).toEqual(custody);
+      expect(await snapshot(connection, ["sync_import_conflicts"])).toEqual(imports);
+      expect(await connection.execute(sql`SELECT jsonb_agg(to_jsonb(f) ORDER BY point_content_signature) AS rows
+        FROM progressive_worker_delivery_failures f WHERE point_content_signature<>${point.pointContentSignature}`)).toEqual([unrelated]);
+      expect(await connection.execute(sql`SELECT FROM progressive_worker_delivery_failures
+        WHERE point_content_signature=${point.pointContentSignature}`)).toHaveLength(0);
+      expect(await connection.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts
+        WHERE point_content_signature=${point.pointContentSignature}`)).toEqual([{ receipt: input.diagnosticReplay.receipt }]);
+      // The original receipt stays valid when its worker row names a different
+      // delivery alias. Its immutable bytes own the acknowledgement.
+      await connection.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=${history.sequences[0]}
+        WHERE point_content_signature=${point.pointContentSignature}`);
+      const delivered = await diagnosticReplaySnapshot(connection);
+      expect(delivered.progressive_cfd_evidence).toHaveLength(0);
+      expect(delivered.progressive_remote_diagnostic_receipts).toHaveLength(0);
+      for (const apply of [false, true]) {
+        expect(await replayProgressiveWorkerOutbox(connection, approved, { apply })).toMatchObject({
+          selectedCount: 1, requeuedCount: 0, points: [{ ...point, outcome: "already_delivered" }],
+        });
+        expect(await diagnosticReplaySnapshot(connection)).toEqual(delivered);
+      }
+      expect(await deliverNextProgressiveWorkerEvidence(connection, fetcher)).toBe(false);
+      expect(fetcher).toHaveBeenCalledOnce();
+    });
+  },
+);
+
+it("refuses untrusted diagnostic replay selections and receipt pins before changing any retained row", async () => {
+  await withDiagnosticReplayFixture(diagnosticReplayHistories[0], async ({ connection, input, physical }) => {
+    const preview = await replayProgressiveWorkerOutbox(connection, input);
+    const diagnostic = input.diagnosticReplay;
+    const invalid: Array<[string, unknown]> = [
+      ["foreign execution", { ...input, executionId: randomUUID() }],
+      ["mixed physical selection", { ...input, points: [...input.points, physical], expectedCount: 2 }],
+      ["duplicate selection", { ...input, points: [...input.points, ...input.points], expectedCount: 2 }],
+      ["physical source disguised as a diagnostic", { ...input, points: [{ ...physical, sequence: input.points[0]!.sequence }],
+        diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, pointContentSignature: physical.pointContentSignature } } }],
+      ["v1 receipt", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, version: 1 } } }],
+      ["v3 custody receipt", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, version: 3,
+        custody: "terminal_history", attemptToken: randomUUID() } } }],
+      ["physical receipt kind", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, kind: "retained-progressive-attempt" } } }],
+      ["physical receipt identity", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, resultId: randomUUID() } } }],
+      ["material diagnostic", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, failureKind: "material_domain" } } }],
+      ["wrong failure kind", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, failureKind: "hard_solver" } } }],
+      ["foreign receipt execution", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, executionId: randomUUID() } } }],
+      ["foreign receipt point", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, pointContentSignature: "f".repeat(64) } } }],
+      ["non-object receipt", { ...input, diagnosticReplay: { ...diagnostic, receipt: null } }],
+      ["untrusted receipt timestamp", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, receivedAt: "not-a-date" } } }],
+      ["string receipt sequence", { ...input, diagnosticReplay: { ...diagnostic,
+        receipt: { ...diagnostic.receipt, sequence: String(diagnostic.receipt.sequence) } } }],
+      ["unsafe receipt sequence", { ...input, diagnosticReplay: { ...diagnostic,
+        receipt: { ...diagnostic.receipt, sequence: Number.MAX_SAFE_INTEGER + 1 } } }],
+      ["unbound receipt sequence", { ...input, diagnosticReplay: { ...diagnostic, receipt: { ...diagnostic.receipt, sequence: 999 } } }],
+      ["untrusted receipt report signature", { ...input, diagnosticReplay: { ...diagnostic,
+        receipt: { ...diagnostic.receipt, reportContentSignature: "f".repeat(64) } } }],
+      ["untrusted but well-formed source pin", { ...input, diagnosticReplay: { ...diagnostic,
+        reports: diagnostic.reports.map((pin, i) => i ? pin : { ...pin, reportContentSignature: "f".repeat(64) }) } }],
+      ["missing source alias", { ...input, diagnosticReplay: { ...diagnostic, reports: diagnostic.reports.slice(1) } }],
+      ["no report history", { ...input, diagnosticReplay: { ...diagnostic, reports: [] } }],
+      ["duplicate report source", { ...input, diagnosticReplay: { ...diagnostic, reports: [diagnostic.reports[0], ...diagnostic.reports] } }],
+      ["reversed report history", { ...input, diagnosticReplay: { ...diagnostic, reports: [...diagnostic.reports].reverse() } }],
+      ["unsafe source sequence", { ...input, diagnosticReplay: { ...diagnostic, reports: [
+        { ...diagnostic.reports[0], sequence: Number.MAX_SAFE_INTEGER + 1 }, ...diagnostic.reports.slice(1),
+      ] } }],
+      ["source limit exceeded", { ...input, diagnosticReplay: { ...diagnostic,
+        reports: Array.from({ length: 17 }, (_, i) => ({ sequence: i + 1, reportContentSignature: "f".repeat(64) })) } }],
+      ["failed source predates the original receipt", { ...input, diagnosticReplay: { ...diagnostic, failedSequence: diagnostic.reports[0]!.sequence } }],
+      ["unbound failed source", { ...input, diagnosticReplay: { ...diagnostic, failedSequence: 999 } }],
+      ["selected source is stale", { ...input, points: [{ ...input.points[0]!, sequence: diagnostic.receipt.sequence }] }],
+      ["untrusted mode option", { ...input, diagnosticReplay: { ...diagnostic, allowChangedIdentity: true } }],
+    ];
+    const before = await diagnosticReplaySnapshot(connection);
+    for (const [label, candidate] of invalid) {
+      for (const apply of [false, true]) {
+        await expect(replayProgressiveWorkerOutbox(connection, {
+          ...(candidate as ProgressiveWorkerOutboxReplayInput),
+          ...(apply ? { manifestSignature: preview.manifestSignature } : {}),
+        }, { apply }), label).rejects.toThrow();
+        expect(await diagnosticReplaySnapshot(connection), label).toEqual(before);
+      }
+    }
+  });
+});
+
+it("refuses diagnostic owner, alias, attempt, signature and import-conflict drift without changing any retained row", async () => {
+  await withDiagnosticReplayFixture(diagnosticReplayHistories[0], async ({ connection, input, otherDiagnostic, importConflictId }) => {
+    const point = input.points[0]!;
+    const preview = await replayProgressiveWorkerOutbox(connection, input);
+    const approved = { ...input, manifestSignature: preview.manifestSignature };
+    const guards = [
+      ["revoked owner", sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()`],
+      ["foreign instance", sql`UPDATE registered_remote_solvers SET instance_id='foreign-instance'`],
+      ["changed authority", sql`UPDATE progressive_worker_submission_intents SET "authorization"='{}'::jsonb`],
+      ["changed immutable assignment", sql`UPDATE progressive_worker_submission_intents SET assignment_signature=repeat('f',64)`],
+      ["changed promise owner", sql`UPDATE sync_sweep_promises SET registered_solver_id=gen_random_uuid()`],
+      ["foreign upstream", sql`UPDATE sync_api_settings SET upstream_base_url='https://foreign.invalid/api/sync/v1'`],
+      ["paused transfers", sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true`],
+      ["active ingest owner", sql`UPDATE sim_jobs SET ingest_lease_token=md5('active-ingest'),ingest_lease_expires_at=NULL
+        WHERE id=${input.executionId}::uuid`],
+      ["foreign physical boundary", sql`UPDATE result_attempts SET bc_id=gen_random_uuid() WHERE id=${point.resultAttemptId}::uuid`],
+      ["changed physical geometry", sql`UPDATE results SET chord=2 WHERE id=(SELECT result_id FROM result_attempts
+        WHERE id=${point.resultAttemptId}::uuid)`],
+      ["physical coefficient in local diagnostic", sql`UPDATE result_attempts SET cl=0.25 WHERE id=${point.resultAttemptId}::uuid`],
+      ["changed local evidence", sql`UPDATE result_attempts SET evidence_payload='{}'::jsonb WHERE id=${point.resultAttemptId}::uuid`],
+      ["missing bound alias", sql`DELETE FROM progressive_worker_evidence_attempts
+        WHERE point_content_signature=${point.pointContentSignature} AND sequence=${input.diagnosticReplay.reports[0]!.sequence}`],
+      ["competing bound attempt", sql`INSERT INTO progressive_worker_evidence_attempts VALUES
+        (${input.executionId}::uuid,${point.sequence},${otherDiagnostic.resultAttemptId}::uuid,${point.pointContentSignature})`],
+      ["unacknowledged original source", sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL
+        WHERE sequence=${input.diagnosticReplay.receipt.sequence}`],
+      ["changed source signature", sql`UPDATE progressive_worker_reports SET content_signature=repeat('f',64)
+        WHERE sequence=${input.diagnosticReplay.reports[0]!.sequence}`],
+      ["changed staging signature", sql`UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('f',64)
+        WHERE sequence=${input.diagnosticReplay.reports[0]!.sequence}`],
+      ["source report conflict", sql`INSERT INTO progressive_worker_report_conflicts VALUES
+        (${input.executionId}::uuid,${input.diagnosticReplay.receipt.sequence})`],
+      ["wrong parked attempt", sql`UPDATE progressive_worker_delivery_failures SET result_attempt_id=${otherDiagnostic.resultAttemptId}::uuid
+        WHERE point_content_signature=${point.pointContentSignature}`],
+      ["stale parked source", sql`UPDATE progressive_worker_delivery_failures SET sequence=${input.diagnosticReplay.receipt.sequence}
+        WHERE point_content_signature=${point.pointContentSignature}`],
+      ["future parked source", sql`UPDATE progressive_worker_delivery_failures SET sequence=999
+        WHERE point_content_signature=${point.pointContentSignature}`],
+      ["wrong conflict message", sql`UPDATE progressive_worker_delivery_failures SET last_error=${duplicateDiagnosticError + " changed"}
+        WHERE point_content_signature=${point.pointContentSignature}`],
+      ["wrong HTTP status", sql`UPDATE progressive_worker_delivery_failures SET last_http_status=503
+        WHERE point_content_signature=${point.pointContentSignature}`],
+      ["already queued source", sql`UPDATE progressive_worker_delivery_failures SET state='retry'
+        WHERE point_content_signature=${point.pointContentSignature}`],
+      ["unresolved import conflict", sql`UPDATE progressive_worker_delivery_failures SET remote_conflict_ids=jsonb_build_array(${importConflictId}::uuid)
+        WHERE point_content_signature=${point.pointContentSignature}`],
+      ["active delivery claim", sql`INSERT INTO progressive_worker_evidence_delivery_claims VALUES
+        (${input.executionId}::uuid,${point.sequence},${point.resultAttemptId}::uuid,${point.pointContentSignature},gen_random_uuid(),NULL)`],
+    ] as const;
+    for (const [label, mutation] of guards) {
+      const rollback = new Error(`rollback ${label}`);
+      try {
+        await connection.transaction(async tx => {
+          const scoped = tx as unknown as DB;
+          await scoped.execute(mutation);
+          const before = await diagnosticReplaySnapshot(scoped);
+          for (const apply of [false, true]) {
+            await expect(replayProgressiveWorkerOutbox(scoped, approved, { apply }), label).rejects.toThrow();
+            expect(await diagnosticReplaySnapshot(scoped), label).toEqual(before);
+          }
+          throw rollback;
+        });
+      } catch (error) {
+        if (error !== rollback) throw error;
+      }
+    }
+  });
+});
+
+it.each(["status engine", "result engine", "mesh version", "associated omission", "physical speed", "running final"] as const)(
+  "rejects a correctly signed diagnostic history with changed %s instead of trusting the operator's pins",
+  async kind => {
+    await withDiagnosticReplayFixture(diagnosticReplayHistories[0], async ({ connection, input, reports }) => {
+      const preview = await replayProgressiveWorkerOutbox(connection, input);
+      const report = structuredClone(kind === "running final" ? reports.at(-1)! : reports[0]!);
+      if (kind === "status engine") report.status.engine = { ...report.status.engine!, application_source_sha256: "f".repeat(64) };
+      if (kind === "result engine") report.result!.engine = { ...report.result!.engine!, application_source_sha256: "f".repeat(64) };
+      if (kind === "mesh version") report.result!.mesh_recovery_version = 3;
+      if (kind === "associated omission") report.result!.polars[0]!.attempts = report.result!.polars[0]!.attempts!.filter(point => point.aoa_deg !== 0);
+      if (kind === "physical speed") report.result!.polars[0]!.speed = 31;
+      if (kind === "running final") {
+        report.status.state = "running";
+        report.result!.state = "running";
+        report.stopProof = null;
+      }
+      const pin = await storeDiagnosticReplayReport(connection, report);
+      const candidate = { ...input, diagnosticReplay: { ...input.diagnosticReplay,
+        reports: input.diagnosticReplay.reports.map(original => original.sequence === pin.sequence ? pin : original),
+      } };
+      const before = await diagnosticReplaySnapshot(connection);
+      await expect(replayProgressiveWorkerOutbox(connection, candidate)).rejects.toThrow();
+      await expect(replayProgressiveWorkerOutbox(connection, {
+        ...candidate, manifestSignature: preview.manifestSignature,
+      }, { apply: true })).rejects.toThrow("manifest signature differs");
+      expect(await diagnosticReplaySnapshot(connection)).toEqual(before);
+    });
+  },
+);
+
+it("refuses a newly associated final alias after inspection and any changed retained original receipt", async () => {
+  await withDiagnosticReplayFixture(diagnosticReplayHistories[0], async ({ connection, input, reports, otherDiagnostic }) => {
+    const point = input.points[0]!;
+    const preview = await replayProgressiveWorkerOutbox(connection, input);
+    const approved = { ...input, manifestSignature: preview.manifestSignature };
+    const rollback = new Error("rollback new final association");
+    try {
+      await connection.transaction(async tx => {
+        const scoped = tx as unknown as DB;
+        const newer = { ...reports.at(-1)!, sequence: point.sequence + 1 };
+        await storeDiagnosticReplayReport(scoped, newer);
+        await scoped.execute(sql`INSERT INTO progressive_worker_evidence_attempts VALUES
+          (${input.executionId}::uuid,${newer.sequence},${point.resultAttemptId}::uuid,${point.pointContentSignature})`);
+        const before = await diagnosticReplaySnapshot(scoped);
+        await expect(replayProgressiveWorkerOutbox(scoped, approved, { apply: true })).rejects.toThrow("associations changed");
+        expect(await diagnosticReplaySnapshot(scoped)).toEqual(before);
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
+    await connection.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES
+      (${input.executionId}::uuid,${point.sequence},${point.resultAttemptId}::uuid,${point.pointContentSignature},
+        ${JSON.stringify(input.diagnosticReplay.receipt)}::jsonb)`);
+    // An already-retained receipt is a read-only outcome even if an import
+    // conflict remains. Replaying it must never resolve that conflict.
+    await connection.execute(sql`UPDATE progressive_worker_delivery_failures
+      SET remote_conflict_ids=(SELECT jsonb_agg(id) FROM sync_import_conflicts)
+      WHERE point_content_signature=${point.pointContentSignature}`);
+    const delivered = await diagnosticReplaySnapshot(connection);
+    expect(await replayProgressiveWorkerOutbox(connection, approved, { apply: true }))
+      .toMatchObject({ requeuedCount: 0, points: [{ ...point, outcome: "already_delivered" }] });
+    expect(await diagnosticReplaySnapshot(connection)).toEqual(delivered);
+    for (const mutation of [
+      sql`sequence=999`,
+      sql`result_attempt_id=${otherDiagnostic.resultAttemptId}::uuid`,
+      sql`receipt=jsonb_set(receipt,'{receivedAt}','"2026-12-16T00:02:00Z"'::jsonb)`,
+      sql`receipt=jsonb_set(receipt,'{reportContentSignature}',to_jsonb(repeat('f',64)))`,
+      sql`receipt=receipt||jsonb_build_object('resultId',gen_random_uuid())`,
+    ]) {
+      const revert = new Error("rollback changed diagnostic acknowledgement");
+      try {
+        await connection.transaction(async tx => {
+          const scoped = tx as unknown as DB;
+          await scoped.execute(sql`UPDATE progressive_worker_hub_receipts SET ${mutation}
+            WHERE point_content_signature=${point.pointContentSignature}`);
+          const before = await diagnosticReplaySnapshot(scoped);
+          for (const apply of [false, true]) {
+            await expect(replayProgressiveWorkerOutbox(scoped, approved, { apply })).rejects.toThrow("original diagnostic receipt");
+            expect(await diagnosticReplaySnapshot(scoped)).toEqual(before);
+          }
+          throw revert;
+        });
+      } catch (error) {
+        if (error !== revert) throw error;
+      }
+    }
+  });
+});
 
 it("defers pending diagnostic delivery until stop acknowledgement without blocking physical points", async () => {
   await withFixture(async ({ connection, input, receipt, stopProof }) => {
