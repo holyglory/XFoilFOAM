@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
@@ -2749,6 +2749,59 @@ async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, p
   expect(await scientificState()).toEqual(before);
 }
 
+/** The archive release suite shares its seeded aerodb database. Give the
+ * two-server fixture its own committed source, using the same lossless
+ * pg_dump/psql copy path as withRegisteredRoundDatabases. Never terminate
+ * shared connections or change the registered fixture's disposal guards. */
+async function withFailedRenderDatabases(run: Parameters<typeof withRegisteredRoundDatabases>[1]) {
+  const [source] = await client.sql`SELECT current_database() AS name`;
+  const origin = String(source?.name), sourceUrl = new URL(databaseUrl());
+  if (/^(enrollment_|dc2_case_)[0-9a-f]{32}$/.test(origin)) {
+    await withRegisteredRoundDatabases(client.db, run);
+    return;
+  }
+  if (process.env.NODE_ENV !== "test" || process.env.PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB !== "1" ||
+    origin !== "aerodb" || sourceUrl.pathname !== "/aerodb" ||
+    !["localhost", "127.0.0.1", "[::1]"].includes(sourceUrl.hostname) ||
+    !sourceUrl.port || ["5432", "5544"].includes(sourceUrl.port))
+    throw new Error("Rejected-render integration requires the governed disposable archive-suite database");
+  const name = "enrollment_" + randomUUID().replaceAll("-", "");
+  const adminUrl = new URL(sourceUrl), isolatedUrl = new URL(sourceUrl);
+  adminUrl.pathname = "/postgres";
+  isolatedUrl.pathname = "/" + name;
+  const admin = createClient({ url: adminUrl.href, max: 1 });
+  const isolated = createClient({ url: isolatedUrl.href, max: 1 });
+  const pgEnv = { ...process.env, PGHOST: sourceUrl.hostname, PGPORT: sourceUrl.port,
+    PGUSER: decodeURIComponent(sourceUrl.username), PGPASSWORD: decodeURIComponent(sourceUrl.password) };
+  let created = false;
+  try {
+    const dump = execFileSync("pg_dump", ["--no-owner", "--no-privileges", "--dbname", origin], {
+      env: pgEnv, encoding: "utf8", maxBuffer: 160 * 1024 * 1024, timeout: 60_000,
+    });
+    await admin.sql`CREATE DATABASE ${admin.sql(name)}`;
+    created = true;
+    // Match the existing PG17-client / PG16-server compatibility handling.
+    const supported = dump.replace(/^SET transaction_timeout = 0;\r?$/m, "");
+    execFileSync("psql", ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--dbname", name], {
+      env: pgEnv, input: supported, stdio: ["pipe", "ignore", "pipe"], timeout: 90_000,
+    });
+    await withRegisteredRoundDatabases(isolated.db, run);
+  } finally {
+    try { await isolated.sql.end(); }
+    finally {
+      try { if (created) await admin.sql`DROP DATABASE ${admin.sql(name)}`; }
+      finally { await admin.sql.end(); }
+    }
+  }
+}
+
+async function failedRenderAssignmentResponse(response: Response) {
+  const payload: unknown = await response.json();
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload) || !("assignment" in payload))
+    throw new Error("Authenticated assignment response must be an object containing assignment");
+  return payload;
+}
+
 type FailedRenderShape = {
   mixed: boolean;
   cold?: boolean;
@@ -3024,7 +3077,7 @@ async function withFailedRenderMirror(
     vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
     const response = await fetcher(base + "/progressive-executions/" + executionId + "?failedRenderReceipts=1", { headers: authenticated, redirect: "error" });
     expect(response.status, await response.clone().text()).toBe(200);
-    expect((await response.json()).assignment).toEqual(assignment);
+    expect((await failedRenderAssignmentResponse(response)).assignment).toEqual(assignment);
     expect((await app.inject({ method: "GET", url: route, headers: authenticated })).json().assignment).toEqual(normal);
     expect((await app.inject({ method: "GET", url: route + "?failedRenderReceipts=1" })).statusCode).toBe(401);
     for (const query of ["0", "true", "01", "1&failedRenderReceipts=1"])
@@ -3172,7 +3225,7 @@ async function verifyFailedRenderJourney(fixture: FailedRenderFixture, mixed: bo
       // the response to prove that the worker independently authenticates it.
       const response = await fetcher(input, init);
       expect(response.status).toBe(200);
-      return Response.json({ ...await response.json(), assignment: mutation });
+      return Response.json({ ...await failedRenderAssignmentResponse(response), assignment: mutation });
     };
     expect((await run(db, false, tampered)).outcome).toBe("no-terminal-proof");
     expect(await snapshot()).toEqual(before);
@@ -3376,7 +3429,7 @@ async function verifyFailedRenderJourney(fixture: FailedRenderFixture, mixed: bo
 
 describe("named rejected-render receipt custody over authenticated PostgreSQL integration", () => {
   it("preserves warm GOE29B and cold mixed GOE369 failures, enforces both independent proofs and all bounded maintenance controls", async () => {
-    await withRegisteredRoundDatabases(client.db, async (hub, worker, base) => {
+    await withFailedRenderDatabases(async (hub, worker, base) => {
       const [database] = await worker.sql`SELECT current_database() AS name`;
       const workerUrl = new URL(databaseUrl());
       workerUrl.pathname = "/" + String(database.name);
