@@ -142,6 +142,7 @@ import {
   recoverInactiveProgressiveRemoteGaps,
   recoverTerminalProgressiveNoEvidenceGaps,
   recoverUnboundProgressiveCfdLeases,
+  settleSpentProgressiveMaterialGaps,
 } from "../src/progressive-cfd-recovery";
 import { acquireProgressiveAdmissionLock } from "../src/progressive-admission-lock";
 import { requeueProgressiveCompletionRetries } from "../src/progressive-completion-retry";
@@ -11253,6 +11254,7 @@ describe("bounded progressive numerical recovery", () => {
     envelope: ProgressiveRemoteExecutionEnvelope,
     materialAngles: number[],
     hardAngles: number[] = [],
+    activeSeconds = 7,
   ) {
     const executionId = envelope.scope.executionId;
     const result = progressiveRemoteEvidenceResult(envelope);
@@ -11270,7 +11272,7 @@ describe("bounded progressive numerical recovery", () => {
       error: "Isolated authenticated diagnostic",
       failure_disposition: materialAngles.includes(unit.alpha) ? "material_domain" as const
         : hardAngles.includes(unit.alpha) ? "hard_solver" as const : "infrastructure" as const,
-      solver_active_seconds: 7,
+      solver_active_seconds: activeSeconds,
     }));
     const earlier: ProgressiveRemoteReport = {
       version: 1, solverId: envelope.solverId, promiseId: envelope.promiseId,
@@ -11279,7 +11281,7 @@ describe("bounded progressive numerical recovery", () => {
         completed_cases: envelope.scope.units.length, total_cases: envelope.scope.units.length,
         solver_budget_progress: { version: 1, job_id: executionId, observed_at: new Date().toISOString(),
           cases: envelope.scope.units.map(unit => ({ chord: polar.chord, speed: polar.speed,
-            aoa_deg: unit.alpha, solver_active_seconds: 7, limit_seconds: unit.activeBudgetSeconds,
+            aoa_deg: unit.alpha, solver_active_seconds: activeSeconds, limit_seconds: unit.activeBudgetSeconds,
             solver_running: false })) } },
       result, stopProof: null,
     };
@@ -11306,7 +11308,7 @@ describe("bounded progressive numerical recovery", () => {
     expect(await settleProgressiveRemoteJob(db, executionId)).toMatchObject({ kind: "settled" });
     expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${executionId}::uuid`)).toEqual([]);
     expect(await db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}::uuid`))
-      .toEqual(envelope.scope.units.map(() => ({ active_seconds: 7 })));
+      .toEqual(envelope.scope.units.map(() => ({ active_seconds: activeSeconds })));
     return { earlier, final, receipts };
   }
 
@@ -11649,63 +11651,135 @@ describe("bounded progressive numerical recovery", () => {
   it.each([
     { stage: 2 as const, cancellation: false }, { stage: 2 as const, cancellation: true },
     { stage: 3 as const, cancellation: false }, { stage: 3 as const, cancellation: true },
-  ])("never requeues or claims two signed material failures at stage $stage (intervening zero-start: $cancellation)", async ({ stage, cancellation }) => {
-    await withFreshDiagnosticExecution(173.857 + stage + Number(cancellation) / 10, [9], async (initial, fixture) => {
-      await signedMaterialDiagnostics(initial, [9]);
-      const unitId = initial.scope.units[0].unitId;
-      const claimOptions = { owner: "historical-material-diagnostic-retry", leaseSeconds: 120,
-        preferredWorkId: fixture.leases[0].workId, maximumUnits: 1,
-        solverBudgetVersion: 2, localTimeStepVersion: 1, remoteSolverId: initial.solverId };
-      expect(await requeueProgressiveCompletionRetries(db, { campaignId: fixture.campaignId,
-        unitIds: [unitId], expectedCount: 1 })).toEqual({ requeued: 1 });
-      // Reconstruct the already-issued ordinary history predating the review
-      // fence. Retain every receipt, report, stop, recipe and measured charge.
-      await db.execute(sql`DELETE FROM progressive_diagnostic_retry_reviews WHERE unit_id=${unitId}::uuid`);
-      let leases = await claimProgressiveCfdBatch(db, claimOptions);
-      expect(leases).toHaveLength(1);
-      expect(leases[0]).toMatchObject({ id: unitId, stage, recipe: fixture.leases[0].recipe });
-      let next = await bindMaterialDiagnosticRetry(initial, fixture.campaignId, leases);
-      if (cancellation) {
-        await cancelUnstartedMaterialDiagnostic(next);
+  ].flatMap(scenario => [7, 0].map(activeSeconds => ({ ...scenario, activeSeconds }))))(
+    "never requeues or claims two signed material failures at stage $stage (intervening zero-start: $cancellation, seconds: $activeSeconds)",
+    async ({ stage, cancellation, activeSeconds }) => {
+      await withFreshDiagnosticExecution(173.857 + stage + Number(cancellation) / 10 + activeSeconds / 1000, [9], async (initial, fixture) => {
+        await signedMaterialDiagnostics(initial, [9], [], activeSeconds);
+        const unitId = initial.scope.units[0].unitId;
+        const readUnit = (connection = db) => connection.execute(sql`SELECT * FROM progressive_cfd_units WHERE id=${unitId}::uuid`);
+        const claimOptions = { owner: "historical-material-diagnostic-retry", leaseSeconds: 120,
+          preferredWorkId: fixture.leases[0].workId, maximumUnits: 1,
+          solverBudgetVersion: 2, localTimeStepVersion: 1, remoteSolverId: initial.solverId };
+        expect(await requeueProgressiveCompletionRetries(db, { campaignId: fixture.campaignId,
+          unitIds: [unitId], expectedCount: 1 })).toEqual({ requeued: 1 });
+        // One signed failure remains eligible for its genuine targeted fallback.
+        // Maintenance must not confuse its pending retry with a spent history.
+        const singleFailure = await readUnit();
+        expect(singleFailure[0]).toMatchObject({ state: "pending" });
+        expect(await settleSpentProgressiveMaterialGaps(db)).toMatchObject({ settled: 0 });
+        expect(await recoverTargetedDiagnosticRetries(db, { simJobId: initial.scope.executionId, mode: "dry-run" }))
+          .toMatchObject({ eligible: 1, inserted: 0 });
+        expect(await readUnit()).toEqual(singleFailure);
+        // Reconstruct the already-issued ordinary history predating the review
+        // fence. Retain every receipt, report, stop, recipe and measured charge.
         await db.execute(sql`DELETE FROM progressive_diagnostic_retry_reviews WHERE unit_id=${unitId}::uuid`);
-        leases = await claimProgressiveCfdBatch(db, claimOptions);
+        let leases = await claimProgressiveCfdBatch(db, claimOptions);
         expect(leases).toHaveLength(1);
         expect(leases[0]).toMatchObject({ id: unitId, stage, recipe: fixture.leases[0].recipe });
-        next = await bindMaterialDiagnosticRetry(initial, fixture.campaignId, leases);
-      }
-      await signedMaterialDiagnostics(next, [9]);
-      const history = () => db.execute(sql`SELECT to_jsonb(attempt) AS attempt,to_jsonb(stop) AS stop,
-          (SELECT jsonb_agg(to_jsonb(diagnosis) ORDER BY diagnosis.point_content_signature)
-            FROM progressive_remote_diagnostic_receipts diagnosis WHERE diagnosis.sim_job_id=attempt.sim_job_id) AS diagnostics
-        FROM progressive_cfd_attempts attempt LEFT JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=attempt.sim_job_id
-        WHERE attempt.unit_id=${unitId}::uuid ORDER BY attempt.started_at,attempt.token`);
-      const before = await history();
-      const [unit] = await db.execute(sql`SELECT state,attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units WHERE id=${unitId}::uuid`);
-      expect(unit).toMatchObject({ state: "gap", attempts: cancellation ? 3 : 2, active_seconds: 14 });
-      expect(Number(unit.active_budget_seconds)).toBeGreaterThan(14);
-      await expect(requeueProgressiveCompletionRetries(db, { campaignId: fixture.campaignId,
-        unitIds: [unitId], expectedCount: 1 })).rejects.toThrow("Completion retry candidate count changed: expected 1, found 0");
-      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
-      expect(await db.execute(sql`SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=${unitId}::uuid`)).toEqual([]);
-      expect(await claimProgressiveCfdBatch(db, claimOptions)).toEqual([]);
-      // A historically pending raw-three exception must not erase either real
-      // material failure, even with ample allocation and an exact zero-start.
-      await db.execute(sql`UPDATE progressive_cfd_units SET state='pending',retry_after=NULL,
-        error='terminal execution has no measured case evidence' WHERE id=${unitId}::uuid`);
-      await db.execute(sql`UPDATE progressive_work SET state='pending',error=NULL WHERE id=${fixture.leases[0].workId}::uuid`);
-      const preview = await recoverTargetedDiagnosticRetries(db, { simJobId: next.scope.executionId, mode: "dry-run" });
-      expect(preview).toMatchObject({ eligible: 0, inserted: 0 });
-      expect(await recoverTargetedDiagnosticRetries(db, { simJobId: next.scope.executionId,
-        mode: "apply", expectedSignature: preview.scopeSignature })).toMatchObject({ eligible: 0, inserted: 0 });
-      expect(await claimProgressiveCfdBatch(db, claimOptions)).toEqual([]);
-      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
-      expect(await claimProgressiveCfdBatch(db, claimOptions)).toEqual([]);
-      expect(await history()).toEqual(before);
-      expect(await db.execute(sql`SELECT raw.id FROM result_attempts raw JOIN progressive_cfd_attempts attempt
-        ON attempt.sim_job_id=raw.sim_job_id WHERE attempt.unit_id=${unitId}::uuid`)).toEqual([]);
-      expect(await db.execute(sql`SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=${unitId}::uuid`)).toEqual([]);
-    }, undefined, stage);
-  }, 120_000);
+        let next = await bindMaterialDiagnosticRetry(initial, fixture.campaignId, leases);
+        let cancelledId: string | undefined;
+        if (cancellation) {
+          cancelledId = await cancelUnstartedMaterialDiagnostic(next);
+          await db.execute(sql`DELETE FROM progressive_diagnostic_retry_reviews WHERE unit_id=${unitId}::uuid`);
+          leases = await claimProgressiveCfdBatch(db, claimOptions);
+          expect(leases).toHaveLength(1);
+          expect(leases[0]).toMatchObject({ id: unitId, stage, recipe: fixture.leases[0].recipe });
+          next = await bindMaterialDiagnosticRetry(initial, fixture.campaignId, leases);
+        }
+        await signedMaterialDiagnostics(next, [9], [], activeSeconds);
+        const history = () => db.execute(sql`SELECT to_jsonb(attempt) AS attempt,to_jsonb(stop) AS stop,to_jsonb(job) AS job,
+            (SELECT jsonb_agg(to_jsonb(diagnosis) ORDER BY diagnosis.point_content_signature)
+              FROM progressive_remote_diagnostic_receipts diagnosis WHERE diagnosis.sim_job_id=attempt.sim_job_id) AS diagnostics,
+            (SELECT jsonb_agg(to_jsonb(report) ORDER BY report.sequence)
+              FROM progressive_remote_reports report WHERE report.sim_job_id=attempt.sim_job_id) AS reports,
+            (SELECT jsonb_agg(to_jsonb(cell) ORDER BY cell.id) FROM results cell WHERE cell.sim_job_id=attempt.sim_job_id) AS results
+          FROM progressive_cfd_attempts attempt LEFT JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=attempt.sim_job_id
+          LEFT JOIN sim_jobs job ON job.id=attempt.sim_job_id
+          WHERE attempt.unit_id=${unitId}::uuid ORDER BY attempt.started_at,attempt.token`);
+        const before = await history();
+        const [unit] = await db.execute(sql`SELECT state,attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units WHERE id=${unitId}::uuid`);
+        expect(unit).toMatchObject({ state: "gap", attempts: cancellation ? 3 : 2, active_seconds: activeSeconds * 2 });
+        expect(Number(unit.active_budget_seconds)).toBeGreaterThan(activeSeconds * 2);
+        const existingGap = await readUnit();
+        await expect(requeueProgressiveCompletionRetries(db, { campaignId: fixture.campaignId,
+          unitIds: [unitId], expectedCount: 1 })).rejects.toThrow("Completion retry candidate count changed: expected 1, found 0");
+        expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
+        expect(await readUnit()).toEqual(existingGap);
+        expect(await db.execute(sql`SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=${unitId}::uuid`)).toEqual([]);
+        expect(await claimProgressiveCfdBatch(db, claimOptions)).toEqual([]);
+        // A historically pending raw-three exception must not erase either real
+        // material failure, even with ample allocation and an exact zero-start.
+        await db.execute(sql`UPDATE progressive_cfd_units SET state='pending',retry_after=NULL,
+          error='terminal execution has no measured case evidence' WHERE id=${unitId}::uuid`);
+        await db.execute(sql`UPDATE progressive_work SET state='pending',error=NULL WHERE id=${fixture.leases[0].workId}::uuid`);
+        const preview = await recoverTargetedDiagnosticRetries(db, { simJobId: next.scope.executionId, mode: "dry-run" });
+        expect(preview).toMatchObject({ eligible: 0, inserted: 0 });
+        expect(await recoverTargetedDiagnosticRetries(db, { simJobId: next.scope.executionId,
+          mode: "apply", expectedSignature: preview.scopeSignature })).toMatchObject({ eligible: 0, inserted: 0 });
+        expect(await claimProgressiveCfdBatch(db, claimOptions)).toEqual([]);
+        const pending = await readUnit();
+        expect(pending[0]).toMatchObject({ state: "pending", lease_token: null, lease_owner: null, lease_until: null });
+        const guards: Array<{ name: string; change: SQL }> = [
+          ...[initial.scope.executionId, next.scope.executionId, ...(cancelledId ? [cancelledId] : [])].map(executionId => ({
+            name: `missing exact stop ${executionId}`,
+            change: sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${executionId}::uuid`,
+          })),
+          { name: "missing authenticated failure", change: sql`DELETE FROM progressive_remote_diagnostic_receipts
+            WHERE sim_job_id=${initial.scope.executionId}::uuid` },
+          { name: "active execution", change: sql`UPDATE sim_jobs SET status='running',"ingestedAt"=NULL
+            WHERE id=${next.scope.executionId}::uuid` },
+          { name: "unfinished ingestion", change: sql`UPDATE sim_jobs SET "ingestedAt"=NULL
+            WHERE id=${next.scope.executionId}::uuid` },
+          { name: "active promise", change: sql`UPDATE sync_sweep_promises SET status='active'
+            WHERE id=${next.promiseId}::uuid` },
+          { name: "claimed unit", change: sql`UPDATE progressive_cfd_units SET state='leased',
+            lease_token=${leases[0].token}::uuid,lease_owner='protected-material-owner',
+            lease_until=clock_timestamp()+interval '1 hour' WHERE id=${unitId}::uuid` },
+          { name: "pending owner", change: sql`UPDATE progressive_cfd_units SET lease_owner='protected-material-owner'
+            WHERE id=${unitId}::uuid` },
+          { name: "pending lease deadline", change: sql`UPDATE progressive_cfd_units SET lease_until=clock_timestamp()+interval '1 hour'
+            WHERE id=${unitId}::uuid` },
+          { name: "future retry", change: sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
+            WHERE id=${unitId}::uuid` },
+          { name: "inactive generation", change: sql`UPDATE progressive_generations SET status='cancelled'
+            WHERE id=${fixture.leases[0].generationId}::uuid` },
+          { name: "changed current plan", change: sql`UPDATE sim_campaigns SET current_plan_revision_id=NULL
+            WHERE id=${fixture.campaignId}::uuid` },
+        ];
+        for (const guard of guards) {
+          const rollback = new Error(`restore repeated material guard: ${guard.name}`);
+          await expect(db.transaction(async transaction => {
+            const connection = transaction as unknown as DB;
+            await connection.execute(guard.change);
+            const protectedUnit = await readUnit(connection);
+            expect(await settleSpentProgressiveMaterialGaps(connection), guard.name).toMatchObject({ settled: 0 });
+            expect(await recoverTerminalProgressiveNoEvidenceGaps(connection), guard.name).toBe(0);
+            expect(await readUnit(connection), guard.name).toEqual(protectedUnit);
+            throw rollback;
+          })).rejects.toBe(rollback);
+        }
+        // Both maintenance entry points close the same history without requeueing
+        // or creating a numerical plan. Each replay must leave the gap unchanged.
+        const directMaintenance = new Error("restore direct repeated material maintenance");
+        await expect(db.transaction(async transaction => {
+          const connection = transaction as unknown as DB;
+          expect(await settleSpentProgressiveMaterialGaps(connection)).toMatchObject({ settled: 1, busy: false });
+          expect(await readUnit(connection)).toEqual([{ ...pending[0], state: "gap", retry_after: null }]);
+          expect(await settleSpentProgressiveMaterialGaps(connection)).toMatchObject({ settled: 0 });
+          throw directMaintenance;
+        })).rejects.toBe(directMaintenance);
+        expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
+        expect(await readUnit()).toEqual([{ ...pending[0], state: "gap", retry_after: null }]);
+        expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
+        expect(await claimProgressiveCfdBatch(db, claimOptions)).toEqual([]);
+        expect(await history()).toEqual(before);
+        expect(await db.execute(sql`SELECT raw.id FROM result_attempts raw JOIN progressive_cfd_attempts attempt
+          ON attempt.sim_job_id=raw.sim_job_id WHERE attempt.unit_id=${unitId}::uuid`)).toEqual([]);
+        expect(await db.execute(sql`SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=${unitId}::uuid`)).toEqual([]);
+      }, undefined, stage);
+    }, 120_000,
+  );
 
   it.each([
     { angles: [-4, 4], triggerAoaDeg: 4, earlyState: null, speed: 34.1941 },

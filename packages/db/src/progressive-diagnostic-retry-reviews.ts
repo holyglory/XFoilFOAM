@@ -8,6 +8,7 @@ import { ProgressiveReportIdentityConflict,withProgressiveReportReadSignal } fro
 import { ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
 import {
   prepareDiagnosticRetryReviewPlans,
+  TargetedDiagnosticPreparationStale,
   type DiagnosticRetryReviewIdentity,
 } from "./progressive-targeted-diagnostic-recovery";
 import {
@@ -125,9 +126,12 @@ export async function processDiagnosticRetryReviews(
       return { inspected:leased.length,inserted:applied.inserted,deferred:0,stale:applied.stale };
     } catch (error) {
       const busy = contention(error);
-      const refused = !busy && (error instanceof TargetedDiagnosticRecoveryRefused ||
+      const stalePreparation = error instanceof TargetedDiagnosticPreparationStale;
+      const refused = !busy && !stalePreparation && (error instanceof TargetedDiagnosticRecoveryRefused ||
         error instanceof ProgressiveReportIdentityConflict || error instanceof ProgressiveRemoteEvidenceConflict);
       if (!busy) cache!.delete(jobId);
+      // Sibling drift invalidates the whole preparation, not the exact review
+      // identity. Discard its cache; the next due pass rereads proof unlocked.
       // Unknown/archive failures are never interpreted as an absent diagnosis.
       // Retry with capped backoff; the indexed claim fence remains throughout.
       const reason = error instanceof Error ? error.message.slice(0,1000) : "Diagnostic proof is temporarily unavailable";

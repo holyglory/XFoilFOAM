@@ -64,6 +64,43 @@ export interface DiagnosticRetryReviewIdentity extends Record<string,unknown> {
 interface AutomaticReview { reviews: readonly DiagnosticRetryReviewIdentity[] }
 interface ReviewLease { token: string; signal: AbortSignal }
 
+// A stale preparation grants nothing. Automatic review must discard it and
+// authenticate a fresh snapshot outside the locks on a later bounded pass.
+export class TargetedDiagnosticPreparationStale extends Error {}
+
+function onlyAutomaticSiblingStateChanged(
+  prepared: TargetedDiagnosticState, current: TargetedDiagnosticState, automatic: AutomaticReview,
+) {
+  const reviewed = new Set(automatic.reviews.map(row => row.unit_id));
+  const attemptTokens = new Set(prepared.attempts.map(row => row.token));
+  for (const attempt of current.attempts) if (reviewed.has(attempt.unit_id)) attemptTokens.add(attempt.token);
+  const jobIds = new Set(prepared.jobs.map(row => row.id));
+  const recipeIds = new Set(prepared.recipes.map(row => row.id));
+  const comparison = (state: TargetedDiagnosticState): TargetedDiagnosticState => ({
+    ...state,
+    units:state.units.map(row => {
+      if (reviewed.has(row.unit.id)) return row;
+      const identity = { ...row.unit };
+      for (const key of ["state","active_seconds","retry_after","lease_token","lease_owner","lease_until","attempts","error"])
+        delete identity[key];
+      return { unit:identity,parent_attempt_token:row.parent_attempt_token,
+        generation_id:row.generation_id,target_id:row.target_id,stage:row.stage };
+    }),
+    // Keep every original attempt and source, including those of siblings.
+    // Only new sibling work and its new execution metadata may be omitted from
+    // this classification. Reviewed-unit history and sealed identities stay exact.
+    attempts:state.attempts.filter(row => attemptTokens.has(row.token)),
+    recipes:state.recipes.filter(row => recipeIds.has(row.id)),
+    jobs:state.jobs.filter(row => jobIds.has(row.id)),
+    stops:state.stops.filter(row => jobIds.has(row.sim_job_id)),
+    dispatches:state.dispatches.filter(row => jobIds.has(row.sim_job_id)),
+    diagnostics:state.diagnostics.filter(row => jobIds.has(row.sim_job_id)),
+    reports:state.reports.filter(row => jobIds.has(row.sim_job_id)),
+    claims:state.claims.filter(row => attemptTokens.has(row.attempt_token)),
+  });
+  return targetedDiagnosticStateSignature(comparison(prepared))===targetedDiagnosticStateSignature(comparison(current));
+}
+
 function candidates(state: TargetedDiagnosticState, automatic?: AutomaticReview): Candidate[] {
   const context = state.context;
   if (!context || !state.epoch || !state.campaign) return [];
@@ -267,8 +304,6 @@ async function prepareTargetedDiagnosticRetries(
   return (lease?: ReviewLease) => withRequiredPreparedRemoteReportReads(() => targetedDiagnosticTransaction(db,async connection => {
     lease?.signal.throwIfAborted();
     const current = await readTargetedDiagnosticState(connection,options.simJobId,true,lease?.signal);
-    requireRecovery(targetedDiagnosticStateSignature(withoutMatchingPlans(current))===targetedDiagnosticStateSignature(normalized),
-      "the prepared source or database scope changed before the final comparison; nothing was applied");
     if (automatic) {
       requireRecovery(lease, "the automatic review lost its lease");
       const owned = await connection.execute<DiagnosticRetryReviewIdentity>(sql`SELECT review.*
@@ -282,6 +317,13 @@ async function prepareTargetedDiagnosticRetries(
           entry.parent_job_id===row.parent_job_id && entry.last_attempt_token===row.last_attempt_token &&
           entry.point_content_signature===row.point_content_signature)),
         "the exact requeue review identity or lease changed; nothing was applied");
+    }
+    const currentNormalized = withoutMatchingPlans(current);
+    if (targetedDiagnosticStateSignature(currentNormalized)!==targetedDiagnosticStateSignature(normalized)) {
+      const reason = "the prepared source or database scope changed before the final comparison; nothing was applied";
+      if (automatic && onlyAutomaticSiblingStateChanged(normalized,currentNormalized,automatic))
+        throw new TargetedDiagnosticPreparationStale(`Targeted diagnostic recovery: ${reason}; prepare again outside locks`);
+      requireRecovery(false,reason);
     }
     const missing = plans.filter(plan => !current.plans.some(existing => same(planValues(existing),plan)));
     if (options.mode==="dry-run") return { eligible:plans.length,inserted:0,scopeSignature,stale:0 };

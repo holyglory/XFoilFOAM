@@ -190,7 +190,8 @@ async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteRep
 }
 
 async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
-  options: { originalSweep?: boolean; omitLast?: boolean; unstructured?: boolean; omitTerminal?: boolean } = {}) {
+  options: { originalSweep?: boolean; omitLast?: boolean; unstructured?: boolean; omitTerminal?: boolean;
+    infrastructureSibling?: boolean } = {}) {
   const { originalSweep = false } = options;
   const executionId = envelope.scope.executionId;
   const result = progressiveRemoteEvidenceResult(envelope);
@@ -206,7 +207,9 @@ async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
   polar.attempts = attempted.map(unit => ({ ...base,aoa_deg: unit.alpha,case_slug: `targeted-diagnostic-${unit.alpha}`,
     fidelity: "rans" as const,cl: null,cd: null,cm: null,converged: false,unsteady: false,
     error: options.unstructured ? "Isolated FOAM FATAL ERROR simpleFoam hard_solver text" : "Isolated signed diagnostic fixture",
-    failure_disposition: options.unstructured ? undefined : failure,evidence_artifacts: [],solver_active_seconds: 7 }));
+    failure_disposition: options.unstructured ? undefined
+      : options.infrastructureSibling && unit.unitId===envelope.scope.units.at(-1)!.unitId ? "infrastructure" as const : failure,
+    evidence_artifacts: [],solver_active_seconds: 7 }));
   if (originalSweep) polar.rans_precalc_promotion = { trigger_aoa_deg: 0,failure_disposition: "hard_solver",
     attempted_aoas: [0],intentionally_omitted_aoas: envelope.scope.units.filter(unit => unit.alpha !== 0).map(unit => unit.alpha) };
   const earlier: ProgressiveRemoteReport = {
@@ -245,10 +248,15 @@ async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
     .sort((left,right) => left.attempt_token.localeCompare(right.attempt_token)));
   const receipts = await issueProgressiveRemoteDiagnosticReceipts(db,executionId);
   expect(receipts).toHaveLength(failure === "deterministic_mesh" || options.unstructured ? 0 : attempted.length);
-  for (const receipt of receipts) expect(receipt).toMatchObject({
-    version: failure === "material_domain" ? 1 : 2,sequence: 1,reportContentSignature: analysisContentHash(earlier),
-    ...(failure === "material_domain" ? {} : { failureKind: failure }),
-  });
+  for (const receipt of receipts) {
+    const source = progressiveReportedPointSources(earlier.result!).find(source => source.contentSignature===receipt.pointContentSignature)!;
+    const kind = options.infrastructureSibling && source.point.aoa_deg===envelope.scope.units.at(-1)!.alpha
+      ? "infrastructure" : failure;
+    expect(receipt).toMatchObject({
+      version: kind === "material_domain" ? 1 : 2,sequence: 1,reportContentSignature: analysisContentHash(earlier),
+      ...(kind === "material_domain" ? {} : { failureKind: kind }),
+    });
+  }
   const settled = await settleProgressiveRemoteJob(db,executionId);
   if (failure === "deterministic_mesh" || options.unstructured) {
     // These sources cannot mint a metadata-only diagnostic receipt. Preserve
@@ -771,9 +779,188 @@ async function verifyNoStartGuards(db: DB,parent: Envelope,cancelled: Envelope) 
     });
 }
 
+async function mixedMaterialHardParent(db: DB, envelope: Envelope, terminal: "complete" | "partial" | "omitted" = "complete") {
+  expect(envelope.scope.units.map(unit => unit.alpha).sort((a,b) => a-b)).toEqual([0,9]);
+  expect(envelope.request.solver).toMatchObject({ flow_solver_family: "rhoSimpleFoam",rans_failure_policy: "abort_for_precalc" });
+  const executionId = envelope.scope.executionId;
+  const result = progressiveRemoteEvidenceResult(envelope);
+  result.mesh_recovery_version = 3;
+  const [revision] = await db.execute(sql`SELECT snapshot FROM simulation_preset_revisions
+    WHERE id=(SELECT simulation_preset_revision_id FROM sim_jobs WHERE id=${executionId}::uuid)`);
+  const polar = result.polars[0];
+  polar.reynolds = Number((revision.snapshot as { derived: { reynolds: number } }).derived.reynolds);
+  const base = polar.attempts![0];
+  polar.points = [];
+  polar.rans_precalc_promotion = null;
+  polar.attempts = envelope.scope.units.map(unit => ({ ...base,aoa_deg: unit.alpha,case_slug: `mixed-diagnostic-${unit.alpha}`,
+    fidelity: "rans" as const,cl: null,cd: null,cm: null,converged: false,unsteady: false,
+    error: "Isolated authenticated mixed-sweep failure",
+    failure_disposition: unit.alpha===0 ? "material_domain" as const : "hard_solver" as const,
+    evidence_artifacts: [],solver_active_seconds: 7 }));
+  const earlier: ProgressiveRemoteReport = {
+    version: 1,solverId: envelope.solverId,promiseId: envelope.promiseId,executionId,
+    assignmentSignature: envelope.contentSignature,sequence: 1,
+    status: { job_id: executionId,state: "running",completed_cases: 2,total_cases: 2,engine: result.engine,
+      solver_budget_progress: { version: 1,job_id: executionId,observed_at: new Date().toISOString(),
+        cases: envelope.scope.units.map(unit => ({ chord: polar.chord,speed: polar.speed,aoa_deg: unit.alpha,
+          solver_active_seconds: 7,limit_seconds: unit.activeBudgetSeconds,solver_running: false })) } },
+    result,stopProof: null,
+  };
+  const final = structuredClone(earlier);
+  final.sequence = 2;
+  final.status.state = "completed";
+  final.result!.state = "completed";
+  if (terminal!=="complete") final.result!.polars[0].attempts = terminal==="partial"
+    ? final.result!.polars[0].attempts!.filter(point => point.aoa_deg===0) : [];
+  final.stopProof = { version: 1,job_id: executionId,execution_stopped: true,producer_stopped: true,
+    namespace_verified: true,remaining: [],observed_at: new Date().toISOString(),error: null,
+    fence: "terminal_result",ownership_basis: "recorded_execution_namespace" };
+  await deliver(db,envelope,[earlier,final]);
+  const receipts = await issueProgressiveRemoteDiagnosticReceipts(db,executionId);
+  expect(receipts).toHaveLength(2);
+  for (const receipt of receipts) {
+    const source = progressiveReportedPointSources(earlier.result!).find(source => source.contentSignature===receipt.pointContentSignature)!;
+    expect(receipt).toMatchObject({ sequence: 1,reportContentSignature: analysisContentHash(earlier),
+      ...(source.point.aoa_deg===0 ? { version: 1 } : { version: 2,failureKind: "hard_solver" }) });
+  }
+  expect(await settleProgressiveRemoteJob(db,executionId)).toMatchObject({ kind: "settled" });
+  expect(await db.execute(sql`SELECT active_seconds,outcome FROM progressive_cfd_attempts
+    WHERE sim_job_id=${executionId}::uuid ORDER BY unit_id`)).toEqual([
+    { active_seconds: 7,outcome: "failed" },{ active_seconds: 7,outcome: "failed" },
+  ]);
+  return { envelope,earlier,final,receipts,settled: true };
+}
+
+async function verifyMixedDiagnosticProofRefusals(db: DB, parent: Awaited<ReturnType<typeof mixedMaterialHardParent>>) {
+  const { envelope } = parent;
+  const hard = envelope.scope.units.find(unit => unit.alpha===9)!;
+  const material = envelope.scope.units.find(unit => unit.alpha===0)!;
+  const hardPoint = progressiveReportedPointSources(parent.earlier.result!).find(source => source.point.aoa_deg===9)!;
+  for (const change of ["missing","failure kind","report identity"] as const)
+    await rollback(db,`Restore mixed-sweep sibling receipt: ${change}`,async connection => {
+      await shadow(connection,"progressive_remote_diagnostic_receipts");
+      if (change==="missing") await connection.execute(sql`DELETE FROM progressive_remote_diagnostic_receipts
+        WHERE sim_job_id=${envelope.scope.executionId}::uuid AND point_content_signature=${hardPoint.contentSignature}`);
+      else await connection.execute(sql`UPDATE progressive_remote_diagnostic_receipts
+        SET receipt=jsonb_set(receipt,${change==="failure kind" ? "{failureKind}" : "{reportContentSignature}"}::text[],
+          ${JSON.stringify(change==="failure kind" ? "infrastructure" : "0".repeat(64))}::jsonb)
+        WHERE sim_job_id=${envelope.scope.executionId}::uuid AND point_content_signature=${hardPoint.contentSignature}`);
+      await expectNoAdmission(connection,envelope);
+    });
+  const [plan] = (await plans(db,envelope)).filter(plan => plan.unit_id===hard.unitId);
+  if (!plan) return;
+  for (const change of [
+    { name: "whole-sweep scope",value: sql`scope='original_sweep'` },
+    { name: "failure kind",value: sql`reason='material_domain'` },
+    { name: "parent execution",value: sql`parent_job_id=${randomUUID()}::uuid` },
+    { name: "parent attempt",value: sql`parent_attempt_token=${material.token}::uuid` },
+    { name: "point identity",value: sql`diagnostic_point_content_signature=${parent.receipts.find(receipt => receipt.version===1)!.pointContentSignature}` },
+    { name: "proof signature",value: sql`diagnostic_signature=${"0".repeat(64)}` },
+    { name: "full fidelity",value: sql`recipe=jsonb_set(recipe,'{uransFidelity}','"full"'::jsonb)` },
+    { name: "Courant cap",value: sql`recipe=jsonb_set(recipe,'{solver,transientMaxCourant}',
+      to_jsonb(COALESCE((recipe#>>'{solver,transientMaxCourant}')::numeric,0)+1))` },
+  ]) await rollback(db,`Restore mixed-sweep sibling plan: ${change.name}`,async connection => {
+    await shadow(connection,"progressive_cfd_recovery_plans");
+    await connection.execute(sql`UPDATE progressive_cfd_recovery_plans SET ${change.value} WHERE id=${plan.id}::uuid`);
+    await expectNoAdmission(connection,envelope);
+  });
+  await rollback(db,"Restore actually claimed hard-solver sibling",async connection => {
+    await connection.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET state='refused',reason='isolated claim guard'
+      WHERE unit_id=${material.unitId}::uuid`);
+    const leases = await claim(connection,envelope,true);
+    expect(leases).toHaveLength(1);
+    expect(leases[0]).toMatchObject({ id: hard.unitId,recoveryPlanId: plan.id });
+    await expectNoAdmission(connection,envelope);
+  });
+}
+
+async function verifyMixedMaterialHardDiagnosticSweep(db: DB, envelope: Envelope) {
+  // Both page orders use genuine reports, receipts, requeue enrollment and the
+  // existing worker. A targeted plan on the first page must not become a false
+  // whole-sweep promotion on the next one.
+  for (const firstAlpha of [0,9]) await rollback(db,`Restore mixed diagnostic page order: ${firstAlpha}`,async connection => {
+    const originals = await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(envelope)}) ORDER BY id`);
+    const parent = await mixedMaterialHardParent(connection,envelope);
+    await pending(connection,envelope,true);
+    const reviews = await automaticReviews(connection,envelope);
+    expect(reviews).toHaveLength(2);
+    await connection.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET next_review_at=clock_timestamp()-
+      CASE WHEN unit_id=${envelope.scope.units.find(unit => unit.alpha===firstAlpha)!.unitId}::uuid
+        THEN interval '2 seconds' ELSE interval '1 second' END WHERE parent_job_id=${envelope.scope.executionId}::uuid`);
+    const before = await protectedState(connection,envelope);
+    const operation = { simJobId: envelope.scope.executionId,mode: "dry-run" as const };
+    expect(await recoverTargetedDiagnosticRetries(outerOperation(connection),operation)).toMatchObject({ eligible: 2,inserted: 0 });
+    if (firstAlpha===9) await verifyMixedDiagnosticProofRefusals(connection,parent);
+    await assertReviewExcludesClaims(connection,envelope);
+    const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
+    const reviewer = automaticReviewOperation(connection,trace);
+    expect(await processDiagnosticRetryReviews(reviewer,1)).toEqual({ inspected: 1,inserted: 1,deferred: 0,stale: 0 });
+    const first = await plans(connection,envelope);
+    expect(first).toHaveLength(1);
+    expect(first[0].unit_id).toBe(envelope.scope.units.find(unit => unit.alpha===firstAlpha)!.unitId);
+    expect(await protectedState(connection,envelope)).toEqual(before);
+    expect(await automaticReviews(connection,envelope)).toMatchObject([{ state: "pending" }]);
+    expect(await recoverTargetedDiagnosticRetries(outerOperation(connection),operation)).toMatchObject({ eligible: 2,inserted: 0 });
+    if (firstAlpha===9) await verifyMixedDiagnosticProofRefusals(connection,parent);
+    await assertReviewExcludesClaims(connection,envelope);
+    expect(await processDiagnosticRetryReviews(reviewer,1)).toEqual({ inspected: 1,inserted: 1,deferred: 0,stale: 0 });
+    expect(await automaticReviews(connection,envelope)).toEqual([]);
+    expect(await protectedState(connection,envelope)).toEqual(before);
+    assertNoColdReviewLockReads(trace);
+    const created = await plans(connection,envelope);
+    expect(created).toHaveLength(2);
+    const [stop] = await connection.execute(sql`SELECT proof,proof_signature FROM progressive_cfd_execution_stops
+      WHERE sim_job_id=${envelope.scope.executionId}::uuid`);
+    for (const failure of ["material_domain","hard_solver"] as const) {
+      const units = envelope.scope.units.filter(unit => unit.alpha===(failure==="material_domain" ? 0 : 9));
+      assertAuthenticAutomaticPlans(parent,created.filter(plan => plan.reason===failure),originals,stop,failure,units);
+    }
+    const replay = await recoverTargetedDiagnosticRetries(outerOperation(connection),operation);
+    expect(await recoverTargetedDiagnosticRetries(outerOperation(connection),{ ...operation,mode: "apply",expectedSignature: replay.scopeSignature }))
+      .toMatchObject({ eligible: 2,inserted: 0 });
+    const claimed: number[] = [];
+    for (let index=0;index<2;index+=1) {
+      const leases = await claim(connection,envelope,true);
+      expect(leases).toHaveLength(1);
+      const lease = leases[0];
+      claimed.push(lease.alpha);
+      const plan = created.find(plan => plan.unit_id===lease.id)!;
+      const original = originals.find(unit => unit.id===lease.id)!;
+      expect(lease).toMatchObject({ recoveryPlanId: plan.id,recoveryParentJobId: envelope.scope.executionId,
+        recipe: plan.recipe,remainingActiveSeconds: Number(original.active_budget_seconds)-7 });
+      expect(await connection.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units
+        WHERE id=${lease.id}::uuid`)).toEqual([{ attempts: 2,active_seconds: 7,active_budget_seconds: original.active_budget_seconds }]);
+      const composed = await compose(connection,envelope,leases);
+      expect(composed.request.aoa?.angles).toEqual([lease.alpha]);
+      expect(composed.request.solver).toMatchObject({ flow_solver_family: "rhoPimpleFoam",force_transient: true,
+        rans_failure_policy: "continue",urans_fidelity: "precalc" });
+      if (lease.alpha===0) expect(composed.request.solver).toMatchObject({ momentum_scheme: "upwind",transient_max_courant: 0.2 });
+      for (const key of ["speeds","chord_lengths","fluid","flow_state","roughness"] as const)
+        expect(composed.request[key],key).toEqual(envelope.request[key]);
+      expect(composed.request.resources?.case_solver_budget_seconds).toBe(lease.remainingActiveSeconds);
+    }
+    expect(claimed.sort((a,b) => a-b)).toEqual([0,9]);
+    expect(await claim(connection,envelope,true)).toEqual([]);
+    expect(await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(envelope)}) ORDER BY id`)).toEqual(originals);
+    expect(await plans(connection,envelope)).toEqual(created);
+    await assertNoDiagnosticPublication(connection,envelope);
+  });
+  for (const terminal of ["partial","omitted"] as const)
+    await rollback(db,`Restore incomplete mixed original: ${terminal}`,async connection => {
+      await mixedMaterialHardParent(connection,envelope,terminal);
+      await pending(connection,envelope);
+      await expectNoAdmission(connection,envelope);
+      await assertNoDiagnosticPublication(connection,envelope);
+    });
+}
+
 export async function verifyTargetedDiagnosticRefusal(
   db: DB,envelope: Envelope,options: { failure: Failure; originalSweep?: boolean; unstructured?: boolean; omitTerminal?: boolean },
 ) {
+  if (options.originalSweep && envelope.request.solver?.flow_solver_family==="rhoSimpleFoam")
+    await verifyMixedMaterialHardDiagnosticSweep(db,envelope);
   await rollback(db,"Restore ineligible diagnostic retry journey",async connection => {
     const parent = await diagnosticParent(connection,envelope,options.failure,options);
     if (!options.originalSweep && parent.settled) {
@@ -1098,9 +1285,10 @@ function assertAuthenticAutomaticPlans(
   originals: Array<Record<string,unknown>>,
   stop: Record<string,any>,
   failure: "hard_solver" | "material_domain",
+  selectedUnits = parent.envelope.scope.units,
 ) {
   const envelope = parent.envelope;
-  expect(created.map(plan => plan.unit_id).sort()).toEqual(envelope.scope.units.map(unit => unit.unitId).sort());
+  expect(created.map(plan => plan.unit_id).sort()).toEqual(selectedUnits.map(unit => unit.unitId).sort());
   expect(stop.proof_signature).toBe(analysisContentHash(stop.proof));
   for (const plan of created) {
     const unit = envelope.scope.units.find(unit => unit.unitId === plan.unit_id)!;
@@ -1131,6 +1319,8 @@ export async function verifyAutomaticDiagnosticRetryReview(
     physicalFailures?: 2; bounded?: boolean },
 ) {
   await rollback(db,"Restore automatic diagnostic retry journey",async connection => {
+    if (options.failure === "material_domain" && options.path === "completion")
+      await verifyAutomaticDiagnosticSiblingDrift(connection,initial);
     const originals = await connection.execute(sql`SELECT id,recipe FROM progressive_cfd_units WHERE work_id IN
       (SELECT id FROM progressive_work WHERE generation_id=${initial.scope.generationId}::uuid) ORDER BY id`);
     let parent = await diagnosticParent(connection,initial,options.failure);
@@ -1410,6 +1600,7 @@ export async function verifyAutomaticDiagnosticReviewPreparationRace(db: DB, env
     for (const change of ["unit owner","review identity"] as const)
       await rollback(connection,`Restore automatic preparation race: ${change}`,async scoped => {
         let changed = false;
+        let replacementReviews: Awaited<ReturnType<typeof automaticReviews>> | undefined;
         const before = await protectedState(scoped,envelope);
         const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
         const read = vi.fn(async (identity: { executionId: string; sequence: number }) => {
@@ -1419,8 +1610,11 @@ export async function verifyAutomaticDiagnosticReviewPreparationRace(db: DB, env
             changed = true;
             if (change === "unit owner") await scoped.execute(sql`UPDATE progressive_cfd_units
               SET lease_owner='won-during-diagnostic-preparation' WHERE id=${envelope.scope.units[0].unitId}::uuid`);
-            else await scoped.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET review_id=${randomUUID()}::uuid
-              WHERE unit_id=${envelope.scope.units[0].unitId}::uuid`);
+            else {
+              await scoped.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET review_id=${randomUUID()}::uuid
+                WHERE unit_id=${envelope.scope.units[0].unitId}::uuid`);
+              replacementReviews = await automaticReviews(scoped,envelope);
+            }
           }
           return text.get(identity.sequence)!;
         });
@@ -1432,15 +1626,120 @@ export async function verifyAutomaticDiagnosticReviewPreparationRace(db: DB, env
           expect(result).toMatchObject({ inserted: 0,deferred: 0 });
           expect(result.stale).toBeGreaterThan(0);
           expect(await plans(scoped,envelope)).toEqual([]);
-          if (change === "unit owner") expect(await scoped.execute(sql`SELECT lease_owner FROM progressive_cfd_units
-            WHERE id=${envelope.scope.units[0].unitId}::uuid`)).toEqual([{ lease_owner: "won-during-diagnostic-preparation" }]);
-          else expect(await protectedState(scoped,envelope)).toEqual(before);
+          if (change === "unit owner") {
+            expect(await scoped.execute(sql`SELECT lease_owner FROM progressive_cfd_units
+              WHERE id=${envelope.scope.units[0].unitId}::uuid`)).toEqual([{ lease_owner: "won-during-diagnostic-preparation" }]);
+            for (const review of await automaticReviews(scoped,envelope))
+              expect(review).toMatchObject({ state: "refused",lease_token: null,lease_until: null,reason: expect.any(String) });
+          } else {
+            expect(await protectedState(scoped,envelope)).toEqual(before);
+            expect(replacementReviews).toBeDefined();
+            expect(await automaticReviews(scoped,envelope),"an old lease must not clear or refuse a replacement review identity")
+              .toEqual(replacementReviews);
+          }
           await assertReviewExcludesClaims(scoped,envelope);
           await assertNoDiagnosticPublication(scoped,envelope);
         } finally {
           installProgressiveReportArchiveReader(null);
         }
       });
+  });
+}
+
+async function verifyAutomaticDiagnosticSiblingDrift(db: DB, envelope: Envelope) {
+  await rollback(db,"Restore genuine infrastructure sibling drift",async connection => {
+    expect(envelope.scope.units).toHaveLength(2);
+    const [material,infrastructure] = envelope.scope.units;
+    const originals = await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(envelope)}) ORDER BY id`);
+    const parent = await diagnosticParent(connection,envelope,"material_domain",{ infrastructureSibling: true });
+    await pending(connection,envelope,true);
+    const initialReviews = await automaticReviews(connection,envelope);
+    expect(initialReviews).toHaveLength(1);
+    const [initialReview] = initialReviews;
+    expect(initialReview).toMatchObject({ unit_id: material.unitId,parent_job_id: envelope.scope.executionId,
+      state: "pending",review_attempts: 0,lease_token: null,lease_until: null });
+    await shadow(connection,"progressive_remote_reports");
+    const texts = new Map<number,string>();
+    for (const sequence of [1,2]) texts.set(sequence,(await archiveReportFixture(connection,"remote",envelope.scope.executionId,sequence)).text);
+    const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
+    let sibling: ProgressiveCfdLease | undefined;
+    let drifted: Awaited<ReturnType<typeof protectedState>> | undefined;
+    const read = vi.fn(async (identity: { executionId: string; sequence: number },readerDb: DB) => {
+      expect(is(readerDb,PgTransaction),"sibling drift must happen during unlocked archive preparation").toBe(false);
+      expect(trace.transactions).toBe(0);
+      expect(identity.executionId).toBe(envelope.scope.executionId);
+      if (!sibling) {
+        const [leasedReview] = await automaticReviews(connection,envelope);
+        expect(leasedReview).toMatchObject({ review_id: initialReview.review_id,state: "pending",
+          lease_token: expect.any(String),review_attempts: 1 });
+        // Use the ordinary registered claim, with real signed infrastructure
+        // history. The material unit's exact pending review remains its fence.
+        const admitted = await claim(connection,envelope);
+        expect(admitted).toHaveLength(1);
+        [sibling] = admitted;
+        expect(sibling).toMatchObject({ id: infrastructure.unitId,recoveryPlanId: null,
+          recipe: originals.find(unit => unit.id===infrastructure.unitId)!.recipe });
+        drifted = await protectedState(connection,envelope);
+      }
+      return texts.get(identity.sequence)!;
+    });
+    installProgressiveReportArchiveReader({ read });
+    try {
+      const operation = automaticReviewOperation(serialReviewRoot(connection),trace);
+      expect(await processDiagnosticRetryReviews(operation,1)).toEqual({ inspected: 1,inserted: 0,deferred: 1,stale: 0 });
+      expect(sibling,"a real sibling claim must invalidate the prepared parent snapshot").toBeTruthy();
+      expect(await plans(connection,envelope)).toEqual([]);
+      expect(await protectedState(connection,envelope)).toEqual(drifted);
+      const deferred = await automaticReviews(connection,envelope);
+      expect(deferred).toHaveLength(1);
+      expect(deferred[0]).toMatchObject({ unit_id: initialReview.unit_id,review_id: initialReview.review_id,
+        parent_attempt_token: initialReview.parent_attempt_token,parent_job_id: initialReview.parent_job_id,
+        last_attempt_token: initialReview.last_attempt_token,point_content_signature: initialReview.point_content_signature,
+        unit_version: initialReview.unit_version,requeued_at: initialReview.requeued_at,
+        state: "pending",review_attempts: 1,lease_token: null,lease_until: null,reason: expect.any(String) });
+      const [backoff] = await connection.execute(sql`SELECT next_review_at>clock_timestamp() AS future,
+        next_review_at<=clock_timestamp()+interval '30 seconds' AS bounded
+        FROM progressive_diagnostic_retry_reviews WHERE unit_id=${material.unitId}::uuid`);
+      expect(backoff).toEqual({ future: true,bounded: true });
+      await assertReviewExcludesClaims(connection,envelope);
+      const reads = read.mock.calls.length;
+      expect(await processDiagnosticRetryReviews(operation,1)).toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+      expect(read).toHaveBeenCalledTimes(reads);
+      expect(await automaticReviews(connection,envelope)).toEqual(deferred);
+      // Advance only the disposable fixture's persisted due time. Reuse the
+      // same reviewer so a stale cached preparation cannot pass this control.
+      await connection.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET next_review_at=clock_timestamp()-interval '1 second'
+        WHERE unit_id=${material.unitId}::uuid AND review_id=${initialReview.review_id}::uuid`);
+      expect(await processDiagnosticRetryReviews(operation,1)).toEqual({ inspected: 1,inserted: 1,deferred: 0,stale: 0 });
+      expect(read.mock.calls.length,"retry must authenticate a fresh source outside locks").toBeGreaterThan(reads);
+      assertNoColdReviewLockReads(trace);
+      const created = await plans(connection,envelope);
+      const [stop] = await connection.execute(sql`SELECT proof,proof_signature FROM progressive_cfd_execution_stops
+        WHERE sim_job_id=${envelope.scope.executionId}::uuid`);
+      assertAuthenticAutomaticPlans(parent,created,originals,stop,"material_domain",[material]);
+      expect(await automaticReviews(connection,envelope)).toEqual([]);
+      expect(await protectedState(connection,envelope)).toEqual(drifted);
+      const admitted = await claim(connection,envelope,true);
+      expect(admitted).toHaveLength(1);
+      expect(admitted[0]).toMatchObject({ id: material.unitId,recoveryPlanId: created[0].id,
+        recoveryParentJobId: envelope.scope.executionId,recipe: created[0].recipe });
+      for (const unit of envelope.scope.units) {
+        const [current] = await connection.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units
+          WHERE id=${unit.unitId}::uuid`);
+        expect(current).toEqual({ attempts: 2,active_seconds: 7,
+          active_budget_seconds: originals.find(original => original.id===unit.unitId)!.active_budget_seconds });
+      }
+      const composed = await compose(connection,envelope,admitted);
+      expect(composed.request.aoa?.angles).toEqual([material.alpha]);
+      expect(composed.request.solver).toMatchObject({ flow_solver_family: "rhoPimpleFoam",force_transient: true,
+        rans_failure_policy: "continue",urans_fidelity: "precalc" });
+      expect(await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+        WHERE id IN (${unitIds(envelope)}) ORDER BY id`)).toEqual(originals);
+      await assertNoDiagnosticPublication(connection,envelope);
+    } finally {
+      installProgressiveReportArchiveReader(null);
+    }
   });
 }
 
