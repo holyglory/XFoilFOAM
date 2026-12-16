@@ -20931,14 +20931,26 @@ describe("exact ambiguous RANS maintenance", () => {
 
   const ransRetryComposeOptions = { cpuSlots: 1, meshRecoveryVersion: 1, solverBudgetVersion: 2, localTimeStepVersion: 1 };
 
+  async function withRansRetryRollback(connection: DB, check: (candidate: DB) => Promise<void>) {
+    const rollback = new Error("restore isolated RANS retry probe");
+    try {
+      await connection.transaction(async transaction => {
+        await check(transaction as unknown as DB);
+        throw rollback;
+      });
+    } catch (error) {
+      // Roll back successful probes without replacing a real SQL/assertion
+      // failure with an outer sentinel-equality failure.
+      if (error !== rollback) throw error;
+    }
+  }
+
   async function withRansRetryClaim(source: WithdrawnRetrySource, unreviewed: boolean,
     check: (connection: DB, retry: ProgressiveCfdLease) => Promise<void>) {
     const before = await ransRetryOwnershipState(db, source);
     const unit = before.units.find((row: MaintenanceRow) => row.id === source.lease.id);
     expect(unit).toBeDefined();
-    const rollback = new Error("restore isolated RANS retry ownership check");
-    await expect(db.transaction(async transaction => {
-      const connection = transaction as unknown as DB;
+    await withRansRetryRollback(db, async connection => {
       if (unreviewed) {
         // Negative scheduling fault: pending flags and a familiar error must
         // never authorize consuming a genuine complete attempt. Leave the
@@ -20957,8 +20969,7 @@ describe("exact ambiguous RANS maintenance", () => {
         remainingActiveSeconds: unit.active_budget_seconds - unit.active_seconds });
       expect(retry!.token).not.toBe(source.lease.token);
       await check(connection, retry!);
-      throw rollback;
-    })).rejects.toBe(rollback);
+    });
     expect(await ransRetryOwnershipState(db, source)).toEqual(before);
   }
 
@@ -20983,7 +20994,7 @@ describe("exact ambiguous RANS maintenance", () => {
       // The authorized claim is real. Only then inject each competing owner or
       // changed source in a savepoint; none becomes the positive retry history.
       const before = await ransRetryOwnershipState(connection, source);
-      const guards: Array<{ name: string; change: SQL }> = [
+      const guards: Array<{ name: string; change: SQL; databaseConstraints?: string[]; databaseMessage?: string }> = [
         { name: "foreign completed cell owner", change: sql`UPDATE results
           SET sim_job_id=${foreign.fixture.composed.jobId}::uuid WHERE id=${source.resultId}::uuid` },
         { name: "detached completed cell owner", change: sql`UPDATE results SET sim_job_id=NULL WHERE id=${source.resultId}::uuid` },
@@ -20992,7 +21003,12 @@ describe("exact ambiguous RANS maintenance", () => {
         { name: "different raw evidence owner", change: sql`UPDATE result_attempts
           SET sim_job_id=${foreign.fixture.composed.jobId}::uuid WHERE id=${source.id}::uuid` },
         { name: "different result lineage", change: sql`UPDATE result_attempts
-          SET result_id=${foreign.resultId}::uuid WHERE id=${source.id}::uuid` },
+          SET result_id=${foreign.resultId}::uuid WHERE id=${source.id}::uuid`,
+          // These exact attempt/result-pair owners already exist in this
+          // fixture (0053, 0067, 0096). PostgreSQL rejects the mutation before
+          // composition; whichever FK checks first must identify that pair.
+          databaseConstraints: ["solver_evidence_artifacts_attempt_owner_fk", "solver_evidence_archives_attempt_owner_fk",
+            "result_interpretations_attempt_owner_fk", "result_canonical_selections_attempt_owner_fk"] },
         { name: "changed raw evidence content", change: sql`UPDATE result_attempts
           SET evidence_payload=jsonb_set(evidence_payload,'{cl}','0.9'::jsonb) WHERE id=${source.id}::uuid` },
         { name: "source no longer finished", change: sql`UPDATE progressive_cfd_attempts
@@ -21009,28 +21025,42 @@ describe("exact ambiguous RANS maintenance", () => {
         { name: "reattached raw pointer", change: sql`UPDATE results SET current_result_attempt_id=${source.id}::uuid
           WHERE id=${source.resultId}::uuid` },
         { name: "reattached interpretation", change: sql`UPDATE results
-          SET current_result_interpretation_id=${projection.resultInterpretationId}::uuid WHERE id=${source.resultId}::uuid` },
+          SET current_result_interpretation_id=${projection.resultInterpretationId}::uuid WHERE id=${source.resultId}::uuid`,
+          databaseMessage: "result current interpretation and selection pointers must be set or cleared together" },
         { name: "reattached selection", change: sql`UPDATE results
-          SET current_canonical_selection_id=${projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid` },
+          SET current_canonical_selection_id=${projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`,
+          databaseMessage: "result current interpretation and selection pointers must be set or cleared together" },
+        // A valid historical pair passes the projection trigger, so the
+        // composition guard must still refuse it independently of PostgreSQL.
+        { name: "reattached interpretation and selection", change: sql`UPDATE results
+          SET current_result_interpretation_id=${projection.resultInterpretationId}::uuid,
+            current_canonical_selection_id=${projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid` },
         { name: "accepted raw classification", change: sql`UPDATE result_classifications SET state='accepted'
           WHERE result_attempt_id=${source.id}::uuid` },
         { name: "accepted result classification", change: sql`UPDATE result_classifications SET state='accepted'
           WHERE result_id=${source.resultId}::uuid AND result_attempt_id IS NULL` },
       ];
       for (const guard of guards) {
-        const rollback = new Error(`restore ${guard.name}`);
-        await expect(connection.transaction(async changed => {
-          const candidate = changed as unknown as DB;
-          await candidate.execute(guard.change);
-          const changedState = await ransRetryOwnershipState(candidate, source);
-          const foreignState = await ransRetryOwnershipState(candidate, foreign);
-          expect(changedState, guard.name).not.toEqual(before);
-          await expect(composeProgressiveCfdJob(candidate, [retry], ransRetryComposeOptions), guard.name)
-            .rejects.toBeInstanceOf(ProgressiveEvidenceCellOwned);
-          expect(await ransRetryOwnershipState(candidate, source), guard.name).toEqual(changedState);
-          expect(await ransRetryOwnershipState(candidate, foreign), guard.name).toEqual(foreignState);
-          throw rollback;
-        }), guard.name).rejects.toBe(rollback);
+        if (guard.databaseConstraints || guard.databaseMessage) {
+          // The rejected statement aborts only this nested savepoint. Require
+          // the exact FK or projection-trigger error; other SQL failures fail.
+          await expect(connection.transaction(changed => changed.execute(guard.change)), guard.name)
+            .rejects.toMatchObject(guard.databaseConstraints
+              ? { code: "23503", schema_name: "public",
+                constraint_name: expect.stringMatching(new RegExp(`^(?:${guard.databaseConstraints.join("|")})$`)) }
+              : { code: "P0001", message: guard.databaseMessage });
+        } else {
+          await withRansRetryRollback(connection, async candidate => {
+            await candidate.execute(guard.change);
+            const changedState = await ransRetryOwnershipState(candidate, source);
+            const foreignState = await ransRetryOwnershipState(candidate, foreign);
+            expect(changedState, guard.name).not.toEqual(before);
+            await expect(composeProgressiveCfdJob(candidate, [retry], ransRetryComposeOptions), guard.name)
+              .rejects.toBeInstanceOf(ProgressiveEvidenceCellOwned);
+            expect(await ransRetryOwnershipState(candidate, source), guard.name).toEqual(changedState);
+            expect(await ransRetryOwnershipState(candidate, foreign), guard.name).toEqual(foreignState);
+          });
+        }
         expect(await ransRetryOwnershipState(connection, source), guard.name).toEqual(before);
         expect(await ransRetryOwnershipState(connection, foreign), guard.name).toEqual(foreignBefore);
       }
@@ -21064,6 +21094,122 @@ describe("exact ambiguous RANS maintenance", () => {
     expect(await db.execute(sql`SELECT id FROM result_attempts WHERE result_id=${source.resultId}::uuid`))
       .toEqual(expect.arrayContaining([{ id: source.id }, { id }]));
   }
+
+  it("withdraws ambiguous RANS force generations with immutable retry grants, commit-time owner protection and campaign cleanup", async () => {
+    const source = await withdrawnRetrySource();
+    const preview = await retryWithdrawnAmbiguousRans(db, source.retrySelection);
+    await retryWithdrawnAmbiguousRans(db, source.retrySelection, { apply: true, manifest: preview.manifest,
+      engineVerification: source.verification() });
+    const authorization = (connection: DB) => connection.execute(sql`SELECT *
+      FROM progressive_ambiguous_rans_retry_authorizations WHERE unit_id=${source.lease.id}::uuid`);
+    const grant = await authorization(db);
+    expect(grant).toHaveLength(1);
+    const before = await ransRetryOwnershipState(db, source), immutable = await source.immutable();
+    const foreignKeys = await db.execute<{
+      constraint_name: string; column_name: string; referenced_table: string;
+      delete_action: string; deferrable: boolean; initially_deferred: boolean;
+    }>(sql`SELECT constraint_row.conname AS constraint_name, column_row.attname AS column_name,
+      referenced.relname AS referenced_table, constraint_row.confdeltype AS delete_action,
+      constraint_row.condeferrable AS deferrable, constraint_row.condeferred AS initially_deferred
+      FROM pg_constraint constraint_row
+      JOIN pg_attribute column_row ON column_row.attrelid=constraint_row.conrelid
+        AND column_row.attnum=constraint_row.conkey[1]
+      JOIN pg_class referenced ON referenced.oid=constraint_row.confrelid
+      WHERE constraint_row.conrelid='public.progressive_ambiguous_rans_retry_authorizations'::regclass
+        AND constraint_row.contype='f' ORDER BY column_row.attname`);
+    expect(foreignKeys.map(({ constraint_name: _name, ...rule }) => rule)).toEqual([
+      ...Object.entries({ work_id: "progressive_work", target_id: "polar_analysis_targets", result_id: "results",
+        source_attempt_token: "progressive_cfd_attempts", source_result_attempt_id: "result_attempts",
+        source_job_id: "sim_jobs", execution_recipe_id: "progressive_cfd_execution_recipes" })
+        .map(([column_name, referenced_table]) => ({ column_name, referenced_table,
+          delete_action: "a", deferrable: true, initially_deferred: true })),
+      { column_name: "unit_id", referenced_table: "progressive_cfd_units",
+        delete_action: "c", deferrable: false, initially_deferred: false },
+    ].sort((a, b) => a.column_name.localeCompare(b.column_name)));
+
+    // A caller cannot erase or edit its grant to renew the allowance. The
+    // immediate immutability guard remains independent of deferred FK checks.
+    for (const mutation of [
+      sql`UPDATE progressive_ambiguous_rans_retry_authorizations SET next_attempt_ordinal=3
+        WHERE unit_id=${source.lease.id}::uuid`,
+      sql`DELETE FROM progressive_ambiguous_rans_retry_authorizations WHERE unit_id=${source.lease.id}::uuid`,
+    ]) {
+      await expect(db.transaction(transaction => transaction.execute(mutation))).rejects.toMatchObject({
+        code: "P0001", message: "ambiguous RANS retry authorizations are immutable" });
+      expect(await authorization(db)).toEqual(grant);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(before);
+      expect(await source.immutable()).toEqual(immutable);
+    }
+
+    // These deletes succeed as statements, then fail at the real outer
+    // COMMIT while the scheduling unit and grant still exist. Exact catalog
+    // identities avoid depending on PostgreSQL's truncation of long FK names.
+    for (const guard of [
+      { column: "source_attempt_token", mutation: sql`DELETE FROM progressive_cfd_attempts
+        WHERE token=${source.lease.token}::uuid` },
+      { column: "source_result_attempt_id", mutation: sql`DELETE FROM result_attempts WHERE id=${source.id}::uuid` },
+    ]) {
+      const constraint = foreignKeys.find(row => row.column_name === guard.column)!;
+      expect(constraint).toBeDefined();
+      let reachedCommit = false;
+      await expect(db.transaction(async transaction => {
+        const connection = transaction as unknown as DB;
+        await connection.execute(guard.mutation);
+        expect(await authorization(connection)).toEqual(grant);
+        expect(await connection.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${source.lease.id}::uuid`))
+          .toEqual([{ id: source.lease.id }]);
+        reachedCommit = true;
+      }), guard.column).rejects.toMatchObject({ code: "23503", schema_name: "public",
+        table_name: "progressive_ambiguous_rans_retry_authorizations", constraint_name: constraint.constraint_name });
+      expect(reachedCommit, guard.column).toBe(true);
+      expect(await authorization(db)).toEqual(grant);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(before);
+      expect(await source.immutable()).toEqual(immutable);
+    }
+
+    const resultEvidence = (state: MaintenanceRow) => ({ cell: state.cell, raw: state.raw,
+      classifications: state.classifications, selections: state.selections, interpretations: state.interpretations });
+    const archives = (connection: DB) => connection.execute(sql`SELECT to_jsonb(archive) AS archive,
+      to_jsonb(artifact) AS artifact FROM solver_evidence_archives archive
+      JOIN solver_evidence_artifacts artifact ON artifact.id=archive.source_artifact_id
+      WHERE archive.result_attempt_id=${source.id}::uuid ORDER BY archive.id`);
+    const archived = await archives(db);
+    expect(archived).toHaveLength(1);
+    // Each parent path must finish its cascade regardless of whether a
+    // secondary-owner FK fires before the unit's own ON DELETE CASCADE.
+    for (const guard of [
+      { name: "unit", mutation: sql`DELETE FROM progressive_cfd_units WHERE id=${source.lease.id}::uuid` },
+      { name: "work", mutation: sql`DELETE FROM progressive_work WHERE id=${source.lease.workId}::uuid` },
+      { name: "generation", mutation: sql`DELETE FROM progressive_generations WHERE id=${source.lease.generationId}::uuid` },
+      { name: "campaign", mutation: sql`DELETE FROM sim_campaigns WHERE id=${source.lease.campaignId}::uuid` },
+    ]) {
+      await withRansRetryRollback(db, async connection => {
+        await connection.execute(guard.mutation);
+        expect(await authorization(connection), guard.name).toEqual([]);
+        expect(await connection.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${source.lease.id}::uuid`), guard.name)
+          .toEqual([]);
+        expect(resultEvidence(await ransRetryOwnershipState(connection, source)), guard.name).toEqual(resultEvidence(before));
+        expect(await archives(connection), guard.name).toEqual(archived);
+        // Force every deferred check after the whole cascade, before this
+        // disposable probe rolls back. A surviving dangling grant must fail.
+        await connection.execute(sql`SET CONSTRAINTS ALL IMMEDIATE`);
+      });
+      expect(await authorization(db)).toEqual(grant);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(before);
+      expect(await source.immutable()).toEqual(immutable);
+    }
+
+    // Exercise the supported cleanup's real COMMIT, not a bespoke delete
+    // order. It retains ownership of any failed cleanup for afterEach to retry.
+    const ownedCampaignIds = [...campaignIds];
+    await cleanupOwnedFixtureIds(campaignIds, owned => cleanupCampaignFixtures(db, {
+      campaignIds: owned, presetSlugPrefix: `campaign-${PREFIX}`,
+    }));
+    expect(await authorization(db)).toEqual([]);
+    expect(await db.select({ id: simCampaigns.id }).from(simCampaigns).where(inArray(simCampaigns.id, ownedCampaignIds))).toEqual([]);
+    expect(await db.execute(sql`SELECT id FROM result_attempts WHERE id=${source.id}::uuid`)).toEqual([]);
+    expect(await db.execute(sql`SELECT id FROM results WHERE id=${source.resultId}::uuid`)).toEqual([]);
+  }, 120_000);
 
   it.each([1, 2] as const)("withdraws ambiguous RANS force generations with explicit stale-pair recovery and a fresh ordinary RANS retry (%s attempts)", async attempts => {
     const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");

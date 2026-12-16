@@ -3,14 +3,18 @@
 -- ordinal; monotonically retained attempt history consumes that ordinal even
 -- when submission never starts or composition is retried.
 CREATE TABLE progressive_ambiguous_rans_retry_authorizations (
+  -- Only the scheduling unit owns the grant's lifetime. Secondary owners are
+  -- checked at COMMIT so a work/generation/campaign cascade may remove the
+  -- unit and grant in either FK-trigger order. Deleting evidence alone still
+  -- fails while its grant and unit survive; it never cascades away authority.
   unit_id uuid PRIMARY KEY REFERENCES progressive_cfd_units(id) ON DELETE CASCADE,
-  work_id uuid NOT NULL REFERENCES progressive_work(id),
-  target_id text NOT NULL REFERENCES polar_analysis_targets(id),
-  result_id uuid NOT NULL REFERENCES results(id),
-  source_attempt_token uuid NOT NULL REFERENCES progressive_cfd_attempts(token),
-  source_result_attempt_id uuid NOT NULL REFERENCES result_attempts(id),
-  source_job_id uuid NOT NULL REFERENCES sim_jobs(id),
-  execution_recipe_id text NOT NULL REFERENCES progressive_cfd_execution_recipes(id),
+  work_id uuid NOT NULL REFERENCES progressive_work(id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  target_id text NOT NULL REFERENCES polar_analysis_targets(id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  result_id uuid NOT NULL REFERENCES results(id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  source_attempt_token uuid NOT NULL REFERENCES progressive_cfd_attempts(token) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  source_result_attempt_id uuid NOT NULL REFERENCES result_attempts(id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  source_job_id uuid NOT NULL REFERENCES sim_jobs(id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  execution_recipe_id text NOT NULL REFERENCES progressive_cfd_execution_recipes(id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
   next_attempt_ordinal smallint NOT NULL,
   active_seconds double precision NOT NULL,
   active_budget_seconds double precision NOT NULL,
