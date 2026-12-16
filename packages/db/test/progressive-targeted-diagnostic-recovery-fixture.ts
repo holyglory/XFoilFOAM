@@ -346,7 +346,33 @@ export async function verifyTargetedDiagnosticRetries(
       expect(unchanged).toHaveLength(initial.scope.units.length);
       for (const lease of unchanged) expect(lease.recipe).toEqual(originalRecipes.find(unit => unit.id === lease.id)!.recipe);
       parent = await diagnosticParent(connection,await bindNext(connection,parent.envelope,unchanged),options.failure);
-      await pending(connection,parent.envelope);
+      if (options.failure === "material_domain") {
+        expect(options.expectIneligible).toBe(true);
+        const repeated = await protectedState(connection,parent.envelope);
+        const units = await connection.execute(sql`SELECT state,attempts,active_seconds,active_budget_seconds
+          FROM progressive_cfd_units WHERE id IN (${unitIds(initial)})`);
+        expect(units).toHaveLength(initial.scope.units.length);
+        for (const unit of units) {
+          expect(unit).toMatchObject({ state: "gap",attempts: 2,active_seconds: 14 });
+          expect(Number(unit.active_budget_seconds)).toBeGreaterThan(14);
+        }
+        // Both actual signed failures are already settled. Requeue now rejects
+        // before any further plan or claim, even with allocation remaining.
+        await expect(pending(connection,parent.envelope)).rejects.toThrow(
+          `Completion retry candidate count changed: expected ${initial.scope.units.length}, found 0`);
+        expect(await claim(connection,parent.envelope)).toEqual([]);
+        expect(await retryTerminalProgressiveNoEvidenceGaps(connection)).toBe(0);
+        expect(await protectedState(connection,parent.envelope)).toEqual(repeated);
+        expect(await plans(connection,parent.envelope)).toEqual([]);
+        // Also retain the later selector/claim refusal for historical pending
+        // rows without removing either diagnosis or granting new allowance.
+        await connection.execute(sql`UPDATE progressive_cfd_units SET state='pending'
+          WHERE id IN (${unitIds(initial)})`);
+        await connection.execute(sql`UPDATE progressive_work SET state='pending',error=NULL,completed_at=NULL
+          WHERE id IN (SELECT work_id FROM progressive_cfd_units WHERE id IN (${unitIds(initial)}))`);
+        // A scheduling fence must not be the reason this legacy row is denied.
+        expect(await automaticReviews(connection,parent.envelope)).toEqual([]);
+      } else await pending(connection,parent.envelope);
       // The exact earlier parent has been superseded by a later physical solve.
       await expectNoAdmission(connection,initial);
     }
@@ -372,7 +398,8 @@ export async function verifyTargetedDiagnosticRetries(
     const envelope = parent.envelope;
     if (options.expectIneligible) {
       await expectNoAdmission(connection,envelope);
-      if (options.secondNoStart) expect(await claim(connection,envelope)).toEqual([]);
+      if (options.secondNoStart || (options.failure === "material_domain" && options.physicalFailures === 2))
+        expect(await claim(connection,envelope)).toEqual([]);
       await assertNoDiagnosticPublication(connection,envelope);
       return;
     }

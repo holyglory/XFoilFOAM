@@ -250,9 +250,11 @@ export async function prepareTargetedDiagnosticSources(
     // Preserve existing stage-two eligibility outside the promotion interval.
     // The new precise path and a material-specific interval exemption require
     // complete original coverage, rather than permission from an absent point.
-    const requireCompleteSweep = execution.envelope.scope.stage===3 || attempts.some(attempt =>
-      attempt.aoa_deg>=0 && attempt.aoa_deg<=5 && classifications.some(source =>
-        source.aoaDeg===attempt.aoa_deg && source.failureKind==="material_domain"));
+    // Attempt history owns unit IDs and tokens; its exact AoA belongs to the
+    // authenticated assignment, not to the progressive_cfd_attempts row.
+    const requireCompleteSweep = execution.envelope.scope.stage===3 || execution.envelope.scope.units.some(unit =>
+      unit.alpha>=0 && unit.alpha<=5 && attempts.some(attempt => attempt.unit_id===unit.unitId && attempt.token===unit.token) &&
+      classifications.some(source => source.aoaDeg===unit.alpha && source.failureKind==="material_domain"));
     let materialSweepProven: boolean | undefined;
     const prepared: TargetedDiagnosticSource[] = [];
     for (const attempt of attempts) {
