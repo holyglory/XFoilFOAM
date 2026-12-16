@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -112,7 +113,7 @@ def plain(path):
     return path
 
 
-def strict_json(data):
+def strict_json(data, *, parse_float=float):
     def pairs(rows):
         result = {}
         for key, value in rows:
@@ -123,7 +124,7 @@ def strict_json(data):
     def constant(value):
         raise ValueError(f"Non-finite JSON constant: {value}")
 
-    return json.loads(data, object_pairs_hook=pairs, parse_constant=constant)
+    return json.loads(data, object_pairs_hook=pairs, parse_constant=constant, parse_float=parse_float)
 
 
 def serialized(value):
@@ -376,68 +377,198 @@ def native_utility(output):
                                      "installed_member_proof": record(retained_proof)}
 
 
+def native_time(text):
+    require(isinstance(text, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", text),
+            "Invalid native physical-time spelling")
+    value = float(text)
+    require(math.isfinite(value) and value > 0, "Invalid, zero, or non-finite native physical time")
+    return value
+
+
+def native_xml(raw, suffix):
+    # Independent acceptance parsing: never use the application's time reader,
+    # a filename index, or the requested times to reconstruct native metadata.
+    require(raw.isascii() and b"\x00" not in raw and suffix in {".vtu", ".vtm"},
+            "Native XML is not a supported plain ASCII document")
+    prolog = re.match(rb"\A(?:<\?xml version=(['\"])1\.0\1\?>)?[ \t\r\n]*", raw)
+    body = raw[prolog.end():]
+    evidence = {"header": None, "array": None}
+    if body.startswith(b"<!--"):
+        end = body.find(b"-->")
+        comment = body[:end + 3] if end >= 0 else b""
+        if suffix == ".vtu":
+            header = re.fullmatch(
+                rb"<!-- case='([A-Za-z0-9_.-]+)' region='region0' time='([0-9.eE+-]+)' index='([0-9]+)' -->",
+                comment,
+            )
+            require(header is not None, "Unrecognized native frame header")
+            evidence["header"] = {"kind": "exact", "time": header[2].decode("ascii"),
+                                  "case": header[1].decode("ascii"), "region": "region0",
+                                  "index": header[3].decode("ascii")}
+        else:
+            header = re.fullmatch(rb"<!-- time='([0-9.eE+-]+)' -->", comment)
+            require(header is not None, "Unrecognized native collection header")
+            evidence["header"] = {"kind": "display", "time": header[1].decode("ascii")}
+        native_time(evidence["header"]["time"])
+        body = body[end + 3:]
+    require(b"<!" not in body and b"<?" not in body and b"&" not in raw,
+            "Native XML contains an unexpected declaration/entity/comment")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as error:
+        raise RuntimeError("Malformed native XML") from error
+    require(root.tag == "VTKFile" and root.get("type") == (
+        "UnstructuredGrid" if suffix == ".vtu" else "vtkMultiBlockDataSet"
+    ), "Unexpected native XML dataset type")
+    arrays = [array for array in root.iter("DataArray") if array.get("Name") == "TimeValue"]
+    allowed = root.findall("UnstructuredGrid/FieldData/DataArray" if suffix == ".vtu" else "FieldData/DataArray")
+    require(len(arrays) <= 1 and all(array in allowed for array in arrays),
+            "Native XML contains repeated or misplaced physical-time metadata")
+    for array in arrays:
+        tokens = (array.text or "").split()
+        require(not list(array) and array.get("format", "ascii") == "ascii" and len(tokens) == 1
+                and array.get("NumberOfComponents", "1") == array.get("NumberOfTuples", "1") == "1"
+                and array.get("type") in {"Float32", "Float64"},
+                "Unreadable, ambiguous, or unsupported XML physical time")
+        native_time(tokens[0])
+        evidence["array"] = {"type": array.get("type"), "time": tokens[0]}
+    return root, evidence
+
+
 def xml_proof(case, frames, fields_by_time, *, times=TIMES):
     vtk = plain(case / "VTK")
-    inventory, roots, series = {}, {}, []
+    expected = {value: native_time(value) for value in times}
+    require(expected and len(expected) == len(times) == len(set(expected.values()))
+            and isinstance(frames, list) and len(frames) == len(times)
+            and [frame["sourceTime"] for frame in frames] == list(times),
+            "Missing, repeated, or indistinguishable exact frame identities")
+    inventory, roots, native_times, series = {}, {}, {}, []
     for path in sorted(vtk.rglob("*")):
         require(not path.is_symlink(), "Linked native XML output")
         if path.is_dir():
             continue
-        require(path.suffix in {".vtu", ".vtm", ".series"}, "Unexpected native output artifact")
+        require(stat.S_ISREG(path.lstat().st_mode) and path.suffix in {".vtu", ".vtm", ".series"},
+                "Unexpected native output artifact")
         name = relative(path.relative_to(case).as_posix())
-        inventory[name] = record(path)
         raw = path.read_bytes()
+        # The digest, time metadata, and field checks all describe this read.
+        inventory[name] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         if path.suffix == ".series":
-            document = strict_json(raw)
-            require(isinstance(document["files"], list), "Invalid native series map")
-            seen = set()
+            document = strict_json(raw, parse_float=Decimal)
+            require(isinstance(document, dict) and isinstance(document.get("files"), list),
+                    "Invalid native series map")
+            seen, seen_times = set(), set()
             for row in document["files"]:
+                require(isinstance(row, dict) and set(row) == {"name", "time"}
+                        and type(row["time"]) in {int, Decimal}, "Invalid native series entry")
                 reference = relative(row["name"])
-                require(reference not in seen and row["time"] in {float(value) for value in times}
+                text = str(row["time"])
+                value = native_time(text)
+                require(reference not in seen and value not in seen_times and value in expected.values()
                         and (vtk / reference).is_file(), "Invalid, duplicate, or zero/unrequested native series frame")
                 seen.add(reference)
-                series.append((reference, row["time"]))
+                seen_times.add(value)
+                series.append({"path": name, "reference": reference, "time": text})
         else:
-            require(b"<!" not in raw, "Native XML contains a declaration/entity")
-            roots[name] = ET.fromstring(raw)
+            roots[name], native_times[name] = native_xml(raw, path.suffix)
     require({name for name in roots if name.endswith(".vtu")} == {frame["path"] for frame in frames},
             "Native XML has omitted or extra VTU frames")
-    proof = []
+    proof, used_collections, used_series, frame_paths = [], set(), set(), set()
     for frame in frames:
+        require(isinstance(frame, dict)
+                and set(frame) == {"path", "sourceTime", "actualTime", "byteSize", "sha256", "fields"}
+                and type(frame["actualTime"]) in {int, float} and math.isfinite(frame["actualTime"])
+                and type(frame["byteSize"]) is int and frame["byteSize"] > 0
+                and isinstance(frame["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", frame["sha256"]),
+                "Forged or malformed native frame metadata")
         fields = fields_by_time[frame["sourceTime"]]
         require(frame["fields"] == list(fields), "Frame fields differ from that exact saved time")
         name = relative(frame["path"])
+        require(name not in frame_paths, "Repeated native frame path")
+        frame_paths.add(name)
         path, root = case / name, roots[name]
         require(inventory[name] == {"bytes": frame["byteSize"], "sha256": frame["sha256"]},
                 "Frame bytes differ from successful conversion metadata")
-        piece = root.find(".//Piece")
-        require(root.tag == "VTKFile" and root.get("type") == "UnstructuredGrid" and piece is not None
-                and int(piece.get("NumberOfPoints", "0")) > 0 and int(piece.get("NumberOfCells", "0")) > 0,
-                "Native XML has no real mesh")
-        for association in ("PointData", "CellData"):
+        pieces = root.findall("UnstructuredGrid/Piece")
+        require(len(root.findall("UnstructuredGrid")) == 1 and len(pieces) == 1
+                and pieces == list(root.iter("Piece")), "Native XML has missing or spliced mesh pieces")
+        piece = pieces[0]
+        points, cells = int(piece.get("NumberOfPoints", "0")), int(piece.get("NumberOfCells", "0"))
+        require(points > 0 and cells > 0, "Native XML has no real mesh")
+        for association, count in (("PointData", points), ("CellData", cells)):
             arrays = piece.findall(f"{association}/DataArray")
-            require(len(arrays) == len(fields) and {array.get("Name") for array in arrays} == set(fields),
+            require(len(piece.findall(association)) == 1 and len(arrays) == len(fields)
+                    and {array.get("Name") for array in arrays} == set(fields),
                     "Native XML field IDs differ from the complete saved volume-field request")
-            require(all(array.get("format", "ascii") == "ascii" and int(array.get("NumberOfComponents", "1"))
-                        == (3 if array.get("Name") in {"U", "vorticity"} else 1) for array in arrays),
-                    "Native XML field encoding/component count differs")
+            for array in arrays:
+                width = 3 if array.get("Name") in {"U", "vorticity"} else 1
+                require(not list(array) and array.get("format", "ascii") == "ascii"
+                        and array.get("type") in {"Float32", "Float64"}
+                        and int(array.get("NumberOfComponents", "1")) == width
+                        and int(array.get("NumberOfTuples", str(count))) == count,
+                        "Native XML field encoding/component count differs")
+                values = (array.text or "").split()
+                require(len(values) == count * width and all(math.isfinite(float(value)) for value in values),
+                        "Native XML has missing, spliced, or non-finite field values")
         key = path.stem if path.parent == vtk else path.parent.name
-        names = {path.relative_to(vtk).as_posix(), f"{key}.vtm"}
-        actual = []
-        for candidate in (name, f"VTK/{key}.vtm"):
-            if candidate in roots:
-                for array in roots[candidate].iter("DataArray"):
-                    if array.get("Name") == "TimeValue":
-                        require(array.get("format", "ascii") == "ascii" and len((array.text or "").split()) == 1,
-                                "Unreadable or ambiguous XML physical time")
-                        actual.append(float(array.text))
-        actual += [value for reference, value in series if reference in names]
-        require(actual and all(value == float(frame["sourceTime"]) > 0 for value in actual)
-                and frame["actualTime"] == float(frame["sourceTime"]), "XML time does not equal the exact saved time")
-        proof.append({"path": name, "source_time": frame["sourceTime"], "xml_times": actual,
-                      "fields": list(fields), "points": int(piece.get("NumberOfPoints")),
-                      "cells": int(piece.get("NumberOfCells")), **inventory[name]})
+        reference = path.relative_to(vtk).as_posix()
+        names, documents = {reference}, [name]
+        collection = f"VTK/{key}.vtm"
+        if collection in roots:
+            datasets = roots[collection].findall("vtkMultiBlockDataSet/DataSet")
+            require(len(roots[collection].findall("vtkMultiBlockDataSet")) == 1
+                    and len(datasets) == 1 and datasets == list(roots[collection].iter("DataSet"))
+                    and datasets[0].get("name") == "internal"
+                    and relative(datasets[0].get("file")) == reference
+                    and collection not in used_collections, "VTM references a different, repeated, or spliced frame")
+            used_collections.add(collection)
+            documents.append(collection)
+            names.add(f"{key}.vtm")
+        exact, rounded, display = [], [], []
+        for candidate in documents:
+            header, array = native_times[candidate]["header"], native_times[candidate]["array"]
+            if header is not None:
+                require(header["kind"] != "exact" or header["case"] == case.name,
+                        "Native frame header names a different conversion case")
+                (exact if header["kind"] == "exact" else display).append(
+                    {"path": candidate, "source": "header", "time": header["time"]})
+            if array is not None:
+                (exact if array["type"] == "Float64" else rounded).append(
+                    {"path": candidate, "source": array["type"], "time": array["time"]})
+        for index, row in enumerate(series):
+            if row["reference"] in names:
+                require(index not in used_series, "Native series row identifies more than one frame")
+                used_series.add(index)
+                exact.append({**row, "source": "series"})
+        source_time = frame["sourceTime"]
+        actual = expected[source_time]
+        # Float64/series writers may spell the same binary64 time differently;
+        # the case header retains the full original directory-time spelling.
+        require(exact and all(native_time(row["time"]) == actual for row in exact)
+                and all(row["source"] != "header" or Decimal(row["time"]) == Decimal(source_time) for row in exact)
+                and frame["actualTime"] == actual, "XML time does not equal the exact saved time")
+        # Rounded arrays are corroboration only. Even colliding Float32 values
+        # cannot establish identity or select a nearby requested timestamp.
+        if rounded:
+            try:
+                stored = struct.unpack("!f", struct.pack("!f", actual))[0]
+            except (OverflowError, struct.error) as error:
+                raise RuntimeError("Exact native time cannot be represented as Float32") from error
+            require(math.isfinite(stored) and stored > 0, "Invalid native Float32 time")
+            representations = {stored, float(format(stored, ".6g"))}
+            require(all(native_time(row["time"]) in representations for row in rounded),
+                    "Native Float32 time contradicts the exact saved time")
+        require(all(native_time(row["time"]) == float(format(actual, ".6g")) for row in display),
+                "Native collection display time contradicts the exact saved time")
+        proof.append({"path": name, "source_time": source_time, "xml_times": [native_time(row["time"]) for row in exact],
+                      "exact_time_evidence": exact, "float32_time_evidence": rounded, "display_time_evidence": display,
+                      "native_headers": {candidate: native_times[candidate]["header"] for candidate in documents},
+                      "fields": list(fields), "points": points, "cells": cells, **inventory[name]})
+    require(used_collections == {name for name in roots if name.endswith(".vtm")}
+            and used_series == set(range(len(series))), "Native output contains unbound VTM/series metadata")
     require([row["source_time"] for row in proof] == list(times), "Exact attempt-time coverage differs")
+    require({f"VTK/{name}": pin for name, pin in file_tree(vtk).items()} == inventory,
+            "Native XML bytes or inventory changed during independent validation")
     return {"files": inventory, "frames": proof}
 
 

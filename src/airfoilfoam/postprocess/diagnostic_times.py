@@ -20,12 +20,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
+from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import struct
 import subprocess
 from typing import Mapping, Sequence
 import xml.etree.ElementTree as ET
@@ -93,6 +95,11 @@ _ABSOLUTE_PRESSURE = (1, -1, -2, 0, 0, 0, 0)
 _KINEMATIC_PRESSURE = (0, 2, -2, 0, 0, 0, 0)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TIME = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_XML_PROLOG = re.compile(rb"\A(?:<\?xml version=(?:'1\.0'|\"1\.0\")\?>)?[ \t\r\n]*")
+_XML_FRAME_HEADER = re.compile(
+    rb"<!-- case='[A-Za-z0-9_.-]+' region='region0' time='([0-9.eE+-]+)' index='[0-9]+' -->"
+)
+_XML_COLLECTION_HEADER = re.compile(rb"<!-- time='([0-9.eE+-]+)' -->")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_:-]*")
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _TOKEN = re.compile(
@@ -656,36 +663,103 @@ def _invoke(command: Sequence[str], case: Path, environment: dict[str, str], tim
     _require(result.returncode == 0, "Native utility failed; private log retained")
 
 
-def _xml_times(path: Path) -> list[float]:
+@dataclass(frozen=True)
+class _NativeTimes:
+    raw: bytes
+    root: ET.Element
+    exact: tuple[float, ...]
+    float32: tuple[float, ...]
+    display: tuple[float, ...]
+
+
+def _xml_times(path: Path) -> _NativeTimes:
     raw = _read(path)
-    _require(b"<!" not in raw, "Unexpected XML declaration/entity in native output")
-    root = ET.fromstring(raw)
-    values = []
-    for array in root.iter("DataArray"):
-        if array.get("Name") == "TimeValue":
-            _require(array.get("format", "ascii") == "ascii", "Native output has unreadable time metadata")
-            text = (array.text or "").split()
-            _require(len(text) == 1, "Native output has ambiguous time metadata")
-            value = float(text[0])
-            _require(math.isfinite(value) and value > 0, "Native output has invalid/zero time")
-            values.append(value)
-    return values
+    _require(raw.isascii() and b"\x00" not in raw, "Native XML must be plain ASCII")
+    # Only the native, leading time comment is admitted. Remove that one exact
+    # grammar before the declaration check; arbitrary comments, DTDs, entities
+    # and processing instructions remain forbidden, including inside the body.
+    body = raw[_XML_PROLOG.match(raw).end():]
+    frame = path.suffix == ".vtu"
+    _require(frame or path.suffix == ".vtm", "Unsupported native XML output")
+    header = (_XML_FRAME_HEADER if frame else _XML_COLLECTION_HEADER).match(body)
+    exact, float32, display = [], [], []
+    if header is not None:
+        value = _time(header.group(1).decode("ascii"))
+        (exact if frame else display).append(value)
+        body = body[header.end():]
+    _require(b"<!" not in body and b"&" not in raw and b"<?" not in body,
+             "Unexpected XML declaration/entity in native output")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as error:
+        raise DiagnosticConversionError("Malformed native XML output") from error
+    _require(root.tag == "VTKFile" and root.get("type") == (
+        "UnstructuredGrid" if frame else "vtkMultiBlockDataSet"
+    ), "Unexpected native XML dataset type")
+    arrays = [array for array in root.iter("DataArray") if array.get("Name") == "TimeValue"]
+    allowed = root.findall("UnstructuredGrid/FieldData/DataArray" if frame else "FieldData/DataArray")
+    _require(len(arrays) <= 1 and all(array in allowed for array in arrays),
+             "Native output has ambiguous time metadata")
+    for array in arrays:
+        _require(array.get("format", "ascii") == "ascii" and not list(array),
+                 "Native output has unreadable time metadata")
+        _require(array.get("NumberOfTuples", "1") == array.get("NumberOfComponents", "1") == "1",
+                 "Native output has ambiguous time metadata")
+        text = (array.text or "").split()
+        _require(len(text) == 1, "Native output has ambiguous time metadata")
+        value = _time(text[0])
+        kind = array.get("type")
+        _require(kind in {"Float32", "Float64"}, "Unsupported native time precision")
+        (float32 if kind == "Float32" else exact).append(value)
+    return _NativeTimes(raw, root, tuple(exact), tuple(float32), tuple(display))
+
+
+def _exported_frame(path: Path, vtk: Path, series: list[dict]) -> tuple[float, bytes]:
+    frame = _xml_times(path)
+    metadata = [frame]
+    relative = path.relative_to(vtk).as_posix()
+    references = {relative}
+    key = path.stem if path.parent == vtk else path.parent.name
+    sibling = vtk / f"{key}.vtm"
+    if os.path.lexists(sibling):
+        collection = _xml_times(sibling)
+        datasets = collection.root.findall("vtkMultiBlockDataSet/DataSet")
+        _require(len(datasets) == 1 and datasets == list(collection.root.iter("DataSet"))
+                 and datasets[0].get("name") == "internal"
+                 and _relative(datasets[0].get("file")) == relative,
+                 "Native multi-block map differs from its internal frame")
+        metadata.append(collection)
+        references.add(sibling.relative_to(vtk).as_posix())
+    values = [value for document in metadata for value in document.exact]
+    for document in series:
+        for row in document["files"]:
+            if row["name"] in references:
+                value = row["time"]
+                _require(type(value) in {int, float} and math.isfinite(value) and value > 0,
+                         "Invalid native series time")
+                values.append(value)
+    _require(bool(values) and len(set(values)) == 1, "Native frame lacks consistent actual-time metadata")
+    actual = values[0]
+    for document in metadata:
+        if document.float32:
+            try:
+                stored = struct.unpack("!f", struct.pack("!f", actual))[0]
+            except (OverflowError, struct.error) as error:
+                raise DiagnosticConversionError("Native time cannot be represented as Float32") from error
+            _require(math.isfinite(stored) and stored > 0, "Invalid native Float32 time")
+            # Native writers emit either the stored binary32 value or its
+            # six-significant-digit ASCII form. These corroborate an independent
+            # exact source above; they never select a requested or nearest time.
+            representations = {stored, float(format(stored, ".6g"))}
+            _require(all(value in representations for value in document.float32),
+                     "Native Float32 time differs from the exact physical time")
+        _require(all(value == float(format(actual, ".6g")) for value in document.display),
+                 "Native display time differs from the exact physical time")
+    return actual, frame.raw
 
 
 def _export_time(path: Path, vtk: Path, series: list[dict]) -> float:
-    values = _xml_times(path)
-    key = path.stem if path.parent == vtk else path.parent.name
-    sibling = vtk / f"{key}.vtm"
-    if sibling.exists():
-        values.extend(_xml_times(sibling))
-    relative = path.relative_to(vtk).as_posix()
-    for document in series:
-        for row in document["files"]:
-            name = row["name"]
-            if name in {relative, f"{key}.vtm"}:
-                values.append(row["time"])
-    _require(bool(values) and len(set(values)) == 1, "Native frame lacks consistent actual-time metadata")
-    return values[0]
+    return _exported_frame(path, vtk, series)[0]
 
 
 def _frames(
@@ -717,11 +791,12 @@ def _frames(
     candidates = sorted(vtk.glob("*/internal.vtu")) + sorted(vtk.glob("*.vtu"))
     found = {}
     for path in candidates:
-        actual = _export_time(path, vtk, series)
+        actual, raw = _exported_frame(path, vtk, series)
         _require(actual in expected and actual not in found, "Native tool exported an extra, duplicate, or changed time")
         fields = fields_by_time[expected[actual]]
         try:
-            mesh = meshio.read(path)
+            # Time identity and mesh/field data come from one checked read.
+            mesh = meshio.read(BytesIO(raw), file_format="vtu")
         except (meshio.ReadError, OSError, ValueError) as error:
             raise DiagnosticConversionError("Native VTU cannot be read as genuine mesh/field data") from error
         _require(len(mesh.points) > 0 and bool(mesh.cells) and np.isfinite(mesh.points).all(), "Native output has missing/non-finite mesh data")
@@ -746,6 +821,8 @@ def _frames(
                     "Native output cell field component mismatch",
                 )
         size, sha, _ = _hash_file(path)
+        _require(size == len(raw) and sha == hashlib.sha256(raw).hexdigest(),
+                 "Native frame changed during validation")
         found[actual] = DiagnosticFrame(expected[actual], actual, path, size, sha, fields)
     _require(set(found) == set(expected), "Native tool did not export every requested recorded time")
     return tuple(found[_time(value)] for value in requested)

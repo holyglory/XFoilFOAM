@@ -1,8 +1,11 @@
+import json
 from pathlib import Path
 
 import pytest
 
-from airfoilfoam.postprocess.diagnostic_times import DiagnosticConversionError, _field, _Patch
+from airfoilfoam.postprocess.diagnostic_times import (
+    DiagnosticConversionError, _export_time, _field, _frames, _Patch,
+)
 from airfoilfoam.postprocess.forces import (
     force_is_steady,
     parse_force_coefficients,
@@ -203,3 +206,215 @@ def test_diagnostic_saved_fields_reject_pattern_or_unknown_patch_names(patch_nam
     patches = (_Patch("sample", "patch", 2), _Patch("emptyPatch", "empty", 0))
     with pytest.raises(DiagnosticConversionError):
         _field(data, "p", "1", 2, patches)
+
+
+def _diagnostic_native_output(tmp_path, rows):
+    # Synthetic tiny mesh, never solver evidence. Only the native header/array
+    # layouts and time spellings mirror the recorded output. Full native proof
+    # belongs to the existing governed diagnostic-times journey.
+    case = tmp_path / "converted"
+    vtk = case / "VTK"
+    vtk.mkdir(parents=True)
+    series = {"file-series-version": "1.0", "files": []}
+    fields_by_time = {}
+    for index, (time_name, displayed, stored) in enumerate(rows):
+        fields = ("U", "p", "T", "rho", "k", "omega", "nut", "alphat")
+        if index:
+            fields += ("yPlus",)
+        fields_by_time[time_name] = fields
+        directory = vtk / f"converted_{index}"
+        directory.mkdir()
+
+        def arrays(count):
+            return "".join(
+                f"<DataArray type='Float32' Name='{name}' format='ascii'"
+                + (" NumberOfComponents='3'" if name == "U" else "")
+                + ">" + " ".join(["1 0 0" if name == "U" else "1"] * count)
+                + "</DataArray>" for name in fields
+            )
+
+        (directory / "internal.vtu").write_text(f"""<?xml version='1.0'?>
+<!-- case='converted' region='region0' time='{time_name}' index='{index}' -->
+<VTKFile type='UnstructuredGrid' version='0.1' byte_order='LittleEndian' header_type='UInt64'>
+<UnstructuredGrid>
+<FieldData><DataArray type='Float32' Name='TimeValue' NumberOfTuples='1' format='ascii'>{displayed}</DataArray></FieldData>
+<Piece NumberOfPoints='3' NumberOfCells='1'>
+<Points><DataArray type='Float32' NumberOfComponents='3' format='ascii'>0 0 0 1 0 0 0 1 0</DataArray></Points>
+<Cells>
+<DataArray type='Int32' Name='connectivity' format='ascii'>0 1 2</DataArray>
+<DataArray type='Int32' Name='offsets' format='ascii'>3</DataArray>
+<DataArray type='UInt8' Name='types' format='ascii'>5</DataArray>
+</Cells>
+<CellData>{arrays(1)}</CellData><PointData>{arrays(3)}</PointData>
+</Piece></UnstructuredGrid></VTKFile>
+""", encoding="ascii")
+        name = f"converted_{index}.vtm"
+        (vtk / name).write_text(f"""<?xml version='1.0'?>
+<!-- time='{displayed}' -->
+<VTKFile type='vtkMultiBlockDataSet' version='1.0' byte_order='LittleEndian' header_type='UInt64'>
+<vtkMultiBlockDataSet><DataSet name='internal' file='converted_{index}/internal.vtu' /></vtkMultiBlockDataSet>
+<FieldData><DataArray type='Float32' Name='TimeValue' NumberOfTuples='1' format='ascii'>{stored}</DataArray></FieldData>
+</VTKFile>
+""", encoding="ascii")
+        series["files"].append({"name": name, "time": float(time_name)})
+    (vtk / "converted.vtm.series").write_text(json.dumps(series), encoding="ascii")
+    return case, fields_by_time, series
+
+
+_NATIVE_DIAGNOSTIC_TIMES = (
+    ("0.0160643059331", "0.0160643", "0.01606430672109127"),
+    ("0.0240962958187", "0.0240963", "0.024096295237541199"),
+)
+
+
+@pytest.mark.parametrize("rows", [
+    _NATIVE_DIAGNOSTIC_TIMES,
+    # Both times have the same Float32/printed value. Keep both exact frames.
+    (_NATIVE_DIAGNOSTIC_TIMES[1], ("0.0240962958188", "0.0240963", "0.024096295237541199")),
+])
+def test_diagnostic_native_frames_keep_exact_times_and_real_field_shapes(tmp_path, rows):
+    from airfoilfoam.postprocess.diagnostic_media import _mesh as media_mesh
+
+    case, fields_by_time, series = _diagnostic_native_output(tmp_path, rows)
+    times = tuple(fields_by_time)
+    frames = _frames(case, times, fields_by_time)
+    assert tuple(frame.source_time for frame in frames) == times
+    assert tuple(frame.actual_time for frame in frames) == tuple(map(float, times))
+    assert len({frame.actual_time for frame in frames}) == len(times)
+    for frame in frames:
+        assert frame.fields == fields_by_time[frame.source_time]
+        # This is the same exact-time check and genuine mesh reader used by
+        # diagnostic_media; no renderer or native process is started here.
+        assert _export_time(frame.vtu_path, case / "VTK", [series]) == frame.actual_time
+        mesh = media_mesh(frame)
+        assert mesh.points.shape == (3, 3)
+        assert len(mesh.cells) == 1
+        assert set(mesh.point_data) == set(mesh.cell_data) == set(frame.fields)
+    assert "yPlus" not in frames[0].fields and "yPlus" in frames[1].fields
+
+
+@pytest.mark.parametrize("anchor", ["header", "series-vtm", "series-vtu", "float64", "none"])
+def test_diagnostic_rounded_native_times_need_independent_exact_identity(tmp_path, anchor):
+    case, fields, series = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    vtk = case / "VTK"
+    path = vtk / "converted_0/internal.vtu"
+    raw = path.read_text(encoding="ascii")
+    if anchor != "header":
+        raw = "\n".join(line for line in raw.splitlines() if not line.startswith("<!--"))
+    if anchor == "float64":
+        raw = raw.replace("type='Float32' Name='TimeValue'", "type='Float64' Name='TimeValue'")
+        raw = raw.replace(">0.0160643</DataArray>", ">0.0160643059331</DataArray>")
+    path.write_text(raw, encoding="ascii")
+    if anchor == "series-vtu":
+        series["files"][0]["name"] = "converted_0/internal.vtu"
+    maps = [series] if anchor.startswith("series-") else []
+    if anchor == "none":
+        with pytest.raises(DiagnosticConversionError, match="consistent actual-time metadata"):
+            _export_time(path, vtk, maps)
+    else:
+        assert _export_time(path, vtk, maps) == float(next(iter(fields)))
+
+
+@pytest.mark.parametrize("suffix", ["vtu", "vtm"])
+@pytest.mark.parametrize("payload", [
+    "<!DOCTYPE VTKFile>",
+    '<!DOCTYPE VTKFile SYSTEM "file:///unread-native-dtd">',
+    '<!DOCTYPE VTKFile [<!ENTITY time "0.0160643059331">]>',
+    '<!DOCTYPE VTKFile [<!ENTITY % external SYSTEM "https://invalid.example/dtd">%external;]>',
+    "<![CDATA[0.0160643]]>",
+    "<!-- arbitrary comment -->",
+    "<!-- time='0.0160643' -->",  # a second native-looking comment is not allowed
+    "<?native arbitrary?>",
+    "&time;", "&#49;", "&amp;",
+])
+def test_diagnostic_native_headers_preserve_xml_declaration_and_entity_refusal(tmp_path, suffix, payload):
+    case, _, series = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    vtk = case / "VTK"
+    frame = vtk / "converted_0/internal.vtu"
+    path = frame if suffix == "vtu" else vtk / "converted_0.vtm"
+    raw = path.read_text(encoding="ascii").replace("<VTKFile", payload + "<VTKFile", 1)
+    path.write_text(raw, encoding="ascii")
+    with pytest.raises(DiagnosticConversionError, match="XML declaration/entity"):
+        _export_time(frame, vtk, [series])
+
+
+@pytest.mark.parametrize("target,old,new", [
+    ("vtu", "time='0.0160643059331'", "time='0.0160643059332'"),
+    ("vtu", "time='0.0160643059331'", "time='0'"),
+    ("vtu", "index='0'", "index='0.0160643059331'"),
+    ("vtu", "region='region0'", "region='other'"),
+    ("vtu", ">0.0160643</DataArray>", ">0.0160644</DataArray>"),
+    ("vtu", ">0.0160643</DataArray>", ">0</DataArray>"),
+    ("vtu", ">0.0160643</DataArray>", ">nan</DataArray>"),
+    ("vtu", ">0.0160643</DataArray>", ">inf</DataArray>"),
+    ("vtu", ">0.0160643</DataArray>", ">0.0160643 0.0160643</DataArray>"),
+    ("vtu", "type='Float32' Name='TimeValue'", "type='Int32' Name='TimeValue'"),
+    ("vtu", "NumberOfTuples='1'", "NumberOfTuples='2'"),
+    ("vtu", "Name='TimeValue' NumberOfTuples='1' format='ascii'", "Name='TimeValue' format='binary'"),
+    ("vtm", "time='0.0160643'", "time='0.0160644'"),
+    ("vtm", ">0.01606430672109127</DataArray>", ">0.0160643059331</DataArray>"),
+    ("vtm", "converted_0/internal.vtu", "converted_1/internal.vtu"),
+    ("vtm", "converted_0/internal.vtu", "../internal.vtu"),
+    ("vtm", "converted_0/internal.vtu", "/internal.vtu"),
+    ("vtm", "converted_0/internal.vtu", "https://invalid.example/internal.vtu"),
+    ("vtm", "<DataSet name='internal'", "<DataSet name='other'"),
+    ("vtm", "</vtkMultiBlockDataSet>",
+     "<DataSet name='internal' file='converted_0/internal.vtu' /></vtkMultiBlockDataSet>"),
+    ("series", "0.0160643059331", "0.0160643059332"),
+])
+def test_diagnostic_native_time_and_map_conflicts_fail_closed(tmp_path, target, old, new):
+    case, _, series = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    vtk = case / "VTK"
+    frame = vtk / "converted_0/internal.vtu"
+    if target == "series":
+        series["files"][0]["time"] = float(new)
+    else:
+        path = frame if target == "vtu" else vtk / "converted_0.vtm"
+        raw = path.read_text(encoding="ascii")
+        assert old in raw
+        path.write_text(raw.replace(old, new, 1), encoding="ascii")
+    with pytest.raises(DiagnosticConversionError):
+        _export_time(frame, vtk, [series])
+
+
+@pytest.mark.parametrize("suffix", ["vtu", "vtm"])
+def test_diagnostic_native_time_metadata_must_be_unambiguous(tmp_path, suffix):
+    case, _, series = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    vtk = case / "VTK"
+    frame = vtk / "converted_0/internal.vtu"
+    path = frame if suffix == "vtu" else vtk / "converted_0.vtm"
+    raw = path.read_text(encoding="ascii")
+    start = raw.index("<DataArray ")
+    end = raw.index("</DataArray>", start) + len("</DataArray>")
+    array = raw[start:end]
+    path.write_text(raw.replace(array, array + array, 1), encoding="ascii")
+    with pytest.raises(DiagnosticConversionError, match="ambiguous time metadata"):
+        _export_time(frame, vtk, [series])
+
+
+def test_diagnostic_native_frames_never_select_a_nearby_requested_time(tmp_path):
+    case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    # Leave only native XML metadata, so this exercises the frame identity check
+    # after series validation. The nearby request shares the rounded TimeValue.
+    (case / "VTK/converted.vtm.series").unlink()
+    nearby = "0.0160643059332"
+    with pytest.raises(DiagnosticConversionError, match="extra, duplicate, or changed time"):
+        _frames(case, (nearby,), {nearby: next(iter(fields.values()))})
+
+
+def test_diagnostic_native_frame_bytes_cannot_change_after_time_validation(tmp_path, monkeypatch):
+    import meshio
+
+    case, fields, _ = _diagnostic_native_output(tmp_path, _NATIVE_DIAGNOSTIC_TIMES[:1])
+    path = case / "VTK/converted_0/internal.vtu"
+    original_read = meshio.read
+
+    def replace_after_read(*args, **kwargs):
+        mesh = original_read(*args, **kwargs)
+        raw = path.read_text(encoding="ascii")
+        path.write_text(raw.replace("time='0.0160643059331'", "time='0.0160643059332'"), encoding="ascii")
+        return mesh
+
+    monkeypatch.setattr(meshio, "read", replace_after_read)
+    with pytest.raises(DiagnosticConversionError, match="Native frame changed during validation"):
+        _frames(case, tuple(fields), fields)
