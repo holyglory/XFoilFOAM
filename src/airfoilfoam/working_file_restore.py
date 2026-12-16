@@ -300,6 +300,10 @@ def original_file(root: Path, rel: str, target: Path, settings):
         headers = {"Retry-After": "2"} if exc.retry else None
         raise HTTPException(exc.status, str(exc), headers=headers) from exc
     if item is None:
+        if not target.is_file():
+            from .processor_file_read import original_processor_file
+
+            return original_processor_file(root, rel, target, settings)
         return None
 
     class LeasedResponse(FileResponse):

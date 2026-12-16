@@ -1211,10 +1211,36 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     assert custody["case_command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "custody"]
     assert custody["cases"] == [{"id": "closed-job-database", "args": [], "postgres": "relation-retention"}]
     closed_driver = DRIVER.with_name("check-closed-retention.sh").read_text()
-    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 3
-    assert 'if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py -q; fi' in closed_driver
-    assert 'exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts' in closed_driver.split('if [ "$1" = custody ]; then', 1)[1].split("\n    fi", 1)[0]
-    assert '    "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- corepack pnpm --filter @aerodb/sweeper exec vitest run --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts\n    exec corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t "delivers an exact physical case beside a retained terminal material diagnostic"' in closed_driver
+    # Every archive-bearing invocation remains visible to this registered
+    # driver check. Preserve all earlier suites and verify the additions in
+    # their actual branch, including the native consumer under apps/sweeper.
+    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 6
+    assert "scratch_name" not in closed_driver
+    wrapper = '"$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- '
+    engine = 'if [ "$1" = engine ]; then exec ' + wrapper + '"$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi'
+    assert engine in closed_driver
+    custody_marker = '    if [ "$1" = custody ]; then\n'
+    assert closed_driver.count(custody_marker) == 1
+    custody, node = closed_driver.split(custody_marker, 1)[1].split("\n    fi\n", 1)
+    custody_commands = [line.strip() for line in custody.splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")]
+    api = 'corepack pnpm --filter @aerodb/api exec vitest run --no-file-parallelism test/processor-working-file-source.test.ts test/processor-working-file-journey.test.ts'
+    worker_suites = ' --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts test/processor-working-file-probe.test.ts test/registered-retention-owner.test.ts'
+    assert custody_commands == [
+        'corepack pnpm --filter @aerodb/db migrate',
+        'corepack pnpm --filter @aerodb/db seed',
+        wrapper + '"$python" -m pytest tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q',
+        wrapper + api,
+        'exec ' + wrapper + 'bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper' + worker_suites,
+    ]
+    node_commands = [line.strip() for line in node.splitlines()
+                     if line.strip() and not line.lstrip().startswith("#")]
+    assert node_commands[:3] == [
+        wrapper + 'corepack pnpm --filter @aerodb/sweeper exec vitest run' + worker_suites,
+        wrapper + api,
+        'exec corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t "delivers an exact physical case beside a retained terminal material diagnostic" ;;',
+    ]
+    assert not any('pytest' in command for command in node_commands)
     retention = {check["name"]: check for check in graphs["closed-progressive-retention"]["check"]}
     for name, mode in (("engine-retention", "engine"), ("retention", "node")):
         assert retention[name]["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", mode]

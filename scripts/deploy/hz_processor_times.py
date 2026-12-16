@@ -18,156 +18,42 @@ from __future__ import annotations
 import contextlib
 from decimal import Context, Decimal, InvalidOperation
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
-import uuid
 
+# A private native stage supplies the reviewed module beside this script.
+# Normal source and package users import the very same file from airfoilfoam.
+if Path(__file__).with_name("processor_file_restore.py").is_file():
+    import processor_file_restore as _contract
+else:
+    from airfoilfoam import processor_file_restore as _contract
 
-MAX_FILES = 50_000
-MAX_CASE_BYTES = 12 * 1024**3
-MAX_MANIFEST_BYTES = 64 * 1024**2
-CHUNK = 1024**2
-PURPOSE = "closed-hz-processor-times"
-ARCHIVE_NAME = "processor.tar.zst"
-MANIFEST_NAME = "evidence_manifest.json"
-SOURCE_KEYS = {
-    "instanceId", "solverId", "engineJobId", "planSha256", "readbackSha256",
-    "scientificSha256", "casePath",
-}
-FILE_KEYS = {"path", "byteSize", "sha256", "mode", "uid", "gid", "mtimeNs"}
-FIELDS = {
-    "rho", "p", "alphat", "omega", "T", "U", "k", "phi", "nut",
-    "uniform/time", "uniform/cumulativeContErr",
-    "uniform/functionObjects/functionObjectProperties",
-}
-FIELD_DIRS = {"uniform", "uniform/functionObjects"}
-SHA = re.compile(r"[0-9a-f]{64}")
-TIME = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
-CASE = re.compile(r"cases/([A-Za-z0-9._-]+)/transient_a(0|[1-9][0-9]*)")
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOATIME
-
-
-def _require(ok, reason):
-    if not ok:
-        raise ValueError(reason)
-
-
-def _canonical(value):
-    return (json.dumps(value, sort_keys=True, separators=(",", ":"),
-                       ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-
-
-def _source(source):
-    _require(type(source) is dict and source.keys() == SOURCE_KEYS, "source keys differ")
-    _require(all(type(v) is str for v in source.values()), "source values must be strings")
-    _require(re.fullmatch(r"[A-Za-z0-9._-]{1,128}", source["instanceId"]), "invalid instanceId")
-    for key in ("solverId", "engineJobId"):
-        try:
-            parsed = uuid.UUID(source[key])
-        except ValueError as exc:
-            raise ValueError(f"invalid {key}") from exc
-        _require(str(parsed) == source[key], f"noncanonical {key}")
-    for key in ("planSha256", "readbackSha256", "scientificSha256"):
-        _require(SHA.fullmatch(source[key]), f"invalid {key}")
-    case = CASE.fullmatch(source["casePath"])
-    _require(case and case[1] not in {".", ".."} and len(case[1]) <= 255,
-             "invalid exact casePath")
-    return dict(source)
-
-
-def _time(value):
-    _require(type(value) is str and len(value) <= 64 and TIME.fullmatch(value),
-             "invalid positive numeric time")
-    try:
-        number = Decimal(value, context=Context(traps=[InvalidOperation]))
-    except InvalidOperation as exc:
-        raise ValueError("invalid numeric time") from exc
-    _require(number.is_finite() and number > 0, "time must be positive and finite")
-    return number
-
-
-def _integer(value, name, minimum=None, maximum=None):
-    _require(type(value) is int and (minimum is None or value >= minimum)
-             and (maximum is None or value <= maximum), f"invalid {name}")
-
-
-def validate_manifest(raw: bytes, source: dict) -> dict:
-    """Validate the hub/HZ wire contract against *operator-verified* provenance.
-
-    No provenance is inferred from configuration or trusted from the sidecar.
-    Reject noncanonical JSON, unknown metadata, aliases, incomplete rank/time
-    coverage, latest fields, unsafe paths, and payloads beyond the pilot caps.
-    Return the parsed manifest; all invalid inputs raise ValueError.
-    """
-    expected_source = _source(source)
-    _require(type(raw) is bytes and 0 < len(raw) <= MAX_MANIFEST_BYTES,
-             "invalid manifest bytes")
-
-    def object_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            _require(key not in result, "duplicate JSON key")
-            result[key] = value
-        return result
-
-    def constant(_):
-        raise ValueError("nonfinite JSON value")
-
-    try:
-        manifest = json.loads(raw.decode("utf-8"), object_pairs_hook=object_pairs,
-                              parse_constant=constant)
-        _require(type(manifest) is dict and manifest.keys() == {
-            "schemaVersion", "purpose", "source", "latestTime", "rankCount", "files",
-        }, "manifest keys differ")
-        _require(_canonical(manifest) == raw, "manifest JSON is not canonical")
-    except (UnicodeError, RecursionError, OverflowError, TypeError) as exc:
-        raise ValueError("invalid manifest JSON") from exc
-    _require(type(manifest["schemaVersion"]) is int and manifest["schemaVersion"] == 1
-             and manifest["purpose"] == PURPOSE, "unsupported manifest purpose/version")
-    _require(_source(manifest["source"]) == expected_source, "manifest source differs")
-    latest = _time(manifest["latestTime"])
-    ranks = manifest["rankCount"]
-    _integer(ranks, "rankCount", 2, 16)
-    files = manifest["files"]
-    _require(type(files) is list and 0 < len(files) <= MAX_FILES, "invalid file count")
-    prefix = expected_source["casePath"] + "/"
-    groups = {rank: {} for rank in range(ranks)}
-    aliases = {latest: manifest["latestTime"]}
-    previous = ""
-    total = 0
-    for row in files:
-        _require(type(row) is dict and row.keys() == FILE_KEYS, "file keys differ")
-        path = row["path"]
-        _require(type(path) is str and path.startswith(prefix) and previous < path,
-                 "file paths must be unique, sorted and inside the exact case")
-        previous = path
-        match = re.fullmatch(r"processor(0|[1-9][0-9]*)/([^/]+)/(.+)", path[len(prefix):])
-        _require(match and match[3] in FIELDS, "unapproved processor member")
-        rank, name, field = int(match[1]), match[2], match[3]
-        _require(rank < ranks, "processor rank outside rankCount")
-        number = _time(name)
-        _require(number < latest, "processor time is not older than latestTime")
-        _require(aliases.setdefault(number, name) == name, "numeric time alias")
-        groups[rank].setdefault(name, set()).add(field)
-        _integer(row["byteSize"], "byteSize", 0, MAX_CASE_BYTES)
-        _require(type(row["sha256"]) is str and SHA.fullmatch(row["sha256"]), "invalid file sha256")
-        _integer(row["mode"], "mode", 0, 0o7777)
-        _integer(row["uid"], "uid", 0, 2**32 - 1)
-        _integer(row["gid"], "gid", 0, 2**32 - 1)
-        _integer(row["mtimeNs"], "mtimeNs")
-        total += row["byteSize"]
-        _require(total <= MAX_CASE_BYTES, "case exceeds 12 GiB")
-    times = set(groups[0])
-    _require(times and all(set(group) == times for group in groups.values()),
-             "incomplete rank/time coverage")
-    _require(all({"U", "p"} <= fields for group in groups.values() for fields in group.values()),
-             "every rank/time requires U and p")
-    return manifest
+# Preserve the companion API used by hz_processor_stage and the custody helper.
+MAX_FILES = _contract.MAX_FILES
+MAX_CASE_BYTES = _contract.MAX_CASE_BYTES
+MAX_MANIFEST_BYTES = _contract.MAX_MANIFEST_BYTES
+CHUNK = _contract.CHUNK
+PURPOSE = _contract.PURPOSE
+ARCHIVE_NAME = _contract.ARCHIVE_NAME
+MANIFEST_NAME = _contract.MANIFEST_NAME
+SOURCE_KEYS = _contract.SOURCE_KEYS
+FILE_KEYS = _contract.FILE_KEYS
+FIELDS = _contract.FIELDS
+FIELD_DIRS = _contract.FIELD_DIRS
+SHA = _contract.SHA
+TIME = _contract.TIME
+CASE = _contract.CASE
+_DIR_FLAGS = _contract._DIR_FLAGS
+_FILE_FLAGS = _contract._FILE_FLAGS
+_require = _contract.require
+_canonical = _contract._json_bytes
+_source = _contract._source
+_time = _contract._time
+_integer = _contract._manifest_integer
+validate_manifest = _contract.validate_manifest
 
 
 def _identity(info):
