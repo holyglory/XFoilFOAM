@@ -101,14 +101,15 @@ export async function progressiveRemoteAdmissionReservedSlots(
   return Number(row.reserved);
 }
 
-export function progressiveRemoteActivePromiseIdsSql(solverId: string) {
+export function progressiveRemoteActivePromiseIdsSql(solverId: string | SQL) {
+  const owner = typeof solverId === "string" ? sql`${solverId}::uuid` : solverId;
   return sql`
     SELECT promise.id FROM sync_sweep_promises promise
     LEFT JOIN progressive_remote_dispatches dispatch ON dispatch.promise_id = promise.id
       AND dispatch.solver_id = promise.registered_solver_id
     LEFT JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = dispatch.sim_job_id
       AND stopped.engine_job_id = dispatch.sim_job_id::text
-    WHERE promise.registered_solver_id = ${solverId}::uuid
+    WHERE promise.registered_solver_id = ${owner}
       AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp()
       AND stopped.sim_job_id IS NULL
   `;

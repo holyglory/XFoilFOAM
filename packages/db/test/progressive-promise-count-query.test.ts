@@ -77,6 +77,15 @@ it("preserves exact active lease membership across ownership, expiry and physica
         "10000000-0000-4000-8000-000000000003",
       ),
     ).toBe(0);
+    // The local-admission selector correlates the same membership query to
+    // each registered worker before applying its promise cap and LIMIT.
+    expect(await transaction.execute(sql`SELECT solver.id,
+      (SELECT count(*)::integer FROM (${progressiveRemoteActivePromiseIdsSql(sql`solver.id`)}) active_promises) AS count
+      FROM (VALUES (${owner}::uuid), ('10000000-0000-4000-8000-000000000003'::uuid)) solver(id)
+      ORDER BY solver.id`)).toEqual([
+      { id: owner, count: expectedCount },
+      { id: "10000000-0000-4000-8000-000000000003", count: 0 },
+    ]);
   });
 });
 

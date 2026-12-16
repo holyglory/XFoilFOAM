@@ -6820,6 +6820,201 @@ describe("progressive CPU admission", () => {
     });
   }, 60_000);
 
+  it("uses spare hub CPUs at the exact remote polar cap while preserving remote preference and admission guards", async () => {
+    await ready(async ({ campaignId, generationId, poolId }) => {
+      const restore = new Error("restore remote-cap local-admission fixture");
+      await expect(db.transaction(async raw => {
+        const connection = raw as unknown as DB;
+        await connection.execute(sql`SET LOCAL jit=off`);
+        await connection.execute(sql`UPDATE sync_api_settings SET enabled=true,remote_solver_enabled=false WHERE id=1`);
+        await connection.execute(sql`UPDATE sweeper_state SET enabled=true,cpu_slots=8,max_concurrent_jobs=8,
+          admission_fence_active=false,disk_admission_blocked=false WHERE id=1`);
+        await connection.execute(sql`INSERT INTO sync_api_permissions(data_type,can_fetch,can_push) VALUES ('sweeps',true,false)
+          ON CONFLICT(data_type) DO UPDATE SET can_fetch=true`);
+        const [setup] = await connection.execute(sql`SELECT revision.snapshot,pool.routing_key
+          FROM progressive_generation_targets target
+          JOIN simulation_preset_revisions revision ON revision.id=target.revision_id
+          JOIN solver_execution_pools pool ON pool.id=${poolId}::uuid
+          WHERE target.generation_id=${generationId}::uuid LIMIT 1`);
+        const pinned = (setup.snapshot as SimulationSetupSnapshot).engine!;
+        const metadata = {
+          progressiveExecution: {
+            version: 1, solverBudgetVersion: 2, meshRecoveryVersion: 1,
+            uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, localTimeStepVersion: 1,
+            engine: { family: pinned.family, distribution: pinned.distribution, version: pinned.releaseVersion,
+              numerics_revision: pinned.numericsRevision, adapter_contract_version: pinned.adapterContractVersion },
+            executionPools: [setup.routing_key],
+          },
+          progressiveExecutionObservedAt: new Date().toISOString(),
+        };
+        const solverId = randomUUID();
+        await connection.execute(sql`INSERT INTO registered_remote_solvers
+          (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,
+            auth_token_hash,credential_version,last_heartbeat_at,metadata)
+          VALUES (${solverId}::uuid,${`${PREFIX}-${solverId}`},'remote polar-cap fixture',96,96,128,
+            ${"c".repeat(64)},1,clock_timestamp()-interval '10 seconds',${JSON.stringify(metadata)}::jsonb)`);
+        const dispatch = await prepareProgressiveRemoteDispatch(connection, solverId);
+        expect(dispatch.kind).toBe("prepared");
+        if (dispatch.kind !== "prepared") throw new Error("Remote cap fixture did not prepare real campaign work");
+        const { envelope } = dispatch;
+        const remoteJobId = envelope.scope.executionId;
+        const [remoteJob] = await connection.execute(sql`SELECT airfoil_id,simulation_preset_revision_id,reference_chord_m
+          FROM sim_jobs WHERE id=${remoteJobId}::uuid`);
+        // Undispatched active leases still count, including a worker whose
+        // intake is storage-blocked. They own no additional solver evidence.
+        const promises = await connection.execute(sql`INSERT INTO sync_sweep_promises
+          (registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
+          SELECT ${solverId}::uuid,${remoteJob.airfoil_id}::uuid,${remoteJob.simulation_preset_revision_id}::uuid,1,
+            clock_timestamp()+interval '1 hour' FROM generate_series(1,127) RETURNING id`);
+        expect(await progressiveRemoteActivePromiseCount(connection, solverId)).toBe(128);
+        const reserved = await progressiveRemoteAdmissionReservedSlots(connection, solverId);
+        expect(reserved).toBeGreaterThan(0);
+        expect(reserved).toBeLessThan(96);
+        const units = () => connection.execute(sql`SELECT unit.* FROM progressive_cfd_units unit
+          JOIN progressive_work work ON work.id=unit.work_id
+          WHERE work.generation_id=${generationId}::uuid ORDER BY unit.id`);
+        const originalUnits = await units();
+        const remoteState = () => connection.execute(sql`SELECT to_jsonb(job) AS job,to_jsonb(dispatch) AS dispatch,
+          to_jsonb(promise) AS promise FROM sim_jobs job
+          JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=job.id
+          JOIN sync_sweep_promises promise ON promise.id=dispatch.promise_id WHERE job.id=${remoteJobId}::uuid`);
+        const originalRemote = await remoteState();
+        // Check the SQL result-cell gate independently of the outer admission
+        // preference. A full worker still owns every exact promised cell.
+        const restoreClaim = new Error("restore exact promised-cell gate probe");
+        await expect(connection.transaction(async rawClaim => {
+          const target = rawClaim as unknown as DB;
+          const [cell] = await target.execute(sql`SELECT * FROM results WHERE sim_job_id=${remoteJobId}::uuid LIMIT 1`);
+          const [claimant] = await target.insert(simJobs).values({
+            airfoilId: String(cell.airfoil_id), bcIds: [String(cell.bc_id)],
+            simulationPresetRevisionId: String(cell.simulation_preset_revision_id),
+            referenceChordM: Number(remoteJob.reference_chord_m),
+            status: "pending", totalCases: 1, admissionCpuSlots: 1,
+          }).returning({ id: simJobs.id });
+          await target.execute(sql`UPDATE results SET status='pending' WHERE id=${cell.id}::uuid`);
+          expect(await claimAoas(target, String(cell.airfoil_id), String(cell.bc_id),
+            String(cell.simulation_preset_revision_id), [Number(cell.aoa_deg)], claimant.id)).toEqual([]);
+          expect(await target.execute(sql`SELECT sim_job_id FROM results WHERE id=${cell.id}::uuid`))
+            .toEqual([{ sim_job_id: remoteJobId }]);
+          await target.execute(sql`UPDATE sync_sweep_promises SET "expiresAt"=now()-interval '1 second'
+            WHERE id=${envelope.promiseId}::uuid`);
+          expect(await claimAoas(target, String(cell.airfoil_id), String(cell.bc_id),
+            String(cell.simulation_preset_revision_id), [Number(cell.aoa_deg)], claimant.id)).toEqual([Number(cell.aoa_deg)]);
+          throw restoreClaim;
+        })).rejects.toBe(restoreClaim);
+        const options = { meshRecoveryVersion: 1, solverBudgetVersion: 2, localTimeStepVersion: 1,
+          uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, owner: "hub-at-remote-polar-cap" };
+        const engine = new EngineClient("http://unused.invalid");
+        const submit = vi.spyOn(engine, "submitPolar").mockImplementation(async request => ({
+          job_id: request.execution_id!, state: "pending", completed_cases: 0, total_cases: request.aoa.angles!.length,
+          engine: { ...request.expected_engine!, build_id: "isolated-hub-polar-cap",
+            application_source_sha256: analysisContentHash({ admission: PREFIX }) },
+        }) as never);
+        async function probe(change: (target: DB) => Promise<unknown>, expected: "idle" | "attempted") {
+          const rollback = new Error("restore one remote-cap admission probe");
+          submit.mockClear();
+          await expect(connection.transaction(async rawProbe => {
+            const target = rawProbe as unknown as DB;
+            await change(target);
+            const result = await admitProgressiveCfdBatch(target, engine, options);
+            expect(result.kind).toBe(expected);
+            if (result.kind === "attempted") {
+              expect(result).toMatchObject({ stage: 2, outcome: { kind: "submitted" } });
+              expect(submit).toHaveBeenCalledOnce();
+              expect(submit.mock.calls[0][0].execution_id).toBe(result.jobId);
+              const [local] = await target.execute(sql`SELECT job.status,job.engine_job_id,job.admission_cpu_slots,
+                target.mach,job.request_payload->'engineRequest' AS request,
+                EXISTS(SELECT FROM progressive_remote_dispatches d WHERE d.sim_job_id=job.id) AS dispatched
+                FROM sim_jobs job JOIN polar_analysis_targets target ON target.id::text=job.request_payload#>>'{progressive,targetId}'
+                WHERE job.id=${result.jobId}::uuid`);
+              expect(local).toMatchObject({ status: "submitted", engine_job_id: result.jobId, dispatched: false });
+              expect(Number(local.mach)).toBeGreaterThanOrEqual(0);
+              expect(Number(local.mach)).toBeLessThan(1);
+              expect(Number(local.admission_cpu_slots)).toBeGreaterThan(0);
+              expect(Number(local.admission_cpu_slots)).toBeLessThanOrEqual(8);
+              expect(local.request).toEqual(JSON.parse(JSON.stringify(submit.mock.calls[0][0])));
+              const attempts = await target.execute(sql`SELECT attempt.token,attempt.unit_id,unit.lease_token,unit.lease_owner,
+                unit.state,unit.attempts,unit.active_seconds,unit.active_budget_seconds
+                FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+                WHERE attempt.sim_job_id=${result.jobId}::uuid ORDER BY unit.id`);
+              expect(attempts.length).toBeGreaterThan(0);
+              for (const attempt of attempts) {
+                expect(attempt).toMatchObject({ lease_token: attempt.token, lease_owner: options.owner,
+                  state: "leased", attempts: 1, active_seconds: 0 });
+                expect(Number(attempt.active_budget_seconds)).toBeGreaterThan(0);
+                expect(envelope.scope.units.some(unit => unit.unitId === attempt.unit_id)).toBe(false);
+              }
+              expect(new Set(attempts.map(attempt => attempt.token)).size).toBe(attempts.length);
+              // A full local CPU budget still holds, even with remote CPU free.
+              await target.execute(sql`UPDATE sweeper_state SET cpu_slots=${Number(local.admission_cpu_slots)},
+                max_concurrent_jobs=${Number(local.admission_cpu_slots)} WHERE id=1`);
+              expect(await admitProgressiveCfdBatch(target, engine, options)).toEqual({ kind: "idle" });
+              expect(submit).toHaveBeenCalledOnce();
+            } else expect(submit).not.toHaveBeenCalled();
+            expect(await target.execute(sql`SELECT id FROM results WHERE sim_job_id IN
+              (SELECT id FROM sim_jobs WHERE campaign_id=${campaignId}::uuid)
+              AND (current_result_attempt_id IS NOT NULL OR cl IS NOT NULL OR cd IS NOT NULL OR cm IS NOT NULL)`)).toEqual([]);
+            expect(await target.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id IN
+              (SELECT id FROM sim_jobs WHERE campaign_id=${campaignId}::uuid)`)).toEqual([]);
+            throw rollback;
+          })).rejects.toBe(rollback);
+          expect(await units()).toEqual(originalUnits);
+          expect(await remoteState()).toEqual(originalRemote);
+          expect(await progressiveRemoteActivePromiseCount(connection, solverId)).toBe(128);
+          expect(await progressiveRemoteAdmissionReservedSlots(connection, solverId)).toBe(reserved);
+        }
+        expect(await prepareProgressiveRemoteDispatch(connection, solverId)).toMatchObject({
+          kind: "waiting", reason: "The worker has reached its assigned polar limit",
+        });
+        await probe(async () => {}, "attempted");
+        await probe(target => target.execute(sql`UPDATE registered_remote_solvers SET max_active_polar_promises=129
+          WHERE id=${solverId}::uuid`), "idle");
+        for (const change of [
+          sql`UPDATE sync_sweep_promises SET "expiresAt"=clock_timestamp()-interval '1 second' WHERE id=${promises[0].id}::uuid`,
+          sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promises[0].id}::uuid`,
+        ]) await probe(async target => {
+          await target.execute(change);
+          expect(await progressiveRemoteActivePromiseCount(target, solverId)).toBe(127);
+        }, "idle");
+        await probe(async target => {
+          await target.execute(sql`UPDATE sim_jobs SET engine_job_id=id::text,engine_state='running',status='running'
+            WHERE id=${remoteJobId}::uuid`);
+          await acknowledgeProgressiveCfdExecutionStop(target, { simJobId: remoteJobId, proof: executionStopProof(remoteJobId) });
+          expect(await progressiveRemoteActivePromiseCount(target, solverId)).toBe(127);
+        }, "idle");
+        // Apply both headroom tests before LIMIT: a full first worker must
+        // not hide another authenticated worker that can accept new work.
+        for (const limit of ["promises", "cpu"] as const) await probe(async target => {
+          if (limit === "cpu") await target.execute(sql`UPDATE registered_remote_solvers SET cpu_budget=${reserved},
+            max_active_polar_promises=129 WHERE id=${solverId}::uuid`);
+          const peer = randomUUID();
+          await target.execute(sql`INSERT INTO registered_remote_solvers
+            (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,
+              auth_token_hash,credential_version,last_heartbeat_at,metadata)
+            SELECT ${peer}::uuid,${`${PREFIX}-${peer}`},'available cap-fixture peer',96,96,128,
+              ${"d".repeat(64)},1,clock_timestamp(),metadata FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+        }, "idle");
+        await probe(target => target.execute(sql`UPDATE registered_remote_solvers SET max_active_polar_promises=0
+          WHERE id=${solverId}::uuid`), "attempted");
+        await probe(target => target.execute(sql`UPDATE registered_remote_solvers SET cpu_budget=${reserved},
+          max_active_polar_promises=129 WHERE id=${solverId}::uuid`), "attempted");
+        await probe(target => target.execute(sql`UPDATE sync_api_settings SET enabled=false WHERE id=1`), "attempted");
+        for (const change of [
+          sql`UPDATE sweeper_state SET enabled=false WHERE id=1`,
+          sql`UPDATE sweeper_state SET admission_fence_active=true WHERE id=1`,
+          sql`UPDATE sweeper_state SET disk_admission_blocked=true WHERE id=1`,
+          sql`UPDATE sync_api_settings SET remote_solver_enabled=true WHERE id=1`,
+          sql`UPDATE sim_campaigns SET status='paused' WHERE id=${campaignId}::uuid`,
+          sql`UPDATE progressive_cfd_units unit SET active_seconds=active_budget_seconds FROM progressive_work work
+            WHERE work.id=unit.work_id AND work.generation_id=${generationId}::uuid AND unit.state='pending'`,
+          sql`UPDATE progressive_cfd_units unit SET retry_after=clock_timestamp()+interval '1 hour' FROM progressive_work work
+            WHERE work.id=unit.work_id AND work.generation_id=${generationId}::uuid AND unit.state='pending'`,
+        ]) await probe(target => target.execute(change), "idle");
+        throw restore;
+      })).rejects.toBe(restore);
+    }, [32.18327, 500]);
+  }, 120_000);
+
   it("holds all progressive CFD without spending attempts until budget enforcement is known", async () => {
     await ready(async ({ generationId }) => {
       const engine = new EngineClient("http://unused.invalid");
