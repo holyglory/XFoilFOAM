@@ -29,6 +29,7 @@ import shutil
 import tarfile
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -2717,7 +2718,7 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
     def make(*, family="pimpleFoam", fidelity="full", mode="saved",
              budgeted=True, n_proc=2, budget_seconds=10.0, resume=True,
              checkpoint_count=1, reconstruction_seconds=None, history_damage=None):
-        case_dir = tmp_path / "source" / "cases" / "publication"
+        case_dir = Path(scratch) / "source" / "cases" / "publication"
         if family == "rhoPimpleFoam":
             request = _make_compressible_saved_case(case_dir, naca0012_selig_text)
             solver = SolverParams.model_validate({**request.solver.model_dump(), "urans_fidelity": fidelity})
@@ -2934,7 +2935,10 @@ def precise_mpi_publication(tmp_path, monkeypatch, naca0012_selig_text):
             restart_fields=fields, checkpoint_names=checkpoint_names,
         )
 
-    return make
+    # Each parameter can create over 100,000 real field files. Release this
+    # fixture's tree at teardown instead of retaining every rank until pytest exits.
+    with TemporaryDirectory(dir=tmp_path, prefix="mpi-") as scratch:
+        yield make
 
 
 @pytest.mark.parametrize("family", ["pimpleFoam", "rhoPimpleFoam"])
