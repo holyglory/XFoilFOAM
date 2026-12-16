@@ -3031,9 +3031,6 @@ async function withFailedRenderMirror(
         expect(receipt).toMatchObject({ version: 2, failureKind: "hard_solver", sequence: attempt.first });
         diagnostics.push(receipt);
       }
-      const receipt = attempt.raw ? rawReceipts.at(-1)! : diagnostics.at(-1)!;
-      await db.execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
-        VALUES(${executionId}::uuid,${attempt.first},${attempt.id}::uuid,${attempt.point},${JSON.stringify(receipt)}::jsonb)`);
     }
     for (const sealed of reports) {
       if (!sealed.report.result) continue;
@@ -3045,6 +3042,15 @@ async function withFailedRenderMirror(
         await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
           VALUES(${executionId}::uuid,${sequence},${attempt.id}::uuid,${source.contentSignature})`);
       }
+    }
+    // Hub receipts reference the exact staged (job, sequence, attempt) row.
+    // Preserve that immediate FK, as in the diagnostic/result fixtures.
+    for (const attempt of attempts) {
+      const receipt = (attempt.raw ? rawReceipts : diagnostics)
+        .find(receipt => receipt.pointContentSignature === attempt.point);
+      expect(receipt, "Every staged attempt has its independently retained hub receipt").toBeDefined();
+      await db.execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+        VALUES(${executionId}::uuid,${attempt.first},${attempt.id}::uuid,${attempt.point},${JSON.stringify(receipt)}::jsonb)`);
     }
     const rollback = new Error("rollback independent rejected-render worker mutation");
     async function fork(operation: (connection: DB) => Promise<void>) {
@@ -3427,7 +3433,124 @@ async function verifyFailedRenderJourney(fixture: FailedRenderFixture, mixed: bo
   expect((await run()).outcome).toBe("no-candidate");
 }
 
+/** Messages, SQL parameters, child-process output and object assertions may
+ * contain credentials or scientific payloads. Emit only diagnostic metadata;
+ * fixed fixture labels and repository source frames identify the failing check.
+ * Flatten it into the aggregate message because Vitest omits nested errors. */
+function failedRenderFailure(label: string, cause: unknown): Error {
+  const scalar = (value: unknown): string => {
+    if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number")
+      return String(value);
+    if (typeof value === "string") {
+      if (["eligible", "reconciled", "no-candidate", "unsettled", "unsettled-reports", "no-terminal-proof", "changed",
+        "inactive-role", "recently-inspected", "checking", "busy",
+        "failed", "rejected", "accepted", "done", "rans", "hard_solver", "infrastructure"].includes(value))
+        return JSON.stringify(value);
+      return `string(length=${value.length}, contents redacted)`;
+    }
+    if (Array.isArray(value)) return `array(length=${value.length}, contents redacted)`;
+    if (typeof value === "object") {
+      const object = value as Record<string, unknown>;
+      const checks = ["outcome", "reports", "failedRenderReceipts"].flatMap(key =>
+        Object.hasOwn(object, key) && (object[key] === null || ["undefined", "string", "boolean", "number"].includes(typeof object[key]))
+          ? [`${key}=${scalar(object[key])}`] : []);
+      return `object(${checks.length ? checks.join(", ") + "; " : ""}contents redacted)`;
+    }
+    return `${typeof value}(redacted)`;
+  };
+  const databaseErrors: Record<string, string> = {
+    "23502": "not-null violation", "23503": "foreign-key violation", "23505": "unique violation",
+    "23514": "check violation", "22P02": "invalid input syntax", "42703": "undefined column",
+    "42P01": "undefined table", "42804": "datatype mismatch", "25P02": "transaction already failed",
+  };
+  const details: string[] = [];
+  const seen = new Set<unknown>();
+  let current = cause;
+  for (let depth = 0; current !== undefined && depth < 4 && !seen.has(current); depth++) {
+    seen.add(current);
+    if (current === null || typeof current !== "object") {
+      details.push(`${depth ? "caused by " : ""}non-Error throw: ${scalar(current)}`);
+      current = undefined;
+      break;
+    }
+    const error = current as Record<string, unknown>;
+    const name = typeof error.name === "string" &&
+      ["Error", "AssertionError", "AggregateError", "TypeError", "RangeError", "SyntaxError", "PostgresError"].includes(error.name)
+      ? error.name : "Error";
+    const fields = [name];
+    if (typeof error.code === "string" && /^[0-9A-Z]{5}$/.test(error.code))
+      fields.push(`SQLSTATE=${error.code}${databaseErrors[error.code] ? ` (${databaseErrors[error.code]})` : ""}`);
+    else if (typeof error.code === "number") fields.push(`exit=${error.code}`);
+    for (const key of ["table_name", "column_name", "constraint_name"])
+      if (typeof error[key] === "string" && /^[a-z][a-z0-9_]{0,95}$/.test(error[key]))
+        fields.push(`${key}=${error[key]}`);
+    for (const key of ["actual", "expected"])
+      if (Object.hasOwn(error, key)) fields.push(`${key}=${scalar(error[key])}`);
+    if (fields.length === 1) fields.push("message redacted");
+    details.push(`${depth ? "caused by " : ""}${fields.join("; ")}`);
+    const frames = typeof error.stack === "string" ? error.stack.slice(-16_384).split("\n")
+      .filter(line => /^\s*at\s/.test(line))
+      .map(line => line.match(/((?:(?:apps\/(?:api|sweeper)|packages\/db)\/)?(?:src|test|test-support)\/[a-zA-Z0-9_./-]+\.[cm]?[jt]sx?:\d+:\d+)(?:\)|$)/)?.[1])
+      .filter((frame): frame is string => frame !== undefined) : [];
+    for (const frame of [...new Set(frames)].slice(0, 3)) details.push(`  at ${frame.slice(0, 180)}`);
+    current = error.cause;
+  }
+  if (!details.length) details.push("non-Error throw: undefined");
+  if (current !== undefined) details.push("[cause chain truncated]");
+  return new Error(`${label.slice(0, 160)}\n${details.join("\n")}`.slice(0, 4096));
+}
+
+function failedRenderAggregate(failures: Error[]) {
+  return new AggregateError(failures, `Rejected-render custody integration failed (${failures.length} scenarios)\n` +
+    failures.map(failure => failure.message).join("\n\n"));
+}
+
 describe("named rejected-render receipt custody over authenticated PostgreSQL integration", () => {
+  it("keeps bounded scenario labels, causes, scalar checks and source frames without private error data", () => {
+    const privateText = "private-render-fixture-sentinel";
+    const databaseError = Object.assign(new Error(`postgresql://fixture:${privateText}@database.invalid/aerodb`), {
+      name: "PostgresError", code: "23503", table_name: "progressive_worker_hub_receipts",
+      constraint_name: "progressive_worker_hub_receipts_source_fk", detail: privateText,
+      stack: `PostgresError: ${privateText}\n    at insert (packages/db/src/progressive-remote-evidence-receipts.ts:45:9)`,
+    });
+    const queryError = new Error(`Failed query: INSERT ${privateText}\nparams: ${privateText}`, { cause: databaseError });
+    const assertionError = Object.assign(new Error(privateText), {
+      name: "AssertionError", actual: "unsettled-reports", expected: "eligible",
+      stack: `AssertionError: ${privateText}\n    at verify (apps/sweeper/test/progressive-terminal-mirror.test.ts:3200:3)`,
+    });
+    const failures = [failedRenderFailure("warm GOE29B custody", queryError),
+      failedRenderFailure("cold mixed GOE369 custody", assertionError),
+      failedRenderFailure("redacted object check", Object.assign(new Error(privateText), {
+        actual: { outcome: "unsettled-reports", reports: 70, authorization: privateText, report: privateText }, expected: privateText,
+      }))];
+    const aggregate = failedRenderAggregate(failures);
+    expect(aggregate.message).toContain("warm GOE29B custody");
+    expect(aggregate.message).toContain("cold mixed GOE369 custody");
+    expect(aggregate.message).toContain("caused by PostgresError; SQLSTATE=23503 (foreign-key violation)");
+    expect(aggregate.message).toContain("table_name=progressive_worker_hub_receipts");
+    expect(aggregate.message).toContain('actual="unsettled-reports"; expected="eligible"');
+    expect(aggregate.message).toContain('actual=object(outcome="unsettled-reports", reports=70; contents redacted)');
+    expect(aggregate.message).toContain("packages/db/src/progressive-remote-evidence-receipts.ts:45:9");
+    expect(aggregate.message).toContain("apps/sweeper/test/progressive-terminal-mirror.test.ts:3200:3");
+    for (const error of [aggregate, ...aggregate.errors]) {
+      expect(error.message).not.toContain(privateText);
+      expect(error.message).not.toContain("postgresql://");
+      expect(error).not.toHaveProperty("cause");
+    }
+    const cyclic = Object.assign(new Error(privateText), { cause: null as unknown, actual: [privateText] });
+    cyclic.cause = cyclic;
+    const bounded = failedRenderFailure("bounded cause", cyclic);
+    expect(bounded.message).toContain("actual=array(length=1, contents redacted)");
+    expect(bounded.message).toContain("[cause chain truncated]");
+    expect(bounded.message.length).toBeLessThanOrEqual(4096);
+    let deep: Error = databaseError;
+    for (let depth = 0; depth < 8; depth++) deep = new Error(privateText, { cause: deep });
+    const truncated = failedRenderFailure("bounded depth", deep);
+    expect(truncated.message).toContain("[cause chain truncated]");
+    expect(truncated.message).not.toContain(privateText);
+    expect(truncated.message.length).toBeLessThanOrEqual(4096);
+  });
+
   it("preserves warm GOE29B and cold mixed GOE369 failures, enforces both independent proofs and all bounded maintenance controls", async () => {
     await withFailedRenderDatabases(async (hub, worker, base) => {
       const [database] = await worker.sql`SELECT current_database() AS name`;
@@ -3437,7 +3560,7 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
       const failures: Error[] = [];
       const scenario = async (label: string, operation: () => Promise<void>) => {
         try { await operation(); }
-        catch (cause) { failures.push(new Error(label, { cause })); }
+        catch (cause) { failures.push(failedRenderFailure(label, cause)); }
       };
       await scenario("warm GOE29B custody", () => withFailedRenderMirror(hosts, { mixed: false }, fixture => verifyFailedRenderJourney(fixture, false)));
       await scenario("cold mixed GOE369 custody", () => withFailedRenderMirror(hosts, { mixed: true, cold: true }, fixture => verifyFailedRenderJourney(fixture, true)));
@@ -3465,7 +3588,7 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
           failedRenderSetSignature: fixture.assignment.terminalReceipt?.failedRenderSetSignature });
         expect(await fixture.snapshot()).toEqual(before);
       }));
-      if (failures.length) throw new AggregateError(failures, "Rejected-render custody integration failed");
+      if (failures.length) throw failedRenderAggregate(failures);
     });
   }, 300_000);
 });
