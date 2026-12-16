@@ -2,9 +2,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -17,7 +18,8 @@ import { createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEviden
 import { NativeProcessorProbe, parseProcessorProbeArguments, probeProcessorWorkingFiles,
   PROCESSOR_PROBE_URL, type ProcessorProbePins, type ProcessorProbeResult } from "../../sweeper/src/processor-working-file-probe";
 import type { ClosedProgressiveBackend, VerifiedArchiveRestore } from "../../sweeper/src/closed-progressive-retention";
-import { processorControlToken, processorFixtureToken } from "./processor-working-file-fixture";
+import { processorControlToken, processorFixtureToken, runProcessorRegistrationCli,
+  type ProcessorRegistrationOutput, type ProcessorRegistrationValue } from "./processor-working-file-fixture";
 import { withArchiveFixture } from "../../sweeper/test/progressive-report-archive-fixture";
 import { progressiveRemoteReportInventory } from "@aerodb/db/progressive-remote-inventory";
 import { env } from "../src/env";
@@ -173,7 +175,7 @@ it("keeps journey diagnostics limited to fixed codes through bounded causes", ()
   expect(safeJourneyGuard(cyclic)).toBe("unclassified");
 });
 
-it("proves one exact registered processor bundle across both Node gateways and both real native restores, then fails closed on tampering and post-transfer changes", async () => {
+it("proves preview and operator registration across both gateways and real native restores, preserving exact PG receipts and rejecting corruption or authority races", async () => {
   if (!process.env.DEVCOORDINATOR_RUN_ID || !process.env.DEVCOORDINATOR_DIAGNOSTICS_DIR)
     throw Error("Processor journey requires its registered isolated PostgreSQL/scratch check");
   // Check the actual pool again before the first fixture SQL access.
@@ -458,6 +460,24 @@ it("proves one exact registered processor bundle across both Node gateways and b
       expect(request.generation).toBe("18446744073709551614");
       expect(request.proofGeneration).toBe("18446744073709551615");
       const expectedFrame = await readFile(join(work, "expected.frame"));
+      async function originalFiles(directory: string): Promise<Record<string, unknown>> {
+        const files: Record<string, unknown> = {};
+        for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+          const path = join(directory, entry.name);
+          if (entry.isDirectory()) files[entry.name] = await originalFiles(path);
+          else {
+            const info = await stat(path, { bigint: true });
+            files[entry.name] = { sha256: sha(await readFile(path)), byteSize: String(info.size),
+              mode: String(info.mode), inode: String(info.ino), mtimeNs: String(info.mtimeNs) };
+          }
+        }
+        return files;
+      }
+      const localOriginals = await originalFiles(join(volume, "jobs", f.job));
+      const processorOriginals = await originalFiles(join(work, "processor-tree"));
+      const ordinaryOriginals = await originalFiles(join(work, "ordinary-tree"));
+      const processorArchive = await readFile(join(work, "processor.tar.zst"));
+      const providerReads = async () => (JSON.parse(await readFile(join(work, "provider-reads.json"), "utf8")) as unknown[]).length;
       expect(expectedFrame.subarray(0, 4).toString()).toBe("XFP1");
       const scopeSize = expectedFrame.readUInt32BE(4), receiptSize = expectedFrame.readUInt32BE(8), manifestSize = expectedFrame.readUInt32BE(12);
       const archiveOffset = 24 + scopeSize + receiptSize + manifestSize;
@@ -467,8 +487,27 @@ it("proves one exact registered processor bundle across both Node gateways and b
       expect(expectedFrame.subarray(24 + scopeSize, 24 + scopeSize + receiptSize).toString()).toContain('"proofObject"');
 
       let ordinaryReads = 0, replayCalls = 0, restored = 0, processorReads = 0;
+      let assertNoCliTransaction = () => {};
+      let corruptCliFrame = false;
+      let afterCliFrame: (() => Promise<void>) | undefined;
+      const cliRequests: string[] = [];
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
         const url = String(input);
+        assertNoCliTransaction();
+        if (url === PROCESSOR_PROBE_URL) {
+          expect(new Headers(init?.headers).get("authorization") === "Bearer " + processorControlToken).toBe(true);
+          expect(init?.redirect).toBe("error");
+          expect(init?.body && typeof init.body === "string").toBe(true);
+          cliRequests.push(String(init?.body));
+          const response = await networkFetch(workerOrigin + "/internal/processor-working-files/source", init);
+          if (response.status !== 200) return response;
+          const bytes = Buffer.from(await response.arrayBuffer());
+          if (corruptCliFrame) bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+          const after = afterCliFrame;
+          afterCliFrame = undefined;
+          await after?.();
+          return new Response(bytes, { status: 200, headers: response.headers });
+        }
         if (url === hubOrigin + "/api/sync/v1/evidence-uploads/" + f.upload + "/download") {
           expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(processorFixtureToken);
           ordinaryReads++;
@@ -633,6 +672,358 @@ it("proves one exact registered processor bundle across both Node gateways and b
       const [classification] = await f.db.execute(sql`SELECT status,valid_for_polar FROM result_attempts WHERE id=${f.attempt}::uuid`);
       expect(classification).toMatchObject({ status: "failed", valid_for_polar: false });
       expect((await readdir(join(volume, "jobs", f.job))).sort()).toEqual(["cases", "status.json"]);
+
+      // Drive the separate operator CLI. The PG fixture stays uncommitted;
+      // the helper supplies its exact session and checks actual read-only mode.
+      // No successful preview is stored or supplied to this command.
+      vi.stubEnv("AIRFOILFOAM_DATA_DIR", volume);
+      async function cli(mode: "--register" | "--verify-registered", pins = request,
+        options: { argument?: string; beforeWrite?: () => Promise<void>; signal?: AbortSignal; onNativeSpawn?: () => void } = {}) {
+        return runProcessorRegistrationCli({ db: f.db, files: backend, volume, mode, pins, ...options,
+          assertNoTransaction: check => { assertNoCliTransaction = check; } });
+      }
+      const cliOutput = (pins: ProcessorProbePins): ProcessorRegistrationOutput => ({
+        version: 1, registered: true, verified: true, casePath: pins.source.casePath,
+        scopeSha256: pins.scopeSha256, receiptSha256: pins.receiptSha256, authorizesCleanup: false,
+      });
+      async function registration() {
+        const [row] = await f.db.execute(sql`SELECT strip_report->'closedProcessorFileRead' AS registrations,
+          strip_report-'closedProcessorFileRead' AS ordinary FROM sim_jobs WHERE id=${f.job}::uuid`);
+        return row as unknown as { registrations: Record<string, ProcessorRegistrationValue> | null; ordinary: unknown };
+      }
+      async function setRegistrations(value: unknown) {
+        await f.db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+          '{closedProcessorFileRead}',${JSON.stringify(value)}::jsonb) WHERE id=${f.job}::uuid`);
+      }
+      async function assertOriginals() {
+        expect(await originalFiles(join(volume, "jobs", f.job))).toEqual(localOriginals);
+        expect(await originalFiles(join(work, "processor-tree"))).toEqual(processorOriginals);
+        expect(await originalFiles(join(work, "ordinary-tree"))).toEqual(ordinaryOriginals);
+        expect(await readFile(join(work, "processor.tar.zst"))).toEqual(processorArchive);
+        expect(await readFile(join(work, "ordinary.tar.zst"))).toEqual(ordinaryBytes);
+        expect(await readFile(join(work, "expected.frame"))).toEqual(expectedFrame);
+        expect(await readFile(originalPath)).toEqual(originalBytes);
+        expect(await readFile(stoppedMarker)).toEqual(markerBytes);
+        expect((await readdir(join(volume, "jobs", f.job))).sort()).toEqual(["cases", "status.json"]);
+        const [classification] = await f.db.execute(sql`SELECT status,valid_for_polar,converged
+          FROM result_attempts WHERE id=${f.attempt}::uuid`);
+        expect(classification).toEqual({ status: "failed", valid_for_polar: false, converged: false });
+      }
+      async function assertRefused(mode: "--register" | "--verify-registered", pins = request,
+        options: Parameters<typeof cli>[2] = {}) {
+        const state = await f.snapshot();
+        const result = await cli(mode, pins, options);
+        expect(result.ok).toBe(false);
+        expect(await f.snapshot()).toEqual(state);
+        await assertOriginals();
+        return result;
+      }
+      const unregistered = await registration();
+      expect(unregistered.registrations).toBeNull();
+      const initialReads = { ordinaryReads, processorReads, restored, replayCalls, requests: cliRequests.length };
+      const notRegistered = await assertRefused("--verify-registered");
+      expect(notRegistered.clients.length).toBeGreaterThan(0);
+      expect(notRegistered.clients.every(pool => pool.readOnly)).toBe(true);
+      expect(notRegistered.writes).toHaveLength(0);
+      expect({ ordinaryReads, processorReads, restored, replayCalls, requests: cliRequests.length }).toEqual(initialReads);
+
+      // A damaged force-pulled bundle cannot create even a provisional entry,
+      // despite the untouched original local processor file and prior preview.
+      corruptCliFrame = true;
+      try { await assertRefused("--register"); } finally { corruptCliFrame = false; }
+      expect((await registration()).registrations).toBeNull();
+      const beforeRegistration = await f.snapshot();
+      const counts = { ordinaryReads, processorReads, restored, replayCalls, provider: await providerReads() };
+      const firstRegistration = await cli("--register");
+      expect(firstRegistration.ok).toBe(true);
+      if (!firstRegistration.ok) throw Error("Processor CLI did not register the fresh verified generation");
+      expect(firstRegistration.receipt).toEqual(cliOutput(request));
+      expect(firstRegistration.writes).toHaveLength(1);
+      expect(ordinaryReads - counts.ordinaryReads).toBe(2);
+      expect(processorReads - counts.processorReads).toBe(1);
+      expect(restored - counts.restored).toBe(2);
+      expect(replayCalls - counts.replayCalls).toBe(2);
+      expect(await providerReads() - counts.provider).toBe(4);
+      const first = await registration();
+      expect(first.ordinary).toEqual(unregistered.ordinary);
+      expect(Object.keys(first.registrations!)).toEqual([request.source.casePath]);
+      const entry = first.registrations![request.source.casePath]!;
+      expect(Object.keys(entry).sort()).toEqual(["authoritySha256", "pins", "proof", "version"]);
+      expect(entry.version).toBe(1);
+      expect(entry.pins).toEqual(request);
+      expect(entry.authoritySha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(entry.proof).toEqual({ ...expected, requestSha256: sha(cliRequests.at(-1)!) });
+      const [exact] = await f.db.execute(sql`SELECT strip_report#>ARRAY['closedProcessorFileRead',${source.casePath}]
+        =${JSON.stringify(entry)}::jsonb AS exact FROM sim_jobs WHERE id=${f.job}::uuid`);
+      expect(exact.exact).toBe(true);
+      // Only the keyed registration may differ, including on the entire job
+      // row; every scientific row, original receipt and remote owner stays exact.
+      const [changedJob] = await f.db.execute(sql`SELECT to_jsonb(j)-'strip_report' AS job
+        FROM sim_jobs j WHERE id=${f.job}::uuid`);
+      const beforeJob = (beforeRegistration.sim_jobs as { row: Record<string, unknown> }[])[0]!.row;
+      const { strip_report: _beforeStrip, ...beforeJobIdentity } = beforeJob;
+      expect(changedJob.job).toEqual(beforeJobIdentity);
+      const { sim_jobs: _beforeJobs, ...beforeOther } = beforeRegistration;
+      const { sim_jobs: _afterJobs, ...afterOther } = await f.snapshot();
+      expect(afterOther).toEqual(beforeOther);
+      await assertOriginals();
+
+      for (const mode of ["--register", "--verify-registered"] as const) {
+        const saved = await f.snapshot();
+        const reads = { ordinaryReads, processorReads, restored, replayCalls, provider: await providerReads() };
+        const replay = await cli(mode);
+        expect(replay.ok).toBe(true);
+        if (!replay.ok) throw Error("Processor CLI rejected its unchanged pinned registration");
+        expect(replay.receipt).toEqual(cliOutput(request));
+        expect(ordinaryReads - reads.ordinaryReads).toBe(2);
+        expect(processorReads - reads.processorReads).toBe(1);
+        expect(restored - reads.restored).toBe(2);
+        expect(replayCalls - reads.replayCalls).toBe(2);
+        expect(await providerReads() - reads.provider).toBe(4);
+        if (mode === "--verify-registered") {
+          expect(replay.clients.every(pool => pool.readOnly)).toBe(true);
+          expect(replay.writes).toHaveLength(0);
+        }
+        expect(await f.snapshot()).toEqual(saved);
+        expect((await registration()).registrations![source.casePath]).toEqual(entry);
+      }
+      // PostgreSQL's JSONB key order must never silently change requestSha256.
+      // Both documented policies are allowed: retain exact input serialization,
+      // or canonicalize it consistently before every registration and replay.
+      const reordered = JSON.stringify(Object.fromEntries(Object.entries({ ...request,
+        source: Object.fromEntries(Object.entries(request.source).reverse()) }).reverse()));
+      const savedBeforeReorder = await f.snapshot();
+      const reorderReplay = await cli("--register", request, { argument: reordered });
+      if (reorderReplay.ok) expect(reorderReplay.receipt).toEqual(cliOutput(request));
+      expect(await f.snapshot()).toEqual(savedBeforeReorder);
+      expect((await registration()).registrations![source.casePath]!.proof.requestSha256).toBe(entry.proof.requestSha256);
+
+      for (const mode of ["--register", "--verify-registered"] as const) {
+        const state = await f.snapshot();
+        const controller = new AbortController();
+        let started = false;
+        try {
+          const cancelled = await cli(mode, request, { signal: controller.signal,
+            onNativeSpawn: () => { started = true; controller.abort(); } });
+          expect(started).toBe(true);
+          expect(cancelled.ok).toBe(false);
+          expect(cancelled.writes).toHaveLength(0);
+        } finally { afterCliFrame = undefined; }
+        expect(await f.snapshot()).toEqual(state);
+        await assertOriginals();
+      }
+
+      // A stored receipt cannot replace fresh ordinary validation and remote
+      // authentication on verify or on an idempotent register invocation.
+      for (const mode of ["--register", "--verify-registered"] as const) {
+        corruptCliFrame = true;
+        try { await assertRefused(mode); } finally { corruptCliFrame = false; }
+        const missingProof = { ...request, proofGeneration: "18446744073709551614" };
+        await assertRefused(mode, missingProof);
+      }
+      await assertRefused("--register", request, { argument: JSON.stringify({ ...request, preview: expected }) });
+      await assertRefused("--register", request, { argument: JSON.stringify({ ...request, authorizesRegistration: true }) });
+
+      // Never normalize, replace or discard malformed pre-existing metadata,
+      // including a different case. JSONB itself supplies exact durable equality.
+      const malformed = [null, [], false, { [source.casePath]: null }, { [source.casePath]: { ...entry, version: 2 } },
+        { [source.casePath]: { ...entry, proof: { ...entry.proof, verified: false } } },
+        { [source.casePath]: { ...entry, proof: { ...entry.proof, requestSha256: "0".repeat(64) } } },
+        { [source.casePath]: { ...entry, pins: { ...request, generation: "1" } } },
+        { [source.casePath]: { ...entry, authoritySha256: "0".repeat(64) } },
+        { [source.casePath]: entry, "cases/another/transient_a0": { version: 99 } }];
+      for (const invalid of malformed) {
+        await setRegistrations(invalid);
+        try {
+          await assertRefused("--register");
+          await assertRefused("--verify-registered");
+        } finally { await setRegistrations(first.registrations); }
+      }
+      // Missing ownership, a replaced engine identity, and a live native source
+      // remain failures even though the same stored registration exists.
+      for (const change of [
+        { apply: () => f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=NULL WHERE id=1`),
+          undo: () => f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${f.solver}::uuid WHERE id=1`) },
+        { apply: () => f.db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${f.solver}::uuid`),
+          undo: () => f.db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=NULL WHERE id=${f.solver}::uuid`) },
+        { apply: () => f.db.execute(sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${f.job}::uuid`),
+          undo: () => f.db.execute(sql`UPDATE sim_jobs SET engine_job_id=${f.job} WHERE id=${f.job}::uuid`) },
+      ]) {
+        await change.apply();
+        try { await assertRefused("--register"); await assertRefused("--verify-registered"); }
+        finally { await change.undo(); }
+      }
+      for (const mode of ["--register", "--verify-registered"] as const) {
+        const state = await f.snapshot();
+        afterCliFrame = async () => {
+          await writeFile(stoppedMarker, JSON.stringify({ job_id: f.job, state: "running", process_count: 1 }));
+        };
+        try { expect((await cli(mode)).ok).toBe(false); }
+        finally { afterCliFrame = undefined; await writeFile(stoppedMarker, markerBytes); }
+        expect(await f.snapshot()).toEqual(state);
+      }
+
+      for (const boundary of ["ordinary-completion", "active-ingestion"] as const) {
+        let closureState: Awaited<ReturnType<typeof f.snapshot>> | undefined;
+        afterCliFrame = async () => {
+          if (boundary === "ordinary-completion") await f.db.execute(sql`UPDATE sim_jobs SET
+            strip_report=jsonb_set(strip_report,'{closedProgressiveFiles,complete}','false'::jsonb) WHERE id=${f.job}::uuid`);
+          else await f.db.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
+            ingest_lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=${f.job}::uuid`);
+          closureState = await f.snapshot();
+        };
+        try {
+          const refused = await cli("--verify-registered");
+          expect(refused.ok).toBe(false);
+          expect(refused.writes).toHaveLength(0);
+          expect(closureState).toBeDefined();
+          expect(await f.snapshot()).toEqual(closureState);
+        } finally {
+          afterCliFrame = undefined;
+          await f.db.execute(sql`UPDATE sim_jobs SET ingest_lease_token=NULL,ingest_lease_expires_at=NULL,
+            strip_report=jsonb_set(strip_report,'{closedProgressiveFiles,complete}','true'::jsonb) WHERE id=${f.job}::uuid`);
+        }
+      }
+
+      // Mutate the exact stored entry after a genuine transfer, before fresh
+      // verify finishes. The command must reread the database, remain read-only
+      // and leave the other writer's value byte-for-byte intact in JSONB.
+      // This remains structurally valid with the same pins and authority;
+      // only exact full-proof comparison detects the competing archive stamp.
+      const conflictingEntry = { ...entry, proof: { ...entry.proof, archiveSha256: "0".repeat(64) } };
+      let actorState: Awaited<ReturnType<typeof f.snapshot>> | undefined;
+      afterCliFrame = async () => {
+        await setRegistrations({ [source.casePath]: conflictingEntry });
+        actorState = await f.snapshot();
+      };
+      try {
+        const changedDuringVerify = await cli("--verify-registered");
+        expect(changedDuringVerify.ok).toBe(false);
+        expect(changedDuringVerify.writes).toHaveLength(0);
+        expect(actorState).toBeDefined();
+        expect(await f.snapshot()).toEqual(actorState);
+      } finally { afterCliFrame = undefined; await setRegistrations(first.registrations); }
+
+      // A separate real bundle for another case yields a genuine sibling
+      // receipt. It must survive replay and conflicting CAS attempts untouched.
+      const siblingWork = join(work, "sibling-native");
+      await mkdir(siblingWork);
+      const siblingSource = { ...source, casePath: source.casePath.replace(/transient_a0$/, "transient_a1") };
+      expect(siblingSource.casePath).not.toBe(source.casePath);
+      await writeFile(join(siblingWork, "source.json"), JSON.stringify(siblingSource));
+      const siblingEngine = spawn(python, ["-B", helper, "serve", siblingWork],
+        { cwd: siblingWork, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+      siblingEngine.stderr!.resume();
+      const siblingExit = once(siblingEngine, "exit");
+      const siblingLines = createInterface({ input: siblingEngine.stdout! });
+      let siblingTimer: ReturnType<typeof setTimeout> | undefined;
+      const firstEngineUrl = env.engineUrl;
+      try {
+        const line = await Promise.race([once(siblingLines, "line").then(([line]) => String(line)),
+          siblingExit.then(() => { throw Error("Sibling native source exited before readiness"); }),
+          new Promise<never>((_done, fail) => {
+            siblingTimer = setTimeout(() => fail(Error("Sibling native source readiness deadline")), 30_000);
+            siblingTimer.unref();
+          })]);
+        clearTimeout(siblingTimer);
+        const siblingReady = JSON.parse(line) as Ready;
+        const siblingOriginals = await originalFiles(join(siblingWork, "processor-tree"));
+        const siblingArchive = await readFile(join(siblingWork, "processor.tar.zst"));
+        expect(siblingReady.port).toBeGreaterThan(0);
+        env.engineUrl = `http://127.0.0.1:${siblingReady.port}`;
+        const siblingRegistered = await cli("--register", siblingReady.pins);
+        expect(siblingRegistered.ok).toBe(true);
+        if (!siblingRegistered.ok) throw Error("Processor CLI did not retain the independently verified sibling case");
+        expect(siblingRegistered.receipt).toEqual(cliOutput(siblingReady.pins));
+        const siblings = await registration();
+        expect(Object.keys(siblings.registrations!).sort()).toEqual([source.casePath, siblingSource.casePath].sort());
+        expect(siblings.registrations![source.casePath]).toEqual(entry);
+        expect(siblings.registrations![siblingSource.casePath]!.pins).toEqual(siblingReady.pins);
+        expect(siblings.registrations![siblingSource.casePath]!.proof).toEqual({ ...expected,
+          requestSha256: sha(cliRequests.at(-1)!), sourceSha256: sha(JSON.stringify(Object.fromEntries(
+            Object.entries(siblingSource).sort(([a], [b]) => a.localeCompare(b)))) + "\n"),
+          scopeSha256: siblingReady.pins.scopeSha256, receiptSha256: siblingReady.pins.receiptSha256,
+          manifestSha256: siblingReady.manifestSha256, archiveSha256: siblingReady.archiveSha256,
+          memberSetSha256: siblingReady.memberSetSha256 });
+        env.engineUrl = firstEngineUrl;
+        const sibling = siblings.registrations![siblingSource.casePath]!;
+        for (const race of ["conflicting-case", "settings-owner", "replaced-engine"] as const) {
+          await setRegistrations({ [siblingSource.casePath]: sibling });
+          let raced = false;
+          actorState = undefined;
+          try {
+            const rejected = await cli("--register", request, { beforeWrite: async () => {
+              raced = true;
+              if (race === "conflicting-case") await setRegistrations({
+                [siblingSource.casePath]: sibling, [source.casePath]: conflictingEntry });
+              if (race === "settings-owner") await f.db.execute(sql`UPDATE sync_api_settings
+                SET remote_solver_registered_id=NULL WHERE id=1`);
+              if (race === "replaced-engine") await f.db.execute(sql`UPDATE sim_jobs
+                SET engine_job_id=${randomUUID()} WHERE id=${f.job}::uuid`);
+              actorState = await f.snapshot();
+            } });
+            expect(raced).toBe(true);
+            expect(rejected.ok).toBe(false);
+            expect(rejected.writes).toHaveLength(0);
+            expect(await f.snapshot()).toEqual(actorState);
+            expect((await registration()).registrations![siblingSource.casePath]).toEqual(sibling);
+          } finally {
+            await f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${f.solver}::uuid WHERE id=1`);
+            await f.db.execute(sql`UPDATE sim_jobs SET engine_job_id=${f.job} WHERE id=${f.job}::uuid`);
+            await setRegistrations(siblings.registrations);
+          }
+        }
+        const saved = await f.snapshot();
+        expect(await run()).toEqual(expected); // preview remains unchanged after registration
+        expect(await f.snapshot()).toEqual(saved);
+        expect((await registration()).ordinary).toEqual(unregistered.ordinary);
+        expect(await originalFiles(join(siblingWork, "processor-tree"))).toEqual(siblingOriginals);
+        expect(await readFile(join(siblingWork, "processor.tar.zst"))).toEqual(siblingArchive);
+        await assertOriginals();
+      } finally {
+        clearTimeout(siblingTimer);
+        env.engineUrl = firstEngineUrl;
+        let kill: ReturnType<typeof setTimeout> | undefined;
+        try {
+          if (siblingEngine.exitCode === null && siblingEngine.signalCode === null) {
+            siblingEngine.kill("SIGTERM");
+            kill = setTimeout(() => {
+              if (siblingEngine.exitCode === null && siblingEngine.signalCode === null) siblingEngine.kill("SIGKILL");
+            }, 5_000);
+            kill.unref();
+          }
+          await siblingExit;
+        } finally { clearTimeout(kill); siblingLines.close(); }
+      }
+
+      // Even the independent subprocess must reject unpinned/operator-unsafe
+      // arguments before opening a database or contacting either peer.
+      const require = createRequire(import.meta.url);
+      for (const args of [["--register"], ["--verify-registered", "{}"], ["--preview", JSON.stringify(request)],
+        ["--register", JSON.stringify(request), "--cleanup"], ["--register", JSON.stringify(expected)]]) {
+        let code: number | undefined, stdout = "", stderr = "";
+        try {
+          const result = await executeFile(actualProcess.execPath, ["--import", require.resolve("tsx"),
+            join(root, "apps/sweeper/src/processor-working-file-registration-cli.ts"), ...args], {
+            cwd: work, env: { ...fixtureDatabaseEnv, PATH: childEnv.PATH, NODE_ENV: "test",
+              AIRFOILFOAM_DEPLOYMENT_ROLE: "remote-solver", AIRFOILFOAM_RETENTION_PYTHON: python,
+              AIRFOILFOAM_DATA_DIR: volume, ENGINE_CONTROL_PLANE_TOKEN: processorControlToken },
+            timeout: 15_000, maxBuffer: 4096,
+          });
+          stdout = result.stdout; stderr = result.stderr; code = 0;
+        } catch (caught) {
+          const child = caught as { code?: unknown; stdout?: unknown; stderr?: unknown };
+          code = typeof child.code === "number" ? child.code : undefined;
+          stdout = typeof child.stdout === "string" ? child.stdout : "invalid-output";
+          stderr = typeof child.stderr === "string" ? child.stderr : "invalid-output";
+        }
+        expect(code).toBe(1);
+        expect(stdout.length).toBe(0);
+        expect(stderr.trim().split("\n").length).toBe(1);
+        expect(stderr.trim() === "Processor working-file registration refused or did not complete").toBe(true);
+        expect([processorControlToken, processorFixtureToken, fixtureDatabaseEnv.PGPASSWORD,
+          fixtureDatabaseEnv.DATABASE_URL].every(secret => !stderr.includes(secret))).toBe(true);
+      }
     }));
   } finally {
     clearTimeout(readinessTimer);

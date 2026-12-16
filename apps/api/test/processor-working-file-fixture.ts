@@ -1,4 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import * as childProcess from "node:child_process";
+import { expect, vi } from "vitest";
+import * as databaseModule from "@aerodb/db";
+import * as databaseClientModule from "@aerodb/db/client";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { ClosedProgressiveBackend } from "../../sweeper/src/closed-progressive-retention";
+import type { ProcessorProbePins, ProcessorProbeResult } from "../../sweeper/src/processor-working-file-probe";
 import { sql } from "drizzle-orm";
 import {
   signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
@@ -153,4 +161,195 @@ export async function withProcessorSourceFixture(
     await run({ db, job: f.executionId, solver, promise: f.promiseId, upload, attempt: canonical.resultAttemptId,
       assignment, report, body, headers, snapshot });
   });
+}
+
+export type ProcessorRegistrationValue = {
+  version: 1; pins: ProcessorProbePins; authoritySha256: string; proof: ProcessorProbeResult;
+};
+export type ProcessorRegistrationOutput = {
+  version: 1; registered: true; verified: true; casePath: string;
+  scopeSha256: string; receiptSha256: string; authorizesCleanup: false;
+};
+
+/** Run the actual operator entry point against the journey's migrated PG session.
+ * Its fixture is uncommitted, so an independent CLI pool cannot see it. Only
+ * pool construction and the existing stopped-service replay wiring are replaced;
+ * every authority query, native restore, remote byte probe and CAS runs normally.
+ * Each requested read-only pool really executes with transaction_read_only=on.
+ */
+export async function runProcessorRegistrationCli(options: {
+  db: DB; files: ClosedProgressiveBackend; volume: string;
+  mode: "--register" | "--verify-registered"; pins: ProcessorProbePins;
+  argument?: string; signal?: AbortSignal;
+  beforeWrite?: () => Promise<void>;
+  onNativeSpawn?: () => void;
+  assertNoTransaction: (check: () => void) => void;
+}) {
+  const parentProcess = process;
+  const events = new EventEmitter();
+  let exitCode: number | undefined, transactions = 0, closedPools = 0;
+  let writeHook = options.beforeWrite;
+  const clients: { readOnly: boolean }[] = [], writes: string[] = [];
+  const violations: string[] = [];
+  const requireGuard = (condition: boolean, code: string) => {
+    if (!condition) { violations.push(code); throw Error("Processor CLI journey boundary was violated"); }
+  };
+  const output: string[] = [], errors: string[] = [];
+  const children: { child: childProcess.ChildProcess; closed: Promise<void>; done: boolean }[] = [];
+  const trackedSpawn = (command: string, args: readonly string[], input: childProcess.SpawnOptions) => {
+    requireGuard(transactions === 0, "native-probe-transaction-across-io");
+    const child = childProcess.spawn(command, args, input);
+    const state = { child, closed: Promise.resolve(), done: false };
+    state.closed = new Promise<void>(done => child.once("close", () => { state.done = true; done(); }));
+    children.push(state);
+    if (args.some(arg => arg.includes("airfoilfoam.processor_file_probe"))) options.onNativeSpawn?.();
+    return child;
+  };
+  const log = vi.spyOn(console, "log").mockImplementation((...values: unknown[]) => {
+    output.push(values.length === 1 && typeof values[0] === "string" ? values[0] : "invalid-output");
+  });
+  const error = vi.spyOn(console, "error").mockImplementation((...values: unknown[]) => {
+    errors.push(values.length === 1 && typeof values[0] === "string" ? values[0] : "invalid-output");
+  });
+  const assertNoTransaction = () => {
+    requireGuard(transactions === 0, "transaction-across-io");
+  };
+  options.assertNoTransaction(assertNoTransaction);
+  vi.stubGlobal("process", new Proxy(parentProcess, {
+    get(target, key) {
+      if (key === "argv") return [parentProcess.execPath, "processor-working-file-registration-cli.ts",
+        options.mode, options.argument ?? JSON.stringify(options.pins)];
+      if (key === "exitCode") return exitCode;
+      if (key === "once") return events.once.bind(events);
+      if (key === "on") return events.on.bind(events);
+      if (key === "removeListener") return events.removeListener.bind(events);
+      return Reflect.get(target, key);
+    },
+    set(target, key, value) {
+      if (key === "exitCode") { exitCode = value as number | undefined; return true; }
+      return Reflect.set(target, key, value);
+    },
+  }));
+  const abort = () => events.emit("SIGTERM");
+  options.signal?.addEventListener("abort", abort, { once: true });
+  async function readOnly<T>(operation: (tx: DB) => Promise<T>): Promise<T> {
+    const rollback = new Error("Rollback CLI read-only session view");
+    let value: T | undefined, failed = false, failure: unknown;
+    try {
+      await options.db.transaction(async transaction => {
+        const tx = transaction as unknown as DB;
+        await tx.execute(sql`SELECT set_config('transaction_read_only','on',true)`);
+        const [mode] = await tx.execute(sql`SELECT current_setting('transaction_read_only') AS mode`);
+        if (mode.mode !== "on") throw Error("Processor CLI lost its read-only database session");
+        try { value = await operation(tx); } catch (caught) { failed = true; failure = caught; }
+        throw rollback;
+      });
+    } catch (caught) { if (caught !== rollback) throw caught; }
+    if (failed) throw failure;
+    return value as T;
+  }
+  function facade(db: DB, readOnlyPool: boolean, transaction = false): DB {
+    return new Proxy(db, { get(target, key) {
+      if (key === "execute") return async (...args: Parameters<DB["execute"]>) => {
+        const query = new PgDialect().sqlToQuery(args[0]);
+        if (/^\s*(?:UPDATE|INSERT|DELETE|TRUNCATE|ALTER|DROP|CREATE)\b/i.test(query.sql)) {
+          // SQL/parameters and pool options never enter assertion output.
+          requireGuard(!readOnlyPool, "read-only-write");
+          requireGuard(/\bUPDATE\s+(?:"?public"?\.)?"?sim_jobs"?\s+(?:(?:AS\s+)?\w+\s+)?SET\s+strip_report\s*=/i.test(query.sql), "non-registration-write");
+          requireGuard(query.sql.includes("closedProcessorFileRead") || query.params.includes("closedProcessorFileRead"), "wrong-receipt-write");
+          writes.push(query.sql);
+        }
+        if (readOnlyPool && !transaction) return readOnly(tx => Promise.resolve(tx.execute(...args)));
+        return target.execute(...args);
+      };
+      if (key === "transaction") return async (callback: (tx: DB) => Promise<unknown>) => {
+        // A competing actor changes real PG state after the proof and before
+        // the writer's short transaction acquires its locks. Its change lives
+        // outside that savepoint and must survive the rejected CAS unchanged.
+        if (!readOnlyPool && !transaction) {
+          const hook = writeHook;
+          writeHook = undefined;
+          await hook?.();
+        }
+        transactions++;
+        try {
+          if (readOnlyPool && !transaction) return await readOnly(tx => callback(facade(tx, true, true)));
+          const [prior] = await target.execute(sql`SELECT current_setting('idle_in_transaction_session_timeout') AS timeout`);
+          try { return await target.transaction(tx => callback(facade(tx as unknown as DB, readOnlyPool, true))); }
+          finally {
+            // Pool closure would discard this per-session setting in the real
+            // process. A released fixture savepoint must not poison its parent.
+            await target.execute(sql`SELECT set_config('idle_in_transaction_session_timeout',${String(prior.timeout)},true)`);
+          }
+        } finally { transactions--; }
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  }
+  const createFixtureClient = (input: Parameters<typeof databaseModule.createClient>[0] = {}) => {
+    // Never open a second connection or fall back to a developer database.
+    requireGuard(input.url === undefined || input.url === parentProcess.env.DATABASE_URL, "wrong-database");
+    const readOnlyPool = input.connection?.default_transaction_read_only === "on";
+    clients.push({ readOnly: readOnlyPool });
+    return { db: facade(options.db, readOnlyPool), sql: { end: async () => { closedPools++; } } };
+  };
+  class FixtureRetentionFiles {
+    constructor(volume: string) { requireGuard(volume === options.volume, "wrong-results-volume"); }
+    available() { return true; }
+    reclaimClosedProgressiveFiles(...args: Parameters<ClosedProgressiveBackend["reclaimClosedProgressiveFiles"]>) {
+      assertNoTransaction();
+      return options.files.reclaimClosedProgressiveFiles(...args);
+    }
+    restoreArchive(...args: Parameters<NonNullable<ClosedProgressiveBackend["restoreArchive"]>>) {
+      assertNoTransaction();
+      if (!options.files.restoreArchive) throw Error("Journey native archive restore is required");
+      return options.files.restoreArchive(...args);
+    }
+    discard() { requireGuard(false, "native-discard"); }
+    strip() { requireGuard(false, "native-strip"); }
+  }
+  vi.resetModules();
+  vi.doMock("@aerodb/db", () => ({ ...databaseModule, createClient: createFixtureClient }));
+  vi.doMock("@aerodb/db/client", () => ({ ...databaseClientModule, createClient: createFixtureClient }));
+  vi.doMock("../../sweeper/src/retention-files", () => ({ RetentionFiles: FixtureRetentionFiles }));
+  vi.doMock("node:child_process", () => ({ ...childProcess, spawn: trackedSpawn }));
+  try {
+    await import("../../sweeper/src/processor-working-file-registration-cli");
+    expect(children.every(child => child.done)).toBe(true);
+    expect(violations).toEqual([]);
+    expect(transactions).toBe(0);
+    expect(closedPools).toBe(clients.length);
+    expect(events.listenerCount("SIGTERM") + events.listenerCount("SIGINT")).toBe(0);
+    const sensitive = [processorFixtureToken, processorControlToken,
+      parentProcess.env.DATABASE_URL, parentProcess.env.PGPASSWORD].filter((value): value is string => Boolean(value));
+    expect([...output, ...errors].every(line => sensitive.every(value => !line.includes(value)))).toBe(true);
+    if (exitCode && exitCode !== 0) {
+      expect(output.length).toBe(0);
+      expect(errors.length).toBe(1);
+      expect(errors.every(line => line === "Processor working-file registration refused or did not complete")).toBe(true);
+      return { ok: false as const, clients, writes };
+    }
+    expect(errors.length).toBe(0);
+    expect(output.length).toBe(1);
+    let receipt: unknown;
+    try { receipt = JSON.parse(output[0]!); } catch { throw Error("Processor CLI omitted its single JSON receipt"); }
+    return { ok: true as const, receipt: receipt as ProcessorRegistrationOutput, clients, writes };
+  } finally {
+    options.signal?.removeEventListener("abort", abort);
+    vi.doUnmock("@aerodb/db");
+    vi.doUnmock("@aerodb/db/client");
+    vi.doUnmock("../../sweeper/src/retention-files");
+    vi.doUnmock("node:child_process");
+    await Promise.allSettled(children.filter(state => !state.done).map(async state => {
+      state.child.kill("SIGTERM");
+      const timer = setTimeout(() => { if (!state.done) state.child.kill("SIGKILL"); }, 1000);
+      timer.unref();
+      try { await state.closed; } finally { clearTimeout(timer); }
+    }));
+    vi.stubGlobal("process", parentProcess);
+    options.assertNoTransaction(() => {});
+    log.mockRestore();
+    error.mockRestore();
+  }
 }
