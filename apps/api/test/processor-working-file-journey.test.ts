@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import Fastify from "fastify";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
@@ -22,6 +22,7 @@ import { processorControlToken, processorFixtureToken, runProcessorRegistrationC
   type ProcessorRegistrationOutput, type ProcessorRegistrationValue } from "./processor-working-file-fixture";
 import { withArchiveFixture } from "../../sweeper/test/progressive-report-archive-fixture";
 import { progressiveRemoteReportInventory } from "@aerodb/db/progressive-remote-inventory";
+import { processorRegistrationAuthorityQuery } from "@aerodb/db/processor-working-file-registration";
 import { env } from "../src/env";
 
 // Both gateway services use the same rolled-back, migrated PG fixture. The
@@ -77,6 +78,68 @@ const root = fileURLToPath(new URL("../../../", import.meta.url));
 const helper = join(root, "apps/api/test/processor-working-file-journey-fixture.py");
 const sha = (raw: string | Buffer) => createHash("sha256").update(raw).digest("hex");
 const executeFile = promisify(execFile);
+
+// Preserve the original OR-based closure as an independent PG oracle. This
+// deliberately has no indexed path predicates or UNIONs: an optimization must
+// return the same complete rows and exact digests, including ambiguous owners.
+function legacyProcessorAuthorityDigests(pins: ProcessorProbePins): SQL {
+  const attempts = sql`SELECT a.id FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id`;
+  const attemptRows = sql`r.result_attempt_id IN (${attempts})`;
+  const jobRows = sql`r.sim_job_id=j.id`;
+  const prefix = sql`('jobs/'||j.id::text||'/%')`;
+  const mediaIds = sql`SELECT m.id FROM result_media m WHERE m.result_attempt_id IN (${attempts}) OR m.storage_key LIKE ${prefix}`;
+  const rows = (table: string, where: SQL, value: SQL = sql`to_jsonb(r)`) => sql`(
+    SELECT encode(sha256(convert_to(coalesce(string_agg(stamp,'' ORDER BY stamp),''),'UTF8')),'hex')
+    FROM (SELECT encode(sha256(convert_to((${value})::text,'UTF8')),'hex') AS stamp
+      FROM ${sql.identifier(table)} r WHERE ${where}) stamps)`;
+  const identity = sql`jsonb_build_object('job',j.id,'createdAt',j."createdAt",'engine',j.engine_job_id,
+    'request',j.request_payload,'status',j.status,'files',j.strip_report->'closedProgressiveFiles',
+    'read',j.strip_report->'closedWorkingFileRead','instance',cfg.instance_id,
+    'solver',cfg.remote_solver_registered_id,'upstream',cfg.upstream_base_url,
+    'promise',jsonb_build_array(p.id,p.registered_solver_id,p.source_base_url))`;
+  const state = sql`jsonb_build_object(
+    'job',jsonb_build_object('id',j.id,'createdAt',j."createdAt",'engine',j.engine_job_id,
+      'request',j.request_payload,'status',j.status,'parent',j.parent_job_id,
+      'finished',j."finishedAt",'ingested',j."ingestedAt",'stripped',j.stripped_at,
+      'files',j.strip_report->'closedProgressiveFiles','read',j.strip_report->'closedWorkingFileRead'),
+    'settings',jsonb_build_object('instance',cfg.instance_id,'solver',cfg.remote_solver_registered_id,
+      'upstream',cfg.upstream_base_url,'enabled',cfg.enabled,'mode',cfg.sync_mode,
+      'solverEnabled',cfg.remote_solver_enabled,'paused',cfg.remote_solver_transfer_paused,
+      'cpu',cfg.remote_solver_cpu_budget,'claims',cfg.remote_solver_claim_size,
+      'heartbeat',cfg.remote_solver_heartbeat_interval_seconds,'token',cfg.remote_solver_auth_token),
+    'promise',to_jsonb(p),
+    'permissions',${rows("sync_api_permissions", sql`r.data_type IN ('evidence_artifacts','sweeps')`)},
+    'reports',${rows("progressive_worker_reports", jobRows, sql`jsonb_build_array(r.sequence,r.content_signature,
+      r.assignment_signature,r.stopped_engine_job_id,r.acknowledged_at)`)},
+    'attempts',${rows("result_attempts", sql`r.id IN (${attempts})`)},
+    'results',${rows("results", sql`r.id IN (SELECT a.result_id FROM result_attempts a
+      WHERE a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id)`)},
+    'staged',${rows("progressive_worker_evidence_attempts", jobRows)},
+    'hub',${rows("progressive_worker_hub_receipts", jobRows)},
+    'archives',${rows("progressive_worker_archive_receipts", jobRows)},
+    'reclaims',${rows("progressive_worker_archive_reclaims", jobRows)},
+    'artifacts',${rows("solver_evidence_artifacts", sql`${attemptRows} OR r.sim_job_id=j.id
+      OR r.engine_job_id=j.engine_job_id OR r.storage_key LIKE ${prefix}`)},
+    'references',${rows("remote_asset_references", sql`${attemptRows} OR r.local_storage_key LIKE ${prefix}
+      OR r.cached_storage_key LIKE ${prefix}`)},
+    'fieldRenders',${rows("field_render_cache", sql`r.storage_key LIKE ${prefix}`)},
+    'packedArchives',${rows("attempt_evidence_archives", attemptRows)},
+    'packedEvents',${rows("attempt_evidence_read_events", attemptRows)},
+    'packedProjections',${rows("attempt_evidence_read_projections", attemptRows)},
+    'media',${rows("result_media", sql`${attemptRows} OR r.storage_key LIKE ${prefix}`)},
+    'mediaBindings',${rows("result_media_storage_bindings", sql`r.result_media_id IN (${mediaIds})`)},
+    'mediaBlobs',${rows("result_media_blobs", sql`r.id IN (SELECT b.blob_id FROM result_media_storage_bindings b
+      WHERE b.result_media_id IN (${mediaIds}))`)},
+    'classifications',${rows("result_classifications", attemptRows)},
+    'cfdEvidence',${rows("progressive_cfd_evidence", attemptRows)}
+  )`;
+  return sql`SELECT encode(sha256(convert_to((${identity})::text,'UTF8')),'hex') AS authority_sha256,
+    encode(sha256(convert_to((${state})::text,'UTF8')),'hex') AS state_sha256
+    FROM sim_jobs j JOIN sync_api_settings cfg ON cfg.id=1
+    JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+    WHERE j.id=${pins.source.engineJobId}::uuid`;
+}
+
 type Remote = ProgressiveEvidenceCustodyReceipt["remote"];
 type Ordinary = { remote: Remote; memberSetSha256: string; memberCount: number;
   sample: { path: string; sha256: string; byteSize: number }; files: number; bytes: number };
@@ -495,6 +558,106 @@ it("proves preview, registration and registered native reads across both gateway
       expect(request.source).toEqual(source);
       expect(request.generation).toBe("18446744073709551614");
       expect(request.proofGeneration).toBe("18446744073709551615");
+      // Exercise the real authority SELECT in this migrated journey fixture.
+      // Roll back ambiguous/path-only rows before ordinary native validation;
+      // they must affect the closure stamp, never become accepted evidence.
+      const authoritySnapshot = await f.snapshot();
+      const rollbackAuthority = new Error("Rollback authority selection regression");
+      await expect(f.db.transaction(async transaction => {
+        const tx = transaction as unknown as DB;
+        type Digests = { authority_sha256: string; state_sha256: string };
+        async function compareAuthority() {
+          const actual = await tx.execute<Digests>(processorRegistrationAuthorityQuery(request, "off"));
+          const expected = await tx.execute<Digests>(legacyProcessorAuthorityDigests(request));
+          expect(actual).toHaveLength(1);
+          expect(expected).toHaveLength(1);
+          expect(actual[0]!.authority_sha256).toBe(expected[0]!.authority_sha256);
+          expect(actual[0]!.state_sha256).toBe(expected[0]!.state_sha256);
+          return actual[0]!;
+        }
+        const baseline = await compareAuthority();
+        const otherEngine = randomUUID(), rootKey = "jobs/" + f.job;
+        for (const [sim, engine, aoa] of [[null, f.job, 1.125], [f.job, otherEngine, 1.25]] as const) {
+          await tx.execute(sql`INSERT INTO result_attempts
+            (result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status,valid_for_polar,converged)
+            VALUES(${canonical.resultId}::uuid,${String(ownerAttempt.airfoil_id)}::uuid,
+              ${String(ownerAttempt.bc_id)}::uuid,${aoa},${sim}::uuid,${engine},'failed',false,false)`);
+        }
+        // The original artifact already matches attempt, job, engine AND path.
+        // Two additional identities share its path with NULL/disagreeing owners.
+        async function addArtifact(key: string, attempt: string | null = null,
+          sim: string | null = null, engine: string | null = null) {
+          const id = randomUUID();
+          await tx.execute(sql`INSERT INTO solver_evidence_artifacts
+            (id,result_id,result_attempt_id,sim_job_id,engine_job_id,airfoil_id,kind,storage_key,mime_type,sha256,byte_size)
+            VALUES(${id}::uuid,${attempt ? canonical.resultId : null}::uuid,${attempt}::uuid,${sim}::uuid,${engine},
+              ${String(ownerAttempt.airfoil_id)}::uuid,'engine_bundle',${key},'application/zstd',${sha(id)},1)`);
+        }
+        const collisionKey = rootKey + "/" + directory + "/engine_evidence.tar.zst";
+        await addArtifact(collisionKey);
+        await addArtifact(collisionKey, null, null, otherEngine);
+        await addArtifact("outside/attempt", f.attempt);
+        await addArtifact("outside/job", null, f.job);
+        await addArtifact("outside/engine", null, null, f.job);
+        const owned = await compareAuthority();
+        expect(owned.authority_sha256).toBe(baseline.authority_sha256);
+        expect(owned.state_sha256).not.toBe(baseline.state_sha256);
+        // One reference is reached through attempt, local path and cached path.
+        await tx.execute(sql`UPDATE remote_asset_references SET cached_storage_key=local_storage_key
+          WHERE result_attempt_id=${f.attempt}::uuid`);
+        async function addReference(local: string, cached: string | null, attempt: string | null = null) {
+          await tx.execute(sql`INSERT INTO remote_asset_references
+            (local_kind,result_id,result_attempt_id,local_storage_key,cached_storage_key,remote_download_url,mime_type)
+            VALUES('evidence_artifact',${canonical.resultId}::uuid,${attempt}::uuid,${local},${cached},
+              'https://example.invalid/authority-fixture','application/octet-stream')`);
+        }
+        await addReference(rootKey + "/local-reference", "outside/local-cache");
+        await addReference("outside/cached-reference", rootKey + "/cached-reference");
+        await addReference("outside/attempt-reference", null, f.attempt);
+        async function addRender(key: string) {
+          const id = randomUUID();
+          await tx.execute(sql`INSERT INTO field_render_cache
+            (id,result_id,field,params_hash,params,storage_key,mime_type,sha256,byte_size)
+            VALUES(${id}::uuid,${canonical.resultId}::uuid,'pressure',${sha(id)},'{}'::jsonb,
+              ${key},'image/png',${sha(id)},1)`);
+        }
+        await addRender(rootKey + "/"); // LIKE's empty suffix remains included.
+        async function addMedia(key: string, attempt: string | null = null) {
+          const id = randomUUID();
+          await tx.execute(sql`INSERT INTO result_media
+            (id,result_id,result_attempt_id,kind,field,role,storage_key,mime_type,render_profile_key)
+            VALUES(${id}::uuid,${canonical.resultId}::uuid,${attempt}::uuid,'image','pressure','instantaneous',
+              ${key},'image/png',${"authority:" + id})`);
+          return id;
+        }
+        const blob = randomUUID();
+        await tx.execute(sql`INSERT INTO result_media_blobs
+          (id,bucket,object_key,generation,mime_type,sha256,byte_size,crc32c,verified_at)
+          VALUES(${blob}::uuid,'processor-authority-fixture',${"authority/" + blob},
+            '18446744073709551615','image/png',${sha(blob)},1,'AAAAAA==',clock_timestamp())`);
+        for (const [key, attempt] of [[rootKey + "/overlapping.png", f.attempt],
+          [rootKey + "/path-only.png", null], ["outside/attempt.png", f.attempt]] as const) {
+          const id = await addMedia(key, attempt);
+          await tx.execute(sql`INSERT INTO result_media_storage_bindings(result_media_id,blob_id,local_storage_key)
+            VALUES(${id}::uuid,${blob}::uuid,${key})`);
+        }
+        // All three media paths must retain their bindings, and their shared
+        // blob must be hashed once. Distinct collisions must not be collapsed.
+        const overlapping = await compareAuthority();
+        expect(overlapping.authority_sha256).toBe(baseline.authority_sha256);
+        expect(overlapping.state_sha256).not.toBe(owned.state_sha256);
+        for (const key of [rootKey, rootKey + "-sibling/file", "prefix/" + rootKey + "/file",
+          "jobs/" + otherEngine + "/file"]) {
+          await addArtifact(key);
+          await addReference(key, key);
+          await addRender(key);
+          await addMedia(key);
+        }
+        const excluded = await compareAuthority();
+        expect(excluded.state_sha256).toBe(overlapping.state_sha256);
+        throw rollbackAuthority;
+      })).rejects.toBe(rollbackAuthority);
+      expect(await f.snapshot()).toEqual(authoritySnapshot);
       const expectedFrame = await readFile(join(work, "expected.frame"));
       async function originalFiles(directory: string): Promise<Record<string, unknown>> {
         const files: Record<string, unknown> = {};
