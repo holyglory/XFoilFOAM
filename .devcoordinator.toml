@@ -6673,7 +6673,7 @@ tier="development"
 after=["native-proof"]
 timeout_seconds=240
 command=["/usr/bin/python3","-B","scripts/dev/verify-diagnostic-times.py","collect"]
-retained_artifacts=[{name="recorded-fields",path=".codex-artifacts/diagnostic-times-private/output",max_bytes=4294967296}]
+retained_artifacts=[{name="recorded-fields",path=".codex-artifacts/diagnostic-times-private/output/operator/media",max_bytes=134217728}]
 [[test.diagnostic-times.check]]
 name="cleanup"
 tier="development"
