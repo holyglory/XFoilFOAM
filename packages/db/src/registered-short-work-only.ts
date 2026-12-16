@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
+import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressive-cfd-numerical-recovery";
+import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 
 export const REGISTERED_SHORT_WORK_ONLY_POLICY = "subsonic-fast-whole-group-v1";
 export const REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY = "subsonic-fast-targeted-only-v1";
@@ -233,13 +235,14 @@ export function registeredShortWorkOnlyCandidateSql(input: {
   if (policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY) {
     if (!input.solverId || !UUID.test(input.solverId))
       throw new Error("Targeted short-work-only admission requires the exact registered solver");
-    return sql`work.stage=2 AND EXISTS (SELECT FROM polar_analysis_targets bounded_target
+    return sql`work.stage=2 AND ${effectiveProgressiveStageSql()}=2
+      AND EXISTS (SELECT FROM polar_analysis_targets bounded_target
         WHERE bounded_target.id=work.target_id AND bounded_target.mach>=0 AND bounded_target.mach<1)
       AND EXISTS (SELECT FROM (SELECT ${input.recipe} AS value, ${input.recoveryParent} AS parent_id,
         ${input.budget}-unit.active_seconds AS seconds) original_recipe WHERE (
         SELECT count(*) BETWEEN 1 AND ${Math.min(input.maximumCases, SHORT_WORK_ONLY_MAX_CASES)}
           AND bool_and(coalesce(${input.budget}-unit.active_seconds>0
-            AND ${input.budget}-unit.active_seconds<=${SHORT_WORK_ONLY_MAX_SECONDS}
+            AND ${input.budget}-unit.active_seconds<=${PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds}
             AND ${input.recipe}=original_recipe.value AND ${input.recoveryParent}=original_recipe.parent_id
             ${input.requireUniformBudget ? sql`AND ${input.budget}-unit.active_seconds=original_recipe.seconds` : sql``}
             AND ${targetedRecoveryReadySql(input.recipe, input.solverId)}
@@ -341,9 +344,10 @@ async function assertTargetedShortWorkOnlyDispatch(
           AND execution.recipe=${recipe} AND child.parent_job_id=claimed_plan.parent_job_id
           AND claimed_plan.id=(SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=unit.id ORDER BY ordinal DESC LIMIT 1)) AS current_claim
     FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+    JOIN progressive_generations generation ON generation.id=work.generation_id
     JOIN polar_analysis_targets target ON target.id=work.target_id
     WHERE work.generation_id=${scope.generationId}::uuid AND work.target_id=${scope.targetId}
-      AND work.stage=2 AND ${targetedRemainingSql("unit")}
+      AND work.stage=2 AND ${effectiveProgressiveStageSql()}=2 AND ${targetedRemainingSql("unit")}
     ORDER BY unit.id LIMIT ${SHORT_WORK_ONLY_MAX_CASES + 1}
   `);
   const parent = group[0]?.parent_id;
@@ -352,6 +356,8 @@ async function assertTargetedShortWorkOnlyDispatch(
     return !owned || row.state !== "leased" || !row.live || row.lease_token !== owned.token
       || Number(row.aoa_deg) !== owned.alpha || row.mach == null || !Number.isFinite(Number(row.mach))
       || Number(row.mach)<0 || Number(row.mach)>=1 || row.continuation || row.parent_id !== parent
-      || row.ready !== true || row.current_claim !== true || Number(row.seconds) !== owned.activeBudgetSeconds;
+      || row.ready !== true || row.current_claim !== true
+      || Number(row.seconds) > PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds
+      || Number(row.seconds) !== owned.activeBudgetSeconds;
   })) throw new RegisteredShortWorkOnlyWait("Targeted short-work-only mode requires the unchanged whole ready targeted FAST recovery group and registered parent owner");
 }
