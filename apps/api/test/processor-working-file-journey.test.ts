@@ -631,8 +631,9 @@ it("proves preview, registration and registered native reads across both gateway
           return id;
         }
         const blob = randomUUID();
+        // Migration 0103 retains this required timestamp's quoted camel-case name.
         await tx.execute(sql`INSERT INTO result_media_blobs
-          (id,bucket,object_key,generation,mime_type,sha256,byte_size,crc32c,verified_at)
+          (id,bucket,object_key,generation,mime_type,sha256,byte_size,crc32c,"verifiedAt")
           VALUES(${blob}::uuid,'processor-authority-fixture',${"authority/" + blob},
             '18446744073709551615','image/png',${sha(blob)},1,'AAAAAA==',clock_timestamp())`);
         for (const [key, attempt] of [[rootKey + "/overlapping.png", f.attempt],
