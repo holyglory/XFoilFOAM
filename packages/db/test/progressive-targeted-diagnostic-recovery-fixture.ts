@@ -387,6 +387,9 @@ export async function verifyTargetedDiagnosticRetries(
     const created = await plans(connection,envelope);
     expect(created).toHaveLength(expectedEligible);
     expect(created.map(plan => plan.unit_id).sort()).toEqual(eligibleUnits.map(unit => unit.unitId).sort());
+    const [stop] = await connection.execute(sql`SELECT proof,proof_signature FROM progressive_cfd_execution_stops
+      WHERE sim_job_id=${envelope.scope.executionId}::uuid`);
+    expect(stop.proof_signature).toBe(analysisContentHash(stop.proof));
     for (const plan of created) {
       const original = originalRecipes.find(unit => unit.id === plan.unit_id)!;
       const source = envelope.scope.units.find(unit => unit.unitId === plan.unit_id)!;
@@ -395,7 +398,20 @@ export async function verifyTargetedDiagnosticRetries(
         scope: "targeted",reason: options.failure,diagnostic_attempt_id: null,
         diagnostic_point_content_signature: point.contentSignature,diagnostic_signature: expect.stringMatching(/^[a-f0-9]{64}$/) });
       const receipt = parent.receipts.find(receipt => receipt.pointContentSignature === point.contentSignature)!;
-      expect(plan.diagnostic_signature).toBe(analysisContentHash(receipt));
+      const receiptSignature = analysisContentHash(receipt);
+      const expectedSignature = analysisContentHash({
+        attemptToken: source.token,executionId: envelope.scope.executionId,
+        pointContentSignature: point.contentSignature,receiptSignature,failureKind: options.failure,recipe: original.recipe,
+        reference: {
+          kind: options.failure === "material_domain" ? "material_diagnostic" : "failure_diagnostic",
+          failureKind: options.failure,executionId: envelope.scope.executionId,sequence: parent.earlier.sequence,
+          reportContentSignature: analysisContentHash(parent.earlier),pointContentSignature: point.contentSignature,
+          aoaDeg: source.alpha,engineCaseSlug: point.point.case_slug ?? null,
+        },
+        receipt,assignmentSignature: envelope.contentSignature,stopSignature: stop.proof_signature,
+      });
+      expect(plan.diagnostic_signature).toBe(expectedSignature);
+      expect(plan.diagnostic_signature).not.toBe(receiptSignature);
       expect(plan.recipe).toEqual(options.failure === "material_domain"
         ? progressiveMaterialDomainRecipe(original.recipe as Record<string,unknown>,2)
         : { ...progressiveUnsteadyRecipe(original.recipe as Record<string,unknown>,"hard_solver"),uransFidelity: "precalc" });
@@ -460,7 +476,12 @@ async function verifyGuards(db: DB, parent: Awaited<ReturnType<typeof diagnostic
     ["diagnostic time exceeds charged attempt",db => db.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=6 WHERE sim_job_id=${executionId}::uuid`)],
     ["hard attempt ceiling",db => db.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id IN (${unitIds(envelope)})`)],
     ["unknown missing attempt history",db => db.execute(sql`UPDATE progressive_cfd_units SET attempts=attempts+1 WHERE id IN (${unitIds(envelope)})`)],
-    ["precise work",db => db.execute(sql`UPDATE progressive_work SET stage=3 WHERE id=(SELECT work_id FROM progressive_cfd_units WHERE id=${unitId}::uuid)`)],
+    ["precise work",async db => {
+      // The generation already owns a stage-3 row. Isolate this deliberately
+      // inconsistent read model so the refusal reaches the stage guard.
+      await shadow(db,"progressive_work");
+      await db.execute(sql`UPDATE progressive_work SET stage=3 WHERE id=(SELECT work_id FROM progressive_cfd_units WHERE id=${unitId}::uuid)`);
+    }],
     ["precise unit purpose",db => db.execute(sql`UPDATE progressive_cfd_units SET purpose='precise' WHERE id IN (${unitIds(envelope)})`)],
     ["parent not settled",db => db.execute(sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${executionId}::uuid`)],
     ["new ingestion owner",db => db.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
@@ -508,20 +529,23 @@ async function verifyGuards(db: DB, parent: Awaited<ReturnType<typeof diagnostic
     expect(await protectedState(scoped,envelope),label).toEqual(before);
     expect(await plans(scoped,envelope),label).toEqual([]);
   });
-  await rollback(db,"Restore incompatible prior targeted plans",async scoped => {
-    for (const unit of envelope.scope.units) {
-      const point = progressiveReportedPointSources(parent.earlier.result!).find(source => source.point.aoa_deg === unit.alpha)!;
-      const [original] = await scoped.execute(sql`SELECT recipe FROM progressive_cfd_units WHERE id=${unit.unitId}::uuid`);
-      const recipe = { ...progressiveUnsteadyRecipe(original.recipe as Record<string,unknown>,"hard_solver"),uransFidelity: "precalc" };
-      await scoped.execute(sql`INSERT INTO progressive_cfd_recovery_plans
-        (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_point_content_signature,diagnostic_signature,scope,reason,recipe)
-        VALUES(${unit.unitId}::uuid,1,${unit.token}::uuid,${executionId}::uuid,${point.contentSignature},${"f".repeat(64)},
-          'targeted','hard_solver',${JSON.stringify(recipe)}::jsonb)`);
-    }
-    const existing = await plans(scoped,envelope);
-    await expectNoAdmission(scoped,envelope);
-    expect(await plans(scoped,envelope)).toEqual(existing);
-  });
+  for (const signatureKind of ["foreign","receipt-only"] as const)
+    await rollback(db,`Restore incompatible prior targeted plans: ${signatureKind}`,async scoped => {
+      for (const unit of envelope.scope.units) {
+        const point = progressiveReportedPointSources(parent.earlier.result!).find(source => source.point.aoa_deg === unit.alpha)!;
+        const [original] = await scoped.execute(sql`SELECT recipe FROM progressive_cfd_units WHERE id=${unit.unitId}::uuid`);
+        const recipe = { ...progressiveUnsteadyRecipe(original.recipe as Record<string,unknown>,"hard_solver"),uransFidelity: "precalc" };
+        const receipt = parent.receipts.find(receipt => receipt.pointContentSignature === point.contentSignature)!;
+        const diagnosticSignature = signatureKind === "receipt-only" ? analysisContentHash(receipt) : "f".repeat(64);
+        await scoped.execute(sql`INSERT INTO progressive_cfd_recovery_plans
+          (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_point_content_signature,diagnostic_signature,scope,reason,recipe)
+          VALUES(${unit.unitId}::uuid,1,${unit.token}::uuid,${executionId}::uuid,${point.contentSignature},${diagnosticSignature},
+            'targeted','hard_solver',${JSON.stringify(recipe)}::jsonb)`);
+      }
+      const existing = await plans(scoped,envelope);
+      await expectNoAdmission(scoped,envelope);
+      expect(await plans(scoped,envelope)).toEqual(existing);
+    });
   for (const accepted of [false,true]) await rollback(db,`Restore ${accepted ? "accepted" : "rejected"} raw history`,async scoped => {
     // Deliberately conflicting isolated read models. A diagnostic receipt
     // cannot acquire physical-attempt authority, accepted or rejected.

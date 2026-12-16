@@ -1814,7 +1814,14 @@ async function cfdEvidenceFixture(
   } else {
     const baseline = (await claim([1]))!;
     generationId = baseline.generationId;
-    await storeNeuralFoilPrediction(db, baseline, predictionFixture(baseline));
+    await storeNeuralFoilPrediction(db, baseline, {
+      ...predictionFixture(baseline),
+      ...(dispatchFixture.minimumCriticalMach != null ? {
+        compressibility_diagnostics: {
+          critical_mach: baseline.angles.map(() => dispatchFixture.minimumCriticalMach),
+        },
+      } : {}),
+    });
     for (let remaining = extraSpeeds.length; remaining > 0; remaining -= 1) {
       const nextBaseline = (await claim([1]))!;
       await storeNeuralFoilPrediction(
@@ -11134,8 +11141,10 @@ describe("bounded progressive numerical recovery", () => {
     speed: number,
     angles: number[],
     verify: (envelope: Awaited<ReturnType<typeof bindProgressiveRemoteDispatch>>["envelope"]) => Promise<void>,
+    minimumCriticalMach?: number,
   ) {
-    const fixture = await cfdEvidenceFixture(speed, 2, [], angles, false, undefined, { chordM: 1.19402 }, angles.length, true);
+    const fixture = await cfdEvidenceFixture(speed, 2, [], angles, false, undefined, { chordM: 1.19402 }, angles.length,
+      true, false, 1, { minimumCriticalMach });
     expect(fixture.leases.map((unit) => unit.alpha).sort((a, b) => a - b)).toEqual(angles);
     const [job] = await db.select().from(simJobs).where(eq(simJobs.id, fixture.composed.jobId));
     const [admission] = await db.select({ enabled: sweeperState.enabled }).from(sweeperState).where(eq(sweeperState.id, 1));
@@ -11178,19 +11187,22 @@ describe("bounded progressive numerical recovery", () => {
   }, 240_000);
 
   it.each([
-    { label: "simpleFoam hard failure", speed: 32.19471, failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: true },
-    { label: "rhoSimpleFoam hard failure", speed: 166.19472, failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
-    { label: "first rhoSimpleFoam material failure", speed: 166.19473, failure: "material_domain" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
-    { label: "one trailing proven cancellation", speed: 32.19474, failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: true, guards: false },
-    { label: "latest of two hard failures", speed: 32.19478, failure: "hard_solver" as const, physicalFailures: 2 as const, trailingNoStart: false, guards: false },
-    { label: "reported sibling recovers while an omitted angle remains ineligible", speed: 32.19479, failure: "hard_solver" as const, omitLast: true, guards: false },
-    { label: "second material failure remains ineligible", speed: 166.19480, failure: "material_domain" as const, physicalFailures: 2 as const, expectIneligible: true, guards: false },
-    { label: "two proven cancellations exhaust the limit", speed: 32.19481, failure: "hard_solver" as const, trailingNoStart: true, secondNoStart: true, expectIneligible: true, guards: false },
+    { label: "simpleFoam hard failure", speed: 32.19471, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: true },
+    { label: "rhoSimpleFoam hard failure", speed: 166.19472, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
+    { label: "first rhoSimpleFoam material failure", speed: 166.19473, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
+    { label: "low-Mach rhoSimpleFoam material failure with unknown sonic margin", speed: 32.19486, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, physicalFailures: 1 as const, guards: false },
+    { label: "one trailing proven cancellation", speed: 32.19474, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: true, guards: false },
+    { label: "latest of two hard failures", speed: 32.19478, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, physicalFailures: 2 as const, trailingNoStart: false, guards: false },
+    { label: "reported sibling recovers while an omitted angle remains ineligible", speed: 32.19479, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, omitLast: true, guards: false },
+    { label: "second material failure remains ineligible", speed: 166.19480, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, physicalFailures: 2 as const, expectIneligible: true, guards: false },
+    { label: "two proven cancellations exhaust the limit", speed: 32.19481, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, trailingNoStart: true, secondNoStart: true, expectIneligible: true, guards: false },
   ])("uses only eligible targeted diagnostics through real claim and composition ($label)", async options => {
     const { verifyTargetedDiagnosticRetries } = await import("./progressive-targeted-diagnostic-recovery-fixture");
     // Both angles lie outside the original-sweep promotion interval.
-    await withFreshDiagnosticExecution(options.speed, [-4, 9], envelope =>
-      verifyTargetedDiagnosticRetries(db,envelope,options));
+    await withFreshDiagnosticExecution(options.speed, [-4, 9], async envelope => {
+      expect(envelope.request.solver?.flow_solver_family).toBe(options.solverFamily);
+      await verifyTargetedDiagnosticRetries(db,envelope,options);
+    }, options.minimumCriticalMach);
   }, 240_000);
 
   it.each(["infrastructure", "deterministic_mesh"] as const)(
@@ -11210,14 +11222,16 @@ describe("bounded progressive numerical recovery", () => {
   }, 240_000);
 
   it.each([
-    { label: "material failure from simpleFoam", speed: 32.19482, failure: "material_domain" as const },
-    { label: "supersonic target", speed: 400.19483, failure: "hard_solver" as const },
-    { label: "unstructured error text", speed: 32.19484, failure: "hard_solver" as const, unstructured: true },
-    { label: "omitted terminal point", speed: 32.19485, failure: "hard_solver" as const, omitTerminal: true },
+    { label: "material failure from simpleFoam", speed: 32.19482, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "material_domain" as const },
+    { label: "supersonic target", speed: 400.19483, minimumCriticalMach: undefined, solverFamily: "rhoPimpleFoam", failure: "hard_solver" as const },
+    { label: "unstructured error text", speed: 32.19484, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, unstructured: true },
+    { label: "omitted terminal point", speed: 32.19485, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, omitTerminal: true },
   ])("refuses an ineligible targeted diagnostic ($label)", async options => {
     const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
-    await withFreshDiagnosticExecution(options.speed, [-4, 9], envelope =>
-      verifyTargetedDiagnosticRefusal(db,envelope,options));
+    await withFreshDiagnosticExecution(options.speed, [-4, 9], async envelope => {
+      expect(envelope.request.solver?.flow_solver_family).toBe(options.solverFamily);
+      await verifyTargetedDiagnosticRefusal(db,envelope,options);
+    }, options.minimumCriticalMach);
   }, 240_000);
 
   it.each(["inline","jsonl","shared-result-v1"] as const)("recovers an authenticated mixed RANS promotion from a fresh stage-2 execution (archived=%s)", async (format) => {

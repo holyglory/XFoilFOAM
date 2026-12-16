@@ -96,7 +96,7 @@ function candidates(state: TargetedDiagnosticState): Candidate[] {
     // them from preparation cannot authorize another angle in their place.
     const diagnostic = state.diagnostics.filter(receipt => receipt.sim_job_id===state.simJobId && receipt.aoa_deg===unit.aoa_deg);
     if (diagnostic.length!==1 || !((diagnostic[0].receipt.version===2 && diagnostic[0].receipt.failureKind==="hard_solver") ||
-      (diagnostic[0].receipt.version===1 && physical.length===1))) continue;
+      (diagnostic[0].receipt.version===1 && physical.length===1 && unit.recipe.selection?.solver==="rhoSimpleFoam"))) continue;
     // These are current-state checks, not a way to infer a diagnostic from an
     // error string. Authentication of every physical/no-start source follows.
     for (const attempt of history) diagnosticExecution(state,String(attempt.sim_job_id));
@@ -168,6 +168,8 @@ export async function recoverTargetedDiagnosticRetries(
     const plan: RecoveryPlan = {
       unit_id:String(candidate.unit.id),ordinal:1,parent_attempt_token:String(candidate.parentAttempt.token),
       parent_job_id:source.executionId,diagnostic_attempt_id:null,
+      // Pin the full prepared proof, including its receipt, assignment and stop;
+      // the receipt hash alone does not identify this exact recovery source.
       diagnostic_point_content_signature:source.pointContentSignature,diagnostic_signature:source.signature,
       scope:"targeted",reason:source.failureKind,recipe,
     };
