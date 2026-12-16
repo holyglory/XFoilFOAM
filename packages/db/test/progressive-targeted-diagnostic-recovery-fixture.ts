@@ -154,7 +154,7 @@ async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[
     force_transient: false,
     rans_failure_policy: leases.length > 1 ? "abort_for_precalc" : "continue",
   });
-  expect(composed.request.aoa_list?.angles).toEqual(leases.map(unit => unit.alpha).sort((a, b) => a - b));
+  expect(composed.request.aoa?.angles).toEqual(leases.map(unit => unit.alpha).sort((a, b) => a - b));
   const promiseId = randomUUID();
   await db.execute(sql`INSERT INTO sync_sweep_promises
     (id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
@@ -915,6 +915,7 @@ async function genuineAutomaticRequeue(
   db: DB,
   parent: Awaited<ReturnType<typeof diagnosticParent>>,
   path: "completion" | "terminal" | "never-started-settlement",
+  terminalExecution: Envelope = parent.envelope,
 ) {
   const envelope = parent.envelope;
   await assertMetadataOnlyReviewTrigger(db);
@@ -955,7 +956,7 @@ async function genuineAutomaticRequeue(
     if (path === "completion") await pending(operation,envelope,true);
     else if (path === "terminal") {
       await db.execute(sql`UPDATE sim_jobs SET "ingestedAt"=clock_timestamp()-interval '6 minutes'
-        WHERE id=${envelope.scope.executionId}::uuid`);
+        WHERE id=${terminalExecution.scope.executionId}::uuid`);
       expect(await retryTerminalProgressiveNoEvidenceGaps(operation)).toBe(envelope.scope.units.length);
     } else {
       // A genuine old backlog may have one later submission which never ran.
@@ -991,6 +992,75 @@ async function genuineAutomaticRequeue(
   await assertReviewExcludesClaims(automaticReviewOperation(db,claims),envelope);
   assertNoColdRequeueReads(claims.statements);
   assertNoColdReviewLockReads(claims);
+}
+
+export async function verifyDeferredTerminalDiagnosticRetryReview(db: DB, initial: Envelope) {
+  await rollback(db,"Restore deferred raw-three terminal diagnostic retry",async connection => {
+    const originals = await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(initial)}) ORDER BY id`);
+    const first = await diagnosticParent(connection,initial,"hard_solver");
+    await pending(connection,first.envelope);
+    const secondLeases = await claim(connection,first.envelope);
+    expect(secondLeases).toHaveLength(initial.scope.units.length);
+    const second = await diagnosticParent(connection,await bindNext(connection,first.envelope,secondLeases),"hard_solver");
+    await pending(connection,second.envelope);
+    const unstarted = await claim(connection,second.envelope);
+    expect(unstarted).toHaveLength(initial.scope.units.length);
+    for (const lease of [...secondLeases,...unstarted])
+      expect(lease.recipe).toEqual(originals.find(unit => unit.id === lease.id)!.recipe);
+    const cancelled = await bindNext(connection,second.envelope,unstarted);
+    await cancelNeverStarted(connection,cancelled);
+    for (const unit of initial.scope.units) {
+      // Real delivery and settlement establish all three counted attempts. No
+      // synthetic history, attempt-count edit or enlarged budget grants retry.
+      expect(await connection.execute(sql`SELECT attempt.sim_job_id,attempt.outcome,attempt.active_seconds,
+          stopped.proof->>'ownership_basis' AS ownership_basis
+        FROM progressive_cfd_attempts attempt JOIN progressive_cfd_execution_stops stopped
+          ON stopped.sim_job_id=attempt.sim_job_id
+        WHERE attempt.unit_id=${unit.unitId}::uuid ORDER BY attempt.started_at,attempt.token`)).toEqual([
+        { sim_job_id: first.envelope.scope.executionId,outcome: "failed",active_seconds: 7,ownership_basis: "recorded_execution_namespace" },
+        { sim_job_id: second.envelope.scope.executionId,outcome: "failed",active_seconds: 7,ownership_basis: "recorded_execution_namespace" },
+        { sim_job_id: cancelled.scope.executionId,outcome: "cancelled",active_seconds: 0,ownership_basis: "never_started_cancellation_fence" },
+      ]);
+    }
+    const reason = "unstarted submission retry budget exhausted or history incomplete";
+    expect(await connection.execute(sql`SELECT state,attempts,active_seconds,error,
+        active_seconds<active_budget_seconds AS budget_available,retry_after IS NULL AS undated
+      FROM progressive_cfd_units WHERE id IN (${unitIds(initial)}) ORDER BY id`))
+      .toEqual(initial.scope.units.map(() => ({ state: "gap",attempts: 3,active_seconds: 14,error: reason,
+        budget_available: true,undated: true })));
+    const [started] = await connection.execute(sql`SELECT clock_timestamp()::text AS observed_at`);
+    // The latest job is the proven cancellation, while the review must remain
+    // pinned to the preceding signed physical failure and that exact history.
+    await genuineAutomaticRequeue(connection,second,"terminal",cancelled);
+    const reviews = await automaticReviews(connection,second.envelope);
+    expect(await connection.execute(sql`SELECT unit.state,unit.attempts,unit.active_seconds,unit.error,
+        unit.active_seconds<unit.active_budget_seconds AS budget_available,
+        unit.retry_after>clock_timestamp() AS deferred,
+        unit.retry_after>=${started.observed_at}::timestamptz+interval '5 minutes' AS full_delay,
+        unit.retry_after<=clock_timestamp()+interval '5 minutes' AS bounded_delay,
+        review.next_review_at>=unit.retry_after AS review_honors_delay
+      FROM progressive_cfd_units unit JOIN progressive_diagnostic_retry_reviews review ON review.unit_id=unit.id
+      WHERE unit.id IN (${unitIds(initial)}) ORDER BY unit.id`))
+      .toEqual(initial.scope.units.map(() => ({ state: "pending",attempts: 3,active_seconds: 14,error: reason,
+        budget_available: true,deferred: true,full_delay: true,bounded_delay: true,review_honors_delay: true })));
+    const before = await protectedState(connection,second.envelope);
+    const validate = vi.spyOn(reportProtocol,"validateProgressiveRemoteReport");
+    try {
+      expect(await processDiagnosticRetryReviews(outerOperation(connection),2))
+        .toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+      expect(validate,"a future review must not authenticate or refuse its source early").not.toHaveBeenCalled();
+    } finally {
+      validate.mockRestore();
+    }
+    expect(await automaticReviews(connection,second.envelope)).toEqual(reviews);
+    expect(await plans(connection,second.envelope)).toEqual([]);
+    await assertReviewExcludesClaims(connection,second.envelope);
+    expect(await protectedState(connection,second.envelope)).toEqual(before);
+    expect(await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(initial)}) ORDER BY id`)).toEqual(originals);
+    await assertNoDiagnosticPublication(connection,second.envelope);
+  });
 }
 
 function assertAuthenticAutomaticPlans(
@@ -1061,8 +1131,43 @@ export async function verifyAutomaticDiagnosticRetryReview(
       expect(reviewed.inspected).toBeGreaterThan(0);
       expect(reviewed.inspected).toBeLessThanOrEqual(options.bounded ? 1 : 2);
       if (options.bounded) {
+        expect(envelope.scope.units).toHaveLength(2);
         expect(await plans(connection,envelope)).toHaveLength(1);
-        expect(await automaticReviews(connection,envelope)).toHaveLength(envelope.scope.units.length-1);
+        const remaining = await automaticReviews(connection,envelope);
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0]).toMatchObject({ parent_job_id: envelope.scope.executionId,state: "pending" });
+        // A registered worker must not compose the reviewed sibling while its
+        // exact parent still has a pending review on the next bounded page.
+        await assertReviewExcludesClaims(connection,envelope);
+        expect(await claim(connection,envelope,true)).toEqual([]);
+        for (const waiting of ["leased","deferred"] as const)
+          await rollback(connection,`Restore ${waiting} sibling review`,async scoped => {
+            await scoped.execute(sql`UPDATE progressive_diagnostic_retry_reviews
+              SET lease_token=${waiting === "leased" ? randomUUID() : null}::uuid,
+                lease_until=CASE WHEN ${waiting === "leased"} THEN clock_timestamp()+interval '60 seconds' ELSE NULL END,
+                next_review_at=clock_timestamp()+interval '5 minutes'
+              WHERE unit_id=${remaining[0].unit_id}::uuid`);
+            await assertReviewExcludesClaims(scoped,envelope);
+            expect(await claim(scoped,envelope,true),waiting).toEqual([]);
+          });
+        // Refusing one sibling keeps that unit fenced without preventing the
+        // already authenticated sibling from using its own immutable plan.
+        await rollback(connection,"Restore refused sibling review",async scoped => {
+          await scoped.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET state='refused',reason='isolated sibling refusal'
+            WHERE unit_id=${remaining[0].unit_id}::uuid`);
+          const beforeRefused = await scoped.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+            WHERE id=${remaining[0].unit_id}::uuid`);
+          const admitted = await claim(scoped,envelope,true);
+          const [planned] = await plans(scoped,envelope);
+          expect(admitted).toHaveLength(1);
+          expect(admitted[0]).toMatchObject({ id: planned.unit_id,recoveryPlanId: planned.id,
+            recoveryParentJobId: envelope.scope.executionId,recipe: planned.recipe });
+          expect(admitted[0].id).not.toBe(remaining[0].unit_id);
+          expect(await scoped.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+            WHERE id=${remaining[0].unit_id}::uuid`)).toEqual(beforeRefused);
+          expect(await automaticReviews(scoped,envelope)).toMatchObject([{ unit_id: remaining[0].unit_id,state: "refused" }]);
+        });
+        expect(await automaticReviews(connection,envelope)).toEqual(remaining);
         expect(await processDiagnosticRetryReviews(operation,1)).toEqual({ inspected: 1,inserted: 1,deferred: 0,stale: 0 });
       }
       expect(validate,"automatic selection must authenticate the real source").toHaveBeenCalled();
@@ -1096,6 +1201,9 @@ export async function verifyAutomaticDiagnosticRetryReview(
       expect(lease.remainingActiveSeconds).toBe(Number(unit.active_budget_seconds)-charged);
     }
     const composed = await compose(connection,envelope,leases);
+    expect(await connection.execute(sql`SELECT parent_job_id FROM sim_jobs WHERE id=${composed.jobId}::uuid`))
+      .toEqual([{ parent_job_id: envelope.scope.executionId }]);
+    expect(composed.request.aoa?.angles).toEqual(envelope.scope.units.map(unit => unit.alpha).sort((a,b) => a-b));
     expect(composed.request.solver).toMatchObject({
       flow_solver_family: envelope.request.solver!.flow_solver_family === "simpleFoam" ? "pimpleFoam" : "rhoPimpleFoam",
       force_transient: true,rans_failure_policy: "continue",urans_fidelity: "precalc",

@@ -33,7 +33,6 @@ BEGIN
   IF NEW.state <> 'pending' OR NEW.purpose <> 'initial' OR NEW.attempts NOT BETWEEN 1 AND 3
     OR NEW.lease_token IS NOT NULL OR NEW.lease_owner IS NOT NULL OR NEW.lease_until IS NOT NULL
     OR NEW.active_seconds >= NEW.active_budget_seconds
-    OR NEW.retry_after > clock_timestamp()
     OR coalesce(NEW.recipe#>>'{selection,solver}','') NOT IN ('simpleFoam','rhoSimpleFoam') THEN
     RETURN NEW;
   END IF;
@@ -41,8 +40,10 @@ BEGIN
   -- Only four indexed history rows and receipt/source metadata are read here.
   -- Bodies, archives, authentication and recipe construction belong to the
   -- bounded unlocked reviewer. This is an opportunity, never authorization.
+  -- Enroll deferred transitions now; time passing will not fire this trigger.
+  -- The review must retain the unit's retry delay before selecting any plan.
   INSERT INTO progressive_diagnostic_retry_reviews
-    (unit_id, parent_attempt_token, parent_job_id, last_attempt_token, point_content_signature, unit_version)
+    (unit_id, parent_attempt_token, parent_job_id, last_attempt_token, point_content_signature, unit_version, next_review_at)
   WITH history AS MATERIALIZED (
     SELECT attempt.*, stopped.proof->>'ownership_basis' AS stop_basis
     FROM progressive_cfd_attempts attempt
@@ -60,7 +61,7 @@ BEGIN
     WHERE source.aoa_deg = NEW.aoa_deg
   )
   SELECT NEW.id, parent.token, parent.sim_job_id, latest.token, diagnosis.point_content_signature,
-    concat_ws(':', unit.tableoid, unit.xmin, unit.ctid)
+    concat_ws(':', unit.tableoid, unit.xmin, unit.ctid), greatest(clock_timestamp(), NEW.retry_after)
   FROM parent CROSS JOIN latest CROSS JOIN diagnosis
   JOIN progressive_cfd_units unit ON unit.id = NEW.id
   JOIN progressive_work work ON work.id = unit.work_id

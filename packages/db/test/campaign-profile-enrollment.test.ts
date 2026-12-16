@@ -11169,7 +11169,7 @@ describe("bounded progressive numerical recovery", () => {
         force_transient: false,
         rans_failure_policy: angles.length > 1 ? "abort_for_precalc" : "continue",
       });
-      expect(envelope.request.aoa_list?.angles).toEqual(angles);
+      expect(envelope.request.aoa?.angles).toEqual(angles);
       expect(envelope.scope.units.map(unit => unit.alpha).sort((a, b) => a - b)).toEqual(angles);
       expect(await db.execute(sql`SELECT sequence FROM progressive_remote_reports WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
       await verify(envelope);
@@ -11206,6 +11206,11 @@ describe("bounded progressive numerical recovery", () => {
       expect(envelope.request.solver?.flow_solver_family).toBe(options.solverFamily);
       await verifyAutomaticDiagnosticRetryReview(db,envelope,options);
     },options.minimumCriticalMach);
+  },240_000);
+
+  it("enrolls a delayed terminal raw-three retry after two signed failures and one proven never-started cancellation", async () => {
+    const { verifyDeferredTerminalDiagnosticRetryReview } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19516,[9],envelope => verifyDeferredTerminalDiagnosticRetryReview(db,envelope),0.8);
   },240_000);
 
   it.each([
