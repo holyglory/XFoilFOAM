@@ -11163,7 +11163,14 @@ describe("bounded progressive numerical recovery", () => {
         (promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg)
         VALUES (${promiseId}::uuid,${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,${alpha})`);
       const { envelope } = await bindProgressiveRemoteDispatch(db, { simJobId: job.id, solverId, promiseId });
-      expect(envelope.request.solver?.rans_failure_policy).toBe("abort_for_precalc");
+      // Production aborts only a steady multi-angle march. A real single-angle
+      // request stays targeted, including the automatic-review refusal/race cases.
+      expect(envelope.request.solver).toMatchObject({
+        force_transient: false,
+        rans_failure_policy: angles.length > 1 ? "abort_for_precalc" : "continue",
+      });
+      expect(envelope.request.aoa_list?.angles).toEqual(angles);
+      expect(envelope.scope.units.map(unit => unit.alpha).sort((a, b) => a - b)).toEqual(angles);
       expect(await db.execute(sql`SELECT sequence FROM progressive_remote_reports WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
       await verify(envelope);
     } finally {

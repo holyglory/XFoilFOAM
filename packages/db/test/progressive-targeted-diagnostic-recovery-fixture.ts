@@ -148,6 +148,13 @@ async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[]
 
 async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[]) {
   const composed = await compose(db, previous, leases);
+  // These are unchanged steady retries or submissions that never started;
+  // their policy follows their own angle scope, not the earlier parent scope.
+  expect(composed.request.solver).toMatchObject({
+    force_transient: false,
+    rans_failure_policy: leases.length > 1 ? "abort_for_precalc" : "continue",
+  });
+  expect(composed.request.aoa_list?.angles).toEqual(leases.map(unit => unit.alpha).sort((a, b) => a - b));
   const promiseId = randomUUID();
   await db.execute(sql`INSERT INTO sync_sweep_promises
     (id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
@@ -449,6 +456,7 @@ export async function verifyTargetedDiagnosticRetries(
     expect(composed.request.solver).toMatchObject({
       flow_solver_family: initial.request.solver!.flow_solver_family === "simpleFoam" ? "pimpleFoam" : "rhoPimpleFoam",
       force_transient: true,
+      rans_failure_policy: "continue",
       urans_fidelity: "precalc",
     });
     expect(composed.request.speeds).toEqual(initial.request.speeds);
@@ -756,9 +764,105 @@ export async function verifyTargetedDiagnosticRefusal(
   });
 }
 
+const coldReportSql = /\b(?:resolve_progressive_report|progressive_report_(?:result_)?payloads)\b/;
+const normalizedSql = (statement: string) => statement.toLowerCase().replace(/\s+/g, " ").trim();
+
+// This pre-existing exclusion protects real physical evidence from the legacy
+// stranded-attempt recovery. Permit only this exact guard, once in that query;
+// every other resolver/payload read, including private-schema reads, still fails.
+const legacyTerminalPhysicalEvidenceGuard = normalizedSql(`
+  AND NOT EXISTS (
+    SELECT 1
+    FROM progressive_remote_dispatches dispatch
+    JOIN LATERAL (
+      SELECT report.sequence, report.content_signature, report.report, report.result_payload_hash
+      FROM progressive_remote_reports report
+      WHERE report.sim_job_id = dispatch.sim_job_id
+      ORDER BY report.sequence DESC LIMIT 1
+    ) latest ON true
+    JOIN progressive_remote_report_inventories inventory
+      ON inventory.sim_job_id = dispatch.sim_job_id
+      AND inventory.sequence = latest.sequence
+      AND inventory.report_content_signature = latest.content_signature
+    JOIN progressive_remote_report_sources source
+      ON source.sim_job_id = inventory.sim_job_id
+      AND source.sequence = inventory.sequence
+      AND source.aoa_deg = unit.aoa_deg
+    WHERE dispatch.sim_job_id = job.id
+      AND job.engine_job_id = dispatch.sim_job_id::text
+      AND latest.report->>'assignmentSignature' = dispatch.content_signature
+      AND latest.report#>>'{stopProof,execution_stopped}' = 'true'
+      AND latest.report#>>'{status,state}' IN ('completed', 'failed', 'cancelled')
+      AND latest.report#>>'{result,state}' IN ('completed', 'failed', 'cancelled')
+      AND EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements(public.resolve_progressive_report(latest.report, latest.result_payload_hash)#>'{result,polars}') polar(value)
+        CROSS JOIN LATERAL jsonb_array_elements(
+          coalesce(polar.value->'points', '[]'::jsonb)
+          || coalesce(polar.value->'attempts', '[]'::jsonb)
+        ) physical_point(value)
+        WHERE (physical_point.value->>'aoa_deg')::double precision = source.aoa_deg
+          AND physical_point.value->>'case_slug' IS NOT DISTINCT FROM source.case_slug
+          AND (
+            physical_point.value->>'cl' IS NOT NULL
+            OR physical_point.value->>'cd' IS NOT NULL
+            OR physical_point.value->>'cm' IS NOT NULL
+            OR (
+              jsonb_typeof(physical_point.value->'evidence_artifacts') = 'array'
+              AND physical_point.value->'evidence_artifacts' <> '[]'::jsonb
+            )
+          )
+      )
+  )
+`);
+
+function assertNoColdRequeueReads(statements: readonly string[], terminal = false) {
+  const normalized = statements.map(normalizedSql);
+  const stranded = normalized.filter(statement => statement.startsWith("with stranded as materialized ("));
+  expect(stranded, "only terminal recovery runs the original stranded-attempt query").toHaveLength(terminal ? 1 : 0);
+  if (terminal) {
+    expect(stranded[0], "retain the original exact physical-evidence exclusion").toContain(legacyTerminalPhysicalEvidenceGuard);
+    expect(stranded[0]).toContain("for update of attempt, unit, job skip locked");
+    expect(stranded[0]).toContain("update progressive_cfd_units unit set state = 'gap'");
+  }
+  expect(normalized.map(statement => terminal && statement === stranded[0]
+    ? statement.replace(legacyTerminalPhysicalEvidenceGuard, "") : statement).join("\n"))
+    .not.toMatch(coldReportSql);
+}
+
+async function assertMetadataOnlyReviewTrigger(db: DB) {
+  // Proxy traces cannot see server-side trigger SQL. Inspect the installed
+  // function attached to the real pending transition, not just migration text.
+  const triggers = await db.execute(sql`SELECT trigger_row.tgenabled AS enabled,
+      pg_get_triggerdef(trigger_row.oid) AS trigger_definition,
+      pg_get_functiondef(trigger_row.tgfoid) AS function_definition
+    FROM pg_trigger trigger_row
+    WHERE trigger_row.tgrelid='public.progressive_cfd_units'::regclass
+      AND trigger_row.tgname='progressive_diagnostic_retry_review_requeue' AND NOT trigger_row.tgisinternal`);
+  expect(triggers).toHaveLength(1);
+  expect(triggers[0].enabled).toBe("O");
+  const trigger = normalizedSql(String(triggers[0].trigger_definition));
+  expect(trigger).toMatch(/after update of state on (?:public\.)?progressive_cfd_units for each row when/);
+  expect(trigger).toContain("old.state is distinct from new.state");
+  expect(trigger).toMatch(/execute function (?:public\.)?record_progressive_diagnostic_retry_review\(\)/);
+  const body = normalizedSql(String(triggers[0].function_definition));
+  expect(body).toContain("insert into progressive_diagnostic_retry_reviews");
+  expect(body).toContain("limit 4");
+  expect(body).toContain("join progressive_remote_diagnostic_receipts");
+  expect(body).toContain("join progressive_remote_report_sources");
+  expect(body).not.toMatch(coldReportSql);
+  expect(body).not.toMatch(/\bprogressive_(?:remote|worker)_reports\b/);
+}
+
 interface AutomaticReviewTrace {
   transactions: number;
   statements: string[];
+  lockedStatements?: string[];
+}
+
+function assertNoColdReviewLockReads(trace: AutomaticReviewTrace) {
+  expect(trace.lockedStatements?.length ?? 0, "observe the real admission-lock phase").toBeGreaterThan(0);
+  expect(trace.lockedStatements!.join("\n")).not.toMatch(coldReportSql);
 }
 
 // Observe the real SQL and savepoints without substituting a response. The
@@ -767,18 +871,22 @@ function automaticReviewOperation(
   db: DB,
   trace: AutomaticReviewTrace,
   beforeCommit?: (connection: DB) => Promise<void>,
+  admissionHeld = false,
 ): DB {
   return new Proxy({} as DB, { get(_target, property) {
     if (property === "constructor") return Object;
     if (property === "execute") return (query: Parameters<DB["execute"]>[0]) => {
-      if (trace.transactions > 0) trace.statements.push((typeof query === "string" ? query : new PgDialect().sqlToQuery(query.getSQL()).sql).toLowerCase());
+      const statement = (typeof query === "string" ? query : new PgDialect().sqlToQuery(query.getSQL()).sql).toLowerCase();
+      trace.statements.push(statement);
+      if (statement.includes("advisory") && statement.includes("progressive-cfd-admission")) admissionHeld = true;
+      if (admissionHeld) (trace.lockedStatements ??= []).push(statement);
       return db.execute(query);
     };
     if (property === "transaction") return (run: (transaction: DB) => Promise<unknown>, config?: Parameters<DB["transaction"]>[1]) =>
       db.transaction(async transaction => {
         trace.transactions += 1;
         try {
-          const connection = automaticReviewOperation(transaction as unknown as DB,trace);
+          const connection = automaticReviewOperation(transaction as unknown as DB,trace,undefined,admissionHeld);
           const result = await run(connection);
           await beforeCommit?.(connection);
           return result;
@@ -809,6 +917,7 @@ async function genuineAutomaticRequeue(
   path: "completion" | "terminal" | "never-started-settlement",
 ) {
   const envelope = parent.envelope;
+  await assertMetadataOnlyReviewTrigger(db);
   const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
   let observedPendingBeforeCommit = false;
   const pointIdentities = progressiveReportedPointSources(parent.earlier.result!);
@@ -832,7 +941,13 @@ async function genuineAutomaticRequeue(
     expect(await plans(connection,envelope)).toEqual([]);
     // This runs inside the transaction performing the real pending transition.
     // A callback that enrolls after commit cannot satisfy this assertion.
+    const claimsStart = trace.statements.length;
+    const validations = validate.mock.calls.length;
+    const hashes = pointSources.mock.calls.length;
     await assertReviewExcludesClaims(connection,envelope);
+    assertNoColdRequeueReads(trace.statements.slice(claimsStart));
+    expect(validate).toHaveBeenCalledTimes(validations);
+    expect(pointSources).toHaveBeenCalledTimes(hashes);
   });
   const validate = vi.spyOn(reportProtocol,"validateProgressiveRemoteReport");
   const pointSources = vi.spyOn(reportProtocol,"progressiveReportedPointSources");
@@ -858,7 +973,14 @@ async function genuineAutomaticRequeue(
     if (path !== "never-started-settlement") {
       expect(validate,"requeue and claims must not validate full report bodies").not.toHaveBeenCalled();
       expect(pointSources,"requeue and claims must not hash full report bodies").not.toHaveBeenCalled();
-      expect(trace.statements.join("\n")).not.toMatch(/resolve_progressive_report|progressive_report_payloads/);
+      assertNoColdRequeueReads(trace.statements,path === "terminal");
+    } else {
+      // Never-started settlement also authenticates its delivered report. Its
+      // pending UPDATE and installed enrollment trigger must remain metadata-only.
+      const updates = trace.statements.filter(statement =>
+        /^update progressive_cfd_units(?: as)?(?: unit)? set state =/.test(normalizedSql(statement)));
+      expect(updates.length).toBeGreaterThan(0);
+      assertNoColdRequeueReads(updates);
     }
   } finally {
     pointSources.mockRestore();
@@ -867,7 +989,8 @@ async function genuineAutomaticRequeue(
   expect(await automaticReviews(db,envelope)).toHaveLength(envelope.scope.units.length);
   const claims: AutomaticReviewTrace = { transactions: 0,statements: [] };
   await assertReviewExcludesClaims(automaticReviewOperation(db,claims),envelope);
-  expect(claims.statements.join("\n")).not.toMatch(/resolve_progressive_report|progressive_report_payloads/);
+  assertNoColdRequeueReads(claims.statements);
+  assertNoColdReviewLockReads(claims);
 }
 
 function assertAuthenticAutomaticPlans(
@@ -943,6 +1066,7 @@ export async function verifyAutomaticDiagnosticRetryReview(
         expect(await processDiagnosticRetryReviews(operation,1)).toEqual({ inspected: 1,inserted: 1,deferred: 0,stale: 0 });
       }
       expect(validate,"automatic selection must authenticate the real source").toHaveBeenCalled();
+      assertNoColdReviewLockReads(trace);
     } finally {
       validate.mockRestore();
     }
@@ -974,7 +1098,7 @@ export async function verifyAutomaticDiagnosticRetryReview(
     const composed = await compose(connection,envelope,leases);
     expect(composed.request.solver).toMatchObject({
       flow_solver_family: envelope.request.solver!.flow_solver_family === "simpleFoam" ? "pimpleFoam" : "rhoPimpleFoam",
-      force_transient: true,urans_fidelity: "precalc",
+      force_transient: true,rans_failure_policy: "continue",urans_fidelity: "precalc",
     });
     for (const key of ["speeds","chord_lengths","fluid","flow_state","roughness"] as const)
       expect(composed.request[key],key).toEqual(envelope.request[key]);
@@ -1076,6 +1200,7 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
       const result = await processDiagnosticRetryReviews(automaticReviewOperation(serialReviewRoot(connection),trace),2);
       expect(result).toMatchObject({ inserted: independent.scope.units.length,deferred: 1,stale: 0 });
       expect(read).toHaveBeenCalled();
+      assertNoColdReviewLockReads(trace);
       expect(await plans(connection,blocked)).toEqual([]);
       expect(await plans(connection,independent)).toHaveLength(independent.scope.units.length);
       expect(await protectedState(connection,blocked)).toEqual(beforeBlocked);
@@ -1129,6 +1254,7 @@ export async function verifyAutomaticDiagnosticReviewPreparationRace(db: DB, env
         try {
           const result = await processDiagnosticRetryReviews(automaticReviewOperation(scoped,trace),2);
           expect(changed,"the race must occur during real authenticated source preparation").toBe(true);
+          assertNoColdReviewLockReads(trace);
           expect(result).toMatchObject({ inserted: 0,deferred: 0 });
           expect(result.stale).toBeGreaterThan(0);
           expect(await plans(scoped,envelope)).toEqual([]);
