@@ -1221,7 +1221,8 @@ def test_both_official_suites_select_all_registered_targeted_short_work_cases(tm
     _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
     assert campaign[:3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
     mirror_driver = ROOT / "scripts/dev/check-registered-terminal-mirrors.sh"
-    mirror_args = shlex.split(mirror_driver.read_text(), comments=True)
+    # POSIX shells remove backslash-newline continuations before tokenizing.
+    mirror_args = shlex.split(mirror_driver.read_text().replace("\\\n", ""), comments=True)
     assert mirror_args.count("-t") == 1
     db_command = mirror_args.index("@aerodb/db")
     assert mirror_args[db_command:db_command + 3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
