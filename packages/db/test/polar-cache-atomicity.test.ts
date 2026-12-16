@@ -1313,8 +1313,8 @@ describe("revision polar cache transaction boundary", () => {
     verify: (tx: DB, reducerId: string) => Promise<void>,
   ) {
     const rollback = new Error("rollback retirement ledger fixture");
-    await expect(
-      db.transaction(async (rawTx) => {
+    try {
+      await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as DB;
         const [reducer] = await tx
           .insert(resultReducerVersions)
@@ -1327,8 +1327,14 @@ describe("revision polar cache transaction boundary", () => {
           .returning();
         await verify(tx, reducer.id);
         throw rollback;
-      }),
-    ).rejects.toBe(rollback);
+      });
+    } catch (error) {
+      // Preserve the original assertion and its stack instead of replacing it
+      // with a failed sentinel-identity assertion at this helper's call site.
+      if (error !== rollback) throw error;
+      return;
+    }
+    throw new Error("retirement ledger fixture unexpectedly committed");
   }
 
   async function retirementPair(
@@ -1465,6 +1471,98 @@ describe("revision polar cache transaction boundary", () => {
 
   it("withdraws the exact invalid RANS pair with its pointer and cache, retaining immutable history", async () => {
     await withRetirementLedger(async (tx, reducerId) => {
+      // Compare all published coefficients, metrics, counts, signatures and
+      // source members. Only generated row ids and cache timestamps vary.
+      const cacheSnapshot = () =>
+        tx.execute(sql`
+        SELECT 'revision' AS scope,
+          to_jsonb(fit) - '{id,createdAt,updatedAt}'::text[] AS fit,
+          COALESCE((
+            SELECT jsonb_agg(
+              to_jsonb(point) - '{id,fit_set_id,createdAt}'::text[]
+              ORDER BY point.aoa_deg
+            ) FROM polar_fit_points point WHERE point.fit_set_id = fit.id
+          ), '[]'::jsonb) AS points,
+          '[]'::jsonb AS members
+        FROM polar_fit_sets fit
+        WHERE fit.airfoil_id = ${airfoilId}
+          AND fit.simulation_preset_revision_id = ${revisionId}
+          AND fit.is_current = true
+        UNION ALL
+        SELECT 'compatibility' AS scope,
+          to_jsonb(fit) - '{id,createdAt,updatedAt}'::text[] AS fit,
+          COALESCE((
+            SELECT jsonb_agg(
+              to_jsonb(point) - '{id,fit_set_id,createdAt}'::text[]
+              ORDER BY point.aoa_deg
+            ) FROM polar_compatibility_fit_points point
+            WHERE point.fit_set_id = fit.id
+          ), '[]'::jsonb) AS points,
+          COALESCE((
+            SELECT jsonb_agg(
+              to_jsonb(member) - '{id,fit_set_id,createdAt}'::text[]
+              ORDER BY member.result_id
+            ) FROM polar_compatibility_fit_members member
+            WHERE member.fit_set_id = fit.id
+          ), '[]'::jsonb) AS members
+        FROM polar_compatibility_fit_sets fit
+        WHERE fit.airfoil_id = ${airfoilId}
+          AND fit.compatibility_hash = ${compatibilityHash}
+          AND fit.is_current = true
+        ORDER BY scope
+        `);
+      const [original] = await tx
+        .select()
+        .from(results)
+        .where(
+          and(
+            eq(results.airfoilId, airfoilId),
+            eq(results.simulationPresetRevisionId, revisionId),
+            eq(results.aoaDeg, 0),
+          ),
+        );
+      expect(original.currentResultAttemptId).toBeTruthy();
+      // Establish the clean reference before the ambiguous attempt exists.
+      // A fitted sample at 0 degrees is legitimate interpolation from the
+      // remaining real inputs; it must not be mistaken for an accepted solve.
+      await tx
+        .update(results)
+        .set({
+          currentResultAttemptId: null,
+          currentResultInterpretationId: null,
+          currentCanonicalSelectionId: null,
+        })
+        .where(eq(results.id, original.id));
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      const cleanReference = await cacheSnapshot();
+      expect(cleanReference).toHaveLength(2);
+      for (const cache of cleanReference) {
+        expect(cache.points).toEqual(
+          expect.arrayContaining([expect.objectContaining({ aoa_deg: 0 })]),
+        );
+      }
+      await tx
+        .update(results)
+        .set({
+          currentResultAttemptId: original.currentResultAttemptId,
+          currentResultInterpretationId: original.currentResultInterpretationId,
+          currentCanonicalSelectionId: original.currentCanonicalSelectionId,
+        })
+        .where(eq(results.id, original.id));
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      const neighbors = (
+        await tx
+          .select()
+          .from(results)
+          .where(
+            and(
+              eq(results.airfoilId, airfoilId),
+              eq(results.simulationPresetRevisionId, revisionId),
+            ),
+          )
+          .orderBy(results.id)
+      ).filter((row) => row.id !== original.id);
+      expect(neighbors.length).toBeGreaterThan(0);
       const fixture = await retirementFixture(tx, reducerId);
       const { selected, attempt, interpretation, selection } = fixture;
       const fitsBefore = await tx
@@ -1563,28 +1661,27 @@ describe("revision polar cache transaction boundary", () => {
           AND member.result_id = ${selected.id}
       `);
       expect(members).toHaveLength(0);
-      const [currentFit] = await tx
-        .select()
-        .from(polarFitSets)
-        .where(
-          and(
-            eq(polarFitSets.airfoilId, airfoilId),
-            eq(polarFitSets.simulationPresetRevisionId, revisionId),
-            eq(polarFitSets.isCurrent, true),
-          ),
-        );
+      expect(await cacheSnapshot()).toEqual(cleanReference);
       expect(
         await tx
           .select()
-          .from(polarFitPoints)
-          .where(
-            and(
-              eq(polarFitPoints.fitSetId, currentFit.id),
-              eq(polarFitPoints.aoaDeg, 0),
-            ),
-          ),
-      ).toHaveLength(0);
+          .from(results)
+          .where(inArray(results.id, neighbors.map((row) => row.id)))
+          .orderBy(results.id),
+      ).toEqual(neighbors);
+      const story = await pointStory(tx, selected.id);
+      expect(story.point).toMatchObject({
+        hasSelectedGeneration: false,
+        classification: { state: "rejected" },
+      });
+      expect(story.attempts.find((row) => row.id === attempt.id)).toMatchObject({
+        cl: attempt.cl,
+        cd: attempt.cd,
+        cm: attempt.cm,
+        classification: { state: "rejected" },
+      });
       await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      expect(await cacheSnapshot()).toEqual(cleanReference);
       const [replayed] = await tx
         .select()
         .from(results)

@@ -20902,8 +20902,21 @@ describe("exact ambiguous RANS maintenance", () => {
     expect(legacy.manifest.plan[0]).not.toHaveProperty("clearCurrentProjection");
     await expect(recover(db, source.withdrawalSelection, { apply: true, manifest: source.retrySelection.withdrawal }))
       .rejects.toThrow("manifest changed");
-    await expect(retryWithdrawnAmbiguousRans(db, source.retrySelection)).rejects.toThrow("empty canonical pointer");
+    // This incident has not been withdrawn by V2 yet: the old V1 review
+    // cannot reopen its complete unit/work. That guard precedes the separate
+    // empty-pointer guard, covered by the post-withdrawal reattachment test.
+    expect(before[0]).toMatchObject({ cell: { current_result_attempt_id: null,
+      current_result_interpretation_id: source.projection.resultInterpretationId,
+      current_canonical_selection_id: source.projection.canonicalSelectionId },
+      unit: { state: "complete", error: null, attempts, active_seconds: attempts === 1 ? 60 : 180,
+        active_budget_seconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds,
+        policy_version: PROGRESSIVE_COMPUTE_POLICY.version, retry_after: null,
+        lease_token: null, lease_owner: null, lease_until: null },
+      work: { state: "complete", error: null, lease_token: null, lease_owner: null, lease_until: null } });
+    await expect(retryWithdrawnAmbiguousRans(db, source.retrySelection)).rejects.toThrow(
+      "Unit is not an exact unleased withdrawal with attempts and active-time budget remaining");
     expect(await source.state()).toEqual(before);
+    expect(await source.immutable()).toEqual(immutable);
     const preview = await recover(db, source.withdrawalSelection);
     expect(preview.manifest.kind).toBe("withdraw-stale-selected-ambiguous-rans-v2");
     expect(preview.manifest.plan[0]).toMatchObject({ classificationBefore: "rejected", rejectAttempt: false,
@@ -20928,6 +20941,10 @@ describe("exact ambiguous RANS maintenance", () => {
     const selection = { ...source.retrySelection, withdrawal: preview.manifest };
     const retryPreview = await retryWithdrawnAmbiguousRans(db, selection);
     expect(retryPreview.manifest.kind).toBe("retry-stale-selected-ambiguous-rans-v2");
+    expect(retryPreview.manifest.plan).toEqual([expect.objectContaining({ unitId: source.lease.id,
+      attemptToken: source.lease.token, resultAttemptId: source.id, attempts,
+      activeSeconds: immutable[0].active_seconds, activeBudgetSeconds: immutable[0].active_budget_seconds,
+      remainingActiveSeconds: immutable[0].active_budget_seconds - immutable[0].active_seconds })]);
     await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retryPreview.manifest }))
       .rejects.toThrow("BOTH hosts");
     await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retryPreview.manifest,
