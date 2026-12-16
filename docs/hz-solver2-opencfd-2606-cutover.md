@@ -249,6 +249,59 @@ pnpm --filter @aerodb/sweeper short-work-window end --solver "$solver_id" --wind
 
 Status includes the absolute expiry and the issued job ID. Expiry or an explicit end returns selection to ordinary scheduling. Any job already issued follows its original contract. Use the complete-state gateway procedure above for a separately timed installation.
 
+### Admitting only short targeted FAST recoveries during a window
+
+Use the existing hub-side registered short-work-only operator with the explicit
+`subsonic-fast-targeted-only-v1` policy on both preview and enable. The preview
+signs the same registration, limits and absolute expiry as the original
+`subsonic-fast-whole-group-v1` policy, with the selected policy literal included
+in its digest. It does not reserve work or authorize a worker to start.
+
+```sh
+node --import tsx packages/db/src/registered-short-work-only-cli.ts preview \
+  --solver "$solver_id" --until "$utc_deadline" --policy subsonic-fast-targeted-only-v1
+
+node --import tsx packages/db/src/registered-short-work-only-cli.ts enable \
+  --solver "$solver_id" --until "$utc_deadline" --expect-sha256 "$plan_sha256" \
+  --policy subsonic-fast-targeted-only-v1
+```
+
+Run from the repository root in the configured hub environment. Use the exact
+preview digest and an absolute UTC deadline ending in `Z`, within seven days.
+End any existing short-work preference or short-work-only window first. An
+activation replay cannot extend or reopen its original window, and a digest
+from one policy cannot activate the other. The policy option is accepted only
+for preview and enable; unknown policies, duplicate policy options and mixed
+action options are rejected.
+
+This policy admits only a complete remaining stage-2 recovery group with one
+to four cases, all at `0 <= Mach < 1`. Every case must have its current immutable
+targeted plan, the same stopped terminal parent owned by this registered
+solver, and the same effective numerical recipe. Original campaign, stage,
+capability, retry, history and budget gates still apply. The sum of each case's
+positive remaining active-solver allocation must be at most 3600 seconds.
+Workers without per-case budget support also require equal allocations. These
+seconds exclude meshing, packaging and evidence transfer, so this is not a
+one-hour wall-clock guarantee.
+
+The group waits if any remaining sibling is ordinary, blocked, deferred,
+exhausted, foreign, or has a different recipe or parent. Checkpoint extensions
+and continued jobs are excluded. The operator neither trims a group nor falls
+through to ordinary work. Final dispatch rechecks the complete group, current
+plan claims, parent ownership and sealed execution recipe under the existing
+binding locks. Workers still obtain their normal registered start permits and
+CPU reservations; no new recovery allowance or evidence acceptance is granted.
+
+```sh
+node --import tsx packages/db/src/registered-short-work-only-cli.ts status --solver "$solver_id"
+node --import tsx packages/db/src/registered-short-work-only-cli.ts end --solver "$solver_id" --window "$window_id"
+```
+
+Expiry or end restores ordinary selection. Existing assignments, results and
+settings retain their original identities. Omitting `--policy` keeps the
+original whole-group policy and its digest unchanged; the separate one-shot
+short-work preference retains its existing behavior.
+
 ### Bounded activation of the original working-file reader
 
 Deploy the Node control plane with its registered file adapter and verify the read registration for an exact completed HZ job. The current file gateway must still serve its local originals throughout preparation. A control-plane-only promotion leaves the running native gateway and numerical workers in place.

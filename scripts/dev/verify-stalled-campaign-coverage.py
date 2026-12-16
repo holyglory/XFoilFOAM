@@ -36,6 +36,16 @@ REQUIRED = {
         ("ordinary-attempt-ceiling", r"refuses FAST budget extension with three ordinary attempts", 1),
         ("registered-capabilities", r"progressive remote dispatch composes only after authenticated capabilities", 1),
         ("registered-short-work", r"prefers one complete registered short-work group", 1),
+        # Each targeted journey must pass in the enrollment module; another
+        # scenario, module, or similarly prefixed/suffixed title cannot replace it.
+        ("registered-targeted-short-work-policy",
+         r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: signed policy and transitions$", 1),
+        ("registered-targeted-short-work-groups",
+         r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: complete groups and limits$", 1),
+        ("registered-targeted-short-work-rechecks",
+         r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: claim and dispatch rechecks$", 1),
+        ("registered-targeted-short-work-races",
+         r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: activation races$", 1),
         ("durable-stage-coverage", r"keeps campaign coverage tied to stored predictions and each current target scope", 1),
         ("durable-precise-stage", r"opens the precise grid only after bounded fast work closes", 1),
         ("durable-fit-barrier", r"waits for a refreshed fit without starving a different ready campaign", 1),

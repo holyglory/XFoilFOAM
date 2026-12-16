@@ -122,6 +122,7 @@ import { verifyProgressiveAcceptedArchiveReplay } from "./progressive-accepted-a
 import { verifyProgressiveRemoteReportInventory } from "./progressive-remote-inventory-fixture";
 import { verifyProgressiveRemoteStart } from "./progressive-remote-start-fixture";
 import { verifyRegisteredPreciseCompletion, verifyRegisteredShortWork } from "./registered-short-work-window-fixture";
+import { registeredTargetedShortWorkScenarios, verifyRegisteredTargetedShortWorkOnly } from "./registered-targeted-short-work-only-fixture";
 import { verifyHistoricalWorkerCutover } from "./progressive-historical-cutover-fixture";
 import { periodicPoint } from "../test-support/periodic-urans-point";
 import { verifyProgressiveWorkerJobMirror } from "./progressive-worker-job-fixture";
@@ -6527,6 +6528,14 @@ describe("progressive CPU admission", () => {
       ),
     );
   }, 90_000);
+
+  it.each(registeredTargetedShortWorkScenarios)(
+    "registered targeted short-work-only: %s",
+    async scenario => {
+      await ready(scope => verifyRegisteredTargetedShortWorkOnly(db, scope, targetUrl.toString(), scenario), [166.1817]);
+    },
+    120_000,
+  );
 
   it("progressive remote dispatch composes only after authenticated capabilities and rolls back incompatible work", async () => {
     await ready(async ({ generationId, poolId }) => {

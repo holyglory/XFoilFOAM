@@ -64,9 +64,10 @@ async function freshGroupEligible(db: DB, workId: string) {
 /** Prepare immutable variants before their first INSERT. The real source
  * geometry, setup and recipes remain intact; every caller rolls this scope back.
  * Unsupported Mach fixtures deliberately describe unavailable physical states,
- * with matching snapshot values and content identities, never solver evidence. */
+ * with matching snapshot values and content identities, never solver evidence.
+ * These negative setup variants must not be claimed to construct retry history. */
 async function isolatedGroup(db: DB, sourceWorkId: string, variant: {
-  budgetSeconds?: number; differentRecipe?: boolean; mach?: number | null; oversized?: boolean;
+  budgetSeconds?: number; differentRecipe?: boolean; mach?: number | null; oversized?: boolean; caseCount?: number;
 }) {
   const [source] = await db.execute(sql`
     SELECT work.generation_id,work.target_id,scope.revision_id,scope.angles,scope.recipes,
@@ -106,9 +107,14 @@ async function isolatedGroup(db: DB, sourceWorkId: string, variant: {
     } };
   }
   const angles = [...source.angles as number[]];
-  if (variant.oversized) {
+  if (variant.caseCount !== undefined) {
+    expect(Number.isInteger(variant.caseCount) && variant.caseCount > 0 && variant.caseCount <= 5).toBe(true);
+    units.splice(variant.caseCount);
+    angles.splice(0, angles.length, ...units.map(unit => unit.aoa_deg));
+  }
+  if (variant.oversized || variant.caseCount !== undefined) {
     expect(units.length).toBeLessThanOrEqual(4);
-    while (units.length < 5) {
+    while (units.length < (variant.caseCount ?? 5)) {
       const alpha = Math.max(...angles, ...units.map(unit => unit.aoa_deg)) + 1;
       expect(alpha).toBeLessThanOrEqual(180);
       angles.push(alpha);
@@ -521,3 +527,7 @@ async function verifyLongWorkAndActivation(db: DB, observer: DB, fixture: {
   const oldPreview = await previewRegisteredShortWorkOnly(db, solverId, until);
   expect(await enableRegisteredShortWorkOnly(db, solverId, until, oldPreview.planSha256)).toMatchObject({ id: windowId, current: false });
 }
+
+// Shared only by the registered-window integration journeys; all variants are
+// finalized before INSERT and the caller owns their transaction rollback.
+export { rollback as rollbackRegisteredShortWork, isolatedGroup as isolatedRegisteredShortWorkGroup };
