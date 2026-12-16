@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
   claimProgressiveCfdBatch,
-  progressiveRemoteAdmissionReservedSlots,
+  progressiveRemoteActivePromiseIdsSql,
+  progressiveRemoteAdmissionReservedSlotsSql,
   type DB,
 } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
@@ -70,8 +71,7 @@ export async function admitProgressiveCfdBatch(
       )
         return null;
       const [remoteSolver] = await connection.execute(sql`
-        SELECT solver.id,
-          least(solver.cpu_capacity, CASE WHEN solver.cpu_budget > 0 THEN solver.cpu_budget ELSE solver.cpu_capacity END)::integer AS capacity
+        SELECT solver.id
         FROM registered_remote_solvers solver
         JOIN sync_api_settings settings ON settings.id = 1
         JOIN sweeper_state remote_state ON remote_state.id = 1
@@ -82,16 +82,15 @@ export async function admitProgressiveCfdBatch(
           AND solver.credential_version > 0
           AND solver.last_heartbeat_at > clock_timestamp() - interval '2 minutes'
           AND solver.metadata->'progressiveExecution' IS NOT NULL
+          AND (SELECT count(*) FROM (${progressiveRemoteActivePromiseIdsSql(sql`solver.id`)}) active_promises)
+            < solver.max_active_polar_promises
+          AND least(solver.cpu_capacity, CASE WHEN solver.cpu_budget > 0 THEN solver.cpu_budget ELSE solver.cpu_capacity END)
+            > (${progressiveRemoteAdmissionReservedSlotsSql(sql`solver.id`)})
         ORDER BY solver.last_heartbeat_at, solver.id LIMIT 1
       `);
-      let checkpointContinuationsOnly = false;
-      if (remoteSolver) {
-        const reserved = await progressiveRemoteAdmissionReservedSlots(
-          connection,
-          String(remoteSolver.id),
-        );
-        checkpointContinuationsOnly = Number(remoteSolver.capacity) - reserved > 0;
-      }
+      // Yield new polars only to a worker that can accept another exact lease.
+      // Checkpoint continuations retain their existing priority and owner gates.
+      const checkpointContinuationsOnly = Boolean(remoteSolver);
       const capacity = effectiveMaxConcurrentJobs(
         Number(state.max_concurrent_jobs),
         Number(state.cpu_slots),
