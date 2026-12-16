@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { sql, type SQL } from "drizzle-orm";
 import { expect, vi } from "vitest";
-import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
+import { PROGRESSIVE_COMPUTE_POLICY, type ProgressiveSolverFamily } from "@aerodb/core";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import { createClient, type DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
@@ -20,6 +20,7 @@ import { releaseResultClaimsForJob } from "../src/result-claim-lifecycle";
 import {
   activeRegisteredShortWorkOnly, assertRegisteredShortWorkOnlyDispatch, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
   previewRegisteredShortWorkOnly, registeredShortWorkOnlyCandidateSql, registeredShortWorkOnlyStatus,
+  REGISTERED_SHORT_WORK_ONLY_TARGETED_RHO_POLICY as TARGETED_RHO,
 } from "../src/registered-short-work-only";
 import { adoptProgressiveSubsonicPriority, effectiveProgressiveStageSql } from "../src/progressive-execution-policy";
 import { engineIdentityForSetup } from "../../../apps/sweeper/src/build-request";
@@ -192,7 +193,7 @@ async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverI
 }
 
 type Group = Awaited<ReturnType<typeof targetedGroup>>;
-type Activate = (db: DB, policy?: typeof TARGETED | typeof V1) => Promise<NonNullable<Awaited<ReturnType<typeof enableRegisteredShortWorkOnly>>>>;
+type Activate = (db: DB, policy?: typeof TARGETED | typeof TARGETED_RHO | typeof V1) => Promise<NonNullable<Awaited<ReturnType<typeof enableRegisteredShortWorkOnly>>>>;
 
 async function assertWaiting(db: DB, scope: Scope, solverId: string, label: string) {
   const before = await retained(db, scope.campaignId, solverId);
@@ -203,7 +204,8 @@ async function assertWaiting(db: DB, scope: Scope, solverId: string, label: stri
 
 // Query-local projections exercise impossible budget values without creating an
 // invalid signed parent or changing any sealed unit, plan or evidence row.
-async function targetedEligible(db: DB, group: Group, solverId: string, remaining?: number[], onlyUnitId?: string) {
+async function targetedEligible(db: DB, group: Group, solverId: string, remaining?: number[], onlyUnitId?: string,
+  policy: typeof TARGETED | typeof TARGETED_RHO = TARGETED) {
   if (remaining) expect(remaining).toHaveLength(group.leases.length);
   if (onlyUnitId) expect(group.leases.map(lease => lease.id)).toContain(onlyUnitId);
   const projection = remaining ? sql`
@@ -219,7 +221,7 @@ async function targetedEligible(db: DB, group: Group, solverId: string, remainin
   const members = onlyUnitId ? sql`SELECT * FROM (${projection}) member WHERE member.id=${onlyUnitId}::uuid` : projection;
   const [row] = await db.execute(sql`WITH progressive_cfd_units AS (${members})
     SELECT ${registeredShortWorkOnlyCandidateSql({
-      policy: TARGETED, solverId, maximumCases: 4,
+      policy, solverId, maximumCases: 4,
       recipe: progressiveCfdUnitRecipeSql(), budget: progressiveCfdEffectiveBudgetSql(sql`unit`),
       recoveryParent: sql`(SELECT parent_job_id FROM progressive_cfd_recovery_plans
         WHERE unit_id=unit.id ORDER BY ordinal DESC LIMIT 1)`,
@@ -292,13 +294,24 @@ async function policyAndTransitions(db: DB, scope: Scope, solverId: string, unti
   expect(ordinary.planSha256).toBe(analysisContentHash(legacyPlan));
   expect(ordinary.planSha256).toBe(analysisContentHash(ordinary.plan));
   expect(await previewRegisteredShortWorkOnly(db, solverId, until, V1)).toEqual(ordinary);
+  expect(TARGETED_RHO).toBe("subsonic-fast-targeted-rho-only-v1");
+  const rho = await previewRegisteredShortWorkOnly(db, solverId, until, TARGETED_RHO);
+  expect(rho.plan).toEqual({ ...ordinary.plan, policy: TARGETED_RHO });
+  expect(rho.planSha256).toBe(analysisContentHash(rho.plan));
   const targeted = await previewRegisteredShortWorkOnly(db, solverId, until, TARGETED);
   expect(targeted.plan).toEqual({ ...ordinary.plan, policy: TARGETED });
   expect(targeted.planSha256).toBe(analysisContentHash(targeted.plan));
   expect(targeted.planSha256).not.toBe(ordinary.planSha256);
+  expect(new Set([ordinary.planSha256, targeted.planSha256, rho.planSha256]).size).toBe(3);
+  for (const [digest, policy] of [
+    [ordinary.planSha256, TARGETED_RHO], [targeted.planSha256, TARGETED_RHO],
+    [rho.planSha256, V1], [rho.planSha256, TARGETED],
+  ] as const) await expect(enableRegisteredShortWorkOnly(db, solverId, until, digest, policy))
+    .rejects.toThrow(/preview changed/i);
+  expect(await cli(["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED_RHO])).toEqual(rho);
   expect(await cli(["preview", "--solver", solverId, "--until", until.toISOString()])).toEqual(ordinary);
   expect(await cli(["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED])).toEqual(targeted);
-  for (const policy of ["", "targeted", "subsonic-fast-targeted-only-v2", null, {}, true]) {
+  for (const policy of ["", "targeted", "subsonic-fast-targeted-only-v2", "subsonic-fast-targeted-rho-only-v2", null, {}, true]) {
     await expect(previewRegisteredShortWorkOnly(db, solverId, until, policy as never)).rejects.toThrow(/policy|mode/i);
   }
   await expect(enableRegisteredShortWorkOnly(db, solverId, until, ordinary.planSha256, TARGETED)).rejects.toThrow(/preview changed/i);
@@ -311,6 +324,8 @@ async function policyAndTransitions(db: DB, scope: Scope, solverId: string, unti
     ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--max-seconds", "7200"],
     ["enable", "--solver", solverId, "--until", until.toISOString(), "--expect-sha256", ordinary.planSha256, "--policy", TARGETED],
     ["enable", "--solver", solverId, "--until", until.toISOString(), "--expect-sha256", targeted.planSha256],
+    ["enable", "--solver", solverId, "--until", until.toISOString(), "--expect-sha256", targeted.planSha256, "--policy", TARGETED_RHO],
+    ["enable", "--solver", solverId, "--until", until.toISOString(), "--expect-sha256", rho.planSha256, "--policy", TARGETED],
     ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--window", randomUUID()],
     ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--expect-sha256", targeted.planSha256],
     ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--solver", randomUUID()],
@@ -373,20 +388,30 @@ async function policyAndTransitions(db: DB, scope: Scope, solverId: string, unti
   expect(await enableRegisteredShortWorkOnly(db, solverId, new Date(String((opened.plan as { expiresAt: string }).expiresAt)),
     String(opened.plan_sha256), TARGETED)).toMatchObject({ id: opened.id, current: false });
 
+  const rhoOpened = await cli(["enable", "--solver", solverId, "--until", until.toISOString(),
+    "--expect-sha256", rho.planSha256, "--policy", TARGETED_RHO]) as NonNullable<Awaited<ReturnType<typeof enableRegisteredShortWorkOnly>>>;
+  expect(rhoOpened).toMatchObject({ current: true, plan: rho.plan, plan_sha256: rho.planSha256 });
+  expect(await activeRegisteredShortWorkOnly(db, solverId)).toMatchObject({ id: rhoOpened.id, plan: rho.plan });
+  await assertWaiting(db, scope, solverId, "rho-only mode never falls through to untouched ordinary FAST work");
+  await endRegisteredShortWorkOnly(db, solverId, String(rhoOpened.id));
+  expect(await enableRegisteredShortWorkOnly(db, solverId, until, rho.planSha256, TARGETED_RHO))
+    .toMatchObject({ id: rhoOpened.id, current: false });
+  expect(await db.execute(sql`SELECT * FROM registered_short_work_only_windows WHERE id=${String(old!.id)}::uuid`)).toEqual(historical);
+
   // Existing assignment replay and end/expiry preserve the exact signed job.
-  await rollback(db, async tx => {
+  for (const policy of [TARGETED, TARGETED_RHO]) await rollback(db, async tx => {
     const prior = await prepareProgressiveRemoteDispatch(tx, solverId);
     if (prior.kind !== "prepared") throw new Error(prior.reason);
     const before = await retained(tx, scope.campaignId, solverId);
-    const window = await activate(tx);
+    const window = await activate(tx, policy);
     expect(await retained(tx, scope.campaignId, solverId)).toEqual(before);
     expect((await bindProgressiveRemoteDispatch(tx, { solverId, simJobId: prior.envelope.scope.executionId,
       promiseId: prior.envelope.promiseId })).envelope).toEqual(prior.envelope);
     await endRegisteredShortWorkOnly(tx, solverId, String(window.id));
     expect(await retained(tx, scope.campaignId, solverId)).toEqual(before);
   });
-  await rollback(db, async tx => {
-    const window = await activate(tx);
+  for (const policy of [TARGETED, TARGETED_RHO]) await rollback(db, async tx => {
+    const window = await activate(tx, policy);
     await tx.execute(sql`UPDATE registered_short_work_only_windows SET opened_at=clock_timestamp()-interval '2 minutes',
       expires_at=clock_timestamp()-interval '1 second' WHERE id=${String(window.id)}::uuid`);
     expect((await registeredShortWorkOnlyStatus(tx, solverId))?.current).toBe(false);
@@ -395,7 +420,8 @@ async function policyAndTransitions(db: DB, scope: Scope, solverId: string, unti
   });
 }
 
-async function groupLimits(db: DB, scope: Scope, solverId: string, sourceWorkId: string, activate: Activate) {
+async function groupLimits(db: DB, scope: Scope, solverId: string, sourceWorkId: string, activate: Activate,
+  policy: typeof TARGETED | typeof TARGETED_RHO = TARGETED) {
   for (const remaining of [[900], [450, 400], [300, 250, 100], [900, 900, 900, 900]]) await rollback(db, async tx => {
     const group = await targetedGroup(tx, scope, sourceWorkId, solverId, remaining);
     await activate(tx);
@@ -411,9 +437,9 @@ async function groupLimits(db: DB, scope: Scope, solverId: string, sourceWorkId:
   await rollback(db, async tx => {
     const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
     const before = await retained(tx, scope.campaignId, solverId);
-    expect(await targetedEligible(tx, group, solverId)).toBe(true);
+    expect(await targetedEligible(tx, group, solverId, undefined, undefined, policy)).toBe(true);
     for (const remaining of [[900.001, 450], [1800, 1800.001]]) {
-      expect(await targetedEligible(tx, group, solverId, remaining), `over-limit allocations ${remaining.join(",")}`).toBe(false);
+      expect(await targetedEligible(tx, group, solverId, remaining, undefined, policy), `over-limit allocations ${remaining.join(",")}`).toBe(false);
       expect(() => validateProgressiveExecutionScope(group.envelope.request, {
         ...group.envelope.scope,
         units: group.envelope.scope.units.map((unit, index) => ({ ...unit, activeBudgetSeconds: remaining[index] })),
@@ -438,7 +464,7 @@ async function groupLimits(db: DB, scope: Scope, solverId: string, sourceWorkId:
         SELECT id,${mach}::double precision AS mach FROM public.polar_analysis_targets
         WHERE id=${group.targetId}
       ) SELECT ${registeredShortWorkOnlyCandidateSql({
-        policy: TARGETED, solverId, maximumCases: 4,
+        policy, solverId, maximumCases: 4,
         recipe: progressiveCfdUnitRecipeSql(), budget: progressiveCfdEffectiveBudgetSql(sql`unit`),
         recoveryParent: sql`(SELECT parent_job_id FROM progressive_cfd_recovery_plans
           WHERE unit_id=unit.id ORDER BY ordinal DESC LIMIT 1)`,
@@ -461,17 +487,112 @@ async function groupLimits(db: DB, scope: Scope, solverId: string, sourceWorkId:
   });
 }
 
-async function appendPlan(db: DB, group: Group, options: { differentRecipe?: boolean } = {}) {
-  const head = group.leases[0]!;
+async function appendPlan(db: DB, group: Group, options: {
+  differentRecipe?: boolean; solverFamily?: ProgressiveSolverFamily; unitId?: string;
+} = {}) {
+  const head = group.leases.find(lease => lease.id === (options.unitId ?? group.leases[0]!.id))!;
+  expect(head).toBeDefined();
+  const recipe = options.solverFamily
+    ? sql`jsonb_set(jsonb_set(current.recipe,'{selection,solver}',to_jsonb(${options.solverFamily}::text)),
+        '{selection,pressureKind}',to_jsonb(${options.solverFamily.startsWith("rho") ? "absolute" : "kinematic"}::text))`
+    : options.differentRecipe ? sql`jsonb_set(current.recipe,'{solver,transientMaxCourant}','0.125'::jsonb)` : sql`current.recipe`;
   const [plan] = await db.execute(sql`INSERT INTO progressive_cfd_recovery_plans
     (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,reason,recipe)
     SELECT current.unit_id,2,current.parent_attempt_token,current.parent_job_id,current.diagnostic_attempt_id,
       current.diagnostic_signature,'targeted','accepted_precalc',
-      ${options.differentRecipe ? sql`jsonb_set(current.recipe,'{solver,transientMaxCourant}','0.125'::jsonb)` : sql`current.recipe`}
+      ${recipe}
     FROM progressive_cfd_recovery_plans current
     WHERE current.unit_id=${head.id}::uuid AND current.ordinal=1 RETURNING *`);
   expect(plan).toBeDefined();
   return plan;
+}
+
+/** All parent attempts and stop/owner proofs come from the normal rejected-
+ * evidence fixture. Alternate immutable plans are adversarial inputs, never
+ * replacements for that evidence or policy-driven solver conversions. */
+async function rhoOnlySolverFamilies(db: DB, scope: Scope, solverId: string, sourceWorkId: string, activate: Activate) {
+  await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    expect(group.leases[0]!.physical.derived.mach).toBeGreaterThanOrEqual(PROGRESSIVE_COMPUTE_POLICY.incompressibleMachLimit);
+    expect(group.leases[0]!.physical.derived.mach).toBeLessThan(1);
+    expect(group.plans.every(plan => (plan.recipe as { selection: { solver: string } }).selection.solver === "rhoPimpleFoam")).toBe(true);
+    expect(group.reference!.solver?.flow_solver_family).toBe("rhoPimpleFoam");
+    expect(await targetedEligible(tx, group, solverId, undefined, undefined, TARGETED_RHO)).toBe(true);
+    await rollback(tx, async connection => {
+      await activate(connection, TARGETED_RHO);
+      const prepared = await assertPrepared(connection, solverId, group, [450, 450]);
+      expect(prepared.envelope.request.solver?.flow_solver_family).toBe("rhoPimpleFoam");
+      expect(verifyProgressiveRemoteExecution(prepared.envelope, { solverId, promiseId: prepared.envelope.promiseId,
+        executionId: prepared.envelope.scope.executionId, contentSignature: prepared.envelope.contentSignature }))
+        .toEqual(prepared.envelope);
+    });
+    await rollback(tx, async connection => {
+      await activate(connection, TARGETED_RHO);
+      const leases = await claimProgressiveCfdBatch(connection, claimOptions(solverId));
+      expect(leases.map(lease => lease.id)).toEqual(group.leases.map(lease => lease.id));
+      const composed = await composeProgressiveCfdJob(connection, leases, composition(solverId));
+      const promiseId = await promiseFor(connection, solverId, composed.jobId, leases);
+      const [job] = await connection.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
+      expect(job).toBeDefined();
+      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: composed.request, scope: job!.scope });
+      // A late plan change on either already claimed member must refuse the
+      // entire execution, even when the other member still selects rho.
+      for (const lease of leases) await rollback(connection, async recheck => {
+        await appendPlan(recheck, group, { solverFamily: "pimpleFoam", unitId: lease.id });
+        const before = await retained(recheck, scope.campaignId, solverId);
+        await expect(assertRegisteredShortWorkOnlyDispatch(recheck, envelope), lease.id)
+          .rejects.toThrow(/short.work.only/i);
+        await expect(bindProgressiveRemoteDispatch(recheck, { solverId, simJobId: composed.jobId, promiseId }), lease.id)
+          .rejects.toThrow(/short.work.only/i);
+        expect(await retained(recheck, scope.campaignId, solverId)).toEqual(before);
+      });
+      expect((await bindProgressiveRemoteDispatch(connection, { solverId, simJobId: composed.jobId, promiseId })).envelope).toEqual(envelope);
+    });
+    for (const solverFamily of ["simpleFoam", "pimpleFoam", "rhoSimpleFoam", "rhoCentralFoam"] as const)
+      await rollback(tx, async connection => {
+        for (const lease of group.leases) await appendPlan(connection, group, { solverFamily, unitId: lease.id });
+        // Both policies see identical real parent, history, budget and plan rows.
+        // The general policy must remain eligible, so another refusal cannot
+        // hide the rho-only solver restriction.
+        expect(await targetedEligible(connection, group, solverId), solverFamily).toBe(true);
+        expect(await targetedEligible(connection, group, solverId, undefined, undefined, TARGETED_RHO), solverFamily).toBe(false);
+        await rollback(connection, async admission => {
+          await activate(admission, TARGETED_RHO);
+          const before = await retained(admission, scope.campaignId, solverId);
+          expect(await claimProgressiveCfdBatch(admission, claimOptions(solverId)), solverFamily).toEqual([]);
+          await assertWaiting(admission, scope, solverId, `${solverFamily} cannot fall through to ordinary work`);
+          expect(await retained(admission, scope.campaignId, solverId)).toEqual(before);
+        });
+        // Claim and compose before activation, then compare the same unbound
+        // signed execution under the general and the explicit rho-only modes.
+        const leases = await claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), preferredWorkId: group.workId });
+        expect(leases.map(lease => lease.id)).toEqual(group.leases.map(lease => lease.id));
+        expect(leases.every(lease => (lease.recipe.selection as { solver: string }).solver === solverFamily)).toBe(true);
+        const composed = await composeProgressiveCfdJob(connection, leases, composition(solverId));
+        expect(composed.request.solver?.flow_solver_family).toBe(solverFamily);
+        const promiseId = await promiseFor(connection, solverId, composed.jobId, leases);
+        const [job] = await connection.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
+        expect(job).toBeDefined();
+        const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: composed.request, scope: job!.scope });
+        expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
+          contentSignature: envelope.contentSignature })).toEqual(envelope);
+        await rollback(connection, async general => {
+          await activate(general, TARGETED);
+          await expect(assertRegisteredShortWorkOnlyDispatch(general, envelope)).resolves.toBeUndefined();
+          expect((await bindProgressiveRemoteDispatch(general, { solverId, simJobId: composed.jobId, promiseId })).envelope).toEqual(envelope);
+        });
+        await activate(connection, TARGETED_RHO);
+        const before = await retained(connection, scope.campaignId, solverId);
+        await expect(assertRegisteredShortWorkOnlyDispatch(connection, envelope), `${solverFamily}: late activation`)
+          .rejects.toThrow(/short.work.only|rhoPimpleFoam/i);
+        await expect(bindProgressiveRemoteDispatch(connection, { solverId, simJobId: composed.jobId, promiseId }), solverFamily)
+          .rejects.toThrow(/short.work.only|rhoPimpleFoam/i);
+        expect(await retained(connection, scope.campaignId, solverId)).toEqual(before);
+      });
+    // Refused alternatives did not replace any immutable plan or raw evidence.
+    await activate(tx, TARGETED_RHO);
+    await assertPrepared(tx, solverId, group, [450, 450]);
+  });
 }
 
 async function stageRechecks(db: DB, scope: Scope, solverId: string, sourceWorkId: string, activate: Activate) {
@@ -718,20 +839,22 @@ async function activationRaces(db: DB, observer: DB, scope: Scope, solverId: str
   // Lock one real member from a separate connection. SKIP LOCKED must not turn
   // the remainder into a shortened targeted group.
   const group = await targetedGroup(db, scope, sourceWorkId, solverId);
-  const window = await activate(db);
-  try {
-    await db.transaction(async holder => {
-      await holder.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${group.leases[0]!.id}::uuid FOR UPDATE`);
-      await rollback(observer, async connection => {
-        const beforeClaim = await retained(connection, scope.campaignId, solverId);
-        expect(await claimProgressiveCfdBatch(connection, claimOptions(solverId)),
-          "the claimant must not return a partial targeted group after SKIP LOCKED").toEqual([]);
-        expect(await retained(connection, scope.campaignId, solverId)).toEqual(beforeClaim);
+  for (const policy of [TARGETED, TARGETED_RHO]) {
+    const window = await activate(db, policy);
+    try {
+      await db.transaction(async holder => {
+        await holder.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${group.leases[0]!.id}::uuid FOR UPDATE`);
+        await rollback(observer, async connection => {
+          const beforeClaim = await retained(connection, scope.campaignId, solverId);
+          expect(await claimProgressiveCfdBatch(connection, claimOptions(solverId)),
+            `${policy}: the claimant must not return a partial targeted group after SKIP LOCKED`).toEqual([]);
+          expect(await retained(connection, scope.campaignId, solverId)).toEqual(beforeClaim);
+        });
+        await assertWaiting(observer, scope, solverId, `${policy}: locked sibling cannot be trimmed at claim time`);
       });
-      await assertWaiting(observer, scope, solverId, "locked sibling cannot be trimmed at claim time");
-    });
-    await rollback(db, tx => assertPrepared(tx, solverId, group, [450, 450]));
-  } finally { await endRegisteredShortWorkOnly(db, solverId, String(window.id)); }
+      await rollback(db, tx => assertPrepared(tx, solverId, group, [450, 450]));
+    } finally { await endRegisteredShortWorkOnly(db, solverId, String(window.id)); }
+  }
 }
 
 /** Runs inside the existing isolated campaign/registered-admission E2E suite.
@@ -788,9 +911,15 @@ export async function verifyRegisteredTargetedShortWorkOnly(db: DB, scope: Scope
           'progressiveExecutionObservedAt',clock_timestamp()))`);
     switch (scenario) {
       case "signed policy and transitions": await policyAndTransitions(db, scope, solverId, until, activate, cli); break;
-      case "complete groups and limits": await groupLimits(db, scope, solverId, sourceWorkId, activate); break;
+      case "complete groups and limits": {
+        await groupLimits(db, scope, solverId, sourceWorkId, activate);
+        await groupLimits(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activate(connection, policy), TARGETED_RHO);
+        await rhoOnlySolverFamilies(db, scope, solverId, sourceWorkId, activate);
+        break;
+      }
       case "claim and dispatch rechecks": {
         await dispatchRechecks(db, scope, solverId, sourceWorkId, activate);
+        await dispatchRechecks(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activate(connection, policy));
         await rollback(db, async tx => {
           const peer = randomUUID();
           await tx.execute(sql`INSERT INTO registered_remote_solvers

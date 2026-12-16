@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import { createClient } from "./client";
 import {
   enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
-  previewRegisteredShortWorkOnly, registeredShortWorkOnlyStatus, REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY,
+  previewRegisteredShortWorkOnly, registeredShortWorkOnlyStatus, isRegisteredShortWorkOnlyTargetedPolicy,
 } from "./registered-short-work-only";
 
 async function main() {
@@ -12,11 +12,11 @@ async function main() {
   } });
   const [action] = positionals;
   if (positionals.length !== 1 || !action || !["preview","enable","status","end"].includes(action) || !values.solver)
-    throw new Error("Usage: registered-short-work-only preview|enable|status|end --solver UUID (preview/enable: --until UTC; enable: --expect-sha256 SHA; end: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1)");
+    throw new Error("Usage: registered-short-work-only preview|enable|status|end --solver UUID (preview/enable: --until UTC; enable: --expect-sha256 SHA; end: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1)");
   if ((action === "preview" || action === "enable") && (!values.until || !values.until.endsWith("Z")))
     throw new Error("An explicit absolute UTC expiry ending in Z is required");
   if (values.policy !== undefined) {
-    if (!["preview", "enable"].includes(action) || values.policy !== REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY)
+    if (!["preview", "enable"].includes(action) || !isRegisteredShortWorkOnlyTargetedPolicy(values.policy))
       throw new Error("The targeted policy is available only for explicit preview/enable");
     if (values.window !== undefined || (action === "preview" && values["expect-sha256"] !== undefined))
       throw new Error("Targeted preview/enable cannot mix options from another action");

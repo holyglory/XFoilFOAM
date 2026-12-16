@@ -11,6 +11,7 @@ import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 
 export const REGISTERED_SHORT_WORK_ONLY_POLICY = "subsonic-fast-whole-group-v1";
 export const REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY = "subsonic-fast-targeted-only-v1";
+export const REGISTERED_SHORT_WORK_ONLY_TARGETED_RHO_POLICY = "subsonic-fast-targeted-rho-only-v1";
 export const SHORT_WORK_ONLY_MAX_SECONDS = 3600;
 export const SHORT_WORK_ONLY_MAX_CASES = 4;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -19,7 +20,8 @@ export class RegisteredShortWorkOnlyWait extends Error {}
 
 export interface RegisteredShortWorkOnlyPlan {
   version: 1;
-  policy: typeof REGISTERED_SHORT_WORK_ONLY_POLICY | typeof REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY;
+  policy: typeof REGISTERED_SHORT_WORK_ONLY_POLICY | typeof REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY
+    | typeof REGISTERED_SHORT_WORK_ONLY_TARGETED_RHO_POLICY;
   solverId: string;
   workerInstanceId: string;
   workerName: string;
@@ -43,8 +45,14 @@ function solverIdentity(solverId: string) {
   return solverId.toLowerCase();
 }
 
+export function isRegisteredShortWorkOnlyTargetedPolicy(
+  policy: string,
+): policy is typeof REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY | typeof REGISTERED_SHORT_WORK_ONLY_TARGETED_RHO_POLICY {
+  return policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY || policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_RHO_POLICY;
+}
+
 function shortWorkOnlyPolicy(policy: string = REGISTERED_SHORT_WORK_ONLY_POLICY): RegisteredShortWorkOnlyPlan["policy"] {
-  if (policy !== REGISTERED_SHORT_WORK_ONLY_POLICY && policy !== REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY)
+  if (policy !== REGISTERED_SHORT_WORK_ONLY_POLICY && !isRegisteredShortWorkOnlyTargetedPolicy(policy))
     throw new Error("Unknown registered short-work-only policy");
   return policy;
 }
@@ -165,7 +173,7 @@ export async function activeRegisteredShortWorkOnly(db: DB, solverId: string) {
   if (!row) return null;
   const plan = row.plan as RegisteredShortWorkOnlyPlan;
   if (!plan || plan.version !== 1
-      || (plan.policy !== REGISTERED_SHORT_WORK_ONLY_POLICY && plan.policy !== REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY)
+      || (plan.policy !== REGISTERED_SHORT_WORK_ONLY_POLICY && !isRegisteredShortWorkOnlyTargetedPolicy(plan.policy))
       || plan.solverId !== solverId || plan.maxCases !== SHORT_WORK_ONLY_MAX_CASES
       || plan.maxActiveSeconds !== SHORT_WORK_ONLY_MAX_SECONDS
       || plan.expiresAt !== new Date(row.expires_at as Date | string).toISOString()
@@ -186,8 +194,10 @@ function targetedRemainingSql(alias: string) {
 
 /** Extra restrictions only: the claimant still applies its original attempt,
  * history, capability, budget, campaign and stage gates to every pending unit. */
-function targetedRecoveryReadySql(recipe: SQL, solverId: string) {
+function targetedRecoveryReadySql(recipe: SQL, solverId: string, policy: RegisteredShortWorkOnlyPlan["policy"]) {
   return sql`unit.attempts BETWEEN 1 AND CASE WHEN unit.state='leased' THEN 4 ELSE 3 END
+    ${policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_RHO_POLICY
+      ? sql`AND (${recipe})->'selection'->>'solver'='rhoPimpleFoam'` : sql``}
     AND (unit.retry_after IS NULL OR unit.retry_after<=clock_timestamp())
     AND EXISTS (
       SELECT FROM progressive_cfd_recovery_plans recovery
@@ -232,7 +242,7 @@ export function registeredShortWorkOnlyCandidateSql(input: {
   requireUniformBudget?: boolean;
 }) {
   const policy = shortWorkOnlyPolicy(input.policy);
-  if (policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY) {
+  if (isRegisteredShortWorkOnlyTargetedPolicy(policy)) {
     if (!input.solverId || !UUID.test(input.solverId))
       throw new Error("Targeted short-work-only admission requires the exact registered solver");
     return sql`work.stage=2 AND ${effectiveProgressiveStageSql()}=2
@@ -245,7 +255,7 @@ export function registeredShortWorkOnlyCandidateSql(input: {
             AND ${input.budget}-unit.active_seconds<=${PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds}
             AND ${input.recipe}=original_recipe.value AND ${input.recoveryParent}=original_recipe.parent_id
             ${input.requireUniformBudget ? sql`AND ${input.budget}-unit.active_seconds=original_recipe.seconds` : sql``}
-            AND ${targetedRecoveryReadySql(input.recipe, input.solverId)}
+            AND ${targetedRecoveryReadySql(input.recipe, input.solverId, policy)}
             AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id=unit.id
               AND extension.state IN ('pending','claimed','consumed'))
             AND ((unit.state='pending' AND ${input.eligibleUnit}) OR (${input.allowClaimed})),false))
@@ -291,8 +301,11 @@ export async function assertRegisteredShortWorkOnlyDispatch(db: DB, envelope: Pr
       AND NOT EXISTS (SELECT FROM registered_short_work_windows preference
         WHERE preference.solver_id=${envelope.solverId}::uuid AND preference.ended_at IS NULL AND preference.expires_at>clock_timestamp())
   `);
-  if (active.plan.policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY) {
-    await assertTargetedShortWorkOnlyDispatch(db, envelope, Boolean(registration));
+  if (isRegisteredShortWorkOnlyTargetedPolicy(active.plan.policy)) {
+    if (active.plan.policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_RHO_POLICY
+        && request.solver?.flow_solver_family !== "rhoPimpleFoam")
+      throw new RegisteredShortWorkOnlyWait("Rho-only targeted short-work-only mode requires rhoPimpleFoam");
+    await assertTargetedShortWorkOnlyDispatch(db, envelope, Boolean(registration), active.plan.policy);
     return;
   }
   const group = await db.execute(sql`
@@ -321,6 +334,7 @@ export async function assertRegisteredShortWorkOnlyDispatch(db: DB, envelope: Pr
  * plan alone: compare it with the latest plan and the sealed execution recipe. */
 async function assertTargetedShortWorkOnlyDispatch(
   db: DB, envelope: ProgressiveRemoteExecutionEnvelope, registrationMatches: boolean,
+  policy: RegisteredShortWorkOnlyPlan["policy"],
 ) {
   const { scope } = envelope;
   const recipe = sql`(SELECT ${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}
@@ -328,7 +342,7 @@ async function assertTargetedShortWorkOnlyDispatch(
   const group = await db.execute(sql`
     SELECT unit.id,unit.aoa_deg,unit.state,unit.lease_token,unit.lease_until>clock_timestamp() AS live,
       target.mach,${progressiveCfdEffectiveBudgetSql(sql`unit`)}-unit.active_seconds AS seconds,
-      (${targetedRecoveryReadySql(recipe, envelope.solverId)}) AS ready,
+      (${targetedRecoveryReadySql(recipe, envelope.solverId, policy)}) AS ready,
       EXISTS (SELECT FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id=unit.id
         AND extension.state IN ('pending','claimed','consumed')) AS continuation,
       (SELECT parent_job_id FROM progressive_cfd_recovery_plans WHERE unit_id=unit.id ORDER BY ordinal DESC LIMIT 1) AS parent_id,

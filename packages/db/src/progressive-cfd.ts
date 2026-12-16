@@ -48,7 +48,7 @@ import {
   activeRegisteredShortWorkOnly,
   registeredShortWorkOnlyCandidateSql,
   RegisteredShortWorkOnlyWait,
-  REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY,
+  isRegisteredShortWorkOnlyTargetedPolicy,
   SHORT_WORK_ONLY_MAX_CASES,
 } from "./registered-short-work-only";
 
@@ -428,7 +428,7 @@ export async function claimProgressiveCfdUnit(
           AND (unit.purpose<>'adaptive' OR ${progressiveInitialCoverageCompleteSql()})`,
         allowClaimed: input.sameTarget
           ? sql`unit.state='leased' AND unit.lease_owner=${input.owner} AND unit.lease_until>clock_timestamp()
-              ${shortOnly.plan.policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY ? sql`AND EXISTS (
+              ${isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy) ? sql`AND EXISTS (
                 SELECT FROM progressive_cfd_attempts claimed WHERE claimed.token=unit.lease_token
                   AND claimed.unit_id=unit.id AND claimed.sim_job_id IS NULL)` : sql``}`
           : sql`false`,
@@ -1049,7 +1049,7 @@ export async function claimProgressiveCfdBatch(
     const shortOnly = input.remoteSolverId
       ? await activeRegisteredShortWorkOnly(connection, input.remoteSolverId)
       : null;
-    if (shortOnly?.plan.policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY) {
+    if (shortOnly && isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy)) {
       // SKIP LOCKED may have left an otherwise eligible sibling unclaimed.
       // Recheck every remaining member against this batch's exact unbound
       // tokens before committing any lease, attempt, recovery claim or turn.
