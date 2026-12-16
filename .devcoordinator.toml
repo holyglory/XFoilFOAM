@@ -2622,7 +2622,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest"
 [[test.progressive.check]]
 name = "restart-retention"
 tier = "development"
-requires = ["types"]
+requires = ["types", "ingest-schema"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-restart-retention.test.ts","test/retention-service.test.ts"]
 
 [[test.progressive.check]]
