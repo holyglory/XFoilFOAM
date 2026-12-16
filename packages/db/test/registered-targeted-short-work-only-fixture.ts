@@ -226,6 +226,15 @@ async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverI
 type Group = Awaited<ReturnType<typeof targetedGroup>>;
 type Activate = (db: DB, policy?: typeof TARGETED | typeof TARGETED_RHO | typeof V1) => Promise<NonNullable<Awaited<ReturnType<typeof enableRegisteredShortWorkOnly>>>>;
 
+// A current worker observation belongs to each control, not the fixture's start.
+// Keep the advertised contract intact; deliberate stale/changed controls are not
+// refreshed by the rejection assertions.
+async function refreshSolverObservation(db: DB, solverId: string) {
+  await db.execute(sql`UPDATE registered_remote_solvers SET last_heartbeat_at=clock_timestamp(),
+    metadata=metadata||jsonb_build_object('progressiveExecutionObservedAt',clock_timestamp())
+    WHERE id=${solverId}::uuid`);
+}
+
 async function assertWaiting(db: DB, scope: Scope, solverId: string, label: string) {
   const before = await retained(db, scope.campaignId, solverId);
   const result = await prepareProgressiveRemoteDispatch(db, solverId);
@@ -273,6 +282,7 @@ async function assertPrepared(db: DB, solverId: string, group: Group, remaining:
   const beforeEvidence = await db.execute(sql`SELECT to_jsonb(a) AS raw,to_jsonb(e) AS evidence
     FROM result_attempts a JOIN progressive_cfd_evidence e ON e.result_attempt_id=a.id
     WHERE a.sim_job_id=${group.composed.jobId}::uuid ORDER BY a.id`);
+  await refreshSolverObservation(db, solverId);
   const prepared = await prepareProgressiveRemoteDispatch(db, solverId);
   if (prepared.kind !== "prepared") throw new Error(prepared.reason);
   const { envelope } = prepared;
@@ -391,6 +401,7 @@ async function policyAndTransitions(db: DB, scope: Scope, solverId: string, unti
         lease_owner=NULL,lease_token=NULL,lease_until=NULL WHERE id=${lease.id}::uuid AND lease_token=${lease.token}::uuid`);
     }
   });
+  await refreshSolverObservation(db, solverId);
   const preferred = await previewShortWork(db, preference);
   expect(preferred).not.toBeNull();
   await rollback(db, async tx => {
@@ -431,6 +442,7 @@ async function policyAndTransitions(db: DB, scope: Scope, solverId: string, unti
 
   // Existing assignment replay and end/expiry preserve the exact signed job.
   for (const policy of [TARGETED, TARGETED_RHO]) await rollback(db, async tx => {
+    await refreshSolverObservation(tx, solverId);
     const prior = await prepareProgressiveRemoteDispatch(tx, solverId);
     if (prior.kind !== "prepared") throw new Error(prior.reason);
     const before = await retained(tx, scope.campaignId, solverId);
@@ -849,6 +861,7 @@ async function activationRaces(db: DB, observer: DB, scope: Scope, solverId: str
   activate: Activate) {
   // Activation is invisible to the claimant until commit. The final owner lock
   // must see it and roll back every ordinary claim, job and promise atomically.
+  await refreshSolverObservation(db, solverId);
   const [actor] = await observer.execute(sql`SELECT pg_backend_pid() AS pid`);
   const before = await retained(db, scope.campaignId, solverId);
   let dispatch: ReturnType<typeof prepareProgressiveRemoteDispatch> | undefined;
@@ -874,6 +887,7 @@ async function activationRaces(db: DB, observer: DB, scope: Scope, solverId: str
   // An old repeatable-read snapshot cannot bind a newly disallowed ordinary
   // execution after activation, even when registration values are unchanged.
   windowId = undefined;
+  await refreshSolverObservation(db, solverId);
   try {
     await expect(observer.transaction(async raw => {
       const tx = raw as unknown as DB;
@@ -888,6 +902,7 @@ async function activationRaces(db: DB, observer: DB, scope: Scope, solverId: str
   // the remainder into a shortened targeted group.
   const group = await targetedGroup(db, scope, sourceWorkId, solverId);
   for (const policy of [TARGETED, TARGETED_RHO]) {
+    await refreshSolverObservation(db, solverId);
     const window = await activate(db, policy);
     try {
       await db.transaction(async holder => {
@@ -933,6 +948,12 @@ export async function verifyRegisteredTargetedShortWorkOnly(db: DB, scope: Scope
     expect(window).toMatchObject({ current: true, plan: preview.plan, plan_sha256: preview.planSha256 });
     return window!;
   };
+  // Races use bare activation: changing registration after an observer snapshot
+  // would supply an unrelated reason for a serialization failure.
+  const activateFresh: Activate = async (connection, policy = TARGETED) => {
+    await refreshSolverObservation(connection, solverId);
+    return activate(connection, policy);
+  };
   const capability = {
     version: 1, meshRecoveryVersion: 1, solverBudgetVersion: 2, uransRecoveryVersion: 14, localTimeStepVersion: 1,
     executionPools: [String(source.routing_key)], engine: engineIdentityForSetup(source.snapshot as SimulationSetupSnapshot),
@@ -958,26 +979,27 @@ export async function verifyRegisteredTargetedShortWorkOnly(db: DB, scope: Scope
         ${"e".repeat(64)},1,clock_timestamp(),jsonb_build_object('progressiveExecution',${JSON.stringify(capability)}::jsonb,
           'progressiveExecutionObservedAt',clock_timestamp()))`);
     switch (scenario) {
-      case "signed policy and transitions": await policyAndTransitions(db, scope, solverId, until, activate, cli); break;
+      case "signed policy and transitions": await policyAndTransitions(db, scope, solverId, until, activateFresh, cli); break;
       case "complete groups and limits": {
-        await groupLimits(db, scope, solverId, sourceWorkId, activate);
-        await groupLimits(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activate(connection, policy), TARGETED_RHO);
-        await rhoOnlySolverFamilies(db, scope, solverId, sourceWorkId, activate);
+        await groupLimits(db, scope, solverId, sourceWorkId, activateFresh);
+        await groupLimits(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activateFresh(connection, policy), TARGETED_RHO);
+        await rhoOnlySolverFamilies(db, scope, solverId, sourceWorkId, activateFresh);
         break;
       }
       case "claim and dispatch rechecks": {
-        await dispatchRechecks(db, scope, solverId, sourceWorkId, activate);
-        await dispatchRechecks(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activate(connection, policy));
+        await dispatchRechecks(db, scope, solverId, sourceWorkId, activateFresh);
+        await dispatchRechecks(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activateFresh(connection, policy));
         await rollback(db, async tx => {
           const peer = randomUUID();
           await tx.execute(sql`INSERT INTO registered_remote_solvers
             (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,
               auth_token_hash,credential_version,last_heartbeat_at,metadata)
             SELECT ${peer}::uuid,${peer},'other targeted execution owner',cpu_capacity,cpu_budget,max_active_polar_promises,
-              ${"f".repeat(64)},credential_version,clock_timestamp(),metadata
+              ${"f".repeat(64)},credential_version,clock_timestamp(),
+              metadata||jsonb_build_object('progressiveExecutionObservedAt',clock_timestamp())
             FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
           const foreign = await targetedGroup(tx, scope, sourceWorkId, peer);
-          await activate(tx);
+          await activateFresh(tx);
           await assertWaiting(tx, scope, solverId, "a current targeted plan retains its foreign execution owner");
           const peerUntil = new Date(until.getTime() + 1000);
           const preview = await previewRegisteredShortWorkOnly(tx, peer, peerUntil, TARGETED);
