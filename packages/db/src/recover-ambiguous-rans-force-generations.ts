@@ -19,6 +19,12 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 
 const KIND = "withdraw-ambiguous-rans-force-generations-v1";
 const STALE_PAIR_KIND = "withdraw-stale-selected-ambiguous-rans-v2";
+// Complete immutable reducer policies, not instance/attempt identities. The
+// pre-5b0fb88d writer omitted exactly four inputs; 5b0fb88d added them with
+// the force-generation policy. A different policy/build requires review.
+const LEGACY_RANS_INPUT_POLICY = "32c7ed4673e3587aa756b846e7fe4ab8ae5e643223af3bece5dd666d7b55335b";
+const CURRENT_RANS_INPUT_POLICY = "de915449a953d7cf5b5eb27c1125992b7c204b00ce0cc9f8bd43ab41368f6c88";
+const RANS_INPUT_BUILD = "clean-cycle-v3";
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SHA = /^[a-f0-9]{64}$/;
 const TERMINAL = ["done", "failed", "cancelled"];
@@ -155,11 +161,22 @@ export async function verifyStaleSelectedRansAcceptance(
   const point = raw.evidence_payload;
   requireMatch(point && typeof point === "object" && !Array.isArray(point) &&
     (point.evidence_artifacts === undefined || Array.isArray(point.evidence_artifacts)), `${raw.id}: original RANS inputs are unavailable`);
-  // Same versioned input contract as stageEngineResultInterpretation. Do not
-  // substitute the whole-point digest: these are distinct immutable identities.
+  const reducer = lineage?.reducer;
+  requireMatch(reducer && reducer.reducer_key === "airfoilfoam" &&
+    reducer.reducer_version === "result-interpretation-v1" && reducer.source === "application" &&
+    reducer.build_id === RANS_INPUT_BUILD &&
+    [LEGACY_RANS_INPUT_POLICY, CURRENT_RANS_INPUT_POLICY].includes(reducer.policy_sha256) &&
+    analysisContentHash(reducer.policy) === reducer.policy_sha256,
+  `${raw.id}: previously accepted RANS selection or exact verified input lineage is missing`);
+  // Select exactly the authenticated writer's input contract before hashing.
+  // Never retry with the older fields when a current signature has drifted.
+  // This is distinct from the original whole-point/source digest checked by
+  // both callers, including after verified history shortening.
   const inputSignature = analysisContentHash(json({
-    fidelity: "rans", unsteady: point.unsteady ?? null,
-    firstOrderFallback: point.first_order_fallback ?? null, iterations: point.iterations ?? null,
+    ...(reducer.policy_sha256 === CURRENT_RANS_INPUT_POLICY ? {
+      fidelity: "rans", unsteady: point.unsteady ?? null,
+      firstOrderFallback: point.first_order_fallback ?? null, iterations: point.iterations ?? null,
+    } : {}),
     forceHistory: point.force_history ?? null, frameTrack: point.frame_track ?? null,
     cycleCertificate: point.urans_cycle_certificate ?? null,
     noSheddingCertificatePresent: Object.hasOwn(point, "no_shedding_certificate"),
@@ -175,8 +192,6 @@ export async function verifyStaleSelectedRansAcceptance(
     lineage.interpretation.source_archive_id === null && lineage.interpretation.input_evidence_signature === inputSignature &&
     ["cl", "cd", "cm"].every(key => Number.isFinite(raw[key]) && raw[key] === point[key] && raw[key] === lineage.interpretation[key]) &&
     lineage.selection.selection_namespace === "engine-proven-steady-v1" && lineage.selection.backfill_run_id === null &&
-    lineage.reducer.reducer_key === "airfoilfoam" && lineage.reducer.reducer_version === "result-interpretation-v1" &&
-    lineage.reducer.source === "application" && analysisContentHash(lineage.reducer.policy) === lineage.reducer.policy_sha256 &&
     new Date(lineage.interpretation.createdAt).getTime() <= new Date(lineage.selection.createdAt).getTime(),
   `${raw.id}: previously accepted RANS selection or exact verified input lineage is missing`);
   return { resultInterpretationId: pair.resultInterpretationId, canonicalSelectionId: pair.canonicalSelectionId,
