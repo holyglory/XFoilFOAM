@@ -20,7 +20,7 @@ from fastapi import HTTPException
 from . import processor_file_probe as probe
 from . import processor_file_restore as custody
 from .evidence_store import EvidenceCapacityError, EvidenceStoreError
-from .working_file_restore import _LeasedResponse
+from .working_file_restore import _leased_response_class
 
 GATEWAY = "http://node-api:4000/internal/processor-working-files"
 _REGISTRATION_LIMIT = 16 * 1024
@@ -228,7 +228,7 @@ def original_processor_file(root: Path, rel: str, target: Path, settings):
 
             check()
             _check_deadline(deadline)
-            result = _LeasedResponse(Path(f"/proc/self/fd/{descriptor}"), lease=lease, check=check, stat_result=info,
+            result = _leased_response_class()(Path(f"/proc/self/fd/{descriptor}"), lease=lease, check=check, stat_result=info,
                                     teardown_detail="Processor working-file scratch teardown refused",
                                     media_type=mimetypes.guess_type(target.name)[0] or "application/octet-stream",
                                     headers={"x-content-sha256": row["sha256"], "x-gcs-generation": pins["generation"],

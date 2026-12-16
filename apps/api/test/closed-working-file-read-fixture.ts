@@ -113,7 +113,7 @@ async def lease_control(action:str):
         held=False
     else:
         assert action=="one-byte-chunks"
-        working_file_restore._LeasedResponse.chunk_size=1
+        working_file_restore._leased_response_class().chunk_size=1
     return {}
 
 sock=socket.socket();sock.bind(("127.0.0.1",0));sock.listen(16)

@@ -1057,7 +1057,9 @@ def test_api_running_guard_and_delete_status_codes(tmp_path):
     assert client.delete("/jobs/retention-api-missing").status_code == 404
 
 
-@pytest.mark.parametrize("first_import", ["automatic_retention", "closed_progressive_retention"])
+@pytest.mark.parametrize("first_import", [
+    "automatic_retention", "closed_progressive_retention", "working_file_recovery", "working_file_restore",
+])
 def test_sweeper_retention_imports_only_docker_copy_sources(tmp_path, first_import):
     import shlex
     import subprocess
@@ -1099,6 +1101,9 @@ def test_sweeper_retention_imports_only_docker_copy_sources(tmp_path, first_impo
         class ShippedPackageFinder:
             @staticmethod
             def find_spec(fullname, path=None, target=None):
+                # The retention image deliberately omits the HTTP framework.
+                if fullname.split(".", 1)[0] in ("fastapi", "starlette"):
+                    raise ModuleNotFoundError(fullname + " is absent from the retention runtime")
                 if fullname == "airfoilfoam" or fullname.startswith("airfoilfoam."):
                     spec = PathFinder.find_spec(fullname, [str(root)] if path is None else path)
                     if spec is None or spec.origin is None or not Path(spec.origin).resolve().is_relative_to(root):
@@ -1114,6 +1119,7 @@ def test_sweeper_retention_imports_only_docker_copy_sources(tmp_path, first_impo
 
         assert all(callable(f) for f in (main, reclaim_closed_progressive_files, recover))
         assert "airfoilfoam.openfoam" not in sys.modules and "numpy" not in sys.modules
+        assert "fastapi" not in sys.modules and "starlette" not in sys.modules
         for filename in FORCE_COEFFICIENT_FILENAMES:
             stem = Path(filename).stem
             assert force_coefficient_file_generation(filename) == (filename, -1)
