@@ -11223,12 +11223,21 @@ describe("bounded progressive numerical recovery", () => {
 
   it.each([
     { label: "material failure from simpleFoam", speed: 32.19482, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "material_domain" as const },
-    { label: "supersonic target", speed: 400.19483, minimumCriticalMach: undefined, solverFamily: "rhoPimpleFoam", failure: "hard_solver" as const },
+    { label: "supersonic target", speed: 400.19483, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "hard_solver" as const,
+      machRange: [1, PROGRESSIVE_COMPUTE_POLICY.densityBasedMachThreshold] as const },
     { label: "unstructured error text", speed: 32.19484, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, unstructured: true },
     { label: "omitted terminal point", speed: 32.19485, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, omitTerminal: true },
   ])("refuses an ineligible targeted diagnostic ($label)", async options => {
     const { verifyTargetedDiagnosticRefusal } = await import("./progressive-targeted-diagnostic-recovery-fixture");
     await withFreshDiagnosticExecution(options.speed, [-4, 9], async envelope => {
+      if ("machRange" in options && options.machRange) {
+        // This is a genuine supersonic steady request below the family switch,
+        // so refusal must come from the physical Mach limit for recovery.
+        const [target] = await db.execute(sql`SELECT (physical->'derived'->>'mach')::double precision AS mach
+          FROM polar_analysis_targets WHERE id=${envelope.scope.targetId}`);
+        expect(target.mach).toBeGreaterThanOrEqual(options.machRange[0]);
+        expect(target.mach).toBeLessThan(options.machRange[1]);
+      }
       expect(envelope.request.solver?.flow_solver_family).toBe(options.solverFamily);
       await verifyTargetedDiagnosticRefusal(db,envelope,options);
     }, options.minimumCriticalMach);

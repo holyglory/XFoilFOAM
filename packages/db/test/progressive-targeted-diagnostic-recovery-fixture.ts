@@ -466,6 +466,13 @@ async function verifyGuards(db: DB, parent: Awaited<ReturnType<typeof diagnostic
   const envelope = parent.envelope;
   const executionId = envelope.scope.executionId;
   const unitId = envelope.scope.units[0].unitId;
+  const immutable = await protectedState(db,envelope);
+  // The real table must reject scope changes. Use a savepoint so that expected
+  // PostgreSQL rejection cannot abort the surrounding acceptance journey.
+  await expect(db.transaction(async transaction => {
+    await transaction.execute(sql`UPDATE public.progressive_cfd_units SET purpose='precise' WHERE id IN (${unitIds(envelope)})`);
+  })).rejects.toThrow("CFD unit scope and numerical recipe are immutable");
+  expect(await protectedState(db,envelope)).toEqual(immutable);
   const probes: Array<[string,(db: DB) => Promise<unknown>]> = [
     ["unit no longer pending",db => db.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id IN (${unitIds(envelope)})`)],
     ["work no longer pending",db => db.execute(sql`UPDATE progressive_work SET state='gap'
@@ -482,7 +489,12 @@ async function verifyGuards(db: DB, parent: Awaited<ReturnType<typeof diagnostic
       await shadow(db,"progressive_work");
       await db.execute(sql`UPDATE progressive_work SET stage=3 WHERE id=(SELECT work_id FROM progressive_cfd_units WHERE id=${unitId}::uuid)`);
     }],
-    ["precise unit purpose",db => db.execute(sql`UPDATE progressive_cfd_units SET purpose='precise' WHERE id IN (${unitIds(envelope)})`)],
+    ["precise unit purpose",async db => {
+      // Exercise the application refusal on an isolated read model while the
+      // production scope and recipe immutability trigger remains enforced.
+      await shadow(db,"progressive_cfd_units");
+      await db.execute(sql`UPDATE progressive_cfd_units SET purpose='precise' WHERE id IN (${unitIds(envelope)})`);
+    }],
     ["parent not settled",db => db.execute(sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${executionId}::uuid`)],
     ["new ingestion owner",db => db.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
       ingest_lease_expires_at=clock_timestamp()+interval '1 hour' WHERE id=${executionId}::uuid`)],
