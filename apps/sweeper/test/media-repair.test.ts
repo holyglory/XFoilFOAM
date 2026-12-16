@@ -7568,10 +7568,13 @@ describe("durable result media repair", () => {
         const running = await freshResult(connection, airfoilId, `delivered-running-${scope}`, { aoa: 7 });
         const otherGeneration = await freshResult(connection, airfoilId, `delivered-generation-${scope}`, { aoa: 8 });
         const targets = [inside, outside, running, otherGeneration];
+        // Match these catalog jobs' background ownership so scoped discovery
+        // tests retirement without also upgrading the undelivered generation.
         for (const fixture of targets) {
           await connection.insert(resultMediaRepairs).values({
             resultId: fixture.resultId, resultAttemptId: fixture.resultAttemptId,
             evidenceSignature: `${fixture.engineJobId}:${fixture.caseSlug}:${fixture.manifestSha}`,
+            backgroundOwner: true,
             state: fixture === running ? "running" : "retry_wait", attemptCount: 2, maxAttempts: 3,
             lastError: "retained delivery history", nextAttemptAt: at(3_600_000),
             ...(fixture === running ? { claimToken: randomUUID(), claimedAt: now, claimExpiresAt: at(3_600_000) } : {}),
