@@ -259,7 +259,21 @@ R14_CASES = [
     *[("engine", f"r14-marched-initializer-{variant}", "tests.test_ladder_gate_regression",
        f"test_marched_initializer_caps_cold_and_warm_without_changing_transient[{variant}]")
       for variant in ("True-3000-None-600-600", "True-3000-1200-600-1200", "True-3000-1200-None-1200",
-                      "True-400-None-600-400", "True-3000-None-None-3000", "False-3000-1200-600-3000")],
+                      "True-400-None-600-400", "True-3000-None-None-3000", "False-3000-1200-600-3000",
+                      "precalc-explicit-init-worker-cap", "precalc-explicit-init-no-worker-cap", "precalc-short-profile",
+                      "precalc-primary-rans-uncapped", "precalc-single-angle", "precalc-repeated-angle",
+                      "precalc-default-skips-duplicate-initializer")],
+    *[("engine", f"r14-{guard}-{variant}", "tests.test_ladder_gate_regression", f"{name}[{variant}]")
+      for guard, name, variants in (
+          ("precalc-transients", "test_default_precalc_march_launches_real_per_angle_transients_and_archives",
+           ("successful-initializers", "watchdog-fallback", "sigfpe-fallback")),
+          ("precalc-prior-generations", "test_default_precalc_march_refuses_prior_generations_without_mutation",
+           ("root-time", "rank-time", "collated-rank-time", "root-force-history", "transient-time", "angle-evidence")),
+          ("precalc-next-angle-contamination", "test_default_precalc_march_refuses_contamination_before_next_angle",
+           ("root-force-history", "next-transient-time", "next-angle-evidence", "rank-time")),
+          ("precalc-failed-evidence", "test_default_precalc_march_keeps_failed_evidence_ineligible",
+           ("mpi136", "isolation-collision", "sparse-frames")),
+      ) for variant in variants],
     *[("engine", f"r14-{guard}-{filename}", module, f"{name}[{filename}]")
       for module, guard, name in (
           ("tests.test_divergence_watchdog", "watchdog-marker", "test_check_and_condemn_kills_case_and_writes_truthful_marker"),
@@ -1194,7 +1208,10 @@ def test_r14_profiles_require_all_fresh_behavioral_passes(tmp_path, profile):
 
 @pytest.mark.parametrize("profile,guard,module,name,change", [
     (*case, change) for case in R14_CASES
-    for change in ("absent", "skipped", "failure", "error", "wrong-module", "name-prefix", "name-suffix", "duplicate")
+    for change in (
+        ("absent", "skipped", "failure", "error", "wrong-module", "name-prefix", "name-suffix", "duplicate")
+        + (("automatic-id-suffix",) if case[1].startswith("r14-marched-initializer-") else ())
+    )
 ])
 def test_r14_coverage_rejects_missing_or_substituted_behavior(tmp_path, profile, guard, module, name, change):
     suite = r14_report(profile)
@@ -1204,6 +1221,9 @@ def test_r14_coverage_rejects_missing_or_substituted_behavior(tmp_path, profile,
         case.set("classname", "test/unrelated.test.ts")
     elif change in ("name-prefix", "name-suffix"):
         case.set("name", "unrelated " + name if change == "name-prefix" else name + " unrelated")
+    elif change == "automatic-id-suffix":
+        fidelity = "precalc" if "[precalc-" in name else "full"
+        case.set("name", name[:-1] + f"-{fidelity}-aoas0]")
     elif change == "duplicate":
         suite.remove(case)
         suite.extend([deepcopy(other), deepcopy(other)])
