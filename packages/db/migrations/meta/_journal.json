@@ -1772,6 +1772,13 @@
       "when": 1797464400000,
       "tag": "0252_retention_directory_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1797495120000,
+      "tag": "0253_ambiguous_rans_retry_authorizations",
+      "breakpoints": true
     }
   ]
 }

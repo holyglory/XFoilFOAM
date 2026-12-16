@@ -7825,6 +7825,56 @@ export const progressiveCfdAttempts = pgTable(
   }),
 );
 
+/** One reviewed withdrawn completion may lend its result cell to precisely the
+ * next ordinary attempt. The immutable ordinal and complete history consume the
+ * authorization without rewriting any historical attempt or solver evidence. */
+export const progressiveAmbiguousRansRetryAuthorizations = pgTable(
+  "progressive_ambiguous_rans_retry_authorizations",
+  {
+    unitId: uuid("unit_id").primaryKey().references(() => progressiveCfdUnits.id, { onDelete: "cascade" }),
+    workId: uuid("work_id").notNull().references(() => progressiveWork.id),
+    targetId: text("target_id").notNull().references(() => polarAnalysisTargets.id),
+    resultId: uuid("result_id").notNull().references(() => results.id),
+    sourceAttemptToken: uuid("source_attempt_token").notNull().references(() => progressiveCfdAttempts.token),
+    sourceResultAttemptId: uuid("source_result_attempt_id").notNull().references(() => resultAttempts.id),
+    sourceJobId: uuid("source_job_id").notNull().references(() => simJobs.id),
+    executionRecipeId: text("execution_recipe_id").notNull().references(() => progressiveCfdExecutionRecipes.id),
+    nextAttemptOrdinal: smallint("next_attempt_ordinal").notNull(),
+    activeSeconds: doublePrecision("active_seconds").notNull(),
+    activeBudgetSeconds: doublePrecision("active_budget_seconds").notNull(),
+    evidenceSignature: text("evidence_signature").notNull(),
+    rawPayloadSha256: text("raw_payload_sha256").notNull(),
+    reviewSignature: text("review_signature").notNull(),
+    withdrawalSignature: text("withdrawal_signature").notNull(),
+    lineage: jsonb("lineage").$type<Record<string, unknown>>().notNull(),
+    operatorVerification: jsonb("operator_verification").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+    databaseActor: text("database_actor").notNull().default(sql`current_user`),
+  },
+  (table) => ({
+    ordinalCheck: check("ambiguous_rans_retry_ordinal_check", sql`${table.nextAttemptOrdinal} IN (2,3)`),
+    budgetCheck: check("ambiguous_rans_retry_budget_check", sql`${table.activeSeconds} > 0
+      AND ${table.activeSeconds} < ${table.activeBudgetSeconds} AND ${table.activeBudgetSeconds} <= 43200`),
+    signaturesCheck: check("ambiguous_rans_retry_signatures_check", sql`${table.evidenceSignature} ~ '^[a-f0-9]{64}$'
+      AND ${table.rawPayloadSha256} ~ '^[a-f0-9]{64}$' AND ${table.reviewSignature} ~ '^[a-f0-9]{64}$'
+      AND ${table.withdrawalSignature} ~ '^[a-f0-9]{64}$'`),
+    lineageCheck: check("ambiguous_rans_retry_lineage_check", sql`COALESCE(
+      jsonb_typeof(${table.lineage})='object' AND octet_length(${table.lineage}::text)<=8192
+      AND ${table.lineage}->>'kind' IN ('retry-withdrawn-ambiguous-rans-v1','retry-stale-selected-ambiguous-rans-v2')
+      AND ${table.lineage}->>'campaignId' ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+      AND ${table.lineage}->>'epochId' ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+      AND ${table.lineage}->>'generationId' ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+      AND ${table.lineage}->>'planRevisionId' ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+      AND ${table.lineage}->>'sourceSignature' ~ '^[a-f0-9]{64}$'
+      AND ${table.lineage}->>'stopProofSignature' ~ '^[a-f0-9]{64}$'
+      AND ${table.lineage}->>'jobPayloadSha256' ~ '^[a-f0-9]{64}$'
+      AND ${table.lineage}->>'physicalSha256' ~ '^[a-f0-9]{64}$', false)`),
+    verificationCheck: check("ambiguous_rans_retry_verification_check", sql`COALESCE(
+      jsonb_typeof(${table.operatorVerification})='object' AND octet_length(${table.operatorVerification}::text)<=8192
+      AND ${table.operatorVerification}->>'kind'='operator-verified-corrected-rans-engines-v1', false)`),
+  }),
+);
+
 /** One first-claim turn per campaign. This is execution metadata, separate from
  * numerical profiles, solver evidence and user-editable scheduling settings. */
 export const progressiveCfdClaimTurns = pgTable(

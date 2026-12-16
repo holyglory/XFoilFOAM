@@ -4,6 +4,7 @@ import {
   AMBIGUOUS_RANS_FORCE_GENERATION_REASON as REASON,
   hasAmbiguousRansForceGeneration,
   POLAR_CLASSIFIER_VERSION,
+  PROGRESSIVE_COMPUTE_POLICY,
 } from "@aerodb/core";
 import { sql } from "drizzle-orm";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
@@ -17,6 +18,7 @@ import { assertProgressiveExecutionIdentity } from "./progressive-execution-iden
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 
 const KIND = "withdraw-ambiguous-rans-force-generations-v1";
+const STALE_PAIR_KIND = "withdraw-stale-selected-ambiguous-rans-v2";
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SHA = /^[a-f0-9]{64}$/;
 const TERMINAL = ["done", "failed", "cancelled"];
@@ -34,6 +36,8 @@ function requireMatch(value: unknown, reason: string): asserts value {
 export interface AmbiguousRansForceGenerationSelection {
   /** HZ is the producing worker's local mirror, not a hub campaign scope. */
   scope: "hub" | "hz";
+  /** Separate authority: never inferred when replaying a legacy withdrawal. */
+  recovery?: "stale-selected-rans-v2";
   attempts: Array<{
     resultAttemptId: string;
     resultId: string;
@@ -56,6 +60,13 @@ export interface AmbiguousRansForceGenerationPlan {
     resultInterpretationId: string;
     canonicalSelectionId: string;
   };
+  /** Verified historical acceptance; classificationBefore remains truthful. */
+  historicalAcceptance?: {
+    resultInterpretationId: string;
+    canonicalSelectionId: string;
+    inputEvidenceSignature: string;
+    lineageSignature: string;
+  };
   rejectResultProjection: boolean;
   progressiveFits: Array<{
     predictionId: string;
@@ -76,7 +87,7 @@ export interface AmbiguousRansForceGenerationPlan {
 }
 
 export interface AmbiguousRansForceGenerationManifest {
-  kind: typeof KIND;
+  kind: typeof KIND | typeof STALE_PAIR_KIND;
   selection: AmbiguousRansForceGenerationSelection;
   plan: AmbiguousRansForceGenerationPlan[];
   stateSignature: string;
@@ -84,7 +95,9 @@ export interface AmbiguousRansForceGenerationManifest {
 }
 
 function select(input: AmbiguousRansForceGenerationSelection) {
-  requireMatch(input && Object.keys(input).sort().join(",") === "attempts,scope" &&
+  requireMatch(input && (Object.keys(input).sort().join(",") === "attempts,scope" ||
+    Object.keys(input).sort().join(",") === "attempts,recovery,scope" &&
+      input.recovery === "stale-selected-rans-v2" && input.scope === "hub") &&
     ["hub", "hz"].includes(input.scope) && Array.isArray(input.attempts) &&
     input.attempts.length > 0 && input.attempts.length <= 128,
   "Select one hub or HZ scope and 1–128 explicitly reviewed attempts");
@@ -97,7 +110,8 @@ function select(input: AmbiguousRansForceGenerationSelection) {
   }
   requireMatch(new Set(input.attempts.map(item => item.resultAttemptId)).size === input.attempts.length,
     "Duplicate reviewed attempt");
-  return { scope: input.scope, attempts: input.attempts.map(item => ({ ...item }))
+  return { scope: input.scope, ...(input.recovery ? { recovery: input.recovery } : {}),
+    attempts: input.attempts.map(item => ({ ...item }))
     .sort((a, b) => a.resultAttemptId.localeCompare(b.resultAttemptId)) };
 }
 
@@ -114,6 +128,59 @@ function usesAmbiguousSource(model: Row, attemptId: string) {
   ].filter((value): value is Row => Boolean(value && typeof value === "object" && value.attempt_id === attemptId));
   return model.response?.estimate?.contributors?.some((value: Row) => value.attempt_id === attemptId) === true ||
     observations.length === 0 || observations.some(value => value.eligible !== false || value.exclusion_reason !== REASON);
+}
+
+/** Verify the historical engine-reported RANS input contract independently of
+ * mutable job/classification state. A compact source is usable only when its
+ * retained inputs reproduce the ORIGINAL immutable interpretation signature.
+ * This proves former selection, never present scientific eligibility. */
+export async function verifyStaleSelectedRansAcceptance(
+  db: DB, raw: Row,
+  pair: { resultInterpretationId: string; canonicalSelectionId: string },
+  lock: boolean,
+) {
+  const [lineage] = await db.execute<Row>(sql`SELECT to_jsonb(interpretation) AS interpretation,
+    to_jsonb(selection) AS selection,to_jsonb(reducer) AS reducer,
+    NOT EXISTS (SELECT FROM result_canonical_selections newer WHERE newer.result_id=selection.result_id
+      AND (newer."createdAt",newer.id)>(selection."createdAt",selection.id)) AS latest_selection,
+    EXISTS (SELECT FROM result_classifications quality WHERE quality.result_attempt_id=interpretation.result_attempt_id
+      AND quality.state='rejected' AND selection."createdAt"<=quality."updatedAt") AS precedes_rejection
+    FROM result_interpretations interpretation JOIN result_canonical_selections selection
+      ON selection.result_interpretation_id=interpretation.id AND selection.result_id=interpretation.result_id
+      AND selection.result_attempt_id=interpretation.result_attempt_id
+    JOIN result_reducer_versions reducer ON reducer.id=interpretation.reducer_version_id
+    WHERE interpretation.id=${pair.resultInterpretationId}::uuid AND selection.id=${pair.canonicalSelectionId}::uuid
+      AND interpretation.result_id=${raw.result_id}::uuid AND interpretation.result_attempt_id=${raw.id}::uuid
+    ${lock ? sql`FOR SHARE OF interpretation,selection,reducer` : sql``}`);
+  const point = raw.evidence_payload;
+  requireMatch(point && typeof point === "object" && !Array.isArray(point) &&
+    (point.evidence_artifacts === undefined || Array.isArray(point.evidence_artifacts)), `${raw.id}: original RANS inputs are unavailable`);
+  // Same versioned input contract as stageEngineResultInterpretation. Do not
+  // substitute the whole-point digest: these are distinct immutable identities.
+  const inputSignature = analysisContentHash(json({
+    fidelity: "rans", unsteady: point.unsteady ?? null,
+    firstOrderFallback: point.first_order_fallback ?? null, iterations: point.iterations ?? null,
+    forceHistory: point.force_history ?? null, frameTrack: point.frame_track ?? null,
+    cycleCertificate: point.urans_cycle_certificate ?? null,
+    noSheddingCertificatePresent: Object.hasOwn(point, "no_shedding_certificate"),
+    noSheddingCertificate: point.no_shedding_certificate ?? null,
+    ransHoldCertificatePresent: Object.hasOwn(point, "rans_hold_certificate"),
+    ransHoldCertificate: point.rans_hold_certificate ?? null,
+    evidenceArtifacts: (point.evidence_artifacts ?? []).map((artifact: Row) => ({
+      kind: artifact.kind, path: artifact.path, sha256: artifact.sha256, byteSize: artifact.byte_size,
+    })),
+  }));
+  requireMatch(lineage && lineage.latest_selection && lineage.precedes_rejection && lineage.interpretation.state === "accepted" &&
+    lineage.interpretation.source === "engine_reported" && lineage.interpretation.regime === "rans_hold" &&
+    lineage.interpretation.source_archive_id === null && lineage.interpretation.input_evidence_signature === inputSignature &&
+    ["cl", "cd", "cm"].every(key => Number.isFinite(raw[key]) && raw[key] === point[key] && raw[key] === lineage.interpretation[key]) &&
+    lineage.selection.selection_namespace === "engine-proven-steady-v1" && lineage.selection.backfill_run_id === null &&
+    lineage.reducer.reducer_key === "airfoilfoam" && lineage.reducer.reducer_version === "result-interpretation-v1" &&
+    lineage.reducer.source === "application" && analysisContentHash(lineage.reducer.policy) === lineage.reducer.policy_sha256 &&
+    new Date(lineage.interpretation.createdAt).getTime() <= new Date(lineage.selection.createdAt).getTime(),
+  `${raw.id}: previously accepted RANS selection or exact verified input lineage is missing`);
+  return { resultInterpretationId: pair.resultInterpretationId, canonicalSelectionId: pair.canonicalSelectionId,
+    inputEvidenceSignature: inputSignature, lineageSignature: analysisContentHash(json(lineage)) };
 }
 
 async function producer(db: DB, chosen: AmbiguousRansForceGenerationSelection, raw: Row, lock: boolean) {
@@ -221,7 +288,9 @@ async function producer(db: DB, chosen: AmbiguousRansForceGenerationSelection, r
   return { job, owner, stop, scope, repairSafe: safety?.safe === true };
 }
 
-async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lock: boolean) {
+async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lock: boolean,
+  reviewed?: AmbiguousRansForceGenerationManifest) {
+  const staleRecovery = chosen.recovery === "stale-selected-rans-v2";
   const plans: AmbiguousRansForceGenerationPlan[] = [];
   const pins: unknown[] = [];
   const sources: Array<{ raw: Row; receipt: Row | undefined }> = [];
@@ -301,9 +370,9 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     const rejectAttempt = needsRejection(classification);
     const clearCurrentPointer = raw.cell.current_result_attempt_id === raw.id;
     let currentProjection: Row | undefined;
-    // Only the exact current raw generation authorizes projection withdrawal.
-    // Historical/previously withdrawn attempts must not adopt a newer pair.
-    if (clearCurrentPointer && (raw.cell.current_result_interpretation_id !== null ||
+    // V1 needs the current raw pointer. V2 separately verifies the exact
+    // historical accepted pair; neither path may adopt somebody else's pair.
+    if ((clearCurrentPointer || staleRecovery) && (raw.cell.current_result_interpretation_id !== null ||
       raw.cell.current_canonical_selection_id !== null)) {
       requireMatch(raw.cell.current_result_interpretation_id && raw.cell.current_canonical_selection_id,
         `${raw.id}: current interpretation and selection must be an exact pair`);
@@ -318,10 +387,110 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
         ${lock ? sql`FOR SHARE OF interpretation,selection` : sql``}`);
       requireMatch(currentProjection, `${raw.id}: current interpretation/selection pair does not own the withdrawn attempt`);
     }
+    let historicalAcceptance: AmbiguousRansForceGenerationPlan["historicalAcceptance"];
+    const stalePair = staleRecovery && Boolean(currentProjection);
+    if (staleRecovery) {
+      const previous = reviewed?.plan.find(plan => plan.resultAttemptId === raw.id)?.historicalAcceptance;
+      const pair = currentProjection ? { resultInterpretationId: currentProjection.interpretation.id,
+        canonicalSelectionId: currentProjection.selection.id } : previous;
+      requireMatch(raw.cell.current_result_attempt_id === null && pair &&
+        (stalePair || Boolean(reviewed && raw.cell.current_result_interpretation_id === null &&
+          raw.cell.current_canonical_selection_id === null && receipt?.unit.state === "gap")) &&
+        classification?.state === "rejected" && classification.classifier_version === POLAR_CLASSIFIER_VERSION &&
+        same(classification.reasons, [REASON]) && raw.status === "done" && raw.source === "solved" &&
+        raw.converged === true && raw.stalled === false && raw.valid_for_polar === true,
+      `${raw.id}: explicit stale-pair recovery requires a rejected, previously selected closed RANS completion`);
+      requireMatch(receipt && [1, 2].includes(receipt.unit.attempts) &&
+        receipt.unit.policy_version === PROGRESSIVE_COMPUTE_POLICY.version &&
+        receipt.unit.active_budget_seconds === PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds &&
+        Number.isFinite(receipt.unit.active_seconds) && receipt.unit.active_seconds > 0 &&
+        receipt.unit.active_seconds < receipt.unit.active_budget_seconds,
+      `${raw.id}: stale completion has no ordinary retry allocation remaining`);
+      historicalAcceptance = await verifyStaleSelectedRansAcceptance(db, raw, pair, lock);
+      if (previous) requireMatch(same(previous, historicalAcceptance), `${raw.id}: reviewed historical acceptance changed`);
+      const history = await db.execute<Row>(sql`SELECT attempt.*,to_jsonb(job) AS job,to_jsonb(stop) AS stop
+        FROM progressive_cfd_attempts attempt JOIN sim_jobs job ON job.id=attempt.sim_job_id
+        JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=job.id AND stop.engine_job_id=job.engine_job_id
+        WHERE attempt.unit_id=${receipt?.unit.id}::uuid ORDER BY attempt.started_at,attempt.token
+        LIMIT 4 ${lock ? sql`FOR UPDATE OF attempt,job FOR SHARE OF stop` : sql``}`);
+      requireMatch(history.length === receipt?.unit.attempts && history.at(-1)?.token === receipt.attempt.token &&
+        history.every(attempt => attempt.finished_at !== null && attempt.outcome !== "running" &&
+          Number.isFinite(attempt.active_seconds) && attempt.active_seconds >= 0 && attempt.job && attempt.stop &&
+          attempt.job.engine_job_id === attempt.job.id && TERMINAL.includes(attempt.job.status) &&
+          ["done", "completed", "failed", "cancelled"].includes(attempt.job.engine_state) && attempt.job.ingestedAt !== null &&
+          attempt.job.ingest_lease_token === null && attempt.job.ingest_lease_expires_at === null &&
+          attempt.stop.epoch_id === receipt.generation.epoch_id && analysisContentHash(attempt.stop.proof) === attempt.stop.proof_signature) &&
+        history.reduce((total, attempt) => total + attempt.active_seconds, 0) === receipt.unit.active_seconds,
+      `${raw.id}: completed attempt history has unsettled execution or measured accounting`);
+      for (const attempt of history) {
+        validateProgressiveExecutionStopProof(attempt.stop.proof);
+        requireMatch(attempt.stop.proof.job_id === attempt.job.id, `${raw.id}: historical stop proof belongs to another execution`);
+      }
+      pins.push(json({ history }));
+      const [closed] = await db.execute<Row>(sql`SELECT
+        NOT EXISTS (SELECT FROM progressive_cfd_evidence other WHERE other.attempt_token=${receipt?.attempt.token}::uuid
+          AND other.result_attempt_id<>${raw.id}::uuid) AND
+        NOT EXISTS (SELECT FROM result_attempts newer WHERE newer.result_id=${raw.result_id}::uuid
+          AND (newer."createdAt",newer.id)>(${raw.createdAt}::timestamptz,${raw.id}::uuid)) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_units sibling JOIN progressive_work owned ON owned.id=sibling.work_id
+          WHERE owned.target_id=${receipt?.work.target_id ?? ""} AND sibling.aoa_deg=${raw.aoa_deg}
+            AND sibling.id<>${receipt?.unit.id}::uuid AND (sibling.state='leased' OR sibling.lease_token IS NOT NULL
+              OR sibling.lease_owner IS NOT NULL OR sibling.lease_until IS NOT NULL)) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_attempts active JOIN progressive_cfd_units owned ON owned.id=active.unit_id
+          JOIN progressive_work work ON work.id=owned.work_id WHERE work.target_id=${receipt?.work.target_id ?? ""}
+            AND owned.aoa_deg=${raw.aoa_deg} AND (active.outcome='running' OR active.finished_at IS NULL)) AND
+        NOT EXISTS (SELECT FROM result_attempts other LEFT JOIN result_classifications quality ON quality.result_attempt_id=other.id
+          WHERE other.result_id=${raw.result_id}::uuid AND other.id<>${raw.id}::uuid AND
+            (other.valid_for_polar OR quality.state IN ('accepted','needs_urans','superseded_by_urans'))) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans recovery WHERE recovery.unit_id=${receipt.unit.id}::uuid) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id=${receipt.unit.id}::uuid) AND
+        NOT EXISTS (SELECT FROM progressive_publication_recoveries recovery WHERE recovery.unit_id=${receipt.unit.id}::uuid) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses reuse WHERE reuse.successor_unit_id=${receipt.unit.id}::uuid) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_attempts old JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=old.token
+          JOIN result_classifications quality ON quality.result_attempt_id=evidence.result_attempt_id
+          WHERE old.unit_id=${receipt.unit.id}::uuid AND old.token<>${receipt.attempt.token}::uuid
+            AND (quality.state IN ('accepted','needs_urans','superseded_by_urans') OR
+              old.outcome='complete' AND quality.state='rejected' AND ${REASON}=ANY(quality.reasons))) AND
+        NOT EXISTS (SELECT FROM result_review_verdicts review WHERE review.result_id=${raw.result_id}::uuid AND review."revokedAt" IS NULL) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_attempts history JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=history.token
+          JOIN result_attempts retained ON retained.id=evidence.result_attempt_id JOIN result_review_verdicts review
+            ON review.result_id=retained.result_id AND review."revokedAt" IS NULL WHERE history.unit_id=${receipt.unit.id}::uuid) AND
+        NOT EXISTS (SELECT FROM result_media_repairs repair WHERE repair.result_id=${raw.result_id}::uuid
+          AND (repair.state<>'done' OR repair.completed_at IS NULL OR repair.downstream_finalized_at IS NULL OR repair.claim_token IS NOT NULL)) AND
+        NOT EXISTS (SELECT FROM sim_precalc_obligations obligation WHERE obligation.airfoil_id=${raw.airfoil_id}::uuid
+          AND obligation.revision_id=${raw.simulation_preset_revision_id}::uuid AND obligation.aoa_deg=${raw.aoa_deg}
+          AND obligation.state IN ('pending','running','blocked')) AND
+        NOT EXISTS (SELECT FROM sync_sweep_promise_points point JOIN sync_sweep_promises promise ON promise.id=point.promise_id
+          WHERE point.airfoil_id=${raw.airfoil_id}::uuid AND point.simulation_preset_revision_id=${raw.simulation_preset_revision_id}::uuid
+            AND point.aoa_deg=${raw.aoa_deg} AND point.status='active' AND promise.status='active' AND promise."expiresAt">clock_timestamp()) AND
+        NOT EXISTS (SELECT FROM progressive_cfd_attempts history JOIN sim_jobs parent ON parent.id=history.sim_job_id
+          WHERE history.unit_id=${receipt?.unit.id}::uuid AND (
+            EXISTS (SELECT FROM progressive_remote_dispatches dispatch JOIN sync_sweep_promises promise ON promise.id=dispatch.promise_id
+              WHERE dispatch.sim_job_id=parent.id AND promise.status='active') OR
+            EXISTS (SELECT FROM sim_jobs child WHERE child.parent_job_id=parent.id OR
+              child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=parent.id::text) OR
+            EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims claim WHERE claim.sim_job_id=parent.id) OR
+            EXISTS (SELECT FROM sync_remote_result_deliveries delivery WHERE delivery.sim_job_id=parent.id
+              AND delivery.state NOT IN ('delivered','superseded')) OR
+            EXISTS (SELECT FROM progressive_worker_reports report WHERE report.sim_job_id=parent.id AND report.acknowledged_at IS NULL) OR
+            EXISTS (SELECT FROM progressive_worker_delivery_failures failure WHERE failure.sim_job_id=parent.id) OR
+            EXISTS (SELECT FROM progressive_worker_archive_deliveries delivery WHERE delivery.sim_job_id=parent.id AND
+              (delivery.claim_token IS NOT NULL OR NOT EXISTS (SELECT FROM progressive_worker_archive_receipts ack
+                WHERE ack.sim_job_id=delivery.sim_job_id AND ack.point_content_signature=delivery.point_content_signature))) OR
+            EXISTS (SELECT FROM solver_evidence_incomplete_quarantines q WHERE q.engine_job_id=parent.id::text) OR
+            EXISTS (SELECT FROM solver_evidence_orphan_quarantines q WHERE q.engine_job_id=parent.id::text) OR
+            EXISTS (SELECT FROM progressive_worker_report_conflicts q WHERE q.sim_job_id=parent.id) OR
+            EXISTS (SELECT FROM progressive_report_archive_members q WHERE q.sim_job_id=parent.id AND q.member_kind='conflict')))
+        AS safe`);
+      requireMatch(closed?.safe === true && source.repairSafe && receipt?.latest && receipt.attempt.outcome === "complete" &&
+        receipt.evidence.budget_guard_exhausted === false && receipt.attempt.finished_at !== null &&
+        raw.cell.sim_job_id === expected.simJobId && raw.cell.status === "done",
+      `${raw.id}: stale completion has newer evidence, unsettled delivery or conflicting execution ownership`);
+    }
     const noNewerPointer = raw.cell.current_result_attempt_id === null || clearCurrentPointer;
     const projection = classifications.find(row => row.result_id === raw.result_id);
     const rejectResultProjection = noNewerPointer && projection !== undefined && projection.id !== classification?.id &&
-      (projection.result_attempt_id === raw.id || clearCurrentPointer && projection.result_attempt_id === null) && needsRejection(projection);
+      (projection.result_attempt_id === raw.id || (clearCurrentPointer || stalePair) && projection.result_attempt_id === null) && needsRejection(projection);
     const fits = await db.execute<Row>(sql`SELECT fit.*,prediction.target_id,prediction.epoch_id,
       coalesce((SELECT jsonb_agg(jsonb_build_object('id',model.id,'request',model.request,'response',model.response) ORDER BY model.id)
         FROM progressive_polar_models model JOIN progressive_polar_model_evidence member ON member.model_id=model.id
@@ -335,7 +504,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     requireMatch(fits.length <= 512, `${raw.id}: affected fits exceed the reviewed bound`);
     const affectedFits = fits.filter(fit => rejectAttempt && receipt && fit.target_id === receipt.work.target_id &&
       fit.epoch_id === receipt.generation.epoch_id || fit.attached.some((model: Row) => usesAmbiguousSource(model, raw.id)));
-    const retireCanonicalCaches = clearCurrentPointer || rejectResultProjection;
+    const retireCanonicalCaches = clearCurrentPointer || stalePair || rejectResultProjection;
     const revisionFits = retireCanonicalCaches ? await db.execute<Row>(sql`SELECT id FROM polar_fit_sets
       WHERE airfoil_id=${raw.airfoil_id}::uuid AND simulation_preset_revision_id=${raw.simulation_preset_revision_id}::uuid
         AND is_current ORDER BY id ${lock ? sql`FOR UPDATE` : sql``}`) : [];
@@ -346,7 +515,9 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     // Classification and refit are safe for retained historical contributors.
     // A unit is different: prove its current receipt even when ordinary
     // reclassification has already withdrawn the public pointer.
-    const gap = Boolean(receipt && source.repairSafe && noNewerPointer && raw.cell.sim_job_id === expected.simJobId &&
+    const projectionRepairAllowed = clearCurrentPointer || stalePair ||
+      raw.cell.current_result_interpretation_id === null && raw.cell.current_canonical_selection_id === null;
+    const gap = Boolean(receipt && source.repairSafe && noNewerPointer && projectionRepairAllowed && raw.cell.sim_job_id === expected.simJobId &&
       receipt.unit.state === "complete" && receipt.latest &&
       receipt.only_accepted_receipt && receipt.current_epoch && receipt.work.stage === 3 && receipt.unit.purpose === "precise" &&
       receipt.attempt.finished_at !== null && receipt.attempt.outcome !== "running" &&
@@ -357,6 +528,10 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       receipt.generation.plan_revision_id === receipt.campaign.current_plan_revision_id &&
       ["active", "complete", "attention"].includes(receipt.generation.status) &&
       ["active", "paused", "attention", "completed"].includes(receipt.campaign.status));
+    if (staleRecovery) requireMatch((gap || Boolean(reviewed && !stalePair && receipt?.unit.state === "gap")) &&
+      receipt?.unit.lease_token === null && receipt.unit.lease_owner === null && receipt.unit.lease_until === null &&
+      receipt.work.lease_token === null && receipt.work.lease_owner === null && receipt.work.lease_until === null,
+    `${raw.id}: stale pair is not an unleased current closed precise completion`);
     const { repairSafe, ...origin } = source;
     const sourceSignature = analysisContentHash(json({ raw: { ...raw, cell: undefined }, source: origin }));
     plans.push({
@@ -367,6 +542,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
         resultInterpretationId: currentProjection.interpretation.id,
         canonicalSelectionId: currentProjection.selection.id,
       } } : {}),
+      ...(historicalAcceptance ? { historicalAcceptance } : {}),
       progressiveFits: affectedFits.map(fit => ({ predictionId: fit.prediction_id, modelId: fit.model_id,
         fallbackModelId: fit.policy_refresh_model_id, sourceVersion: Number(fit.source_version),
         via: rejectAttempt && receipt && fit.target_id === receipt.work.target_id && fit.epoch_id === receipt.generation.epoch_id
@@ -384,14 +560,15 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     });
     pins.push(json({ sourceSignature, repairSafe, classifications, receipt: receipt ?? null,
       cell: raw.cell, fits, revisionFits, compatibilityFits,
-      ...(currentProjection ? { currentProjection } : {}) }));
+      ...(currentProjection ? { currentProjection } : {}),
+      ...(historicalAcceptance ? { historicalAcceptance } : {}) }));
     sources.push({ raw, receipt });
   }
   return { plans, sources, stateSignature: analysisContentHash(pins) };
 }
 
 function hasWrites(plan: AmbiguousRansForceGenerationPlan) {
-  return plan.rejectAttempt || plan.clearCurrentPointer || plan.rejectResultProjection || plan.progressiveFits.length > 0 ||
+  return plan.rejectAttempt || plan.clearCurrentPointer || Boolean(plan.clearCurrentProjection) || plan.rejectResultProjection || plan.progressiveFits.length > 0 ||
     plan.retirePolarFitIds.length > 0 || plan.retireCompatibilityFitIds.length > 0 || plan.gapUnitId !== null;
 }
 
@@ -404,11 +581,12 @@ export async function recoverAmbiguousRansForceGenerations(
 ) {
   const chosen = select(input);
   const reviewed = options.manifest;
+  const kind = chosen.recovery ? STALE_PAIR_KIND : KIND;
   requireMatch(!options.apply || reviewed, "Apply requires its reviewed dry-run manifest");
   if (reviewed) {
     const { signature, ...unsigned } = reviewed;
     requireMatch(Object.keys(reviewed).sort().join(",") === "kind,plan,selection,signature,stateSignature" &&
-      reviewed.kind === KIND && SHA.test(reviewed.stateSignature) && SHA.test(signature) &&
+      reviewed.kind === kind && SHA.test(reviewed.stateSignature) && SHA.test(signature) &&
       same(reviewed.selection, chosen) && Array.isArray(reviewed.plan) && analysisContentHash(unsigned) === signature,
     "Reviewed withdrawal manifest changed");
   }
@@ -419,8 +597,10 @@ export async function recoverAmbiguousRansForceGenerations(
     await tx.execute(sql`SET LOCAL statement_timeout='30s'`);
     await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
     if (options.apply) await acquireProgressiveAdmissionLock(tx);
-    const inspected = await inspect(tx, chosen, options.apply === true);
-    const unsigned = { kind: KIND as typeof KIND, selection: chosen, plan: inspected.plans, stateSignature: inspected.stateSignature };
+    const inspected = await inspect(tx, chosen, options.apply === true, reviewed);
+    const unsigned: Omit<AmbiguousRansForceGenerationManifest, "signature"> = {
+      kind, selection: chosen, plan: inspected.plans, stateSignature: inspected.stateSignature,
+    };
     const manifest: AmbiguousRansForceGenerationManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
     const unchanged = inspected.plans.every(plan => !hasWrites(plan));
     if (!options.apply) return { applied: false, unchanged, manifest };
@@ -460,10 +640,10 @@ export async function recoverAmbiguousRansForceGenerations(
         WHERE id=ANY(${sql.param(plan.retirePolarFitIds)}::uuid[]) AND is_current`);
       if (plan.retireCompatibilityFitIds.length) await tx.execute(sql`UPDATE polar_compatibility_fit_sets SET is_current=false
         WHERE id=ANY(${sql.param(plan.retireCompatibilityFitIds)}::uuid[]) AND is_current`);
-      if (plan.clearCurrentPointer) {
+      if (plan.clearCurrentPointer || plan.clearCurrentProjection) {
         const cleared = await tx.execute(sql`UPDATE results SET current_result_attempt_id=NULL,
           current_result_interpretation_id=NULL,current_canonical_selection_id=NULL,"updatedAt"=clock_timestamp()
-          WHERE id=${raw.result_id}::uuid AND current_result_attempt_id=${raw.id}::uuid
+          WHERE id=${raw.result_id}::uuid AND current_result_attempt_id IS NOT DISTINCT FROM ${plan.currentResultAttemptId}::uuid
             AND current_result_interpretation_id IS NOT DISTINCT FROM ${plan.clearCurrentProjection?.resultInterpretationId ?? null}::uuid
             AND current_canonical_selection_id IS NOT DISTINCT FROM ${plan.clearCurrentProjection?.canonicalSelectionId ?? null}::uuid
             AND ${plan.clearCurrentProjection ? sql`EXISTS (
