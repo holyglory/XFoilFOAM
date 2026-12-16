@@ -25,6 +25,7 @@ import { adoptProgressiveSubsonicPriority, effectiveProgressiveStageSql } from "
 import { engineIdentityForSetup } from "../../../apps/sweeper/src/build-request";
 import { composeProgressiveCfdJob } from "../../../apps/sweeper/src/progressive-cfd-jobs";
 import { prepareProgressiveRemoteDispatch } from "../../../apps/sweeper/src/progressive-remote-admission";
+import { retireSettledProgressivePromise } from "../../../apps/sweeper/src/progressive-remote-lease-retirement";
 import { enableShortWork, previewShortWork } from "../../../apps/sweeper/src/short-work-window";
 import type { SimulationSetupSnapshot } from "../src/simulation-setup";
 import {
@@ -72,7 +73,10 @@ async function retained(db: DB, campaignId: string, solverId: string) {
     SELECT unit.* FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
     JOIN progressive_generations generation ON generation.id=work.generation_id
     WHERE generation.campaign_id=${campaignId}::uuid
-  ), own_jobs AS (SELECT * FROM sim_jobs WHERE campaign_id=${campaignId}::uuid)
+  ), own_jobs AS (SELECT * FROM sim_jobs WHERE campaign_id=${campaignId}::uuid), own_results AS (
+    SELECT id FROM results WHERE sim_job_id IN(SELECT id FROM own_jobs)
+    UNION SELECT result_id FROM result_attempts WHERE sim_job_id IN(SELECT id FROM own_jobs)
+  )
   SELECT
     (SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM own_units u) AS units,
     (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.unit_id IN(SELECT id FROM own_units)) AS attempts,
@@ -81,12 +85,14 @@ async function retained(db: DB, campaignId: string, solverId: string) {
       JOIN progressive_cfd_recovery_plans p ON p.id=c.recovery_plan_id WHERE p.unit_id IN(SELECT id FROM own_units)) AS claims,
     (SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id) FROM own_jobs j) AS jobs,
     (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id IN(SELECT id FROM own_jobs)) AS raw,
-    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id IN(SELECT id FROM own_jobs)) AS results,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.id IN(SELECT id FROM own_results)) AS results,
     (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.attempt_token,e.result_attempt_id) FROM progressive_cfd_evidence e
       WHERE e.attempt_token IN(SELECT a.token FROM progressive_cfd_attempts a WHERE a.unit_id IN(SELECT id FROM own_units))) AS evidence,
     (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.sim_job_id) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id IN(SELECT id FROM own_jobs)) AS stops,
     (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.sim_job_id) FROM progressive_remote_dispatches d WHERE d.solver_id=${solverId}::uuid) AS dispatches,
     (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM sync_sweep_promises p WHERE p.registered_solver_id=${solverId}::uuid) AS promises,
+    (SELECT jsonb_agg(to_jsonb(point) ORDER BY point.id) FROM sync_sweep_promise_points point
+      JOIN sync_sweep_promises promise ON promise.id=point.promise_id WHERE promise.registered_solver_id=${solverId}::uuid) AS promise_points,
     (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.unit_id) FROM progressive_cfd_budget_extensions e WHERE e.unit_id IN(SELECT id FROM own_units)) AS extensions`);
   return snapshot;
 }
@@ -95,7 +101,7 @@ async function retained(db: DB, campaignId: string, solverId: string) {
  * ordinary evidence linker, recovery planner and settlement. All raw rows are
  * explicitly rejected fixture evidence; none is accepted or published. */
 async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverId: string,
-  remaining = [450, 450], variant: { ordinarySibling?: boolean } = {}) {
+  remaining = [450, 450], variant: { ordinarySibling?: boolean; separateParents?: boolean } = {}) {
   // Preferred-work admission requires 0 < Mach < 1. Build real stopped
   // recovery history from the supported source; probe excluded Mach separately.
   expect(remaining.every(seconds => Number.isFinite(seconds) && seconds > 0
@@ -107,56 +113,82 @@ async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverI
   const leases = await claimProgressiveCfdBatch(db, { ...claimOptions(solverId), preferredWorkId: isolated.workId,
     maximumUnits: remaining.length });
   expect(leases).toHaveLength(remaining.length);
-  const composed = await composeProgressiveCfdJob(db, leases, composition(solverId));
-  const promiseId = await promiseFor(db, solverId, composed.jobId, leases);
-  const { envelope } = await bindProgressiveRemoteDispatch(db, { solverId, simJobId: composed.jobId, promiseId });
-  expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
-    contentSignature: envelope.contentSignature })).toEqual(envelope);
-  expect(envelope.scope.units.map(unit => unit.unitId)).toEqual(leases.map(lease => lease.id));
-  expect(["simpleFoam", "rhoSimpleFoam", "rhoCentralFoam"]).toContain(composed.request.solver?.flow_solver_family);
-  await db.execute(sql`UPDATE sim_jobs SET status='running',engine_job_id=id::text,engine_state='running'
-    WHERE id=${composed.jobId}::uuid`);
-  const evidenceIds: string[] = [];
-  for (const [index, lease] of leases.entries()) {
-    // A stopped failure with zero measured active time retains the full FAST
-    // allocation. Even that boundary parent must obey the execution's 900s cap.
-    const spent = budgetSeconds - remaining[index]!;
-    const [raw] = await db.execute(sql`INSERT INTO result_attempts
-      (result_id,airfoil_id,bc_id,simulation_preset_revision_id,sim_job_id,engine_job_id,aoa_deg,
-        regime,status,source,valid_for_polar,converged,evidence_payload)
-      SELECT cell.id,cell.airfoil_id,cell.bc_id,cell.simulation_preset_revision_id,${composed.jobId}::uuid,
-        ${composed.jobId},cell.aoa_deg,'rans','failed','queued',false,false,
-        ${JSON.stringify({ solver_active_seconds: spent, failure_disposition: variant.ordinarySibling && index === leases.length - 1 ? "infrastructure" : "hard_solver",
-          error: "isolated rejected registered targeted-recovery fixture" })}::jsonb
-      FROM results cell WHERE cell.sim_job_id=${composed.jobId}::uuid AND cell.aoa_deg=${lease.alpha} RETURNING id`);
-    expect(raw).toBeDefined();
-    evidenceIds.push(String(raw.id));
-  }
-  expect(await recordProgressiveCfdEvidence(db, { simJobId: composed.jobId, engineJobId: composed.jobId,
-    resultAttemptIds: evidenceIds })).toMatchObject({ progressive: true, linked: leases.length });
-  await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: composed.jobId, proof: {
-    version: 1, job_id: composed.jobId, execution_stopped: true, producer_stopped: true,
-    namespace_verified: true, remaining: [], observed_at: new Date().toISOString(), error: null, fence: "terminal_result",
-  } });
-  await db.execute(sql`UPDATE sim_jobs SET status='failed',engine_state='failed',"ingestedAt"=clock_timestamp()
-    WHERE id=${composed.jobId}::uuid`);
+  const stopParent = async (parentLeases: ProgressiveCfdLease[]) => {
+    const composed = await composeProgressiveCfdJob(db, parentLeases, composition(solverId));
+    const promiseId = await promiseFor(db, solverId, composed.jobId, parentLeases);
+    const { envelope } = await bindProgressiveRemoteDispatch(db, { solverId, simJobId: composed.jobId, promiseId });
+    expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
+      contentSignature: envelope.contentSignature })).toEqual(envelope);
+    expect(envelope.scope.units.map(unit => unit.unitId)).toEqual(parentLeases.map(lease => lease.id));
+    expect(["simpleFoam", "rhoSimpleFoam", "rhoCentralFoam"]).toContain(composed.request.solver?.flow_solver_family);
+    await db.execute(sql`UPDATE sim_jobs SET status='running',engine_job_id=id::text,engine_state='running'
+      WHERE id=${composed.jobId}::uuid`);
+    const evidenceIds: string[] = [];
+    for (const lease of parentLeases) {
+      const index = leases.indexOf(lease);
+      // A stopped failure with zero measured active time retains the full FAST
+      // allocation. Even that boundary parent must obey the execution's 900s cap.
+      const spent = budgetSeconds - remaining[index]!;
+      const [raw] = await db.execute(sql`INSERT INTO result_attempts
+        (result_id,airfoil_id,bc_id,simulation_preset_revision_id,sim_job_id,engine_job_id,aoa_deg,
+          regime,status,source,valid_for_polar,converged,evidence_payload)
+        SELECT cell.id,cell.airfoil_id,cell.bc_id,cell.simulation_preset_revision_id,${composed.jobId}::uuid,
+          ${composed.jobId},cell.aoa_deg,'rans','failed','queued',false,false,
+          ${JSON.stringify({ solver_active_seconds: spent, failure_disposition: variant.ordinarySibling && index === leases.length - 1 ? "infrastructure" : "hard_solver",
+            error: "isolated rejected registered targeted-recovery fixture" })}::jsonb
+        FROM results cell WHERE cell.sim_job_id=${composed.jobId}::uuid AND cell.aoa_deg=${lease.alpha} RETURNING id`);
+      expect(raw).toBeDefined();
+      evidenceIds.push(String(raw.id));
+    }
+    expect(await recordProgressiveCfdEvidence(db, { simJobId: composed.jobId, engineJobId: composed.jobId,
+      resultAttemptIds: evidenceIds })).toMatchObject({ progressive: true, linked: parentLeases.length });
+    const evidence = () => db.execute(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(link) AS evidence
+      FROM result_attempts raw JOIN progressive_cfd_evidence link ON link.result_attempt_id=raw.id
+      WHERE raw.id IN (${ids(evidenceIds)}) ORDER BY raw.id`);
+    const beforeEvidence = await evidence();
+    expect(beforeEvidence).toHaveLength(parentLeases.length);
+    await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: composed.jobId, proof: {
+      version: 1, job_id: composed.jobId, execution_stopped: true, producer_stopped: true,
+      namespace_verified: true, remaining: [], observed_at: new Date().toISOString(), error: null, fence: "terminal_result",
+    } });
+    await db.execute(sql`UPDATE sim_jobs SET status='failed',engine_state='failed',"ingestedAt"=clock_timestamp()
+      WHERE id=${composed.jobId}::uuid`);
+    const expectedPlans = parentLeases.filter(lease => !variant.ordinarySibling || lease !== leases[leases.length - 1]).length;
+    expect(await recordProgressiveCfdRecoveryPlans(db, composed.jobId)).toBe(expectedPlans);
+    // Follow terminal remote settlement: a real stop releases both result-cell
+    // ownership and active promise points. Cancelling only the promise header
+    // leaves the point-only unique index occupied for every later dispatch.
+    expect(await releaseResultClaimsForJob(db, composed.jobId, ["queued", "running"])).toBe(parentLeases.length);
+    expect(await retireSettledProgressivePromise(db, composed.jobId)).toBe(1);
+    expect(await db.execute(sql`SELECT aoa_deg,status,result_id,result_attempt_id FROM sync_sweep_promise_points
+      WHERE promise_id=${promiseId}::uuid ORDER BY aoa_deg`)).toEqual(parentLeases.map(lease => ({
+      aoa_deg: lease.alpha, status: "cancelled", result_id: null, result_attempt_id: null,
+    })));
+    expect(await settleProgressiveCfdExecution(db, composed.jobId)).toMatchObject({ retry: parentLeases.length, complete: 0 });
+    expect(await evidence()).toEqual(beforeEvidence);
+    return { leases: parentLeases, composed, promiseId, envelope, evidenceIds };
+  };
+  const parents: Awaited<ReturnType<typeof stopParent>>[] = [];
+  for (const parentLeases of variant.separateParents ? leases.map(lease => [lease]) : [leases])
+    parents.push(await stopParent(parentLeases));
+  const { composed, promiseId, envelope } = parents[0]!;
+  const evidenceIds = parents.flatMap(parent => parent.evidenceIds);
   const expectedPlans = leases.length - (variant.ordinarySibling ? 1 : 0);
-  expect(await recordProgressiveCfdRecoveryPlans(db, composed.jobId)).toBe(expectedPlans);
-  expect(await settleProgressiveCfdExecution(db, composed.jobId)).toMatchObject({ retry: leases.length, complete: 0 });
-  await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
   await db.execute(sql`UPDATE progressive_cfd_units SET retry_after=NULL WHERE work_id=${isolated.workId}::uuid`);
   const plans = await db.execute(sql`SELECT * FROM progressive_cfd_recovery_plans WHERE unit_id IN (${ids(leases.map(lease => lease.id))}) ORDER BY unit_id,ordinal`);
   expect(plans).toHaveLength(expectedPlans);
-  expect(plans.every(plan => plan.scope === "targeted" && plan.parent_job_id === composed.jobId)).toBe(true);
+  expect(plans.every(plan => plan.scope === "targeted" && parents.some(parent => parent.composed.jobId === plan.parent_job_id
+    && parent.evidenceIds.includes(String(plan.diagnostic_attempt_id))
+    && parent.leases.some(lease => lease.id === plan.unit_id && lease.token === plan.parent_attempt_token)))).toBe(true);
   expect(await db.execute(sql`SELECT active_budget_seconds-active_seconds AS remaining FROM progressive_cfd_units
     WHERE work_id=${isolated.workId}::uuid ORDER BY ordinal`)).toEqual(remaining.map(value => ({ remaining: value })));
-  const reference = variant.ordinarySibling ? null : await rollback(db, async connection => {
+  const reference = variant.ordinarySibling || variant.separateParents ? null : await rollback(db, async connection => {
     const recovery = await claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), preferredWorkId: isolated.workId,
       maximumUnits: remaining.length });
     expect(recovery.map(lease => lease.id)).toEqual(leases.map(lease => lease.id));
     return (await composeProgressiveCfdJob(connection, recovery, composition(solverId))).request;
   });
-  return { ...isolated, leases, composed, promiseId, envelope, evidenceIds, plans, reference };
+  return { ...isolated, leases, composed, promiseId, envelope, evidenceIds, plans, reference, parents };
 }
 
 type Group = Awaited<ReturnType<typeof targetedGroup>>;
@@ -171,8 +203,9 @@ async function assertWaiting(db: DB, scope: Scope, solverId: string, label: stri
 
 // Query-local projections exercise impossible budget values without creating an
 // invalid signed parent or changing any sealed unit, plan or evidence row.
-async function targetedEligible(db: DB, group: Group, solverId: string, remaining?: number[]) {
+async function targetedEligible(db: DB, group: Group, solverId: string, remaining?: number[], onlyUnitId?: string) {
   if (remaining) expect(remaining).toHaveLength(group.leases.length);
+  if (onlyUnitId) expect(group.leases.map(lease => lease.id)).toContain(onlyUnitId);
   const projection = remaining ? sql`
     SELECT (jsonb_populate_record(NULL::public.progressive_cfd_units,
       to_jsonb(stored) || jsonb_build_object('active_budget_seconds',stored.active_seconds+projected.seconds))).*
@@ -181,7 +214,10 @@ async function targetedEligible(db: DB, group: Group, solverId: string, remainin
       projected(unit_id,seconds) ON projected.unit_id=stored.id
     WHERE stored.work_id=${group.workId}::uuid
   ` : sql`SELECT * FROM public.progressive_cfd_units WHERE work_id=${group.workId}::uuid`;
-  const [row] = await db.execute(sql`WITH progressive_cfd_units AS (${projection})
+  // A one-member projection checks the real parent/evidence/history for that
+  // unit before testing the separate whole-group parent-identity requirement.
+  const members = onlyUnitId ? sql`SELECT * FROM (${projection}) member WHERE member.id=${onlyUnitId}::uuid` : projection;
+  const [row] = await db.execute(sql`WITH progressive_cfd_units AS (${members})
     SELECT ${registeredShortWorkOnlyCandidateSql({
       policy: TARGETED, solverId, maximumCases: 4,
       recipe: progressiveCfdUnitRecipeSql(), budget: progressiveCfdEffectiveBudgetSql(sql`unit`),
@@ -425,15 +461,14 @@ async function groupLimits(db: DB, scope: Scope, solverId: string, sourceWorkId:
   });
 }
 
-async function appendPlan(db: DB, group: Group, options: { differentRecipe?: boolean; otherParent?: Group } = {}) {
+async function appendPlan(db: DB, group: Group, options: { differentRecipe?: boolean } = {}) {
   const head = group.leases[0]!;
   const [plan] = await db.execute(sql`INSERT INTO progressive_cfd_recovery_plans
     (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,reason,recipe)
-    SELECT current.unit_id,2,source.parent_attempt_token,source.parent_job_id,source.diagnostic_attempt_id,
-      source.diagnostic_signature,'targeted','accepted_precalc',
+    SELECT current.unit_id,2,current.parent_attempt_token,current.parent_job_id,current.diagnostic_attempt_id,
+      current.diagnostic_signature,'targeted','accepted_precalc',
       ${options.differentRecipe ? sql`jsonb_set(current.recipe,'{solver,transientMaxCourant}','0.125'::jsonb)` : sql`current.recipe`}
-    FROM progressive_cfd_recovery_plans current JOIN progressive_cfd_recovery_plans source
-      ON source.unit_id=${options.otherParent?.leases[0]!.id ?? head.id}::uuid AND source.ordinal=1
+    FROM progressive_cfd_recovery_plans current
     WHERE current.unit_id=${head.id}::uuid AND current.ordinal=1 RETURNING *`);
   expect(plan).toBeDefined();
   return plan;
@@ -510,6 +545,7 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
   await stageRechecks(db, scope, solverId, sourceWorkId, activate);
   await rollback(db, async tx => {
     const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    expect(await targetedEligible(tx, group, solverId)).toBe(true);
     await activate(tx);
     const head = group.leases[0]!;
     const changes: Array<[string, SQL]> = [
@@ -572,20 +608,16 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     });
   });
   await rollback(db, async tx => {
-    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
-    const parentEvidence = await tx.execute(sql`SELECT * FROM result_attempts
-      WHERE id IN (${ids(group.evidenceIds)}) ORDER BY id`);
-    // Both parents use the same physical cells. Finish the first stopped
-    // parent's normal claim release in this transaction before issuing another
-    // initial execution; distinct work IDs alone do not release result cells.
-    expect(await releaseResultClaimsForJob(tx, group.composed.jobId, ["queued", "running"]))
-      .toBe(group.leases.length);
-    const otherParent = await targetedGroup(tx, scope, sourceWorkId, solverId);
-    expect(otherParent.composed.jobId).not.toBe(group.composed.jobId);
-    expect(await tx.execute(sql`SELECT * FROM result_attempts
-      WHERE id IN (${ids(group.evidenceIds)}) ORDER BY id`)).toEqual(parentEvidence);
-    await tx.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE work_id=${otherParent.workId}::uuid`);
-    await appendPlan(tx, group, { otherParent });
+    // Two genuine single-angle parents own different members of one work
+    // group. Copying another work's plan would instead fail per-unit provenance
+    // and could conceal a missing whole-group parent-identity restriction.
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId, [450, 450], { separateParents: true });
+    expect(group.parents).toHaveLength(2);
+    expect(new Set(group.plans.map(plan => plan.parent_job_id)).size).toBe(2);
+    expect(new Set(group.plans.map(plan => analysisContentHash(plan.recipe))).size).toBe(1);
+    for (const lease of group.leases)
+      expect(await targetedEligible(tx, group, solverId, undefined, lease.id), "each parent has eligible exact unit provenance").toBe(true);
+    expect(await targetedEligible(tx, group, solverId), "only the mixed parent identities disqualify the whole group").toBe(false);
     await activate(tx);
     await assertWaiting(tx, scope, solverId, "mixed current parent identities refuse the entire group");
   });
@@ -596,17 +628,25 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     expect(leases).toHaveLength(2);
     const composed = await composeProgressiveCfdJob(tx, leases, composition(solverId));
     const promiseId = await promiseFor(tx, solverId, composed.jobId, leases);
-    const changes: Array<[string, SQL]> = [
-      ["post-claim retry deferral", sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id=${leases[0]!.id}::uuid`],
-      ["post-claim exhaustion", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${leases[0]!.id}::uuid`],
-      ["post-claim parent restart", sql`UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${group.composed.jobId}::uuid`],
-      ["post-claim registration rotation", sql`UPDATE registered_remote_solvers SET credential_version=credential_version+1 WHERE id=${solverId}::uuid`],
+    const [job] = await tx.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
+    expect(job).toBeDefined();
+    const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: composed.request, scope: job!.scope });
+    const policyRefusal = "Targeted short-work-only mode requires the unchanged whole ready targeted FAST recovery group and registered parent owner";
+    const changes: Array<[string, SQL, string]> = [
+      ["post-claim retry deferral", sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id=${leases[0]!.id}::uuid`, policyRefusal],
+      // The exact allocation check precedes the final policy check in binding.
+      // Exercise both guards explicitly rather than matching an unrelated error.
+      ["post-claim exhaustion", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${leases[0]!.id}::uuid`,
+        "Remote dispatch changed an owned physical unit or remaining allocation"],
+      ["post-claim parent restart", sql`UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${group.composed.jobId}::uuid`, policyRefusal],
+      ["post-claim registration rotation", sql`UPDATE registered_remote_solvers SET credential_version=credential_version+1 WHERE id=${solverId}::uuid`, policyRefusal],
     ];
-    for (const [label, change] of changes) await rollback(tx, async connection => {
+    for (const [label, change, refusal] of changes) await rollback(tx, async connection => {
       await connection.execute(change);
       const before = await retained(connection, scope.campaignId, solverId);
+      await expect(assertRegisteredShortWorkOnlyDispatch(connection, envelope), label).rejects.toThrow(policyRefusal);
       await expect(bindProgressiveRemoteDispatch(connection, { solverId, simJobId: composed.jobId, promiseId }), label)
-        .rejects.toThrow(/short.work.only|whole|targeted|unchanged/i);
+        .rejects.toThrow(refusal);
       expect(await retained(connection, scope.campaignId, solverId), label).toEqual(before);
     });
     // The exact unchanged candidate is still dispatchable after every refused
