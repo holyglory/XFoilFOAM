@@ -7,6 +7,7 @@ removal path. Only newly created private scratch is written and discarded.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -130,8 +131,20 @@ def _scratch(parent: Path, data_root: Path):
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
-def consume_processor_frame(stream, pins: dict, *, data_root: Path, scratch_parent: Path = Path("/tmp")) -> dict:
-    """Read exact wire bytes and verify every member in a fresh bounded scratch."""
+@dataclass(frozen=True)
+class RestoredProcessorFrame:
+    proof: dict
+    manifest: dict
+    directory: Path
+
+
+@contextmanager
+def restored_processor_frame(stream, pins: dict, *, data_root: Path, scratch_parent: Path = Path("/tmp")):
+    """Authenticate the complete frame and lease its independent native restore.
+
+    The caller must keep this context open while reading any restored member.
+    Neither the proof nor the restored bytes grant registration or cleanup.
+    """
     pins = parse_pins(_compact(pins).decode("utf-8"))
     magic, scope_size, receipt_size, manifest_size, archive_size = HEADER.unpack(_exact(stream, HEADER.size))
     require(magic == b"XFP1", "unsupported processor frame")
@@ -172,6 +185,10 @@ def consume_processor_frame(stream, pins: dict, *, data_root: Path, scratch_pare
             generation=pins["generation"], work=scratch / "verification",
         )
         require(manifest["source"] == pins["source"], "verified processor source changed")
+        yield RestoredProcessorFrame(_frame_proof(pins, scope), manifest, scratch / "verification" / "restore")
+
+
+def _frame_proof(pins, scope):
     # No provider pointers, original paths, generations or file metadata cross
     # back into JS. This is a byte proof, never CFD acceptance or cleanup proof.
     return {
@@ -183,6 +200,13 @@ def consume_processor_frame(stream, pins: dict, *, data_root: Path, scratch_pare
         "memberSetSha256": scope["manifest"]["closedMemberSetSha256"],
         "authorizesRegistration": False, "authorizesCleanup": False,
     }
+
+
+def consume_processor_frame(stream, pins: dict, *, data_root: Path, scratch_parent: Path = Path("/tmp")) -> dict:
+    """Return the original CLI proof only after its private scratch is removed."""
+    with restored_processor_frame(stream, pins, data_root=data_root, scratch_parent=scratch_parent) as restored:
+        proof = restored.proof
+    return proof
 
 
 def _resource_guard():

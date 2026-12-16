@@ -14,6 +14,9 @@ import {
 } from "@aerodb/db";
 import type { EngineExecutionStopProof } from "@aerodb/engine-client";
 import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
+import {
+  readRegisteredProcessorWorkingFiles, recheckRegisteredProcessorWorkingFiles,
+} from "@aerodb/db/processor-working-file-registration";
 import type { HistoricalRawOwner } from "./historical-raw-source";
 import { syncRequestSignal } from "./sync-admission";
 import { env } from "./env";
@@ -43,6 +46,9 @@ const requestSchema = z.object({
   scopeSha256: sha, receiptSha256: sha, generation, proofGeneration: generation,
 }).strict();
 type SourceRequest = z.infer<typeof requestSchema>;
+const registeredRequestSchema = z.object({
+  engineJobId: uuid, casePath: requestSchema.shape.source.shape.casePath.refine(p => p.length <= 512),
+}).strict();
 const ordinarySourceSchema = z.object({
   upload: uuid, manifest: sha, generation,
   directory: z.string().regex(/^cases\/[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)*\/evidence$/),
@@ -269,7 +275,7 @@ async function framedBody(response: Response, signal: AbortSignal, recheck: () =
   }
 }
 
-/** Read-only forced remote probe; no registration, restore or canonical writes. */
+/** Read-only registration lookup and remote source; no registration or canonical writes. */
 export function registerProcessorWorkingFileRoutes(app: FastifyInstance, access: {
   db: DB;
   authenticate: (req: FastifyRequest, reply: FastifyReply) => Promise<HistoricalRawOwner | null>;
@@ -367,6 +373,64 @@ export function registerProcessorWorkingFileRoutes(app: FastifyInstance, access:
       return reply.code(409).send({ error: "Pinned processor source is unavailable or changed" });
     }
   };
+  const registered = async (req: FastifyRequest, reply: FastifyReply) => {
+    reply.header("cache-control", "private, no-store");
+    const token = env.engineControlPlaneToken;
+    if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver" || !token)
+      return reply.code(403).send({ error: "Processor registration is unavailable" });
+    if (!timingSafeEqual(digest(req.headers.authorization ?? ""), digest("Bearer " + token)))
+      return reply.code(401).send({ error: "Engine authorization required" });
+    let body: unknown;
+    try {
+      // The scoped parser retains the original JSON, so duplicate keys,
+      // whitespace variants and alternate encodings cannot disappear in parsing.
+      if (req.headers["content-type"] !== "application/json" || typeof req.body !== "string") throw Error();
+      body = JSON.parse(req.body);
+      if (JSON.stringify(body) !== req.body) throw Error();
+    } catch { return reply.code(400).send({ error: "Invalid exact processor registration" }); }
+    const parsed = registeredRequestSchema.safeParse(body);
+    if (!parsed.success || Object.keys(req.query as object).length)
+      return reply.code(400).send({ error: "Invalid exact processor registration" });
+    if (busy) return reply.code(503).header("retry-after", "1")
+      .send({ code: "sync_capacity_busy", retryAfterMs: 1000, error: "Processor source transfer is busy" });
+    busy = true;
+    const abort = new AbortController();
+    const disconnected = () => abort.abort();
+    req.raw.once("aborted", disconnected);
+    reply.raw.once("close", disconnected);
+    const admission = syncRequestSignal();
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(PROCESSOR_SOURCE_DEADLINE_MS),
+      ...(admission ? [admission] : [])]);
+    if (req.raw.aborted || reply.raw.destroyed) abort.abort();
+    try {
+      const entry = await readRegisteredProcessorWorkingFiles(access.db,
+        parsed.data.engineJobId, parsed.data.casePath, signal);
+      if (entry) {
+        // Reuse the live HZ owner, acknowledged stop and signed ordinary custody
+        // checks from the existing transfer. This does not fetch remote bytes.
+        await workerSource(access.db, entry.pins);
+        await recheckRegisteredProcessorWorkingFiles(access.db, entry, signal);
+      }
+      signal.throwIfAborted();
+      if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver" || env.engineControlPlaneToken !== token) refused();
+      if (!entry) return reply.code(404).send({ error: "Processor registration not found" });
+      return reply.type("application/json").send(Buffer.from(JSON.stringify(entry)));
+    } catch {
+      return reply.code(409).send({ error: "Pinned processor registration is unavailable or changed" });
+    } finally {
+      req.raw.removeListener("aborted", disconnected);
+      reply.raw.removeListener("close", disconnected);
+      busy = false;
+    }
+  };
+  // Encapsulation keeps raw compact-JSON parsing exclusive to this internal
+  // lookup; the existing signed binary source routes retain their parsers.
+  app.register(async scope => {
+    scope.removeContentTypeParser("application/json");
+    scope.addContentTypeParser("application/json", { parseAs: "string", bodyLimit: 4096 },
+      (_req, body, done) => done(null, body));
+    scope.post("/internal/processor-working-files/registered", { bodyLimit: 4096 }, registered);
+  });
   app.post("/internal/processor-working-files/source", { bodyLimit: 4096 }, (req, reply) => run(req, reply, false));
   app.post("/api/sync/v1/progressive-executions/:job/processor-working-files/read", { bodyLimit: 4096 }, (req, reply) => run(req, reply, true));
 }

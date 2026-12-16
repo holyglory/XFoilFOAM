@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, readlink, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
@@ -81,6 +81,8 @@ type Remote = ProgressiveEvidenceCustodyReceipt["remote"];
 type Ordinary = { remote: Remote; memberSetSha256: string; memberCount: number;
   sample: { path: string; sha256: string; byteSize: number }; files: number; bytes: number };
 type Ready = { port: number; pins: ProcessorProbePins; manifestSha256: string; archiveSha256: string; memberSetSha256: string };
+type NativeRead = { status: number; body: string; sha256: string | null; generation: string | null;
+  plan: string | null; contentRange: string | null };
 
 type JourneyStep = "probe" | "worker-route" | "hub-route" | "hub-snapshot" | "hub-dispatch"
   | "hub-reports" | "hub-progress" | "hub-promise-open" | "hub-point" | "hub-upload"
@@ -175,7 +177,7 @@ it("keeps journey diagnostics limited to fixed codes through bounded causes", ()
   expect(safeJourneyGuard(cyclic)).toBe("unclassified");
 });
 
-it("proves preview and operator registration across both gateways and real native restores, preserving exact PG receipts and rejecting corruption or authority races", async () => {
+it("proves preview, registration and registered native reads across both gateways, preserving exact PG receipts and rejecting corruption or authority races", async () => {
   if (!process.env.DEVCOORDINATOR_RUN_ID || !process.env.DEVCOORDINATOR_DIAGNOSTICS_DIR)
     throw Error("Processor journey requires its registered isolated PostgreSQL/scratch check");
   // Check the actual pool again before the first fixture SQL access.
@@ -224,10 +226,36 @@ it("proves preview and operator registration across both gateways and real nativ
   };
   const hub = Fastify({ logger: false, forceCloseConnections: true });
   const worker = Fastify({ logger: false, forceCloseConnections: true });
+  let observeNativeRead = false;
+  let reorderReadReceipt = false;
+  let reorderedReadReceipts = 0;
+  const nativeReadRequests: { route: string; method: string; body: string; authorized: boolean; json: boolean }[] = [];
   hub.addHook("onRequest", (_req, _reply, done) => { note("hub-route", "entered"); service.run("hub", done); });
   worker.addHook("onRequest", (_req, _reply, done) => { note("worker-route", "entered"); service.run("remote-solver", done); });
   hub.addHook("onError", async (_req, _reply, error) => { note("hub-route", "failed", undefined, error); });
   worker.addHook("onError", async (_req, _reply, error) => { note("worker-route", "failed", undefined, error); });
+  worker.addHook("preHandler", async req => {
+    if (observeNativeRead && ["/internal/processor-working-files/registered",
+      "/internal/processor-working-files/source"].includes(req.url)) {
+      nativeReadRequests.push({ route: req.url, method: req.method,
+        body: typeof req.body === "string" ? req.body : JSON.stringify(req.body),
+        authorized: req.headers.authorization === "Bearer " + processorControlToken,
+        json: req.headers["content-type"] === "application/json" });
+    }
+  });
+  worker.addHook("onSend", async (req, reply, payload) => {
+    if (reorderReadReceipt && req.url === "/internal/processor-working-files/registered" &&
+        reply.statusCode === 200 && nativeReadRequests.filter(row => row.route.endsWith("/registered")).length === 2) {
+      expect(typeof payload === "string" || Buffer.isBuffer(payload)).toBe(true);
+      const entry = JSON.parse(String(payload)) as ProcessorRegistrationValue;
+      reorderedReadReceipts++;
+      return Buffer.from(JSON.stringify(Object.fromEntries(Object.entries({ ...entry,
+        pins: { ...entry.pins, source: Object.fromEntries(Object.entries(entry.pins.source).reverse()) },
+        proof: Object.fromEntries(Object.entries(entry.proof).reverse()),
+      }).reverse())));
+    }
+    return payload;
+  });
   let engine: ReturnType<typeof spawn> | undefined;
   let engineExit: Promise<unknown> | undefined;
   let lines: ReturnType<typeof createInterface> | undefined;
@@ -337,6 +365,9 @@ it("proves preview and operator registration across both gateways and real nativ
         state.upload = await db.execute(sql`SELECT to_jsonb(u) FROM sync_brokered_evidence_uploads u WHERE id=${upload}::uuid`);
         state.references = await db.execute(sql`SELECT to_jsonb(r) FROM remote_asset_references r WHERE result_attempt_id=${canonical.resultAttemptId}::uuid ORDER BY id`);
         state.solver = await db.execute(sql`SELECT to_jsonb(s) FROM registered_remote_solvers s WHERE id=${solver}::uuid`);
+        state.settings = await db.execute(sql`SELECT enabled,instance_id,remote_solver_registered_id,upstream_base_url,
+          encode(sha256(convert_to(COALESCE(remote_solver_auth_token,''),'UTF8')),'hex') AS token_sha256
+          FROM sync_api_settings WHERE id=1`);
         return state;
       };
       const f = { db, job: jobId, solver, promise: fixture.promiseId, upload, assignment,
@@ -430,12 +461,17 @@ it("proves preview and operator registration across both gateways and real nativ
         strip_report#>>'{closedProgressiveFiles,scientificSha256}' AS scientific FROM sim_jobs WHERE id=${f.job}::uuid`);
       const source = { ...f.body.source, readbackSha256: String(pins.readback), scientificSha256: String(pins.scientific) };
       await writeFile(join(work, "source.json"), JSON.stringify(source));
+      await writeFile(join(work, "read-config.json"), JSON.stringify({ gateway: workerOrigin, volume }));
       // An untouched real local file is deliberately present. A damaged remote
       // processor frame must not succeed by falling back to this file.
       const originalPath = join(volume, "jobs", f.job, source.casePath, "processor0/0.125/U");
       await mkdir(join(originalPath, ".."), { recursive: true });
       await writeFile(originalPath, "local bytes must never substitute for the remote frame\n");
       const originalBytes = await readFile(originalPath);
+      // These aliases point only inside this disposable fixture. Neither may
+      // retarget a missing-file read to an authenticated member under an alias.
+      await symlink("processor1", join(volume, "jobs", f.job, source.casePath, "processor2"));
+      await symlink(source.casePath.split("/")[1]!, join(volume, "jobs", f.job, "cases", "aliased-case"));
       const stoppedMarker = join(volume, "jobs", f.job, "status.json");
       await writeFile(stoppedMarker, JSON.stringify({ job_id: f.job, state: "failed", process_count: 0 }));
       const markerBytes = await readFile(stoppedMarker);
@@ -464,7 +500,11 @@ it("proves preview and operator registration across both gateways and real nativ
         const files: Record<string, unknown> = {};
         for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
           const path = join(directory, entry.name);
-          if (entry.isDirectory()) files[entry.name] = await originalFiles(path);
+          if (entry.isSymbolicLink()) {
+            const info = await lstat(path, { bigint: true });
+            files[entry.name] = { link: await readlink(path), mode: String(info.mode),
+              inode: String(info.ino), mtimeNs: String(info.mtimeNs) };
+          } else if (entry.isDirectory()) files[entry.name] = await originalFiles(path);
           else {
             const info = await stat(path, { bigint: true });
             files[entry.name] = { sha256: sha(await readFile(path)), byteSize: String(info.size),
@@ -518,6 +558,8 @@ it("proves preview and operator registration across both gateways and real nativ
       let assertNoCliTransaction = () => {};
       let corruptCliFrame = false;
       let afterCliFrame: (() => Promise<void>) | undefined;
+      let readFault: "corrupt" | "busy" | undefined;
+      let afterReadFrame: (() => Promise<void>) | undefined;
       const cliRequests: string[] = [];
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
         const url = String(input);
@@ -545,7 +587,20 @@ it("proves preview and operator registration across both gateways and real nativ
             "x-gcs-generation": ordinary.remote.generation } });
         }
         if (url.endsWith("/processor-working-files/read")) { processorReads++; note("processor-fetch", "entered"); }
-        if (url.startsWith(hubOrigin + "/api/sync/v1/progressive-executions/")) return hubRequest(input, init);
+        if (url.startsWith(hubOrigin + "/api/sync/v1/progressive-executions/")) {
+          if (url.endsWith("/processor-working-files/read") && (readFault || afterReadFrame)) {
+            if (readFault === "busy") return new Response(null, { status: 503 });
+            const response = await hubRequest(input, init);
+            if (response.status !== 200) return response;
+            const bytes = Buffer.from(await response.arrayBuffer());
+            if (readFault === "corrupt") bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+            const after = afterReadFrame;
+            afterReadFrame = undefined;
+            await after?.();
+            return new Response(bytes, { status: 200, headers: response.headers });
+          }
+          return hubRequest(input, init);
+        }
         const response = await step("processor-fetch", () => networkFetch(input, init));
         note("processor-fetch", "passed", response.status);
         return response;
@@ -736,6 +791,23 @@ it("proves preview and operator registration across both gateways and real nativ
       });
       const registrationRequest = JSON.stringify(canonicalPins(request));
       const registrationProof = { ...expected, requestSha256: sha(registrationRequest) };
+      const readSelector = { engineJobId: f.job, casePath: source.casePath };
+      const registeredUrl = workerOrigin + "/internal/processor-working-files/registered";
+      const readHeaders = { authorization: "Bearer " + processorControlToken, "content-type": "application/json" };
+      const absentMember = source.casePath + "/processor1/0.125/p";
+      const presentMember = source.casePath + "/processor0/0.125/U";
+      const nativeFileUrl = env.engineUrl + "/jobs/" + f.job + "/files/";
+      async function registeredRead(body = JSON.stringify(readSelector), headers: Record<string, string> = readHeaders, suffix = "") {
+        const response = await networkFetch(registeredUrl + suffix, { method: "POST", headers, body });
+        const payload = await response.clone().text();
+        expect([processorControlToken, processorFixtureToken, fixtureDatabaseEnv.PGPASSWORD,
+          fixtureDatabaseEnv.DATABASE_URL].every(secret => !payload.includes(secret))).toBe(true);
+        expect([...response.headers.keys()].some(key => /bucket|object-key|gcs|authorization|solver-token/.test(key))).toBe(false);
+        return response;
+      }
+      async function nativeRead(mode: "forced" | "fallback", relative: string, range = ""): Promise<NativeRead> {
+        return JSON.parse((await nativeCommand("read", mode, relative, range)).stdout) as NativeRead;
+      }
       const cliOutput = (pins: ProcessorProbePins): ProcessorRegistrationOutput => ({
         version: 1, registered: true, verified: true, casePath: pins.source.casePath,
         scopeSha256: pins.scopeSha256, receiptSha256: pins.receiptSha256, authorizesCleanup: false,
@@ -769,6 +841,14 @@ it("proves preview and operator registration across both gateways and real nativ
       }
       const unregistered = await registration();
       expect(unregistered.registrations).toBeNull();
+      // A passed backup/probe is not registration or read authority.
+      const noRegistrationState = await f.snapshot();
+      const noRegistrationReads = processorReads;
+      expect((await registeredRead()).status).toBe(404);
+      expect((await networkFetch(nativeFileUrl + absentMember)).status).toBe(404);
+      expect(processorReads).toBe(noRegistrationReads);
+      expect(await f.snapshot()).toEqual(noRegistrationState);
+      await assertOriginals(previewOriginals);
       const initialReads = { ordinaryReads, processorReads, restored, replayCalls, requests: cliRequests.length };
       const notRegistered = await assertRefused("--verify-registered");
       expect(notRegistered.clients.length).toBeGreaterThan(0);
@@ -1051,6 +1131,261 @@ it("proves preview and operator registration across both gateways and real nativ
             await setRegistrations(siblings.registrations);
           }
         }
+
+        // Read authority is the exact stored registration, not a passed probe,
+        // another case's receipt, an anonymous request or an operator write.
+        const beforeReads = await f.snapshot();
+        const readOriginals = await originals();
+        const beforeLookupTransfers = processorReads;
+        const index = await registeredRead();
+        expect(index.status).toBe(200);
+        expect(index.headers.get("content-type")?.split(";")[0]).toBe("application/json");
+        expect(index.headers.get("cache-control")).toBe("private, no-store");
+        expect(await index.json()).toEqual(entry);
+        const siblingIndex = await registeredRead(JSON.stringify({ ...readSelector, casePath: siblingSource.casePath }));
+        expect(siblingIndex.status).toBe(200);
+        expect(await siblingIndex.json()).toEqual(sibling);
+        for (const headers of [{ "content-type": "application/json" },
+          { ...readHeaders, authorization: "Bearer invalid-fixture-control" }]) {
+          expect((await registeredRead(undefined, headers)).status).toBe(401);
+        }
+        expect((await networkFetch(hubOrigin + "/internal/processor-working-files/registered", {
+          method: "POST", headers: readHeaders, body: JSON.stringify(readSelector),
+        })).status).toBe(403);
+        for (const body of [
+          JSON.stringify({ ...readSelector, engineJobId: randomUUID() }),
+          JSON.stringify({ ...readSelector, casePath: source.casePath.replace(/transient_a0$/, "transient_a2") }),
+          JSON.stringify({ ...readSelector, casePath: "cases/unknown-case/transient_a0" }),
+        ]) expect((await registeredRead(body)).status).toBe(404);
+        for (const body of [
+          JSON.stringify(readSelector, null, 2),
+          JSON.stringify(readSelector) + "\n",
+          '{"engineJobId":"' + f.job + '","engineJobId":"' + f.job + '","casePath":"' + source.casePath + '"}',
+          JSON.stringify({ ...readSelector, engineJobId: "unknown-job" }),
+          JSON.stringify({ ...readSelector, casePath: source.casePath + "/processor0/0.125/U" }),
+          JSON.stringify({ ...readSelector, casePath: source.casePath.replace("/transient_a0", "/./transient_a0") }),
+          JSON.stringify({ ...readSelector, casePath: source.casePath.replace(/transient_a0$/, "transient_a00") }),
+          JSON.stringify({ ...readSelector, pins: request }),
+          JSON.stringify({ ...readSelector, authorizesCleanup: true }),
+        ]) expect((await registeredRead(body)).status).toBe(400);
+        expect((await registeredRead(undefined, readHeaders, "?casePath=other")).status).toBe(400);
+        expect((await registeredRead(undefined, { ...readHeaders, "content-type": "text/plain" })).status).toBe(400);
+        expect((await registeredRead(" ".repeat(4097))).status).toBe(413);
+        expect((await networkFetch(registeredUrl)).status).toBe(404);
+        expect(processorReads).toBe(beforeLookupTransfers);
+        expect(await f.snapshot()).toEqual(beforeReads);
+
+        const memberBytes = (relative: string) => Buffer.concat([Buffer.from(relative), Buffer.from([0, 255, 10])]);
+        const expectedMissingBytes = memberBytes(absentMember);
+        async function nativeHttpRead(relative: string, range = ""): Promise<NativeRead> {
+          const response = await networkFetch(nativeFileUrl + relative, {
+            headers: range ? { range } : {}, signal: AbortSignal.timeout(45_000),
+          });
+          return { status: response.status, body: Buffer.from(await response.arrayBuffer()).toString("base64"),
+            sha256: response.headers.get("x-content-sha256"), generation: response.headers.get("x-gcs-generation"),
+            plan: response.headers.get("x-working-file-plan"), contentRange: response.headers.get("content-range") };
+        }
+        async function observeRead(operation: () => Promise<NativeRead>) {
+          nativeReadRequests.length = 0;
+          observeNativeRead = true;
+          try { return await operation(); } finally { observeNativeRead = false; }
+        }
+        function assertReadRequests(pins = request) {
+          expect(nativeReadRequests).toEqual([
+            { route: "/internal/processor-working-files/registered", method: "POST", body: JSON.stringify({
+              engineJobId: pins.source.engineJobId, casePath: pins.source.casePath }), authorized: true, json: true },
+            { route: "/internal/processor-working-files/source", method: "POST",
+              body: JSON.stringify(canonicalPins(pins)), authorized: true, json: true },
+            { route: "/internal/processor-working-files/registered", method: "POST", body: JSON.stringify({
+              engineJobId: pins.source.engineJobId, casePath: pins.source.casePath }), authorized: true, json: true },
+          ]);
+        }
+        function assertMember(read: NativeRead, relative: string, range = false) {
+          const bytes = memberBytes(relative);
+          expect(read).toEqual({ status: range ? 206 : 200,
+            body: (range ? bytes.subarray(4, 14) : bytes).toString("base64"),
+            sha256: sha(bytes), generation: request.generation, plan: source.planSha256,
+            contentRange: range ? "bytes 4-13/" + bytes.length : null });
+        }
+        function assertReadRefused(read: NativeRead, status: number) {
+          expect(read.status).toBe(status);
+          expect([read.sha256, read.generation, read.plan]).toEqual([null, null, null]);
+          const bytes = Buffer.from(read.body, "base64");
+          expect(bytes.equals(expectedMissingBytes)).toBe(false);
+          expect([processorControlToken, processorFixtureToken, fixtureDatabaseEnv.PGPASSWORD,
+            fixtureDatabaseEnv.DATABASE_URL].every(secret => !bytes.toString().includes(secret))).toBe(true);
+        }
+        await expect(readFile(join(volume, "jobs", f.job, absentMember))).rejects.toMatchObject({ code: "ENOENT" });
+        assertMember(await observeRead(() => nativeHttpRead(absentMember)), absentMember);
+        assertReadRequests();
+        assertMember(await observeRead(() => nativeHttpRead(absentMember, "bytes=4-13")), absentMember, true);
+        assertReadRequests();
+        const reorderedBefore = reorderedReadReceipts;
+        reorderReadReceipt = true;
+        try {
+          assertMember(await observeRead(() => nativeHttpRead(absentMember)), absentMember);
+          assertReadRequests();
+          expect(reorderedReadReceipts).toBe(reorderedBefore + 1);
+        } finally { reorderReadReceipt = false; }
+        // Call both named native interfaces, including the actual absent-target
+        // fallback. The forced helper must authenticate remote bytes despite U
+        // already existing with deliberately different bytes on the HZ volume.
+        assertMember(await observeRead(() => nativeRead("fallback", absentMember)), absentMember);
+        assertReadRequests();
+        assertMember(await observeRead(() => nativeRead("forced", presentMember)), presentMember);
+        assertReadRequests();
+        expect(memberBytes(presentMember).equals(originalBytes)).toBe(false);
+        env.engineUrl = "http://127.0.0.1:" + siblingReady.port;
+        try {
+          const siblingMember = siblingSource.casePath + "/processor1/0.125/p";
+          assertMember(await observeRead(() => nativeHttpRead(siblingMember)), siblingMember);
+          assertReadRequests(siblingReady.pins);
+        } finally { env.engineUrl = firstEngineUrl; }
+        await expect(readFile(join(volume, "jobs", f.job, absentMember))).rejects.toMatchObject({ code: "ENOENT" });
+
+        // Exact membership cannot be guessed from a nearby rank, field, latest
+        // time, noncanonical time spelling or a path alias. Ordinary exclusions
+        // remain exclusions rather than an alternate route into this archive.
+        for (const relative of [
+          source.casePath + "/processor0/0.125/k",
+          source.casePath + "/processor3/0.125/p",
+          source.casePath + "/processor0/0.5/U",
+          source.casePath + "/processor0/0.1250/U",
+          source.casePath + "/processor0/0.125/images/field.png",
+          source.casePath + "/processor0/0.125/frames/field.png",
+          source.casePath + "/processor0/0.125/evidence/evidence_manifest.json",
+          source.casePath + "/processor0/0.125/core",
+          source.casePath + "/processor0/0.125/unknown",
+        ]) {
+          const read = await nativeHttpRead(relative);
+          expect(read.status).toBe(404);
+          expect(read.sha256).toBeNull();
+        }
+        for (const relative of [
+          source.casePath + "/processor2/0.125/p",
+          "cases/aliased-case/transient_a0/processor1/0.125/p",
+        ]) {
+          const read = await nativeHttpRead(relative);
+          expect(read.status).toBe(409);
+          expect(read.sha256).toBeNull();
+        }
+        for (const relative of [
+          source.casePath + "/processor01/0.125/U",
+          source.casePath + "/processor0/latest/U",
+          source.casePath + "/processor0//0.125/U",
+          source.casePath + "/processor0/0.125/./U",
+          source.casePath + "/processor0/0.125/../0.125/U",
+        ]) expect((await nativeRead("forced", relative)).status).toBe(409);
+        expect(await f.snapshot()).toEqual(beforeReads);
+        await assertOriginals(readOriginals);
+
+        // Removing this one registration cannot borrow the genuine sibling.
+        await setRegistrations({ [siblingSource.casePath]: sibling });
+        try {
+          const missingState = await f.snapshot();
+          expect((await registeredRead()).status).toBe(404);
+          expect((await nativeHttpRead(absentMember)).status).toBe(404);
+          expect(await f.snapshot()).toEqual(missingState);
+        } finally { await setRegistrations(siblings.registrations); }
+        await setRegistrations({ ...siblings.registrations,
+          [source.casePath]: { ...entry, proof: { ...entry.proof, verified: false } } });
+        try {
+          const invalidState = await f.snapshot();
+          expect((await registeredRead()).status).toBe(409);
+          expect((await nativeHttpRead(absentMember)).status).toBe(409);
+          expect(await f.snapshot()).toEqual(invalidState);
+        } finally { await setRegistrations(siblings.registrations); }
+
+        // The ordinary native endpoint still gives an existing file priority.
+        // Direct remote verification must refuse the same damaged transfer.
+        readFault = "corrupt";
+        try {
+          const presentReads = processorReads;
+          const present = await nativeHttpRead(presentMember);
+          expect(present.status).toBe(200);
+          expect(Buffer.from(present.body, "base64")).toEqual(originalBytes);
+          expect(processorReads).toBe(presentReads);
+          assertReadRefused(await nativeRead("forced", presentMember), 409);
+          assertReadRefused(await nativeHttpRead(absentMember), 409);
+        } finally { readFault = undefined; }
+        readFault = "busy";
+        try {
+          assertReadRefused(await nativeHttpRead(absentMember), 503);
+        } finally { readFault = undefined; }
+
+        // Keep a real transfer open just long enough to prove the shared Node
+        // admission slot refuses another lookup, then await the original read.
+        let enteredRead!: () => void, releaseRead!: () => void;
+        const entered = new Promise<void>(resolve => { enteredRead = resolve; });
+        const release = new Promise<void>(resolve => { releaseRead = resolve; });
+        afterReadFrame = async () => { enteredRead(); await release; };
+        const holding = nativeHttpRead(absentMember);
+        let admissionTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([entered, holding.then(() => { throw Error("Native read completed before admission check"); }),
+            new Promise<never>((_done, fail) => {
+              admissionTimer = setTimeout(() => fail(Error("Native read admission deadline")), 10_000);
+              admissionTimer.unref();
+            })]);
+          const busy = await registeredRead();
+          expect(busy.status).toBe(503);
+          expect(busy.headers.get("retry-after")).toBe("1");
+        } finally {
+          clearTimeout(admissionTimer);
+          afterReadFrame = undefined;
+          releaseRead();
+          assertMember(await holding, absentMember);
+        }
+
+        // A competing proof keeps the same pins and authority. Only the exact
+        // after-transfer registration receipt detects this change.
+        actorState = undefined;
+        afterReadFrame = async () => {
+          await setRegistrations({ ...siblings.registrations, [source.casePath]: conflictingEntry });
+          actorState = await f.snapshot();
+        };
+        try {
+          const drifted = await observeRead(() => nativeHttpRead(absentMember));
+          assertReadRefused(drifted, 409);
+          assertReadRequests();
+          expect(actorState).toBeDefined();
+          expect(await f.snapshot()).toEqual(actorState);
+        } finally { afterReadFrame = undefined; await setRegistrations(siblings.registrations); }
+
+        // An ownership change during a real read invalidates the source before
+        // any complete response can be accepted. Preserve the actor's PG state.
+        actorState = undefined;
+        afterReadFrame = async () => {
+          await f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=NULL WHERE id=1`);
+          actorState = await f.snapshot();
+        };
+        try {
+          const drifted = await nativeHttpRead(absentMember);
+          assertReadRefused(drifted, 409);
+          expect(actorState).toBeDefined();
+          expect(await f.snapshot()).toEqual(actorState);
+          expect((await registeredRead()).status).toBe(409);
+        } finally {
+          afterReadFrame = undefined;
+          await f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${f.solver}::uuid WHERE id=1`);
+        }
+        // Every refusal releases its download slot and scratch lease.
+        assertMember(await observeRead(() => nativeHttpRead(absentMember)), absentMember);
+        assertReadRequests();
+        const scratchStates = (await readdir(work)).filter(name => /^processor-read-state-[0-9]+\.json$/.test(name));
+        expect(scratchStates.length).toBeGreaterThan(0);
+        let openedScratch = 0;
+        for (const name of scratchStates) {
+          const state = JSON.parse(await readFile(join(work, name), "utf8")) as {
+            opened: number; closed: number; independent: boolean };
+          expect(state.independent).toBe(true);
+          expect(state.closed).toBe(state.opened);
+          openedScratch += state.opened;
+        }
+        expect(openedScratch).toBeGreaterThan(0);
+        expect(await f.snapshot()).toEqual(beforeReads);
+        await assertOriginals(readOriginals);
+        await expect(readFile(join(volume, "jobs", f.job, absentMember))).rejects.toMatchObject({ code: "ENOENT" });
         const saved = await f.snapshot();
         const beforePreview = await originals();
         expect(await run()).toEqual(expected); // preview remains unchanged after registration

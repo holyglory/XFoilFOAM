@@ -1,12 +1,14 @@
 """Credential-free native peers for the registered processor probe journey.
 
-Only the object-store SDK and the stopped ordinary service replay are wired by
-this fixture. Packing, source HTTP/authentication, byte proof and extraction use
-production code. Run only inside the parent's registered scratch wrapper.
+Only the object-store SDK and the stopped ordinary service replay replace
+external dependencies. Packing, source HTTP/authentication, byte proof, native
+file responses and scratch leases use production code. Run only inside the
+parent's registered scratch wrapper.
 """
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -79,6 +81,73 @@ def restore(root, supplied):
             assert len(data) == row["byteSize"] and sha(data) == row["sha256"]
     print(json.dumps({"manifestSha256": remote["manifestSha256"], "memberSetSha256": state["memberSetSha256"],
                       "memberCount": state["memberCount"], "sample": state["sample"]}), flush=True)
+
+
+def configure_reader(root, gateway, volume):
+    from airfoilfoam import processor_file_probe as probe
+    from airfoilfoam import processor_file_read as reader
+    from airfoilfoam.config import Settings
+
+    reader.GATEWAY = gateway + "/internal/processor-working-files"
+    state_path = root / ("processor-read-state-" + str(os.getpid()) + ".json")
+    state = {"opened": 0, "closed": 0, "independent": True}
+    original_scratch = probe._scratch
+
+    @contextmanager
+    def observed_scratch(parent, data_root):
+        # Observe the actual native lease without changing its chosen parent,
+        # no-follow creation, capacity checks or authentication.
+        scratch = None
+        try:
+            with original_scratch(parent, data_root) as (scratch, descriptor):
+                state["opened"] += 1
+                state["independent"] &= not scratch.is_relative_to(volume)
+                state_path.write_text(json.dumps(state))
+                yield scratch, descriptor
+        finally:
+            if scratch is not None:
+                assert not scratch.exists()
+                state["closed"] += 1
+                state_path.write_text(json.dumps(state))
+
+    probe._scratch = observed_scratch
+    return Settings(_env_file=None, data_dir=volume,
+                    control_plane_token="isolated-processor-engine-control")
+
+
+def read_processor(root, mode, relative, byte_range=""):
+    """Drive the exact exported helpers through their real ASGI response lease."""
+    from airfoilfoam import processor_file_read, working_file_restore
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+
+    config = json.loads((root / "read-config.json").read_text())
+    volume = Path(config["volume"])
+    settings = configure_reader(root, config["gateway"], volume)
+    source = json.loads((root / "source.json").read_text())
+    job_root = volume / "jobs" / source["engineJobId"]
+    app = FastAPI()
+
+    @app.get("/read")
+    def read():
+        target = job_root / relative
+        if mode == "fallback":
+            assert not target.exists()
+            response = working_file_restore.original_file(job_root, relative, target, settings)
+        else:
+            assert mode == "forced"
+            response = processor_file_read.original_processor_file(job_root, relative, target, settings)
+        if response is None:
+            raise HTTPException(404, "Exact registered member not found")
+        return response
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/read", headers={"range": byte_range} if byte_range else {})
+    print(json.dumps({"status": response.status_code, "body": base64.b64encode(response.content).decode("ascii"),
+                      "sha256": response.headers.get("x-content-sha256"),
+                      "generation": response.headers.get("x-gcs-generation"),
+                      "plan": response.headers.get("x-working-file-plan"),
+                      "contentRange": response.headers.get("content-range")}), flush=True)
 
 
 def serve(root, source):
@@ -166,12 +235,20 @@ def serve(root, source):
             raise AssertionError("A read-only journey must never upload")
 
     provider._FakeBlob = ReadOnlyBlob
-    settings = Settings(_env_file=None, data_dir=root / "hub-data", evidence_bucket=pointer.bucket,
-                        control_plane_token="isolated-processor-engine-control")
+    config_path = root / "read-config.json"
+    if config_path.is_file():
+        config = json.loads(config_path.read_text())
+        settings = configure_reader(root, config["gateway"], Path(config["volume"]))
+        settings = settings.model_copy(update={"evidence_bucket": pointer.bucket})
+        api.get_settings = lambda: settings
+        app = api.create_app()
+    else:
+        settings = Settings(_env_file=None, data_dir=root / "hub-data", evidence_bucket=pointer.bucket,
+                            control_plane_token="isolated-processor-engine-control")
+        app = FastAPI()
+        app.include_router(source_module.processor_source_router(settings, api._require_control_plane_bearer))
     source_module._configured_store = lambda settings, work, guard: native.EvidenceObjectStore(
         pointer.bucket, work / "store", client=client, object_prefix=custody.PREFIX, timeout_seconds=guard.timeout())
-    app = FastAPI()
-    app.include_router(source_module.processor_source_router(settings, api._require_control_plane_bearer))
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     sock.listen(16)
@@ -191,5 +268,7 @@ if __name__ == "__main__":
         restore(root, arguments[0])
     elif mode == "serve":
         serve(root, json.loads((root / "source.json").read_text()))
+    elif mode == "read":
+        read_processor(root, *arguments)
     else:
         raise ValueError("Unknown journey fixture mode")
