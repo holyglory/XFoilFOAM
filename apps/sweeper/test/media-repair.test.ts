@@ -35,6 +35,7 @@ import {
   resultMediaStorageUploads,
   resultReviewVerdicts,
   referenceGeometryProfiles,
+  registeredRemoteSolvers,
   results,
   schedulingProfiles,
   simulationPresets,
@@ -59,7 +60,9 @@ import {
   solverEvidenceArtifactMembers,
   solverEvidenceBlobs,
   sweepDefinitions,
+  syncBrokeredEvidenceUploads,
   syncRemoteResultDeliveries,
+  syncSweepPromisePoints,
   syncSweepPromises,
   type DB,
   type LegacyResultMediaPhysicalRecoveryTarget,
@@ -544,7 +547,7 @@ async function createImportedManifestArchive(
       crc32c: "AAAAAA==",
       uncompressedTarSha256: "d".repeat(64),
       uncompressedTarByteSize: 8192,
-      verifiedAt: scenario === "unverified" ? null : new Date(),
+      verifiedAt: new Date(),
       metadata: {
         fixture: "verified-imported-archive",
         archiveFormat: "tar+zstd",
@@ -7306,9 +7309,14 @@ describe("durable result media repair", () => {
           aoaDeg: copy.aoa, engineCaseSlug: copy.caseSlug, storageKey: `${PREFIX}/recent-page/${copy.resultAttemptId}/manifest.json`,
         })));
         await refreshPolarCacheForRevision(connection, airfoilId, revisionId);
+        const pageAttemptIds = [template, ...copies].map(fixture => fixture.resultAttemptId);
+        // The classifier stores separate attempt and canonical-result rows.
+        // Discovery eligibility belongs to each exact selected attempt.
         const classifications = await connection.select().from(resultClassifications)
-          .where(eq(resultClassifications.airfoilId, airfoilId));
+          .where(and(eq(resultClassifications.airfoilId, airfoilId),
+            inArray(resultClassifications.resultAttemptId, pageAttemptIds)));
         expect(classifications).toHaveLength(257);
+        expect(classifications.map(row => row.resultAttemptId).sort()).toEqual([...pageAttemptIds].sort());
         expect(classifications.every(row => row.state === "accepted")).toBe(true);
         await connection.execute(querySql`UPDATE results r SET current_result_attempt_id=attempt.id
           FROM result_attempts attempt WHERE attempt.result_id=r.id AND r.airfoil_id=${airfoilId}::uuid`);
@@ -7356,7 +7364,64 @@ describe("durable result media repair", () => {
       });
     });
 
-    it.each(["missing-archive", "missing-member", "wrong-member", "unverified", "wrong-owner", "wrong-sha", "wrong-size"])(
+    it("keeps an unverified upload out of canonical evidence and recent media discovery", async () => {
+      await withDiscovery("proof-unverified", async (connection, airfoilId) => {
+        const fixture = await freshResult(connection, airfoilId, "proof-unverified", { archive: false, aoa: 2 });
+        const sourceInstanceId = `recent-media-unverified-${randomUUID()}`;
+        const [solver] = await connection.insert(registeredRemoteSolvers).values({
+          instanceId: sourceInstanceId, instanceName: "Unverified media fixture",
+          authTokenHash: analysisContentHash(sourceInstanceId),
+        }).returning();
+        const [promise] = await connection.insert(syncSweepPromises).values({
+          airfoilId, simulationPresetRevisionId: revisionId, aoaCount: 1,
+          registeredSolverId: solver.id, sourceInstanceId,
+          requestPayload: { solverId: solver.id }, expiresAt: new Date(Date.now() + 3_600_000),
+        }).returning();
+        const [point] = await connection.insert(syncSweepPromisePoints).values({
+          promiseId: promise.id, airfoilId, simulationPresetRevisionId: revisionId, aoaDeg: 2,
+        }).returning();
+        const [manifest] = await connection.select().from(solverEvidenceArtifacts).where(and(
+          eq(solverEvidenceArtifacts.resultAttemptId, fixture.resultAttemptId),
+          eq(solverEvidenceArtifacts.kind, "manifest"),
+        ));
+        const storedSha = createHash("sha256").update(fixture.resultAttemptId).digest("hex");
+        // Pending uploads permit a null verification timestamp; canonical
+        // solverEvidenceBlobs require verification before they can be stored.
+        const [upload] = await connection.insert(syncBrokeredEvidenceUploads).values({
+          idempotencyKey: randomUUID(), promiseId: promise.id, promisePointId: point.id,
+          solverId: solver.id, sourceInstanceId,
+          remoteResultId: fixture.resultId, remoteResultAttemptId: fixture.resultAttemptId,
+          aoaDeg: 2, engineJobId: fixture.engineJobId, engineCaseSlug: fixture.caseSlug,
+          bucket: "exact-import-test",
+          objectKey: `solver-evidence/v1/sha256/${storedSha.slice(0, 2)}/${storedSha}.tar.zst`,
+          storedSha256: storedSha, storedByteSize: 4096,
+          tarSha256: "d".repeat(64), tarByteSize: 8192,
+          manifestSha256: manifest.sha256, manifestByteSize: manifest.byteSize,
+          zstdLevel: 10, bundledFileCount: VERIFIED_RESTART_ARCHIVE_MEMBERS.length,
+          state: "requested", verifiedAt: null,
+        }).returning();
+        expect(upload).toMatchObject({ state: "requested", verifiedAt: null, canonicalArtifactId: null });
+        const before = await scientificState(connection, airfoilId);
+        expect(before.results[0].currentResultAttemptId).toBe(fixture.resultAttemptId);
+        expect(before.classifications.filter(row => row.resultAttemptId !== null)).toEqual([
+          expect.objectContaining({ resultAttemptId: fixture.resultAttemptId, state: "accepted" }),
+        ]);
+        await expect(connection.transaction(transaction => createImportedManifestArchive(fixture, "valid", {
+          connection: transaction as unknown as DB,
+          prepareSource: async () => ({ remoteEvidenceUploadId: upload.id }),
+        }))).rejects.toThrow("brokered evidence artifact lacks a verified upload");
+        expect(await connection.select().from(solverEvidenceArchives)
+          .where(eq(solverEvidenceArchives.resultAttemptId, fixture.resultAttemptId))).toEqual([]);
+        expect(await discoverMissingResultMediaRepairs(connection, { airfoilId, now, recentCursor: {} })).toBe(0);
+        expect(await connection.select().from(resultMediaRepairs)
+          .where(eq(resultMediaRepairs.resultId, fixture.resultId))).toEqual([]);
+        expect(await scientificState(connection, airfoilId)).toEqual(before);
+        expect(await connection.select().from(syncBrokeredEvidenceUploads)
+          .where(eq(syncBrokeredEvidenceUploads.id, upload.id))).toEqual([upload]);
+      });
+    });
+
+    it.each(["missing-archive", "missing-member", "wrong-member", "wrong-owner", "wrong-sha", "wrong-size"])(
       "requires exact verified archived manifest proof before discovering recent output (%s)", async archiveScenario => {
         await withDiscovery(`proof-${archiveScenario}`, async (connection, airfoilId) => {
           const fixture = await freshResult(connection, airfoilId, `proof-${archiveScenario}`, { archiveScenario });
@@ -7515,14 +7580,26 @@ describe("durable result media repair", () => {
             airfoilId: fixture.airfoilId, simulationPresetRevisionId: revisionId, aoaCount: 1, expiresAt: at(3_600_000),
           }).returning();
           let deliveredAttemptId = fixture.resultAttemptId;
+          let deliveredJobId = fixture.jobId;
           if (fixture === otherGeneration) {
             const [raw] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, fixture.resultAttemptId));
+            const [job] = await connection.select().from(simJobs).where(eq(simJobs.id, fixture.jobId));
+            deliveredJobId = randomUUID();
+            const engineJobId = randomUUID();
+            await connection.insert(simJobs).values({ ...job, id: deliveredJobId, engineJobId });
             deliveredAttemptId = randomUUID();
-            await connection.insert(resultAttempts).values({ ...raw, id: deliveredAttemptId });
+            // A second generation solves the same physical cell in a separate
+            // job; one job cannot own duplicate attempts for that cell/regime.
+            const [deliveredAttempt] = await connection.insert(resultAttempts).values({
+              ...raw, id: deliveredAttemptId, simJobId: deliveredJobId, engineJobId,
+            }).returning();
+            expect(deliveredAttempt).toMatchObject({ resultId: fixture.resultId, aoaDeg: raw.aoaDeg,
+              regime: raw.regime, simJobId: deliveredJobId, engineJobId });
+            expect(deliveredAttempt.simJobId).not.toBe(fixture.jobId);
           }
           const [raw] = await connection.select().from(resultAttempts).where(eq(resultAttempts.id, deliveredAttemptId));
           await connection.insert(syncRemoteResultDeliveries).values({
-            promiseId: promise.id, simJobId: fixture.jobId, resultId: fixture.resultId,
+            promiseId: promise.id, simJobId: deliveredJobId, resultId: fixture.resultId,
             resultAttemptId: deliveredAttemptId, aoaDeg: raw.aoaDeg!, generationKey: deliveredAttemptId,
             state: fixture === outside ? "superseded" : "delivered", deliveredAt: now,
           });
