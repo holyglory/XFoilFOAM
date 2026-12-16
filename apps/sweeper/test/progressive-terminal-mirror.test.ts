@@ -2315,8 +2315,10 @@ async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, p
     await acknowledgeProgressiveWorkerReport(db,{ executionId:streamId,solverId:stream.solverId,
       sequence:report.sequence,contentSignature:valid.contentSignature });
     expect(priority.next(true)).toBeUndefined();
-    expect((await db.execute(progressiveStagingSelectionSql(true)))[0])
-      .toMatchObject({ sim_job_id:streamId,sequence:report.sequence });
+    const [selected] = await db.execute(progressiveStagingSelectionSql(true));
+    expect(selected?.sim_job_id).toBe(streamId);
+    // The raw PostgreSQL bigint comes back as decimal text. Compare exactly.
+    expect(String(selected.sequence)).toBe(String(report.sequence));
     expect(priority.next(false)).toBeUndefined();
     expect((await db.execute(progressiveStagingSelectionSql(false)))[0].sim_job_id).not.toBe(executionId);
   }
