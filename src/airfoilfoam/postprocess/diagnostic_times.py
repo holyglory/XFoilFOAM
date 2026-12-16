@@ -522,6 +522,7 @@ def _field(data: bytes, name: str, time_name: str, cells: int, patches: tuple[_P
         tokens.take("{")
         tokens.take("type")
         boundary_type = tokens.word()
+        tokens.take(";")
         _require(boundary_type in _BC_TYPES, "Dynamic or unsupported field boundary type")
         _require(
             (patch.kind in {"empty", "symmetry", "symmetryPlane", "wedge"}) == (boundary_type in {"empty", "symmetry", "symmetryPlane", "wedge"})

@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from airfoilfoam.postprocess.diagnostic_times import DiagnosticConversionError, _field, _Patch
 from airfoilfoam.postprocess.forces import (
     force_is_steady,
     parse_force_coefficients,
@@ -110,3 +111,95 @@ def test_parse_convergence_not_converged():
     info = parse_convergence(log)
     assert info.converged is False
     assert info.iterations == 2
+
+
+def _diagnostic_field_bytes(
+    boundary, *, name="p", class_name="volScalarField",
+    dimensions="1 -1 -2 0 0 0 0", internal="uniform 1", patch_name="sample",
+):
+    # Synthetic ASCII parser fixture only; no private archive bytes or native execution.
+    return f"""FoamFile
+{{ version 2.0; format ascii; class {class_name}; location "1"; object {name}; }}
+dimensions [{dimensions}];
+internalField {internal};
+boundaryField
+{{
+    {patch_name} {{ {boundary} }}
+    emptyPatch {{ type empty; }}
+}}
+""".encode("ascii")
+
+
+@pytest.mark.parametrize(
+    "name,class_name,dimensions,internal,patch_kind,boundary",
+    [
+        ("U", "volVectorField", "0 1 -1 0 0 0 0", "uniform (1 0 0)", "patch",
+         "type freestreamVelocity; freestreamValue uniform (1 0 0); value uniform (1 0 0);"),
+        ("U", "volVectorField", "0 1 -1 0 0 0 0", "uniform (1 0 0)", "wall",
+         "type noSlip;"),
+        ("p", "volScalarField", "1 -1 -2 0 0 0 0", "uniform 1", "patch",
+         "type freestreamPressure; rho rho; freestreamValue uniform 1; value uniform 1;"),
+        ("p", "volScalarField", "1 -1 -2 0 0 0 0", "uniform 1", "patch",
+         "type zeroGradient;"),
+        ("T", "volScalarField", "0 0 0 1 0 0 0", "uniform 300", "patch",
+         "type /* static data */ fixedValue /* delimiter */; value nonuniform List<scalar> 2 (300 301);"),
+        ("rho", "volScalarField", "1 -3 0 0 0 0 0", "uniform 1", "patch",
+         "type calculated; value uniform 1;"),
+        ("k", "volScalarField", "0 2 -2 0 0 0 0", "uniform 1", "patch",
+         "type inletOutlet; phi phi; inletValue uniform 1; value nonuniform List<scalar> 2 (1 2);"),
+        ("k", "volScalarField", "0 2 -2 0 0 0 0", "uniform 1", "wall",
+         "type kqRWallFunction; value uniform 1;"),
+        ("omega", "volScalarField", "0 0 -1 0 0 0 0", "uniform 1", "wall",
+         "type omegaWallFunction; blending binomial; n 2; beta1 0.075; value uniform 1;"),
+        ("nut", "volScalarField", "0 2 -1 0 0 0 0", "uniform 1", "wall",
+         "type nutUSpaldingWallFunction; kappa 0.41; E 9.8; maxIter 10; tolerance 0.01; value uniform 1;"),
+        ("alphat", "volScalarField", "1 -1 -1 0 0 0 0", "uniform 1", "wall",
+         "type compressible::alphatWallFunction; Prt 0.85; value uniform 1;"),
+        ("yPlus", "volScalarField", "0 0 0 0 0 0 0", "nonuniform List<scalar> 2 (1 2)", "wall",
+         "type calculated; value uniform 1;"),
+    ],
+)
+def test_diagnostic_saved_fields_consume_boundary_type_semicolons(
+    name, class_name, dimensions, internal, patch_kind, boundary,
+):
+    # Cover all twelve boundary types observed in the AG09 metadata, including
+    # the empty patch, without involving acceptance/classification or a solver.
+    data = _diagnostic_field_bytes(
+        boundary, name=name, class_name=class_name, dimensions=dimensions, internal=internal,
+    )
+    patches = (_Patch("sample", patch_kind, 2), _Patch("emptyPatch", "empty", 0))
+    assert _field(data, name, "1", 2, patches) == tuple(map(int, dimensions.split()))
+
+
+@pytest.mark.parametrize(
+    "boundary,error",
+    [
+        ("type fixedValue value uniform 1;", "Unexpected or missing OpenFOAM value"),
+        ("type fixedValue", "Unexpected or missing OpenFOAM value"),
+        ("type fixedValue;; value uniform 1;", "Unsafe OpenFOAM identifier"),
+        ('type "fixed.*"; value uniform 1;', "Unsafe OpenFOAM identifier"),
+        ("type codedFixedValue; value uniform 1;", "Dynamic or unsupported field boundary type"),
+        ('type fixedValue; #include "other"', "directive"),
+        ("type fixedValue; value $internalField;", "expansion"),
+        ("type fixedValue; value #codeStream {};", "directive"),
+        ('type fixedValue; code "arbitrary";', "Unsupported boundary dictionary entry"),
+        ('type fixedValue; libs ("plugin.so");', "Unsupported boundary dictionary entry"),
+        ("type fixedValue; arbitrary 1;", "Unsupported boundary dictionary entry"),
+        ("type fixedValue; type fixedValue;", "Repeated boundary field entry"),
+        ("type fixedValue; value uniform nan;", "Missing numeric field value"),
+        ("type fixedValue; value nonuniform List<scalar> 1 (1);", "Saved field value count"),
+    ],
+)
+def test_diagnostic_saved_boundary_delimiters_preserve_data_only_rejections(boundary, error):
+    data = _diagnostic_field_bytes(boundary)
+    patches = (_Patch("sample", "patch", 2), _Patch("emptyPatch", "empty", 0))
+    with pytest.raises(DiagnosticConversionError, match=error):
+        _field(data, "p", "1", 2, patches)
+
+
+@pytest.mark.parametrize("patch_name", ['"sample.*"', "unrecorded", "$sample", '#include "other"'])
+def test_diagnostic_saved_fields_reject_pattern_or_unknown_patch_names(patch_name):
+    data = _diagnostic_field_bytes("type fixedValue; value uniform 1;", patch_name=patch_name)
+    patches = (_Patch("sample", "patch", 2), _Patch("emptyPatch", "empty", 0))
+    with pytest.raises(DiagnosticConversionError):
+        _field(data, "p", "1", 2, patches)
