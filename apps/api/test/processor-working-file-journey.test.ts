@@ -86,7 +86,28 @@ type JourneyStep = "probe" | "worker-route" | "hub-route" | "hub-snapshot" | "hu
   | "db-snapshot" | "db-read-only-enable" | "db-read-only-check" | "db-authority"
   | "db-read" | "db-preview" | "ordinary-download" | "ordinary-replay" | "ordinary-restore"
   | "worker-fetch" | "processor-fetch" | "processor-body" | "processor-frame" | "processor-native" | "after-native";
-type JourneyDiagnostic = { step: JourneyStep; state: "entered" | "passed" | "failed"; status?: number; pgCode?: string };
+type JourneyGuard = "job-eligibility" | "unprotected-media-or-forensics" | "registered-owner"
+  | "point-inventory" | "point-custody" | "point-owner" | "missing-pngs" | "unclassified";
+type JourneyDiagnostic = { step: JourneyStep; state: "entered" | "passed" | "failed";
+  status?: number; pgCode?: string; guardCode?: JourneyGuard };
+// Match only these fixed product guards. Never emit the inspected message,
+// including for unknown errors, or copy any fields from the original error.
+function safeJourneyGuard(error: unknown): JourneyGuard {
+  for (let depth = 0; depth < 4 && error && typeof error === "object"; depth++) {
+    const { message, cause } = error as { message?: unknown; cause?: unknown };
+    switch (message) {
+      case "Job has active ownership, a retention refusal, unbound media or an existing completion": return "job-eligibility";
+      case "Job has unbound path-owned media or forensic custody": return "unprotected-media-or-forensics";
+      case "Closed job has no exact registered hub owner": return "registered-owner";
+      case "Incomplete or ambiguous job point inventory": return "point-inventory";
+      case "A job point lacks completed archive custody": return "point-custody";
+      case "Job point differs from its exact hub, manifest or archive owner": return "point-owner";
+      case "The named job has no registered instantaneous PNGs": return "missing-pngs";
+    }
+    error = cause;
+  }
+  return "unclassified";
+}
 // Only return literals from this whitelist, including through Drizzle's cause.
 // Never retain error messages, SQL/parameters, child output, URLs or stacks.
 function safePgCode(error: unknown): string {
@@ -128,7 +149,7 @@ afterAll(async () => {
 });
 afterEach(() => { connection.db = null; vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
-it("keeps journey PostgreSQL diagnostics limited to fixed codes through bounded causes", () => {
+it("keeps journey diagnostics limited to fixed codes through bounded causes", () => {
   const privateFields = { message: "private fixture detail", stack: "private fixture stack",
     query: "private fixture SQL", parameters: ["private fixture payload"] };
   expect(safePgCode({ ...privateFields, code: "42501" })).toBe("42501");
@@ -140,6 +161,16 @@ it("keeps journey PostgreSQL diagnostics limited to fixed codes through bounded 
   const cyclic: { cause?: unknown } = {};
   cyclic.cause = cyclic;
   expect(safePgCode(cyclic)).toBe("unclassified");
+  expect(safeJourneyGuard({ ...privateFields,
+    message: "Job point differs from its exact hub, manifest or archive owner" })).toBe("point-owner");
+  expect(safeJourneyGuard({ ...privateFields, cause: {
+    message: "Job has active ownership, a retention refusal, unbound media or an existing completion",
+  } })).toBe("job-eligibility");
+  expect(safeJourneyGuard(privateFields)).toBe("unclassified");
+  expect(safeJourneyGuard({ message: { toString: () =>
+    "Job point differs from its exact hub, manifest or archive owner" } })).toBe("unclassified");
+  expect(safeJourneyGuard(null)).toBe("unclassified");
+  expect(safeJourneyGuard(cyclic)).toBe("unclassified");
 });
 
 it("proves one exact registered processor bundle across both Node gateways and both real native restores, then fails closed on tampering and post-transfer changes", async () => {
@@ -182,7 +213,7 @@ it("proves one exact registered processor bundle across both Node gateways and b
   let diagnostics: JourneyDiagnostic[] | undefined;
   const note = (step: JourneyStep, state: JourneyDiagnostic["state"], status?: number, error?: unknown) => {
     diagnostics?.push({ step, state, ...(status === undefined ? {} : { status }),
-      ...(state === "failed" ? { pgCode: safePgCode(error) } : {}) });
+      ...(state === "failed" ? { pgCode: safePgCode(error), guardCode: safeJourneyGuard(error) } : {}) });
   };
   const step = async <T>(label: JourneyStep, operation: () => Promise<T>): Promise<T> => {
     note(label, "entered");
@@ -228,6 +259,25 @@ it("proves one exact registered processor bundle across both Node gateways and b
       await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload||jsonb_build_object('upstreamBaseUrl',${hubOrigin + "/api/sync/v1"}::text)
         WHERE id=${jobId}::uuid`);
       const report = fixture.reports[1]!;
+      // The report archive helper deliberately seeds a failed attempt without
+      // its payload. Completed working-file replay needs the original point's
+      // real checksum; copy that exact point from the stored report in PG so
+      // diagnostic integers never pass through JS JSON or an empty fallback.
+      const [retained] = await db.execute(sql`WITH source AS (
+        SELECT sim_job_id,public.resolve_progressive_report(report,result_payload_hash)#>'{result,polars,0,attempts,0}' AS point,
+          public.resolve_progressive_report(report,result_payload_hash)#>>'{result,job_id}' AS engine_job
+        FROM progressive_worker_reports WHERE sim_job_id=${jobId}::uuid
+          AND sequence=${report.sequence} AND content_signature=${report.contentSignature}
+      ) UPDATE result_attempts a SET evidence_payload=source.point FROM source
+        WHERE a.id=${fixture.attemptId!}::uuid AND a.sim_job_id=source.sim_job_id AND a.engine_job_id=source.engine_job
+          AND a.engine_case_slug=source.point->>'case_slug' AND a.aoa_deg=(source.point->>'aoa_deg')::float8
+          AND a.cl IS NOT DISTINCT FROM (source.point->>'cl')::float8
+          AND a.cd IS NOT DISTINCT FROM (source.point->>'cd')::float8
+          AND a.cm IS NOT DISTINCT FROM (source.point->>'cm')::float8
+          AND a.status='failed' AND NOT a.valid_for_polar AND NOT a.converged
+          AND a.evidence_payload IS NULL AND jsonb_typeof(source.point)='object'
+        RETURNING a.id,a.evidence_payload=source.point AS exact`);
+      expect(retained).toEqual({ id: fixture.attemptId, exact: true });
       const point = progressiveRemoteReportInventory(JSON.parse(report.text)).sources[0]!.point_content_signature;
       const canonical = { resultId: String(ownerAttempt.result_id), resultAttemptId: String(ownerAttempt.id),
         artifactId: artifact, archiveId: randomUUID() };
@@ -360,6 +410,7 @@ it("proves one exact registered processor bundle across both Node gateways and b
       const [attempt] = await f.db.execute(sql`SELECT id,result_id,aoa_deg::text AS aoa,cl::text,cd::text,cm::text,
         status::text,regime::text,encode(sha256(convert_to(evidence_payload::text,'UTF8')),'hex') AS payload_sha
         FROM result_attempts WHERE id=${f.attempt}::uuid`);
+      expect(attempt.payload_sha).toMatch(/^[a-f0-9]{64}$/);
       const science = [{ attemptId: f.attempt, resultId: String(attempt.result_id),
         canonicalAttemptId: receipt.canonical.resultAttemptId, canonicalResultId: receipt.canonical.resultId,
         pointSignature: receipt.source.progressiveEvidence.pointContentSignature, payloadSha256: String(attempt.payload_sha),
