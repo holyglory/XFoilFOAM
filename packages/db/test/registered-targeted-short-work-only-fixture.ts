@@ -6,6 +6,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { PROGRESSIVE_COMPUTE_POLICY, type ProgressiveSolverFamily } from "@aerodb/core";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
+import type { PolarRequest } from "../../engine-client/src/types";
 import { createClient, type DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
 import { claimProgressiveCfdBatch, progressiveCfdUnitRecipeSql, type ProgressiveCfdLease } from "../src/progressive-cfd";
@@ -562,9 +563,16 @@ async function rhoOnlySolverFamilies(db: DB, scope: Scope, solverId: string, sou
       expect(leases.map(lease => lease.id)).toEqual(group.leases.map(lease => lease.id));
       const composed = await composeProgressiveCfdJob(connection, leases, composition(solverId));
       const promiseId = await promiseFor(connection, solverId, composed.jobId, leases);
-      const [job] = await connection.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
+      const [job] = await connection.execute<{ request: PolarRequest; scope: unknown }>(sql`
+        SELECT request_payload->'engineRequest' AS request,request_payload->'progressive' AS scope
+        FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
       expect(job).toBeDefined();
-      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: composed.request, scope: job!.scope });
+      // Seal the persisted JSON used by binding; optional undefined fields in
+      // the local composition are omitted when the request is stored.
+      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: job!.request, scope: job!.scope });
+      expect(envelope.request.solver?.flow_solver_family).toBe("rhoPimpleFoam");
+      expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
+        contentSignature: envelope.contentSignature })).toEqual(envelope);
       // A late plan change on either already claimed member must refuse the
       // entire execution, even when the other member still selects rho.
       for (const lease of leases) await rollback(connection, async recheck => {
@@ -601,9 +609,12 @@ async function rhoOnlySolverFamilies(db: DB, scope: Scope, solverId: string, sou
         const composed = await composeProgressiveCfdJob(connection, leases, composition(solverId));
         expect(composed.request.solver?.flow_solver_family).toBe(solverFamily);
         const promiseId = await promiseFor(connection, solverId, composed.jobId, leases);
-        const [job] = await connection.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
+        const [job] = await connection.execute<{ request: PolarRequest; scope: unknown }>(sql`
+          SELECT request_payload->'engineRequest' AS request,request_payload->'progressive' AS scope
+          FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
         expect(job).toBeDefined();
-        const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: composed.request, scope: job!.scope });
+        const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: job!.request, scope: job!.scope });
+        expect(envelope.request.solver?.flow_solver_family).toBe(solverFamily);
         expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
           contentSignature: envelope.contentSignature })).toEqual(envelope);
         await rollback(connection, async general => {
@@ -664,15 +675,17 @@ async function stageRechecks(db: DB, scope: Scope, solverId: string, sourceWorkI
       expect(leases).toHaveLength(group.leases.length);
       const composed = await composeProgressiveCfdJob(connection, leases, composition(solverId));
       const promiseId = await promiseFor(connection, solverId, composed.jobId, leases);
-      const [job] = await connection.execute(sql`SELECT request_payload->'progressive' AS scope
+      const [job] = await connection.execute<{ request: PolarRequest; scope: unknown }>(sql`
+        SELECT request_payload->'engineRequest' AS request,request_payload->'progressive' AS scope
         FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
       expect(job).toBeDefined();
-      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: composed.request, scope: job!.scope });
+      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: job!.request, scope: job!.scope });
       expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
         contentSignature: envelope.contentSignature })).toEqual(envelope);
       await rollback(connection, async validation => {
         await activate(validation);
         await expect(assertRegisteredShortWorkOnlyDispatch(validation, envelope)).resolves.toBeUndefined();
+        expect((await bindProgressiveRemoteDispatch(validation, { solverId, simJobId: composed.jobId, promiseId })).envelope).toEqual(envelope);
       });
       await connection.execute(advance);
       expect(await currentStage(connection)).toBe(3);
@@ -779,9 +792,13 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     expect(leases).toHaveLength(2);
     const composed = await composeProgressiveCfdJob(tx, leases, composition(solverId));
     const promiseId = await promiseFor(tx, solverId, composed.jobId, leases);
-    const [job] = await tx.execute(sql`SELECT request_payload->'progressive' AS scope FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
+    const [job] = await tx.execute<{ request: PolarRequest; scope: unknown }>(sql`
+      SELECT request_payload->'engineRequest' AS request,request_payload->'progressive' AS scope
+      FROM sim_jobs WHERE id=${composed.jobId}::uuid`);
     expect(job).toBeDefined();
-    const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: composed.request, scope: job!.scope });
+    const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: job!.request, scope: job!.scope });
+    expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
+      contentSignature: envelope.contentSignature })).toEqual(envelope);
     const policyRefusal = "Targeted short-work-only mode requires the unchanged whole ready targeted FAST recovery group and registered parent owner";
     const changes: Array<[string, SQL, string]> = [
       ["post-claim retry deferral", sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id=${leases[0]!.id}::uuid`, policyRefusal],
@@ -803,6 +820,7 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     // The exact unchanged candidate is still dispatchable after every refused
     // race is rolled back; negative cases cannot mask an invalid base fixture.
     const bound = await bindProgressiveRemoteDispatch(tx, { solverId, simJobId: composed.jobId, promiseId });
+    expect(bound.envelope).toEqual(envelope);
     expect(bound.envelope.scope.units.map(unit => unit.unitId)).toEqual(group.leases.map(lease => lease.id));
   });
   await rollback(db, async tx => {
