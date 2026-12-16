@@ -102,7 +102,7 @@ export async function rotateCalculationEpoch(
     `);
     await connection.execute(sql`
       UPDATE progressive_generations SET status = 'cancelled'
-      WHERE status IN ('active', 'attention')
+      WHERE status IN ('active', 'attention') AND retained_benchmark_campaign_id IS NULL
     `);
     await cancelObsoleteProgressiveCfdUnits(connection);
     await connection.execute(sql`
@@ -308,12 +308,15 @@ export async function advanceGeneration(db: DB, generationId: string) {
   const [generation] = await rows<{
     stage: ProgressiveStage;
     benchmark_only: boolean;
+    retained_benchmark_campaign_id: string | null;
   }>(
     db,
     sql`
-    SELECT stage, benchmark_only FROM progressive_generations WHERE id = ${generationId} FOR UPDATE
+    SELECT stage, benchmark_only, retained_benchmark_campaign_id
+    FROM progressive_generations WHERE id = ${generationId} FOR UPDATE
   `,
   );
+  if (generation.retained_benchmark_campaign_id !== null) return;
   const [counts] = await rows<{ pending: number; gaps: number }>(
     db,
     sql`

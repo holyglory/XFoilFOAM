@@ -4855,7 +4855,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","ru
 name = "publication-and-fit-reuse"
 tier = "development"
 requires = ["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request|retires only the exact finished fast-v2 benchmark"]
 
 [[test.benchmark-isolation.check]]
 name = "ordinary-cfd-caches"
@@ -4866,7 +4866,8 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 [[test.benchmark-isolation.check]]
 name = "benchmark-report-contracts"
 tier = "development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-fast-v2"]
+requires = ["seed"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-fast-v2-benchmark.test.ts","test/progressive-fast-v2-cohorts.test.ts"]
 
 [[test.benchmark-isolation.check]]
 name = "database-types"

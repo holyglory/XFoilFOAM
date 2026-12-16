@@ -127,6 +127,7 @@ import { verifyHistoricalWorkerCutover } from "./progressive-historical-cutover-
 import { periodicPoint } from "../test-support/periodic-urans-point";
 import { verifyProgressiveWorkerJobMirror } from "./progressive-worker-job-fixture";
 import { verifyExpiredProgressiveIntake } from "./progressive-expired-intake-fixture";
+import { verifyFinishedFastV2BenchmarkRetirement } from "./progressive-fast-v2-benchmark-retirement-fixture";
 import {
   progressiveRemoteEvidenceResult,
   verifyProgressiveRemoteEvidenceSource,
@@ -5951,6 +5952,17 @@ describe("progressive CPU admission", () => {
         await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
       }
     }, [32.1797]);
+  }, 120_000);
+
+  it("retires only the exact finished fast-v2 benchmark while preserving evidence and normal publication", async () => {
+    await ready(({ campaignId, generationId }) =>
+      verifyFinishedFastV2BenchmarkRetirement(db, {
+        sourceCampaignId: campaignId,
+        sourceGenerationId: generationId,
+        airfoilId: originalId,
+        executionStopProof,
+      }),
+    );
   }, 120_000);
 
   // This journey also clones the hub and worker databases and starts the

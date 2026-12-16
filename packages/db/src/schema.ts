@@ -4847,6 +4847,28 @@ export const campaignConditionScopes = pgTable(
   }),
 );
 
+// Immutable result provenance for a finished benchmark after its scheduling
+// campaign is removed. This is not a replacement campaign or a publication flag.
+export const retainedFastV2Benchmarks = pgTable(
+  "retained_fast_v2_benchmarks",
+  {
+    originalCampaignId: uuid("original_campaign_id").primaryKey(),
+    benchmarkId: text("benchmark_id").notNull().unique(),
+    sourceCampaignId: uuid("source_campaign_id").notNull().references(() => simCampaigns.id),
+    proofHash: text("proof_hash").notNull(),
+    proof: jsonb("proof").$type<Record<string, unknown>>().notNull(),
+    retainedAt: timestamp("retained_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+    databaseActor: text("database_actor").notNull().default(sql`current_user`),
+  },
+  (table) => ({
+    distinctSource: check("retained_fast_v2_benchmarks_check", sql`${table.originalCampaignId}<>${table.sourceCampaignId}`),
+    benchmarkIdCheck: check("retained_fast_v2_benchmarks_benchmark_id_check",
+      sql`${table.benchmarkId} ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$'`),
+    proofHashCheck: check("retained_fast_v2_benchmarks_proof_hash_check", sql`${table.proofHash} ~ '^[a-f0-9]{64}$'`),
+    proofCheck: check("retained_fast_v2_benchmarks_proof_check", sql`jsonb_typeof(${table.proof})='object'`),
+  }),
+);
+
 // Append-only audit trail of the campaign's editable intent; also the
 // optimistic-concurrency anchor for the plan-edit acknowledge protocol.
 export const simCampaignPlanRevisions = pgTable(
@@ -4854,8 +4876,11 @@ export const simCampaignPlanRevisions = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     campaignId: uuid("campaign_id")
-      .notNull()
       .references(() => simCampaigns.id, { onDelete: "cascade" }),
+    // SQL guards permit this alternative owner only for the exact finished
+    // benchmark transfer, without changing any immutable revision content.
+    retainedBenchmarkCampaignId: uuid("retained_benchmark_campaign_id")
+      .references(() => retainedFastV2Benchmarks.originalCampaignId),
     revisionNumber: integer("revision_number").notNull(),
     kind: text("kind").notNull(), // initial | edit | force_release | engine_cutover
     plan: jsonb("plan").$type<Record<string, unknown>>().notNull(), // canonical byte-stable plan document (spec §3.1)
@@ -4871,6 +4896,12 @@ export const simCampaignPlanRevisions = pgTable(
     campaignIdx: index("sim_campaign_plan_revisions_campaign_idx").on(
       t.campaignId,
     ),
+    retainedRevisionUq: uniqueIndex("campaign_plan_retained_revision_uq")
+      .on(t.retainedBenchmarkCampaignId, t.revisionNumber)
+      .where(sql`${t.retainedBenchmarkCampaignId} IS NOT NULL`),
+    retainedOwnerCheck: check("campaign_plan_retained_owner_check", sql`
+      (${t.campaignId} IS NOT NULL AND ${t.retainedBenchmarkCampaignId} IS NULL)
+      OR (${t.campaignId} IS NULL AND ${t.retainedBenchmarkCampaignId} IS NOT NULL)`),
   }),
 );
 
@@ -7321,8 +7352,9 @@ export const progressiveGenerations = pgTable(
       .notNull()
       .references(() => calculationEpochs.id, { onDelete: "cascade" }),
     campaignId: uuid("campaign_id")
-      .notNull()
       .references(() => simCampaigns.id, { onDelete: "cascade" }),
+    retainedBenchmarkCampaignId: uuid("retained_benchmark_campaign_id")
+      .references(() => retainedFastV2Benchmarks.originalCampaignId),
     planRevisionId: uuid("plan_revision_id")
       .notNull()
       .references(() => simCampaignPlanRevisions.id),
@@ -7340,6 +7372,13 @@ export const progressiveGenerations = pgTable(
     scopeUq: unique(
       "progressive_generations_epoch_id_campaign_id_scope_key_key",
     ).on(table.epochId, table.campaignId, table.scopeKey),
+    retainedScopeUq: uniqueIndex("progressive_generation_retained_scope_uq")
+      .on(table.epochId, table.retainedBenchmarkCampaignId, table.scopeKey)
+      .where(sql`${table.retainedBenchmarkCampaignId} IS NOT NULL`),
+    retainedOwnerCheck: check("progressive_generation_retained_owner_check", sql`
+      (${table.campaignId} IS NOT NULL AND ${table.retainedBenchmarkCampaignId} IS NULL)
+      OR (${table.campaignId} IS NULL AND ${table.retainedBenchmarkCampaignId} IS NOT NULL
+        AND ${table.benchmarkOnly} AND ${table.stage}=2 AND ${table.status} IN ('attention','complete'))`),
     stageCheck: check(
       "progressive_generations_stage_check",
       sql`${table.stage} IN (1, 2, 3)`,
