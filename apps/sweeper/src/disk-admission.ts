@@ -17,7 +17,10 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { cancelJobAndReleaseClaims, type SimJobRow } from "./reconcile";
 import {
   MAX_FORECAST_QUEUE_JOBS,
+  diskCaseReserve,
+  exactDiskCaseReserve,
   queuedDiskExposure,
+  unknownDiskJobReserve,
 } from "./queued-disk-exposure";
 
 const GIB = 1024 ** 3;
@@ -162,7 +165,7 @@ function objectPayload(value: unknown): Record<string, unknown> | null {
  * 1.196 GiB for FAST URANS and 3.739 GiB for FINAL URANS. The FAST default is
  * 25% above its measured p95 (and over 2x the 0.5–0.62 GiB/case observed in
  * the 2026-08-11 hub run). Unknown/malformed work keeps a full ordinary-job
- * reserve and therefore fails safe.
+ * reserve or the larger upper bound of its remaining case scope.
  */
 export function diskAdmissionExposureForJobs(
   jobs: readonly LocalDiskJob[],
@@ -170,6 +173,15 @@ export function diskAdmissionExposureForJobs(
   configuredCpuSlots?: number,
   queuedJobs: readonly LocalDiskJob[] = [],
 ): DiskAdmissionExposure {
+  const reserveConfig = {
+    ...config,
+    ransCaseReserveBytes:
+      config.ransCaseReserveBytes ?? DEFAULT_DISK_RANS_CASE_RESERVE_BYTES,
+    precalcCaseReserveBytes:
+      config.precalcCaseReserveBytes ?? DEFAULT_DISK_PRECALC_CASE_RESERVE_BYTES,
+    fullCaseReserveBytes:
+      config.fullCaseReserveBytes ?? DEFAULT_DISK_FULL_CASE_RESERVE_BYTES,
+  };
   let activeLocalReservedBytes = 0;
   let activeLocalCpuSlots = 0;
   for (const job of jobs) {
@@ -179,37 +191,39 @@ export function diskAdmissionExposureForJobs(
         ? (job.admissionCpuSlots as number)
         : 1;
     if (
-      !Number.isInteger(job.totalCases) ||
+      !Number.isSafeInteger(job.totalCases) ||
       job.totalCases < 1 ||
-      !Number.isInteger(job.completedCases) ||
+      !Number.isSafeInteger(job.completedCases) ||
       job.completedCases < 0 ||
       job.completedCases > job.totalCases
     ) {
-      activeLocalReservedBytes += config.jobReserveBytes;
+      activeLocalReservedBytes += unknownDiskJobReserve(job, reserveConfig);
       continue;
     }
 
     // Keep one case of packaging headroom after the engine reports every case
     // complete but before reconciliation has stripped its working directory.
     const remainingCases = Math.max(1, job.totalCases - job.completedCases);
-    const fidelity = objectPayload(job.requestPayload)?.uransFidelity;
-    let perCaseBytes: number;
-    if (fidelity == null || fidelity === "rans") {
-      perCaseBytes =
-        config.ransCaseReserveBytes ?? DEFAULT_DISK_RANS_CASE_RESERVE_BYTES;
-    } else if (fidelity === "precalc") {
-      perCaseBytes =
-        config.precalcCaseReserveBytes ??
-        DEFAULT_DISK_PRECALC_CASE_RESERVE_BYTES;
-    } else if (fidelity === "full") {
-      perCaseBytes =
-        config.fullCaseReserveBytes ?? DEFAULT_DISK_FULL_CASE_RESERVE_BYTES;
-    } else {
-      activeLocalReservedBytes += config.jobReserveBytes;
+    const payload = objectPayload(job.requestPayload);
+    // Preserve the legacy null-payload RANS contract. A structured engine
+    // request must prove its execution tier instead of relying on an absent hint.
+    const perCaseBytes =
+      payload && "engineRequest" in payload
+        ? exactDiskCaseReserve(job, reserveConfig)
+        : job.requestPayload == null
+          ? reserveConfig.ransCaseReserveBytes
+          : diskCaseReserve(payload?.uransFidelity, reserveConfig);
+    if (perCaseBytes === null) {
+      activeLocalReservedBytes += unknownDiskJobReserve(job, reserveConfig);
       continue;
     }
-    activeLocalReservedBytes += Math.ceil(remainingCases * perCaseBytes);
+    const bytes = Math.ceil(remainingCases * perCaseBytes);
+    if (!Number.isSafeInteger(bytes) || bytes <= 0)
+      throw new Error("Disk forecast exceeds finite storage bounds");
+    activeLocalReservedBytes += bytes;
   }
+  if (!Number.isSafeInteger(activeLocalReservedBytes))
+    throw new Error("Disk forecast exceeds finite storage bounds");
   const exposure: DiskAdmissionExposure = {
     activeLocalJobCount: jobs.length,
     activeLocalReservedBytes,
@@ -228,16 +242,7 @@ export function diskAdmissionExposureForJobs(
       idleLocalReservedBytes: queuedDiskExposure(
         queuedJobs,
         idleLocalCpuSlots,
-        {
-          ...config,
-          ransCaseReserveBytes:
-            config.ransCaseReserveBytes ?? DEFAULT_DISK_RANS_CASE_RESERVE_BYTES,
-          precalcCaseReserveBytes:
-            config.precalcCaseReserveBytes ??
-            DEFAULT_DISK_PRECALC_CASE_RESERVE_BYTES,
-          fullCaseReserveBytes:
-            config.fullCaseReserveBytes ?? DEFAULT_DISK_FULL_CASE_RESERVE_BYTES,
-        },
+        reserveConfig,
       ).reservedBytes,
     };
   }
@@ -313,12 +318,15 @@ export async function loadDiskAdmissionExposure(
         admissionCpuSlots: simJobs.admissionCpuSlots,
         requestPayload: sql<
           Record<string, unknown>
-        >`jsonb_build_object('engineRequest',
+        >`jsonb_build_object('uransFidelity',${simJobs.requestPayload}->'uransFidelity',
+        'engineRequest',
         jsonb_build_object('solver',${simJobs.requestPayload}#>'{engineRequest,solver}',
           'aoa',${simJobs.requestPayload}#>'{engineRequest,aoa}',
           'chord_lengths',${simJobs.requestPayload}#>'{engineRequest,chord_lengths}',
           'speeds',${simJobs.requestPayload}#>'{engineRequest,speeds}',
-          'continue_from',${simJobs.requestPayload}#>'{engineRequest,continue_from}'))`,
+          'continue_from',${simJobs.requestPayload}#>'{engineRequest,continue_from}',
+          'budget_override_s',${simJobs.requestPayload}#>'{engineRequest,budget_override_s}',
+          'corrective_tail_periods',${simJobs.requestPayload}#>'{engineRequest,corrective_tail_periods}'))`,
       })
       .from(simJobs)
       .where(queuedDiskJobScope())

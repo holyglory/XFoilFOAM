@@ -11,6 +11,7 @@ import {
   diskMeasurementFromStatfs,
   evaluateDiskAdmission,
   isDiskPressureEmergency,
+  type LocalDiskJob,
 } from "../src/disk-admission";
 
 const GIB = 1024 ** 3;
@@ -20,6 +21,31 @@ const config = {
   jobReserveBytes: DEFAULT_DISK_JOB_RESERVE_BYTES,
   idleSlotReserveBytes: DEFAULT_DISK_IDLE_SLOT_RESERVE_BYTES,
 };
+
+function exactActiveJob(
+  fidelity: "precalc" | "full",
+  totalCases = 2,
+  completedCases = 1,
+): LocalDiskJob {
+  return {
+    totalCases,
+    completedCases,
+    admissionCpuSlots: 3,
+    requestPayload: {
+      remoteSolver: true,
+      engineRequest: {
+        chord_lengths: [0.1],
+        speeds: [25],
+        aoa: { angles: Array.from({ length: totalCases }, (_, index) => index) },
+        solver: {
+          force_transient: true,
+          transient_fallback: true,
+          urans_fidelity: fidelity,
+        },
+      },
+    },
+  };
+}
 
 describe("disk admission", () => {
   it("admits a new job when measured use and reserved headroom are safe", () => {
@@ -225,6 +251,129 @@ describe("disk admission", () => {
       // 0.3125 GiB RANS + 2 × 1.5 GiB FAST + 1 × 6 GiB FINAL URANS.
       activeLocalReservedBytes: 9.3125 * GIB,
     });
+  });
+
+  it("resolves absent outer hints from the engine contract and retains final packaging headroom", () => {
+    for (const [fidelity, perCase] of [
+      ["full", 6],
+      ["precalc", 1.5],
+    ] as const) {
+      const active = exactActiveJob(fidelity);
+      expect(
+        diskAdmissionExposureForJobs([active], config).activeLocalReservedBytes,
+      ).toBe(perCase * GIB);
+      expect(
+        diskAdmissionExposureForJobs(
+          [{ ...active, completedCases: active.totalCases }],
+          config,
+        ).activeLocalReservedBytes,
+      ).toBe(perCase * GIB);
+      const payload = active.requestPayload as Record<string, unknown>;
+      expect(
+        diskAdmissionExposureForJobs(
+          [{ ...active, requestPayload: { ...payload, uransFidelity: "full" } }],
+          config,
+        ).activeLocalReservedBytes,
+      ).toBe(6 * GIB);
+      expect(
+        diskAdmissionExposureForJobs(
+          [{ ...active, requestPayload: { ...payload, uransFidelity: null } }],
+          config,
+        ).activeLocalReservedBytes,
+      ).toBe(perCase * GIB);
+      expect(
+        diskAdmissionExposureForJobs(
+          [{ ...active, requestPayload: { ...payload, uransFidelity: "precalc" } }],
+          config,
+        ).activeLocalReservedBytes,
+      ).toBe(perCase * GIB);
+    }
+  });
+
+  it("upper-bounds ambiguous active work, invalid counters and continuation without trusting a cheap hint", () => {
+    const active = exactActiveJob("precalc", 12, 1);
+    const payload = active.requestPayload as {
+      engineRequest: Record<string, unknown>;
+    };
+    for (const changed of [
+      { ...payload.engineRequest, continue_from: {} },
+      { ...payload.engineRequest, budget_override_s: 86400 },
+      {
+        ...payload.engineRequest,
+        solver: {
+          force_transient: true,
+          transient_fallback: "true",
+          urans_fidelity: "precalc",
+        },
+      },
+      {
+        ...payload.engineRequest,
+        solver: {
+          force_transient: true,
+          transient_fallback: true,
+          urans_fidelity: "unknown",
+        },
+      },
+    ]) {
+      expect(
+        diskAdmissionExposureForJobs(
+          [
+            {
+              ...active,
+              requestPayload: { uransFidelity: "precalc", engineRequest: changed },
+            },
+          ],
+          config,
+        ).activeLocalReservedBytes,
+      ).toBe(66 * GIB);
+    }
+    // Neither a smaller declared total nor invalid progress can hide the
+    // larger exact engine shape. No completion is deducted on disagreement.
+    expect(
+      diskAdmissionExposureForJobs(
+        [{ ...active, totalCases: 1, completedCases: 1 }],
+        config,
+      ).activeLocalReservedBytes,
+    ).toBe(72 * GIB);
+    expect(
+      diskAdmissionExposureForJobs([{ ...active, completedCases: 13 }], config)
+        .activeLocalReservedBytes,
+    ).toBe(72 * GIB);
+    for (const requestPayload of [{}, [], "precalc", { engineRequest: null }])
+      expect(
+        diskAdmissionExposureForJobs([{ ...active, requestPayload }], config)
+          .activeLocalReservedBytes,
+      ).toBe(66 * GIB);
+    expect(
+      diskAdmissionExposureForJobs(
+        [{ ...exactActiveJob("precalc"), requestPayload: { engineRequest: {} } }],
+        config,
+      ).activeLocalReservedBytes,
+    ).toBe(DEFAULT_DISK_JOB_RESERVE_BYTES);
+    expect(() =>
+      diskAdmissionExposureForJobs([{ ...active, totalCases: Infinity }], config),
+    ).toThrow("finite storage bounds");
+  });
+
+  it("keeps full transient exposure for active steady requests that can fall back after failure", () => {
+    const active = exactActiveJob("precalc");
+    const payload = active.requestPayload as {
+      engineRequest: Record<string, unknown>;
+    };
+    active.requestPayload = {
+      ...payload,
+      engineRequest: {
+        ...payload.engineRequest,
+        solver: {
+          force_transient: false,
+          transient_fallback: true,
+          urans_fidelity: "precalc",
+        },
+      },
+    };
+    expect(
+      diskAdmissionExposureForJobs([active], config).activeLocalReservedBytes,
+    ).toBe(6 * GIB);
   });
 
   it("does not turn CPU slots into local disk jobs", () => {
