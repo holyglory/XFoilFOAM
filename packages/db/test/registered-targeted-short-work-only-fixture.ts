@@ -16,6 +16,7 @@ import { recordProgressiveCfdRecoveryPlans } from "../src/progressive-cfd-numeri
 import { acknowledgeProgressiveCfdExecutionStop, settleProgressiveCfdExecution } from "../src/progressive-cfd-settlement";
 import { bindProgressiveRemoteDispatch } from "../src/progressive-remote-dispatch";
 import { sealProgressiveRemoteExecution, verifyProgressiveRemoteExecution } from "../src/progressive-remote-execution";
+import { releaseResultClaimsForJob } from "../src/result-claim-lifecycle";
 import {
   activeRegisteredShortWorkOnly, assertRegisteredShortWorkOnlyDispatch, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
   previewRegisteredShortWorkOnly, registeredShortWorkOnlyCandidateSql, registeredShortWorkOnlyStatus,
@@ -572,7 +573,17 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
   });
   await rollback(db, async tx => {
     const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    const parentEvidence = await tx.execute(sql`SELECT * FROM result_attempts
+      WHERE id IN (${ids(group.evidenceIds)}) ORDER BY id`);
+    // Both parents use the same physical cells. Finish the first stopped
+    // parent's normal claim release in this transaction before issuing another
+    // initial execution; distinct work IDs alone do not release result cells.
+    expect(await releaseResultClaimsForJob(tx, group.composed.jobId, ["queued", "running"]))
+      .toBe(group.leases.length);
     const otherParent = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    expect(otherParent.composed.jobId).not.toBe(group.composed.jobId);
+    expect(await tx.execute(sql`SELECT * FROM result_attempts
+      WHERE id IN (${ids(group.evidenceIds)}) ORDER BY id`)).toEqual(parentEvidence);
     await tx.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE work_id=${otherParent.workId}::uuid`);
     await appendPlan(tx, group, { otherParent });
     await activate(tx);
