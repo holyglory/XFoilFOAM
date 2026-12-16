@@ -70,6 +70,30 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+async function waitForSignal(
+  signal: Promise<unknown>,
+  operation: Promise<unknown>,
+  label: string,
+): Promise<void> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      signal,
+      operation.then(() => {
+        throw new Error(`${label}: operation settled before reaching the barrier`);
+      }),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error(`${label}: barrier was not reached within 5s`)),
+          5_000,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 async function waitForLockWait(
   marker: string,
   timeoutMs = 5_000,
@@ -80,6 +104,7 @@ async function waitForLockWait(
       SELECT pid
       FROM pg_stat_activity
       WHERE pid <> pg_backend_pid()
+        AND datname = current_database()
         AND state = 'active'
         AND wait_event_type = 'Lock'
         AND query LIKE ${`%${marker}%`}
@@ -216,14 +241,26 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (requestId) {
-    await db.delete(simUransRequests).where(eq(simUransRequests.id, requestId));
+  try {
+    // The revision is unique to this file. Also release jobs left by setup or
+    // assertion failures before the preset fixture removes its revision.
+    if (solverFixture) {
+      await db
+        .delete(simJobs)
+        .where(
+          eq(simJobs.simulationPresetRevisionId, solverFixture.revisionId),
+        );
+    }
+    if (requestId) {
+      await db.delete(simUransRequests).where(eq(simUransRequests.id, requestId));
+    }
+    if (campaignId) {
+      await db.delete(simCampaigns).where(eq(simCampaigns.id, campaignId));
+    }
+    await solverFixture?.cleanup();
+  } finally {
+    await sql.end();
   }
-  if (campaignId) {
-    await db.delete(simCampaigns).where(eq(simCampaigns.id, campaignId));
-  }
-  await solverFixture?.cleanup();
-  await sql.end();
 });
 
 describe("global solver admission circuit breaker", () => {
@@ -1106,6 +1143,9 @@ describe("global solver admission circuit breaker", () => {
       active: false,
     });
 
+    // Legacy campaign-owned RANS compositions are intentionally ineligible.
+    // Use real background work so both lanes reach the global permit, while
+    // the independent campaign supplies the hazard committed after the tick.
     const jobs = await db
       .insert(simJobs)
       .values([
@@ -1114,7 +1154,6 @@ describe("global solver admission circuit breaker", () => {
           bcIds: [solverFixture.bcId],
           simulationPresetRevisionId: solverFixture.revisionId,
           solverImplementationId: solverFixture.solverImplementationId,
-          campaignId,
           jobKind: "targeted",
           referenceChordM: 0.987654,
           wave: 1,
@@ -1158,7 +1197,7 @@ describe("global solver admission circuit breaker", () => {
         engine,
         jobId: localJob.id,
         admissionLane: "local",
-        campaignId,
+        campaignId: null,
         request: {} as PolarRequest,
         connectionErrorPrefix: "unreachable: ",
         submitErrorPrefix: "failed: ",
@@ -1190,6 +1229,9 @@ describe("global solver admission circuit breaker", () => {
         submitErrorPrefix: "failed: ",
       });
       expect(remote).toMatchObject({ kind: "lifecycle_stopped" });
+      expect(remote.kind === "lifecycle_stopped" ? remote.error : "").toMatch(
+        /global admission safety stop/i,
+      );
       expect(submitCalls).toBe(0);
       const stopped = await db
         .select({ id: simJobs.id, status: simJobs.status })
@@ -1515,6 +1557,8 @@ describe("global solver admission circuit breaker", () => {
       })
       .where(eq(sweeperState.id, 1));
 
+    // Keep the local work eligible independently of the campaign hazard. A
+    // retired campaign RANS composition would stop before taking the permit.
     const jobs = await db
       .insert(simJobs)
       .values([
@@ -1523,7 +1567,6 @@ describe("global solver admission circuit breaker", () => {
           bcIds: [solverFixture.bcId],
           simulationPresetRevisionId: solverFixture.revisionId,
           solverImplementationId: solverFixture.solverImplementationId,
-          campaignId,
           jobKind: "targeted",
           referenceChordM: 0.987654,
           wave: 1,
@@ -1582,14 +1625,14 @@ describe("global solver admission circuit breaker", () => {
         pauseLocked.resolve(undefined);
         await releasePause.promise;
       });
-      await pauseLocked.promise;
+      await waitForSignal(pauseLocked.promise, pauseWriter, "global Pause writer");
 
       localSubmit = submitPendingJobWithLifecycleGuard({
         db,
         engine,
         jobId: localJob.id,
         admissionLane: "local",
-        campaignId,
+        campaignId: null,
         request: {} as PolarRequest,
         connectionErrorPrefix: "unreachable: ",
         submitErrorPrefix: "failed: ",
@@ -1868,7 +1911,11 @@ describe("global solver admission circuit breaker", () => {
         capacityWriterLocked.resolve(undefined);
         await releaseCapacityWriter.promise;
       });
-      await capacityWriterLocked.promise;
+      await waitForSignal(
+        capacityWriterLocked.promise,
+        capacityWriter,
+        "shared-capacity writer",
+      );
 
       remoteSubmit = submitPendingJobWithLifecycleGuard({
         db,
@@ -1892,7 +1939,7 @@ describe("global solver admission circuit breaker", () => {
           "error" in remoteOutcome
           ? String(remoteOutcome.error)
           : "",
-      ).toMatch(/shared scheduler capacity is full \(1\/1\)/i);
+      ).toMatch(/shared scheduler capacity is full \(1\+1\/1\)/i);
       expect(submitCalls).toBe(0);
       const [stoppedJob] = await db
         .select({ status: simJobs.status, finishedAt: simJobs.finishedAt })
@@ -1944,6 +1991,17 @@ describe("global solver admission circuit breaker", () => {
 
   it("shrinks only case concurrency to fill the exact remaining shared capacity", async () => {
     const originalState = await readState();
+    const [originalCampaign] = await db
+      .select({ generation: simCampaigns.currentConditionGeneration })
+      .from(simCampaigns)
+      .where(eq(simCampaigns.id, campaignId));
+    if (!originalCampaign) throw new Error("packing campaign fixture missing");
+    // This test packs eligible work, so its campaign hazard must stay on the
+    // old generation regardless of which preceding tests ran.
+    await db
+      .update(simCampaigns)
+      .set({ currentConditionGeneration: 2 })
+      .where(eq(simCampaigns.id, campaignId));
     await db
       .update(sweeperState)
       .set({
@@ -1957,6 +2015,10 @@ describe("global solver admission circuit breaker", () => {
         lastAdmissionFenceDetails: null,
       })
       .where(eq(sweeperState.id, 1));
+    expect(await enforceSweeperAdmissionFence(db)).toMatchObject({
+      hazardPresent: false,
+      active: false,
+    });
     const [runningJob, candidateJob] = await db
       .insert(simJobs)
       .values([
@@ -2019,7 +2081,9 @@ describe("global solver admission circuit breaker", () => {
         submitErrorPrefix: "failed: ",
       });
       expect(outcome).toMatchObject({ kind: "submitted" });
+      expect(submittedRequests).toHaveLength(1);
       expect(submittedRequests[0]?.resources?.case_concurrency).toBe(4);
+      expect(submittedRequests[0]?.resources?.solver_processes).toBe(1);
       const [resized] = await db
         .select({
           slots: simJobs.admissionCpuSlots,
@@ -2032,10 +2096,18 @@ describe("global solver admission circuit breaker", () => {
         (resized?.requestPayload as { resources?: { case_concurrency?: number } })
           .resources?.case_concurrency,
       ).toBe(4);
+      expect(
+        (resized?.requestPayload as { resources?: { solver_processes?: number } })
+          .resources?.solver_processes,
+      ).toBe(1);
     } finally {
       await db
         .delete(simJobs)
         .where(inArray(simJobs.id, [runningJob.id, candidateJob.id]));
+      await db
+        .update(simCampaigns)
+        .set({ currentConditionGeneration: originalCampaign.generation })
+        .where(eq(simCampaigns.id, campaignId));
       await db
         .update(sweeperState)
         .set({
@@ -2082,6 +2154,8 @@ describe("global solver admission circuit breaker", () => {
       })
       .where(eq(sweeperState.id, 1));
 
+    // These are eligible local background jobs. The campaign is the separate
+    // hazard owner; legacy campaign RANS jobs cannot reach engine admission.
     const jobs = await db
       .insert(simJobs)
       .values([
@@ -2090,7 +2164,6 @@ describe("global solver admission circuit breaker", () => {
           bcIds: [solverFixture.bcId],
           simulationPresetRevisionId: solverFixture.revisionId,
           solverImplementationId: solverFixture.solverImplementationId,
-          campaignId,
           jobKind: "targeted",
           referenceChordM: 0.987654,
           wave: 1,
@@ -2103,7 +2176,6 @@ describe("global solver admission circuit breaker", () => {
           bcIds: [solverFixture.bcId],
           simulationPresetRevisionId: solverFixture.revisionId,
           solverImplementationId: solverFixture.solverImplementationId,
-          campaignId,
           jobKind: "targeted",
           referenceChordM: 0.987654,
           wave: 1,
@@ -2150,12 +2222,16 @@ describe("global solver admission circuit breaker", () => {
         engine,
         jobId: submitFirstJob.id,
         admissionLane: "local",
-        campaignId,
+        campaignId: null,
         request: {} as PolarRequest,
         connectionErrorPrefix: "unreachable: ",
         submitErrorPrefix: "failed: ",
       });
-      await engineEntered.promise;
+      await waitForSignal(
+        engineEntered.promise,
+        firstSubmit,
+        "first engine entry",
+      );
       let firstHazardCommitted = false;
       firstHazard = db
         .execute(
@@ -2196,13 +2272,17 @@ describe("global solver admission circuit breaker", () => {
         hazardWriterLocked.resolve(undefined);
         await releaseHazardWriter.promise;
       });
-      await hazardWriterLocked.promise;
+      await waitForSignal(
+        hazardWriterLocked.promise,
+        secondHazard,
+        "hazard-first writer",
+      );
       secondSubmit = submitPendingJobWithLifecycleGuard({
         db,
         engine,
         jobId: hazardFirstJob.id,
         admissionLane: "local",
-        campaignId,
+        campaignId: null,
         request: {} as PolarRequest,
         connectionErrorPrefix: "unreachable: ",
         submitErrorPrefix: "failed: ",
@@ -2213,6 +2293,13 @@ describe("global solver admission circuit breaker", () => {
       await secondHazard;
       const secondOutcome = await secondSubmit;
       expect(secondOutcome).toMatchObject({ kind: "lifecycle_stopped" });
+      expect(
+        secondOutcome &&
+          typeof secondOutcome === "object" &&
+          "error" in secondOutcome
+          ? String(secondOutcome.error)
+          : "",
+      ).toMatch(/global admission safety stop/i);
       expect(submitCalls).toBe(1);
     } finally {
       releaseEngine.resolve(acceptedStatus);
