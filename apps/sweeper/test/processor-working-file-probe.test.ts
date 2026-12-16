@@ -70,7 +70,7 @@ it.each([
   [], [JSON.stringify(pins)], ["--apply", JSON.stringify(pins)], ["--preview", JSON.stringify(pins), "extra"],
   ["--preview", JSON.stringify(pins) + "\n"], ["--preview", JSON.stringify(pins).replace('"source":', '"source": ')],
   ["--preview", JSON.stringify(pins).slice(0, -1) + ',"generation":"1"}'],
-])("has no default, apply, extra or ambiguous JSON mode: %j", args => {
+].map(args => ({ args })))("rejects malformed or unsupported probe arguments %#", ({ args }) => {
   expect(() => parseProcessorProbeArguments(args)).toThrow();
 });
 it.each([
