@@ -26,6 +26,16 @@ vi.mock("../src/db", async original => {
   return { ...actual, db: scoped(actual.db), syncDb: scoped(actual.syncDb) };
 });
 const client = createClient({ max: 1 });
+// Failure ceilings, not synchronization delays. A broken close must fail at
+// the existing request deadline instead of waiting for an HTTP idle timeout.
+async function transferStep<T>(name: string, operation: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([operation, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error(`Processor source ${name} did not finish`)), 10_000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
 afterAll(async () => {
   await client.sql.end();
   const { closeDatabasePools } = await import("../src/db");
@@ -40,10 +50,13 @@ it.each(["hub", "remote-solver"] as const)(
     const frame = processorFrame();
     let mode = "normal", hits = 0;
     let expectedBody: unknown, expectedJob = "", expectedPins: Record<string, string> = {};
-    let held: ServerResponse | undefined;
-    let announceHold: (() => void) | undefined, announceClose: (() => void) | undefined;
+    type HeldPeer = { response: ServerResponse; closed: Promise<void>; socketClosed: Promise<void> };
+    let announceHold: ((peer: HeldPeer) => void) | undefined;
     const peerErrors: unknown[] = [];
     const peer = createServer(async (req, res) => {
+      const requestMode = mode;
+      const heldReady = announceHold;
+      if (requestMode === "hold") announceHold = undefined;
       try {
         hits++;
         expect(req.method).toBe("POST");
@@ -61,36 +74,40 @@ it.each(["hub", "remote-solver"] as const)(
         const parts: Buffer[] = [];
         for await (const chunk of req) parts.push(Buffer.from(chunk));
         expect(JSON.parse(Buffer.concat(parts).toString())).toEqual(expectedBody);
-        if (mode === "provider-error" || mode === "case-mismatch") { res.writeHead(403).end("provider-secret-location"); return; }
-        if (mode === "busy") { res.writeHead(503).end("provider-secret-location"); return; }
-        if (mode === "redirect") { res.writeHead(307, { location: "/never-follow" }).end(); return; }
+        if (requestMode === "provider-error" || requestMode === "case-mismatch") { res.writeHead(403).end("provider-secret-location"); return; }
+        if (requestMode === "busy") { res.writeHead(503).end("provider-secret-location"); return; }
+        if (requestMode === "redirect") { res.writeHead(307, { location: "/never-follow" }).end(); return; }
         const bytes = Buffer.from(frame);
-        if (mode === "magic") bytes[0] = 0;
-        if (mode === "high-bit-magic") for (let i = 0; i < 4; i++) bytes[i] = bytes[i]! | 0x80;
-        if (mode === "scope-cap") bytes.writeUInt32BE(64 * 1024 + 1, 4);
-        if (mode === "receipt-cap") bytes.writeUInt32BE(128 * 1024 + 1, 8);
-        if (mode === "manifest-cap") bytes.writeUInt32BE(64 * 1024 ** 2 + 1, 12);
-        if (mode === "archive-cap") bytes.writeBigUInt64BE(1n << 63n, 16);
-        if (mode === "zero-scope") bytes.writeUInt32BE(0, 4);
-        if (mode === "length") bytes.writeBigUInt64BE(1n, 16);
+        if (requestMode === "magic") bytes[0] = 0;
+        if (requestMode === "high-bit-magic") for (let i = 0; i < 4; i++) bytes[i] = bytes[i]! | 0x80;
+        if (requestMode === "scope-cap") bytes.writeUInt32BE(64 * 1024 + 1, 4);
+        if (requestMode === "receipt-cap") bytes.writeUInt32BE(128 * 1024 + 1, 8);
+        if (requestMode === "manifest-cap") bytes.writeUInt32BE(64 * 1024 ** 2 + 1, 12);
+        if (requestMode === "archive-cap") bytes.writeBigUInt64BE(1n << 63n, 16);
+        if (requestMode === "zero-scope") bytes.writeUInt32BE(0, 4);
+        if (requestMode === "length") bytes.writeBigUInt64BE(1n, 16);
         const headers: Record<string, string | number> = {
-          "content-type": mode === "type" ? "application/json" : "application/octet-stream",
-          "cache-control": mode === "cache" ? "public" : "private, no-store",
+          "content-type": requestMode === "type" ? "application/json" : "application/octet-stream",
+          "cache-control": requestMode === "cache" ? "public" : "private, no-store",
         };
-        if (mode !== "missing-length") headers["content-length"] = bytes.length + (mode === "extra" ? 1 : 0);
-        if (mode === "compression") headers["content-encoding"] = "gzip";
-        res.writeHead(mode === "partial" ? 206 : mode === "created" ? 201 : 200, headers);
-        // Split the 24-byte prefix across real socket chunks.
+        if (requestMode !== "missing-length") headers["content-length"] = bytes.length + (requestMode === "extra" ? 1 : 0);
+        if (requestMode === "compression") headers["content-encoding"] = "gzip";
+        // An under-length keep-alive response has no EOF: the receiver waits
+        // for its missing byte. This fault must really close the connection.
+        if (requestMode === "short") headers.connection = "close";
+        res.writeHead(requestMode === "partial" ? 206 : requestMode === "created" ? 201 : 200, headers);
+        // Write the prefix in two parts; real socket reads may coalesce them.
         res.write(bytes.subarray(0, 7));
         res.write(bytes.subarray(7, 24));
-        if (mode === "hold") {
-          held = res;
-          res.once("close", () => announceClose?.());
-          announceHold?.();
+        if (requestMode === "hold") {
+          const closed = new Promise<void>(resolve => res.once("close", resolve));
+          const socketClosed = new Promise<void>(resolve => req.socket.once("close", () => resolve()));
+          expect(heldReady).toBeTypeOf("function");
+          heldReady!({ response: res, closed, socketClosed });
           return;
         }
-        if (mode === "short") { res.end(bytes.subarray(24, bytes.length - 1)); return; }
-        res.end(mode === "extra" ? Buffer.concat([bytes.subarray(24), Buffer.from([1])]) : bytes.subarray(24));
+        if (requestMode === "short") { res.end(bytes.subarray(24, bytes.length - 1)); return; }
+        res.end(requestMode === "extra" ? Buffer.concat([bytes.subarray(24), Buffer.from([1])]) : bytes.subarray(24));
       } catch (error) {
         peerErrors.push(error);
         res.destroy();
@@ -110,7 +127,8 @@ it.each(["hub", "remote-solver"] as const)(
         expectedBody = f.body;
         expectedJob = f.job;
         expectedPins = f.headers;
-        const app = Fastify({ logger: false });
+        const app = Fastify({ logger: false, forceCloseConnections: true });
+        const shutdown = new AbortController();
         const { registerSyncRoutes } = await import("../src/sync-routes");
         await registerSyncRoutes(app);
         const origin = await app.listen({ host: "127.0.0.1", port: 0 });
@@ -119,8 +137,11 @@ it.each(["hub", "remote-solver"] as const)(
         const auth = role === "hub" ? f.headers : { authorization: "Bearer " + processorControlToken };
         const post = (body: unknown = f.body, headers: Record<string, string> = auth, suffix = "", signal?: AbortSignal) =>
           fetch(origin + path + suffix, { method: "POST", headers: { "content-type": "application/json", ...headers },
-            body: JSON.stringify(body), signal: signal ?? AbortSignal.timeout(10_000) });
+            body: JSON.stringify(body), signal: AbortSignal.any([
+              shutdown.signal, signal ?? AbortSignal.timeout(10_000),
+            ]) });
         const complete = async () => {
+          const previous = hits;
           const response = await post();
           expect(response.status).toBe(200);
           expect(response.headers.get("content-type")).toBe("application/octet-stream");
@@ -129,6 +150,7 @@ it.each(["hub", "remote-solver"] as const)(
           expect(response.headers.get("cache-control")).toBe("private, no-store");
           expect([...response.headers.keys()].some(k => /gcs|bucket|object-key|solver-token|authorization/.test(k))).toBe(false);
           expect(Buffer.from(await response.arrayBuffer())).toEqual(frame);
+          expect(hits).toBe(previous + 1);
         };
         const rollback = new Error("Rollback processor source rejection case");
         async function changed(change: (db: DB) => Promise<unknown>, check: () => Promise<void>) {
@@ -147,7 +169,7 @@ it.each(["hub", "remote-solver"] as const)(
           const noPeer = async (operation: () => Promise<Response>, status: number) => {
             const previous = hits;
             const response = await operation();
-            expect(response.status, await response.clone().text()).toBe(status);
+            expect(response.status, await response.text()).toBe(status);
             expect(hits).toBe(previous);
           };
           await noPeer(() => post(f.body, {}), 401);
@@ -247,7 +269,8 @@ it.each(["hub", "remote-solver"] as const)(
             casePath: f.body.source.casePath.replace(/transient_a0$/, "transient_a1") } };
           expectedBody = wrongSuffix;
           const suffixHits = hits;
-          expect((await post(wrongSuffix)).status).toBe(409);
+          const suffixResponse = await post(wrongSuffix);
+          expect(suffixResponse.status, await suffixResponse.text()).toBe(409);
           expect(hits).toBe(suffixHits + 1);
           expectedBody = f.body;
           mode = "normal";
@@ -265,23 +288,51 @@ it.each(["hub", "remote-solver"] as const)(
           }
           mode = "short";
           // A truncated peer can supply a header, but never a complete body.
-          const truncated = await post();
+          const shortHits = hits;
+          const shortDeadline = AbortSignal.timeout(10_000);
+          const truncated = await post(f.body, auth, "", shortDeadline);
           if (truncated.status === 200) await expect(truncated.arrayBuffer()).rejects.toThrow();
-          else expect(truncated.status).toBe(409);
+          else expect(truncated.status, await truncated.text()).toBe(409);
+          expect(shortDeadline.aborted, "truncation must fail on real EOF, not the client deadline").toBe(false);
+          expect(hits).toBe(shortHits + 1);
           mode = "normal";
           await complete();
 
           async function hold() {
             mode = "hold";
-            held = undefined;
-            const ready = new Promise<void>(resolve => { announceHold = resolve; });
-            const closed = new Promise<void>(resolve => { announceClose = resolve; });
+            const ready = new Promise<HeldPeer>(resolve => { announceHold = resolve; });
             const controller = new AbortController();
-            const response = post(f.body, auth, "", controller.signal);
-            await Promise.race([ready, response.then(async r => {
-              if (r.status !== 200) throw Error("Processor hold refused: " + await r.text());
-            })]);
-            return { response, closed, controller };
+            const deadline = AbortSignal.timeout(10_000);
+            const previous = hits;
+            const response = await post(f.body, auth, "", AbortSignal.any([controller.signal, deadline]));
+            expect(response.status).toBe(200);
+            const upstream = await transferStep("held peer readiness", ready);
+            const reader = response.body!.getReader();
+            // Read the exact prefix at the client before changing ownership,
+            // aborting or firing the source deadline. Peer writes alone do
+            // not prove that the registered route began a real transfer.
+            const prefix = await transferStep("held client prefix", (async () => {
+              const chunks: Buffer[] = [];
+              let size = 0;
+              while (size < 24) {
+                const next = await reader.read();
+                if (next.done) throw Error("Processor hold ended before its prefix");
+                chunks.push(Buffer.from(next.value));
+                size += next.value.length;
+              }
+              return Buffer.concat(chunks);
+            })());
+            expect(prefix).toEqual(frame.subarray(0, 24));
+            expect(hits).toBe(previous + 1);
+            expect(upstream.response.writableFinished).toBe(false);
+            return { ...upstream, controller, deadline, reader };
+          }
+          async function disconnected(transfer: Awaited<ReturnType<typeof hold>>, name: string) {
+            await transferStep(`${name} peer response close`, transfer.closed);
+            await transferStep(`${name} peer socket close`, transfer.socketClosed);
+            expect(transfer.response.destroyed).toBe(true);
+            expect(transfer.response.writableFinished).toBe(false);
+            expect(transfer.deadline.aborted, `${name} must close before the client deadline`).toBe(false);
           }
           // Admission is held for the complete cold stream, then released on a
           // real client disconnect, which must also close the upstream socket.
@@ -290,11 +341,11 @@ it.each(["hub", "remote-solver"] as const)(
           expect(busyResponse.status).toBe(503);
           expect(busyResponse.headers.get("retry-after")).toBe("1");
           expect(await busyResponse.json()).toMatchObject({ code: "sync_capacity_busy", retryAfterMs: 1000 });
-          const abandoned = await active.response;
-          const cancelled = abandoned.arrayBuffer();
+          const cancelled = expect(active.reader.read()).rejects.toThrow();
           active.controller.abort();
-          await expect(cancelled).rejects.toThrow();
-          await active.closed;
+          await transferStep("abandoned client read", cancelled);
+          await disconnected(active, "abandoned");
+          active.reader.releaseLock();
           mode = "normal";
           await complete();
 
@@ -302,22 +353,21 @@ it.each(["hub", "remote-solver"] as const)(
           // the final frame chunk is withheld until the fresh check succeeds.
           await changed(async () => {}, async () => {
             const drift = await hold();
-            const response = await drift.response;
-            const reader = response.body!.getReader();
-            const first = await reader.read();
-            expect(first.done).toBe(false);
-            let received = first.value!.length;
+            let received = 24;
             await connection.db!.execute(sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${f.promise}::uuid`);
-            held!.end(frame.subarray(24));
-            await expect((async () => {
+            const rejected = expect((async () => {
               for (;;) {
-                const next = await reader.read();
+                const next = await drift.reader.read();
                 if (next.done) return;
                 received += next.value.length;
               }
             })()).rejects.toThrow();
+            drift.response.end(frame.subarray(24));
+            await transferStep("changed owner client read", rejected);
+            expect(drift.deadline.aborted, "ownership drift must fail before the client deadline").toBe(false);
             expect(received).toBeLessThan(frame.length);
-            await drift.closed;
+            await transferStep("changed owner peer response close", drift.closed);
+            drift.reader.releaseLock();
           });
           mode = "normal";
           await complete();
@@ -330,27 +380,33 @@ it.each(["hub", "remote-solver"] as const)(
             if (ms === PROCESSOR_SOURCE_DEADLINE_MS && typeof callback === "function") fireDeadline = () => callback(...args);
             return realTimeout(callback, ms, ...args);
           });
-          const timed = await hold();
-          timer.mockRestore();
+          let timed: Awaited<ReturnType<typeof hold>>;
+          try { timed = await hold(); }
+          finally { timer.mockRestore(); }
           expect(fireDeadline).toBeTypeOf("function");
-          const timedRead = timed.response.then(async response => {
-            if (response.status === 200) await expect(response.arrayBuffer()).rejects.toThrow();
-            else expect(response.status).toBe(409);
-          });
+          const timedRead = expect(timed.reader.read()).rejects.toThrow();
           fireDeadline!();
-          await timedRead;
-          await timed.closed;
+          await transferStep("deadline client read", timedRead);
+          await disconnected(timed, "deadline");
+          timed.reader.releaseLock();
           mode = "normal";
           await complete();
           expect(await f.snapshot()).toEqual(before);
           expect(peerErrors).toEqual([]);
-        } finally { held?.destroy(); await app.close(); }
+        } finally {
+          // Assertions above observe natural closes. Teardown now aborts any
+          // remaining clients and forcibly closes test-owned sockets.
+          shutdown.abort();
+          peer.closeAllConnections();
+          await transferStep("registered API shutdown", app.close());
+        }
       });
     } finally {
       env.engineUrl = savedEngine;
       env.engineControlPlaneToken = savedToken;
+      const closed = new Promise<void>((resolve, reject) => peer.close(error => error ? reject(error) : resolve()));
       peer.closeAllConnections();
-      await new Promise<void>(resolve => peer.close(() => resolve()));
+      await transferStep("peer shutdown", closed);
     }
   }, 90_000,
 );

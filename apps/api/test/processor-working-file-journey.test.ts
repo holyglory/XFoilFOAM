@@ -24,9 +24,42 @@ import { env } from "../src/env";
 
 // Both gateway services use the same rolled-back, migrated PG fixture. The
 // only DB substitution is its connection, exactly as in the source route suite.
+const fixtureDatabaseEnv = vi.hoisted(() => {
+  // Read only the registered runner's disposable connection, before imports
+  // can load defaults. Errors must never include a URL or credential value.
+  const { DATABASE_URL, PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD,
+    DEVCOORDINATOR_RUN_ID, DEVCOORDINATOR_DIAGNOSTICS_DIR } = process.env;
+  const refused = () => Error("Processor journey requires an exact registered isolated PostgreSQL connection");
+  if (!DEVCOORDINATOR_RUN_ID || !DEVCOORDINATOR_DIAGNOSTICS_DIR ||
+      !DATABASE_URL || PGHOST !== "127.0.0.1" || !PGPORT || !PGDATABASE || !PGUSER || !PGPASSWORD ||
+      !/^[1-9][0-9]{0,4}$/.test(PGPORT) || Number(PGPORT) > 65535 || ["5432", "5544"].includes(PGPORT))
+    throw refused();
+  let matches = false;
+  try {
+    const url = new URL(DATABASE_URL);
+    matches = ["postgres:", "postgresql:"].includes(url.protocol) && url.hostname === PGHOST &&
+      url.port === PGPORT && decodeURIComponent(url.pathname.slice(1)) === PGDATABASE &&
+      decodeURIComponent(url.username) === PGUSER && decodeURIComponent(url.password) === PGPASSWORD &&
+      !url.search && !url.hash;
+  } catch { /* Report only the fixed diagnostic below. */ }
+  if (!matches) throw refused();
+  return { DATABASE_URL, PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD };
+});
+function assertFixtureConnection(pool: ReturnType<typeof createClient>["sql"]) {
+  const options = pool.options;
+  if (options.host.length !== 1 || options.host[0] !== fixtureDatabaseEnv.PGHOST ||
+      options.port.length !== 1 || options.port[0] !== Number(fixtureDatabaseEnv.PGPORT) ||
+      options.database !== fixtureDatabaseEnv.PGDATABASE || options.user !== fixtureDatabaseEnv.PGUSER ||
+      !Object.is(options.pass, fixtureDatabaseEnv.PGPASSWORD))
+    throw Error("Processor journey database pool does not match the registered isolated connection");
+}
 const connection = vi.hoisted(() => ({ db: null as DB | null }));
 vi.mock("../src/db", async original => {
+  if (Object.entries(fixtureDatabaseEnv).some(([key, value]) => process.env[key] !== value))
+    throw Error("Processor journey role environment lost its registered isolated connection");
   const actual = await original<typeof import("../src/db")>();
+  for (const pool of [actual.sql, actual.syncSql, actual.syncControlSql, actual.advisoryLockSql])
+    assertFixtureConnection(pool);
   const scoped = (fallback: DB) => new Proxy(fallback, {
     get(target, key) {
       const db = connection.db ?? target;
@@ -36,7 +69,8 @@ vi.mock("../src/db", async original => {
   });
   return { ...actual, db: scoped(actual.db), syncDb: scoped(actual.syncDb) };
 });
-const client = createClient({ max: 1 });
+const client = createClient({ url: fixtureDatabaseEnv.DATABASE_URL, max: 1 });
+assertFixtureConnection(client.sql);
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const helper = join(root, "apps/api/test/processor-working-file-journey-fixture.py");
 const sha = (raw: string | Buffer) => createHash("sha256").update(raw).digest("hex");
@@ -56,10 +90,8 @@ afterEach(() => { connection.db = null; vi.restoreAllMocks(); vi.unstubAllEnvs()
 it("proves one exact registered processor bundle across both Node gateways and both real native restores, then fails closed on tampering and post-transfer changes", async () => {
   if (!process.env.DEVCOORDINATOR_RUN_ID || !process.env.DEVCOORDINATOR_DIAGNOSTICS_DIR)
     throw Error("Processor journey requires its registered isolated PostgreSQL/scratch check");
-  // Check the actual connection, not a guessed database naming convention.
-  expect(client.sql.options.host).toEqual(["127.0.0.1"]);
-  expect(client.sql.options.port).toHaveLength(1);
-  expect([5432, 5544]).not.toContain(client.sql.options.port[0]);
+  // Check the actual pool again before the first fixture SQL access.
+  assertFixtureConnection(client.sql);
   const python = process.env.AIRFOILFOAM_RETENTION_PYTHON;
   if (!python) throw Error("Registered native Python is required; this journey has no skipped fallback");
   const work = await mkdtemp(join(tmpdir(), "processor-journey-"));
@@ -78,10 +110,11 @@ it("proves one exact registered processor bundle across both Node gateways and b
   // be an ordinary private object, not Node's special process.env object.
   // Carry only required runner inputs; never copy ambient credentials.
   const isolatedEnv: NodeJS.ProcessEnv = {
+    ...fixtureDatabaseEnv,
     PATH: childEnv.PATH, NODE_ENV: "test", AIRFOILFOAM_RETENTION_PYTHON: python,
   };
   const roleEnv = new Proxy(isolatedEnv, { get(target, key) {
-    if (key === "AIRFOILFOAM_DEPLOYMENT_ROLE") return service.getStore() ?? "remote-solver";
+    if (key === "AIRFOILFOAM_DEPLOYMENT_ROLE") return service.getStore();
     return Reflect.get(target, key);
   } });
   vi.stubGlobal("process", new Proxy(actualProcess, { get(target, key) {
@@ -91,23 +124,25 @@ it("proves one exact registered processor bundle across both Node gateways and b
   vi.stubEnv("AIRFOILFOAM_RETENTION_PYTHON", python);
   const savedEngine = env.engineUrl, savedControl = env.engineControlPlaneToken;
   env.engineControlPlaneToken = processorControlToken;
-  const hub = Fastify({ logger: false }), worker = Fastify({ logger: false });
+  const hub = Fastify({ logger: false, forceCloseConnections: true });
+  const worker = Fastify({ logger: false, forceCloseConnections: true });
   hub.addHook("onRequest", (_req, _reply, done) => service.run("hub", done));
   worker.addHook("onRequest", (_req, _reply, done) => service.run("remote-solver", done));
   let engine: ReturnType<typeof spawn> | undefined;
   let engineExit: Promise<unknown> | undefined;
   let lines: ReturnType<typeof createInterface> | undefined;
+  let readinessTimer: ReturnType<typeof setTimeout> | undefined;
   const networkFetch = globalThis.fetch;
   try {
     await mkdir(join(volume, "jobs"), { recursive: true });
     const ordinary = JSON.parse((await nativeCommand("ordinary")).stdout) as Ordinary;
     const ordinaryBytes = await readFile(join(work, "ordinary.tar.zst"));
     const { registerSyncRoutes } = await import("../src/sync-routes");
-    await registerSyncRoutes(hub);
-    await registerSyncRoutes(worker);
+    await service.run("hub", () => registerSyncRoutes(hub));
+    await service.run("remote-solver", () => registerSyncRoutes(worker));
     const hubOrigin = await hub.listen({ host: "127.0.0.1", port: 0 });
     const workerOrigin = await worker.listen({ host: "127.0.0.1", port: 0 });
-    await withArchiveFixture(client, "worker", async fixture => {
+    await service.run("remote-solver", () => withArchiveFixture(client, "worker", async fixture => {
       const db = fixture.db, jobId = fixture.executionId;
       connection.db = db;
       const [job] = await db.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${jobId}::uuid`);
@@ -274,8 +309,12 @@ it("proves one exact registered processor bundle across both Node gateways and b
       const readyLine = await Promise.race([
         once(lines, "line").then(([line]) => String(line)),
         engineExit.then(() => { throw Error("Native source exited before readiness"); }),
-        new Promise<never>((_done, fail) => { const timer = setTimeout(() => fail(Error("Native source readiness deadline")), 30_000); timer.unref(); }),
+        new Promise<never>((_done, fail) => {
+          readinessTimer = setTimeout(() => fail(Error("Native source readiness deadline")), 30_000);
+          readinessTimer.unref();
+        }),
       ]);
+      clearTimeout(readinessTimer);
       const ready = JSON.parse(readyLine) as Ready;
       expect(ready.port).toBeGreaterThan(0);
       env.engineUrl = `http://127.0.0.1:${ready.port}`;
@@ -437,15 +476,37 @@ it("proves one exact registered processor bundle across both Node gateways and b
       const [classification] = await f.db.execute(sql`SELECT status,valid_for_polar FROM result_attempts WHERE id=${f.attempt}::uuid`);
       expect(classification).toMatchObject({ status: "failed", valid_for_polar: false });
       expect((await readdir(join(volume, "jobs", f.job))).sort()).toEqual(["cases", "status.json"]);
-    });
+    }));
   } finally {
-    connection.db = null;
-    if (engine && engine.exitCode === null) engine.kill("SIGTERM");
-    if (engineExit) await engineExit;
-    lines?.close();
-    await Promise.all([hub.close(), worker.close()]);
-    env.engineUrl = savedEngine;
-    env.engineControlPlaneToken = savedControl;
-    await rm(work, { recursive: true, force: true });
+    clearTimeout(readinessTimer);
+    try {
+      const stopNative = async () => {
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          if (engine && engine.exitCode === null && engine.signalCode === null) {
+            engine.kill("SIGTERM");
+            // A failed HTTP assertion must not leave uvicorn waiting forever
+            // for a gateway connection during graceful shutdown.
+            killTimer = setTimeout(() => {
+              if (engine && engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
+            }, 5_000);
+            killTimer.unref();
+          }
+          if (engineExit) await engineExit;
+        } finally {
+          clearTimeout(killTimer);
+          lines?.close();
+        }
+      };
+      const closed = await Promise.allSettled([stopNative(), hub.close(), worker.close()]);
+      const failures = closed.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Processor journey cleanup failed");
+    } finally {
+      connection.db = null;
+      env.engineUrl = savedEngine;
+      env.engineControlPlaneToken = savedControl;
+      service.disable();
+      await rm(work, { recursive: true, force: true });
+    }
   }
 }, 240_000);
