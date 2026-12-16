@@ -360,7 +360,17 @@ export async function claimProgressiveCfdUnit(
     // Every ordinary retry, including the raw-three no-evidence exception,
     // retains the independent no-start ceiling and complete-history guard.
     // Explicit recovery grants and saved-case continuations keep their own gates.
-    const attemptAvailable = sql`(${progressiveCfdMaterialPlanAllowsAttemptSql()}
+    // The requeue transaction records this fence before either local or
+    // registered claimers can see the pending unit. No report/body reads here.
+    // Plans are prepared in bounded pages. A child must not start until every
+    // pending review for its exact latest parent settles, including reviews
+    // with an active lease or future retry. Refusals keep their own unit fenced.
+    const diagnosticReviewsCleared = sql`(NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review
+        WHERE review.unit_id = unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review
+        WHERE review.parent_job_id = ${recoveryParent} AND review.state = 'pending'))`;
+    const attemptAvailable = sql`(${diagnosticReviewsCleared}
+      AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
       AND CASE WHEN unit.attempts = 0 THEN true ELSE (
       unit.attempts < 4 AND ((${progressiveCfdOrdinaryRetryHistoryAvailableSql()}
         AND (unit.attempts < 2 OR ${ordinaryAttempts} < 2
@@ -907,11 +917,11 @@ export async function claimProgressiveCfdUnit(
       ? sql`AND EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)`
       : sql``;
     const [leased] = await connection.execute(sql`
-      UPDATE progressive_cfd_units SET state = 'leased', lease_token = ${token}, lease_owner = ${input.owner},
+      UPDATE progressive_cfd_units AS unit SET state = 'leased', lease_token = ${token}, lease_owner = ${input.owner},
         lease_until = clock_timestamp() + ${input.leaseSeconds} * interval '1 second', attempts = attempts + 1,
         error = CASE WHEN retry_after IS NOT NULL THEN NULL ELSE error END, retry_after = NULL
-      WHERE id = ${unit.id} ${enabledGuard}
-      RETURNING id
+      WHERE unit.id = ${unit.id} AND ${diagnosticReviewsCleared} ${enabledGuard}
+      RETURNING unit.id
     `);
     if (!leased) return null;
     await connection.execute(sql`

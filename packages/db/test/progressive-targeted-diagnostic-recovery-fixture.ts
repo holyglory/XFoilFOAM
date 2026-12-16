@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
-import { PgDialect } from "drizzle-orm/pg-core";
+import { is, sql } from "drizzle-orm";
+import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import { expect, vi } from "vitest";
 import type { DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
@@ -8,6 +8,8 @@ import { claimProgressiveCfdBatch, type ProgressiveCfdLease } from "../src/progr
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
 import { progressiveMaterialDomainRecipe, progressiveUnsteadyRecipe } from "../src/progressive-cfd-numerical-recovery";
 import { requeueProgressiveCompletionRetries } from "../src/progressive-completion-retry";
+import { retryTerminalProgressiveNoEvidenceGaps } from "../src/progressive-cfd-recovery";
+import { processDiagnosticRetryReviews } from "../src/progressive-diagnostic-retry-reviews";
 import { bindProgressiveRemoteDispatch } from "../src/progressive-remote-dispatch";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import { progressiveReportedPointSources, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
@@ -146,6 +148,13 @@ async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[]
 
 async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[]) {
   const composed = await compose(db, previous, leases);
+  // These are unchanged steady retries or submissions that never started;
+  // their policy follows their own angle scope, not the earlier parent scope.
+  expect(composed.request.solver).toMatchObject({
+    force_transient: false,
+    rans_failure_policy: leases.length > 1 ? "abort_for_precalc" : "continue",
+  });
+  expect(composed.request.aoa?.angles).toEqual(leases.map(unit => unit.alpha).sort((a, b) => a - b));
   const promiseId = randomUUID();
   await db.execute(sql`INSERT INTO sync_sweep_promises
     (id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
@@ -161,7 +170,9 @@ async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[
 }
 
 async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteReport[]) {
-  const token = "isolated-targeted-diagnostic-recovery";
+  // Independent parents remain registered together. Each credential must
+  // authenticate exactly its own solver, including later deliveries.
+  const token = `isolated-targeted-diagnostic-recovery-${envelope.solverId}`;
   await db.execute(sql`UPDATE sync_api_settings SET enabled=true WHERE id=1`);
   await db.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type IN ('polars','sweeps')`);
   await db.execute(sql`UPDATE registered_remote_solvers SET auth_token_hash=${createHash("sha256").update(token).digest("hex")}
@@ -252,24 +263,32 @@ async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
   return { envelope,earlier,final,receipts,settled: settled.kind === "settled" };
 }
 
-async function pending(db: DB, envelope: Envelope) {
+async function pending(db: DB, envelope: Envelope, automatic = false) {
   const [job] = await db.execute(sql`SELECT campaign_id FROM sim_jobs WHERE id=${envelope.scope.executionId}::uuid`);
   expect(await requeueProgressiveCompletionRetries(db, {
     campaignId: String(job.campaign_id),expectedCount: envelope.scope.units.length,
     unitIds: envelope.scope.units.map(unit => unit.unitId),
   })).toEqual({ requeued: envelope.scope.units.length });
+  if (!automatic) {
+    // These existing operator-selector journeys model an explicitly reviewed
+    // historical backlog, which predates automatic review enrollment. Remove
+    // only its ephemeral scheduling obligations; all signed reports, receipts,
+    // history, eligibility, budgets and selector assertions remain intact.
+    await db.execute(sql`DELETE FROM progressive_diagnostic_retry_reviews WHERE unit_id IN (${unitIds(envelope)})`);
+  }
 }
 
-async function claim(db: DB, envelope: Envelope, recoveryOnly = false) {
+async function claim(db: DB, envelope: Envelope, recoveryOnly = false, registered = true) {
   const [unit] = await db.execute(sql`SELECT work_id FROM progressive_cfd_units WHERE id=${envelope.scope.units[0].unitId}::uuid`);
   return claimProgressiveCfdBatch(db, {
     owner: "targeted-diagnostic-acceptance",leaseSeconds: 120,maximumUnits: envelope.scope.units.length,
-    preferredWorkId: String(unit.work_id),solverBudgetVersion: 2,localTimeStepVersion: 1,remoteSolverId: envelope.solverId,
+    preferredWorkId: String(unit.work_id),solverBudgetVersion: 2,localTimeStepVersion: 1,
+    ...(registered ? { remoteSolverId: envelope.solverId } : {}),
     ...(recoveryOnly ? { allowedSolverFamilies: ["pimpleFoam","rhoPimpleFoam"] as const } : {}),
   });
 }
 
-async function cancelNeverStarted(db: DB, envelope: Envelope) {
+async function cancelNeverStarted(db: DB, envelope: Envelope, settlementDb: DB = db, automatic = false) {
   const report: ProgressiveRemoteReport = {
     version: 1,solverId: envelope.solverId,promiseId: envelope.promiseId,executionId: envelope.scope.executionId,
     assignmentSignature: envelope.contentSignature,sequence: 1,
@@ -279,10 +298,11 @@ async function cancelNeverStarted(db: DB, envelope: Envelope) {
       fence: "cancel_marker",ownership_basis: "never_started_cancellation_fence" },
   };
   await deliver(db,envelope,[report]);
-  expect(await settleProgressiveRemoteJob(db,envelope.scope.executionId)).toMatchObject({ kind: "settled" });
+  expect(await settleProgressiveRemoteJob(settlementDb,envelope.scope.executionId)).toMatchObject({ kind: "settled" });
   expect(await db.execute(sql`SELECT active_seconds,outcome FROM progressive_cfd_attempts
     WHERE sim_job_id=${envelope.scope.executionId}::uuid ORDER BY unit_id`))
     .toEqual(envelope.scope.units.map(() => ({ active_seconds: 0,outcome: "cancelled" })));
+  if (!automatic) await db.execute(sql`DELETE FROM progressive_diagnostic_retry_reviews WHERE unit_id IN (${unitIds(envelope)})`);
 }
 
 // A semantic refusal or an empty eligible set is valid for an ineligible scope.
@@ -326,7 +346,33 @@ export async function verifyTargetedDiagnosticRetries(
       expect(unchanged).toHaveLength(initial.scope.units.length);
       for (const lease of unchanged) expect(lease.recipe).toEqual(originalRecipes.find(unit => unit.id === lease.id)!.recipe);
       parent = await diagnosticParent(connection,await bindNext(connection,parent.envelope,unchanged),options.failure);
-      await pending(connection,parent.envelope);
+      if (options.failure === "material_domain") {
+        expect(options.expectIneligible).toBe(true);
+        const repeated = await protectedState(connection,parent.envelope);
+        const units = await connection.execute(sql`SELECT state,attempts,active_seconds,active_budget_seconds
+          FROM progressive_cfd_units WHERE id IN (${unitIds(initial)})`);
+        expect(units).toHaveLength(initial.scope.units.length);
+        for (const unit of units) {
+          expect(unit).toMatchObject({ state: "gap",attempts: 2,active_seconds: 14 });
+          expect(Number(unit.active_budget_seconds)).toBeGreaterThan(14);
+        }
+        // Both actual signed failures are already settled. Requeue now rejects
+        // before any further plan or claim, even with allocation remaining.
+        await expect(pending(connection,parent.envelope)).rejects.toThrow(
+          `Completion retry candidate count changed: expected ${initial.scope.units.length}, found 0`);
+        expect(await claim(connection,parent.envelope)).toEqual([]);
+        expect(await retryTerminalProgressiveNoEvidenceGaps(connection)).toBe(0);
+        expect(await protectedState(connection,parent.envelope)).toEqual(repeated);
+        expect(await plans(connection,parent.envelope)).toEqual([]);
+        // Also retain the later selector/claim refusal for historical pending
+        // rows without removing either diagnosis or granting new allowance.
+        await connection.execute(sql`UPDATE progressive_cfd_units SET state='pending'
+          WHERE id IN (${unitIds(initial)})`);
+        await connection.execute(sql`UPDATE progressive_work SET state='pending',error=NULL,completed_at=NULL
+          WHERE id IN (SELECT work_id FROM progressive_cfd_units WHERE id IN (${unitIds(initial)}))`);
+        // A scheduling fence must not be the reason this legacy row is denied.
+        expect(await automaticReviews(connection,parent.envelope)).toEqual([]);
+      } else await pending(connection,parent.envelope);
       // The exact earlier parent has been superseded by a later physical solve.
       await expectNoAdmission(connection,initial);
     }
@@ -352,7 +398,8 @@ export async function verifyTargetedDiagnosticRetries(
     const envelope = parent.envelope;
     if (options.expectIneligible) {
       await expectNoAdmission(connection,envelope);
-      if (options.secondNoStart) expect(await claim(connection,envelope)).toEqual([]);
+      if (options.secondNoStart || (options.failure === "material_domain" && options.physicalFailures === 2))
+        expect(await claim(connection,envelope)).toEqual([]);
       await assertNoDiagnosticPublication(connection,envelope);
       return;
     }
@@ -438,6 +485,7 @@ export async function verifyTargetedDiagnosticRetries(
     expect(composed.request.solver).toMatchObject({
       flow_solver_family: initial.request.solver!.flow_solver_family === "simpleFoam" ? "pimpleFoam" : "rhoPimpleFoam",
       force_transient: true,
+      rans_failure_policy: "continue",
       urans_fidelity: "precalc",
     });
     expect(composed.request.speeds).toEqual(initial.request.speeds);
@@ -742,5 +790,775 @@ export async function verifyTargetedDiagnosticRefusal(
     await expectNoAdmission(connection,envelope);
     expect(await plans(connection,envelope)).toEqual(existing);
     await assertNoDiagnosticPublication(connection,envelope);
+  });
+}
+
+const coldReportSql = /\b(?:resolve_progressive_report|progressive_report_(?:result_)?payloads)\b/;
+const normalizedSql = (statement: string) => statement.toLowerCase().replace(/\s+/g, " ").trim();
+
+// This pre-existing exclusion protects real physical evidence from the legacy
+// stranded-attempt recovery. Permit only this exact guard, once in that query;
+// every other resolver/payload read, including private-schema reads, still fails.
+const legacyTerminalPhysicalEvidenceGuard = normalizedSql(`
+  AND NOT EXISTS (
+    SELECT 1
+    FROM progressive_remote_dispatches dispatch
+    JOIN LATERAL (
+      SELECT report.sequence, report.content_signature, report.report, report.result_payload_hash
+      FROM progressive_remote_reports report
+      WHERE report.sim_job_id = dispatch.sim_job_id
+      ORDER BY report.sequence DESC LIMIT 1
+    ) latest ON true
+    JOIN progressive_remote_report_inventories inventory
+      ON inventory.sim_job_id = dispatch.sim_job_id
+      AND inventory.sequence = latest.sequence
+      AND inventory.report_content_signature = latest.content_signature
+    JOIN progressive_remote_report_sources source
+      ON source.sim_job_id = inventory.sim_job_id
+      AND source.sequence = inventory.sequence
+      AND source.aoa_deg = unit.aoa_deg
+    WHERE dispatch.sim_job_id = job.id
+      AND job.engine_job_id = dispatch.sim_job_id::text
+      AND latest.report->>'assignmentSignature' = dispatch.content_signature
+      AND latest.report#>>'{stopProof,execution_stopped}' = 'true'
+      AND latest.report#>>'{status,state}' IN ('completed', 'failed', 'cancelled')
+      AND latest.report#>>'{result,state}' IN ('completed', 'failed', 'cancelled')
+      AND EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements(public.resolve_progressive_report(latest.report, latest.result_payload_hash)#>'{result,polars}') polar(value)
+        CROSS JOIN LATERAL jsonb_array_elements(
+          coalesce(polar.value->'points', '[]'::jsonb)
+          || coalesce(polar.value->'attempts', '[]'::jsonb)
+        ) physical_point(value)
+        WHERE (physical_point.value->>'aoa_deg')::double precision = source.aoa_deg
+          AND physical_point.value->>'case_slug' IS NOT DISTINCT FROM source.case_slug
+          AND (
+            physical_point.value->>'cl' IS NOT NULL
+            OR physical_point.value->>'cd' IS NOT NULL
+            OR physical_point.value->>'cm' IS NOT NULL
+            OR (
+              jsonb_typeof(physical_point.value->'evidence_artifacts') = 'array'
+              AND physical_point.value->'evidence_artifacts' <> '[]'::jsonb
+            )
+          )
+      )
+  )
+`);
+
+function assertNoColdRequeueReads(statements: readonly string[], terminal = false) {
+  const normalized = statements.map(normalizedSql);
+  const stranded = normalized.filter(statement => statement.startsWith("with stranded as materialized ("));
+  expect(stranded, "only terminal recovery runs the original stranded-attempt query").toHaveLength(terminal ? 1 : 0);
+  if (terminal) {
+    expect(stranded[0], "retain the original exact physical-evidence exclusion").toContain(legacyTerminalPhysicalEvidenceGuard);
+    expect(stranded[0]).toContain("for update of attempt, unit, job skip locked");
+    expect(stranded[0]).toContain("update progressive_cfd_units unit set state = 'gap'");
+  }
+  expect(normalized.map(statement => terminal && statement === stranded[0]
+    ? statement.replace(legacyTerminalPhysicalEvidenceGuard, "") : statement).join("\n"))
+    .not.toMatch(coldReportSql);
+}
+
+async function assertMetadataOnlyReviewTrigger(db: DB) {
+  // Proxy traces cannot see server-side trigger SQL. Inspect the installed
+  // function attached to the real pending transition, not just migration text.
+  const triggers = await db.execute(sql`SELECT trigger_row.tgenabled AS enabled,
+      pg_get_triggerdef(trigger_row.oid) AS trigger_definition,
+      pg_get_functiondef(trigger_row.tgfoid) AS function_definition
+    FROM pg_trigger trigger_row
+    WHERE trigger_row.tgrelid='public.progressive_cfd_units'::regclass
+      AND trigger_row.tgname='progressive_diagnostic_retry_review_requeue' AND NOT trigger_row.tgisinternal`);
+  expect(triggers).toHaveLength(1);
+  expect(triggers[0].enabled).toBe("O");
+  const trigger = normalizedSql(String(triggers[0].trigger_definition));
+  expect(trigger).toMatch(/after update of state on (?:public\.)?progressive_cfd_units for each row when/);
+  expect(trigger).toContain("old.state is distinct from new.state");
+  expect(trigger).toMatch(/execute function (?:public\.)?record_progressive_diagnostic_retry_review\(\)/);
+  const body = normalizedSql(String(triggers[0].function_definition));
+  expect(body).toContain("insert into progressive_diagnostic_retry_reviews");
+  expect(body).toContain("limit 4");
+  expect(body).toContain("join progressive_remote_diagnostic_receipts");
+  expect(body).toContain("join progressive_remote_report_sources");
+  expect(body).not.toMatch(coldReportSql);
+  expect(body).not.toMatch(/\bprogressive_(?:remote|worker)_reports\b/);
+}
+
+interface AutomaticReviewTrace {
+  transactions: number;
+  statements: string[];
+  lockedStatements?: string[];
+}
+
+function assertNoColdReviewLockReads(trace: AutomaticReviewTrace) {
+  expect(trace.lockedStatements?.length ?? 0, "observe the real admission-lock phase").toBeGreaterThan(0);
+  expect(trace.lockedStatements!.join("\n")).not.toMatch(coldReportSql);
+}
+
+// Observe the real SQL and savepoints without substituting a response. The
+// existing rollback fixture is the outer isolation boundary, not a product lock.
+function automaticReviewOperation(
+  db: DB,
+  trace: AutomaticReviewTrace,
+  beforeCommit?: (connection: DB) => Promise<void>,
+  admissionHeld = false,
+): DB {
+  return new Proxy({} as DB, { get(_target, property) {
+    if (property === "constructor") return Object;
+    if (property === "execute") return (query: Parameters<DB["execute"]>[0]) => {
+      const statement = (typeof query === "string" ? query : new PgDialect().sqlToQuery(query.getSQL()).sql).toLowerCase();
+      trace.statements.push(statement);
+      if (statement.includes("advisory") && statement.includes("progressive-cfd-admission")) admissionHeld = true;
+      if (admissionHeld) (trace.lockedStatements ??= []).push(statement);
+      return db.execute(query);
+    };
+    if (property === "transaction") return (run: (transaction: DB) => Promise<unknown>, config?: Parameters<DB["transaction"]>[1]) =>
+      db.transaction(async transaction => {
+        trace.transactions += 1;
+        try {
+          const connection = automaticReviewOperation(transaction as unknown as DB,trace,undefined,admissionHeld);
+          const result = await run(connection);
+          await beforeCommit?.(connection);
+          return result;
+        } finally {
+          trace.transactions -= 1;
+        }
+      },config);
+    const value = Reflect.get(db,property,db);
+    return typeof value === "function" ? value.bind(db) : value;
+  } });
+}
+
+async function automaticReviews(db: DB, envelope: Envelope) {
+  return db.execute(sql`SELECT * FROM progressive_diagnostic_retry_reviews
+    WHERE unit_id IN (${unitIds(envelope)}) ORDER BY unit_id`);
+}
+
+async function assertReviewExcludesClaims(db: DB, envelope: Envelope) {
+  const before = await protectedState(db,envelope);
+  expect(await claim(db,envelope,false,false),"local claim raced an unreviewed retry").toEqual([]);
+  expect(await claim(db,envelope),"registered claim raced an unreviewed retry").toEqual([]);
+  expect(await protectedState(db,envelope)).toEqual(before);
+}
+
+async function genuineAutomaticRequeue(
+  db: DB,
+  parent: Awaited<ReturnType<typeof diagnosticParent>>,
+  path: "completion" | "terminal" | "never-started-settlement",
+  terminalExecution: Envelope = parent.envelope,
+) {
+  const envelope = parent.envelope;
+  await assertMetadataOnlyReviewTrigger(db);
+  const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
+  let observedPendingBeforeCommit = false;
+  const pointIdentities = progressiveReportedPointSources(parent.earlier.result!);
+  const operation = automaticReviewOperation(db,trace,async connection => {
+    const states = await connection.execute(sql`SELECT state FROM progressive_cfd_units WHERE id IN (${unitIds(envelope)})`);
+    if (!states.every(unit => unit.state === "pending")) return;
+    observedPendingBeforeCommit = true;
+    const reviews = await automaticReviews(connection,envelope);
+    expect(reviews.map(review => review.unit_id).sort()).toEqual(envelope.scope.units.map(unit => unit.unitId).sort());
+    for (const review of reviews) {
+      const unit = envelope.scope.units.find(unit => unit.unitId === review.unit_id)!;
+      const [latest] = await connection.execute(sql`SELECT token FROM progressive_cfd_attempts WHERE unit_id=${unit.unitId}::uuid
+        ORDER BY started_at DESC,token DESC LIMIT 1`);
+      const [version] = await connection.execute(sql`SELECT concat_ws(':',tableoid,xmin,ctid) AS identity
+        FROM progressive_cfd_units WHERE id=${unit.unitId}::uuid`);
+      expect(review).toMatchObject({ parent_job_id: envelope.scope.executionId,parent_attempt_token: unit.token,
+        last_attempt_token: latest.token,unit_version: version.identity,state: "pending",review_attempts: 0,
+        lease_token: null,lease_until: null,
+        point_content_signature: pointIdentities.find(source => source.point.aoa_deg === unit.alpha)!.contentSignature });
+    }
+    expect(await plans(connection,envelope)).toEqual([]);
+    // This runs inside the transaction performing the real pending transition.
+    // A callback that enrolls after commit cannot satisfy this assertion.
+    const claimsStart = trace.statements.length;
+    const validations = validate.mock.calls.length;
+    const hashes = pointSources.mock.calls.length;
+    await assertReviewExcludesClaims(connection,envelope);
+    assertNoColdRequeueReads(trace.statements.slice(claimsStart));
+    expect(validate).toHaveBeenCalledTimes(validations);
+    expect(pointSources).toHaveBeenCalledTimes(hashes);
+  });
+  const validate = vi.spyOn(reportProtocol,"validateProgressiveRemoteReport");
+  const pointSources = vi.spyOn(reportProtocol,"progressiveReportedPointSources");
+  try {
+    if (path === "completion") await pending(operation,envelope,true);
+    else if (path === "terminal") {
+      await db.execute(sql`UPDATE sim_jobs SET "ingestedAt"=clock_timestamp()-interval '6 minutes'
+        WHERE id=${terminalExecution.scope.executionId}::uuid`);
+      expect(await retryTerminalProgressiveNoEvidenceGaps(operation)).toBe(envelope.scope.units.length);
+    } else {
+      // A genuine old backlog may have one later submission which never ran.
+      // Start that submission before the new automatic review opportunity.
+      await pending(db,envelope);
+      const unstarted = await claim(db,envelope);
+      expect(unstarted).toHaveLength(envelope.scope.units.length);
+      const cancelled = await bindNext(db,envelope,unstarted);
+      // Report authentication belongs to delivery, outside the pending update.
+      validate.mockClear();
+      pointSources.mockClear();
+      await cancelNeverStarted(db,cancelled,operation,true);
+    }
+    expect(observedPendingBeforeCommit,"the actual pending transaction must enroll its review").toBe(true);
+    if (path !== "never-started-settlement") {
+      expect(validate,"requeue and claims must not validate full report bodies").not.toHaveBeenCalled();
+      expect(pointSources,"requeue and claims must not hash full report bodies").not.toHaveBeenCalled();
+      assertNoColdRequeueReads(trace.statements,path === "terminal");
+    } else {
+      // Never-started settlement also authenticates its delivered report. Its
+      // pending UPDATE and installed enrollment trigger must remain metadata-only.
+      const updates = trace.statements.filter(statement =>
+        /^update progressive_cfd_units(?: as)?(?: unit)? set state =/.test(normalizedSql(statement)));
+      expect(updates.length).toBeGreaterThan(0);
+      assertNoColdRequeueReads(updates);
+    }
+  } finally {
+    pointSources.mockRestore();
+    validate.mockRestore();
+  }
+  expect(await automaticReviews(db,envelope)).toHaveLength(envelope.scope.units.length);
+  const claims: AutomaticReviewTrace = { transactions: 0,statements: [] };
+  await assertReviewExcludesClaims(automaticReviewOperation(db,claims),envelope);
+  assertNoColdRequeueReads(claims.statements);
+  assertNoColdReviewLockReads(claims);
+}
+
+export async function verifyDeferredTerminalDiagnosticRetryReview(db: DB, initial: Envelope) {
+  await rollback(db,"Restore deferred raw-three terminal diagnostic retry",async connection => {
+    const originals = await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(initial)}) ORDER BY id`);
+    const first = await diagnosticParent(connection,initial,"hard_solver");
+    await pending(connection,first.envelope);
+    const secondLeases = await claim(connection,first.envelope);
+    expect(secondLeases).toHaveLength(initial.scope.units.length);
+    const second = await diagnosticParent(connection,await bindNext(connection,first.envelope,secondLeases),"hard_solver");
+    await pending(connection,second.envelope);
+    const unstarted = await claim(connection,second.envelope);
+    expect(unstarted).toHaveLength(initial.scope.units.length);
+    for (const lease of [...secondLeases,...unstarted])
+      expect(lease.recipe).toEqual(originals.find(unit => unit.id === lease.id)!.recipe);
+    const cancelled = await bindNext(connection,second.envelope,unstarted);
+    await cancelNeverStarted(connection,cancelled);
+    for (const unit of initial.scope.units) {
+      // Real delivery and settlement establish all three counted attempts. No
+      // synthetic history, attempt-count edit or enlarged budget grants retry.
+      expect(await connection.execute(sql`SELECT attempt.sim_job_id,attempt.outcome,attempt.active_seconds,
+          stopped.proof->>'ownership_basis' AS ownership_basis
+        FROM progressive_cfd_attempts attempt JOIN progressive_cfd_execution_stops stopped
+          ON stopped.sim_job_id=attempt.sim_job_id
+        WHERE attempt.unit_id=${unit.unitId}::uuid ORDER BY attempt.started_at,attempt.token`)).toEqual([
+        { sim_job_id: first.envelope.scope.executionId,outcome: "failed",active_seconds: 7,ownership_basis: "recorded_execution_namespace" },
+        { sim_job_id: second.envelope.scope.executionId,outcome: "failed",active_seconds: 7,ownership_basis: "recorded_execution_namespace" },
+        { sim_job_id: cancelled.scope.executionId,outcome: "cancelled",active_seconds: 0,ownership_basis: "never_started_cancellation_fence" },
+      ]);
+    }
+    const reason = "unstarted submission retry budget exhausted or history incomplete";
+    expect(await connection.execute(sql`SELECT state,attempts,active_seconds,error,
+        active_seconds<active_budget_seconds AS budget_available,retry_after IS NULL AS undated
+      FROM progressive_cfd_units WHERE id IN (${unitIds(initial)}) ORDER BY id`))
+      .toEqual(initial.scope.units.map(() => ({ state: "gap",attempts: 3,active_seconds: 14,error: reason,
+        budget_available: true,undated: true })));
+    const [started] = await connection.execute(sql`SELECT clock_timestamp()::text AS observed_at`);
+    // The latest job is the proven cancellation, while the review must remain
+    // pinned to the preceding signed physical failure and that exact history.
+    await genuineAutomaticRequeue(connection,second,"terminal",cancelled);
+    const reviews = await automaticReviews(connection,second.envelope);
+    expect(await connection.execute(sql`SELECT unit.state,unit.attempts,unit.active_seconds,unit.error,
+        unit.active_seconds<unit.active_budget_seconds AS budget_available,
+        unit.retry_after>clock_timestamp() AS deferred,
+        unit.retry_after>=${started.observed_at}::timestamptz+interval '5 minutes' AS full_delay,
+        unit.retry_after<=clock_timestamp()+interval '5 minutes' AS bounded_delay,
+        review.next_review_at>=unit.retry_after AS review_honors_delay
+      FROM progressive_cfd_units unit JOIN progressive_diagnostic_retry_reviews review ON review.unit_id=unit.id
+      WHERE unit.id IN (${unitIds(initial)}) ORDER BY unit.id`))
+      .toEqual(initial.scope.units.map(() => ({ state: "pending",attempts: 3,active_seconds: 14,error: reason,
+        budget_available: true,deferred: true,full_delay: true,bounded_delay: true,review_honors_delay: true })));
+    const before = await protectedState(connection,second.envelope);
+    const validate = vi.spyOn(reportProtocol,"validateProgressiveRemoteReport");
+    try {
+      expect(await processDiagnosticRetryReviews(outerOperation(connection),2))
+        .toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+      expect(validate,"a future review must not authenticate or refuse its source early").not.toHaveBeenCalled();
+    } finally {
+      validate.mockRestore();
+    }
+    expect(await automaticReviews(connection,second.envelope)).toEqual(reviews);
+    expect(await plans(connection,second.envelope)).toEqual([]);
+    await assertReviewExcludesClaims(connection,second.envelope);
+    expect(await protectedState(connection,second.envelope)).toEqual(before);
+    expect(await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(initial)}) ORDER BY id`)).toEqual(originals);
+    await assertNoDiagnosticPublication(connection,second.envelope);
+  });
+}
+
+function assertAuthenticAutomaticPlans(
+  parent: Awaited<ReturnType<typeof diagnosticParent>>,
+  created: Awaited<ReturnType<typeof plans>>,
+  originals: Array<Record<string,unknown>>,
+  stop: Record<string,any>,
+  failure: "hard_solver" | "material_domain",
+) {
+  const envelope = parent.envelope;
+  expect(created.map(plan => plan.unit_id).sort()).toEqual(envelope.scope.units.map(unit => unit.unitId).sort());
+  expect(stop.proof_signature).toBe(analysisContentHash(stop.proof));
+  for (const plan of created) {
+    const unit = envelope.scope.units.find(unit => unit.unitId === plan.unit_id)!;
+    const recipe = originals.find(original => original.id === plan.unit_id)!.recipe as Record<string,unknown>;
+    const source = progressiveReportedPointSources(parent.earlier.result!).find(source => source.point.aoa_deg === unit.alpha)!;
+    const receipt = parent.receipts.find(receipt => receipt.pointContentSignature === source.contentSignature)!;
+    expect(plan).toMatchObject({ ordinal: 1,parent_job_id: envelope.scope.executionId,parent_attempt_token: unit.token,
+      scope: "targeted",reason: failure,diagnostic_attempt_id: null,diagnostic_point_content_signature: source.contentSignature });
+    expect(receipt).toMatchObject({ version: failure === "material_domain" ? 1 : 2,
+      ...(failure === "hard_solver" ? { failureKind: "hard_solver" } : {}) });
+    expect(plan.diagnostic_signature).toBe(analysisContentHash({
+      attemptToken: unit.token,executionId: envelope.scope.executionId,pointContentSignature: source.contentSignature,
+      receiptSignature: analysisContentHash(receipt),failureKind: failure,recipe,
+      reference: { kind: failure === "material_domain" ? "material_diagnostic" : "failure_diagnostic",failureKind: failure,
+        executionId: envelope.scope.executionId,sequence: parent.earlier.sequence,reportContentSignature: analysisContentHash(parent.earlier),
+        pointContentSignature: source.contentSignature,aoaDeg: unit.alpha,engineCaseSlug: source.point.case_slug ?? null },
+      receipt,assignmentSignature: envelope.contentSignature,stopSignature: stop.proof_signature,
+    }));
+    expect(plan.recipe).toEqual(failure === "material_domain" ? progressiveMaterialDomainRecipe(recipe,2)
+      : { ...progressiveUnsteadyRecipe(recipe,"hard_solver"),uransFidelity: "precalc" });
+  }
+}
+
+export async function verifyAutomaticDiagnosticRetryReview(
+  db: DB,
+  initial: Envelope,
+  options: { failure: "hard_solver" | "material_domain"; path: "completion" | "terminal" | "never-started-settlement";
+    physicalFailures?: 2; bounded?: boolean },
+) {
+  await rollback(db,"Restore automatic diagnostic retry journey",async connection => {
+    const originals = await connection.execute(sql`SELECT id,recipe FROM progressive_cfd_units WHERE work_id IN
+      (SELECT id FROM progressive_work WHERE generation_id=${initial.scope.generationId}::uuid) ORDER BY id`);
+    let parent = await diagnosticParent(connection,initial,options.failure);
+    if (options.physicalFailures === 2) {
+      await pending(connection,parent.envelope);
+      const retry = await claim(connection,parent.envelope);
+      expect(retry).toHaveLength(initial.scope.units.length);
+      for (const lease of retry) expect(lease.recipe).toEqual(originals.find(unit => unit.id === lease.id)!.recipe);
+      parent = await diagnosticParent(connection,await bindNext(connection,parent.envelope,retry),options.failure);
+    }
+    const envelope = parent.envelope;
+    await genuineAutomaticRequeue(connection,parent,options.path);
+    const before = await protectedState(connection,envelope);
+    const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
+    const validateOriginal = reportProtocol.validateProgressiveRemoteReport;
+    const validate = vi.spyOn(reportProtocol,"validateProgressiveRemoteReport").mockImplementation((...args) => {
+      // Historical physical/no-start sources may authenticate concurrently;
+      // another source's short SQL transaction is not this source's lock.
+      if (!options.physicalFailures && options.path !== "never-started-settlement")
+        expect(trace.transactions,"source authentication must precede every admission lock").toBe(0);
+      return validateOriginal(...args);
+    });
+    try {
+      const operation = automaticReviewOperation(serialReviewRoot(connection),trace);
+      const reviewed = await processDiagnosticRetryReviews(operation,options.bounded ? 1 : 2);
+      expect(reviewed).toMatchObject({ inserted: options.bounded ? 1 : envelope.scope.units.length,deferred: 0,stale: 0 });
+      expect(reviewed.inspected).toBeGreaterThan(0);
+      expect(reviewed.inspected).toBeLessThanOrEqual(options.bounded ? 1 : 2);
+      if (options.bounded) {
+        expect(envelope.scope.units).toHaveLength(2);
+        expect(await plans(connection,envelope)).toHaveLength(1);
+        const remaining = await automaticReviews(connection,envelope);
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0]).toMatchObject({ parent_job_id: envelope.scope.executionId,state: "pending" });
+        // A registered worker must not compose the reviewed sibling while its
+        // exact parent still has a pending review on the next bounded page.
+        await assertReviewExcludesClaims(connection,envelope);
+        expect(await claim(connection,envelope,true)).toEqual([]);
+        for (const waiting of ["leased","deferred"] as const)
+          await rollback(connection,`Restore ${waiting} sibling review`,async scoped => {
+            await scoped.execute(sql`UPDATE progressive_diagnostic_retry_reviews
+              SET lease_token=${waiting === "leased" ? randomUUID() : null}::uuid,
+                lease_until=CASE WHEN ${waiting === "leased"} THEN clock_timestamp()+interval '60 seconds' ELSE NULL END,
+                next_review_at=clock_timestamp()+interval '5 minutes'
+              WHERE unit_id=${remaining[0].unit_id}::uuid`);
+            await assertReviewExcludesClaims(scoped,envelope);
+            expect(await claim(scoped,envelope,true),waiting).toEqual([]);
+          });
+        // Refusing one sibling keeps that unit fenced without preventing the
+        // already authenticated sibling from using its own immutable plan.
+        await rollback(connection,"Restore refused sibling review",async scoped => {
+          await scoped.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET state='refused',reason='isolated sibling refusal'
+            WHERE unit_id=${remaining[0].unit_id}::uuid`);
+          const beforeRefused = await scoped.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+            WHERE id=${remaining[0].unit_id}::uuid`);
+          const admitted = await claim(scoped,envelope,true);
+          const [planned] = await plans(scoped,envelope);
+          expect(admitted).toHaveLength(1);
+          expect(admitted[0]).toMatchObject({ id: planned.unit_id,recoveryPlanId: planned.id,
+            recoveryParentJobId: envelope.scope.executionId,recipe: planned.recipe });
+          expect(admitted[0].id).not.toBe(remaining[0].unit_id);
+          expect(await scoped.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+            WHERE id=${remaining[0].unit_id}::uuid`)).toEqual(beforeRefused);
+          expect(await automaticReviews(scoped,envelope)).toMatchObject([{ unit_id: remaining[0].unit_id,state: "refused" }]);
+        });
+        expect(await automaticReviews(connection,envelope)).toEqual(remaining);
+        expect(await processDiagnosticRetryReviews(operation,1)).toEqual({ inspected: 1,inserted: 1,deferred: 0,stale: 0 });
+      }
+      expect(validate,"automatic selection must authenticate the real source").toHaveBeenCalled();
+      assertNoColdReviewLockReads(trace);
+    } finally {
+      validate.mockRestore();
+    }
+    expect(await protectedState(connection,envelope),"selection may append only its immutable plan").toEqual(before);
+    const created = await plans(connection,envelope);
+    const [stop] = await connection.execute(sql`SELECT proof,proof_signature FROM progressive_cfd_execution_stops
+      WHERE sim_job_id=${envelope.scope.executionId}::uuid`);
+    assertAuthenticAutomaticPlans(parent,created,originals,stop,options.failure);
+    expect(await processDiagnosticRetryReviews(outerOperation(connection),2)).toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+    expect(await plans(connection,envelope)).toEqual(created);
+    expect(await protectedState(connection,envelope)).toEqual(before);
+    await expect(connection.transaction(async transaction => {
+      await transaction.execute(sql`UPDATE progressive_cfd_recovery_plans SET diagnostic_signature=${"0".repeat(64)}
+        WHERE unit_id IN (${unitIds(envelope)})`);
+    })).rejects.toThrow(/immutable/i);
+    expect(await plans(connection,envelope)).toEqual(created);
+    const leases = await claim(connection,envelope,true);
+    expect(leases).toHaveLength(envelope.scope.units.length);
+    for (const lease of leases) {
+      const plan = created.find(plan => plan.unit_id === lease.id)!;
+      expect(lease).toMatchObject({ recoveryPlanId: plan.id,recoveryParentJobId: envelope.scope.executionId,recipe: plan.recipe });
+      const [unit] = await connection.execute(sql`SELECT active_seconds,active_budget_seconds,attempts FROM progressive_cfd_units
+        WHERE id=${lease.id}::uuid`);
+      const charged = 7*(options.physicalFailures ?? 1);
+      expect(Number(unit.active_seconds)).toBe(charged);
+      expect(unit.attempts).toBe(options.path === "never-started-settlement" || options.physicalFailures === 2 ? 3 : 2);
+      expect(lease.remainingActiveSeconds).toBe(Number(unit.active_budget_seconds)-charged);
+    }
+    const composed = await compose(connection,envelope,leases);
+    expect(await connection.execute(sql`SELECT parent_job_id FROM sim_jobs WHERE id=${composed.jobId}::uuid`))
+      .toEqual([{ parent_job_id: envelope.scope.executionId }]);
+    expect(composed.request.aoa?.angles).toEqual(envelope.scope.units.map(unit => unit.alpha).sort((a,b) => a-b));
+    expect(composed.request.solver).toMatchObject({
+      flow_solver_family: envelope.request.solver!.flow_solver_family === "simpleFoam" ? "pimpleFoam" : "rhoPimpleFoam",
+      force_transient: true,rans_failure_policy: "continue",urans_fidelity: "precalc",
+    });
+    for (const key of ["speeds","chord_lengths","fluid","flow_state","roughness"] as const)
+      expect(composed.request[key],key).toEqual(envelope.request[key]);
+    expect(composed.request.resources?.case_solver_budget_seconds).toBe(leases[0].remainingActiveSeconds);
+    expect(await connection.execute(sql`SELECT id,recipe FROM progressive_cfd_units WHERE work_id IN
+      (SELECT id FROM progressive_work WHERE generation_id=${envelope.scope.generationId}::uuid) ORDER BY id`)).toEqual(originals);
+    expect(await plans(connection,envelope)).toEqual(created);
+    await assertNoDiagnosticPublication(connection,envelope);
+  });
+}
+
+export async function verifyAutomaticDiagnosticReviewRefusals(db: DB, envelope: Envelope) {
+  await rollback(db,"Restore automatic diagnostic review refusals",async connection => {
+    const parent = await diagnosticParent(connection,envelope,"hard_solver");
+    await genuineAutomaticRequeue(connection,parent,"completion");
+    const guards: Array<[string,(connection: DB) => Promise<unknown>]> = [
+      ["missing stop proof",connection => connection.execute(sql`DELETE FROM progressive_cfd_execution_stops
+        WHERE sim_job_id=${envelope.scope.executionId}::uuid`)],
+      ["missing authentic receipt",async connection => {
+        await shadow(connection,"progressive_remote_diagnostic_receipts");
+        await connection.execute(sql`DELETE FROM progressive_remote_diagnostic_receipts WHERE sim_job_id=${envelope.scope.executionId}::uuid`);
+      }],
+      ["changed source bytes",async connection => {
+        await shadow(connection,"progressive_remote_reports");
+        await connection.execute(sql`UPDATE progressive_remote_reports SET report=jsonb_set(report,'{status,message}','"changed"'::jsonb)
+          WHERE sim_job_id=${envelope.scope.executionId}::uuid AND sequence=1`);
+      }],
+      ["stale unit identity",connection => connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_seconds+1
+        WHERE id=${envelope.scope.units[0].unitId}::uuid`)],
+      ["new lease owner",connection => connection.execute(sql`UPDATE progressive_cfd_units SET lease_owner='new-diagnostic-owner'
+        WHERE id=${envelope.scope.units[0].unitId}::uuid`)],
+      ["deferred unit",connection => connection.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
+        WHERE id IN (${unitIds(envelope)})`)],
+      ["exhausted time grant",connection => connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds
+        WHERE id IN (${unitIds(envelope)})`)],
+      ["incomplete counted history",connection => connection.execute(sql`UPDATE progressive_cfd_units SET attempts=attempts+1
+        WHERE id IN (${unitIds(envelope)})`)],
+      ["cancelled generation",connection => connection.execute(sql`UPDATE progressive_generations SET status='cancelled'
+        WHERE id=${envelope.scope.generationId}::uuid`)],
+      ["obsolete epoch",connection => connection.execute(sql`UPDATE calculation_epochs SET current=false WHERE id=${envelope.scope.epochId}::uuid`)],
+      ["replaced plan",connection => connection.execute(sql`UPDATE sim_campaigns SET current_plan_revision_id=NULL
+        WHERE id=(SELECT campaign_id FROM sim_jobs WHERE id=${envelope.scope.executionId}::uuid)`)],
+      ["accepted physical history",async connection => {
+        await shadow(connection,"result_attempts");
+        for (const unit of envelope.scope.units) await connection.execute(sql`INSERT INTO result_attempts
+          (id,sim_job_id,engine_job_id,aoa_deg,status,valid_for_polar,converged)
+          VALUES(${randomUUID()}::uuid,${envelope.scope.executionId}::uuid,${envelope.scope.executionId},${unit.alpha},'done',true,true)`);
+      }],
+    ];
+    for (const [label,mutate] of guards) await rollback(connection,`Restore automatic refusal: ${label}`,async scoped => {
+      await mutate(scoped);
+      const before = await protectedState(scoped,envelope);
+      const result = await processDiagnosticRetryReviews(outerOperation(scoped),2);
+      expect(result,label).toMatchObject({ inserted: 0,deferred: 0 });
+      expect(result.stale,label).toBeGreaterThan(0);
+      expect(await plans(scoped,envelope),label).toEqual([]);
+      expect(await protectedState(scoped,envelope),label).toEqual(before);
+      const refused = await automaticReviews(scoped,envelope);
+      expect(refused.length,label).toBeGreaterThan(0);
+      for (const review of refused) expect(review,label).toMatchObject({ state: "refused",reason: expect.any(String),
+        lease_token: null,lease_until: null });
+      // Missing/changed proof cannot release an otherwise current pending unit.
+      if (/missing|source bytes|stale unit identity/.test(label)) await assertReviewExcludesClaims(scoped,envelope);
+      expect(await processDiagnosticRetryReviews(outerOperation(scoped),2),label)
+        .toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+      if (label !== "accepted physical history") await assertNoDiagnosticPublication(scoped,envelope);
+    });
+  });
+}
+
+export async function verifyAutomaticDiagnosticReviewDeferral(
+  db: DB,blocked: Envelope,independent: Envelope,failureMode: "slow" | "unknown" = "slow",
+) {
+  await rollback(db,"Restore independent automatic diagnostic reviews",async connection => {
+    for (const key of ["solverId","promiseId"] as const)
+      expect(independent[key],key).not.toBe(blocked[key]);
+    for (const key of ["executionId","generationId"] as const)
+      expect(independent.scope[key],key).not.toBe(blocked.scope[key]);
+    expect(independent.scope.units.some(unit => blocked.scope.units.some(other => other.unitId === unit.unitId))).toBe(false);
+    const originals = await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(independent)}) ORDER BY id`);
+    const [identity] = await connection.execute(sql`SELECT blocked.id<>independent.id AS distinct_target,
+      blocked.physical->'flow'->'speedMps'<>independent.physical->'flow'->'speedMps' AS distinct_speed
+      FROM polar_analysis_targets blocked CROSS JOIN polar_analysis_targets independent
+      WHERE blocked.id=${blocked.scope.targetId} AND independent.id=${independent.scope.targetId}`);
+    expect(identity).toEqual({ distinct_target: true,distinct_speed: true });
+    const unavailable = await diagnosticParent(connection,blocked,"hard_solver");
+    const healthy = await diagnosticParent(connection,independent,"hard_solver");
+    await genuineAutomaticRequeue(connection,unavailable,"completion");
+    await genuineAutomaticRequeue(connection,healthy,"completion");
+    await shadow(connection,"progressive_remote_reports");
+    const reports = await connection.execute(sql`SELECT sequence FROM progressive_remote_reports
+      WHERE sim_job_id=${blocked.scope.executionId}::uuid ORDER BY sequence`);
+    for (const report of reports) await archiveReportFixture(connection,"remote",blocked.scope.executionId,Number(report.sequence));
+    const beforeBlocked = await protectedState(connection,blocked);
+    const beforeHealthy = await protectedState(connection,independent);
+    const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
+    const read = vi.fn(async (identity: { executionId: string; signal: AbortSignal },readerDb: DB): Promise<string> => {
+      expect(is(readerDb,PgTransaction),"a cold transport must receive the unlocked root").toBe(false);
+      expect(identity.executionId).toBe(blocked.scope.executionId);
+      if (failureMode === "unknown") throw new Error("Unclassified fixture archive transport failure");
+      // A slow transport, not connection-refused, proves the real reader's
+      // finite deadline. The other job must progress in the same bounded pass.
+      return new Promise<string>((_resolve,reject) => {
+        if (identity.signal.aborted) reject(identity.signal.reason);
+        else identity.signal.addEventListener("abort",() => reject(identity.signal.reason),{ once: true });
+      });
+    });
+    installProgressiveReportArchiveReader({ read },{ timeoutMs: 25 });
+    try {
+      const result = await processDiagnosticRetryReviews(automaticReviewOperation(serialReviewRoot(connection),trace),2);
+      expect(result).toEqual({ inspected: blocked.scope.units.length+independent.scope.units.length,
+        inserted: independent.scope.units.length,deferred: 1,stale: 0 });
+      expect(read).toHaveBeenCalled();
+      assertNoColdReviewLockReads(trace);
+      expect(await plans(connection,blocked)).toEqual([]);
+      const independentPlans = await plans(connection,independent);
+      expect(independentPlans).toHaveLength(independent.scope.units.length);
+      const [stop] = await connection.execute(sql`SELECT proof,proof_signature FROM progressive_cfd_execution_stops
+        WHERE sim_job_id=${independent.scope.executionId}::uuid`);
+      assertAuthenticAutomaticPlans(healthy,independentPlans,originals,stop,"hard_solver");
+      expect(await automaticReviews(connection,independent)).toEqual([]);
+      expect(await protectedState(connection,blocked)).toEqual(beforeBlocked);
+      expect(await protectedState(connection,independent)).toEqual(beforeHealthy);
+      const blockedReviews = await automaticReviews(connection,blocked);
+      expect(blockedReviews).toHaveLength(blocked.scope.units.length);
+      const [review] = blockedReviews;
+      expect(review).toMatchObject({ state: "pending",review_attempts: 1,lease_token: null,lease_until: null,reason: expect.any(String) });
+      const [backoff] = await connection.execute(sql`SELECT next_review_at>clock_timestamp() AS future,
+        next_review_at<=clock_timestamp()+interval '1 hour' AS bounded
+        FROM progressive_diagnostic_retry_reviews WHERE unit_id=${blocked.scope.units[0].unitId}::uuid`);
+      expect(backoff).toEqual({ future: true,bounded: true });
+      await assertReviewExcludesClaims(connection,blocked);
+      const reads = read.mock.calls.length;
+      expect(await processDiagnosticRetryReviews(outerOperation(connection),2)).toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+      expect(read).toHaveBeenCalledTimes(reads);
+      // A fresh worker pass honors the persisted backoff, while ordinary
+      // registered admission consumes the independent authenticated plan.
+      const leases = await claim(connection,independent,true);
+      expect(leases).toHaveLength(independent.scope.units.length);
+      expect(leases.map(lease => lease.id).sort()).toEqual(independent.scope.units.map(unit => unit.unitId).sort());
+      for (const lease of leases) {
+        const plan = independentPlans.find(plan => plan.unit_id === lease.id)!;
+        expect(lease).toMatchObject({ targetId: independent.scope.targetId,generationId: independent.scope.generationId,
+          recoveryPlanId: plan.id,recoveryParentJobId: independent.scope.executionId,recipe: plan.recipe });
+        const [unit] = await connection.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units
+          WHERE id=${lease.id}::uuid`);
+        expect(unit.attempts).toBe(2);
+        expect(Number(unit.active_seconds)).toBe(7);
+        expect(unit.active_budget_seconds).toEqual(originals.find(original => original.id === lease.id)!.active_budget_seconds);
+        expect(lease.remainingActiveSeconds).toBe(Number(unit.active_budget_seconds)-7);
+      }
+      expect(read).toHaveBeenCalledTimes(reads);
+      expect(await automaticReviews(connection,blocked)).toEqual(blockedReviews);
+      expect(await plans(connection,blocked)).toEqual([]);
+      expect(await protectedState(connection,blocked)).toEqual(beforeBlocked);
+      await assertNoDiagnosticPublication(connection,blocked);
+      await assertNoDiagnosticPublication(connection,independent);
+    } finally {
+      installProgressiveReportArchiveReader(null);
+    }
+  });
+}
+
+export async function verifyAutomaticDiagnosticReviewPreparationRace(db: DB, envelope: Envelope) {
+  await rollback(db,"Restore changed automatic review during cold preparation",async connection => {
+    const parent = await diagnosticParent(connection,envelope,"hard_solver");
+    await genuineAutomaticRequeue(connection,parent,"completion");
+    await shadow(connection,"progressive_remote_reports");
+    const text = new Map<number,string>();
+    for (const sequence of [1,2]) text.set(sequence,(await archiveReportFixture(connection,"remote",envelope.scope.executionId,sequence)).text);
+    for (const change of ["unit owner","review identity"] as const)
+      await rollback(connection,`Restore automatic preparation race: ${change}`,async scoped => {
+        let changed = false;
+        const before = await protectedState(scoped,envelope);
+        const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
+        const read = vi.fn(async (identity: { executionId: string; sequence: number }) => {
+          expect(trace.transactions).toBe(0);
+          expect(identity.executionId).toBe(envelope.scope.executionId);
+          if (!changed) {
+            changed = true;
+            if (change === "unit owner") await scoped.execute(sql`UPDATE progressive_cfd_units
+              SET lease_owner='won-during-diagnostic-preparation' WHERE id=${envelope.scope.units[0].unitId}::uuid`);
+            else await scoped.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET review_id=${randomUUID()}::uuid
+              WHERE unit_id=${envelope.scope.units[0].unitId}::uuid`);
+          }
+          return text.get(identity.sequence)!;
+        });
+        installProgressiveReportArchiveReader({ read });
+        try {
+          const result = await processDiagnosticRetryReviews(automaticReviewOperation(scoped,trace),2);
+          expect(changed,"the race must occur during real authenticated source preparation").toBe(true);
+          assertNoColdReviewLockReads(trace);
+          expect(result).toMatchObject({ inserted: 0,deferred: 0 });
+          expect(result.stale).toBeGreaterThan(0);
+          expect(await plans(scoped,envelope)).toEqual([]);
+          if (change === "unit owner") expect(await scoped.execute(sql`SELECT lease_owner FROM progressive_cfd_units
+            WHERE id=${envelope.scope.units[0].unitId}::uuid`)).toEqual([{ lease_owner: "won-during-diagnostic-preparation" }]);
+          else expect(await protectedState(scoped,envelope)).toEqual(before);
+          await assertReviewExcludesClaims(scoped,envelope);
+          await assertNoDiagnosticPublication(scoped,envelope);
+        } finally {
+          installProgressiveReportArchiveReader(null);
+        }
+      });
+  });
+}
+
+// A rollback fixture has one physical PostgreSQL connection. Serialize only
+// its SQL transactions so concurrent product passes cannot overlap savepoints;
+// source preparation and worker passes still overlap through the real leases.
+function serialReviewRoot(db: DB): DB {
+  let tail = Promise.resolve();
+  return new Proxy({} as DB, { get(_target,property) {
+    if (property === "constructor") return Object;
+    if (property === "transaction") return (run: (transaction: DB) => Promise<unknown>,config?: Parameters<DB["transaction"]>[1]) => {
+      const result = tail.then(() => db.transaction(transaction => run(transaction as unknown as DB),config));
+      tail = result.then(() => undefined,() => undefined);
+      return result;
+    };
+    const value = Reflect.get(db,property,db);
+    return typeof value === "function" ? value.bind(db) : value;
+  } });
+}
+
+export async function verifyConcurrentAutomaticDiagnosticReviews(db: DB,envelope: Envelope) {
+  await rollback(db,"Restore overlapping automatic diagnostic review passes",async connection => {
+    const parent = await diagnosticParent(connection,envelope,"hard_solver");
+    await genuineAutomaticRequeue(connection,parent,"completion");
+    await shadow(connection,"progressive_remote_reports");
+    const texts = new Map<number,string>();
+    for (const sequence of [1,2]) texts.set(sequence,(await archiveReportFixture(connection,"remote",envelope.scope.executionId,sequence)).text);
+    const before = await protectedState(connection,envelope);
+    let sourceStarted!: () => void;
+    const started = new Promise<void>(resolve => { sourceStarted=resolve; });
+    let resumeSource!: () => void;
+    const resume = new Promise<void>(resolve => { resumeSource=resolve; });
+    const read = vi.fn(async (identity: { executionId: string; sequence: number },readerDb: DB) => {
+      expect(is(readerDb,PgTransaction)).toBe(false);
+      expect(identity.executionId).toBe(envelope.scope.executionId);
+      sourceStarted();
+      await resume;
+      return texts.get(identity.sequence)!;
+    });
+    installProgressiveReportArchiveReader({ read });
+    const operation = serialReviewRoot(connection);
+    const first = processDiagnosticRetryReviews(operation,1);
+    try {
+      await Promise.race([started,first.then(() => { throw new Error("Review never reached its real cold source"); })]);
+      expect(await automaticReviews(connection,envelope)).toMatchObject([{ state: "pending",lease_token: expect.any(String) }]);
+      await assertReviewExcludesClaims(connection,envelope);
+      const readCount = read.mock.calls.length;
+      expect(await processDiagnosticRetryReviews(operation,1)).toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+      expect(read).toHaveBeenCalledTimes(readCount);
+      expect(await plans(connection,envelope)).toEqual([]);
+      resumeSource();
+      expect(await first).toEqual({ inspected: 1,inserted: 1,deferred: 0,stale: 0 });
+      const created = await plans(connection,envelope);
+      expect(created).toHaveLength(1);
+      expect(await protectedState(connection,envelope)).toEqual(before);
+      expect(await processDiagnosticRetryReviews(serialReviewRoot(connection),1)).toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+      expect(await plans(connection,envelope)).toEqual(created);
+      expect(await claim(connection,envelope,true)).toHaveLength(1);
+      await assertNoDiagnosticPublication(connection,envelope);
+    } finally {
+      resumeSource();
+      try { await first; } finally { installProgressiveReportArchiveReader(null); }
+    }
+  });
+}
+
+export async function verifyAutomaticDiagnosticNonEnrollment(
+  db: DB,envelope: Envelope,failure: "hard_solver" | "material_domain" | "infrastructure",
+) {
+  await rollback(db,"Restore out-of-scope automatic diagnostic requeue",async connection => {
+    const parent = await diagnosticParent(connection,envelope,failure);
+    expect(parent.settled).toBe(true);
+    const [unit] = await connection.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${envelope.scope.units[0].unitId}::uuid`);
+    if (unit.state === "gap") await pending(connection,envelope,true);
+    expect(await automaticReviews(connection,envelope)).toEqual([]);
+    const before = await protectedState(connection,envelope);
+    expect(await processDiagnosticRetryReviews(outerOperation(connection),2)).toEqual({ inspected: 0,inserted: 0,deferred: 0,stale: 0 });
+    expect(await protectedState(connection,envelope)).toEqual(before);
+    expect(await plans(connection,envelope)).toEqual([]);
+    if (failure === "infrastructure") {
+      const retry = await claim(connection,envelope);
+      expect(retry).toHaveLength(envelope.scope.units.length);
+      for (const lease of retry) {
+        expect(lease.recoveryPlanId).toBeNull();
+        const [original] = await connection.execute(sql`SELECT recipe FROM progressive_cfd_units WHERE id=${lease.id}::uuid`);
+        expect(lease.recipe).toEqual(original.recipe);
+      }
+    }
+    await assertNoDiagnosticPublication(connection,envelope);
+  });
+}
+
+export async function verifyAutomaticNeverStartedProof(db: DB,envelope: Envelope) {
+  await rollback(db,"Restore automatic review of a trailing cancellation",async connection => {
+    const parent = await diagnosticParent(connection,envelope,"hard_solver");
+    await genuineAutomaticRequeue(connection,parent,"never-started-settlement");
+    const [latest] = await connection.execute(sql`SELECT sim_job_id,token FROM progressive_cfd_attempts
+      WHERE unit_id=${envelope.scope.units[0].unitId}::uuid ORDER BY started_at DESC,token DESC LIMIT 1`);
+    expect(latest.sim_job_id).not.toBe(envelope.scope.executionId);
+    for (const change of ["unproven cancellation","missing cancellation report","cancellation precedes the physical parent"] as const)
+      await rollback(connection,`Restore automatic cancellation guard: ${change}`,async scoped => {
+        if (change === "unproven cancellation") await scoped.execute(sql`DELETE FROM progressive_cfd_execution_stops
+          WHERE sim_job_id=${latest.sim_job_id}::uuid`);
+        else if (change === "missing cancellation report") {
+          await shadow(scoped,"progressive_remote_reports");
+          await scoped.execute(sql`DELETE FROM progressive_remote_reports WHERE sim_job_id=${latest.sim_job_id}::uuid`);
+        } else {
+          await shadow(scoped,"progressive_cfd_attempts");
+          await scoped.execute(sql`UPDATE progressive_cfd_attempts SET started_at=(SELECT started_at-interval '1 second'
+            FROM progressive_cfd_attempts WHERE token=${envelope.scope.units[0].token}::uuid) WHERE token=${latest.token}::uuid`);
+        }
+        const before = await protectedState(scoped,envelope);
+        expect(await processDiagnosticRetryReviews(outerOperation(scoped),1)).toEqual({ inspected: 1,inserted: 0,deferred: 0,stale: 1 });
+        expect(await plans(scoped,envelope)).toEqual([]);
+        expect(await protectedState(scoped,envelope)).toEqual(before);
+        expect(await automaticReviews(scoped,envelope)).toMatchObject([{ state: "refused",reason: expect.any(String) }]);
+        await assertReviewExcludesClaims(scoped,envelope);
+        await assertNoDiagnosticPublication(scoped,envelope);
+      });
   });
 }

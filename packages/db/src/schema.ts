@@ -8084,6 +8084,36 @@ export const progressivePublicationRecoveryClaims = pgTable(
   },
 );
 
+/** Ephemeral scheduling state for exact newly requeued diagnostic-only units.
+ * Authentication and immutable recovery plans remain owned by their services. */
+export const progressiveDiagnosticRetryReviews = pgTable(
+  "progressive_diagnostic_retry_reviews",
+  {
+    unitId: uuid("unit_id").primaryKey().references(() => progressiveCfdUnits.id, { onDelete:"cascade" }),
+    reviewId: uuid("review_id").notNull().defaultRandom(),
+    parentAttemptToken: uuid("parent_attempt_token").notNull(),
+    parentJobId: uuid("parent_job_id").notNull(),
+    lastAttemptToken: uuid("last_attempt_token").notNull(),
+    pointContentSignature: text("point_content_signature").notNull(),
+    unitVersion: text("unit_version").notNull(),
+    state: text("state").notNull().default("pending"),
+    nextReviewAt: timestamp("next_review_at",{ withTimezone:true }).notNull().default(sql`clock_timestamp()`),
+    reviewAttempts: integer("review_attempts").notNull().default(0),
+    leaseToken: uuid("lease_token"),
+    leaseUntil: timestamp("lease_until",{ withTimezone:true }),
+    reason: text("reason"),
+    requeuedAt: timestamp("requeued_at",{ withTimezone:true }).notNull().default(sql`clock_timestamp()`),
+  },
+  table => ({
+    dueIdx: index("progressive_diagnostic_retry_reviews_due_idx")
+      .on(table.nextReviewAt,table.parentJobId,table.unitId).where(sql`${table.state}='pending'`),
+    parentIdx: index("progressive_diagnostic_retry_reviews_parent_idx").on(table.parentJobId,table.unitId),
+    stateCheck: check("progressive_diagnostic_retry_reviews_state_check",sql`${table.state} IN ('pending','refused')`),
+    attemptsCheck: check("progressive_diagnostic_retry_reviews_review_attempts_check",sql`${table.reviewAttempts}>=0`),
+    leaseCheck: check("progressive_diagnostic_retry_reviews_check",sql`(${table.leaseToken} IS NULL)=(${table.leaseUntil} IS NULL)`),
+  }),
+);
+
 export const progressiveCfdRecoveryPlans = pgTable(
   "progressive_cfd_recovery_plans",
   {

@@ -12,6 +12,8 @@ import {
   progressiveCfdOrdinaryRetryHistoryAvailableSql,
   progressiveCfdCompletionRetryAvailableSql,
   progressiveCfdMaterialPlanAllowsAttemptSql,
+  progressiveCfdMaterialPlanConsumptionAllowsAttemptSql,
+  progressiveCfdRepeatedMaterialFailureSql,
   progressiveCfdPreciseVerificationAvailableSql,
 } from "./progressive-attempt-budget";
 import { progressiveCfdMaterialGapRecoveryAvailableSql, verifyProgressiveCfdMaterialGap } from "./progressive-cfd-material-gap";
@@ -529,7 +531,10 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         AND ${pendingBudgetExtension}
       )
     )`;
-    const materialPlanAllowsAttempt = progressiveCfdMaterialPlanAllowsAttemptSql();
+    // Keep the existing plan predicate reusable without repeating diagnostic
+    // receipt probes in each branch. The candidate and final transitions check
+    // the exact material history once each, within this existing recovery page.
+    const materialPlanAllowsAttempt = progressiveCfdMaterialPlanConsumptionAllowsAttemptSql();
     // Apply ordinary history guards before LIMIT and again at the transition.
     // An independently authenticated material plan may still reopen its exact
     // diagnostic gap; it does not grant generic no-evidence retries.
@@ -560,6 +565,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         AND work.state IN ('pending', 'gap')
         AND campaign.status IN ('active', 'attention', 'paused')
         AND unit.state IN ('gap', 'pending')
+        AND NOT ${progressiveCfdRepeatedMaterialFailureSql()}
         AND (work.stage <> 3 OR ${progressiveFastTargetSettledSql()})
         AND (
           (unit.state = 'gap' AND unit.error IN ${RECOVERABLE_TERMINAL_GAP_REASONS_SQL})
@@ -655,6 +661,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         WHERE unit.id = ${unit.id}::uuid
           AND work.id = unit.work_id
           AND unit.state = 'gap'
+          AND NOT ${progressiveCfdRepeatedMaterialFailureSql()}
           AND ${requeueEligible(unit.has_evidence === true)}
         RETURNING unit.id
       `);
@@ -676,6 +683,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         WHERE unit.id = ${unit.id}::uuid
           AND work.id = unit.work_id
           AND unit.state = 'pending'
+          AND NOT ${progressiveCfdRepeatedMaterialFailureSql()}
           AND NOT (${claimEligible})
         RETURNING unit.id
       `);

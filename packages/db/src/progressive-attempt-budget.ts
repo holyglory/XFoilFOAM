@@ -213,9 +213,57 @@ export function progressiveAvailableMaterialUnitIds(unitId?: SQL, settlingAttemp
   `;
 }
 
+// Diagnostic acknowledgements are immutable, authenticated failure evidence,
+// even without a raw result_attempts row. Count exact attempts, not reports or
+// error strings: a zero-start between two material failures cannot erase one.
+// The unit-history and receipt/source keys keep admission metadata-only and
+// stop after the second match. A settling attempt may not yet be marked failed.
+export function progressiveCfdRepeatedMaterialFailureSql(alias = "unit", settlingAttemptAlias?: string) {
+  const unit = sql.identifier(alias);
+  const settlingToken = settlingAttemptAlias ? sql`${sql.identifier(settlingAttemptAlias)}.token` : sql`NULL::uuid`;
+  return sql`CASE WHEN ${unit}.attempts >= 2 AND ${unit}.recipe#>>'{selection,solver}' = 'rhoSimpleFoam'
+    AND ${unit}.state IN ('pending','gap','leased','blocked')
+    AND (${unit}.active_seconds < ${unit}.active_budget_seconds OR EXISTS (
+      SELECT 1 FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id = ${unit}.id
+        AND extension.state IN ('pending','claimed','consumed')
+        AND ${unit}.active_seconds < ${unit}.active_budget_seconds + extension.extension_seconds
+    )) THEN (
+    SELECT count(*) = 2 FROM (
+      SELECT history.token FROM progressive_cfd_attempts history
+      WHERE history.unit_id = ${unit}.id
+        AND ((history.outcome = 'failed' AND history.finished_at IS NOT NULL) OR history.token = ${settlingToken})
+        AND EXISTS (
+          SELECT 1 FROM progressive_remote_diagnostic_receipts diagnostic
+          JOIN progressive_remote_report_sources source ON source.sim_job_id = diagnostic.sim_job_id
+            AND source.sequence = diagnostic.sequence AND source.point_content_signature = diagnostic.point_content_signature
+          JOIN progressive_remote_report_inventories inventory ON inventory.sim_job_id = source.sim_job_id
+            AND inventory.sequence = source.sequence
+          WHERE diagnostic.sim_job_id = history.sim_job_id AND source.aoa_deg = ${unit}.aoa_deg
+            AND diagnostic.receipt->>'kind' = 'retained-progressive-diagnostic'
+            AND diagnostic.receipt->>'version' = '1' AND NOT (diagnostic.receipt ? 'failureKind')
+            AND diagnostic.receipt->>'executionId' = history.sim_job_id::text
+            AND diagnostic.receipt->>'sequence' = diagnostic.sequence::text
+            AND diagnostic.receipt->>'pointContentSignature' = diagnostic.point_content_signature
+            AND diagnostic.receipt->>'reportContentSignature' = inventory.report_content_signature
+        )
+      LIMIT 2
+    ) material_failures
+  ) ELSE false END`;
+}
+
 // A general retry cannot start the same material fallback again. A pending
 // budget extension resumes the exact checkpoint receipted from that plan.
 export function progressiveCfdMaterialPlanAllowsAttemptSql(
+  alias = "unit",
+  settlingAttemptAlias?: string,
+) {
+  return sql`(NOT ${progressiveCfdRepeatedMaterialFailureSql(alias, settlingAttemptAlias)}
+    AND ${progressiveCfdMaterialPlanConsumptionAllowsAttemptSql(alias, settlingAttemptAlias)})`;
+}
+
+// Settlement evaluates the diagnostic-history fence once beside this existing
+// plan-consumption guard, including the pending checkpoint exception.
+export function progressiveCfdMaterialPlanConsumptionAllowsAttemptSql(
   alias = "unit",
   settlingAttemptAlias?: string,
 ) {
