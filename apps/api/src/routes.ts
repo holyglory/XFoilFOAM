@@ -88,6 +88,7 @@ import {
   toMediumDTO,
 } from "./services/mediums";
 import { assembleSim } from "./services/sim";
+import { resolvePublicMediaAttempt } from "./services/sim-attempt";
 import { mediumGasModelForWrite } from "./services/medium-gas-model";
 import { refreshFlowConditionsForMedium } from "./services/medium-flow-refresh";
 import { assembleSolverWork } from "./services/solver-work";
@@ -1163,34 +1164,36 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
   });
 
   app.get("/api/results/:resultId/media", async (req, reply) => {
-    const { resultId } = req.params as { resultId: string };
-    const [result] = await db
-      .select({
-        id: results.id,
-        currentAttemptId: results.currentResultAttemptId,
-      })
-      .from(results)
-      .where(eq(results.id, resultId))
-      .limit(1);
-    if (!result) return reply.code(404).send({ error: "result not found" });
-    if (!result.currentAttemptId) return { items: [] };
+    const params = z.object({ resultId: z.string().uuid() }).safeParse(req.params);
+    const query = z.object({ resultAttemptId: z.string().uuid().optional() }).safeParse(req.query);
+    if (!params.success || !query.success)
+      return reply.code(400).send({ error: "invalid result or attempt id" });
+    const { resultId } = params.data;
+    const result = await resolvePublicMediaAttempt(resultId, query.data.resultAttemptId);
+    if (!result) return reply.code(404).send({ error: "result or attempt not found" });
+    if (!result.resultAttemptId) return { items: [] };
     const rows = await db
       .select()
       .from(resultMedia)
       .where(
         and(
           eq(resultMedia.resultId, resultId),
-          eq(resultMedia.resultAttemptId, result.currentAttemptId),
+          eq(resultMedia.resultAttemptId, result.resultAttemptId),
         ),
       );
     return {
       items: rows.map((row) => ({
         id: row.id,
+        resultId: row.resultId,
+        resultAttemptId: row.resultAttemptId,
         kind: row.kind,
         field: row.field,
         role: row.role,
         url: resultMediaUrl(row.id),
         mimeType: row.mimeType,
+        evidenceSha256: row.evidenceSha256,
+        sha256: row.sha256,
+        byteSize: row.byteSize,
         width: row.width,
         height: row.height,
         frameCount: row.frameCount,
@@ -1206,17 +1209,14 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
   });
 
   app.get("/api/results/:resultId/evidence", async (req, reply) => {
-    const { resultId } = req.params as { resultId: string };
-    const [result] = await db
-      .select({
-        id: results.id,
-        currentAttemptId: results.currentResultAttemptId,
-      })
-      .from(results)
-      .where(eq(results.id, resultId))
-      .limit(1);
-    if (!result) return reply.code(404).send({ error: "result not found" });
-    if (!result.currentAttemptId) {
+    const params = z.object({ resultId: z.string().uuid() }).safeParse(req.params);
+    const query = z.object({ resultAttemptId: z.string().uuid().optional() }).safeParse(req.query);
+    if (!params.success || !query.success)
+      return reply.code(400).send({ error: "invalid result or attempt id" });
+    const { resultId } = params.data;
+    const result = await resolvePublicMediaAttempt(resultId, query.data.resultAttemptId);
+    if (!result) return reply.code(404).send({ error: "result or attempt not found" });
+    if (!result.resultAttemptId) {
       return { artifacts: [], media: [], customRenders: [] };
     }
     const currentManifests = await db
@@ -1225,7 +1225,7 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
       .where(
         and(
           eq(solverEvidenceArtifacts.resultId, resultId),
-          eq(solverEvidenceArtifacts.resultAttemptId, result.currentAttemptId),
+          eq(solverEvidenceArtifacts.resultAttemptId, result.resultAttemptId),
           eq(solverEvidenceArtifacts.kind, "manifest"),
         ),
       );
@@ -1240,7 +1240,7 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
             eq(solverEvidenceArtifacts.resultId, resultId),
             eq(
               solverEvidenceArtifacts.resultAttemptId,
-              result.currentAttemptId,
+              result.resultAttemptId,
             ),
           ),
         ),
@@ -1250,7 +1250,7 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
         .where(
           and(
             eq(resultMedia.resultId, resultId),
-            eq(resultMedia.resultAttemptId, result.currentAttemptId),
+            eq(resultMedia.resultAttemptId, result.resultAttemptId),
           ),
         ),
       db
@@ -1270,7 +1270,7 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
         .where(
           and(
             eq(solverEvidenceArchives.resultId, resultId),
-            eq(solverEvidenceArchives.resultAttemptId, result.currentAttemptId),
+            eq(solverEvidenceArchives.resultAttemptId, result.resultAttemptId),
             eq(solverEvidenceArchives.state, "current"),
           ),
         ),
@@ -2149,7 +2149,7 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
           .send({ error: "stored media binding failed integrity validation" });
       }
       reply
-        .header("content-type", stored.mime)
+        .header("content-type", row.mimeType)
         .header("content-length", stored.size)
         .header("cache-control", "public, max-age=31536000, immutable");
       return reply.send(stored.stream);

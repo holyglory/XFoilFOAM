@@ -3,6 +3,9 @@ import {
   acquireResultEvidenceLock,
   acquireResultEvidenceLocks,
   assertSelectedResultMediaRepairFence,
+  pinSelectedResultMediaRepairScale,
+  SelectedResultMediaRepairContentionError,
+  withResultMediaRepairTransaction,
   completeSatisfiedResultMediaRepair,
   assertProgressiveCfdEvidenceJob,
   recordProgressiveCfdEvidence,
@@ -120,6 +123,19 @@ import {
 
 const execFileAsync = promisify(execFile);
 export const DEFAULT_RENDER_PROFILE_KEY = "default:v1:zoom2";
+
+// Read/render primitives only. The operator's separate unselected-attempt
+// recovery never enters default-scale repair, classification or publication.
+export {
+  manifestForAttempt as exactAttemptMediaManifest,
+  currentRemoteRenderPointer as exactAttemptMediaArchivePointer,
+  normalizeScale as normalizeAttemptMediaScale,
+  completeRenderedMediaForField as requireCompleteAttemptMedia,
+  storageKeyOf as attemptMediaStorageKey,
+  verifyRenderedMediaBytes as verifyAttemptMediaBytes,
+  probeVideoMetadata as probeAttemptMediaVideo,
+  localMediaPath as readableAttemptMediaPath,
+};
 
 /** Storage is still protecting the preceding presentation's local bytes.
  * Waiting for its independent reclaim must not spend a renderer attempt. */
@@ -790,7 +806,7 @@ async function requireMediaRepairWriteFence(
       AND ${resultMediaRepairs.resultAttemptId} = ${fence.resultAttemptId}
       AND ${resultMediaRepairs.state} = 'running'
       AND ${resultMediaRepairs.claimToken} = ${fence.claimToken}::uuid
-      AND ${resultMediaRepairs.claimExpiresAt} > now()
+      AND ${resultMediaRepairs.claimExpiresAt} > clock_timestamp()
       AND ${resultMediaRepairs.evidenceSignature} = ${fence.evidenceSignature}
     `,
     )
@@ -1019,8 +1035,7 @@ async function registerMedia(
   const object = objectStore ? await objectStore.putFile({
     localPath: resultMediaLocalPath(storageKey), mimeType, sha256: values.sha256, byteSize: values.byteSize,
   }) : null;
-  const stored = await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DB;
+  const stored = await withResultMediaRepairTransaction(db, fence.selectedRecoveryReceiptId, async (tx) => {
     await requireMediaRepairWriteFence(
       tx,
       fence,
@@ -3233,7 +3248,11 @@ async function withPeriodicMediaRepairHeartbeat<T>(
     if (heartbeatInFlight) return;
     heartbeatInFlight = true;
     void heartbeat()
-      .catch(rejectHeartbeat)
+      .catch(error => {
+        // A brief admission collision must not abandon an in-flight render
+        // (or hide its real failure). Every subsequent write fences again.
+        if (!(error instanceof SelectedResultMediaRepairContentionError)) rejectHeartbeat(error);
+      })
       .finally(() => {
         heartbeatInFlight = false;
       });
@@ -3703,8 +3722,7 @@ async function rebalanceRepairFieldScales(
       .orderBy(desc(fieldColorScales.version))
       .limit(1);
     const nextVersion = (latest?.version ?? 0) + 1;
-    const [created] = await opts.db.transaction(async (rawTx) => {
-      const tx = rawTx as unknown as DB;
+    const [created] = await withResultMediaRepairTransaction(opts.db, opts.repairFence.selectedRecoveryReceiptId, async (tx) => {
       await requireMediaRepairWriteFence(
         tx,
         opts.repairFence,
@@ -3786,6 +3804,7 @@ async function rebalanceRepairFieldScales(
       );
     }
   } catch (error) {
+    if (error instanceof SelectedResultMediaRepairContentionError) throw error;
     const reason =
       error instanceof Error
         ? error.message.slice(0, 500)
@@ -3820,8 +3839,7 @@ async function rebalanceRepairFieldScales(
     const batch = plans.slice(offset, offset + registrationConcurrency);
     for (const plan of batch) {
       if (!plan.created) continue;
-      await opts.db.transaction(async (rawTx) => {
-        const tx = rawTx as unknown as DB;
+      await withResultMediaRepairTransaction(opts.db, opts.repairFence.selectedRecoveryReceiptId, async (tx) => {
         await requireMediaRepairWriteFence(
           tx,
           opts.repairFence,
@@ -3856,6 +3874,11 @@ async function rebalanceRepairFieldScales(
           .update(fieldColorScales)
           .set({ active: true, status: "active", activatedAt: new Date() })
           .where(eq(fieldColorScales.id, plan.scale.id));
+        if (opts.repairFence.selectedRecoveryReceiptId) await pinSelectedResultMediaRepairScale(tx, {
+          repairId: opts.repairFence.repairId, resultId: opts.repairSource.id,
+          resultAttemptId: opts.repairFence.resultAttemptId,
+          recoveryReceiptId: opts.repairFence.selectedRecoveryReceiptId, scaleId: plan.scale.id,
+        });
       });
     }
     const registered = await Promise.allSettled(
@@ -3872,7 +3895,9 @@ async function rebalanceRepairFieldScales(
     // Let every fenced write finish before releasing the repair. A real error
     // outranks a storage wait; partial registration must not hide a failure.
     const failed = registered.filter((entry): entry is PromiseRejectedResult => entry.status === "rejected");
-    if (failed.length) throw (failed.find(entry => !(entry.reason instanceof ResultMediaStorageDependencyPendingError)) ?? failed[0]).reason;
+    if (failed.length) throw (failed.find(entry =>
+      !(entry.reason instanceof ResultMediaStorageDependencyPendingError) &&
+      !(entry.reason instanceof SelectedResultMediaRepairContentionError)) ?? failed[0]).reason;
     mediaCount += registered.reduce((sum, entry) => sum + (entry.status === "fulfilled" ? entry.value : 0), 0);
   }
   return mediaCount;
@@ -4304,7 +4329,7 @@ export async function repairDefaultMediaForStoredResult(opts: {
     `);
     if (waiting.length) throw new ResultMediaStorageDependencyPendingError();
   };
-  if (opts.repairFence) await opts.db.transaction(tx => checkStorage(tx as unknown as DB));
+  if (opts.repairFence) await withResultMediaRepairTransaction(opts.db, opts.repairFence.selectedRecoveryReceiptId, checkStorage);
   else await checkStorage(opts.db);
   const remote = await currentRemoteRenderPointer(
     opts.db,
@@ -4487,8 +4512,7 @@ export async function repairDefaultMediaForStoredResult(opts: {
     }
   };
   if (opts.repairFence) {
-    await opts.db.transaction(async (rawTx) => {
-      const tx = rawTx as unknown as DB;
+    await withResultMediaRepairTransaction(opts.db, opts.repairFence.selectedRecoveryReceiptId, async (tx) => {
       await requireMediaRepairWriteFence(
         tx,
         opts.repairFence!,
@@ -4632,8 +4656,7 @@ export async function repairDefaultMediaForStoredResult(opts: {
       );
   };
   if (opts.repairFence) {
-    await opts.db.transaction(async (rawTx) => {
-      const tx = rawTx as unknown as DB;
+    await withResultMediaRepairTransaction(opts.db, opts.repairFence.selectedRecoveryReceiptId, async (tx) => {
       await requireMediaRepairWriteFence(
         tx,
         opts.repairFence!,
@@ -4658,8 +4681,8 @@ export async function verifyStoredDefaultMediaForResult(
   resultAttemptId: string,
   opts: { selectedRecoveryReceiptId?: string } = {},
 ): Promise<number> {
-  if (opts.selectedRecoveryReceiptId) await db.transaction(async rawTx=>{
-    await assertSelectedResultMediaRepairFence(rawTx as unknown as DB, {
+  if (opts.selectedRecoveryReceiptId) await withResultMediaRepairTransaction(db,opts.selectedRecoveryReceiptId,async tx=>{
+    await assertSelectedResultMediaRepairFence(tx, {
       resultId,resultAttemptId,recoveryReceiptId:opts.selectedRecoveryReceiptId!,
     });
   });

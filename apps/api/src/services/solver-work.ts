@@ -80,6 +80,7 @@ export interface SolverWorkReview {
 
 export interface SolverWorkPointStateRow {
   resultId?: string | null;
+  resultAttemptId?: string | null;
   status?: string | null;
   source?: string | null;
   regime?: "rans" | "urans" | string | null;
@@ -267,6 +268,10 @@ type AttemptRow = {
   fidelity: string | null;
   status: string;
   valid_for_polar: boolean;
+  classification_state: string | null;
+  classification_reasons: string[] | null;
+  superseded_by_result_id: string | null;
+  media_repair_state: string | null;
   error: string | null;
   quality_warnings: string[] | null;
   created_at: Date | string;
@@ -585,6 +590,7 @@ function plainForPoint(
   state: SolverWorkState,
   gate: SolverWorkGate | null,
   recoveryOutcome?: string | null,
+  evidenceLabel = "Solver",
 ): string {
   if (gate?.detail === UNCLASSIFIED_EVIDENCE_DETAIL) {
     return "Classification missing; excluded from the polar. Engineering action required.";
@@ -642,10 +648,10 @@ function plainForPoint(
         : "This point was excluded after review and is not used in the stored polar.";
     case "blocked":
       return gate
-        ? `FAST evidence is unavailable because the ${gate.name} did not pass.`
-        : "FAST evidence is unavailable and remains unpublished.";
+        ? `${evidenceLabel} evidence is unavailable because the ${gate.name} did not pass.`
+        : `${evidenceLabel} evidence is unavailable and remains unpublished.`;
     case "superseded":
-      return "A higher-fidelity result replaced this point, and the replacement is used instead.";
+      return "This stored attempt was superseded; its history remains available.";
   }
 }
 
@@ -672,8 +678,8 @@ function attemptProblemRow(attempt: AttemptRow): SolverProblemRow {
     status: attempt.status,
     regime: attempt.regime,
     fidelity: attempt.fidelity,
-    classificationState: null,
-    classificationReasons: null,
+    classificationState: attempt.classification_state,
+    classificationReasons: attempt.classification_reasons,
     precalcObligationState: null,
     openRequest: null,
     error: attempt.error,
@@ -681,7 +687,9 @@ function attemptProblemRow(attempt: AttemptRow): SolverProblemRow {
   };
 }
 
-function attemptLabelBase(attempt: AttemptRow): string {
+function attemptLabelBase(
+  attempt: Pick<SolverWorkPointStateRow, "fidelity" | "regime">,
+): string {
   const fidelity = normalizeFidelity(attempt.fidelity, attempt.regime);
   if (fidelity === "rans") return "RANS";
   if (fidelity === "urans_precalc") return "FAST";
@@ -735,38 +743,70 @@ function chainForPoint(
     return [{ label: "Media unavailable", tone: "blocked" }];
   }
   if (attempts.length > 0) {
-    return attempts.map((attempt, index) => {
+    return attempts.map((attempt) => {
       const labelBase = attemptLabelBase(attempt);
+      const selected = attempt.id === row.resultAttemptId;
+      const history = selected ? "" : " (unselected attempt)";
+      if (attempt.media_repair_state === "blocked") {
+        return {
+          label: `${labelBase} media unavailable${history}`,
+          tone: "blocked",
+        };
+      }
       if (
-        attempt.valid_for_polar &&
-        attempt.source_geometry_compatible !== false
+        ["pending", "running", "retry_wait"].includes(
+          attempt.media_repair_state ?? "",
+        )
       ) {
-        return { label: `${labelBase} accepted`, tone: "ok" };
+        return {
+          label: `${labelBase} repairing stored media${history}`,
+          tone: "ladder",
+        };
+      }
+      if (
+        attempt.classification_state === "superseded_by_urans" &&
+        attempt.superseded_by_result_id
+      ) {
+        return { label: `${labelBase} superseded${history}`, tone: "neutral" };
+      }
+      if (
+        attempt.status === "done" &&
+        !attempt.error &&
+        attempt.classification_state === "accepted" &&
+        attempt.valid_for_polar &&
+        attempt.source_geometry_compatible === true &&
+        (!selected || state === "verified" || state === "provisional")
+      ) {
+        return { label: `${labelBase} accepted${history}`, tone: "ok" };
       }
 
       const problem = attemptProblemRow(attempt);
       if (isCriticalSystemProblem(problem)) {
-        return { label: `${labelBase} system issue`, tone: "blocked" };
+        return { label: `${labelBase} system issue${history}`, tone: "blocked" };
       }
 
       if (isRansProblem(problem)) {
-        const laterUrans = attempts
-          .slice(index + 1)
-          .some(
-            (candidate) =>
-              normalizeFidelity(candidate.fidelity, candidate.regime) !==
-                "rans" && candidate.regime === "urans",
-          );
-        return state === "ladder" || laterUrans || hasAutomaticFastHandoff(row)
+        // A later URANS row alone does not prove that this RANS attempt was
+        // superseded. Only the current owner can report a live FAST handoff.
+        return selected && (state === "ladder" || hasAutomaticFastHandoff(row))
           ? { label: "RANS → FAST", tone: "ladder" }
-          : { label: "RANS system issue", tone: "blocked" };
+          : { label: `RANS system issue${history}`, tone: "blocked" };
       }
 
-      const isLast = index === attempts.length - 1;
-      if (state === "blocked" && isLast) {
+      if (state === "blocked" && selected) {
         return { label: `${labelBase} unavailable`, tone: "blocked" };
       }
-      return { label: `${labelBase} retry`, tone: "ladder" };
+      if (
+        !selected &&
+        (attempt.status === "failed" ||
+          attempt.classification_state === "rejected" ||
+          (attempt.status === "done" &&
+            (!hasKnownClassification(attempt.classification_state) ||
+              attempt.source_geometry_compatible !== true)))
+      ) {
+        return { label: `${labelBase} unavailable${history}`, tone: "blocked" };
+      }
+      return { label: `${labelBase} retry${history}`, tone: "ladder" };
     });
   }
   if (state === "queued") return [{ label: "Queued", tone: "neutral" }];
@@ -810,6 +850,7 @@ function makePoint(
 ): SolverWorkPoint {
   const stateRow: SolverWorkPointStateRow = {
     resultId: row.result_id,
+    resultAttemptId: row.result_attempt_id,
     status: row.status,
     source: row.source,
     regime: row.regime,
@@ -840,7 +881,12 @@ function makePoint(
   // A "deciding gate" only exists for states a gate actually decided; benign
   // disclosures on verified rows (e.g. "converged (oscillating steady…)")
   // must not render as a gate verdict in the popover.
-  const repairGate: SolverWorkGate | null = row.media_repair_state
+  const repairGate: SolverWorkGate | null = [
+    "pending",
+    "running",
+    "retry_wait",
+    "blocked",
+  ].includes(row.media_repair_state ?? "")
     ? {
         name: "frame recorder",
         detail:
@@ -893,7 +939,12 @@ function makePoint(
     cl: opts.derivedBySymmetry ? negated(cl) : cl,
     cd,
     cm: opts.derivedBySymmetry ? negated(cm) : cm,
-    plain: plainForPoint(state, gate, row.precalc_obligation_last_outcome),
+    plain: plainForPoint(
+      state,
+      gate,
+      row.precalc_obligation_last_outcome,
+      attemptLabelBase(stateRow),
+    ),
     gate,
     gates,
     reviewed: row.review_verdict === "exclude",
@@ -1052,7 +1103,9 @@ async function loadResultRows(
      AND selected_attempt.result_id = r.id
     LEFT JOIN result_classifications rc
       ON rc.result_attempt_id = selected_attempt.id
-    LEFT JOIN result_media_repairs rmr ON rmr.result_id = r.id
+    LEFT JOIN result_media_repairs rmr
+      ON rmr.result_id = r.id
+     AND rmr.result_attempt_id = selected_attempt.id
     LEFT JOIN sim_precalc_obligations precalc_obligation
       ON precalc_obligation.airfoil_id = r.airfoil_id
      AND precalc_obligation.revision_id = r.simulation_preset_revision_id
@@ -1149,7 +1202,9 @@ async function loadCampaignPointRows(
      AND selected_attempt.result_id = r.id
     LEFT JOIN result_classifications rc
       ON rc.result_attempt_id = selected_attempt.id
-    LEFT JOIN result_media_repairs rmr ON rmr.result_id = r.id
+    LEFT JOIN result_media_repairs rmr
+      ON rmr.result_id = r.id
+     AND rmr.result_attempt_id = selected_attempt.id
     LEFT JOIN sim_precalc_obligations precalc_obligation
       ON precalc_obligation.airfoil_id = p.airfoil_id
      AND precalc_obligation.revision_id = p.revision_id
@@ -1191,14 +1246,19 @@ async function loadAttempts(
 ): Promise<Map<string, AttemptRow[]>> {
   if (resultIds.length === 0) return new Map();
   const rows = (await db.execute(sql`
-    SELECT id, source::text AS source, evidence_payload -> 'mesh_recovery_version' AS mesh_recovery_version,
-           result_id, regime::text AS regime,
-           evidence_payload ->> 'fidelity' AS fidelity,
-           status::text AS status, valid_for_polar,
-           error, quality_warnings, "createdAt" AS created_at
-    FROM result_attempts
-    WHERE result_id = ANY(${`{${resultIds.join(",")}}`}::uuid[])
-    ORDER BY "createdAt" ASC
+    SELECT a.id, a.source::text AS source, a.evidence_payload -> 'mesh_recovery_version' AS mesh_recovery_version,
+           a.result_id, a.regime::text AS regime,
+           a.evidence_payload ->> 'fidelity' AS fidelity,
+           a.status::text AS status, a.valid_for_polar,
+           rc.state::text AS classification_state, rc.reasons AS classification_reasons,
+           rc.superseded_by_result_id, rmr.state AS media_repair_state,
+           a.error, a.quality_warnings, a."createdAt" AS created_at
+    FROM result_attempts a
+    LEFT JOIN result_classifications rc ON rc.result_attempt_id = a.id
+    LEFT JOIN result_media_repairs rmr
+      ON rmr.result_id = a.result_id AND rmr.result_attempt_id = a.id
+    WHERE a.result_id = ANY(${`{${resultIds.join(",")}}`}::uuid[])
+    ORDER BY a."createdAt" ASC, a.id ASC
   `)) as unknown as AttemptRow[];
   const geometryCompatibility = await solverGeometryCompatibility(
     db,

@@ -41,10 +41,15 @@ import type { SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
 import { and, desc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
 
 import { db } from "../db";
-import { currentRenderManifest, remoteRenderAuthorities } from "../render-target";
+import {
+  currentRenderManifest,
+  exactAttemptManifest,
+  remoteRenderAuthorities,
+} from "../render-target";
 import { mediaStore, resultMediaUrl } from "../media-store";
 import { readStoredForceHistory } from "../solver-history-reader";
 import { readSelectedAttemptDetailFields } from "../selected-attempt-detail-fields";
+import { publicSimAttemptVisibleSql } from "./sim-attempt";
 
 type ReviewDisclosure = {
   verdict: "exclude";
@@ -313,6 +318,101 @@ function recordedUransFlowOutcome(
   return periodic ? "periodic" : null;
 }
 
+type StoredMediaRow = typeof resultMedia.$inferSelect;
+type StoredFieldMedia = FieldMedia & Pick<StoredMediaRow,
+  "id" | "mimeType" | "sha256" | "byteSize" | "renderProfileKey" | "evidenceSha256"
+> & {
+  resultId: string;
+  resultAttemptId: string;
+  imageId?: string;
+  imageMimeType?: string;
+  meanId?: string;
+  meanMimeType?: string;
+  videoId?: string;
+  videoMimeType?: string;
+};
+
+/** Each field uses one profile, manifest and scale across all playback roles. */
+function storedFieldMediaOf(
+  rows: StoredMediaRow[],
+  scales: Array<typeof fieldColorScales.$inferSelect>,
+  attempt: Pick<DetailAttempt, "id" | "resultId">,
+  selected: boolean,
+  manifestSha256: string | null,
+): Partial<Record<FieldId, StoredFieldMedia>> {
+  const media: Partial<Record<FieldId, StoredFieldMedia>> = {};
+  const preferred = (row: StoredMediaRow) => selected
+    ? row.renderProfileKey === "default:v1:zoom2"
+    : row.renderProfileKey.startsWith(`attempt-media:v1:${attempt.id}:`);
+  const candidates = rows.filter(row =>
+    row.resultId === attempt.resultId && row.resultAttemptId === attempt.id &&
+    row.field !== null && Object.hasOwn(ENGINE_TO_FIELD, row.field) &&
+    row.mimeType.startsWith(`${row.kind}/`) &&
+    (row.evidenceSha256 === null || row.evidenceSha256 === manifestSha256),
+  ).sort((left, right) =>
+    Number(preferred(right)) - Number(preferred(left)) ||
+    right.createdAt.getTime() - left.createdAt.getTime() || left.id.localeCompare(right.id),
+  );
+  const groups = new Map<string, StoredMediaRow[]>();
+  for (const row of candidates) {
+    const key = JSON.stringify([row.field, row.renderProfileKey, row.evidenceSha256,
+      row.colorScaleId, row.colorScaleVersion, row.scaleVmin, row.scaleVmax, row.scalePolicy]);
+    const group = groups.get(key) ?? [];
+    group.push(row);
+    groups.set(key, group);
+  }
+  const scaleById = new Map(scales.map(scale => [scale.id, scale]));
+  for (const group of groups.values()) {
+    const field = ENGINE_TO_FIELD[group[0]!.field!];
+    if (media[field]) continue;
+    const image = group.find(row => row.kind === "image" && row.role === "instantaneous");
+    const video = group.find(row => row.kind === "video" && row.role === "instantaneous");
+    const mean = group.find(row => row.kind === "image" && row.role === "mean");
+    const primary = video ?? image ?? mean ?? group[0]!;
+    const entry: StoredFieldMedia = {
+      id: primary.id,
+      resultId: primary.resultId,
+      resultAttemptId: attempt.id,
+      field,
+      kind: primary.kind,
+      url: resultMediaUrl(primary.id),
+      mimeType: primary.mimeType,
+      sha256: primary.sha256,
+      byteSize: primary.byteSize,
+      renderProfileKey: primary.renderProfileKey,
+      evidenceSha256: primary.evidenceSha256,
+    };
+    if (image) {
+      entry.imageId = image.id;
+      entry.imageUrl = resultMediaUrl(image.id);
+      entry.imageMimeType = image.mimeType;
+    }
+    if (video) {
+      entry.videoId = video.id;
+      entry.videoUrl = resultMediaUrl(video.id);
+      entry.videoMimeType = video.mimeType;
+    }
+    if (mean) {
+      entry.meanId = mean.id;
+      entry.meanUrl = resultMediaUrl(mean.id);
+      entry.meanMimeType = mean.mimeType;
+    }
+    const scale = primary.colorScaleId ? scaleById.get(primary.colorScaleId) : null;
+    if (scale && scale.field === primary.field && scale.renderProfileKey === primary.renderProfileKey) {
+      entry.scale = {
+        mode: "track",
+        vmin: primary.scaleVmin ?? scale.vmin,
+        vmax: primary.scaleVmax ?? scale.vmax,
+        policy: primary.scalePolicy ?? scale.scalePolicy,
+        version: primary.colorScaleVersion ?? scale.version,
+        status: scale.status,
+      };
+    }
+    media[field] = entry;
+  }
+  return media;
+}
+
 async function solvedDetail(
   name: string,
   re: number,
@@ -321,6 +421,9 @@ async function solvedDetail(
 ): Promise<SimulationDetailWithReview | null> {
   const attempt = r.selectedAttempt;
   if (
+    attempt.resultId !== r.id || attempt.airfoilId !== r.airfoilId ||
+    attempt.bcId !== r.bcId || attempt.aoaDeg !== r.aoaDeg ||
+    attempt.simulationPresetRevisionId !== r.simulationPresetRevisionId ||
     (!observation &&
       (!finiteStored(r.cl) || !finiteStored(r.cd) || r.cd <= 0)) ||
     !finiteStored(re) ||
@@ -331,7 +434,6 @@ async function solvedDetail(
   const cl = r.cl;
   const cd = r.cd;
   const review = await pointStage("review", activeReviewVerdict(db, r.id));
-  const media: Partial<Record<FieldId, FieldMedia>> = {};
   const mediaCandidates = await pointStage("media", db
     .select({
       media: resultMedia,
@@ -379,38 +481,6 @@ async function solvedDetail(
         .from(fieldColorScales)
         .where(inArray(fieldColorScales.id, scaleIds)))
     : [];
-  const scaleById = new Map(scales.map((scale) => [scale.id, scale]));
-  for (const mrow of rows) {
-    const field = mrow.field ? ENGINE_TO_FIELD[mrow.field] : undefined;
-    if (!field) continue;
-    const entry = (media[field] ??= { kind: mrow.kind, url: "" });
-    const scale = mrow.colorScaleId ? scaleById.get(mrow.colorScaleId) : null;
-    if (scale && !entry.scale) {
-      entry.scale = {
-        mode: "track",
-        vmin: mrow.scaleVmin ?? scale.vmin,
-        vmax: mrow.scaleVmax ?? scale.vmax,
-        policy: mrow.scalePolicy ?? scale.scalePolicy,
-        version: mrow.colorScaleVersion ?? scale.version,
-        status: scale.status,
-      };
-    }
-    if (mrow.role === "mean") {
-      entry.meanUrl = resultMediaUrl(mrow.id);
-    } else if (mrow.kind === "video") {
-      // URANS stores both an instantaneous PNG and an MP4 for the same field.
-      // The live pane must prefer the animation; the PNG remains a fallback.
-      entry.kind = mrow.kind;
-      entry.url = resultMediaUrl(mrow.id);
-      entry.videoUrl = entry.url;
-    } else if (!entry.url) {
-      entry.kind = mrow.kind;
-      entry.url = resultMediaUrl(mrow.id);
-      entry.imageUrl = entry.url;
-    } else if (!entry.imageUrl) {
-      entry.imageUrl = resultMediaUrl(mrow.id);
-    }
-  }
   // The modal needs the immutable archive and a concise scientific evidence
   // index, not thousands of individual tar members. A legacy result can own
   // 2,000+ time-directory rows; serializing those made the browser spend tens
@@ -544,6 +614,9 @@ async function solvedDetail(
         }
       : null;
   const frameTrack = frameTrackDetailOf(r, frameArtifacts);
+  const storedManifest = exactAttemptManifest(r, attempt, evidenceRows);
+  const media = storedFieldMediaOf(rows, scales, attempt,
+    r.currentResultAttemptId === attempt.id, storedManifest?.sha256 ?? null);
   const manifest = currentRenderManifest(r, attempt, evidenceRows);
   let renderTarget: SimulationDetail["renderTarget"] = null;
   if (manifest && rows.some(row => row.field && Object.hasOwn(ENGINE_TO_FIELD, row.field) &&
@@ -558,12 +631,11 @@ async function solvedDetail(
   return {
     renderTarget,
     resultId: r.id,
+    resultAttemptId: attempt.id,
     numericalConvergence: r.converged ?? null,
     uransFlowOutcome: recordedUransFlowOutcome(r, frameTrack),
     status: observation ? "evidence" : "solved",
-    ...(observation
-      ? { observation, resultAttemptId: attempt.id }
-      : {}),
+    ...(observation ? { observation } : {}),
     regime: r.unsteady ? "stalled" : "attached",
     airfoilName: name,
     alpha: r.aoaDeg,
@@ -694,46 +766,7 @@ export async function assembleSim(
         and(
           eq(results.id, resultId),
           eq(results.airfoilId, a.id),
-          sql`EXISTS (
-        SELECT 1 FROM progressive_cfd_evidence evidence
-        JOIN progressive_cfd_attempts attempt ON attempt.token = evidence.attempt_token
-        JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
-        JOIN progressive_work work ON work.id = unit.work_id
-        JOIN progressive_generations generation ON generation.id = work.generation_id
-        JOIN calculation_epochs epoch ON epoch.id = generation.epoch_id AND epoch.current
-        JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
-        WHERE evidence.result_attempt_id = ${resultAttemptId}::uuid
-          AND attempt.sim_job_id = ${resultAttempts.simJobId}
-          AND ((generation.status <> 'cancelled' OR EXISTS (
-            SELECT 1 FROM progressive_recipe_adoptions adoption
-            JOIN progressive_generations successor ON successor.id=adoption.generation_id
-            JOIN progressive_generation_targets inherited ON inherited.generation_id=successor.id AND inherited.target_id=work.target_id
-            WHERE generation.id=ANY(adoption.previous_generation_ids)
-              AND adoption.epoch_id=epoch.id AND successor.epoch_id=epoch.id
-              AND adoption.campaign_id=campaign.id AND successor.campaign_id=campaign.id
-              AND adoption.plan_revision_id=campaign.current_plan_revision_id
-              AND successor.plan_revision_id=campaign.current_plan_revision_id AND successor.status<>'cancelled'
-          )) AND generation.plan_revision_id = campaign.current_plan_revision_id
-          AND campaign.status IN ('active', 'attention', 'paused', 'completed')
-          OR EXISTS (
-            SELECT 1 FROM progressive_polar_model_evidence member
-            JOIN progressive_polar_models model ON model.id = member.model_id
-            JOIN progressive_polar_fit_work fit ON fit.model_id = model.id
-              AND fit.prediction_id = model.prediction_id AND fit.state = 'ready'
-            JOIN neuralfoil_predictions prediction ON prediction.id = model.prediction_id
-              AND prediction.epoch_id = epoch.id AND prediction.target_id = work.target_id
-            WHERE member.result_attempt_id = ${resultAttemptId}::uuid
-              AND member.attempt_token = attempt.token
-              AND prediction.id = (
-                SELECT latest.id FROM neuralfoil_predictions latest
-                WHERE latest.target_id = work.target_id AND latest.epoch_id = epoch.id
-                ORDER BY latest.created_at DESC, latest.id LIMIT 1
-              )
-              AND model.response->'estimate'->'contributors' @> jsonb_build_array(
-                jsonb_build_object('result_id', ${resultId}::text, 'attempt_id', ${resultAttemptId}::text)
-              )
-          ))
-      )`,
+          publicSimAttemptVisibleSql(resultId, resultAttemptId),
         ),
       )
       .limit(1));
