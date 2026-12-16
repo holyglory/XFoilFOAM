@@ -242,6 +242,14 @@ export async function verifyDiagnosticMirror(
     }
     // Corrupt each independently read signed source without bypassing the
     // database's immutable-report writer. Both report hashes must be checked.
+    const shape = JSON.stringify({
+      points: sources.length,
+      first: staged.report.sequence,
+      delivery: deliverySequence,
+      gap: last.report.sequence - staged.report.sequence,
+      heartbeats: sealedReports.filter((r) => r.report.result === null).map((r) => r.report.sequence),
+      terminal: last.report.sequence,
+    });
     for (const sealed of sealedReports) {
       const sequence = sealed.report.sequence;
       const heartbeat = sealed.report.result === null;
@@ -255,6 +263,7 @@ export async function verifyDiagnosticMirror(
         ...(chain ? ["restart", "early terminal", "regressed progress", "projection"] : []),
       ];
       for (const fault of faults) {
+        const context = `diagnostic shape=${shape}, sequence=${sequence}, fault=${fault}`;
         const competing = structuredClone(sealed.report);
         if (fault === "restart") competing.status.started_at = "2026-11-10T11:00:00Z";
         else if (fault === "early terminal") {
@@ -269,7 +278,7 @@ export async function verifyDiagnosticMirror(
         } else if (heartbeat) competing.result = staged.report.result;
         else competing.result!.polars[0]!.attempts![0]!.error = "different signed failure";
         const competingSignature = analysisContentHash(competing);
-        const altered = new Proxy(db, {
+        const altered = (connection: DB) => new Proxy(connection, {
           get(target, property) {
             if (property === "execute")
               return async (query: SQL) => {
@@ -322,12 +331,51 @@ export async function verifyDiagnosticMirror(
         // at zero progress; those are not corruptions of their own position.
         if ((fault === "early terminal" && sequence === last.report.sequence) ||
           (fault === "regressed progress" && sequence === staged.report.sequence)) continue;
-        const rejected = await readTerminalDiagnostics(altered, id, envelope, terminal);
+        const rejected = await readTerminalDiagnostics(altered(db), id, envelope, terminal);
         if (fault === "point" && !heartbeat && sources.length > 1 &&
-          sequence !== staged.report.sequence && sequence !== deliverySequence && sequence !== last.report.sequence) {
-          expect(rejected.pins).toHaveLength(sources.length - 1);
-          expect(rejected.pins.some((pin) => pin.point === point)).toBe(false);
-        } else expect(rejected).toEqual({ pins: [], signature: null });
+          sequence !== staged.report.sequence && sequence !== last.report.sequence) {
+          // Changing one repeated point leaves its siblings proved. Their
+          // receipt digest covers only those survivors, never the full set.
+          const expectedPins = sources.map((s, index) => ({
+            point: s.contentSignature, attempt: attemptIds[index]!,
+          })).slice(1).sort((a, b) => a.point < b.point ? -1 : a.point > b.point ? 1 : 0);
+          expect(rejected.pins, `${context}: surviving pin count`).toHaveLength(sources.length - 1);
+          expect(rejected.pins.map(({ point, attempt }) => ({ point, attempt })),
+            `${context}: surviving point/attempt identities`).toEqual(expectedPins);
+          expect(rejected.pins.some((pin) => pin.point === point || pin.attempt === attemptId),
+            `${context}: changed point and attempt must be excluded`).toBe(false);
+          const [expected] = await db.execute(sql`SELECT encode(sha256(string_agg(
+              sha256(convert_to(h.receipt::text,'UTF8')),''::bytea ORDER BY h.point_content_signature COLLATE "C")),
+              'hex') AS signature FROM progressive_worker_hub_receipts h
+            WHERE h.sim_job_id=${id}::uuid AND h.point_content_signature<>${point}`);
+          expect(rejected.signature, `${context}: non-null survivor digest`).toMatch(/^[0-9a-f]{64}$/);
+          expect(rejected.signature, `${context}: exact survivor digest`).toBe(expected!.signature);
+          expect(rejected.signature, `${context}: incomplete digest differs from full hub proof`)
+            .not.toBe(hub.terminalReceipt!.diagnosticReceiptSetSignature);
+          const snapshot = (c: DB) => c.execute(sql`SELECT to_jsonb(p) AS promise,to_jsonb(j) AS job,
+            (SELECT jsonb_agg(to_jsonb(point) ORDER BY point.aoa_deg)
+              FROM sync_sweep_promise_points point WHERE point.promise_id=p.id) AS points,
+            (SELECT jsonb_agg(to_jsonb(i)) FROM progressive_worker_submission_intents i WHERE i.sim_job_id=j.id) AS intent,
+            (SELECT jsonb_agg(to_jsonb(s)) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id=j.id) AS stop,
+            (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id=j.id) AS attempts,
+            (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id=j.id) AS results,
+            (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence)
+              FROM progressive_worker_reports r WHERE r.sim_job_id=j.id) AS reports,
+            (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.sequence)
+              FROM progressive_worker_evidence_receipts e WHERE e.sim_job_id=j.id) AS staging,
+            (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.sequence,a.result_attempt_id)
+              FROM progressive_worker_evidence_attempts a WHERE a.sim_job_id=j.id) AS associations,
+            (SELECT jsonb_agg(to_jsonb(h) ORDER BY h.point_content_signature COLLATE "C")
+              FROM progressive_worker_hub_receipts h WHERE h.sim_job_id=j.id) AS receipts,
+            (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.point_content_signature COLLATE "C")
+              FROM progressive_worker_archive_receipts a WHERE a.sim_job_id=j.id) AS archives
+            FROM sync_sweep_promises p JOIN sim_jobs j ON j.id=${id}::uuid WHERE p.id=${envelope.promiseId}::uuid`);
+          await fork(async (c) => {
+            const before = await snapshot(c);
+            expect((await run(altered(c))).outcome, `${context}: partial proof cannot release ownership`).toBe("unsettled");
+            expect(await snapshot(c), `${context}: reservation ownership and stored evidence remain unchanged`).toEqual(before);
+          });
+        } else expect(rejected, context).toEqual({ pins: [], signature: null });
       }
       await fork(async (c) => {
         expect(

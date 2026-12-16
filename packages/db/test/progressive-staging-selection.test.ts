@@ -882,18 +882,23 @@ it.each(["source", "keys"] as const)("gives named skipped snapshots a bounded tu
     for (let turn=0;turn<3;turn++) expect(priority.next(false)).toBeUndefined();
     const hint = priority.next(false)!;
     expect(hint).toMatchObject(identity);
-    const pick = (active: boolean, selected = hint) => db.execute(progressiveStagingSelectionSql(active, selected));
+    // Raw int8 sequences may be strings; compare exact decimal identities
+    // without converting through a potentially lossy JavaScript number.
+    const pick = async (active: boolean, selected = hint) =>
+      Array.from(await db.execute(progressiveStagingSelectionSql(active, selected)), row => ({
+        ...row, sim_job_id: row.sim_job_id, sequence: String(row.sequence),
+      }));
     const [old] = await db.execute(progressiveStagingSelectionSql(false));
     expect(old.sim_job_id).not.toBe(identity.executionId);
-    expect((await pick(false))[0]).toMatchObject({ sim_job_id: identity.executionId, sequence: 15 });
+    expect((await pick(false))[0]).toMatchObject({ sim_job_id: identity.executionId, sequence: "15" });
     for (let sequence=64;sequence<68;sequence++) {
       await db.execute(sql`INSERT INTO progressive_worker_reports
         SELECT id,${sequence},clock_timestamp(),repeat('a',64),'{"result":{}}'::jsonb,NULL,
           timestamptz '2026-02-01T00:00:00Z'+${sequence}*interval '1 second' FROM priority_jobs WHERE variant='fresh'`);
       if (reads === "keys") await db.execute(sql`INSERT INTO fixture_staging_keys
         SELECT sim_job_id,sequence,created_at,stopped_engine_job_id FROM progressive_worker_reports WHERE sequence=${sequence}`);
-      expect((await pick(true))[0].sequence).toBe(sequence);
-      expect((await pick(false))[0]).toMatchObject({ sim_job_id: identity.executionId, sequence: 15 });
+      expect((await pick(true))[0].sequence).toBe(String(sequence));
+      expect((await pick(false))[0]).toMatchObject({ sim_job_id: identity.executionId, sequence: "15" });
     }
     const [measured] = await db.execute(sql`EXPLAIN (ANALYZE,FORMAT JSON) ${progressiveStagingSelectionSql(false,hint)}`);
     const nodes = [(measured["QUERY PLAN"] as { Plan: Record<string,unknown> }[])[0].Plan];
@@ -941,7 +946,7 @@ it.each(["source", "keys"] as const)("gives named skipped snapshots a bounded tu
       .toEqual(await db.execute(progressiveStagingSelectionSql(false)));
     await db.execute(sql`DELETE FROM progressive_worker_evidence_receipts WHERE sim_job_id IN (SELECT id FROM priority_jobs WHERE variant='live-stop')`);
     const [stop] = await pick(false);
-    expect(stop).toMatchObject({ sequence: 63 });
+    expect(stop).toMatchObject({ sequence: "63" });
     expect(stop.sim_job_id).not.toBe(identity.executionId);
   });
 });

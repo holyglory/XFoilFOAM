@@ -551,8 +551,10 @@ describe("slow sweeper phase diagnostics", () => {
 
   it.each(["setup", "sample", "completion", "logging"] as const)(
     "preserves the application error when diagnostic %s fails", async (stage) => {
-      let elapsed = 0;
-      const scope = diagnosticFixture(() => elapsed);
+      let stalledMs = 0;
+      // Keep elapsed time moving with fake timers after the simulated stall,
+      // including the rate-limited trailing report after a sampling failure.
+      const scope = diagnosticFixture(() => Date.now() + stalledMs);
       const error = new Error("original-application-error");
       if (stage === "setup") scope.histogram.enable.mockImplementation(() => { throw new Error("diagnostic"); });
       if (stage === "sample") Object.defineProperty(scope.histogram, "count", {
@@ -562,14 +564,18 @@ describe("slow sweeper phase diagnostics", () => {
       let reject!: (reason: Error) => void;
       const work = scope.observe("local_claim", () => new Promise<void>((_resolve, fail) => { reject = fail; }));
       const rejected = expect(work).rejects.toBe(error);
-      elapsed = 2500;
+      stalledMs = 2500;
       if (stage === "sample") await vi.advanceTimersByTimeAsync(100);
       if (stage === "completion") scope.utilization.mockImplementation(() => { throw new Error("diagnostic"); });
       reject(error);
       await rejected;
       expect(scope.histogram.disable).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(stage === "sample" ? 1 : 0);
       await vi.advanceTimersByTimeAsync(30_000);
       expect(vi.getTimerCount()).toBe(0);
+      if (stage === "sample") expect(scope.events()).toEqual([expect.objectContaining({
+        phase: "local_claim", active: 0, completed: 1, failed: 1, slowCompleted: 1, sample: null,
+      })]);
     },
   );
 
