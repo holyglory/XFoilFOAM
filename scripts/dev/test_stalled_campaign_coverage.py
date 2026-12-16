@@ -358,16 +358,40 @@ def add_r14_cases(suite, profile):
     return suite
 
 
+# Independent names: deleting a verifier requirement must not delete its fixture.
+TERMINAL_MIRROR_BASE_CASES = [
+    ("terminal-mirror-signatures", "closes only cutoff-matched, stopped, delivery-settled local ownership (normalized true, diagnostic true)"),
+    ("terminal-mirror-signatures", "closes only cutoff-matched, stopped, delivery-settled local ownership (normalized false, diagnostic false)"),
+    ("terminal-mirror-signatures", "closes only cutoff-matched, stopped, delivery-settled local ownership (normalized false, diagnostic true)"),
+]
+TERMINAL_MIRROR_SPLIT_CASES = [
+    ("terminal-mirror-short-eight-point-heartbeat", "settles independent short diagnostic repeats (eight-point heartbeat)"),
+    ("terminal-mirror-short-five-step-gap", "settles independent short diagnostic repeats (five-step gap)"),
+    ("terminal-mirror-short-heartbeat-join", "settles independent short diagnostic repeats (heartbeat join)"),
+    ("terminal-mirror-short-eight-step-boundary", "settles independent short diagnostic repeats (eight-step boundary)"),
+    ("terminal-mirror-short-nine-step-delivery-refusal", "settles independent short diagnostic repeats (nine-step delivery refusal)"),
+    ("terminal-mirror-short-nine-step-tail-refusal", "settles independent short diagnostic repeats (nine-step tail refusal)"),
+    ("terminal-mirror-maintenance-eight-points-ten-step-gap", "settles independent maintenance diagnostic repeats (eight points, ten-step gap)"),
+    ("terminal-mirror-maintenance-three-points-thirteen-step-gap", "settles independent maintenance diagnostic repeats (three points, thirteen-step gap)"),
+    ("terminal-mirror-maintenance-three-points-sixteen-step-boundary", "settles independent maintenance diagnostic repeats (three points, sixteen-step boundary)"),
+    ("terminal-mirror-maintenance-one-point-seventeen-step-refusal", "settles independent maintenance diagnostic repeats (one point, seventeen-step refusal)"),
+    ("terminal-mirror-maintenance-seventeen-step-delivery-refusal", "settles independent maintenance diagnostic repeats (seventeen-step delivery refusal)"),
+    ("terminal-mirror-completed-results-2", "settles independent completed-result snapshots and staging (results 2)"),
+    ("terminal-mirror-completed-results-3", "settles independent completed-result snapshots and staging (results 3)"),
+]
+
+
 def diagnostic_report() -> ET.Element:
     suite = ET.Element("testsuite", name="isolated Vitest-format fixture")
     names = [
         "keeps exact original UTF-8 bytes distinct from literal escape sequences",
         "refuses producer-key collisions and lossy string conversions",
         "MUST-CATCH: more than eight poison failures cannot consume every running-partial slot",
-        *(f"closes only cutoff-matched, stopped, delivery-settled local ownership ({i})" for i in range(3)),
     ]
     for name in names:
         ET.SubElement(suite, "testcase", classname="test/format-fixture.test.ts", name=name)
+    for _, name in [*TERMINAL_MIRROR_BASE_CASES, *TERMINAL_MIRROR_SPLIT_CASES]:
+        ET.SubElement(suite, "testcase", classname="test/progressive-terminal-mirror.test.ts", name=name)
     return suite
 
 
@@ -410,6 +434,38 @@ def test_realistic_vitest_names_satisfy_required_coverage(tmp_path):
     result, coverage = verify_cli(tmp_path, diagnostic_report())
     assert result.returncode == 0, result.stderr
     assert coverage.get("failures") == "0"
+
+
+def test_terminal_mirror_suite_qualified_names_satisfy_required_coverage(tmp_path):
+    suite = diagnostic_report()
+    for case in suite:
+        if case.get("classname") == "test/progressive-terminal-mirror.test.ts":
+            case.set("name", "registered terminal progressive mirror reconciliation > " + case.get("name"))
+    result, coverage = verify(tmp_path, suite)
+    assert result.returncode == 0, result.stdout
+    assert coverage.get("failures") == "0"
+
+
+@pytest.mark.parametrize("guard,name", [*TERMINAL_MIRROR_BASE_CASES, *TERMINAL_MIRROR_SPLIT_CASES])
+@pytest.mark.parametrize("change", ["absent", "skipped", "failure", "error", "wrong-module", "name-prefix", "name-suffix", "duplicate"])
+def test_terminal_mirror_requires_each_exact_executed_pass(tmp_path, guard, name, change):
+    suite = diagnostic_report()
+    case = next(case for case in suite if case.get("name") == name)
+    sibling = next(other for other in suite if other is not case and
+                   other.get("name") in {name for _, name in TERMINAL_MIRROR_SPLIT_CASES})
+    if change == "wrong-module":
+        case.set("classname", "test/unrelated.test.ts")
+    elif change in ("name-prefix", "name-suffix"):
+        case.set("name", "unrelated " + name if change == "name-prefix" else name + " unrelated")
+    elif change == "duplicate":
+        suite.remove(case)
+        suite.extend([deepcopy(sibling), deepcopy(sibling)])
+    else:
+        unexecute(suite, name, change)
+    result, coverage = verify(tmp_path, suite)
+    assert result.returncode == 1, result.stdout
+    assert coverage.find(f"testcase[@name='{guard}']/failure") is not None
+    assert int(coverage.get("failures")) == 1
 
 
 @pytest.mark.parametrize("omitted", [None, "fresh", "missing-generation-stats"])
@@ -532,9 +588,10 @@ def test_unexecuted_or_failed_required_cases_never_count_as_passes(tmp_path, mis
 
 def test_duplicate_report_entries_cannot_replace_distinct_required_cases(tmp_path):
     suite = diagnostic_report()
-    suite.remove(suite[-1])
-    suite.remove(suite[-1])
-    suite.extend([deepcopy(suite[-1]), deepcopy(suite[-1])])
+    mirrors = [case for case in suite if case.get("name").startswith("closes only cutoff-matched")]
+    for case in mirrors[1:]:
+        suite.remove(case)
+    suite.extend([deepcopy(mirrors[0]), deepcopy(mirrors[0])])
     result, coverage = verify(tmp_path, suite)
     assert result.returncode == 1
     assert coverage.find("testcase[@name='terminal-mirror-signatures']/failure") is not None

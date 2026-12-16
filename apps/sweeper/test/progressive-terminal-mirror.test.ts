@@ -2351,13 +2351,18 @@ async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, p
 }
 
 describe("registered terminal progressive mirror reconciliation", () => {
-  it.each([
-    [true, true],
-    [false, false],
-    [false, true],
-  ])(
-    "closes only cutoff-matched, stopped, delivery-settled local ownership (normalized %s, diagnostic %s)",
-    async (normalized, metadataOnlyDiagnostic) => {
+  type MirrorScenario =
+    | { kind: "base" }
+    | { kind: "diagnostic-repeat"; shape: Parameters<typeof verifyDiagnosticRepeatChain>[7]; maintenance?: boolean }
+    | { kind: "completed-result"; count: 2 | 3 };
+
+  // Every named case owns the same real worker transaction and role teardown.
+  // Only the independent scenario changes; no fixture state crosses cases.
+  async function verifyMirror(
+    normalized: boolean,
+    metadataOnlyDiagnostic: boolean,
+    scenario: MirrorScenario = { kind: "base" },
+  ) {
       const reportCount = normalized ? 6 : 130;
       vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
       try {
@@ -2497,6 +2502,40 @@ describe("registered terminal progressive mirror reconciliation", () => {
             await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
         VALUES(${executionId}::uuid,2,${attemptId}::uuid,${point})`);
             expect((await run()).outcome).toBe("unsettled");
+            if (scenario.kind === "diagnostic-repeat") {
+              await fork((c) => verifyIndependentDiagnosticRepeatChain(c,
+                  envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
+                  fixture.reports.at(-1)!.text, url, token, scenario.shape,
+                  scenario.maintenance ? verifyLongDiagnosticRepeatChain : verifyDiagnosticRepeatChain));
+              return;
+            }
+            if (scenario.kind === "completed-result") {
+              const { count } = scenario;
+              await fork(async (c) => {
+                  if (count===2) {
+                    // The native staging path needs the preset's physical
+                    // boundary identity. Retain the original immutable revision.
+                    const [revision] = await c.execute(sql`INSERT INTO simulation_preset_revisions
+                      (preset_id,revision_number,signature_hash,reynolds,mach,reference_length_m,solver_implementation_id,snapshot)
+                      SELECT r.preset_id,r.revision_number+1,${randomUUID()},r.reynolds,r.mach,r.reference_length_m,r.solver_implementation_id,
+                        r.snapshot||jsonb_build_object('preset',jsonb_build_object('legacyBoundaryConditionId',j.bc_ids->>0))
+                      FROM simulation_preset_revisions r JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id
+                      WHERE j.id=${executionId}::uuid RETURNING id`);
+                    for (const table of ["sim_jobs","results","result_attempts","sync_sweep_promises"])
+                      await c.execute(sql`UPDATE ${sql.identifier(table)} SET simulation_preset_revision_id=${revision.id}::uuid
+                        WHERE ${table==="sim_jobs" ? sql`id=${executionId}::uuid` : table==="sync_sweep_promises" ? sql`id=${promiseId}::uuid` : sql`sim_job_id=${executionId}::uuid`}`);
+                  }
+                  await verifyCompletedResultMirror(
+                    { ...fixture, db: c },
+                    envelope as ProgressiveRemoteExecutionEnvelope,
+                    url,
+                    token,
+                    count,
+                  );
+                  if (count===2) await verifySkippedSnapshotStaging(c,executionId,promiseId);
+                });
+              return;
+            }
             if (normalized)
               await fork((c) =>
                 verifyDiagnosticMirror(
@@ -2523,56 +2562,6 @@ describe("registered terminal progressive mirror reconciliation", () => {
                     repeat,
                   ),
                 );
-            if (normalized && metadataOnlyDiagnostic)
-              for (const shape of [
-                // Production HZ: receipt 9, delivered repeat 10, empty signed
-                // heartbeat 11, and all eight diagnostics plus stop at 12.
-                { points: 8, first: 9, delivery: 10, heartbeat: 11, gap: 3 },
-                { points: 1, first: 2, delivery: 7, gap: 5 },
-                { points: 1, first: 2, delivery: 6, heartbeat: 4, gap: 5 },
-                { points: 1, first: 2, delivery: 10, gap: 8 },
-                { points: 1, first: 2, delivery: 11, gap: 9, overBound: true },
-                { points: 1, first: 2, delivery: 3, gap: 9, overBound: true },
-              ] as const)
-                await fork((c) => verifyIndependentDiagnosticRepeatChain(c,
-                  envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
-                  fixture.reports.at(-1)!.text, url, token, shape));
-            if (normalized && metadataOnlyDiagnostic)
-              for (const shape of [
-                { points: 8, first: 8, delivery: 9, gap: 10 },
-                { points: 3, first: 3, delivery: 8, gap: 13 },
-                { points: 3, first: 3, delivery: 8, gap: 16 },
-                { points: 1, first: 3, delivery: 8, gap: 17 },
-                { points: 1, first: 8, delivery: 25, gap: 17 },
-              ] as const)
-                await fork((c) => verifyIndependentDiagnosticRepeatChain(c,
-                  envelope as ProgressiveRemoteExecutionEnvelope, attemptId!, fixture.reports[1]!.text,
-                  fixture.reports.at(-1)!.text, url, token, shape, verifyLongDiagnosticRepeatChain));
-            if (normalized)
-              for (const count of [2, 3] as const)
-                await fork(async (c) => {
-                  if (count===2) {
-                    // The native staging path needs the preset's physical
-                    // boundary identity. Retain the original immutable revision.
-                    const [revision] = await c.execute(sql`INSERT INTO simulation_preset_revisions
-                      (preset_id,revision_number,signature_hash,reynolds,mach,reference_length_m,solver_implementation_id,snapshot)
-                      SELECT r.preset_id,r.revision_number+1,${randomUUID()},r.reynolds,r.mach,r.reference_length_m,r.solver_implementation_id,
-                        r.snapshot||jsonb_build_object('preset',jsonb_build_object('legacyBoundaryConditionId',j.bc_ids->>0))
-                      FROM simulation_preset_revisions r JOIN sim_jobs j ON j.simulation_preset_revision_id=r.id
-                      WHERE j.id=${executionId}::uuid RETURNING id`);
-                    for (const table of ["sim_jobs","results","result_attempts","sync_sweep_promises"])
-                      await c.execute(sql`UPDATE ${sql.identifier(table)} SET simulation_preset_revision_id=${revision.id}::uuid
-                        WHERE ${table==="sim_jobs" ? sql`id=${executionId}::uuid` : table==="sync_sweep_promises" ? sql`id=${promiseId}::uuid` : sql`sim_job_id=${executionId}::uuid`}`);
-                  }
-                  await verifyCompletedResultMirror(
-                    { ...fixture, db: c },
-                    envelope as ProgressiveRemoteExecutionEnvelope,
-                    url,
-                    token,
-                    count,
-                  );
-                  if (count===2) await verifySkippedSnapshotStaging(c,executionId,promiseId);
-                });
             await db.execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
         VALUES(${executionId}::uuid,2,${attemptId}::uuid,${point},'{}')`);
             // The still-unclaimed archive is an obligation even with an empty outbox.
@@ -2787,10 +2776,48 @@ describe("registered terminal progressive mirror reconciliation", () => {
       } finally {
         vi.unstubAllEnvs();
       }
-    },
-    // The full transaction includes both normalized and diagnostic replays.
-    // Give it the integration suite's budget so its role teardown finishes
-    // before the next fixture takes ownership of the process environment.
+  }
+
+  it.each([
+    [true, true],
+    [false, false],
+    [false, true],
+  ])(
+    "closes only cutoff-matched, stopped, delivery-settled local ownership (normalized %s, diagnostic %s)",
+    (normalized, metadataOnlyDiagnostic) => verifyMirror(normalized, metadataOnlyDiagnostic),
+    120_000,
+  );
+
+  it.each([
+    // Production HZ: receipt 9, delivered repeat 10, empty signed
+    // heartbeat 11, and all eight diagnostics plus stop at 12.
+    { name: "eight-point heartbeat", shape: { points: 8, first: 9, delivery: 10, heartbeat: 11, gap: 3 } },
+    { name: "five-step gap", shape: { points: 1, first: 2, delivery: 7, gap: 5 } },
+    { name: "heartbeat join", shape: { points: 1, first: 2, delivery: 6, heartbeat: 4, gap: 5 } },
+    { name: "eight-step boundary", shape: { points: 1, first: 2, delivery: 10, gap: 8 } },
+    { name: "nine-step delivery refusal", shape: { points: 1, first: 2, delivery: 11, gap: 9, overBound: true } },
+    { name: "nine-step tail refusal", shape: { points: 1, first: 2, delivery: 3, gap: 9, overBound: true } },
+  ])(
+    "settles independent short diagnostic repeats ($name)",
+    ({ shape }) => verifyMirror(true, true, { kind: "diagnostic-repeat", shape }),
+    120_000,
+  );
+
+  it.each([
+    { name: "eight points, ten-step gap", shape: { points: 8, first: 8, delivery: 9, gap: 10 } },
+    { name: "three points, thirteen-step gap", shape: { points: 3, first: 3, delivery: 8, gap: 13 } },
+    { name: "three points, sixteen-step boundary", shape: { points: 3, first: 3, delivery: 8, gap: 16 } },
+    { name: "one point, seventeen-step refusal", shape: { points: 1, first: 3, delivery: 8, gap: 17 } },
+    { name: "seventeen-step delivery refusal", shape: { points: 1, first: 8, delivery: 25, gap: 17 } },
+  ])(
+    "settles independent maintenance diagnostic repeats ($name)",
+    ({ shape }) => verifyMirror(true, true, { kind: "diagnostic-repeat", shape, maintenance: true }),
+    120_000,
+  );
+
+  it.each([2, 3] as const)(
+    "settles independent completed-result snapshots and staging (results %s)",
+    (count) => verifyMirror(true, true, { kind: "completed-result", count }),
     120_000,
   );
 });
