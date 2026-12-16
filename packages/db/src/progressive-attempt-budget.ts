@@ -107,6 +107,33 @@ export function progressiveCfdOrdinaryAttemptCountSql(alias = "unit") {
   ) THEN 1 ELSE 0 END - ${progressiveCfdNeverStartedAttemptCountSql(alias)})`;
 }
 
+// Subtracting zero-work cancellations does not renew their separate submission
+// allowance. Ordinary retries need complete history and fewer than two proven
+// no-starts. Four indexed rows distinguish every ordinary candidate (at most
+// three prior claims) from missing or extra history; fresh units need no probe.
+// Immutable publication/numerical grants and checkpoint extensions retain their
+// own eligibility checks rather than acquiring an ordinary retry here.
+export function progressiveCfdOrdinaryRetryHistoryAvailableSql(alias = "unit") {
+  const unit = sql.identifier(alias);
+  return sql`CASE WHEN ${unit}.attempts = 0 THEN true
+    WHEN ${unit}.attempts BETWEEN 1 AND 3 THEN (
+      SELECT count(*) = ${unit}.attempts
+        AND count(*) FILTER (WHERE history.outcome = 'cancelled'
+          AND history.active_seconds = 0
+          AND EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped
+            WHERE stopped.sim_job_id = history.sim_job_id
+              AND stopped.proof->>'ownership_basis' = 'never_started_cancellation_fence')
+          AND NOT EXISTS (SELECT 1 FROM progressive_cfd_evidence receipt
+            WHERE receipt.attempt_token = history.token)) < 2
+      FROM (
+        SELECT token, sim_job_id, outcome, active_seconds
+        FROM progressive_cfd_attempts
+        WHERE unit_id = ${unit}.id
+        LIMIT 4
+      ) history
+    ) ELSE false END`;
+}
+
 export function progressiveCfdCompletionRetryAvailableSql(
   unitAlias = "unit",
   workAlias = "work",

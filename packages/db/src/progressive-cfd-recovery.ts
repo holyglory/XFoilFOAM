@@ -9,6 +9,7 @@ import {
   progressiveCfdBoundedNoEvidenceRecoveryAvailableSql,
   progressiveCfdNoAcceptedHistoryAndSettledSql,
   progressiveCfdOrdinaryAttemptCountSql,
+  progressiveCfdOrdinaryRetryHistoryAvailableSql,
   progressiveCfdCompletionRetryAvailableSql,
   progressiveCfdMaterialPlanAllowsAttemptSql,
   progressiveCfdPreciseVerificationAvailableSql,
@@ -72,6 +73,7 @@ export async function recoverUnboundProgressiveCfdLeases(
     const units = await connection.execute(sql`
       SELECT unit.id, unit.lease_token, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
         ${progressiveCfdOrdinaryAttemptCountSql()} AS ordinary_attempts,
+        ${progressiveCfdOrdinaryRetryHistoryAvailableSql()} AS ordinary_retry_history_available,
         ${progressiveCfdMaterialPlanAllowsAttemptSql()} AS material_plan_allows_attempt
       FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
       JOIN progressive_generations generation ON generation.id = work.generation_id
@@ -86,6 +88,7 @@ export async function recoverUnboundProgressiveCfdLeases(
     for (const unit of units) {
       const retry =
         unit.material_plan_allows_attempt === true &&
+        unit.ordinary_retry_history_available === true &&
         Number(unit.ordinary_attempts) < 2 &&
         Number(unit.active_seconds) < Number(unit.active_budget_seconds);
       const reason = retry
@@ -494,6 +497,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
       WHERE unit.id = changed.unit_id
     `);
     const ordinaryAttempts = progressiveCfdOrdinaryAttemptCountSql();
+    const ordinaryRetryHistory = progressiveCfdOrdinaryRetryHistoryAvailableSql();
     const pendingBudgetExtension = progressiveCfdBudgetExtensionPendingSql(
       sql`unit`,
     );
@@ -508,8 +512,9 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         )
     )`;
     const attemptAvailable = sql`(
-      ${ordinaryAttempts} < 2
-      OR ${progressiveCfdCompletionRetryAvailableSql()}
+      (${ordinaryRetryHistory} AND (
+        ${ordinaryAttempts} < 2 OR ${progressiveCfdCompletionRetryAvailableSql()}
+      ))
       OR ${publicationRecovery}
       OR (
         ${ordinaryAttempts} = 2
@@ -525,8 +530,12 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
       )
     )`;
     const materialPlanAllowsAttempt = progressiveCfdMaterialPlanAllowsAttemptSql();
-    const requeueEligible = sql`${materialPlanAllowsAttempt} AND unit.active_seconds < ${progressiveCfdEffectiveBudgetSql(sql`unit`)}
-      AND (unit.attempts = 3 OR ${attemptAvailable})`;
+    // Apply ordinary history guards before LIMIT and again at the transition.
+    // An independently authenticated material plan may still reopen its exact
+    // diagnostic gap; it does not grant generic no-evidence retries.
+    const requeueEligible = (verifiedMaterialGap = false) => sql`${materialPlanAllowsAttempt}
+      AND unit.active_seconds < ${progressiveCfdEffectiveBudgetSql(sql`unit`)}
+      AND ((unit.attempts = 3 AND (${ordinaryRetryHistory} OR ${verifiedMaterialGap})) OR ${attemptAvailable})`;
     const claimEligible = sql`${materialPlanAllowsAttempt} AND ${attemptAvailable}
       AND unit.active_seconds < ${progressiveCfdEffectiveBudgetSql(sql`unit`)}`;
     const units = await connection.execute(sql`
@@ -620,7 +629,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
           (
             NOT EXISTS (SELECT 1 FROM progressive_cfd_evidence evidence WHERE evidence.attempt_token = attempt.token)
             AND (unit.attempts < 3 OR ${progressiveCfdBoundedNoEvidenceRecoveryAvailableSql()})
-            AND ((unit.state = 'gap' AND ${requeueEligible})
+            AND ((unit.state = 'gap' AND ${requeueEligible()})
               OR (unit.state = 'pending' AND NOT (${claimEligible})))
           )
           OR ${progressiveCfdMaterialGapRecoveryAvailableSql()}
@@ -646,7 +655,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         WHERE unit.id = ${unit.id}::uuid
           AND work.id = unit.work_id
           AND unit.state = 'gap'
-          AND ${requeueEligible}
+          AND ${requeueEligible(unit.has_evidence === true)}
         RETURNING unit.id
       `);
       if (requeued) {

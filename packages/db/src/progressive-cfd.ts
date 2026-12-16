@@ -30,6 +30,7 @@ import {
 import {
   progressiveCfdBoundedNoEvidenceRecoveryAvailableSql,
   progressiveCfdOrdinaryAttemptCountSql,
+  progressiveCfdOrdinaryRetryHistoryAvailableSql,
   progressiveCfdCompletionRetryAvailableSql,
   progressiveCfdMaterialDomainRecoveryAvailableSql,
   progressiveCfdMaterialPlanAllowsAttemptSql,
@@ -355,11 +356,15 @@ export async function claimProgressiveCfdUnit(
       WHERE recovery.unit_id=unit.id AND recovery.attempts_before=unit.attempts AND unit.active_seconds>=recovery.active_seconds
         AND NOT EXISTS(SELECT 1 FROM progressive_publication_recovery_claims claimed WHERE claimed.unit_id=recovery.unit_id))`;
     const ordinaryAttempts = progressiveCfdOrdinaryAttemptCountSql();
-    // Ordinary attempts subtract only nonnegative corrections. Below two raw
-    // attempts the ordinary limit is therefore satisfied without history scans.
+    // Every ordinary retry, including the raw-three no-evidence exception,
+    // retains the independent no-start ceiling and complete-history guard.
+    // Explicit recovery grants and saved-case continuations keep their own gates.
     const attemptAvailable = sql`(${progressiveCfdMaterialPlanAllowsAttemptSql()}
-      AND CASE WHEN unit.attempts < 2 THEN true ELSE (
-      unit.attempts < 4 AND (${ordinaryAttempts} < 2 OR ${progressiveCfdBoundedNoEvidenceRecoveryAvailableSql()} OR ${progressiveCfdCompletionRetryAvailableSql()} OR ${publicationRecovery} OR ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit")} OR (${ordinaryAttempts} = 2
+      AND CASE WHEN unit.attempts = 0 THEN true ELSE (
+      unit.attempts < 4 AND ((${progressiveCfdOrdinaryRetryHistoryAvailableSql()}
+        AND (unit.attempts < 2 OR ${ordinaryAttempts} < 2
+          OR ${progressiveCfdBoundedNoEvidenceRecoveryAvailableSql()} OR ${progressiveCfdCompletionRetryAvailableSql()}))
+      OR ${publicationRecovery} OR ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit")} OR (${ordinaryAttempts} = 2
       AND work.stage = 3 AND unit.policy_version = ${PROGRESSIVE_COMPUTE_POLICY.version}
       AND ${progressiveCfdPreciseVerificationAvailableSql()}) OR (${ordinaryAttempts} = 2
       AND ((work.stage = 2 AND unit.purpose = 'initial')

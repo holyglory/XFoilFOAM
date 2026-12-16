@@ -4189,13 +4189,14 @@ describe("progressive durable stage transitions", () => {
       UPDATE progressive_work SET state = 'gap', error = 'terminal execution has no measured case evidence'
       WHERE id = ${lease.workId}::uuid
     `);
-    expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(1);
+    // A counter alone cannot prove the two missing historical submissions.
+    expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
     const [attemptLimitUnit] = await db.execute(sql`
       SELECT state, attempts, active_seconds, error FROM progressive_cfd_units
       WHERE id = ${lease.id}::uuid
     `);
     expect(attemptLimitUnit).toMatchObject({
-      state: 'pending',
+      state: 'gap',
       attempts: 3,
       active_seconds: 0,
       error: 'terminal execution has no measured case evidence',
@@ -4474,6 +4475,21 @@ describe("progressive durable stage transitions", () => {
       UPDATE progressive_work SET state = 'gap', error = ${reason}
       WHERE id = ${lease.workId}::uuid
     `);
+    expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
+    // Keep the bounded reset recovery, but require all three retained claims.
+    // These earlier claims expired before engine submission, with no evidence.
+    await db.execute(sql`
+      INSERT INTO progressive_cfd_attempts
+        (token, unit_id, owner, execution_recipe_id, started_at, lease_until,
+         outcome, active_seconds, finished_at, error)
+      SELECT gen_random_uuid(), unit_id, 'stale-hz-prior-unbound', execution_recipe_id,
+        started_at - prior.offset_seconds * interval '1 minute',
+        started_at - prior.offset_seconds * interval '1 minute', 'expired', 0,
+        started_at - prior.offset_seconds * interval '1 minute',
+        'unbound claim expired before engine submission'
+      FROM progressive_cfd_attempts CROSS JOIN generate_series(1, 2) prior(offset_seconds)
+      WHERE token = ${lease.token}::uuid
+    `);
     expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(1);
     const [reopened] = await db.execute(sql`
       SELECT state, attempts, error FROM progressive_cfd_units
@@ -4502,7 +4518,7 @@ describe("progressive durable stage transitions", () => {
       SELECT count(*)::int AS count FROM progressive_cfd_attempts
       WHERE unit_id = ${lease.id}::uuid
     `);
-    expect(history.count).toBe(2);
+    expect(history.count).toBe(4);
     const [claimed] = await db.execute(sql`
       SELECT attempts, state FROM progressive_cfd_units WHERE id = ${lease.id}::uuid
     `);
@@ -11439,62 +11455,112 @@ describe("bounded progressive numerical recovery", () => {
     expect(retained).toEqual([{ result_attempt_id: evidence }]);
   }, 120_000);
 
-  it("caps repeated never-started submissions independently of physical attempts", async () => {
+  it.each([false, true])("caps repeated never-started submissions independently of physical attempts (measured first: %s)", async (measuredFirst) => {
     const scope = await fitFixture();
-    expect(
-      await claimSimJobCancellation(
-        db,
-        scope.composed.jobId,
-        "isolated maintenance stop",
-      ),
-    ).toMatchObject({ kind: "cancelled" });
-    await db
-      .update(simJobs)
-      .set({ status: "cancelled", ingestedAt: new Date() })
-      .where(eq(simJobs.id, scope.composed.jobId));
-    await acknowledgeProgressiveCfdExecutionStop(db, {
-      simJobId: scope.composed.jobId,
-      proof: {
-        ...executionStopProof(scope.engineJobId),
-        fence: "cancel_marker",
-        ownership_basis: "never_started_cancellation_fence",
-      },
-    });
-    expect(
-      await settleProgressiveCfdExecution(db, scope.composed.jobId),
-    ).toMatchObject({ retry: scope.leases.length });
+    expect(scope.leases.length).toBeGreaterThan(1);
+    const options = { owner: "bounded-unstarted-retry", leaseSeconds: 120,
+      solverBudgetVersion: 2, localTimeStepVersion: 1 };
+    let first = { jobId: scope.composed.jobId, engineJobId: scope.engineJobId };
+    if (measuredFirst) {
+      for (const lease of scope.leases)
+        await heartbeatProgressiveCfdUnit(db, lease, { attemptActiveSeconds: 60, leaseSeconds: 120 });
+      await stopped(scope);
+      expect(await settleProgressiveCfdExecution(db, scope.composed.jobId))
+        .toMatchObject({ retry: 0, gaps: scope.leases.length });
+      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(scope.leases.length);
+      const retries = await claimProgressiveCfdBatch(db, options);
+      expect(retries.map(lease => lease.id).sort()).toEqual(scope.leases.map(lease => lease.id).sort());
+      const job = await composeRecovery(retries);
+      first = { jobId: job.jobId, engineJobId: job.request.execution_id! };
+    }
+    async function cancelBeforeStarting(job: typeof first) {
+      expect(await claimSimJobCancellation(db, job.jobId, "isolated maintenance stop"))
+        .toMatchObject({ kind: "cancelled" });
+      await db.update(simJobs).set({ engineJobId: job.engineJobId,
+        status: "cancelled", ingestedAt: new Date() }).where(eq(simJobs.id, job.jobId));
+      await acknowledgeProgressiveCfdExecutionStop(db, {
+        simJobId: job.jobId,
+        proof: { ...executionStopProof(job.engineJobId), fence: "cancel_marker",
+          ownership_basis: "never_started_cancellation_fence" },
+      });
+      return settleProgressiveCfdExecution(db, job.jobId);
+    }
+    expect(await cancelBeforeStarting(first)).toMatchObject({ retry: scope.leases.length });
+
+    // Exercise actual maintenance and claiming, including legacy pending rows.
+    // Missing history must fail below the raw ceiling and at raw attempt three;
+    // two genuine fences must also fail with otherwise complete history.
+    async function assertRetryRefused(
+      blocked: ProgressiveCfdLease[], latestJobId: string, missingHistory: boolean, siblingIds: string[],
+    ) {
+      const ids = sql.join(blocked.map(lease => sql`${lease.id}::uuid`), sql`, `);
+      const retained = () => db.execute(sql`SELECT to_jsonb(history) AS attempt,
+          to_jsonb(stopped) AS stop, to_jsonb(job) AS job
+        FROM progressive_cfd_attempts history
+        LEFT JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=history.sim_job_id
+        LEFT JOIN sim_jobs job ON job.id=history.sim_job_id
+        WHERE history.unit_id IN (${ids}) ORDER BY history.token`);
+      const before = await retained();
+      for (const reason of ["unstarted submission retry budget exhausted or history incomplete",
+        "terminal execution has no measured case evidence"]) {
+        for (const state of ["gap", "pending", "legacy-pending"]) {
+          const rollback = new Error("restore bounded no-start retry probe");
+          await expect(db.transaction(async transaction => {
+            const connection = transaction as unknown as DB;
+            await connection.execute(sql`UPDATE progressive_cfd_units SET
+              state=${state === "gap" ? "gap" : "pending"},
+              attempts=attempts+${missingHistory ? 1 : 0},
+              error=${state === "legacy-pending"
+                ? "Retrying after terminal execution without measurable case evidence" : reason},
+              retry_after=clock_timestamp()-interval '1 hour'
+              WHERE id IN (${ids})`);
+            await connection.execute(sql`UPDATE progressive_cfd_attempts SET error=${reason}
+              WHERE unit_id IN (${ids}) AND sim_job_id=${latestJobId}::uuid`);
+            const allocation = await connection.execute(sql`SELECT id,attempts,active_seconds,active_budget_seconds,recipe
+              FROM progressive_cfd_units WHERE id IN (${ids}) ORDER BY id`);
+            expect(await recoverTerminalProgressiveNoEvidenceGaps(connection)).toBe(0);
+            expect(await recoverTerminalProgressiveNoEvidenceGaps(connection)).toBe(0);
+            const claimed = await claimProgressiveCfdBatch(connection, { ...options, maximumUnits: 1 });
+            if (siblingIds.length) {
+              expect(claimed).toHaveLength(1);
+              expect(siblingIds).toContain(claimed[0].id);
+            } else expect(claimed).toEqual([]);
+            expect(await connection.execute(sql`SELECT id,attempts,active_seconds,active_budget_seconds,recipe
+              FROM progressive_cfd_units WHERE id IN (${ids}) ORDER BY id`)).toEqual(allocation);
+            throw rollback;
+          })).rejects.toBe(rollback);
+          expect(await retained()).toEqual(before);
+        }
+      }
+    }
+    await assertRetryRefused(scope.leases, first.jobId, true, []);
     const leases = await claimProgressiveCfdBatch(db, {
       owner: "second-unstarted-submission",
       leaseSeconds: 120,
       solverBudgetVersion: 2,
+      maximumUnits: 1,
     });
-    expect(leases).toHaveLength(scope.leases.length);
+    expect(leases).toHaveLength(1);
     const next = await composeRecovery(leases);
-    await db
-      .update(simJobs)
-      .set({
-        engineJobId: next.request.execution_id!,
-        status: "cancelled",
-        ingestedAt: new Date(),
-      })
-      .where(eq(simJobs.id, next.jobId));
-    await acknowledgeProgressiveCfdExecutionStop(db, {
-      simJobId: next.jobId,
-      proof: {
-        ...executionStopProof(next.request.execution_id!),
-        fence: "cancel_marker",
-        ownership_basis: "never_started_cancellation_fence",
-      },
-    });
-    expect(await settleProgressiveCfdExecution(db, next.jobId)).toMatchObject({
+    expect(await cancelBeforeStarting({ jobId: next.jobId, engineJobId: next.request.execution_id! })).toMatchObject({
       retry: 0,
       gaps: leases.length,
     });
+    const siblings = scope.leases.filter(lease => lease.id !== leases[0].id);
+    expect(siblings.length).toBeGreaterThan(0);
+    await assertRetryRefused(leases, next.jobId, false, siblings.map(lease => lease.id));
+    const siblingClaims = await claimProgressiveCfdBatch(db, options);
+    expect(siblingClaims.map(lease => lease.id).sort()).toEqual(siblings.map(lease => lease.id).sort());
     expect(await claimCfd()).toBeNull();
+    expect(await db.execute(sql`SELECT attempts,active_seconds,active_budget_seconds,state
+      FROM progressive_cfd_units WHERE id=${leases[0].id}::uuid`)).toEqual([{
+      attempts: measuredFirst ? 3 : 2, active_seconds: measuredFirst ? 60 : 0,
+      active_budget_seconds: scope.leases[0].remainingActiveSeconds, state: "gap",
+    }]);
     const attempts =
       await db.execute(sql`SELECT active_seconds,outcome FROM progressive_cfd_attempts
-      WHERE sim_job_id IN (${scope.composed.jobId},${next.jobId})`);
-    expect(attempts).toHaveLength(2 * leases.length);
+      WHERE sim_job_id IN (${first.jobId},${next.jobId})`);
+    expect(attempts).toHaveLength(scope.leases.length + leases.length);
     expect(
       attempts.every(
         (attempt) =>
@@ -12397,9 +12463,9 @@ describe("bounded progressive numerical recovery", () => {
       failure_disposition: "material_domain",
     });
     await fixture.record([evidence]);
-    // Add two earlier stopped, zero-work histories so the current diagnostic
-    // is the real third-attempt shape found in production. These rows carry
-    // only terminal ownership history; they contain no solver evidence.
+    // Add two proven no-starts before the real third-attempt diagnostic. The
+    // independently authenticated material grant must remain eligible even
+    // though ordinary submission recovery has reached its separate ceiling.
     const [currentJob] = await db.execute(sql`
       SELECT airfoil_id,bc_ids,reference_chord_m,campaign_id,simulation_preset_revision_id,
         request_payload FROM sim_jobs WHERE id=${fixture.composed.jobId}::uuid
@@ -12407,7 +12473,8 @@ describe("bounded progressive numerical recovery", () => {
     for (const offset of [2, 1]) {
       const priorJobId = randomUUID();
       const priorToken = randomUUID();
-      const proof = executionStopProof(priorJobId);
+      const proof = { ...executionStopProof(priorJobId), fence: "cancel_marker" as const,
+        ownership_basis: "never_started_cancellation_fence" as const };
       await db.execute(sql`
         INSERT INTO sim_jobs
           (id,engine_job_id,airfoil_id,bc_ids,reference_chord_m,campaign_id,
@@ -16519,7 +16586,7 @@ describe("durable progressive CFD units", () => {
   it("preserves full-history admission decisions with the first-attempt shortcut", async () => {
     const generation = await fastCfdGeneration(true);
     expect(await initializeProgressiveCfdWork(db)).toBe(4);
-    const marker = "CASE WHEN unit.attempts < 2 THEN true ELSE (";
+    const marker = "CASE WHEN unit.attempts = 0 THEN true ELSE (";
     const fullHistory = (query: SQL): SQL => new SQL(query.queryChunks.map((chunk) => {
       if (chunk instanceof SQL) return fullHistory(chunk);
       if (chunk instanceof StringChunk)
@@ -16575,7 +16642,9 @@ describe("durable progressive CFD units", () => {
     for (const attempts of [0,1,2,3,4,5]) {
       await db.execute(sql`UPDATE progressive_cfd_units SET attempts=${attempts}
         WHERE work_id IN(SELECT id FROM progressive_work WHERE generation_id=${generation.generationId}::uuid)`);
-      await compare(attempts < 2 ? "eligible" : "unavailable");
+      // Only a genuinely fresh unit may skip history. Even one missing prior
+      // claim must refuse an ordinary retry rather than infer it from a count.
+      await compare(attempts === 0 ? "eligible" : "unavailable");
     }
     await db.execute(sql`UPDATE progressive_cfd_units SET attempts=0,active_seconds=active_budget_seconds
       WHERE work_id IN(SELECT id FROM progressive_work WHERE generation_id=${generation.generationId}::uuid)`);
@@ -18243,9 +18312,19 @@ describe("subsonic through precise priority", () => {
       // for this rollback probe. Only the sibling can supply new FAST claims.
       await connection.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE id=${fixture.generationId}::uuid`);
       expect(await initializeProgressiveCfdWork(connection, fixture.campaignId)).toBe(4);
-      await connection.execute(sql`UPDATE progressive_cfd_units unit SET attempts=1,
-        retry_after=CASE WHEN work.target_id=${blocker.targetId} THEN clock_timestamp()-interval '49 days' END
-        FROM progressive_work work WHERE unit.work_id=work.id AND work.generation_id=${sibling.id}::uuid AND work.stage=2`);
+      // These are stopped retries, so retain their complete unbound claim
+      // history rather than setting a history-free attempt counter.
+      await connection.execute(sql`WITH prior_claims AS (
+        UPDATE progressive_cfd_units unit SET attempts=1,
+          retry_after=CASE WHEN work.target_id=${blocker.targetId} THEN clock_timestamp()-interval '49 days' END
+        FROM progressive_work work WHERE unit.work_id=work.id AND work.generation_id=${sibling.id}::uuid AND work.stage=2
+        RETURNING unit.id
+      ) INSERT INTO progressive_cfd_attempts
+        (token,unit_id,owner,started_at,lease_until,outcome,active_seconds,finished_at,error)
+        SELECT gen_random_uuid(),id,'generation-isolation-prior-unbound',
+          clock_timestamp()-interval '1 minute',clock_timestamp()-interval '1 minute',
+          'expired',0,clock_timestamp()-interval '1 minute','unbound claim expired before engine submission'
+        FROM prior_claims`);
       // Both targets are eligible. The old checkpoint must not move the
       // sibling's dated retries ahead of its ordinary undated retries.
       for (const targetId of [ordinary.targetId, blocker.targetId]) {
