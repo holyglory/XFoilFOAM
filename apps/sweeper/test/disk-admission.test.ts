@@ -1,5 +1,7 @@
+import type { DB } from "@aerodb/db";
+import { drizzle } from "drizzle-orm/pg-proxy";
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_DISK_IDLE_SLOT_RESERVE_BYTES,
@@ -11,6 +13,7 @@ import {
   diskMeasurementFromStatfs,
   evaluateDiskAdmission,
   isDiskPressureEmergency,
+  loadDiskAdmissionExposure,
   type LocalDiskJob,
 } from "../src/disk-admission";
 
@@ -288,6 +291,149 @@ describe("disk admission", () => {
         ).activeLocalReservedBytes,
       ).toBe(perCase * GIB);
     }
+  });
+
+  describe("queued request projection", () => {
+    const original = exactActiveJob("precalc", 12, 0).requestPayload as {
+      engineRequest: Record<string, unknown>;
+    };
+    const nullable = {
+      ...original,
+      uransFidelity: null,
+      engineRequest: {
+        ...original.engineRequest,
+        continue_from: null,
+        budget_override_s: null,
+        corrective_tail_periods: null,
+      },
+    };
+
+    it.each([
+      { name: "absent outer hint", payload: original, reserveGiB: 18 },
+      { name: "nullable hints and overrides", payload: nullable, reserveGiB: 18 },
+      {
+        name: "full outer hint contradicting preliminary engine fidelity",
+        payload: { ...original, uransFidelity: "full" },
+        reserveGiB: 72,
+      },
+      {
+        name: "preliminary outer hint contradicting full engine fidelity",
+        payload: {
+          ...original,
+          uransFidelity: "precalc",
+          engineRequest: {
+            ...original.engineRequest,
+            solver: {
+              force_transient: true,
+              transient_fallback: true,
+              urans_fidelity: "full",
+            },
+          },
+        },
+        reserveGiB: 72,
+      },
+      {
+        name: "unrecognized outer hint",
+        payload: { ...original, uransFidelity: "unexpected" },
+        reserveGiB: 72,
+      },
+      ...[
+        {
+          name: "continuation",
+          override: {
+            continue_from: { engine_job_id: "prior-job", case_slug: "c0_u25_a0" },
+          },
+        },
+        { name: "increased budget", override: { budget_override_s: 86_400 } },
+        { name: "corrective tail", override: { corrective_tail_periods: 3 } },
+        { name: "malformed zero budget", override: { budget_override_s: 0 } },
+      ].map(({ name, override }) => ({
+        name,
+        payload: {
+          ...original,
+          uransFidelity: "precalc",
+          engineRequest: { ...original.engineRequest, ...override },
+        },
+        reserveGiB: 72,
+      })),
+    ])("preserves $name at the admission boundary", async ({ payload, reserveGiB }) => {
+      // Exercise the real SELECT builder and row decoding without connecting to
+      // the shared database. The SQL assertions bind this driver fixture to the
+      // projection, which the in-memory reserve tests do not exercise.
+      const request: Record<string, unknown> = payload.engineRequest;
+      const projectedPayload = {
+        uransFidelity: "uransFidelity" in payload ? payload.uransFidelity : null,
+        engineRequest: Object.fromEntries(
+          [
+            "solver",
+            "aoa",
+            "chord_lengths",
+            "speeds",
+            "continue_from",
+            "budget_override_s",
+            "corrective_tail_periods",
+          ].map((key) => [key, request[key] ?? null]),
+        ),
+      };
+      const read = vi.fn(async (query: string, _params: unknown[]) => {
+        if (query.includes('from "sweeper_state"')) return { rows: [[2, 0]] };
+        expect(query).toContain('from "sim_jobs"');
+        return query.includes("jsonb_build_object")
+          ? { rows: [[12, 0, 1, projectedPayload]] }
+          : { rows: [[12, 0, payload, 1]] };
+      });
+      const exposure = await loadDiskAdmissionExposure(
+        drizzle(read) as unknown as DB,
+        config,
+      );
+
+      expect(read).toHaveBeenCalledTimes(3);
+      const [queueQuery, queueParams] =
+        read.mock.calls.find(([query]) => query.includes("jsonb_build_object")) ?? [];
+      expect(queueQuery).toMatch(
+        /^select "total_cases", "completed_cases", "admission_cpu_slots", jsonb_build_object\([\s\S]*\)\) from "sim_jobs" where /,
+      );
+      expect(queueParams?.at(-1)).toBe(4097);
+      const compact = queueQuery!
+        .replace(/\s+/gu, "")
+        .replaceAll('"sim_jobs"."request_payload"', '"request_payload"');
+      expect(compact).toContain(
+        `'uransFidelity',"request_payload"->'uransFidelity'`,
+      );
+      expect(compact).toContain("'engineRequest',jsonb_build_object(");
+      for (const key of Object.keys(projectedPayload.engineRequest)) {
+        expect(compact).toContain(
+          `'${key}',"request_payload"#>'{engineRequest,${key}}'`,
+        );
+      }
+
+      const reservedBytes = reserveGiB * GIB;
+      expect(exposure).toEqual({
+        activeLocalJobCount: 1,
+        activeLocalReservedBytes: reservedBytes,
+        configuredLocalCpuSlots: 2,
+        activeLocalCpuSlots: 1,
+        idleLocalCpuSlots: 1,
+        idleLocalReservedBytes: reservedBytes,
+      });
+      const freeBytes = config.minFreeBytes + 2 * reservedBytes;
+      const disk = {
+        total_bytes: 2 * freeBytes,
+        free_bytes: freeBytes,
+        used_pct: 50,
+      };
+      expect(evaluateDiskAdmission(disk, exposure, config)).toMatchObject({
+        allowed: true,
+        requiredFreeBytes: freeBytes,
+      });
+      expect(
+        evaluateDiskAdmission(
+          { ...disk, free_bytes: freeBytes - 1 },
+          exposure,
+          config,
+        ).allowed,
+      ).toBe(false);
+    });
   });
 
   it("upper-bounds ambiguous active work, invalid counters and continuation without trusting a cheap hint", () => {
