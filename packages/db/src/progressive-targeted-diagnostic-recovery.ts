@@ -68,8 +68,10 @@ function candidates(state: TargetedDiagnosticState, automatic?: AutomaticReview)
   const context = state.context;
   if (!context || !state.epoch || !state.campaign) return [];
   const { work,generation,scope,target } = context;
+  const stage = work.stage;
   const mach = target.physical?.derived?.mach;
-  if (work.stage!==2 || context.effective_stage!==2 || context.admitted!==true || work.state!=="pending" ||
+  if (![2,3].includes(stage) || context.effective_stage!==stage || context.admitted!==true || work.state!=="pending" ||
+    (stage===3 && context.fast_target_settled!==true) ||
     work.lease_token!==null || work.lease_owner!==null || work.lease_until!==null ||
     generation.status!=="active" || generation.epoch_id!==state.epoch.id || generation.campaign_id!==state.campaign.id ||
     generation.plan_revision_id!==state.campaign.current_plan_revision_id ||
@@ -85,11 +87,12 @@ function candidates(state: TargetedDiagnosticState, automatic?: AutomaticReview)
     if (automatic && (!review || review.unit_version!==row.unit_version ||
       review.parent_job_id!==state.simJobId || review.parent_attempt_token!==row.parent_attempt_token)) continue;
     if (unit.state!=="pending" || unit.lease_token!==null || unit.lease_owner!==null || unit.lease_until!==null ||
-      unit.purpose!=="initial" || row.retry_ready!==true || row.retry_available!==true ||
+      unit.purpose!==(stage===2 ? "initial" : "precise") || row.retry_ready!==true || row.retry_available!==true ||
       unit.active_seconds>=unit.active_budget_seconds || row.extension || row.publication_recovery ||
       row.physical_receipt || row.raw_attempt || row.artifact || row.competing_owner || row.canonical_owner || row.reserved ||
       !scope.angles.includes(unit.aoa_deg) || !same(unit.recipe, {
-        ...scope.recipes.fast,selection:unit.recipe.selection,turbulentPrandtl:unit.recipe.turbulentPrandtl,
+        ...(stage===2 ? scope.recipes.fast : scope.recipes.precise),
+        selection:unit.recipe.selection,turbulentPrandtl:unit.recipe.turbulentPrandtl,
       }) || state.claims.some(claim =>
         state.attempts.some(attempt => attempt.unit_id===unit.id && attempt.token===claim.attempt_token))) continue;
     const history = state.attempts.filter(attempt => attempt.unit_id===unit.id);
@@ -108,16 +111,17 @@ function candidates(state: TargetedDiagnosticState, automatic?: AutomaticReview)
       state.plans.some(plan => plan.unit_id===unit.id &&
         (plan.ordinal!==1 || plan.scope!=="targeted" || plan.diagnostic_attempt_id!==null ||
           plan.parent_attempt_token!==parentAttempt.token || plan.parent_job_id!==state.simJobId))) continue;
-    // Automatic opportunities pin the exact requeued tuple and latest counted
-    // history, allowing only one trailing, separately authenticated no-start.
-    if (review && (history.at(-1)?.token!==review.last_attempt_token ||
-      noStarts.some(attempt => history.indexOf(attempt)<history.indexOf(parentAttempt)))) continue;
     // Omitted and nonphysical failures have no qualifying receipt. Excluding
     // them from preparation cannot authorize another angle in their place.
     const diagnostic = state.diagnostics.filter(receipt => receipt.sim_job_id===state.simJobId && receipt.aoa_deg===unit.aoa_deg);
     if (diagnostic.length!==1 || (review && diagnostic[0].point_content_signature!==review.point_content_signature) ||
-      !((diagnostic[0].receipt.version===2 && diagnostic[0].receipt.failureKind==="hard_solver") ||
+      !((stage===2 && diagnostic[0].receipt.version===2 && diagnostic[0].receipt.failureKind==="hard_solver") ||
       (diagnostic[0].receipt.version===1 && physical.length===1 && unit.recipe.selection?.solver==="rhoSimpleFoam"))) continue;
+    // Material history may have one independently proven zero-start on either
+    // side of its first physical failure. Keep the hard-solver trailing rule.
+    if (review && (history.at(-1)?.token!==review.last_attempt_token ||
+      (diagnostic[0].receipt.version!==1 &&
+        noStarts.some(attempt => history.indexOf(attempt)<history.indexOf(parentAttempt))))) continue;
     // These are current-state checks, not a way to infer a diagnostic from an
     // error string. Authentication of every physical/no-start source follows.
     for (const attempt of history) diagnosticExecution(state,String(attempt.sim_job_id));
@@ -225,11 +229,13 @@ async function prepareTargetedDiagnosticRetries(
     // A material fallback belongs only to the first actual rhoSimpleFoam
     // material-domain failure, irrespective of how many no-starts preceded it.
     if (source.failureKind==="material_domain" && candidate.physical.length!==1) continue;
+    const stage = state.context!.work.stage as 2 | 3;
+    if (stage===3 && source.failureKind!=="material_domain") continue;
     const recipe = source.failureKind==="material_domain"
-      ? progressiveMaterialDomainRecipe(source.recipe,2)
+      ? progressiveMaterialDomainRecipe(source.recipe,stage)
       : progressiveUnsteadyRecipe(source.recipe,"hard_solver");
     requireRecovery(recipe, "the structured diagnostic has no existing bounded recovery recipe");
-    recipe.uransFidelity="precalc";
+    if (stage===2) recipe.uransFidelity="precalc";
     const plan: RecoveryPlan = {
       unit_id:String(candidate.unit.id),ordinal:1,parent_attempt_token:String(candidate.parentAttempt.token),
       parent_job_id:source.executionId,diagnostic_attempt_id:null,

@@ -30,7 +30,7 @@ BEGIN
   -- Refusals otherwise remain fenced until an explicit reviewed action or a
   -- genuine subsequent transition; a failed proof never permits a blind retry.
   DELETE FROM progressive_diagnostic_retry_reviews WHERE unit_id = NEW.id;
-  IF NEW.state <> 'pending' OR NEW.purpose <> 'initial' OR NEW.attempts NOT BETWEEN 1 AND 3
+  IF NEW.state <> 'pending' OR NEW.purpose NOT IN ('initial','precise') OR NEW.attempts NOT BETWEEN 1 AND 3
     OR NEW.lease_token IS NOT NULL OR NEW.lease_owner IS NOT NULL OR NEW.lease_until IS NOT NULL
     OR NEW.active_seconds >= NEW.active_budget_seconds
     OR coalesce(NEW.recipe#>>'{selection,solver}','') NOT IN ('simpleFoam','rhoSimpleFoam') THEN
@@ -73,32 +73,55 @@ BEGIN
   JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
   JOIN polar_analysis_targets target ON target.id = work.target_id
   JOIN sim_jobs job ON job.id = parent.sim_job_id AND job.campaign_id = campaign.id
-  WHERE work.stage = 2 AND work.state IN ('pending','gap') AND generation.status = 'active'
+  WHERE ((work.stage = 2 AND NEW.purpose = 'initial') OR (work.stage = 3 AND NEW.purpose = 'precise'))
+    AND work.state IN ('pending','gap') AND generation.status = 'active'
     AND generation.plan_revision_id = campaign.current_plan_revision_id
     AND campaign.status IN ('active','attention','paused') AND target.mach >= 0 AND target.mach < 1
+    AND (work.stage = 2 OR EXISTS (
+      SELECT FROM progressive_work fast_work WHERE fast_work.generation_id = generation.id
+        AND fast_work.target_id = work.target_id AND fast_work.stage = 2
+        AND EXISTS (SELECT FROM progressive_cfd_units fast_unit WHERE fast_unit.work_id = fast_work.id)
+        AND NOT EXISTS (SELECT FROM progressive_cfd_units fast_unit WHERE fast_unit.work_id = fast_work.id
+          AND fast_unit.state NOT IN ('complete','gap'))
+    ))
+    -- Mirror current-stage selection, including the settled fast-target overlap
+    -- for a precise target in a campaign whose cohort is still at stage two.
+    AND CASE WHEN EXISTS (SELECT FROM campaign_progressive_execution_policies policy
+      WHERE policy.campaign_id = campaign.id AND policy.policy = 'subsonic-through-precise-v1') THEN (
+        SELECT CASE WHEN cursor.stage = 2 AND work.stage = 3 THEN 3 ELSE cursor.stage END
+        FROM progressive_generation_cohorts cursor
+        JOIN progressive_generation_cohort_targets member ON member.generation_id = cursor.generation_id AND member.cohort = cursor.cohort
+        WHERE cursor.generation_id = generation.id AND member.target_id = work.target_id
+      ) ELSE generation.stage END = work.stage
     AND NEW.aoa_deg = ANY(scope.angles)
-    AND NEW.recipe - 'selection' - 'turbulentPrandtl' = (scope.recipes->'fast') - 'selection' - 'turbulentPrandtl'
+    AND NEW.recipe - 'selection' - 'turbulentPrandtl' =
+      (scope.recipes->(CASE WHEN work.stage = 2 THEN 'fast' ELSE 'precise' END)) - 'selection' - 'turbulentPrandtl'
     AND executed.recipe = NEW.recipe AND executed.source_revision_id = scope.revision_id
-    AND dispatch.envelope#>>'{scope,stage}' = '2'
+    AND dispatch.envelope#>>'{scope,stage}' = work.stage::text
     AND dispatch.envelope#>>'{scope,generationId}' = generation.id::text
     AND dispatch.envelope#>>'{scope,epochId}' = epoch.id::text
     AND dispatch.envelope#>>'{scope,targetId}' = work.target_id
     AND dispatch.envelope#>>'{scope,recipeId}' = parent.execution_recipe_id
     AND NULLIF(dispatch.envelope#>'{scope,continuation}','null'::jsonb) IS NULL
     AND jsonb_typeof(dispatch.envelope#>'{scope,units}') = 'array'
-    AND (CASE WHEN jsonb_typeof(dispatch.envelope#>'{scope,units}') = 'array'
+    -- A v1 material receipt is an opportunity to prove the complete original
+    -- sweep outside locks, never proof that a promotion was absent. Hard-solver
+    -- diagnoses retain the original-sweep exclusion in both stages.
+    AND ((CASE WHEN jsonb_typeof(dispatch.envelope#>'{scope,units}') = 'array'
       THEN jsonb_array_length(dispatch.envelope#>'{scope,units}') ELSE 0 END > 1 AND NEW.aoa_deg BETWEEN 0 AND 5
       AND dispatch.envelope#>>'{request,solver,rans_failure_policy}' = 'abort_for_precalc') IS NOT TRUE
+      OR (diagnosis.receipt->>'version' = '1' AND NEW.recipe#>>'{selection,solver}' = 'rhoSimpleFoam'
+        AND (SELECT count(*) FROM history WHERE outcome = 'failed') = 1))
     AND job.engine_job_id = job.id::text AND job.status IN ('done','failed','cancelled')
     AND (SELECT count(*) FROM history) = NEW.attempts
     AND NOT EXISTS (SELECT FROM history WHERE finished_at IS NULL OR sim_job_id IS NULL OR execution_recipe_id IS NULL
       OR (outcome = 'failed' AND execution_recipe_id = parent.execution_recipe_id
         OR outcome = 'cancelled' AND active_seconds = 0 AND stop_basis = 'never_started_cancellation_fence'
-          AND (started_at,token) > (parent.started_at,parent.token)) IS NOT TRUE)
+          AND ((started_at,token) > (parent.started_at,parent.token) OR diagnosis.receipt->>'version' = '1')) IS NOT TRUE)
     AND (SELECT count(*) FROM history WHERE outcome = 'cancelled') <= 1
     AND (SELECT sum(active_seconds) FROM history) <= NEW.active_seconds
     AND (SELECT count(*) FROM diagnosis) = 1
-    AND (diagnosis.receipt->>'version' = '2' AND diagnosis.receipt->>'failureKind' = 'hard_solver'
+    AND (work.stage = 2 AND diagnosis.receipt->>'version' = '2' AND diagnosis.receipt->>'failureKind' = 'hard_solver'
       OR diagnosis.receipt->>'version' = '1' AND NEW.recipe#>>'{selection,solver}' = 'rhoSimpleFoam'
         AND (SELECT count(*) FROM history WHERE outcome = 'failed') = 1)
     AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = NEW.id)

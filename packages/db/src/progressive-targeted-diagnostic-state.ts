@@ -11,6 +11,7 @@ import {
 import {
   effectiveProgressiveStageSql,
   progressiveCfdAdmissionSql,
+  progressiveFastTargetSettledSql,
 } from "./progressive-execution-policy";
 
 // The existing execution and retention limits also bound this explicit action.
@@ -108,8 +109,12 @@ export async function readTargetedDiagnosticState(
         WHERE sibling_work.target_id=work.target_id AND sibling.aoa_deg=unit.aoa_deg AND sibling.id<>unit.id
           AND (sibling.lease_token IS NOT NULL OR sibling.lease_owner IS NOT NULL OR sibling.lease_until IS NOT NULL
             OR EXISTS (SELECT FROM progressive_cfd_attempts running WHERE running.unit_id=sibling.id AND running.outcome='running')
+            -- A completed fast predecessor in this generation is not precise
+            -- evidence. Leases and running history above always remain owners.
             OR EXISTS (SELECT FROM progressive_cfd_attempts history JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=history.token
-              JOIN result_attempts raw ON raw.id=receipt.result_attempt_id WHERE history.unit_id=sibling.id AND raw.valid_for_polar))) AS competing_owner
+              JOIN result_attempts raw ON raw.id=receipt.result_attempt_id WHERE history.unit_id=sibling.id AND raw.valid_for_polar
+                AND NOT (work.stage=3 AND sibling_work.stage=2 AND sibling_work.generation_id=work.generation_id
+                  AND sibling.state='complete')))) AS competing_owner
     FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
     JOIN progressive_work work ON work.id=unit.work_id
     JOIN progressive_generations generation ON generation.id=work.generation_id
@@ -122,6 +127,7 @@ export async function readTargetedDiagnosticState(
   const [context] = await read<DiagnosticRow>(sql`SELECT to_jsonb(work) AS work,to_jsonb(generation) AS generation,
       to_jsonb(scope) AS scope,to_jsonb(target) AS target,revision.snapshot AS source_snapshot,
       ${effectiveProgressiveStageSql()} AS effective_stage,${progressiveCfdAdmissionSql()} AS admitted,
+      ${progressiveFastTargetSettledSql()} AS fast_target_settled,
       concat_ws(':',work.tableoid,work.xmin,work.ctid) AS work_version,
       concat_ws(':',generation.tableoid,generation.xmin,generation.ctid) AS generation_version,
       concat_ws(':',scope.tableoid,scope.xmin,scope.ctid) AS scope_version,
