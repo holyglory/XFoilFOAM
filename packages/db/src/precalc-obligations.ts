@@ -5,6 +5,7 @@ import {
   URANS_BUDGET_STOP_MARKER,
   URANS_CONTINUATION_REQUIRED_MARKER,
   isDeterministicMeshBlockerError,
+  meetsFrameTrackPeriodMinimum,
   planPrecalcRecovery,
   precalcRecoveryOutcome,
 } from "@aerodb/core";
@@ -2188,6 +2189,16 @@ export function precalcContinuationMadeProgress(
   // physical baseline. Treat it as no progress rather than allowing a single
   // reclassified snapshot to reset the circuit breaker.
   if (!previous) return false;
+  // A malformed present measurement cannot masquerade as an incomplete
+  // horizon and earn progress from time or retained-cycle growth alone.
+  if (
+    (previous.periodsRetained != null &&
+      !Number.isFinite(previous.periodsRetained)) ||
+    (current.periodsRetained != null &&
+      !Number.isFinite(current.periodsRetained))
+  ) {
+    return false;
+  }
 
   const previousTime = previous.simulatedTimeS;
   const currentTime = current.simulatedTimeS;
@@ -2232,9 +2243,9 @@ export function precalcContinuationMadeProgress(
       anyCleanImproved ||
       stationarityImproved ||
       driftImproved;
-    const observationHorizonComplete = Boolean(
-      current.periodsRetained != null &&
-      current.periodsRetained >= FRAME_TRACK_MIN_PERIODS_PRECALC,
+    const observationHorizonComplete = meetsFrameTrackPeriodMinimum(
+      current.periodsRetained,
+      FRAME_TRACK_MIN_PERIODS_PRECALC,
     );
     if (observationHorizonComplete) return periodCompatible && qualityImproved;
     if (periodCompatible) return true;
@@ -2272,7 +2283,14 @@ export function precalcContinuationMadeProgress(
   const retainedGrowth =
     current.periodsRetained - previous.periodsRetained >= 0.25;
   if (!periodCompatible || !retainedGrowth) return false;
-  if (current.periodsRetained < FRAME_TRACK_MIN_PERIODS_PRECALC) return true;
+  if (
+    !meetsFrameTrackPeriodMinimum(
+      current.periodsRetained,
+      FRAME_TRACK_MIN_PERIODS_PRECALC,
+    )
+  ) {
+    return true;
+  }
   return Boolean(
     (current.terminalCleanCycles != null &&
       current.terminalCleanCycles > (previous.terminalCleanCycles ?? 0)) ||

@@ -4,6 +4,7 @@ import {
   precalcContinuationProgressFromEvidence,
 } from "@aerodb/db";
 import {
+  FRAME_TRACK_PERIOD_EPSILON,
   URANS_BUDGET_STOP_MARKER,
   URANS_CONTINUATION_REQUIRED_MARKER,
 } from "@aerodb/core";
@@ -89,6 +90,110 @@ describe("preliminary URANS continuation progress extraction", () => {
         cleanCycleCount: 1,
       }),
     ).toBe(true);
+  });
+
+  it.each([
+    { periodsRetained: 2.999999999997886, horizonComplete: true },
+    { periodsRetained: 3 - FRAME_TRACK_PERIOD_EPSILON / 2, horizonComplete: true },
+    { periodsRetained: 3 - FRAME_TRACK_PERIOD_EPSILON, horizonComplete: true },
+    { periodsRetained: 3, horizonComplete: true },
+    { periodsRetained: 3 - FRAME_TRACK_PERIOD_EPSILON * 2, horizonComplete: false },
+  ])(
+    "requires quality advancement at the finite period floor $periodsRetained",
+    ({ periodsRetained, horizonComplete }) => {
+      // Exercise both the measured-time path and the legacy path without a
+      // window end. Retained-cycle growth alone must not bypass either gate.
+      for (const simulatedTimeS of [0.06, null]) {
+        const previous = {
+          periodsRetained: 2.5,
+          simulatedTimeS,
+          periodS: 0.004,
+          driftFrac: 0.2,
+          stationary: false,
+          terminalCleanCycles: 0,
+          requiredCleanCycles: 3,
+          cleanCycleCount: 0,
+        };
+        const timeOnly = {
+          ...previous,
+          periodsRetained,
+          simulatedTimeS: simulatedTimeS == null ? null : simulatedTimeS + 0.001,
+        };
+        expect(precalcContinuationMadeProgress(previous, timeOnly)).toBe(
+          !horizonComplete,
+        );
+        for (const quality of [
+          { terminalCleanCycles: 1 },
+          { cleanCycleCount: 1 },
+          { stationary: true },
+          { driftFrac: 0.18 },
+        ]) {
+          expect(
+            precalcContinuationMadeProgress(previous, { ...timeOnly, ...quality }),
+          ).toBe(true);
+        }
+        if (horizonComplete) {
+          expect(
+            precalcContinuationMadeProgress(previous, {
+              ...timeOnly,
+              periodS: previous.periodS * 2,
+              terminalCleanCycles: 1,
+            }),
+          ).toBe(false);
+        }
+      }
+    },
+  );
+
+  it("keeps malformed and non-finite retained measurements unavailable", () => {
+    for (const periods of [
+      null,
+      undefined,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "3",
+      true,
+      {},
+      [],
+      [3],
+    ]) {
+      const progress = precalcContinuationProgressFromEvidence({
+        frame_track: { periods_retained: periods },
+      });
+      expect(progress.periodsRetained).toBeNull();
+      expect(precalcContinuationMadeProgress(null, progress)).toBe(false);
+    }
+  });
+
+  it("rejects non-finite retention before either continuation path can count progress", () => {
+    for (const simulatedTimeS of [0.06, null]) {
+      const previous = {
+        periodsRetained: 2.5,
+        simulatedTimeS,
+        periodS: 0.004,
+        driftFrac: 0.2,
+        stationary: false,
+      };
+      const current = {
+        ...previous,
+        periodsRetained: 3,
+        simulatedTimeS: simulatedTimeS == null ? null : simulatedTimeS + 0.001,
+        stationary: true,
+      };
+      for (const periodsRetained of [
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+      ]) {
+        expect(
+          precalcContinuationMadeProgress(previous, { ...current, periodsRetained }),
+        ).toBe(false);
+        expect(
+          precalcContinuationMadeProgress({ ...previous, periodsRetained }, current),
+        ).toBe(false);
+      }
+    }
   });
 
   it("extracts clean-cycle progress without treating it as acceptance", () => {

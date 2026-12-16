@@ -125,33 +125,98 @@ describe("fidelity-aware frame-track period bar (v6)", () => {
     );
   });
 
-  it("accepts only floating-point noise below the exact period boundary", () => {
-    const representedThree = classifyPolarEvidence([
-      {
-        ...uransRow,
-        fidelity: "urans_precalc",
-        frameTrack: {
-          ...contractFrameTrack,
-          periods_retained: 2.9999999999999987,
-        },
-      },
-    ]);
-    expect(representedThree.classifications[0].state).toBe("accepted");
+  it.each([
+    { fidelity: "urans_precalc", minimum: 3, represented: 2.999999999997886 },
+    { fidelity: "urans_full", minimum: 5, represented: 4.999999999997886 },
+    { fidelity: null, minimum: 5, represented: 4.999999999997886 },
+    { fidelity: undefined, minimum: 5, represented: 4.999999999997886 },
+    { fidelity: "unknown", minimum: 5, represented: 4.999999999997886 },
+  ])(
+    "accepts only floating-point noise below the $fidelity period boundary",
+    ({ fidelity, minimum, represented }) => {
+      for (const periods of [
+        represented,
+        minimum,
+        minimum - FRAME_TRACK_PERIOD_EPSILON / 2,
+        minimum - FRAME_TRACK_PERIOD_EPSILON,
+      ]) {
+        const classified = classifyPolarEvidence([
+          {
+            ...uransRow,
+            fidelity,
+            frameTrack: { ...contractFrameTrack, periods_retained: periods },
+          },
+        ]);
+        expect(classified.classifications[0]).toMatchObject({
+          state: "accepted",
+          reasons: [],
+        });
+      }
 
-    const physicallyShort = classifyPolarEvidence([
+      const physicallyShort = classifyPolarEvidence([
+        {
+          ...uransRow,
+          fidelity,
+          frameTrack: {
+            ...contractFrameTrack,
+            periods_retained: minimum - FRAME_TRACK_PERIOD_EPSILON * 2,
+          },
+        },
+      ]);
+      expect(physicallyShort.classifications[0].state).toBe("rejected");
+      expect(physicallyShort.classifications[0].reasons).toContain(
+        "insufficient-periods",
+      );
+    },
+  );
+
+  it("rejects malformed and non-finite retained periods without coercion", () => {
+    for (const fidelity of ["urans_precalc", "urans_full"] as const) {
+      for (const periods of [
+        null,
+        undefined,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        "3",
+        "5",
+        true,
+        false,
+        {},
+        [],
+        [5],
+      ]) {
+        const classified = classifyPolarEvidence([
+          {
+            ...uransRow,
+            fidelity,
+            frameTrack: { ...contractFrameTrack, periods_retained: periods },
+          },
+        ]);
+        expect(classified.classifications[0].state).toBe("rejected");
+        expect(classified.classifications[0].reasons).toContain(
+          "insufficient-periods",
+        );
+      }
+    }
+  });
+
+  it("does not waive a missing clean-cycle certificate at the tolerated period floor", () => {
+    const classified = classifyPolarEvidence([
       {
         ...uransRow,
         fidelity: "urans_precalc",
         frameTrack: {
           ...contractFrameTrack,
-          periods_retained: 3 - FRAME_TRACK_PERIOD_EPSILON * 2,
+          periods_retained: 2.999999999997886,
         },
+        uransCycleCertificate: null,
       },
     ]);
-    expect(physicallyShort.classifications[0].state).toBe("rejected");
-    expect(physicallyShort.classifications[0].reasons).toContain(
-      "insufficient-periods",
-    );
+    expect(classified.classifications[0]).toMatchObject({
+      state: "rejected",
+      reasons: ["missing-clean-cycle-certificate"],
+    });
   });
 
   it("the stationarity gate itself is unchanged: a non-stationary precalc track rejects", () => {

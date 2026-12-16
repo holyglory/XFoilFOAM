@@ -4,6 +4,7 @@ import {
   URANS_CONTINUATION_REQUIRED_MARKER,
   canonicalAoa,
   frameTrackMinPeriodsFor,
+  meetsFrameTrackPeriodMinimum,
   type SimulationWorkItem,
   type Point,
 } from "@aerodb/core";
@@ -564,14 +565,15 @@ function gateChecksFromPoint(row: {
         : "stationarity target failed",
       pass: stationary,
     });
-    const periods = Number(frameTrack.periods_retained);
+    const periods = frameTrack.periods_retained;
     const minPeriods = frameTrackMinPeriodsFor(row.fidelity);
-    const periodPass = Number.isFinite(periods) && periods >= minPeriods;
+    const periodPass = meetsFrameTrackPeriodMinimum(periods, minPeriods);
     put({
       name: "period detector",
-      detail: Number.isFinite(periods)
-        ? `retained ${periods} / ${minPeriods} periods`
-        : `retained periods unavailable; required ${minPeriods}`,
+      detail:
+        typeof periods === "number" && Number.isFinite(periods)
+          ? `retained ${periods} / ${minPeriods} periods`
+          : `retained periods unavailable; required ${minPeriods}`,
       pass: periodPass,
     });
   }

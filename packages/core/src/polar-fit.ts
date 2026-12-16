@@ -227,6 +227,21 @@ export const FRAME_TRACK_MIN_PERIODS_PRECALC = 3;
  * 2.9999999999999987; this epsilon is many orders below one solver sample. */
 export const FRAME_TRACK_PERIOD_EPSILON = 1e-9;
 
+/** Shared finite period floor for classification, diagnostics, and continuation
+ * progress. Never coerce raw evidence or round the retained measurement. */
+export function meetsFrameTrackPeriodMinimum(
+  periods: unknown,
+  minPeriods: number,
+): boolean {
+  return (
+    typeof periods === "number" &&
+    Number.isFinite(periods) &&
+    typeof minPeriods === "number" &&
+    Number.isFinite(minPeriods) &&
+    periods + FRAME_TRACK_PERIOD_EPSILON >= minPeriods
+  );
+}
+
 /** Minimum retained periods demanded of a frame_track given the row's
  *  fidelity tier. Unknown/legacy/absent fidelity keeps the strict full bar. */
 export function frameTrackMinPeriodsFor(
@@ -688,13 +703,7 @@ export function baseRejectionReasons(p: PolarEvidencePoint): string[] {
       if (p.frameTrack.stationary !== true) reasons.push("non-stationary");
       const periods = p.frameTrack.periods_retained;
       const minPeriods = frameTrackMinPeriodsFor(p.fidelity);
-      if (
-        !(
-          typeof periods === "number" &&
-          Number.isFinite(periods) &&
-          periods + FRAME_TRACK_PERIOD_EPSILON >= minPeriods
-        )
-      ) {
+      if (!meetsFrameTrackPeriodMinimum(periods, minPeriods)) {
         reasons.push("insufficient-periods");
       }
     }

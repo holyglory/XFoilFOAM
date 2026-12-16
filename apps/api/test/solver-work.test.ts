@@ -1,4 +1,5 @@
 import {
+  FRAME_TRACK_PERIOD_EPSILON,
   URANS_BUDGET_STOP_MARKER,
   URANS_CONTINUATION_REQUIRED_MARKER,
   type Point,
@@ -30,7 +31,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { db, sql as pgClient } from "../src/db";
 import { buildServer } from "../src/server";
-import { solverWorkStateForPoint } from "../src/services/solver-work";
+import {
+  solverWorkStateForPoint,
+  type SolverWorkPayload,
+} from "../src/services/solver-work";
 
 const PREFIX = `solver-work-${process.pid}-${Date.now().toString(36)}`;
 const BUDGET_WARNING = `URANS integration ${URANS_BUDGET_STOP_MARKER}: retained 1.4 of 3 periods (budget); marched 0.21 s of 0.46 s`;
@@ -1140,5 +1144,135 @@ describe("GET /api/airfoils/:slug/solver-work", () => {
     expect(body.conditions[0].points.map((point) => point.state)).toEqual([
       "verified",
     ]);
+  });
+
+  it("reports finite period floors consistently without waiving stationarity", async () => {
+    const cases = (["urans_precalc", "urans_full", null] as const).flatMap(
+      (fidelity) => {
+        const minimum = fidelity === "urans_precalc" ? 3 : 5;
+        const measurements: Array<{ periods: unknown; pass: boolean }> = [
+          { periods: minimum, pass: true },
+          { periods: minimum - FRAME_TRACK_PERIOD_EPSILON / 2, pass: true },
+          { periods: minimum - FRAME_TRACK_PERIOD_EPSILON, pass: true },
+          { periods: minimum - FRAME_TRACK_PERIOD_EPSILON * 2, pass: false },
+          { periods: 2.999999999997886, pass: minimum === 3 },
+        ];
+        if (fidelity === "urans_precalc") {
+          for (const periods of [null, "3", "5", true, {}, [], [3]]) {
+            measurements.push({ periods, pass: false });
+          }
+        }
+        return measurements.map((measurement) => ({
+          ...measurement,
+          fidelity,
+          minimum,
+        }));
+      },
+    );
+    const [condition] = await db
+      .select({ airfoilId: results.airfoilId, bcId: results.bcId })
+      .from(results)
+      .where(eq(results.simulationPresetRevisionId, revA))
+      .limit(1);
+    if (!condition) throw new Error("solver-work condition is missing");
+
+    const stored = await db
+      .insert(results)
+      .values(
+        cases.map((testCase, index) => ({
+          ...condition,
+          simulationPresetRevisionId: revA,
+          aoaDeg: 30 + index,
+          status: "done" as const,
+          source: "solved" as const,
+          regime: "urans" as const,
+          fidelity: testCase.fidelity,
+          cl: 0.8,
+          cd: 0.03,
+          cm: -0.05,
+          converged: true,
+          unsteady: true,
+          solvedAt: new Date(),
+        })),
+      )
+      .returning();
+    cleanup.resultIds.push(...stored.map((result) => result.id));
+    const attempts = await db
+      .insert(resultAttempts)
+      .values(
+        stored.map((result, index) => ({
+          resultId: result.id,
+          airfoilId: result.airfoilId,
+          bcId: result.bcId,
+          simulationPresetRevisionId: revA,
+          aoaDeg: result.aoaDeg,
+          status: result.status,
+          source: result.source,
+          regime: result.regime,
+          validForPolar: false,
+          cl: result.cl,
+          cd: result.cd,
+          cm: result.cm,
+          converged: true,
+          unsteady: true,
+          evidencePayload: {
+            fidelity: cases[index].fidelity,
+            frame_track: {
+              stationary: false,
+              periods_retained: cases[index].periods,
+            },
+          },
+          solvedAt: result.solvedAt,
+        })),
+      )
+      .returning();
+    // Keep an independent rejection so period diagnostics cannot grant
+    // eligibility, and a cached rejection cannot mask a bad period check.
+    await db.insert(resultClassifications).values(
+      attempts.map((attempt) => ({
+        resultAttemptId: attempt.id,
+        airfoilId: attempt.airfoilId,
+        simulationPresetRevisionId: revA,
+        aoaDeg: attempt.aoaDeg,
+        regime: attempt.regime,
+        classifierVersion: "test",
+        state: "rejected" as const,
+        reasons: ["non-stationary"],
+        confidence: 0.95,
+      })),
+    );
+    for (const attempt of attempts) {
+      await db
+        .update(results)
+        .set({ currentResultAttemptId: attempt.id })
+        .where(eq(results.id, attempt.resultId!));
+    }
+
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/airfoils/${slug}/solver-work?revision=${revA}`,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as SolverWorkPayload;
+    const conditionPoints = body.conditions.find(
+      (item) => item.presetRevisionId === revA,
+    )!.points;
+    for (const [index, result] of stored.entries()) {
+      const testCase = cases[index];
+      const point = conditionPoints.find((item) => item.resultId === result.id);
+      expect(point).toBeDefined();
+      expect(point!.gates.find((gate) => gate.name === "period detector")).toEqual({
+        name: "period detector",
+        detail:
+          typeof testCase.periods === "number" && Number.isFinite(testCase.periods)
+            ? `retained ${testCase.periods} / ${testCase.minimum} periods`
+            : `retained periods unavailable; required ${testCase.minimum}`,
+        pass: testCase.pass,
+      });
+      expect(point!.gates).toContainEqual(
+        expect.objectContaining({ name: "stationarity gate", pass: false }),
+      );
+      expect(["verified", "provisional"]).not.toContain(point!.state);
+    }
   });
 });
