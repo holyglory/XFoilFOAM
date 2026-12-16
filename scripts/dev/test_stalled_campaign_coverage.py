@@ -702,6 +702,9 @@ CONTINUATION_CASES = [
     ("test_execute_job_selected_trajectory_reaches_solver_grade_and_publication", 6, "resume-selected-trajectory"),
     ("test_stage_continuation_copies_state_and_locates_restart", 1, "live-observation-state"),
     ("test_archived_continuation_preserves_exact_transient_start_marker", 1, "archived-observation-state"),
+    ("test_precise_mpi_publication_scales_only_with_complete_common_output", 5, "precise-mpi-output-size"),
+    ("test_precise_mpi_publication_counts_only_distinct_evolved_complete_common_times", 5, "precise-mpi-output-proof"),
+    ("test_precise_mpi_publication_proof_consumes_allowance_and_obeys_deadlines", 3, "precise-mpi-proof-deadline"),
 ]
 PRIVATE_REPLAY = "test_full_observation_retained_real_prefix"
 S3025_REPLAY = "test_full_observation_retained_s3025_archives"
@@ -768,11 +771,11 @@ def engine_report() -> ET.Element:
         ("test_resume_restarts_from_latest_time_and_merges_both_segments", 4),
         ("test_precise_mpi_spent_solver_deadline_publishes_restart_without_more_solver_time", 8),
         ("test_precise_mpi_publication_requires_complete_matching_rank_and_root_fields", 20),
-        ("test_precise_mpi_independent_publication_failure_never_claims_continuation", 3),
-        ("test_precise_mpi_publication_never_extends_explicit_infrastructure_deadline", 2),
-        ("test_precise_mpi_publication_preserves_cancellation", 3),
-        ("test_healthy_precise_mpi_keeps_its_existing_shared_timing", 1),
-        ("test_fast_and_unbudgeted_mpi_keep_the_original_shared_deadline", 2),
+        ("test_precise_mpi_independent_publication_failure_never_claims_continuation", 4),
+        ("test_precise_mpi_publication_never_extends_explicit_infrastructure_deadline", 4),
+        ("test_precise_mpi_publication_preserves_cancellation", 7),
+        ("test_healthy_precise_mpi_keeps_its_existing_shared_timing", 2),
+        ("test_fast_and_unbudgeted_mpi_keep_the_original_shared_deadline", 4),
         ("test_precise_serial_does_not_acquire_an_mpi_publication_stage", 1),
         ("test_precise_mpi_march_stop_keeps_signal_policy_and_requires_saved_rank_fields", 1),
         ("test_precise_mpi_streams_every_selected_restart_field_without_rereading_116_older_times", 2),

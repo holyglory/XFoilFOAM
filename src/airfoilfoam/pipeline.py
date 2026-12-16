@@ -5741,6 +5741,27 @@ def _complete_march_field(path: Path, name: str) -> bool:
         return False
 
 
+def _march_checkpoint_fields(
+    directory: Path, fields: tuple[str, ...], *, complete: bool = False,
+    check: Callable[[], None] | None = None,
+) -> bool:
+    for name in fields:
+        if check is not None:
+            check()
+        candidates = [
+            directory / suffix for suffix in (name, f"{name}.gz")
+            if (directory / suffix).exists() or (directory / suffix).is_symlink()
+        ]
+        # Neither representation may hide a partial or corrupt sibling.
+        if not candidates or not all(
+            path.is_file() and path.stat().st_size > 0
+            and (not complete or _complete_march_field(path, name))
+            for path in candidates
+        ):
+            return False
+    return True
+
+
 def _march_checkpoint_times(
     case_dir: Path, start_t: float, fields: tuple[str, ...], *, complete: bool = False,
 ) -> set[float]:
@@ -5758,19 +5779,8 @@ def _march_checkpoint_times(
         value = float(latest.name)
         if not math.isfinite(value) or value <= start_t:
             return set()
-        for name in fields:
-            candidates = [
-                latest / suffix for suffix in (name, f"{name}.gz")
-                if (latest / suffix).exists() or (latest / suffix).is_symlink()
-            ]
-            # If both representations exist, neither may hide a partial or
-            # corrupt sibling that a restart reader could select.
-            if not candidates or not all(
-                path.is_file() and path.stat().st_size > 0
-                and (not complete or _complete_march_field(path, name))
-                for path in candidates
-            ):
-                return set()
+        if not _march_checkpoint_fields(latest, fields, complete=complete):
+            return set()
         if _latest_time_dir(case_dir) != latest:
             return set()  # A newer write appeared during proof; do not certify the old one.
         return {value}
@@ -5782,6 +5792,79 @@ def _march_checkpoint_times(
 #: Keep one reconstructPar call finite and within the existing task hard limit;
 #: never add this allowance to a solver command or reset the tier solver clock.
 URANS_MPI_RECONSTRUCTION_TIMEOUT_S = 300.0
+URANS_MPI_RECONSTRUCTION_MAX_TIMEOUT_S = 1800.0
+
+
+def _stopped_precise_mpi_reconstruction_timeout(
+    roots: list[Path], start_t: float, fields: tuple[str, ...],
+    checkpoint_times: set[float], *, deadline: float | None = None,
+    cancel_check: CancelCheck = None,
+) -> float:
+    """Size publication from complete common writes, never from force rows.
+
+    Small cases retain the fixed allowance and only stream their selected
+    restart. Larger cases must prove every time used to increase the allowance;
+    stop counting once the cap is earned. Counting consumes that same bounded
+    publication window, without adding physical solver time.
+    """
+    started = time.monotonic()
+    proof_deadline = started + URANS_MPI_RECONSTRUCTION_MAX_TIMEOUT_S
+    if deadline is not None:
+        proof_deadline = min(proof_deadline, float(deadline))
+
+    def check() -> None:
+        _check_cancel(cancel_check)
+        if time.monotonic() >= proof_deadline:
+            raise InfrastructureError(
+                "URANS MPI reconstruction checkpoint proof exceeded its publication deadline; "
+                "decomposed processor field state is not safely continuable"
+            )
+
+    check()
+    # A shorter explicit outer deadline cannot benefit from output scaling.
+    if proof_deadline - started <= URANS_MPI_RECONSTRUCTION_TIMEOUT_S:
+        return URANS_MPI_RECONSTRUCTION_TIMEOUT_S
+    common: set[str] | None = None
+    try:
+        for root in roots:
+            names = set()
+            for path in root.iterdir():
+                check()
+                try:
+                    value = float(path.name)
+                except ValueError:
+                    continue
+                if math.isfinite(value) and value > start_t and path.is_dir():
+                    names.add(path.name)
+            common = names if common is None else common.intersection(names)
+        if not common or 60 + len({float(name) for name in common}) <= URANS_MPI_RECONSTRUCTION_TIMEOUT_S:
+            return URANS_MPI_RECONSTRUCTION_TIMEOUT_S
+        proven = set(checkpoint_times)  # The latest common restart was already streamed on every rank.
+        for name in sorted(common, key=float):
+            check()
+            value = float(name)
+            if value in proven:
+                continue
+            try:
+                complete = all(
+                    _march_checkpoint_fields(root / name, fields, complete=True, check=check)
+                    for root in roots
+                )
+            except OSError:
+                complete = False
+            if complete:
+                proven.add(value)
+                if 60 + len(proven) >= URANS_MPI_RECONSTRUCTION_MAX_TIMEOUT_S:
+                    break
+    except OSError:
+        # An unreadable history cannot justify more time; latestTime proof is independent.
+        return max(0.0, URANS_MPI_RECONSTRUCTION_TIMEOUT_S - (time.monotonic() - started))
+    allowance = max(
+        URANS_MPI_RECONSTRUCTION_TIMEOUT_S,
+        min(URANS_MPI_RECONSTRUCTION_MAX_TIMEOUT_S, 60 + math.ceil(1.0 * len(proven))),
+    )
+    check()
+    return max(0.0, allowance - (time.monotonic() - started))
 
 
 def _precise_mpi_reconstruction_timeout(runner, spec, solver_params, n_proc) -> float | None:
@@ -6171,6 +6254,15 @@ def _run_transient_attempt(
         reconstruct_timeout = (
             reconstruction_timeout if precise_budget_stop else remaining_timeout
         )
+        if precise_budget_stop:
+            try:
+                reconstruct_timeout = _stopped_precise_mpi_reconstruction_timeout(
+                    roots, start_t, checkpoint_fields, checkpoint_times,
+                    deadline=deadline, cancel_check=cancel_check,
+                )
+            except BaseException:
+                _remove_transient_recovery_checkpoint(checkpoint)
+                raise
         # Only a stopped, registered precise MPI solve gets an independent
         # publication window. Healthy, FAST and unbudgeted calls retain their
         # previous shared timing. An outer deadline always caps publication.
