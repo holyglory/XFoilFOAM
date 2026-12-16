@@ -2788,7 +2788,7 @@ describe("registered terminal progressive mirror reconciliation", () => {
     120_000,
   );
 
-  it.each([
+  for (const { name, shape } of [
     // Production HZ: receipt 9, delivered repeat 10, empty signed
     // heartbeat 11, and all eight diagnostics plus stop at 12.
     { name: "eight-point heartbeat", shape: { points: 8, first: 9, delivery: 10, heartbeat: 11, gap: 3 } },
@@ -2797,23 +2797,27 @@ describe("registered terminal progressive mirror reconciliation", () => {
     { name: "eight-step boundary", shape: { points: 1, first: 2, delivery: 10, gap: 8 } },
     { name: "nine-step delivery refusal", shape: { points: 1, first: 2, delivery: 11, gap: 9, overBound: true } },
     { name: "nine-step tail refusal", shape: { points: 1, first: 2, delivery: 3, gap: 9, overBound: true } },
-  ])(
-    "settles independent short diagnostic repeats ($name)",
-    ({ shape }) => verifyMirror(true, true, { kind: "diagnostic-repeat", shape }),
-    120_000,
-  );
+  ]) {
+    it(
+      `settles independent short diagnostic repeats (${name})`,
+      () => verifyMirror(true, true, { kind: "diagnostic-repeat", shape }),
+      120_000,
+    );
+  }
 
-  it.each([
+  for (const { name, shape } of [
     { name: "eight points, ten-step gap", shape: { points: 8, first: 8, delivery: 9, gap: 10 } },
     { name: "three points, thirteen-step gap", shape: { points: 3, first: 3, delivery: 8, gap: 13 } },
     { name: "three points, sixteen-step boundary", shape: { points: 3, first: 3, delivery: 8, gap: 16 } },
     { name: "one point, seventeen-step refusal", shape: { points: 1, first: 3, delivery: 8, gap: 17 } },
     { name: "seventeen-step delivery refusal", shape: { points: 1, first: 8, delivery: 25, gap: 17 } },
-  ])(
-    "settles independent maintenance diagnostic repeats ($name)",
-    ({ shape }) => verifyMirror(true, true, { kind: "diagnostic-repeat", shape, maintenance: true }),
-    120_000,
-  );
+  ]) {
+    it(
+      `settles independent maintenance diagnostic repeats (${name})`,
+      () => verifyMirror(true, true, { kind: "diagnostic-repeat", shape, maintenance: true }),
+      120_000,
+    );
+  }
 
   it.each([2, 3] as const)(
     "settles independent completed-result snapshots and staging (results %s)",
