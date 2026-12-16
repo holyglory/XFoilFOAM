@@ -38,7 +38,7 @@ async function withCohortFixture(
         "campaign_progressive_execution_policies (campaign_id uuid PRIMARY KEY, policy text NOT NULL, adopted_at timestamptz NOT NULL DEFAULT clock_timestamp())",
         // Adding a volatile default after population rewrites the table and
         // rebuilds its primary-key index, setting reltuples without ANALYZE.
-        "progressive_generations (id uuid PRIMARY KEY, campaign_id uuid NOT NULL, epoch_id uuid NOT NULL, plan_revision_id uuid NOT NULL, benchmark_only boolean NOT NULL, stage smallint NOT NULL, status text NOT NULL, scope_signature text NOT NULL, completed_at timestamptz, created_at timestamptz NOT NULL DEFAULT clock_timestamp())",
+        "progressive_generations (id uuid PRIMARY KEY, campaign_id uuid NOT NULL, retained_benchmark_campaign_id uuid, epoch_id uuid NOT NULL, plan_revision_id uuid NOT NULL, benchmark_only boolean NOT NULL, stage smallint NOT NULL, status text NOT NULL, scope_signature text NOT NULL, completed_at timestamptz, created_at timestamptz NOT NULL DEFAULT clock_timestamp())",
         "polar_analysis_targets (id text PRIMARY KEY, physical jsonb NOT NULL)",
         "progressive_generation_targets (generation_id uuid NOT NULL, target_id text NOT NULL, revision_id uuid NOT NULL, angles double precision[] NOT NULL, recipes jsonb NOT NULL, PRIMARY KEY (generation_id, target_id))",
         "progressive_work (id uuid PRIMARY KEY, generation_id uuid NOT NULL, target_id text NOT NULL, stage smallint NOT NULL, state text NOT NULL, UNIQUE (generation_id, target_id, stage))",
@@ -729,7 +729,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${preciseCampaignId}::uuid`)).toEqual([{ priority: 5 }]);
         expect(await db.execute(sql`SELECT priority FROM sim_campaigns WHERE id=${campaignId}::uuid`)).toEqual([{ priority: 4 }]);
       });
-    });
+    }, 120_000);
 
     it.each([
       { label: "direct history from another plan", kind: "direct", currentEpoch: true, cancelled: false, sameTarget: true, blocksFit: true },

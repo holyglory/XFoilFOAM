@@ -92,6 +92,17 @@ export function prepareProgressiveUnresolvedPreciseIndex(sql: Sql) {
   ]);
 }
 
+export function prepareRecentMediaIngestionIndex(sql: Sql) {
+  return preparePartialIndexes(sql, 257, [
+    {
+      table: "sim_jobs",
+      name: "sim_jobs_recent_media_ingestion_idx",
+      columns: ["ingestedAt", "id"],
+      predicate: '("ingestedAt" IS NOT NULL)',
+    },
+  ]);
+}
+
 export function prepareRetentionDirectoryIndexes(sql: Sql) {
   return preparePartialIndexes(sql, 252, [
     {
@@ -144,9 +155,10 @@ async function preparePartialIndexes(
     await session`SELECT pg_advisory_lock(${migration}::int,1)`;
     locked = true;
     for (const { table, columns, name, predicate, include = [] } of specs) {
-      const identifiers = columns.map((column) =>
-        typeof column === "string" ? column : column.jobDirectory,
-      );
+      // Only this fixed legacy spelling requires quoting. Never accept
+      // supplied SQL fragments or relax validation for other identifiers.
+      const identifiers = columns.filter((column) => column !== "ingestedAt")
+        .map((column) => typeof column === "string" ? column : column.jobDirectory);
       if (
         ![table, ...identifiers, ...include, name].every((s) =>
           /^[a-z][a-z0-9_]{0,62}$/.test(s),
@@ -162,7 +174,7 @@ async function preparePartialIndexes(
       // identifier guard above. Never accept arbitrary expression SQL.
       const keys = columns.map((column) =>
         typeof column === "string"
-          ? column
+          ? column === "ingestedAt" ? '"ingestedAt"' : column
           : `split_part(${column.jobDirectory}, '/'::text, 2)`,
       );
       const suffix =

@@ -10,6 +10,7 @@ import {
   preparePreciseCandidateIndex,
   prepareProgressiveArchiveSelectionIndexes,
   prepareProgressiveUnresolvedPreciseIndex,
+  prepareRecentMediaIngestionIndex,
   prepareRetentionDirectoryIndexes,
 } from "./online-partial-indexes";
 import { prepareReportPayloadReferenceIndexes } from "./report-payload-reference-indexes";
@@ -35,7 +36,10 @@ try {
     );
   } else if (process.argv.includes("--prepare-retention-directory-indexes")) {
     console.log(JSON.stringify(await prepareRetentionDirectoryIndexes(sql)));
+  } else if (process.argv.includes("--prepare-recent-media-index")) {
+    console.log(JSON.stringify(await prepareRecentMediaIngestionIndex(sql)));
   } else {
+    await prepareRecentMediaIngestionIndex(sql);
     await prepareRetentionDirectoryIndexes(sql);
     await prepareProgressiveUnresolvedPreciseIndex(sql);
     // A pre-0198 installation may already have populated reports. Commit

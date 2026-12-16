@@ -38,6 +38,7 @@ type VerifiedReport = {
   stagedVersion: string | null;
   associations: { attempt: string; point: string; version: string }[];
   shared: boolean;
+  stoppedEngineJobId: string | null;
 };
 export type DiagnosticTerminalReport = {
   sequence: number;
@@ -60,6 +61,7 @@ const associationVersion = sql`link.tableoid::text||'/'||link.xmin::text||'/'||l
 const maxRepeatGap = 8;
 const maxMaintenanceRepeatGap = 16;
 const maxExtendedMaintenanceRepeatGap = 32;
+const maxCompleteMaintenanceRepeatGap = 63;
 const maxReportReads = 64;
 
 function matchesFailure(
@@ -153,6 +155,34 @@ export async function readExtendedTerminalDiagnostics(
   );
 }
 
+// Explicit single-promise operator proof through stop. A distance of 63 uses
+// all 64 unique reads, including both endpoints, shared across every point.
+// Only this mode can prove an identical failed observation next to the stop.
+export async function readCompleteTerminalDiagnostics(
+  db: DB,
+  execution: string,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  terminal: DiagnosticTerminalReport,
+  promiseId: string,
+): Promise<TerminalDiagnostics> {
+  if (
+    envelope.promiseId !== promiseId ||
+    envelope.scope.executionId !== execution
+  )
+    throw new Error(
+      "Complete diagnostic proof requires the exact local promise and execution",
+    );
+  return readDiagnostics(
+    db,
+    execution,
+    envelope,
+    terminal,
+    maxCompleteMaintenanceRepeatGap,
+    true,
+    true,
+  );
+}
+
 async function readDiagnostics(
   db: DB,
   execution: string,
@@ -161,8 +191,10 @@ async function readDiagnostics(
   maxSequenceDistance:
     | typeof maxRepeatGap
     | typeof maxMaintenanceRepeatGap
-    | typeof maxExtendedMaintenanceRepeatGap,
+    | typeof maxExtendedMaintenanceRepeatGap
+    | typeof maxCompleteMaintenanceRepeatGap,
   verifyThroughStop = false,
+  allowAdjacentTerminalObservation = false,
 ): Promise<TerminalDiagnostics> {
   const rows =
     await db.execute(sql`SELECT h.sequence,h.result_attempt_id,h.point_content_signature,h.receipt,
@@ -188,7 +220,7 @@ async function readDiagnostics(
       // All worker archive writers lock a terminal local promise before
       // compaction. This verifier serves active mirrors (see the storage contract).
       const [stored] =
-        await db.execute(sql`SELECT resolve_progressive_report(r.report,r.result_payload_hash) AS original,r.content_signature,
+        await db.execute(sql`SELECT resolve_progressive_report(r.report,r.result_payload_hash) AS original,r.content_signature,r.stopped_engine_job_id,
           e.content_signature AS staged_signature,${reportVersion} AS version,${stagedVersion} AS staged_version,
           r.result_payload_hash IS NOT NULL AS shared,
           (SELECT coalesce(jsonb_agg(jsonb_build_object('attempt',link.result_attempt_id::text,
@@ -221,6 +253,10 @@ async function readDiagnostics(
                   : String(stored.staged_version),
               associations: stored.associations as VerifiedReport["associations"],
               shared: stored.shared === true,
+              stoppedEngineJobId:
+                stored.stopped_engine_job_id == null
+                  ? null
+                  : String(stored.stopped_engine_job_id),
             };
         } catch {
           // A malformed or changed signed source cannot discharge custody.
@@ -299,7 +335,7 @@ async function readDiagnostics(
       };
     }
     if (sequence !== originalSequence || verifyThroughStop) {
-      // The extended lane also proves the tail of first-occurrence deliveries.
+      // The extended and complete lanes also prove first-occurrence tails.
       // Existing online and long-chain first-occurrence behavior is unchanged.
       // The receipt always identifies the first occurrence. Every sequence to
       // the current stop must independently prove a repeat or an empty heartbeat.
@@ -333,6 +369,48 @@ async function readDiagnostics(
           valid = false;
           break;
         }
+        // Only complete-mode maintenance may observe failure immediately
+        // before the real stop. It is never a stop itself: both entire signed
+        // status/result values and this point's immutable staging must match
+        // the authenticated final terminal_result report in this same pass.
+        let adjacentFailure = false;
+        if (
+          allowAdjacentTerminalObservation &&
+          current === terminal.sequence - 1 &&
+          next.status.state === "failed" &&
+          next.result?.state === "failed" &&
+          next.status.total_cases > 0 &&
+          next.status.completed_cases === next.status.total_cases &&
+          next.status.active_solver == null &&
+          (next.status.active_pids == null ||
+            (Array.isArray(next.status.active_pids) &&
+              next.status.active_pids.length === 0)) &&
+          !next.status.solver_budget_progress?.cases.some(
+            (item) => item.solver_running,
+          ) &&
+          next.stopProof === null &&
+          value.stoppedEngineJobId === null &&
+          occurrence(value) !== null
+        ) {
+          const stopped = await readReport(terminal.sequence);
+          const final = stopped?.verified.report;
+          adjacentFailure = Boolean(
+            stopped &&
+              final &&
+              final.status.state === "failed" &&
+              final.result?.state === "failed" &&
+              final.stopProof?.fence === "terminal_result" &&
+              stopped.stoppedEngineJobId === execution &&
+              isFinalProgressiveRemoteReport(final) &&
+              stopped.verified.contentSignature === terminal.signature &&
+              analysisContentHash(final.stopProof) === terminal.stopSignature &&
+              analysisContentHash(next.status) ===
+                analysisContentHash(final.status) &&
+              analysisContentHash(next.result) ===
+                analysisContentHash(final.result) &&
+              occurrence(stopped) !== null,
+          );
+        }
         if (
           next.status.total_cases !== report.status.total_cases ||
           (next.status.started_at ?? null) !== (report.status.started_at ?? null) ||
@@ -346,7 +424,8 @@ async function readDiagnostics(
             analysisContentHash(next.result.engine ?? null) !==
               analysisContentHash(report.result?.engine ?? null)) ||
           (current < terminal.sequence
-            ? next.status.state !== "running" || next.stopProof !== null
+            ? (next.status.state !== "running" && !adjacentFailure) ||
+              next.stopProof !== null
             : !isFinalProgressiveRemoteReport(next) ||
               value.verified.contentSignature !== terminal.signature ||
               analysisContentHash(next.stopProof) !== terminal.stopSignature)

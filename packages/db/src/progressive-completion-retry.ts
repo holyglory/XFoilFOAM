@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { DB } from "./client";
 import { acquireProgressiveAdmissionLock } from "./progressive-admission-lock";
-import { progressiveCfdNoAcceptedHistoryAndSettledSql } from "./progressive-attempt-budget";
+import { progressiveCfdMaterialPlanAllowsAttemptSql, progressiveCfdNoAcceptedHistoryAndSettledSql } from "./progressive-attempt-budget";
 
 const COMPLETION_RETRY_REASONS = [
   "terminal execution has no measured case evidence",
@@ -102,6 +102,7 @@ export async function requeueProgressiveCompletionRetries(
               OR history_job.status NOT IN ('done', 'failed', 'cancelled'))
         )
         AND ${progressiveCfdNoAcceptedHistoryAndSettledSql()}
+        AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
       ORDER BY generation.created_at, generation.id, unit.id
       LIMIT ${input.expectedCount}::int
       FOR UPDATE OF generation, work, unit, attempt, job SKIP LOCKED
@@ -121,6 +122,7 @@ export async function requeueProgressiveCompletionRetries(
           AND active_seconds < active_budget_seconds
           AND lease_token IS NULL AND lease_owner IS NULL AND lease_until IS NULL
           AND ${progressiveCfdNoAcceptedHistoryAndSettledSql()}
+          AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
         RETURNING id
       `);
     if (requeued.length !== input.expectedCount)

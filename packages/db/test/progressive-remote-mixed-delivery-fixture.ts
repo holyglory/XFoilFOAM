@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import type { DB } from "../src/client";
+import { createClient, type DB } from "../src/client";
+import { databaseUrl } from "../src/env";
 import { analysisContentHash } from "../src/analysis-target";
 import { progressiveCfdAttempts, progressiveRemoteDispatches, resultAttempts, simJobs, solverEvidenceArtifacts, syncBrokeredEvidenceUploads, syncSweepPromises } from "../src/schema";
 import { registerVerifiedBrokeredEvidenceArchive } from "../src/brokered-evidence-archive";
@@ -9,7 +10,7 @@ import { readProgressiveEvidenceCustodyReceipt } from "../src/progressive-eviden
 import { progressiveArchiveManifestBytes, progressiveArchiveManifestSha256, progressiveArchiveMembers } from "./progressive-archive-data";
 import { assertProgressiveCfdEvidenceJob } from "../src/progressive-cfd-evidence";
 import { sealProgressiveRemoteExecution, type ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
-import type { ProgressiveRemoteReport } from "../src/progressive-remote-report";
+import { progressiveReportedPointSources, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import { progressiveRemoteReportInventory } from "../src/progressive-remote-inventory";
 import { progressiveRemotePointProjection } from "../src/progressive-remote-point-projection";
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
@@ -32,6 +33,8 @@ import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressiv
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
 import { verifyDiagnosticWorkerDrain } from "./progressive-diagnostic-worker-drain-fixture";
 import { recordProgressiveRemoteDiagnosticReceipt } from "../src/progressive-remote-diagnostic-receipts";
+import { ProgressiveRemoteEvidenceConflict, resolveProgressiveRemoteEvidence } from "../src/progressive-remote-evidence";
+import { acknowledgeProgressiveCfdExecutionStop } from "../src/progressive-cfd-settlement";
 import { progressiveSettlementJobsSql } from "../../../apps/sweeper/src/progressive-progress-selection";
 
 export async function verifyMixedProgressiveRemoteDelivery(
@@ -41,6 +44,203 @@ export async function verifyMixedProgressiveRemoteDelivery(
   for (const sibling of ["material", "physical", "infrastructure", "hard_solver", "history", "omitted", "same-angle", "expired-storage"] as const)
     await exerciseMixedProgressiveRemoteDelivery(db, envelope, sibling);
   await verifySettledRemoteMaterialDiagnostics(db, envelope);
+  await verifyConcurrentRemoteDiagnosticReceipts(db, envelope);
+}
+
+async function verifyConcurrentRemoteDiagnosticReceipts(db: DB, envelope: ProgressiveRemoteExecutionEnvelope) {
+  const executionId = envelope.scope.executionId;
+  const result = progressiveRemoteEvidenceResult(envelope);
+  const [setup] = await db.execute(sql`SELECT revision.snapshot#>>'{derived,reynolds}' AS reynolds
+    FROM sim_jobs job JOIN simulation_preset_revisions revision ON revision.id=job.simulation_preset_revision_id
+    WHERE job.id=${executionId}::uuid`);
+  result.polars[0].reynolds = Number(setup.reynolds);
+  result.mesh_recovery_version = 1;
+  const base = result.polars[0].attempts![0];
+  result.polars[0].attempts = (["material_domain", "infrastructure", "hard_solver"] as const).map((failure) => ({
+    ...base, case_slug: `concurrent-diagnostic-${failure}`, failure_disposition: failure,
+    cl: null, cd: null, cm: null, evidence_artifacts: [],
+  }));
+  const first: ProgressiveRemoteReport = {
+    version: 1, solverId: envelope.solverId, promiseId: envelope.promiseId, executionId,
+    assignmentSignature: envelope.contentSignature, sequence: 1,
+    status: { job_id: executionId, state: "running", completed_cases: 1,
+      total_cases: envelope.scope.units.length, engine: result.engine },
+    result, stopProof: null,
+  };
+  const reports = [first, { ...structuredClone(first), sequence: 2 }];
+  for (const changed of ["result.engine", "status.engine", "mesh_recovery_version"] as const) {
+    const report = structuredClone(first);
+    report.sequence = reports.length + 1;
+    if (changed === "result.engine") report.result!.engine = { ...report.result!.engine!, build_id: "different-report-engine" };
+    else if (changed === "status.engine") report.status.engine = { ...report.status.engine!, build_id: "different-status-engine" };
+    else report.result!.mesh_recovery_version = 2;
+    reports.push(report);
+  }
+  const final = structuredClone(first);
+  final.sequence = reports.length + 1;
+  final.status.state = "failed";
+  final.result!.state = "failed";
+  final.result!.polars[0].attempts = [];
+  final.stopProof = { version: 1, job_id: executionId, execution_stopped: true, producer_stopped: true,
+    namespace_verified: true, remaining: [], observed_at: new Date().toISOString(), error: null,
+    fence: "terminal_result", ownership_basis: "recorded_execution_namespace" };
+  for (const report of [...reports, final]) await storeProgressiveRemoteReport(db, {
+    executionId, solverId: envelope.solverId, promiseId: envelope.promiseId, report,
+  });
+  expect(await applyProgressiveRemoteProgress(db, executionId)).toMatchObject({ kind: "applied", sequence: 1, stopped: false });
+  await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: executionId, proof: final.stopProof });
+  const signedReports = await db.execute(sql`SELECT * FROM progressive_remote_reports
+    WHERE sim_job_id=${executionId}::uuid ORDER BY sequence`);
+  const [database] = await db.execute(sql`SELECT current_database() AS name`);
+  const url = new URL(databaseUrl());
+  url.pathname = `/${String(database.name)}`;
+  const winner = createClient({ url: url.toString(), max: 1 });
+  const contender = createClient({ url: url.toString(), max: 1 });
+  type Receipt = Awaited<ReturnType<typeof recordProgressiveRemoteDiagnosticReceipt>>;
+  try {
+    const [contenderBackend] = await contender.db.execute(sql`SELECT pg_backend_pid() AS pid`);
+    const sources = progressiveReportedPointSources(result);
+    const race = async (failure: "material_domain" | "infrastructure" | "hard_solver", version: 1 | 2 | 3, reportIndex = 1, anchorIndex = 0) => {
+      const source = sources.find((entry) => entry.point.failure_disposition === failure)!;
+      const delivery = (report: ProgressiveRemoteReport) => ({
+        solverId: envelope.solverId, promiseId: envelope.promiseId, engineJobId: executionId,
+        aoaDeg: source.point.aoa_deg, engineCaseSlug: source.point.case_slug ?? null,
+        progressiveEvidence: { sequence: report.sequence, reportContentSignature: analysisContentHash(report),
+          pointContentSignature: source.contentSignature },
+      });
+      const repeated = delivery(reports[reportIndex]);
+      // These changed reports are genuinely signed sources with the same raw
+      // point. A point engine override hides result.engine from the projection.
+      const authenticated = await resolveProgressiveRemoteEvidence(db, repeated);
+      expect(authenticated?.report).toEqual(reports[reportIndex]);
+      expect(authenticated?.contentSignature).toBe(source.contentSignature);
+      const projected = progressiveRemotePointProjection({ ...source, envelope, report: first });
+      if (reportIndex < 4) expect(progressiveRemotePointProjection(authenticated!)).toEqual(projected);
+      else expect(progressiveRemotePointProjection(authenticated!).evidencePayload.mesh_recovery_version).toBe(2);
+      await db.execute(sql`DELETE FROM progressive_remote_diagnostic_receipts
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.contentSignature}`);
+      let release!: () => void;
+      let retained!: (value: { receipt: Receipt; pid: number; row: unknown }) => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const ready = new Promise<{ receipt: Receipt; pid: number; row: unknown }>((resolve) => { retained = resolve; });
+      const winning = winner.db.transaction(async (transaction) => {
+        const connection = transaction as unknown as DB;
+        const [backend] = await connection.execute(sql`SELECT pg_backend_pid() AS pid`);
+        const receipt = await recordProgressiveRemoteDiagnosticReceipt(connection, delivery(reports[anchorIndex]));
+        const [row] = await connection.execute(sql`SELECT *,xmin::text AS row_version
+          FROM progressive_remote_diagnostic_receipts WHERE sim_job_id=${executionId}::uuid
+            AND point_content_signature=${source.contentSignature}`);
+        retained({ receipt, pid: Number(backend.pid), row });
+        await held;
+        return receipt;
+      }).then((receipt) => ({ receipt, error: null }), (error: unknown) => ({ receipt: null, error }));
+      let losing: Promise<{ receipt: Receipt | null; error: unknown }> | undefined;
+      try {
+        const original = await Promise.race([ready, winning.then((outcome) => {
+          throw outcome.error ?? new Error("Diagnostic winner exited before retaining its receipt");
+        })]);
+        expect(original.receipt.version).toBe(version);
+        expect(original.receipt.sequence).toBe(reports[anchorIndex].sequence);
+        losing = contender.db.transaction(async (transaction) => {
+          const connection = transaction as unknown as DB;
+          await connection.execute(sql`SET LOCAL lock_timeout='10s'`);
+          return recordProgressiveRemoteDiagnosticReceipt(connection, repeated);
+        }).then((receipt) => ({ receipt, error: null }), (error: unknown) => ({ receipt: null, error }));
+        // The uncommitted winner is invisible to the contender's initial
+        // lookup. Prove it passed first-issuance checks and reached the unique
+        // insert, then commit the winner. Elapsed time is never success proof.
+        await expect.poll(async () => {
+          const [activity] = await db.execute(sql`SELECT wait_event_type='Lock' AND wait_event='transactionid'
+            AND ${original.pid}::integer=ANY(pg_blocking_pids(pid))
+            AND query LIKE '%INSERT INTO progressive_remote_diagnostic_receipts%' AS blocked
+            FROM pg_stat_activity WHERE pid=${contenderBackend.pid}::integer`);
+          return activity?.blocked === true;
+        }, { timeout: 5000, interval: 10 }).toBe(true);
+        release();
+        expect((await winning).error).toBeNull();
+        const outcome = await losing;
+        if (reportIndex <= 1) {
+          expect(outcome.error).toBeNull();
+          expect(outcome.receipt).toEqual(original.receipt);
+        } else {
+          expect(outcome.error).toBeInstanceOf(ProgressiveRemoteEvidenceConflict);
+          expect((outcome.error as Error).message).toBe("Diagnostic receipt replay changed its exact retained source identity");
+        }
+        expect(await db.execute(sql`SELECT *,xmin::text AS row_version FROM progressive_remote_diagnostic_receipts
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.contentSignature}`)).toEqual([original.row]);
+        expect(await recordProgressiveRemoteDiagnosticReceipt(db, delivery(reports[1]))).toEqual(original.receipt);
+        if (reportIndex === 1) {
+          const changed = version === 1
+            ? { ...original.receipt, version: 2, failureKind: "hard_solver" }
+            : { ...original.receipt, failureKind: failure === "hard_solver" ? "infrastructure" : "hard_solver" };
+          const restore = new Error("Restore changed diagnostic receipt failure kind");
+          await expect(db.transaction(async (transaction) => {
+            const connection = transaction as unknown as DB;
+            await connection.execute(sql`CREATE TEMP TABLE progressive_remote_diagnostic_receipts ON COMMIT DROP AS
+              SELECT * FROM public.progressive_remote_diagnostic_receipts WHERE sim_job_id=${executionId}::uuid`);
+            await connection.execute(sql`UPDATE progressive_remote_diagnostic_receipts SET receipt=${JSON.stringify(changed)}::jsonb
+              WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.contentSignature}`);
+            await expect(recordProgressiveRemoteDiagnosticReceipt(connection, delivery(reports[1]))).rejects.toThrow(
+              "Diagnostic receipt replay changed its exact retained source identity");
+            throw restore;
+          })).rejects.toBe(restore);
+        }
+        return { receipt: original.receipt, delivery: delivery(reports[1]) };
+      } finally {
+        release();
+        await winning;
+        if (losing) await losing;
+      }
+    };
+    const material = await race("material_domain", 1);
+    await race("infrastructure", 2);
+    await race("hard_solver", 2, 0);
+    // The first acknowledgement also remains authoritative when it belongs to
+    // the newer report and an older report loses the concurrent insert.
+    await race("hard_solver", 2, 0, 1);
+    let hard = await race("hard_solver", 2);
+    for (const reportIndex of [2, 3, 4]) hard = await race("hard_solver", 2, reportIndex);
+    const unit = envelope.scope.units[0];
+    await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp()
+      WHERE token=${unit.token}::uuid AND sim_job_id=${executionId}::uuid`);
+    await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,started_at,lease_until,outcome,finished_at)
+      SELECT ${randomUUID()}::uuid,unit_id,'concurrent diagnostic successor',execution_recipe_id,
+        started_at+interval '1 second',clock_timestamp(),'failed',clock_timestamp()
+      FROM progressive_cfd_attempts WHERE token=${unit.token}::uuid`);
+    await db.execute(sql`UPDATE progressive_cfd_units SET state='gap',lease_token=NULL,lease_owner=NULL,lease_until=NULL
+      WHERE id=${unit.unitId}::uuid`);
+    let history = await race("infrastructure", 3);
+    expect(history.receipt).toMatchObject({ custody: "terminal_history", attemptToken: unit.token, failureKind: "infrastructure" });
+    for (const reportIndex of [2, 3, 4]) history = await race("infrastructure", 3, reportIndex);
+    const restore = new Error("Restore cancelled diagnostic receipt replay");
+    await expect(db.transaction(async (transaction) => {
+      const connection = transaction as unknown as DB;
+      await connection.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${executionId}::uuid`);
+      await connection.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE id=${envelope.scope.generationId}::uuid`);
+      for (const retained of [material, hard, history]) {
+        expect(await recordProgressiveRemoteDiagnosticReceipt(connection, retained.delivery)).toEqual(retained.receipt);
+        await expect(recordProgressiveRemoteDiagnosticReceipt(connection, {
+          ...retained.delivery, solverId: randomUUID(),
+        })).rejects.toThrow("does not own this execution");
+        await expect(recordProgressiveRemoteDiagnosticReceipt(connection, {
+          ...retained.delivery, progressiveEvidence: { ...retained.delivery.progressiveEvidence,
+            sequence: reports[2].sequence, reportContentSignature: analysisContentHash(reports[2]) },
+        })).rejects.toThrow("Diagnostic receipt replay changed its exact retained source identity");
+      }
+      await connection.execute(sql`DELETE FROM progressive_remote_diagnostic_receipts
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${material.receipt.pointContentSignature}`);
+      await expect(recordProgressiveRemoteDiagnosticReceipt(connection, material.delivery)).rejects.toThrow(
+        "Diagnostic receipt differs from the latest stopped material-failure ownership");
+      throw restore;
+    })).rejects.toBe(restore);
+    expect(await db.execute(sql`SELECT * FROM progressive_remote_reports
+      WHERE sim_job_id=${executionId}::uuid ORDER BY sequence`)).toEqual(signedReports);
+    expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
+    expect(await db.execute(sql`SELECT result_attempt_id FROM progressive_remote_evidence_receipts
+      WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
+  } finally {
+    await Promise.all([winner.sql.end(), contender.sql.end()]);
+  }
 }
 
 async function verifySettledRemoteMaterialDiagnostics(

@@ -513,7 +513,8 @@ function validateBenchmarkId(benchmarkId: string) {
 async function benchmarkGenerationRows(db: DB, campaignId: string) {
   return (await db.execute(sql`
     SELECT id, scope_key, benchmark_only FROM progressive_generations
-    WHERE campaign_id=${campaignId}::uuid AND benchmark_only=true
+    WHERE (campaign_id=${campaignId}::uuid OR retained_benchmark_campaign_id=${campaignId}::uuid)
+      AND benchmark_only=true
       AND scope_key LIKE 'fast-v2-benchmark:%'
     ORDER BY scope_key
   `)) as unknown as Array<{
@@ -540,7 +541,8 @@ async function assertFastOnlyBenchmark(db: DB, campaignId: string) {
   const [stage3] = (await db.execute(sql`
     SELECT count(*)::int AS count FROM progressive_work work
     JOIN progressive_generations generation ON generation.id=work.generation_id
-    WHERE generation.campaign_id=${campaignId}::uuid AND generation.benchmark_only=true AND work.stage=3
+    WHERE (generation.campaign_id=${campaignId}::uuid OR generation.retained_benchmark_campaign_id=${campaignId}::uuid)
+      AND generation.benchmark_only=true AND work.stage=3
   `)) as unknown as Array<{ count: number }>;
   if (Number(stage3?.count ?? 0) !== 0)
     throw new Error("Benchmark-only campaign contains precise work");
@@ -574,6 +576,12 @@ export async function launchFastV2Benchmark(
     await connection.execute(
       sql`SELECT pg_advisory_xact_lock(hashtextextended('fast-v2-benchmark-launch', 0))`,
     );
+    const [retained] = await connection.execute(sql`
+      SELECT original_campaign_id FROM retained_fast_v2_benchmarks
+      WHERE benchmark_id=${input.benchmarkId}
+    `);
+    if (retained)
+      throw new Error("This finished benchmark was removed and cannot be relaunched");
     const [existing] = (await connection.execute(sql`
       SELECT id FROM sim_campaigns WHERE idempotency_key=${idempotencyKey}
     `)) as unknown as Array<{ id: string }>;
@@ -1107,7 +1115,8 @@ export async function readFastV2BenchmarkReport(
       WHERE verdict.result_attempt_id=raw.id
       ORDER BY verdict."createdAt" DESC, verdict.id DESC LIMIT 1
     ) classification ON true
-    WHERE generation.campaign_id=${benchmarkCampaignId}::uuid
+    WHERE (generation.campaign_id=${benchmarkCampaignId}::uuid
+      OR generation.retained_benchmark_campaign_id=${benchmarkCampaignId}::uuid)
       AND generation.benchmark_only=true
     ORDER BY generation.scope_key, scope.target_id, unit.aoa_deg,
       attempt.started_at, attempt.token, raw."createdAt", raw.id
