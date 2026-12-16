@@ -16,6 +16,7 @@ import {
   referenceGeometryProfiles,
   resultAttempts,
   resultClassifications,
+  resultMediaRepairs,
   results,
   schedulingProfiles,
   simJobs,
@@ -1080,7 +1081,7 @@ describe("GET /api/airfoils/:slug/solver-work", () => {
     expect(byAoa.get(9)).toMatchObject({
       state: "blocked",
       plain:
-        "FAST evidence is unavailable because the mesh QA gate did not pass.",
+        "RANS evidence is unavailable because the mesh QA gate did not pass.",
       chain: [{ label: "RANS system issue", tone: "blocked" }],
       actions: [],
     });
@@ -1144,6 +1145,345 @@ describe("GET /api/airfoils/:slug/solver-work", () => {
     expect(body.conditions[0].points.map((point) => point.state)).toEqual([
       "verified",
     ]);
+  });
+
+  it("MUST-CATCH: reports only the selected attempt's media repair and preserves independent failures", async () => {
+    const cases = [
+      ...["pending", "running", "retry_wait", "blocked", "done"].map(
+        (repairState) => ({
+          repairState,
+          selectedOwner: false,
+          classification: "rejected" as const,
+          expectedState: "blocked",
+          expectedGate: "stationarity gate",
+        }),
+      ),
+      ...["pending", "running", "retry_wait"].map((repairState) => ({
+        repairState,
+        selectedOwner: true,
+        classification: "rejected" as const,
+        expectedState: "ladder",
+        expectedGate: "frame recorder",
+      })),
+      {
+        repairState: "blocked",
+        selectedOwner: true,
+        classification: "rejected" as const,
+        expectedState: "blocked",
+        expectedGate: "frame recorder",
+      },
+      {
+        repairState: "done",
+        selectedOwner: true,
+        classification: "rejected" as const,
+        expectedState: "blocked",
+        expectedGate: "stationarity gate",
+      },
+      {
+        repairState: "done",
+        selectedOwner: true,
+        classification: null,
+        expectedState: "blocked",
+        expectedGate: "quality gate",
+      },
+      {
+        repairState: "done",
+        selectedOwner: true,
+        classification: "accepted" as const,
+        expectedState: "verified",
+        expectedGate: null,
+      },
+    ];
+    const [condition] = await db
+      .select({ airfoilId: results.airfoilId, bcId: results.bcId })
+      .from(results)
+      .where(eq(results.simulationPresetRevisionId, revA))
+      .limit(1);
+    if (!condition) throw new Error("solver-work condition is missing");
+
+    const fixtures = [];
+    for (const [index, testCase] of cases.entries()) {
+      const [result] = await db
+        .insert(results)
+        .values({
+          ...condition,
+          simulationPresetRevisionId: revA,
+          aoaDeg: 100 + index,
+          status: "done",
+          source: "solved",
+          regime: "urans",
+          fidelity: "urans_full",
+          cl: 0.8,
+          cd: 0.03,
+          converged: true,
+          unsteady: true,
+        })
+        .returning();
+      cleanup.resultIds.push(result.id);
+      const attempts = await db
+        .insert(resultAttempts)
+        .values(
+          ["urans_full", "urans_precalc"].map((fidelity, attemptIndex) => ({
+            ...condition,
+            resultId: result.id,
+            simulationPresetRevisionId: revA,
+            aoaDeg: result.aoaDeg,
+            status: "done" as const,
+            source: "solved" as const,
+            regime: "urans" as const,
+            // A stale eligibility flag must not stand in for the selected
+            // generation's missing/rejected machine classification.
+            validForPolar: true,
+            cl: result.cl,
+            cd: result.cd,
+            evidencePayload: { fidelity },
+            // The selected owner can precede a newer unselected attempt.
+            createdAt: new Date(Date.UTC(2026, 0, attemptIndex + 1)),
+          })),
+        )
+        .returning();
+      const selected = attempts[0];
+      const unselected = attempts[1];
+      await db
+        .update(results)
+        .set({ currentResultAttemptId: selected.id })
+        .where(eq(results.id, result.id));
+      if (testCase.classification) {
+        await db.insert(resultClassifications).values({
+          resultAttemptId: selected.id,
+          airfoilId: condition.airfoilId,
+          simulationPresetRevisionId: revA,
+          aoaDeg: result.aoaDeg,
+          regime: "urans",
+          classifierVersion: "test",
+          state: testCase.classification,
+          reasons:
+            testCase.classification === "accepted" ? [] : ["non-stationary"],
+        });
+      }
+      await db.insert(resultClassifications).values({
+        resultAttemptId: unselected.id,
+        airfoilId: condition.airfoilId,
+        simulationPresetRevisionId: revA,
+        aoaDeg: result.aoaDeg,
+        regime: "urans",
+        classifierVersion: "test",
+        state: "accepted",
+        reasons: [],
+      });
+      await db.insert(resultMediaRepairs).values({
+        resultId: result.id,
+        resultAttemptId: testCase.selectedOwner ? selected.id : unselected.id,
+        state: testCase.repairState,
+        evidenceSignature: `${PREFIX}-repair-${index}`,
+        attemptCount: testCase.repairState === "blocked" ? 3 : 1,
+        maxAttempts: 3,
+        lastError:
+          testCase.repairState === "blocked" ? "Stored field media is missing" : null,
+      });
+      fixtures.push({ result, selected, testCase });
+    }
+    const ids = fixtures.map(({ result }) => result.id);
+    const beforeAttempts = await db
+      .select().from(resultAttempts)
+      .where(inArray(resultAttempts.resultId, ids))
+      .orderBy(resultAttempts.id);
+    const beforeRepairs = await db
+      .select().from(resultMediaRepairs)
+      .where(inArray(resultMediaRepairs.resultId, ids))
+      .orderBy(resultMediaRepairs.id);
+    const attemptIds = beforeAttempts.map((attempt) => attempt.id);
+    const beforeClassifications = await db
+      .select().from(resultClassifications)
+      .where(inArray(resultClassifications.resultAttemptId, attemptIds))
+      .orderBy(resultClassifications.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/airfoils/${slug}/solver-work?revision=${revA}`,
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as SolverWorkPayload;
+    const returned = body.conditions.find(
+      (item) => item.presetRevisionId === revA,
+    )!.points;
+    for (const { result, testCase } of fixtures) {
+      const point = returned.find((item) => item.resultId === result.id)!;
+      expect(point).toBeDefined();
+      expect(point.state).toBe(testCase.expectedState);
+      expect(point.gate?.name ?? null).toBe(testCase.expectedGate);
+      if (
+        testCase.expectedState === "blocked" &&
+        testCase.expectedGate === "stationarity gate"
+      ) {
+        expect(point.plain).toBe(
+          "FINAL evidence is unavailable because the stationarity gate did not pass.",
+        );
+        expect(point.chain).toContainEqual({
+          label: "FINAL unavailable", tone: "blocked",
+        });
+      }
+      if (testCase.expectedGate !== "frame recorder") {
+        expect(point.plain).not.toContain("media repair");
+        if (!testCase.selectedOwner && testCase.repairState === "blocked") {
+          expect(point.chain).toContainEqual({
+            label: "FAST media unavailable (unselected attempt)", tone: "blocked",
+          });
+        } else if (!testCase.selectedOwner && testCase.repairState !== "done") {
+          expect(point.chain).toContainEqual({
+            label: "FAST repairing stored media (unselected attempt)", tone: "ladder",
+          });
+        } else {
+          expect(point.chain).toContainEqual({
+            label: "FAST accepted (unselected attempt)", tone: "ok",
+          });
+        }
+      }
+      if (testCase.classification !== "accepted") {
+        expect(point.chain).not.toContainEqual({
+          label: "FINAL accepted", tone: "ok",
+        });
+        expect(["verified", "provisional"]).not.toContain(point.state);
+      }
+    }
+    expect(
+      await db.select().from(resultAttempts)
+        .where(inArray(resultAttempts.resultId, ids)).orderBy(resultAttempts.id),
+    ).toEqual(beforeAttempts);
+    expect(
+      await db.select().from(resultMediaRepairs)
+        .where(inArray(resultMediaRepairs.resultId, ids)).orderBy(resultMediaRepairs.id),
+    ).toEqual(beforeRepairs);
+    expect(
+      await db.select().from(resultClassifications)
+        .where(inArray(resultClassifications.resultAttemptId, attemptIds))
+        .orderBy(resultClassifications.id),
+    ).toEqual(beforeClassifications);
+    expect(
+      await db.select({ id: results.id, selected: results.currentResultAttemptId })
+        .from(results).where(inArray(results.id, ids)).orderBy(results.id),
+    ).toEqual(
+      fixtures.map(({ result, selected }) => ({ id: result.id, selected: selected.id }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    );
+  });
+
+  it("requires exact supersession proof rather than inferring recovery from another job's URANS attempt", async () => {
+    const [condition] = await db
+      .select({ airfoilId: results.airfoilId, bcId: results.bcId })
+      .from(results)
+      .where(eq(results.simulationPresetRevisionId, revA))
+      .limit(1);
+    if (!condition) throw new Error("solver-work condition is missing");
+    const [otherJob] = await db
+      .insert(simJobs)
+      .values({
+        airfoilId: condition.airfoilId,
+        bcIds: [condition.bcId],
+        simulationPresetRevisionId: revA,
+        jobKind: "sweep",
+        referenceChordM: 0.5,
+        wave: 1,
+        status: "done",
+        totalCases: 2,
+        completedCases: 2,
+      })
+      .returning();
+    cleanup.jobIds.push(otherJob.id);
+
+    for (const [index, proven] of [false, true].entries()) {
+      const [result] = await db
+        .insert(results)
+        .values({
+          ...condition,
+          simulationPresetRevisionId: revA,
+          aoaDeg: 120 + index,
+          status: "done",
+          source: "solved",
+          cl: 0.8,
+          cd: 0.03,
+        })
+        .returning();
+      cleanup.resultIds.push(result.id);
+      const attempts = await db
+        .insert(resultAttempts)
+        .values(
+          ["rans", "urans_full"].map((fidelity, attemptIndex) => ({
+            ...condition,
+            resultId: result.id,
+            simulationPresetRevisionId: revA,
+            aoaDeg: result.aoaDeg,
+            simJobId: attemptIndex === 0 ? jobA : otherJob.id,
+            status: "done" as const,
+            source: "solved" as const,
+            regime: attemptIndex === 0 ? ("rans" as const) : ("urans" as const),
+            validForPolar: attemptIndex === 1,
+            cl: result.cl,
+            cd: result.cd,
+            converged: attemptIndex === 1,
+            unsteady: attemptIndex === 1,
+            evidencePayload: { fidelity },
+            createdAt: new Date(Date.UTC(2026, 1, attemptIndex + 1)),
+          })),
+        )
+        .returning();
+      const rans = attempts[0];
+      const urans = attempts[1];
+      await db
+        .update(results)
+        .set({ currentResultAttemptId: proven ? urans.id : rans.id })
+        .where(eq(results.id, result.id));
+      await db.insert(resultClassifications).values({
+        resultAttemptId: rans.id,
+        airfoilId: condition.airfoilId,
+        simulationPresetRevisionId: revA,
+        aoaDeg: result.aoaDeg,
+        regime: "rans",
+        classifierVersion: "test",
+        state: proven ? "superseded_by_urans" : "rejected",
+        reasons: ["not-converged"],
+        supersededByResultId: proven ? result.id : null,
+      });
+      if (proven) {
+        await db.insert(resultClassifications).values({
+          resultAttemptId: urans.id,
+          airfoilId: condition.airfoilId,
+          simulationPresetRevisionId: revA,
+          aoaDeg: result.aoaDeg,
+          regime: "urans",
+          classifierVersion: "test",
+          state: "accepted",
+          reasons: [],
+        });
+      }
+      const response = await app.inject({
+        method: "GET",
+        url: `/api/airfoils/${slug}/solver-work?revision=${revA}`,
+      });
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as SolverWorkPayload;
+      const point = body.conditions
+        .find((item) => item.presetRevisionId === revA)!
+        .points.find((item) => item.resultId === result.id)!;
+      expect(point.state).toBe(proven ? "verified" : "blocked");
+      expect(point.chain).toEqual(
+        proven
+          ? [
+              { label: "RANS superseded (unselected attempt)", tone: "neutral" },
+              { label: "FINAL accepted", tone: "ok" },
+            ]
+          : [
+              { label: "RANS system issue", tone: "blocked" },
+              { label: "FINAL unavailable (unselected attempt)", tone: "blocked" },
+            ],
+      );
+      expect(point.supersededBy).toBeNull();
+      expect(
+        await db.select({ id: resultAttempts.id }).from(resultAttempts)
+          .where(eq(resultAttempts.resultId, result.id))
+          .orderBy(resultAttempts.createdAt),
+      ).toEqual(attempts.map(({ id }) => ({ id })));
+    }
   });
 
   it("reports finite period floors consistently without waiving stationarity", async () => {

@@ -9,6 +9,7 @@ import {
   completeSatisfiedResultMediaRepair,
   type DB,
   type ResultMediaRepairDiscoveryCursor,
+  type RecentlyIngestedResultMediaRepairCursor,
   discoverMissingResultMediaRepairs,
   deferClaimedResultMediaRepairForStorage,
   enqueuePrecalcVerifications,
@@ -16,18 +17,23 @@ import {
   healExpiredResultMediaRepairClaims,
   invalidateSatisfiedResultMediaRepair,
   laneKeyId,
+  legacySelectedResultMediaRepairMedia,
+  type LegacySelectedMediaRow,
   onResultIngested,
   probeCampaignCompletion,
   reconcileBlockedFinalMediaRepairVerifications,
   requeueLegacyResultMediaRenderTimeouts,
+  resumeLegacySelectedResultMediaRepair,
   resultMediaRepairs,
   RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR,
   renewResultMediaRepairClaim,
   settleFinalUransVerificationAfterMediaRepair,
   satisfyPrecalcObligationFromAcceptedResult,
   satisfiedResultMediaRepairs,
+  SelectedResultMediaRepairContentionError,
+  withResultMediaRepairTransaction,
 } from "@aerodb/db";
-import type { EngineClient } from "@aerodb/engine-client";
+import type { EngineClient, RenderedDefaultMedia } from "@aerodb/engine-client";
 import { eq, sql } from "drizzle-orm";
 
 import {
@@ -35,6 +41,8 @@ import {
   repairDefaultMediaForStoredResult,
   ResultMediaStorageDependencyPendingError,
   verifyStoredDefaultMediaForResult,
+  attemptMediaStorageKey,
+  verifyAttemptMediaBytes,
 } from "./ingest";
 
 interface CampaignOwner {
@@ -73,6 +81,24 @@ export interface ResultMediaRepairTickOptions {
 // wrapping revisits earlier results whose evidence/media eligibility changed.
 const discoveryCursors = new WeakMap<DB, ResultMediaRepairDiscoveryCursor>();
 const finalizationCursors = new WeakMap<DB, ResultMediaRepairDiscoveryCursor>();
+const recentDiscoveryCursors = new WeakMap<DB, RecentlyIngestedResultMediaRepairCursor>();
+
+/** Discover fresh output debt without running or advancing catalog maintenance. */
+export async function discoverRecentlyIngestedResultMediaRepairs(
+  db: DB,
+  opts: { discoveryLimit?: number; now?: Date } = {},
+): Promise<number> {
+  let cursor = recentDiscoveryCursors.get(db);
+  if (!cursor) {
+    cursor = {};
+    recentDiscoveryCursors.set(db, cursor);
+  }
+  return discoverMissingResultMediaRepairs(db, {
+    limit: opts.discoveryLimit ?? 256,
+    now: opts.now,
+    recentCursor: cursor,
+  });
+}
 
 /** Resolve ownership one row at a time, then run only those fenced owners in
  * parallel. Sequential claiming makes each committed running scale scope
@@ -98,14 +124,59 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function verifyRetainedLegacySelectedMedia(engine:EngineClient, media:readonly LegacySelectedMediaRow[]) {
+  for (const row of media) {
+    // Reusing an old artifact must preserve its URL as well as its bytes.
+    const url=row.engine_url.startsWith(engine.baseUrl)?row.engine_url.slice(engine.baseUrl.length):'';
+    if (!url || attemptMediaStorageKey(url)!==row.storage_key)
+      throw new Error("Selected media recovery refused: retained media engine/storage identity changed");
+    await verifyAttemptMediaBytes(row.storage_key,row.sha256,row.byte_size);
+  }
+}
+
+/** Adapt only this legacy continuation: the real renderer receives missing
+ * fields, while the existing exact-byte registration reuses the six original
+ * artifacts at their original locations. No solver or publication API is used. */
+function retainingLegacySelectedMediaEngine(engine:EngineClient, media:readonly LegacySelectedMediaRow[]):EngineClient {
+  if (!media.length) return engine;
+  return new Proxy(engine,{get(target,property){
+    if (property==='renderDefaultMedia') return async(...args:Parameters<EngineClient['renderDefaultMedia']>)=>{
+      const [job,request,options]=args;
+      if (request.render_profile_key!=='default:v1:zoom2' || request.zoom_chords!==2 || request.unsteady!==false ||
+          request.source_mode!=='archive' || media.some(row=>!request.fields?.includes(row.field) ||
+            request.scales[row.field]?.vmin!==row.scale_vmin || request.scales[row.field]?.vmax!==row.scale_vmax))
+        throw new Error("Selected media recovery refused: retained media render pins changed");
+      await verifyRetainedLegacySelectedMedia(engine,media);
+      const retained=new Set(media.map(row=>row.field));
+      const fields=request.fields!.filter(field=>!retained.has(field));
+      const response=await target.renderDefaultMedia(job,{...request,fields,
+        scales:Object.fromEntries(fields.map(field=>[field,request.scales[field]]))},options);
+      if ([...response.images,...response.mean_images,...response.videos].some(row=>retained.has(row.field)))
+        throw new Error("Selected media recovery refused: renderer returned an already retained field");
+      const prior:RenderedDefaultMedia[]=media.map(row=>{
+        const url=row.engine_url.slice(engine.baseUrl.length);
+        const jobPath=url.match(/^\/?jobs\/[^/]+\/files\/(.+)$/);
+        return {kind:row.kind,role:row.role,field:row.field,path:jobPath?jobPath[1]:row.storage_key,
+          url,mime_type:row.mime_type,sha256:row.sha256,byte_size:row.byte_size};
+      });
+      return {...response,images:[...response.images,...prior]};
+    };
+    const value=Reflect.get(target,property,target);
+    return typeof value==='function'?value.bind(target):value;
+  }});
+}
+
 /** Explicit operator continuation of reviewed selected-result grants. This
  * path never discovers, claims, finalizes or publishes unrelated work. A
- * restart repeats it with the same receipt ids; only storage waits refund the
- * separate operator allowance. Completed media can settle after a renderer crash. */
+ * restart repeats it with the same receipt ids; proven storage waits and typed
+ * admission contention preserve the separate operator allowance. Completed
+ * media can settle after a renderer crash. */
 export async function repairSelectedResultMediaRepairs(
   db: DB,
   engine: EngineClient,
-  opts: { recoveryReceiptIds: readonly string[]; heartbeat?: () => Promise<void> },
+  opts: { recoveryReceiptIds: readonly string[]; heartbeat?: () => Promise<void>;
+    /** Explicitly resume only exact signed legacy admission collisions. */
+    resumeLegacyAdmissionCollisions?: boolean },
 ) {
   const ids=opts?.recoveryReceiptIds;
   if (!Array.isArray(ids) || !ids.length || ids.length>8 || new Set(ids).size!==ids.length ||
@@ -121,13 +192,23 @@ export async function repairSelectedResultMediaRepairs(
     }
     if (repair.state==='done' || (repair.claimToken && repair.claimExpiresAt && repair.claimExpiresAt>new Date())) continue;
     try {
-      await db.transaction(async rawTx=>assertSelectedResultMediaRepairFence(rawTx as unknown as DB,{
+      if (repair.state==='blocked' && opts.resumeLegacyAdmissionCollisions===true) {
+        const preview=await resumeLegacySelectedResultMediaRepair(db,{recoveryReceiptId,mode:'dry-run'});
+        await verifyRetainedLegacySelectedMedia(engine,preview.retainedMedia);
+        await resumeLegacySelectedResultMediaRepair(db,{recoveryReceiptId,mode:'apply',expectedSignature:preview.scopeSignature});
+      }
+      await withResultMediaRepairTransaction(db,recoveryReceiptId,tx=>assertSelectedResultMediaRepairFence(tx,{
         resultId:repair.resultId,resultAttemptId:repair.resultAttemptId,recoveryReceiptId,
       }));
+      const retainedMedia=await withResultMediaRepairTransaction(db,recoveryReceiptId,tx=>legacySelectedResultMediaRepairMedia(tx,{
+        resultId:repair.resultId,resultAttemptId:repair.resultAttemptId,recoveryReceiptId,
+      }));
+      await verifyRetainedLegacySelectedMedia(engine,retainedMedia);
       let verified=false;
       try {
         verified=(await verifyStoredDefaultMediaForResult(db,repair.resultId,repair.resultAttemptId,{selectedRecoveryReceiptId:recoveryReceiptId}))>0;
-      } catch {
+      } catch (error) {
+        if (error instanceof SelectedResultMediaRepairContentionError) throw error;
         // Old incomplete/corrupt presentation is retained. The renderer below
         // still needs its live bounded claim before replacing any artifact.
       }
@@ -144,20 +225,21 @@ export async function repairSelectedResultMediaRepairs(
         const heartbeat=async()=>{
           await opts.heartbeat?.();
           if (!await renewResultMediaRepairClaim(db,claim)) throw new Error("selected media correction lost its renderer lease");
-          await db.transaction(async rawTx=>assertSelectedResultMediaRepairFence(rawTx as unknown as DB,{
+          await withResultMediaRepairTransaction(db,recoveryReceiptId,tx=>assertSelectedResultMediaRepairFence(tx,{
             resultId:claim.resultId,resultAttemptId:claim.resultAttemptId,recoveryReceiptId,
           }));
         };
         await heartbeat();
-        const rendered=await repairDefaultMediaForStoredResult({db,engine,resultId:claim.resultId,resultAttemptId:claim.resultAttemptId,heartbeat,
+        const rendered=await repairDefaultMediaForStoredResult({db,engine:retainingLegacySelectedMediaEngine(engine,retainedMedia),resultId:claim.resultId,resultAttemptId:claim.resultAttemptId,heartbeat,
           repairFence:{repairId:claim.id,resultAttemptId:claim.resultAttemptId,claimToken:claim.claimToken!,
             evidenceSignature:claim.evidenceSignature,selectedRecoveryReceiptId:recoveryReceiptId}});
-        outcome.repairedMedia+=rendered.mediaCount;
+        outcome.repairedMedia+=rendered.mediaCount-retainedMedia.length;
         await verifyStoredDefaultMediaForResult(db,claim.resultId,claim.resultAttemptId,{selectedRecoveryReceiptId:recoveryReceiptId});
         if (!await completeSelectedResultMediaRepair(db,recoveryReceiptId,claim.claimToken!)) throw new Error(RESULT_MEDIA_REPAIR_INCOMPLETE_ERROR);
         outcome.completed++;
       } catch(error) {
-        const state=await failSelectedResultMediaRepair(db,claim,errorMessage(error),{
+        const state=await failSelectedResultMediaRepair(db,claim,
+          error instanceof SelectedResultMediaRepairContentionError?error:errorMessage(error),{
           storagePending:error instanceof ResultMediaStorageDependencyPendingError,
         });
         if (state==='retry_wait') outcome.retrying++;
@@ -165,6 +247,7 @@ export async function repairSelectedResultMediaRepairs(
         outcome.refused.push({recoveryReceiptId,reason:errorMessage(error)});
       }
     } catch(error) {
+      if (error instanceof SelectedResultMediaRepairContentionError) outcome.retrying++;
       outcome.refused.push({recoveryReceiptId,reason:errorMessage(error)});
     }
   }

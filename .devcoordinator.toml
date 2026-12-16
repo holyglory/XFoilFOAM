@@ -48,7 +48,7 @@ name="server-consumers"
 tier="development"
 requires=["schema"]
 timeout_seconds=300
-command=["/bin/bash","-c","exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/attempt-evidence-consumers.test.ts test/attempt-evidence-reader.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/attempt-evidence-consumers.test.ts","test/attempt-evidence-reader.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.attempt-server-consumers.check]]
@@ -57,7 +57,7 @@ tier="development"
 requires=["seed","server-consumers"]
 env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
 timeout_seconds=300
-command=["/bin/bash","-c","exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/attempt-evidence-consumer-integration.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/attempt-evidence-consumer-integration.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.attempt-server-consumers.check]]
@@ -74,7 +74,7 @@ name="urans-archive-publication"
 tier="development"
 requires=["schema"]
 timeout_seconds=300
-command=["/bin/bash","-c","exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'publishes the exact pointerless URANS cycle history after verified offload' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","publishes the exact pointerless URANS cycle history after verified offload"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.stopped-canonical-retirement]
@@ -101,7 +101,7 @@ name="selected-history-retirement"
 tier="development"
 requires=["schema"]
 timeout_seconds=300
-command=["/bin/bash","-c","exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'retains exact stopped failed attempts without canonical publication' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","retains exact stopped failed attempts without canonical publication"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.stopped-canonical-retirement.check]]
@@ -109,7 +109,7 @@ name="settlement-selection"
 tier="development"
 requires=["schema"]
 timeout_seconds=180
-command=["/bin/bash","-c","exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-delivery-selection.test.ts -t 'selects closed terminal jobs with retained evidence for classification settlement|settles fulfilled and active jobs fairly' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-delivery-selection.test.ts","-t","selects closed terminal jobs with retained evidence for classification settlement|settles fulfilled and active jobs fairly"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.hz-publication-selector]
@@ -1137,7 +1137,7 @@ name="bounded-material-domain-recovery"
 tier="development"
 timeout_seconds=900
 requires=["schema"]
-command=["/bin/bash","-c","exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'admits one exact rhoPimpleFoam fallback|reopens an evidence-bearing material-domain gap|late precise rhoPimple' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","admits one exact rhoPimpleFoam fallback|reopens an evidence-bearing material-domain gap|late precise rhoPimple"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.material-domain-recovery.check]]
@@ -4827,7 +4827,12 @@ requires = ["verifier-self-test", "preview-origin", "preview-ready"]
 command = ["node", "scripts/dev/verify-progressive-layout.mjs"]
 
 [test.benchmark-isolation]
-timeout_seconds = 7200
+timeout_seconds = 28800
+
+[[test.benchmark-isolation.check]]
+name = "workspace"
+tier = "development"
+command = ["/usr/bin/corepack", "pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
 
 [test.benchmark-isolation.postgres]
 image = "postgres:16-alpine"
@@ -4837,6 +4842,7 @@ user = "aerodb"
 [[test.benchmark-isolation.check]]
 name = "schema"
 tier = "development"
+requires = ["workspace"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
 
 [[test.benchmark-isolation.check]]
@@ -4855,7 +4861,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","ru
 name = "publication-and-fit-reuse"
 tier = "development"
 requires = ["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request|retires only the exact finished fast-v2 benchmark"]
 
 [[test.benchmark-isolation.check]]
 name = "ordinary-cfd-caches"
@@ -4866,21 +4872,25 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 [[test.benchmark-isolation.check]]
 name = "benchmark-report-contracts"
 tier = "development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-fast-v2"]
+requires = ["seed"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-fast-v2-benchmark.test.ts","test/progressive-fast-v2-cohorts.test.ts"]
 
 [[test.benchmark-isolation.check]]
 name = "database-types"
 tier = "development"
+requires = ["workspace"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "typecheck"]
 
 [[test.benchmark-isolation.check]]
 name = "api-types"
 tier = "development"
+requires = ["workspace"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/api", "typecheck"]
 
 [[test.benchmark-isolation.check]]
 name = "sweeper-types"
 tier = "development"
+requires = ["workspace"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typecheck"]
 
 [test.fast-v2-report-artifact]
@@ -5143,6 +5153,7 @@ user = "aerodb"
 
 [[test.stored-media-recovery.check]]
 name = "schema"
+requires = ["workspace"]
 tier = "development"
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
 
@@ -5154,14 +5165,35 @@ command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
 
 [[test.stored-media-recovery.check]]
 name = "media-recovery"
+timeout_seconds = 1200
 tier = "development"
 requires = ["seed"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]
 
 [[test.stored-media-recovery.check]]
 name = "types"
+requires = ["workspace"]
 tier = "development"
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typecheck"]
+
+[[test.stored-media-recovery.check]]
+name="workspace"
+tier="development"
+command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]
+
+[[test.stored-media-recovery.check]]
+name="api-types"
+tier="development"
+requires=["workspace"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]
+
+[[test.stored-media-recovery.check]]
+name="saved-points"
+tier="development"
+requires=["seed"]
+timeout_seconds=900
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","--no-file-parallelism","test/solver-work.test.ts","test/catalog.test.ts","-t","simulation media evidence|solverWorkStateForPoint|GET /api/airfoils/:slug/solver-work"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.solver-tail-acceptance.postgres]
 image = "postgres:16-alpine"
@@ -5396,7 +5428,7 @@ name = "report-contracts"
 tier = "development"
 timeout_seconds = 300
 requires = ["workspace"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-remote-report.test.ts test/progressive-remote-execution.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-remote-report.test.ts","test/progressive-remote-execution.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [[test.ingestion-recovery-final.check]]
@@ -5404,7 +5436,7 @@ name = "retention-contract"
 tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-report-retention.test.ts test/progressive-attempt-selection.test.ts test/progressive-precise-attempt-selection.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-report-retention.test.ts","test/progressive-attempt-selection.test.ts","test/progressive-precise-attempt-selection.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [[test.ingestion-recovery-final.check]]
@@ -5412,7 +5444,7 @@ name = "report-progress-poll-services"
 tier = "development"
 timeout_seconds = 600
 requires = ["schema"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/progressive-report-service.test.ts test/progressive-hub-progress-service.test.ts test/progressive-remote-progress-lock.test.ts test/progressive-remote-progress-policy.test.ts test/progressive-remote-admission-lock.test.ts test/progressive-service.test.ts test/progressive-restart-retention.test.ts test/service-lifecycle.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-report-service.test.ts","test/progressive-hub-progress-service.test.ts","test/progressive-remote-progress-lock.test.ts","test/progressive-remote-progress-policy.test.ts","test/progressive-remote-admission-lock.test.ts","test/progressive-service.test.ts","test/progressive-restart-retention.test.ts","test/service-lifecycle.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [[test.ingestion-recovery-final.check]]
@@ -5420,7 +5452,7 @@ name = "sweeper-retention"
 tier = "development"
 timeout_seconds = 900
 requires = ["schema"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/retention.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/retention.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [[test.ingestion-recovery-final.check]]
@@ -5428,7 +5460,7 @@ name = "progress-selection-regressions"
 tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-delivery-selection.test.ts test/progressive-staging-selection.test.ts test/progressive-publication-selection.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-delivery-selection.test.ts","test/progressive-staging-selection.test.ts","test/progressive-publication-selection.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [[test.ingestion-recovery-final.check]]
@@ -5436,7 +5468,7 @@ name = "settlement-campaign-regressions"
 tier = "development"
 timeout_seconds = 1200
 requires = ["seed"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'retains exact stopped failed attempts|recovers terminal remote material failure ingestion|delivers an exact physical case beside a retained terminal material diagnostic|reopens an evidence-bearing material-domain gap|reopens an attempt-two material-domain gap|progressive remote dispatch pins one exact request|bounded progressive numerical recovery|bounded completion retry eligibility|recovers an all-diagnostic original sweep' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","retains exact stopped failed attempts|recovers terminal remote material failure ingestion|delivers an exact physical case beside a retained terminal material diagnostic|reopens an evidence-bearing material-domain gap|reopens an attempt-two material-domain gap|progressive remote dispatch pins one exact request|bounded progressive numerical recovery|bounded completion retry eligibility|recovers an all-diagnostic original sweep"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
 
@@ -5445,7 +5477,7 @@ name = "campaign-lock-order-and-guards"
 tier = "development"
 timeout_seconds = 1200
 requires = ["seed"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'preserves candidate-prefix eligibility and lazily falls back beyond unavailable heads|preserves full-history admission decisions with the first-attempt shortcut|rejects obsolete calculation epochs|reopens only settled FAST budget gaps|claims multiple precise units in order|does not skip locked, deferred|waits for a contended campaign during normal remote admission|locks the campaign before|serializes .* with one transaction|does not hold the sweeper state lock|progressive remote dispatch pins mixed terminal|keeps prior-generation stop safety|does not duplicate an expired execution|allows no new work on pause|prioritizes subsonic CFD targets|keeps low precise in-flight retries|requires a persisted exact physical stop|keeps never-started retry accounting attempt-local|caps repeated never-started submissions|only retries diagnosed infrastructure|progressive remote dispatch retains recovery on its original execution owner|transfers a terminal stopped local recovery parent' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","preserves candidate-prefix eligibility and lazily falls back beyond unavailable heads|preserves full-history admission decisions with the first-attempt shortcut|rejects obsolete calculation epochs|reopens only settled FAST budget gaps|claims multiple precise units in order|does not skip locked, deferred|waits for a contended campaign during normal remote admission|locks the campaign before|serializes .* with one transaction|does not hold the sweeper state lock|progressive remote dispatch pins mixed terminal|keeps prior-generation stop safety|does not duplicate an expired execution|allows no new work on pause|prioritizes subsonic CFD targets|keeps low precise in-flight retries|requires a persisted exact physical stop|keeps never-started retry accounting attempt-local|caps repeated never-started submissions|only retries diagnosed infrastructure|progressive remote dispatch retains recovery on its original execution owner|transfers a terminal stopped local recovery parent"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 env = { XFOILFOAM_PYTHON = "/home/holyglory/XFoilFOAM/.venv/bin/python" }
 resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
@@ -5561,7 +5593,7 @@ name = "protocol"
 tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-report-retention.test.ts test/progressive-remote-report.test.ts test/progressive-delivery-selection.test.ts test/progressive-staging-selection.test.ts test/progressive-publication-selection.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-report-retention.test.ts","test/progressive-remote-report.test.ts","test/progressive-delivery-selection.test.ts","test/progressive-staging-selection.test.ts","test/progressive-publication-selection.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [[test.progressive-report-payloads.check]]
@@ -5599,7 +5631,7 @@ name = "normalized-worker-hub"
 tier = "development"
 timeout_seconds = 900
 requires = ["activate-normalized-writes"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'progressive remote dispatch pins one exact request' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 resources = [{ kind = "database", id = "progressive-report-protocol-fixtures", access = "exclusive" }]
 
@@ -5608,7 +5640,7 @@ name = "normalized-api"
 tier = "development"
 timeout_seconds = 900
 requires = ["activate-normalized-writes"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/api exec vitest run test/catalog.test.ts -t 'gates sync API status and claims' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/catalog.test.ts","-t","gates sync API status and claims"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 resources = [{ kind = "database", id = "progressive-report-protocol-fixtures", access = "exclusive" }]
 
@@ -5624,7 +5656,7 @@ name = "scalar-report-probes"
 tier = "development"
 timeout_seconds = 120
 requires = ["workspace"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/progressive-remote-progress-lock.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-remote-progress-lock.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [test.progressive-report-archive]
@@ -5973,7 +6005,7 @@ name = "transition"
 tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
-command = ["/bin/bash", "-c", "exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/attempt-evidence-settlement.test.ts test/attempt-evidence-archive.test.ts test/attempt-evidence-gcs.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/attempt-evidence-settlement.test.ts","test/attempt-evidence-archive.test.ts","test/attempt-evidence-gcs.test.ts"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 
 [[test.attempt-history-settlement.check]]

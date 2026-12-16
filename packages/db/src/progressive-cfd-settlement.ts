@@ -29,7 +29,8 @@ import {
   progressiveCfdNeverStartedAttemptCountSql,
   progressiveCfdOrdinaryAttemptCountSql,
   progressiveCfdMaterialDomainRecoveryAvailableSql,
-  progressiveCfdMaterialPlanAllowsAttemptSql,
+  progressiveCfdMaterialPlanConsumptionAllowsAttemptSql,
+  progressiveCfdRepeatedMaterialFailureSql,
   progressiveCfdPreciseVerificationAvailableSql,
 } from "./progressive-attempt-budget";
 import {
@@ -934,7 +935,8 @@ export async function settleProgressiveCfdExecution(
         (unit.policy_version = ${PROGRESSIVE_COMPUTE_POLICY.version}
           AND ${progressiveCfdPreciseVerificationAvailableSql("unit", "attempt")}) AS unused_precise_verification,
         ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit", "attempt")} AS unused_material_recovery,
-        ${progressiveCfdMaterialPlanAllowsAttemptSql("unit", "attempt")} AS material_plan_allows_attempt,
+        ${progressiveCfdMaterialPlanConsumptionAllowsAttemptSql("unit", "attempt")} AS material_plan_consumption_allows_attempt,
+        ${progressiveCfdRepeatedMaterialFailureSql("unit", "attempt")} AS repeated_material_failure,
         ${historicalEvidence} AS historical_recovery,
         EXISTS (SELECT 1 FROM progressive_cfd_evidence receipt,
           jsonb_array_elements(coalesce(fitted.response->'estimate'->'contributors', '[]'::jsonb)) contributor
@@ -1068,6 +1070,7 @@ export async function settleProgressiveCfdExecution(
       }
       const budgetExtensionAdmitted =
         !complete &&
+        unit.repeated_material_failure !== true &&
         (unit.stage === 2 || unit.stage === 3) &&
         unit.latest_attempt === true &&
         Number(unit.attempts) === 2 &&
@@ -1091,14 +1094,14 @@ export async function settleProgressiveCfdExecution(
       const budgetExtensionRetry =
         !complete &&
         budgetExtensionPending &&
-        (budgetExtensionAdmitted || unit.material_plan_allows_attempt === true) &&
+        (budgetExtensionAdmitted || unit.material_plan_consumption_allows_attempt === true) &&
         (unit.stage === 2 || unit.stage === 3) &&
         ordinaryAttempts === 2 &&
         Number(unit.active_seconds) < effectiveBudget;
       const retry =
-        budgetExtensionRetry ||
+        unit.repeated_material_failure !== true && (budgetExtensionRetry ||
         (!complete &&
-        unit.material_plan_allows_attempt === true &&
+        unit.material_plan_consumption_allows_attempt === true &&
         !exhausted &&
         (!neverStarted ||
           (Number(unit.never_started_attempts) < 1 &&
@@ -1114,7 +1117,7 @@ export async function settleProgressiveCfdExecution(
               (neverStarted && unit.unused_precise_verification === true)))) &&
         (unit.numerical_recovery === true ||
           neverStarted ||
-          (Number(unit.count) > 0 && unit.infrastructure_only === true)));
+          (Number(unit.count) > 0 && unit.infrastructure_only === true))));
       const reason = complete
         ? null
         : unit.ambiguous === true && !retry

@@ -14,6 +14,7 @@ import { configuredDeploymentRole } from "./config";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
 import {
   provenTerminalDiagnostic,
+  readCompleteTerminalDiagnostics,
   readExtendedTerminalDiagnostics,
   readLongTerminalDiagnostics,
   readTerminalDiagnostics,
@@ -433,15 +434,23 @@ async function reconcileTerminalMirror(
     bounded?: boolean;
     /** Explicit single-promise maintenance only; never used by transfer/intake. */
     longDiagnosticChain?: boolean;
-    /** Separate operator-only lane; mutually exclusive with longDiagnosticChain. */
+    /** Separate operator-only lane; mutually exclusive with other chain modes. */
     extendedDiagnosticChain?: boolean;
+    /** Exclusive operator proof for one named promise outside background passes. */
+    completeDiagnosticChain?: boolean;
   } = {},
 ) {
   if (configuredDeploymentRole() !== "remote-solver")
     return { outcome: "inactive-role" } as const;
   if (options.promiseId !== undefined && !uuid.test(options.promiseId))
     throw new Error("Invalid progressive promise ID");
-  if (options.longDiagnosticChain && options.extendedDiagnosticChain)
+  if (
+    [
+      options.longDiagnosticChain,
+      options.extendedDiagnosticChain,
+      options.completeDiagnosticChain,
+    ].filter(Boolean).length > 1
+  )
     throw new Error("Diagnostic chain maintenance modes cannot be combined");
   if (options.longDiagnosticChain && (!options.promiseId || options.bounded))
     throw new Error(
@@ -450,6 +459,10 @@ async function reconcileTerminalMirror(
   if (options.extendedDiagnosticChain && (!options.promiseId || options.bounded))
     throw new Error(
       "Extended diagnostic proof requires one explicit maintenance promise ID outside background passes",
+    );
+  if (options.completeDiagnosticChain && (!options.promiseId || options.bounded))
+    throw new Error(
+      "Complete diagnostic proof requires one explicit maintenance promise ID outside background passes",
     );
   // The existing single-flight transfer pass advances a bounded page budget.
   // An explicit execution of the same operation can finish one named promise.
@@ -515,28 +528,36 @@ async function reconcileTerminalMirror(
   };
   const diagnostics = resume
     ? previous.diagnostics
-    : options.extendedDiagnosticChain
-      ? await readExtendedTerminalDiagnostics(
+    : options.completeDiagnosticChain
+      ? await readCompleteTerminalDiagnostics(
           db,
           m.execution,
           m.envelope,
           diagnosticStop,
           m.id,
         )
-      : options.longDiagnosticChain
-        ? await readLongTerminalDiagnostics(
+      : options.extendedDiagnosticChain
+        ? await readExtendedTerminalDiagnostics(
             db,
             m.execution,
             m.envelope,
             diagnosticStop,
             m.id,
           )
-        : await readTerminalDiagnostics(
-            db,
-            m.execution,
-            m.envelope,
-            diagnosticStop,
-          );
+        : options.longDiagnosticChain
+          ? await readLongTerminalDiagnostics(
+              db,
+              m.execution,
+              m.envelope,
+              diagnosticStop,
+              m.id,
+            )
+          : await readTerminalDiagnostics(
+              db,
+              m.execution,
+              m.envelope,
+              diagnosticStop,
+            );
   const completed = resume
     ? previous.completed
     : await readTerminalCompletedResults(db, m.execution, m.envelope, m.token);
@@ -603,7 +624,9 @@ async function reconcileTerminalMirror(
     distinctResults: scan.required.size,
     provedResults: scan.verified.size,
     reportBinding: proof,
-    ...(options.longDiagnosticChain || options.extendedDiagnosticChain
+    ...(options.longDiagnosticChain ||
+    options.extendedDiagnosticChain ||
+    options.completeDiagnosticChain
       ? {
           solverId: m.solver,
           engineJobId: m.engineJobId,

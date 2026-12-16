@@ -22,6 +22,19 @@ export function currentRenderManifest(
     result.id !== attempt.resultId
   )
     return null;
+  return exactAttemptManifest(result, attempt, artifacts);
+}
+
+/** Read an immutable attempt's manifest without making it a render target. */
+export function exactAttemptManifest(
+  result: Pick<Result, "id" | "airfoilId">,
+  attempt: Pick<
+    ResultAttempt,
+    "id" | "resultId" | "simJobId" | "engineJobId" | "engineCaseSlug" | "aoaDeg"
+  >,
+  artifacts: readonly SolverEvidenceArtifact[],
+): SolverEvidenceArtifact | null {
+  if (result.id !== attempt.resultId) return null;
   const manifests = artifacts.filter((row) => row.kind === "manifest");
   const [manifest] = manifests;
   if (

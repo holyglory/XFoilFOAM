@@ -38,6 +38,7 @@ import { listAirfoils } from "../src/services/catalog";
 import { assembleSim } from "../src/services/sim";
 import { createExactResultAttemptFixture } from "./exact-result-fixture";
 import { createProgressiveReportFixture } from "./progressive-report-fixture";
+import { verifyUnselectedFieldMedia } from "./unselected-field-media-fixture";
 
 const cleanupResultIds = new Set<string>();
 const cleanupClassificationIds = new Set<string>();
@@ -1545,7 +1546,7 @@ describe("simulation media evidence", () => {
       sheddingFreqHz: (st * bc.speed) / bc.chord,
       sampleCount: 141,
     });
-    await db.insert(resultMedia).values([
+    const animatedMedia = await db.insert(resultMedia).values([
       {
         resultId: animated.id,
         kind: "image",
@@ -1584,8 +1585,8 @@ describe("simulation media evidence", () => {
         ),
         byteSize: 8192,
       },
-    ]);
-    await createExactResultAttemptFixture(db, animated.id, {
+    ]).returning();
+    const animatedAttemptId = await createExactResultAttemptFixture(db, animated.id, {
       publication: "selected-eligible",
     });
     const animatedRefresh = await refreshPolarCacheForRevision(
@@ -1598,12 +1599,15 @@ describe("simulation media evidence", () => {
 
     const sim = await assembleSim(unique, bc.reynolds, 20);
     expect(sim?.media?.velocity_magnitude?.kind).toBe("video");
-    expect(sim?.media?.velocity_magnitude?.url).toContain(
-      "velocity_magnitude.mp4",
-    );
-    expect(sim?.media?.velocity_magnitude?.meanUrl).toContain(
-      "velocity_magnitude_mean.png",
-    );
+    const video = animatedMedia.find(row => row.kind === "video")!;
+    const mean = animatedMedia.find(row => row.role === "mean")!;
+    expect(sim?.media?.velocity_magnitude?.url).toBe(`/api/result-media/${video.id}`);
+    expect(sim?.media?.velocity_magnitude?.meanUrl).toBe(`/api/result-media/${mean.id}`);
+    await verifyUnselectedFieldMedia(db, {
+      slug: unique,
+      resultId: animated.id,
+      attemptId: animatedAttemptId,
+    });
 
     const [staticOnly] = await db
       .insert(results)

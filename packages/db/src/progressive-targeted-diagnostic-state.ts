@@ -11,6 +11,7 @@ import {
 import {
   effectiveProgressiveStageSql,
   progressiveCfdAdmissionSql,
+  progressiveFastTargetSettledSql,
 } from "./progressive-execution-policy";
 
 // The existing execution and retention limits also bound this explicit action.
@@ -26,6 +27,8 @@ export const sameDiagnosticValue = (left: unknown, right: unknown) =>
   canonicalAnalysisJson(left) === canonicalAnalysisJson(right);
 
 export class TargetedDiagnosticRecoveryRefused extends Error {}
+// Contention is a deferral, never a permanent refusal or new authorization.
+export class TargetedDiagnosticRecoveryBusy extends TargetedDiagnosticRecoveryRefused {}
 export function requireTargetedDiagnostic(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new TargetedDiagnosticRecoveryRefused(`Targeted diagnostic recovery: ${reason}`);
 }
@@ -53,14 +56,23 @@ const ids = (values: string[]) => sql.join(values.map(id => sql`${id}::uuid`), s
  * On the final pass take the ordinary epoch -> admission -> campaign locks,
  * then pin the entire bounded unit group, its history and report publishers.
  * Report publishers take the dispatch lock, preventing a new tail during CAS. */
-export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock: boolean): Promise<TargetedDiagnosticState> {
-  const [parent] = await db.execute(sql`SELECT campaign_id FROM sim_jobs WHERE id=${simJobId}::uuid`);
+export async function readTargetedDiagnosticState(
+  db: DB, simJobId: string, lock: boolean, signal?: AbortSignal,
+): Promise<TargetedDiagnosticState> {
+  const read = async <T extends Record<string,unknown> = DiagnosticRow>(query: Parameters<DB["execute"]>[0]) => {
+    signal?.throwIfAborted();
+    const rows = await db.execute<T>(query);
+    signal?.throwIfAborted();
+    return rows;
+  };
+  const [parent] = await read(sql`SELECT campaign_id FROM sim_jobs WHERE id=${simJobId}::uuid`);
   requireTargetedDiagnostic(parent?.campaign_id, "the exact parent execution is unavailable");
-  const [epoch] = await db.execute(sql`SELECT id FROM calculation_epochs WHERE current ${lock ? sql`FOR SHARE` : sql``}`);
-  if (lock) requireTargetedDiagnostic(await tryProgressiveAdmissionLock(db), "CFD admission is busy; prepare again");
-  const [campaign] = await db.execute(sql`SELECT id,status,current_plan_revision_id FROM sim_campaigns
+  const [epoch] = await read(sql`SELECT id FROM calculation_epochs WHERE current ${lock ? sql`FOR SHARE` : sql``}`);
+  if (lock && !(await tryProgressiveAdmissionLock(db)))
+    throw new TargetedDiagnosticRecoveryBusy("Targeted diagnostic recovery: CFD admission is busy; prepare again");
+  const [campaign] = await read(sql`SELECT id,status,current_plan_revision_id FROM sim_campaigns
     WHERE id=${parent.campaign_id}::uuid ${lock ? sql`FOR UPDATE` : sql``}`);
-  const units: DiagnosticRow[] = await db.execute<DiagnosticRow>(sql`SELECT to_jsonb(unit) AS unit,attempt.token AS parent_attempt_token,
+  const units: DiagnosticRow[] = await read<DiagnosticRow>(sql`SELECT to_jsonb(unit) AS unit,attempt.token AS parent_attempt_token,
       work.generation_id,work.target_id,work.stage,
       concat_ws(':',unit.tableoid,unit.xmin,unit.ctid) AS unit_version,
       (unit.retry_after IS NULL OR unit.retry_after<=clock_timestamp()) AS retry_ready,
@@ -97,8 +109,12 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
         WHERE sibling_work.target_id=work.target_id AND sibling.aoa_deg=unit.aoa_deg AND sibling.id<>unit.id
           AND (sibling.lease_token IS NOT NULL OR sibling.lease_owner IS NOT NULL OR sibling.lease_until IS NOT NULL
             OR EXISTS (SELECT FROM progressive_cfd_attempts running WHERE running.unit_id=sibling.id AND running.outcome='running')
+            -- A completed fast predecessor in this generation is not precise
+            -- evidence. Leases and running history above always remain owners.
             OR EXISTS (SELECT FROM progressive_cfd_attempts history JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=history.token
-              JOIN result_attempts raw ON raw.id=receipt.result_attempt_id WHERE history.unit_id=sibling.id AND raw.valid_for_polar))) AS competing_owner
+              JOIN result_attempts raw ON raw.id=receipt.result_attempt_id WHERE history.unit_id=sibling.id AND raw.valid_for_polar
+                AND NOT (work.stage=3 AND sibling_work.stage=2 AND sibling_work.generation_id=work.generation_id
+                  AND sibling.state='complete')))) AS competing_owner
     FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
     JOIN progressive_work work ON work.id=unit.work_id
     JOIN progressive_generations generation ON generation.id=work.generation_id
@@ -108,9 +124,10 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
     "the parent has no bounded exact unit group");
   const workId = units[0].unit.work_id;
   requireTargetedDiagnostic(units.every(row => row.unit.work_id===workId), "the execution mixes work or target ownership");
-  const [context] = await db.execute<DiagnosticRow>(sql`SELECT to_jsonb(work) AS work,to_jsonb(generation) AS generation,
+  const [context] = await read<DiagnosticRow>(sql`SELECT to_jsonb(work) AS work,to_jsonb(generation) AS generation,
       to_jsonb(scope) AS scope,to_jsonb(target) AS target,revision.snapshot AS source_snapshot,
       ${effectiveProgressiveStageSql()} AS effective_stage,${progressiveCfdAdmissionSql()} AS admitted,
+      ${progressiveFastTargetSettledSql()} AS fast_target_settled,
       concat_ws(':',work.tableoid,work.xmin,work.ctid) AS work_version,
       concat_ws(':',generation.tableoid,generation.xmin,generation.ctid) AS generation_version,
       concat_ws(':',scope.tableoid,scope.xmin,scope.ctid) AS scope_version,
@@ -122,7 +139,7 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
     JOIN simulation_preset_revisions revision ON revision.id=scope.revision_id
     WHERE work.id=${workId}::uuid ${lock ? sql`FOR SHARE OF scope,target,revision` : sql``}`);
   const unitIds = units.map(row => String(row.unit.id));
-  const attempts: DiagnosticRow[] = await db.execute<DiagnosticRow>(sql`SELECT history.*,
+  const attempts: DiagnosticRow[] = await read<DiagnosticRow>(sql`SELECT history.*,
       concat_ws(':',history.tableoid,history.xmin,history.ctid) AS tuple_version
     FROM progressive_cfd_attempts history WHERE history.unit_id IN (${ids(unitIds)})
     ORDER BY history.unit_id,history.started_at,history.token LIMIT ${TARGETED_DIAGNOSTIC_MAX_UNITS * 5 + 1}
@@ -131,13 +148,13 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
   const jobIds: string[] = [...new Set<string>(attempts.filter(row => row.sim_job_id!==null).map(row => String(row.sim_job_id)))].sort();
   requireTargetedDiagnostic(jobIds.includes(simJobId), "the parent lost its original attempt ownership");
   const recipeIds: string[] = [...new Set<string>(attempts.filter(row => row.execution_recipe_id!==null).map(row => String(row.execution_recipe_id)))].sort();
-  const recipes = recipeIds.length ? await db.execute<DiagnosticRow>(sql`SELECT recipe.*,revision.snapshot,
+  const recipes = recipeIds.length ? await read<DiagnosticRow>(sql`SELECT recipe.*,revision.snapshot,
       concat_ws(':',recipe.tableoid,recipe.xmin,recipe.ctid) AS tuple_version,
       concat_ws(':',revision.tableoid,revision.xmin,revision.ctid) AS revision_version
     FROM progressive_cfd_execution_recipes recipe JOIN simulation_preset_revisions revision ON revision.id=recipe.execution_revision_id
     WHERE recipe.id IN (${sql.join(recipeIds.map(id => sql`${id}`), sql`, `)}) ORDER BY recipe.id
     ${lock ? sql`FOR SHARE OF recipe,revision` : sql``}`) : [];
-  const jobs = await db.execute<DiagnosticRow>(sql`SELECT job.id,job.campaign_id,job.airfoil_id,job.simulation_preset_revision_id,
+  const jobs = await read<DiagnosticRow>(sql`SELECT job.id,job.campaign_id,job.airfoil_id,job.simulation_preset_revision_id,
       job.parent_job_id,job.engine_job_id,job.status,job.engine_state,job.reference_chord_m,job.request_payload,
       job.total_cases,job.completed_cases,job."ingestedAt" AS ingested_at,job.ingest_lease_token,job.ingest_lease_expires_at,
       concat_ws(':',job.tableoid,job.xmin,job.ctid) AS tuple_version,
@@ -170,9 +187,9 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
       EXISTS (SELECT FROM progressive_cfd_attempts history JOIN progressive_cancelled_runtime_charges charge ON charge.attempt_token=history.token
         WHERE history.sim_job_id=job.id) AS runtime_charge
     FROM sim_jobs job WHERE job.id IN (${ids(jobIds)}) ORDER BY job.id ${lock ? sql`FOR UPDATE OF job` : sql``}`);
-  const stops = await db.execute<DiagnosticRow>(sql`SELECT * FROM progressive_cfd_execution_stops
+  const stops = await read<DiagnosticRow>(sql`SELECT * FROM progressive_cfd_execution_stops
     WHERE sim_job_id IN (${ids(jobIds)}) ORDER BY sim_job_id ${lock ? sql`FOR SHARE` : sql``}`);
-  const dispatches = await db.execute<DiagnosticRow>(sql`SELECT dispatch.*,
+  const dispatches = await read<DiagnosticRow>(sql`SELECT dispatch.*,
       jsonb_build_object('id',promise.id,'status',promise.status,'registered_solver_id',promise.registered_solver_id,
         'airfoil_id',promise.airfoil_id,'simulation_preset_revision_id',promise.simulation_preset_revision_id,'aoa_count',promise.aoa_count) AS promise,
       jsonb_build_object('id',solver.id,'instance_id',solver.instance_id,'credential_version',solver.credential_version,'revoked_at',solver.revoked_at) AS solver,
@@ -182,7 +199,7 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
     JOIN registered_remote_solvers solver ON solver.id=dispatch.solver_id
     WHERE dispatch.sim_job_id IN (${ids(jobIds)}) ORDER BY dispatch.sim_job_id
     ${lock ? sql`FOR SHARE OF dispatch,promise,solver` : sql``}`);
-  const diagnostics = await db.execute<DiagnosticRow>(sql`SELECT diagnostic.*,source.aoa_deg,source.case_slug
+  const diagnostics = await read<DiagnosticRow>(sql`SELECT diagnostic.*,source.aoa_deg,source.case_slug
     FROM progressive_remote_diagnostic_receipts diagnostic JOIN progressive_remote_report_sources source
       ON source.sim_job_id=diagnostic.sim_job_id AND source.sequence=diagnostic.sequence
       AND source.point_content_signature=diagnostic.point_content_signature
@@ -190,12 +207,12 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
     LIMIT ${TARGETED_DIAGNOSTIC_MAX_UNITS * 5 + 1} ${lock ? sql`FOR SHARE OF diagnostic,source` : sql``}`);
   requireTargetedDiagnostic(diagnostics.length<=TARGETED_DIAGNOSTIC_MAX_UNITS * 5,
     "diagnostic receipts exceed the bounded history inventory");
-  const plans = await db.execute<DiagnosticRow>(sql`SELECT * FROM progressive_cfd_recovery_plans
+  const plans = await read<DiagnosticRow>(sql`SELECT * FROM progressive_cfd_recovery_plans
     WHERE unit_id IN (${ids(unitIds)}) ORDER BY unit_id,ordinal ${lock ? sql`FOR SHARE` : sql``}`);
-  const claims = await db.execute<DiagnosticRow>(sql`SELECT claim.* FROM progressive_cfd_recovery_claims claim
+  const claims = await read<DiagnosticRow>(sql`SELECT claim.* FROM progressive_cfd_recovery_claims claim
     JOIN progressive_cfd_attempts attempt ON attempt.token=claim.attempt_token
     WHERE attempt.unit_id IN (${ids(unitIds)}) ORDER BY claim.attempt_token ${lock ? sql`FOR SHARE OF claim` : sql``}`);
-  const reports = await db.execute<DiagnosticRow>(sql`SELECT report.sim_job_id,report.sequence,report.content_signature,
+  const reports = await read<DiagnosticRow>(sql`SELECT report.sim_job_id,report.sequence,report.content_signature,
       report.archive_bundle_id,report.archived_at,report.result_payload_hash,
       concat_ws(':',report.tableoid,report.xmin,report.ctid) AS tuple_version,
       to_jsonb(inventory) AS inventory,to_jsonb(applied) AS applied,
@@ -218,12 +235,18 @@ export async function readTargetedDiagnosticState(db: DB, simJobId: string, lock
     units,attempts,recipes,jobs,stops,dispatches,diagnostics,plans,claims,reports });
 }
 
-export async function targetedDiagnosticTransaction<T>(db: DB, action: (connection: DB) => Promise<T>): Promise<T> {
+export async function targetedDiagnosticTransaction<T>(
+  db: DB, action: (connection: DB) => Promise<T>, signal?: AbortSignal,
+): Promise<T> {
+  signal?.throwIfAborted();
   return db.transaction(async transaction => {
     const connection = transaction as unknown as DB;
-    await connection.execute(sql`SET LOCAL lock_timeout='3s'`);
-    await connection.execute(sql`SET LOCAL statement_timeout='20s'`);
-    return action(connection);
+    await connection.execute(signal ? sql`SET LOCAL lock_timeout='250ms'` : sql`SET LOCAL lock_timeout='3s'`);
+    await connection.execute(signal ? sql`SET LOCAL statement_timeout='2s'` : sql`SET LOCAL statement_timeout='20s'`);
+    signal?.throwIfAborted();
+    const result = await action(connection);
+    signal?.throwIfAborted();
+    return result;
   });
 }
 

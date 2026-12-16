@@ -1,5 +1,6 @@
 import { makeContext } from "./config";
 import {
+  discoverRecentlyIngestedResultMediaRepairs,
   prepareResultMediaRepairPass,
   repairNextResultMediaClaim,
 } from "./media-repair";
@@ -8,6 +9,7 @@ import {
   MEDIA_REPAIR_ACTIVE_DELAY_MS,
   MEDIA_REPAIR_IDLE_DELAY_MS,
   MEDIA_REPAIR_MAINTENANCE_DELAY_MS,
+  MEDIA_REPAIR_RECENT_DISCOVERY_DELAY_MS,
   runUntilAborted,
 } from "./media-repair-worker-policy";
 
@@ -40,6 +42,17 @@ console.log(
   `[media-repair] starting — engine=${engine.baseUrl}, concurrency=${concurrency}. Durable rendering is isolated from scheduler ticks.`,
 );
 try {
+  const recentDiscovery = runUntilAborted(ac.signal, async () => {
+    try {
+      const discovered = await discoverRecentlyIngestedResultMediaRepairs(db);
+      if (discovered) {
+        console.log(`[media-repair] recent ingestion: discovered ${discovered}`);
+      }
+    } catch (error) {
+      console.error("[media-repair] recent discovery failed:", errorMessage(error));
+    }
+    await delay(MEDIA_REPAIR_RECENT_DISCOVERY_DELAY_MS, ac.signal);
+  });
   const maintenance = runUntilAborted(ac.signal, async () => {
     try {
       const outcome = await prepareResultMediaRepairPass(db, {
@@ -95,7 +108,7 @@ try {
       );
     }),
   );
-  await Promise.all([maintenance, ...lanes]);
+  await Promise.all([recentDiscovery, maintenance, ...lanes]);
 } finally {
   await sql.end();
 }

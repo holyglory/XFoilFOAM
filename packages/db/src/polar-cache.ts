@@ -513,6 +513,8 @@ async function loadResultEvidence(
           SELECT 1 FROM ${resultMedia} media
           WHERE media.result_id = "results"."id"
             AND media.result_attempt_id = "results"."current_result_attempt_id"
+            -- Operator diagnostic renders never satisfy solver acceptance.
+            AND media.render_profile_key NOT LIKE 'attempt-media:%'
             AND media.kind = 'video'
             AND media.role = 'instantaneous'
             AND media.mime_type LIKE 'video/%'
@@ -720,6 +722,7 @@ async function loadAttemptEvidence(
         select 1 from ${resultMedia} media
         where media.result_id = "result_attempts"."result_id"
           and media.result_attempt_id = "result_attempts"."id"
+          and media.render_profile_key NOT LIKE 'attempt-media:%'
           and media.kind = 'video'
           and media.role = 'instantaneous'
           and media.mime_type LIKE 'video/%'
