@@ -64,20 +64,23 @@ it("proves one exact registered processor bundle across both Node gateways and b
   if (!python) throw Error("Registered native Python is required; this journey has no skipped fallback");
   const work = await mkdtemp(join(tmpdir(), "processor-journey-"));
   const volume = join(work, "hz-volume");
-  await mkdir(join(volume, "jobs"), { recursive: true });
   const childEnv = { PATH: process.env.PATH, PYTHONPATH: join(root, "src"),
     PYTHONDONTWRITEBYTECODE: "1", TMPDIR: work };
   const nativeCommand = (mode: string, ...args: string[]) => executeFile(python,
     ["-B", helper, mode, work, ...args], { cwd: work, env: childEnv, timeout: 45_000, maxBuffer: 1024 ** 2 });
-  const ordinary = JSON.parse((await nativeCommand("ordinary")).stdout) as Ordinary;
-  const ordinaryBytes = await readFile(join(work, "ordinary.tar.zst"));
 
   // Model only the different process environments of the two loopback services.
   // Every role/auth/SQL check in their production handlers remains active. A
   // request's role survives awaits and streaming without a global role toggle.
   const service = new AsyncLocalStorage<"hub" | "remote-solver">();
   const actualProcess = process;
-  const roleEnv = new Proxy(actualProcess.env, { get(target, key) {
+  // Vitest stubs and restores properties through this Proxy. Its target must
+  // be an ordinary private object, not Node's special process.env object.
+  // Carry only required runner inputs; never copy ambient credentials.
+  const isolatedEnv: NodeJS.ProcessEnv = {
+    PATH: childEnv.PATH, NODE_ENV: "test", AIRFOILFOAM_RETENTION_PYTHON: python,
+  };
+  const roleEnv = new Proxy(isolatedEnv, { get(target, key) {
     if (key === "AIRFOILFOAM_DEPLOYMENT_ROLE") return service.getStore() ?? "remote-solver";
     return Reflect.get(target, key);
   } });
@@ -91,16 +94,19 @@ it("proves one exact registered processor bundle across both Node gateways and b
   const hub = Fastify({ logger: false }), worker = Fastify({ logger: false });
   hub.addHook("onRequest", (_req, _reply, done) => service.run("hub", done));
   worker.addHook("onRequest", (_req, _reply, done) => service.run("remote-solver", done));
-  const { registerSyncRoutes } = await import("../src/sync-routes");
-  await registerSyncRoutes(hub);
-  await registerSyncRoutes(worker);
-  const hubOrigin = await hub.listen({ host: "127.0.0.1", port: 0 });
-  const workerOrigin = await worker.listen({ host: "127.0.0.1", port: 0 });
   let engine: ReturnType<typeof spawn> | undefined;
   let engineExit: Promise<unknown> | undefined;
   let lines: ReturnType<typeof createInterface> | undefined;
   const networkFetch = globalThis.fetch;
   try {
+    await mkdir(join(volume, "jobs"), { recursive: true });
+    const ordinary = JSON.parse((await nativeCommand("ordinary")).stdout) as Ordinary;
+    const ordinaryBytes = await readFile(join(work, "ordinary.tar.zst"));
+    const { registerSyncRoutes } = await import("../src/sync-routes");
+    await registerSyncRoutes(hub);
+    await registerSyncRoutes(worker);
+    const hubOrigin = await hub.listen({ host: "127.0.0.1", port: 0 });
+    const workerOrigin = await worker.listen({ host: "127.0.0.1", port: 0 });
     await withArchiveFixture(client, "worker", async fixture => {
       const db = fixture.db, jobId = fixture.executionId;
       connection.db = db;

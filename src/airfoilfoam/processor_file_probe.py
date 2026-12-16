@@ -26,6 +26,7 @@ from .evidence_store import _safe_extraction_capacity
 HEADER = struct.Struct(">4sIIIQ")
 MAX_REQUEST_BYTES = 4096
 DEADLINE_SECONDS = 20 * 60
+INTERRUPT_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGALRM, signal.SIGXCPU}
 UINT64_MAX = 2**64 - 1
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 REQUEST_KEYS = {"source", "scopeSha256", "receiptSha256", "generation", "proofGeneration"}
@@ -93,24 +94,40 @@ def _scratch(parent: Path, data_root: Path):
     _absolute(parent)
     _absolute(data_root)
     require(not parent.is_relative_to(data_root), "probe scratch must be outside solver data")
-    with custody._walk_directory(data_root):
-        pass  # Reject a solver-volume alias before choosing independent scratch.
-    with custody._walk_directory(parent) as descriptor:
-        # Creation and cleanup use the pinned parent. Never remove an existing
-        # name or follow a replaced path when unwinding a refusal/deadline.
-        name = "processor-probe-" + uuid.uuid4().hex
-        os.mkdir(name, 0o700, dir_fd=descriptor)
-        created = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-        try:
-            path = parent / name
-            with custody._directory(path) as private:
-                require(os.path.samestat(os.fstat(private), os.stat(name, dir_fd=descriptor, follow_symlinks=False)),
-                        "probe scratch directory moved")
-                yield path, private
-        finally:
-            require(os.path.samestat(created, os.stat(name, dir_fd=descriptor, follow_symlinks=False)),
-                    "probe scratch identity changed before cleanup")
-            shutil.rmtree(name, dir_fd=descriptor)
+    # A signal after mkdir but before the cleanup guard (or during a context's
+    # partial __enter__/__exit__) must not strand private scratch. Defer only
+    # lifecycle operations; copying and verification retain the caller's mask.
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPT_SIGNALS)
+    try:
+        with custody._walk_directory(data_root):
+            pass  # Reject a solver-volume alias before choosing independent scratch.
+        with custody._walk_directory(parent) as descriptor:
+            # Creation and cleanup use the pinned parent. Never remove an existing
+            # name or follow a replaced path when unwinding a refusal/deadline.
+            name = "processor-probe-" + uuid.uuid4().hex
+            os.mkdir(name, 0o700, dir_fd=descriptor)
+            created = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            try:
+                path = parent / name
+                with custody._directory(path) as private:
+                    require(os.path.samestat(created, os.fstat(private))
+                            and os.path.samestat(created, os.stat(name, dir_fd=descriptor, follow_symlinks=False)),
+                            "probe scratch directory moved")
+                    try:
+                        # Unmask inside both cleanup guards: delivery of a pending
+                        # signal here can fail __enter__ before the first yield.
+                        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                        yield path, private
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPT_SIGNALS)
+            finally:
+                signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPT_SIGNALS)
+                require(os.path.samestat(created, os.stat(name, dir_fd=descriptor, follow_symlinks=False)),
+                        "probe scratch identity changed before cleanup")
+                shutil.rmtree(name, dir_fd=descriptor)
+    finally:
+        # A teardown signal still refuses the probe, after removal and fd closure.
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
 def consume_processor_frame(stream, pins: dict, *, data_root: Path, scratch_parent: Path = Path("/tmp")) -> dict:
@@ -181,13 +198,15 @@ def _resource_guard():
 
 def main(*, data_root: Path = Path("/data/airfoilfoam"), scratch_parent: Path = Path("/tmp")):
     def interrupted(_signum, _frame):
+        # Once refusing, a second signal must not interrupt the cleanup unwind.
+        signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPT_SIGNALS)
         raise custody.CustodyRefused("processor probe interrupted")
 
     try:
         require(os.environ.get("AIRFOILFOAM_DEPLOYMENT_ROLE") == "remote-solver", "remote-solver probe required")
         require(len(sys.argv) == 3 and sys.argv[1] == "--preview", "expected --preview and compact probe pins")
         pins = parse_pins(sys.argv[2])
-        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM, signal.SIGXCPU):
+        for signum in INTERRUPT_SIGNALS:
             signal.signal(signum, interrupted)
         signal.alarm(DEADLINE_SECONDS)
         _resource_guard()

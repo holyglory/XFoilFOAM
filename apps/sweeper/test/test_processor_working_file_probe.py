@@ -7,6 +7,7 @@ native archives; no object-store transport or solver fixture is used.
 from copy import deepcopy
 import base64
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -244,11 +245,12 @@ def test_compact_request_rejects_duplicate_fields_and_whitespace(bundle):
             probe.parse_pins(bad)
 
 
-def command(bundle):
+def command(bundle, setup=""):
     source_root = Path(__file__).resolve().parents[3] / "src"
     script = ("import sys; from pathlib import Path; sys.path.insert(0,sys.argv.pop(1)); "
               "data=Path(sys.argv.pop(1)); scratch=Path(sys.argv.pop(1)); "
-              "from airfoilfoam.processor_file_probe import main; main(data_root=data,scratch_parent=scratch)")
+              "from airfoilfoam.processor_file_probe import main\n" + setup +
+              "\nmain(data_root=data,scratch_parent=scratch)")
     return [sys.executable, "-IB", "-c", script, str(source_root), str(bundle.data), str(bundle.scratch),
             "--preview", probe._compact(bundle.pins).decode()]
 
@@ -269,8 +271,85 @@ def test_isolated_native_command_accepts_only_preview_and_has_no_provider_enviro
     unchanged(bundle)
 
 
+def _interrupt_probe_at(checkpoint, signum, originals):
+    """Inject real signals in the isolated peer, without changing its entrypoint."""
+    from contextlib import contextmanager
+    import os
+    from pathlib import Path
+    import sys
+    from airfoilfoam import processor_file_probe as peer
+
+    fired = set()
+
+    def interrupt(at):
+        if at in fired or not (checkpoint == at or checkpoint == "repeat" and at in {"mkdir", "cleanup"}):
+            return
+        fired.add(at)
+        sys.stderr.write(f"injected:{at}\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signum)
+
+    real_mkdir, real_stat, real_unlink = os.mkdir, os.stat, os.unlink
+    real_directory, real_rmtree = peer.custody._directory, peer.shutil.rmtree
+
+    def own_name(name, kwargs):
+        return isinstance(name, str) and name.startswith("processor-probe-") and kwargs.get("dir_fd") is not None
+
+    def mkdir(name, *args, **kwargs):
+        result = real_mkdir(name, *args, **kwargs)
+        if own_name(name, kwargs):
+            interrupt("mkdir")  # The name exists, but mkdir has not returned yet.
+        return result
+
+    def directory_stat(name, *args, **kwargs):
+        result = real_stat(name, *args, **kwargs)
+        if own_name(name, kwargs):
+            interrupt("identity")  # The caller has not recorded its inode yet.
+        return result
+
+    @contextmanager
+    def directory(path):
+        with real_directory(path) as descriptor:
+            own = Path(path).name.startswith("processor-probe-")
+            if own:
+                interrupt("enter")  # A partially entered private-directory context.
+            try:
+                yield descriptor
+            finally:
+                if own:
+                    interrupt("exit")
+
+    def rmtree(name, *args, **kwargs):
+        if own_name(name, kwargs):
+            # Cleanup must unlink this private alias, never traverse solver data.
+            os.symlink(str(originals), name + "/original-data", target_is_directory=True, dir_fd=kwargs["dir_fd"])
+            interrupt("cleanup")
+        return real_rmtree(name, *args, **kwargs)
+
+    def unlink(name, *args, **kwargs):
+        result = real_unlink(name, *args, **kwargs)
+        if name == peer.custody.ARCHIVE_NAME and kwargs.get("dir_fd") is not None:
+            interrupt("unlink")  # Removal has already begun, before rmtree finishes.
+        return result
+
+    os.mkdir, os.stat, os.unlink = mkdir, directory_stat, unlink
+    peer.custody._directory, peer.shutil.rmtree = directory, rmtree
+
+
+@pytest.mark.parametrize("checkpoint", ["copy", "mkdir", "identity", "enter", "exit", "cleanup", "unlink", "repeat"])
 @pytest.mark.parametrize("interruption", [signal.SIGTERM, signal.SIGALRM])
-def test_interruption_unwinds_private_scratch_and_never_touches_originals(bundle, interruption):
+def test_interruption_unwinds_private_scratch_and_never_touches_originals(bundle, interruption, checkpoint):
+    if checkpoint != "copy":
+        setup = inspect.getsource(_interrupt_probe_at) + f"\n_interrupt_probe_at({checkpoint!r}, {int(interruption)}, data)\n"
+        completed = subprocess.run(command(bundle, setup), input=bundle.frame, capture_output=True, timeout=5,
+                                   env={"PATH": os.environ.get("PATH", ""), "AIRFOILFOAM_DEPLOYMENT_ROLE": "remote-solver"})
+        assert completed.returncode == 1
+        assert json.loads(completed.stdout) == {"refused": "Processor archive probe refused"}
+        expected = [checkpoint] if checkpoint != "repeat" else ["mkdir", "cleanup"]
+        assert completed.stderr == "".join(f"injected:{at}\n" for at in expected).encode()
+        unchanged(bundle)
+        return
+
     child = subprocess.Popen(command(bundle), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env={"PATH": os.environ.get("PATH", ""), "AIRFOILFOAM_DEPLOYMENT_ROLE": "remote-solver"})
     try:
@@ -281,6 +360,9 @@ def test_interruption_unwinds_private_scratch_and_never_touches_originals(bundle
             time.sleep(0.01)
         assert list(bundle.scratch.iterdir()), "native peer never reached its bounded copy"
         child.send_signal(interruption)
+        # Keep stdin open until refusal: closing it via communicate first could
+        # turn a blocked/masked signal into an unrelated truncated-frame failure.
+        child.wait(timeout=5)
         output, error = child.communicate(timeout=5)
         assert child.returncode == 1
         assert json.loads(output) == {"refused": "Processor archive probe refused"}
