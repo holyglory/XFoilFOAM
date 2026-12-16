@@ -119,14 +119,39 @@ export function processorRegistrationAuthorityQuery(pins: ProcessorProbePins, mo
 function registrationQuery(pins: ProcessorProbePins, mode: "on" | "off" | null, entry: ProcessorRegistrationEntry | undefined,
   freshEntry: ProcessorRegistrationEntry | undefined, includeState: boolean): SQL {
   const s = pins.source;
-  const attempts = sql`SELECT a.id FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id`;
-  const results = sql`SELECT a.result_id FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id`;
-  const prefix = sql`('jobs/'||j.id::text||'/%')`;
-  const media = sql`r.result_attempt_id IN (${attempts}) OR r.storage_key LIKE ('jobs/'||j.id::text||'/%')`;
-  const mediaIds = sql`SELECT m.id FROM result_media m WHERE m.result_attempt_id IN (${attempts})
-    OR m.storage_key LIKE ('jobs/'||j.id::text||'/%')`;
+  // The final authority predicates require this exact UUID and engine=id::text.
+  // Use those same constants in independent key lookups so PG can plan each
+  // owner/path index separately instead of scanning whole tables under an OR.
+  const jobId = sql`${s.engineJobId}::uuid`;
+  const engineId = sql`(${jobId})::text`;
+  const attempts = sql`SELECT id FROM processor_registration_attempts`;
+  const results = sql`SELECT result_id FROM processor_registration_attempts`;
+  const pathRows = (key: SQL) => sql`starts_with(${key},'jobs/') AND split_part(${key},'/',2)=${engineId}
+    AND ${key} LIKE ('jobs/'||${engineId}||'/%')`;
+  const mediaIds = sql`SELECT id FROM processor_registration_media`;
   const jobRows = sql`r.sim_job_id=j.id`;
   const attemptRows = sql`r.result_attempt_id IN (${attempts})`;
+  // UNION deduplicates row identities, never paths or payloads. A collision or
+  // orphan still contributes its complete row, while overlapping owners do not
+  // change the original one-stamp-per-row digest. The artifact path index only
+  // holds disagreeing/NULL engine owners; matching owners enter the engine arm.
+  const artifactIds = sql`SELECT r.id FROM solver_evidence_artifacts r WHERE ${attemptRows}
+    UNION SELECT r.id FROM solver_evidence_artifacts r WHERE r.sim_job_id=${jobId}
+    UNION SELECT r.id FROM solver_evidence_artifacts r WHERE r.engine_job_id=${engineId}
+    UNION SELECT r.id FROM solver_evidence_artifacts r WHERE ${pathRows(sql`r.storage_key`)}
+      AND r.engine_job_id IS DISTINCT FROM split_part(r.storage_key,'/',2)`;
+  const referenceIds = sql`SELECT r.id FROM remote_asset_references r WHERE ${attemptRows}
+    UNION SELECT r.id FROM remote_asset_references r WHERE ${pathRows(sql`r.local_storage_key`)}
+    UNION SELECT r.id FROM remote_asset_references r WHERE ${pathRows(sql`r.cached_storage_key`)}`;
+  // Both key sets are reused by several row hashes. Materialize only IDs and
+  // result IDs once within this statement; all row hashing remains in PG.
+  const scopes = includeState ? sql`WITH processor_registration_attempts AS MATERIALIZED (
+      SELECT a.id,a.result_id FROM result_attempts a WHERE a.sim_job_id=${jobId}
+      UNION SELECT a.id,a.result_id FROM result_attempts a WHERE a.engine_job_id=${engineId}
+    ), processor_registration_media AS MATERIALIZED (
+      SELECT r.id FROM result_media r WHERE ${attemptRows}
+      UNION SELECT r.id FROM result_media r WHERE ${pathRows(sql`r.storage_key`)}
+    ) ` : sql``;
   // Only immutable source/owner identities enter the durable stamp. Current
   // settings and evidence representations are also pinned across this invocation
   // below, but token rotation or a later valid packed representation is not new
@@ -156,22 +181,20 @@ function registrationQuery(pins: ProcessorProbePins, mode: "on" | "off" | null, 
     'hub',${rowSet("progressive_worker_hub_receipts", jobRows)},
     'archives',${rowSet("progressive_worker_archive_receipts", jobRows)},
     'reclaims',${rowSet("progressive_worker_archive_reclaims", jobRows)},
-    'artifacts',${rowSet("solver_evidence_artifacts", sql`${attemptRows} OR r.sim_job_id=j.id
-      OR r.engine_job_id=j.engine_job_id OR r.storage_key LIKE ${prefix}`)},
-    'references',${rowSet("remote_asset_references", sql`${attemptRows} OR r.local_storage_key LIKE ${prefix}
-      OR r.cached_storage_key LIKE ${prefix}`)},
-    'fieldRenders',${rowSet("field_render_cache", sql`r.storage_key LIKE ${prefix}`)},
+    'artifacts',${rowSet("solver_evidence_artifacts", sql`r.id IN (${artifactIds})`)},
+    'references',${rowSet("remote_asset_references", sql`r.id IN (${referenceIds})`)},
+    'fieldRenders',${rowSet("field_render_cache", pathRows(sql`r.storage_key`))},
     'packedArchives',${rowSet("attempt_evidence_archives", attemptRows)},
     'packedEvents',${rowSet("attempt_evidence_read_events", attemptRows)},
     'packedProjections',${rowSet("attempt_evidence_read_projections", attemptRows)},
-    'media',${rowSet("result_media", media)},
+    'media',${rowSet("result_media", sql`r.id IN (${mediaIds})`)},
     'mediaBindings',${rowSet("result_media_storage_bindings", sql`r.result_media_id IN (${mediaIds})`)},
     'mediaBlobs',${rowSet("result_media_blobs", sql`r.id IN (SELECT b.blob_id FROM result_media_storage_bindings b
       WHERE b.result_media_id IN (${mediaIds}))`)},
     'classifications',${rowSet("result_classifications", attemptRows)},
     'cfdEvidence',${rowSet("progressive_cfd_evidence", attemptRows)}
   )`;
-  return sql`SELECT encode(sha256(convert_to((${identity})::text,'UTF8')),'hex') AS authority_sha256,
+  return sql`${scopes}SELECT encode(sha256(convert_to((${identity})::text,'UTF8')),'hex') AS authority_sha256,
       ${includeState ? sql`encode(sha256(convert_to((${state})::text,'UTF8')),'hex') AS state_sha256,` : sql``}
       j.strip_report ? ${PROCESSOR_REGISTRATION_KEY} AS has_registrations,j.strip_report->${PROCESSOR_REGISTRATION_KEY} AS registrations,
       ${entry ? sql`(j.strip_report->${PROCESSOR_REGISTRATION_KEY}->${s.casePath})=${JSON.stringify(entry)}::jsonb
