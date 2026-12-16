@@ -7,7 +7,11 @@ import {
   type DB,
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
-import type { EngineClient } from "@aerodb/engine-client";
+import {
+  COVERED_STRIP_UNSUPPORTED_CODE,
+  EngineError,
+  type EngineClient,
+} from "@aerodb/engine-client";
 import { assertProgressiveWorkerEvidenceJob } from "./progressive-remote-jobs";
 import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
 import { assertRegisteredCheckpointReleased } from "./registered-retention-owner";
@@ -34,6 +38,22 @@ const safePath = (path: string) =>
     );
 const nonnegativeInteger = (value: unknown): value is number =>
   Number.isSafeInteger(value) && Number(value) >= 0;
+
+export interface ProgressiveRestartRetentionResult {
+  stripped: number;
+  bytesFreed: number;
+  error?: string;
+  hold?: { code: typeof COVERED_STRIP_UNSUPPORTED_CODE; requiredVersion: 1 };
+}
+
+function coveredStripHold(): ProgressiveRestartRetentionResult {
+  return {
+    stripped: 0,
+    bytesFreed: 0,
+    error: "Covered-only stripping requires an updated engine and client",
+    hold: { code: COVERED_STRIP_UNSUPPORTED_CODE, requiredVersion: 1 },
+  };
+}
 
 async function readRetainedMetadata(url: string, signal: AbortSignal) {
   const response = await fetch(url, { signal, redirect: "error" });
@@ -231,15 +251,18 @@ async function onlyRetainedBrokeredMetadata(
 
 export async function reclaimProgressiveRestartState(
   db: DB,
-  engine: Pick<EngineClient, "stripJob"> &
-    Partial<Pick<EngineClient, "fileUrl">>,
+  engine: Partial<Pick<EngineClient, "stripCoveredJob" | "stripJob" | "fileUrl">>,
   executionId?: string,
-) {
+): Promise<ProgressiveRestartRetentionResult> {
   if (
     executionId !== undefined &&
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(executionId)
   )
     throw new Error("Restart reclamation requires an exact execution UUID");
+  // An older client can still expose stripJob. Its implementation may call
+  // the unsafe legacy endpoint, so it confers no covered-strip authority.
+  const stripCoveredJob = engine.stripCoveredJob;
+  if (typeof stripCoveredJob !== "function") return coveredStripHold();
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
     const [state] =
@@ -278,72 +301,98 @@ export async function reclaimProgressiveRestartState(
           WHERE attempt.sim_job_id=job.id AND verification.state IN ('pending','running')
             AND verification.last_outcome IN ('continuation_pending','continuation_retry_wait'))
       ORDER BY job."updatedAt",job.id LIMIT 1 FOR UPDATE OF job SKIP LOCKED)
-      SELECT selected.id,report.sequence,report.report,report.content_signature FROM selected
-      JOIN LATERAL (SELECT sequence,content_signature,public.resolve_progressive_report(to_jsonb(progressive_worker_reports.*)) AS report FROM progressive_worker_reports
+      SELECT selected.id,report.sequence FROM selected
+      JOIN LATERAL (SELECT sequence FROM progressive_worker_reports
         WHERE sim_job_id=selected.id ORDER BY sequence DESC LIMIT 1) report ON true`);
     if (!candidates.length) return { stripped: 0, bytesFreed: 0 };
     const candidate = candidates[0];
     const id = String(candidate.id);
-    const report = await resolveStoredProgressiveReport(connection, "worker", candidate, id);
-    if (!isFinalProgressiveRemoteReport(report) || report.result === null) {
-      await connection.execute(
-        sql`UPDATE sim_jobs SET "updatedAt"=clock_timestamp() WHERE id=${id}::uuid`,
-      );
-      return { stripped: 0, bytesFreed: 0 };
-    }
-    const owned = await assertProgressiveWorkerEvidenceJob(connection, {
-      simJobId: id,
-      engineJobId: id,
-      reportSequence: Number(candidate.sequence),
-      result: report.result,
-    });
-    if (!owned)
-      throw new Error("Restart reclamation has no exact worker evidence owner");
     try {
-      await assertRegisteredCheckpointReleased(connection, id, AbortSignal.timeout(10_000));
-      const receipt = await engine.stripJob(
-        id,
-        { keep_case_state: false },
-        { timeoutMs: 30000 },
-      );
-      if (
-        receipt.job_id !== id ||
-        receipt.kept_case_state !== false ||
-        !Array.isArray(receipt.unknown_entries) ||
-        receipt.unknown_entries.some((entry) => typeof entry !== "string") ||
-        !Number.isSafeInteger(receipt.bytes_freed) ||
-        receipt.bytes_freed < 0
-      )
-        throw new Error(
-          "Restart reclamation returned an invalid exact-job receipt",
-        );
-      let complete = false;
-      let metadataError: string | undefined;
-      try {
-        complete = await onlyRetainedBrokeredMetadata(
-          connection,
+      // Keep the selected job lock outside the savepoint. Report resolution and
+      // proof queries can fail in PostgreSQL too; roll those back before moving
+      // this exact job to the end of the existing retry order. Use the actual
+      // savepoint handle: postgres-js retains query errors on the issuing handle
+      // even after a child rolls back. The archive reader's async scope still applies.
+      return await transaction.transaction(async (savepoint) => {
+        const connection = savepoint as unknown as DB;
+        const [source] = await connection.execute(sql`
+          SELECT content_signature,public.resolve_progressive_report(to_jsonb(progressive_worker_reports.*)) AS report
+          FROM progressive_worker_reports WHERE sim_job_id=${id}::uuid AND sequence=${Number(candidate.sequence)}`);
+        if (!source)
+          throw new Error("Restart reclamation report is missing");
+        const report = await resolveStoredProgressiveReport(connection, "worker", source, id);
+        if (!isFinalProgressiveRemoteReport(report) || report.result === null) {
+          await connection.execute(
+            sql`UPDATE sim_jobs SET "updatedAt"=clock_timestamp() WHERE id=${id}::uuid`,
+          );
+          return { stripped: 0, bytesFreed: 0 };
+        }
+        const owned = await assertProgressiveWorkerEvidenceJob(connection, {
+          simJobId: id,
+          engineJobId: id,
+          reportSequence: Number(candidate.sequence),
+          result: report.result,
+        });
+        if (!owned)
+          throw new Error("Restart reclamation has no exact worker evidence owner");
+        await assertRegisteredCheckpointReleased(connection, id, AbortSignal.timeout(10_000));
+        const receipt = await stripCoveredJob.call(
           engine,
-          report,
-          receipt.unknown_entries!,
+          id,
+          { keep_case_state: false },
+          { timeoutMs: 30000 },
         );
-      } catch {
-        metadataError = "Retained brokered metadata could not be validated";
-      }
-      await connection.execute(sql`UPDATE sim_jobs SET strip_report=(
-          coalesce(strip_report,'{}'::jsonb) - ARRAY['job_id','kept_case_state','bytes_freed','files_removed',
-            'dirs_removed','no_op','marker_path','unknown_entries_count','unknown_entries']
-        ) || ${JSON.stringify(receipt)}::jsonb,
-        stripped_at=${complete ? sql`clock_timestamp()` : sql`NULL`},"updatedAt"=clock_timestamp()
-        WHERE id=${id}::uuid`);
-      return {
-        stripped: complete ? 1 : 0,
-        bytesFreed: receipt.bytes_freed,
-        ...(metadataError ? { error: metadataError } : {}),
-      };
+        if (receipt?.covered_strip_version !== 1)
+          throw new EngineError(
+            "Engine does not support covered-only strip version 1",
+            undefined,
+            COVERED_STRIP_UNSUPPORTED_CODE,
+          );
+        if (
+          receipt.job_id !== id ||
+          receipt.kept_case_state !== false ||
+          !Array.isArray(receipt.unknown_entries) ||
+          receipt.unknown_entries.some((entry) => typeof entry !== "string") ||
+          !Number.isSafeInteger(receipt.bytes_freed) ||
+          receipt.bytes_freed < 0
+        )
+          throw new Error(
+            "Restart reclamation returned an invalid exact-job receipt",
+          );
+        let complete = false;
+        let metadataError: string | undefined;
+        try {
+          complete = await onlyRetainedBrokeredMetadata(
+            connection,
+            engine,
+            report,
+            receipt.unknown_entries!,
+          );
+        } catch {
+          metadataError = "Retained brokered metadata could not be validated";
+        }
+        await connection.execute(sql`UPDATE sim_jobs SET strip_report=(
+            coalesce(strip_report,'{}'::jsonb) - ARRAY['job_id','kept_case_state','bytes_freed','files_removed',
+              'dirs_removed','no_op','marker_path','unknown_entries_count','unknown_entries']
+          ) || ${JSON.stringify(receipt)}::jsonb,
+          stripped_at=${complete ? sql`clock_timestamp()` : sql`NULL`},"updatedAt"=clock_timestamp()
+          WHERE id=${id}::uuid`);
+        return {
+          stripped: complete ? 1 : 0,
+          bytesFreed: receipt.bytes_freed,
+          ...(metadataError ? { error: metadataError } : {}),
+        };
+      });
     } catch (error) {
       await connection.execute(
         sql`UPDATE sim_jobs SET "updatedAt"=clock_timestamp() WHERE id=${id}::uuid`,
       );
+      if (
+        error instanceof EngineError &&
+        (error.code === COVERED_STRIP_UNSUPPORTED_CODE ||
+          [404, 405, 501].includes(error.status ?? 0))
+      )
+        return coveredStripHold();
       return {
         stripped: 0,
         bytesFreed: 0,

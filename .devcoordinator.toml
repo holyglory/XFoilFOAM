@@ -2622,14 +2622,14 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest"
 [[test.progressive.check]]
 name = "restart-retention"
 tier = "development"
-requires = ["types"]
+requires = ["types", "ingest-schema"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-restart-retention.test.ts","test/retention-service.test.ts"]
 
 [[test.progressive.check]]
 name = "restart-retention-native"
 requires = ["dependencies"]
 tier = "development"
-command=["/usr/bin/python3","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_retention.py","-q"]
+command=["/usr/bin/python3","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_retention.py","tests/test_compressible_execution.py::test_failed_steady_cold_retry_preserves_bytes_before_starting_clean","-q"]
 
 [[test.progressive.check]]
 name = "reservation-equivalence"
@@ -2709,7 +2709,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","ru
 name = "execution-contract"
 tier = "development"
 requires = ["types"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/engine-client","exec","vitest","run","test/progressive-execution.test.ts","test/solver-budget.test.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/engine-client","exec","vitest","run","test/progressive-execution.test.ts","test/solver-budget.test.ts","test/covered-strip.test.ts"]
 
 [[test.progressive.check]]
 name = "remote-execution-contract"

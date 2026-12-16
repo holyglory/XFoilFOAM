@@ -1602,12 +1602,18 @@ def create_app() -> FastAPI:
                 "stop_proof": stop_proof, "reaper": reaper_results}
 
     @app.post("/jobs/{job_id}/strip")
+    @app.post("/jobs/{job_id}/strip-covered-v1")
     def strip_job(job_id: str, request: StripJobRequest) -> dict:
         job_root = safe_job_root(job_id)
         if not job_root.is_dir():
             raise HTTPException(status_code=404, detail="Job not found")
         try:
-            return strip_job_dir(job_root, keep_case_state=request.keep_case_state).to_dict()
+            # Both routes share the retention lock and exact archive preflight.
+            # The versioned URL is deliberately absent on older, unsafe engines.
+            return {
+                **strip_job_dir(job_root, keep_case_state=request.keep_case_state).to_dict(),
+                "covered_strip_version": 1,
+            }
         except JobRetentionRefused as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
