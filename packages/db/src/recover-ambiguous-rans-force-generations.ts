@@ -598,7 +598,9 @@ export async function recoverAmbiguousRansForceGenerations(
     await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
     if (options.apply) await acquireProgressiveAdmissionLock(tx);
     const inspected = await inspect(tx, chosen, options.apply === true, reviewed);
-    const unsigned = { kind, selection: chosen, plan: inspected.plans, stateSignature: inspected.stateSignature };
+    const unsigned: Omit<AmbiguousRansForceGenerationManifest, "signature"> = {
+      kind, selection: chosen, plan: inspected.plans, stateSignature: inspected.stateSignature,
+    };
     const manifest: AmbiguousRansForceGenerationManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
     const unchanged = inspected.plans.every(plan => !hasWrites(plan));
     if (!options.apply) return { applied: false, unchanged, manifest };

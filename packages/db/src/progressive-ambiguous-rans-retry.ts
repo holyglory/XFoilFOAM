@@ -415,7 +415,8 @@ export async function retryWithdrawnAmbiguousRans(
     if (reviewed && options.apply && stateSignature === reviewed.admittedStateSignature && same(inspected.plan, reviewed.plan))
       return { applied: true, unchanged: true, manifest: reviewed };
     requireRetry(inspected.pins.units.every((pin: Row) => pin.context.unit.state === "gap"), "Admission was already consumed or changed; preview again");
-    const unsigned = { kind, selection: chosen, plan: inspected.plan, stateSignature,
+    const unsigned: Omit<AmbiguousRansRetryManifest, "signature"> = {
+      kind, selection: chosen, plan: inspected.plan, stateSignature,
       admittedStateSignature: analysisContentHash(admittedPins(inspected.pins)) };
     const manifest: AmbiguousRansRetryManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
     if (!options.apply) return { applied: false, unchanged: false, manifest };

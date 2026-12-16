@@ -1110,24 +1110,27 @@ async function retireInvalidSelectedAttempts(
   // cleared merely because the original engine summary lacked a clean-cycle
   // certificate.  Keep the archive identity/currentness checks here as well
   // as in the read model so cache retirement cannot race the projection.
+  // Drizzle strips interpolated column qualifiers in a single-table SELECT
+  // projection. Keep every correlated outer reference explicit so these shared
+  // predicates bind to the same result in both the locked read and UPDATE.
   const acceptedCurrentArchiveInterpretation = sql`EXISTS (
     SELECT 1
     FROM ${resultCanonicalSelections} selected_interpretation_selection
     JOIN ${resultInterpretations} selected_interpretation
       ON selected_interpretation.id = selected_interpretation_selection.result_interpretation_id
-     AND selected_interpretation.result_id = ${results.id}
-     AND selected_interpretation.result_attempt_id = ${results.currentResultAttemptId}
+     AND selected_interpretation.result_id = "results"."id"
+     AND selected_interpretation.result_attempt_id = "results"."current_result_attempt_id"
     JOIN ${solverEvidenceArchives} selected_archive
       ON selected_archive.id = selected_interpretation.source_archive_id
-     AND selected_archive.result_id = ${results.id}
-     AND selected_archive.result_attempt_id = ${results.currentResultAttemptId}
+     AND selected_archive.result_id = "results"."id"
+     AND selected_archive.result_attempt_id = "results"."current_result_attempt_id"
      AND selected_archive.state = 'current'
     JOIN ${solverEvidenceBlobs} selected_archive_blob
       ON selected_archive_blob.id = selected_archive.blob_id
-    WHERE selected_interpretation_selection.id = ${results.currentCanonicalSelectionId}
-      AND selected_interpretation_selection.result_id = ${results.id}
-      AND selected_interpretation_selection.result_attempt_id = ${results.currentResultAttemptId}
-      AND selected_interpretation_selection.result_interpretation_id = ${results.currentResultInterpretationId}
+    WHERE selected_interpretation_selection.id = "results"."current_canonical_selection_id"
+      AND selected_interpretation_selection.result_id = "results"."id"
+      AND selected_interpretation_selection.result_attempt_id = "results"."current_result_attempt_id"
+      AND selected_interpretation_selection.result_interpretation_id = "results"."current_result_interpretation_id"
       AND selected_interpretation.state = 'accepted'
       AND selected_interpretation.source = 'archive_backfill'
       AND selected_interpretation.regime IN ('periodic', 'steady_equivalent')
@@ -1145,25 +1148,25 @@ async function retireInvalidSelectedAttempts(
     FROM ${resultClassifications} selected_classification
     JOIN ${resultAttempts} selected_attempt
       ON selected_attempt.id = selected_classification.result_attempt_id
-     AND selected_attempt.result_id = ${results.id}
-    WHERE selected_classification.result_attempt_id = ${results.currentResultAttemptId}
-      AND selected_attempt.airfoil_id = ${results.airfoilId}
-      AND selected_attempt.simulation_preset_revision_id = ${results.simulationPresetRevisionId}
-      AND selected_attempt.aoa_deg = ${results.aoaDeg}
-      AND selected_classification.airfoil_id = ${results.airfoilId}
-      AND selected_classification.simulation_preset_revision_id = ${results.simulationPresetRevisionId}
+     AND selected_attempt.result_id = "results"."id"
+    WHERE selected_classification.result_attempt_id = "results"."current_result_attempt_id"
+      AND selected_attempt.airfoil_id = "results"."airfoil_id"
+      AND selected_attempt.simulation_preset_revision_id = "results"."simulation_preset_revision_id"
+      AND selected_attempt.aoa_deg = "results"."aoa_deg"
+      AND selected_classification.airfoil_id = "results"."airfoil_id"
+      AND selected_classification.simulation_preset_revision_id = "results"."simulation_preset_revision_id"
       AND selected_classification.aoa_deg = selected_attempt.aoa_deg
       AND selected_classification.regime IS NOT DISTINCT FROM selected_attempt.regime
       AND selected_classification.state IN ('accepted', 'needs_urans')
       AND EXISTS (
         SELECT 1
         FROM solver_evidence_artifacts selected_manifest
-        WHERE selected_manifest.result_id = ${results.id}
+        WHERE selected_manifest.result_id = "results"."id"
           AND selected_manifest.result_attempt_id = selected_attempt.id
           AND selected_manifest.kind = 'manifest'
         HAVING count(*) = 1
           AND bool_and(
-            selected_manifest.airfoil_id = ${results.airfoilId}
+            selected_manifest.airfoil_id = "results"."airfoil_id"
             AND selected_manifest.aoa_deg IS NOT DISTINCT FROM selected_attempt.aoa_deg
             AND selected_manifest.sim_job_id IS NOT DISTINCT FROM selected_attempt.sim_job_id
             AND selected_manifest.engine_job_id IS NOT DISTINCT FROM selected_attempt.engine_job_id
@@ -1180,19 +1183,19 @@ async function retireInvalidSelectedAttempts(
   // exact selection. A pair belonging to another generation is a conflict,
   // never authority to clear that pair or to repair a pointer-null stale row.
   const withdrawableSelection = sql<boolean>`(
-    (${results.currentResultInterpretationId} IS NULL
-      AND ${results.currentCanonicalSelectionId} IS NULL)
+    ("results"."current_result_interpretation_id" IS NULL
+      AND "results"."current_canonical_selection_id" IS NULL)
     OR EXISTS (
       SELECT 1
       FROM ${resultCanonicalSelections} retiring_selection
       JOIN ${resultInterpretations} retiring_interpretation
         ON retiring_interpretation.id = retiring_selection.result_interpretation_id
-       AND retiring_interpretation.result_id = ${results.id}
-       AND retiring_interpretation.result_attempt_id = ${results.currentResultAttemptId}
-      WHERE retiring_selection.id = ${results.currentCanonicalSelectionId}
-        AND retiring_selection.result_id = ${results.id}
-        AND retiring_selection.result_attempt_id = ${results.currentResultAttemptId}
-        AND retiring_selection.result_interpretation_id = ${results.currentResultInterpretationId}
+       AND retiring_interpretation.result_id = "results"."id"
+       AND retiring_interpretation.result_attempt_id = "results"."current_result_attempt_id"
+      WHERE retiring_selection.id = "results"."current_canonical_selection_id"
+        AND retiring_selection.result_id = "results"."id"
+        AND retiring_selection.result_attempt_id = "results"."current_result_attempt_id"
+        AND retiring_selection.result_interpretation_id = "results"."current_result_interpretation_id"
     )
   )`;
   const invalidSelected = await db
@@ -1262,9 +1265,9 @@ async function retireInvalidSelectedAttempts(
           ...invalidSelected.map((row) =>
             and(
               eq(results.id, row.id),
-              sql`${results.currentResultAttemptId} IS NOT DISTINCT FROM ${row.currentResultAttemptId}::uuid`,
-              sql`${results.currentResultInterpretationId} IS NOT DISTINCT FROM ${row.currentResultInterpretationId}::uuid`,
-              sql`${results.currentCanonicalSelectionId} IS NOT DISTINCT FROM ${row.currentCanonicalSelectionId}::uuid`,
+              sql`"results"."current_result_attempt_id" IS NOT DISTINCT FROM ${row.currentResultAttemptId}::uuid`,
+              sql`"results"."current_result_interpretation_id" IS NOT DISTINCT FROM ${row.currentResultInterpretationId}::uuid`,
+              sql`"results"."current_canonical_selection_id" IS NOT DISTINCT FROM ${row.currentCanonicalSelectionId}::uuid`,
             ),
           ),
         ),
