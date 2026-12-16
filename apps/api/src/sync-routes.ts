@@ -7285,9 +7285,19 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
         return reply
           .code(400)
           .send({ error: "invalid progressive assignment identity" });
+      const query = z
+        .object({ failedRenderReceipts: z.literal("1").optional() })
+        .safeParse(req.query);
+      if (!query.success)
+        return reply
+          .code(400)
+          .send({ error: "invalid failed render receipt query" });
       const assignment = await readProgressiveRemoteAssignment(db, {
         solverId: solver.id,
         executionId: params.data.executionId,
+        ...(query.data.failedRenderReceipts === "1"
+          ? { failedRenderReceipts: true }
+          : {}),
       });
       if (!assignment)
         return reply
