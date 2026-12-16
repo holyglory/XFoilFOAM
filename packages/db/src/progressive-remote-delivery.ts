@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { DB } from "./client";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
+import { readProgressiveFailedRenderSetSignature } from "./progressive-render-receipts";
 
 export async function listProgressiveRemoteAssignments(
   db: DB,
@@ -82,7 +83,7 @@ export async function listProgressiveRemoteAssignments(
 
 export async function readProgressiveRemoteAssignment(
   db: DB,
-  input: { solverId: string; executionId: string },
+  input: { solverId: string; executionId: string; failedRenderReceipts?: boolean },
 ) {
   const [row] = await db.execute(sql`
     SELECT dispatch.promise_id, dispatch.content_signature, dispatch.envelope, dispatch.cpu_slots,
@@ -118,6 +119,18 @@ export async function readProgressiveRemoteAssignment(
     executionId: input.executionId,
     contentSignature: String(row.content_signature),
   });
+  const failedRenderSetSignature = input.failedRenderReceipts === true &&
+    row.promise_status === "cancelled" && row.stop_signature && row.received_signature
+    ? await readProgressiveFailedRenderSetSignature(db, {
+        envelope,
+        sequence: Number(row.received_sequence),
+        reportSignature: String(row.received_signature),
+        stopProofSignature: String(row.stop_signature),
+        ...(row.diagnostic_receipt_signature
+          ? { diagnosticReceiptSetSignature: String(row.diagnostic_receipt_signature) }
+          : {}),
+      })
+    : undefined;
   return {
     envelope,
     cpuSlots: Number(row.cpu_slots),
@@ -127,6 +140,7 @@ export async function readProgressiveRemoteAssignment(
         ? {
             reportSignature: String(row.received_signature),
             stopProofSignature: String(row.stop_signature),
+            ...(failedRenderSetSignature ? { failedRenderSetSignature } : {}),
             ...(row.diagnostic_receipt_signature
               ? {
                   diagnosticReceiptSetSignature: String(

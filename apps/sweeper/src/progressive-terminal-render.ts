@@ -1,0 +1,415 @@
+import {
+  analysisContentHash,
+  assertProgressivePointMatchesAttempt,
+  isFinalProgressiveRemoteReport,
+  progressiveReportedPointSources,
+  progressiveRemotePointProjection,
+  resultAttempts,
+  storedProgressivePointReceipt,
+  validateProgressiveRemoteReport,
+  validateProgressiveRemoteReportOrder,
+  type DB,
+  type ProgressiveRemoteExecutionEnvelope,
+  type ProgressiveRemoteReport,
+} from "@aerodb/db";
+import { eq, sql, type SQL } from "drizzle-orm";
+import type {
+  DiagnosticTerminalReport,
+  TerminalDiagnostics,
+} from "./progressive-terminal-diagnostic";
+
+type Row = Record<string, unknown>;
+const record = (value: unknown): value is Row =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const renderError =
+  "ValueError: z array must not contain non-finite values within the triangulation";
+const maxPositions = 8;
+const maxHeaders = 128;
+const maxOriginals = 64;
+type Receipt = ReturnType<typeof storedProgressivePointReceipt>;
+type OriginalReport = { original: unknown; version: string; body: string | null };
+type Association = { attempt: string; point: string; version: string };
+type ReportPin = {
+  sequence: number;
+  signature: string;
+  version: string;
+  stagedVersion: string | null;
+  associations: Association[];
+};
+type RenderPin = {
+  point: string;
+  attempt: string;
+  result: string;
+  sequence: number;
+  receipt: Row;
+  version: string;
+  receiptVersion: string;
+};
+export type TerminalRenderReceipts = {
+  execution: string;
+  assignmentSignature: string;
+  signature: string;
+  pins: RenderPin[];
+  reports: ReportPin[];
+  /** Exact PostgreSQL JSON text, reused by the existing report/staging proof. */
+  bodies: Map<number, string>;
+};
+
+/** Share complete-diagnostic originals with the additional render proof. The
+ * existing reader still executes all its checks. This read-only projection
+ * adds the original's exact PG result text in the same statement, so neither
+ * verifier nor the report/staging proof needs another scientific body read.
+ * This facade is passed only to readCompleteTerminalDiagnostics. */
+export function terminalRenderDiagnosticReads(db: DB, execution: string) {
+  const originals = new Map<number, OriginalReport>();
+  const reader = new Proxy(db, {
+    get(target, property, receiver) {
+      if (property !== "execute") return Reflect.get(target, property, receiver);
+      return async (query: SQL) => {
+        const rows = await target.execute(sql`SELECT source.*,
+          (to_jsonb(source)->'original'->'result')::text AS terminal_render_body
+          FROM (${query}) source
+          ORDER BY (to_jsonb(source)->>'point_content_signature') COLLATE "C"`);
+        for (const row of rows) {
+          if (!record(row.original) || row.original.executionId !== execution ||
+            !Number.isSafeInteger(row.original.sequence) || typeof row.version !== "string") continue;
+          const sequence = Number(row.original.sequence);
+          if (!originals.has(sequence) && originals.size >= maxOriginals)
+            throw new Error("Failed render originals exceed their shared read bound");
+          if (row.terminal_render_body != null && typeof row.terminal_render_body !== "string")
+            throw new Error("Failed render original has no exact result text");
+          originals.set(sequence, { original: row.original, version: row.version,
+            body: row.terminal_render_body as string | null });
+        }
+        return rows;
+      };
+    },
+  });
+  return { db: reader, originals };
+}
+
+const attemptVersion = sql`a.xmin::text||'/'||a.ctid::text`;
+const reportVersion = sql`r.tableoid::text||'/'||r.xmin::text||'/'||r.ctid::text`;
+const stagedVersion = sql`e.tableoid::text||'/'||e.xmin::text||'/'||e.ctid::text`;
+const associationVersion = sql`link.tableoid::text||'/'||link.xmin::text||'/'||link.ctid::text`;
+const receiptVersion = sql`h.xmin::text||'/'||h.ctid::text`;
+const reportAssociations = sql`(SELECT coalesce(jsonb_agg(to_jsonb(bounded_link)
+    ORDER BY bounded_link.point COLLATE "C",bounded_link.attempt),'[]'::jsonb)
+  FROM (SELECT link.result_attempt_id::text AS attempt,link.point_content_signature AS point,
+      ${associationVersion} AS version FROM progressive_worker_evidence_attempts link
+    WHERE link.sim_job_id=r.sim_job_id AND link.sequence=r.sequence
+    ORDER BY link.point_content_signature COLLATE "C",link.result_attempt_id LIMIT ${maxPositions + 1}) bounded_link)`;
+
+// A retained database history is evidence, not a physical field archive. On
+// this worker the complete original must still be inline; never shorten it.
+const rejectedRender = sql`a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
+  AND a.regime='rans' AND a.unsteady IS FALSE AND a.source='queued'
+  AND a.cl IS NOT NULL AND a.cd IS NOT NULL AND a.cm IS NOT NULL
+  AND a.cl::text NOT IN ('NaN','Infinity','-Infinity')
+  AND a.cd::text NOT IN ('NaN','Infinity','-Infinity')
+  AND a.cm::text NOT IN ('NaN','Infinity','-Infinity')
+  AND a.error=${renderError} AND a.evidence_payload->>'error'=${renderError}
+  AND a.evidence_payload->>'failure_disposition'='infrastructure'
+  AND a.evidence_archive_id IS NULL AND a.evidence_storage_event_id IS NULL
+  AND NOT EXISTS(SELECT FROM solver_evidence_artifacts art WHERE art.result_attempt_id=a.id)
+  AND NOT EXISTS(SELECT FROM result_media media WHERE media.result_attempt_id=a.id)
+  AND NOT EXISTS(SELECT FROM force_history force WHERE force.result_attempt_id=a.id)
+  AND NOT EXISTS(SELECT FROM result_media_repairs repair WHERE repair.result_attempt_id=a.id)
+  AND NOT EXISTS(SELECT FROM result_classifications c WHERE
+    (c.result_attempt_id=a.id OR (c.result_id=a.result_id AND c.result_attempt_id IS NULL))
+    AND c.state IN ('accepted','needs_urans'))
+  AND NOT EXISTS(SELECT FROM result_interpretations interpretation
+    WHERE interpretation.result_attempt_id=a.id AND interpretation.state='accepted')`;
+
+function normalizedReceipt(value: unknown): Receipt | null {
+  const keys = ["version", "kind", "executionId", "sequence", "pointContentSignature",
+    "resultId", "resultAttemptId", "remoteResultId", "remoteResultAttemptId", "storageOnly", "receivedAt"];
+  if (!record(value) || Object.keys(value).length !== keys.length ||
+    !keys.every(key => Object.hasOwn(value, key)) || value.version !== 1 ||
+    value.kind !== "retained-progressive-attempt" || value.storageOnly !== true ||
+    !Number.isSafeInteger(value.sequence) || Number(value.sequence) < 1 ||
+    ![value.executionId, value.resultId, value.resultAttemptId, value.remoteResultId, value.remoteResultAttemptId]
+      .every(id => typeof id === "string" && uuid.test(id)) ||
+    typeof value.pointContentSignature !== "string" || !/^[a-f0-9]{64}$/.test(value.pointContentSignature) ||
+    typeof value.receivedAt !== "string" || !Number.isFinite(Date.parse(value.receivedAt)))
+    return null;
+  return storedProgressivePointReceipt({
+    sequence: value.sequence,
+    result_id: value.resultId,
+    result_attempt_id: value.resultAttemptId,
+    remote_result_id: value.remoteResultId,
+    remote_result_attempt_id: value.remoteResultAttemptId,
+    storage_only: value.storageOnly,
+    received_at: value.receivedAt,
+  }, String(value.executionId), value.pointContentSignature);
+}
+
+function isRenderSource(source: ReturnType<typeof progressiveReportedPointSources>[number]) {
+  const point = source.point;
+  return point.error === renderError && point.failure_disposition === "infrastructure" &&
+    point.converged === false && point.unsteady === false &&
+    [point.cl, point.cd, point.cm].every(n => typeof n === "number" && Number.isFinite(n)) &&
+    (point.fidelity == null || point.fidelity === "rans") &&
+    record(point.steady_history) && Object.keys(point.steady_history).length > 0 &&
+    [point.force_history, point.frame_track, point.urans_cycle_certificate, point.aperiodic_mean_certificate,
+      point.no_shedding_certificate, point.rans_hold_certificate].every(value => value == null) &&
+    (point.evidence_artifacts === undefined || (Array.isArray(point.evidence_artifacts) && !point.evidence_artifacts.length)) &&
+    [point.images, point.mean_images, point.video].every(media =>
+      media == null || (record(media) && !Object.keys(media).length));
+}
+
+/** Bound the existing diagnostic reader before entering this operator lane. */
+export async function terminalRenderReceiptBounds(
+  db: DB,
+  execution: string,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  terminal: DiagnosticTerminalReport,
+) {
+  if (envelope.scope.executionId !== execution || !Number.isSafeInteger(terminal.sequence) ||
+    terminal.sequence < 1 || terminal.sequence > maxHeaders || !envelope.scope.units.length ||
+    envelope.scope.units.length > maxPositions ||
+    new Set(envelope.scope.units.map(unit => unit.alpha)).size !== envelope.scope.units.length) return false;
+  const [counts] = await db.execute(sql`SELECT
+    (SELECT count(*) FROM (SELECT 1 FROM progressive_worker_hub_receipts
+      WHERE sim_job_id=${execution}::uuid LIMIT ${maxPositions + 1}) h) AS receipts,
+    (SELECT count(*) FROM (SELECT 1 FROM result_attempts
+      WHERE sim_job_id=${execution}::uuid LIMIT ${maxPositions + 1}) a) AS attempts,
+    (SELECT count(*) FROM (SELECT 1 FROM progressive_worker_reports
+      WHERE sim_job_id=${execution}::uuid LIMIT ${maxHeaders + 1}) r) AS reports`);
+  return Boolean(counts && Number(counts.receipts) > 0 && Number(counts.receipts) <= maxPositions &&
+    Number(counts.attempts) === Number(counts.receipts) && Number(counts.reports) === terminal.sequence);
+}
+
+/** Additional scheduling proof only. No archive, acceptance or cleanup receipt
+ * is created, and every original, including steady_history, stays untouched. */
+export async function readTerminalRenderReceipts(
+  db: DB,
+  execution: string,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  terminal: DiagnosticTerminalReport,
+  promiseId: string,
+  diagnostics: TerminalDiagnostics,
+  preparedOriginals: ReadonlyMap<number, OriginalReport> = new Map(),
+): Promise<TerminalRenderReceipts | null> {
+  if (envelope.promiseId !== promiseId || envelope.scope.executionId !== execution ||
+    !Number.isSafeInteger(terminal.sequence) || terminal.sequence < 1 || terminal.sequence > maxHeaders ||
+    !envelope.scope.units.length || envelope.scope.units.length > maxPositions ||
+    new Set(envelope.scope.units.map(unit => unit.alpha)).size !== envelope.scope.units.length)
+    return null;
+  // Metadata is bounded separately from original scientific bodies. Empty
+  // pre-source reports are authenticated in full here without reading a cold
+  // result or consuming the original-payload budget (GOE369 starts at seq 18).
+  const headers = await db.execute(sql`SELECT r.sequence,r.content_signature,r.assignment_signature,
+    ${reportVersion} AS version,e.content_signature AS staged_signature,${stagedVersion} AS staged_version,
+    r.archive_bundle_id,r.result_payload_hash,r.acknowledged_at,r.stopped_engine_job_id,
+    CASE WHEN r.archive_bundle_id IS NULL AND r.result_payload_hash IS NULL AND
+      (r.report->'result'='null'::jsonb OR r.report#>'{result,polars}'='[]'::jsonb) THEN r.report END AS empty_report,
+    ${reportAssociations} AS associations
+    FROM progressive_worker_reports r LEFT JOIN progressive_worker_evidence_receipts e
+      ON (e.sim_job_id,e.sequence)=(r.sim_job_id,r.sequence)
+    WHERE r.sim_job_id=${execution}::uuid ORDER BY r.sequence LIMIT ${maxHeaders + 1}`);
+  if (headers.length !== terminal.sequence) return null;
+  const firstIndexedSource = headers.findIndex(header => Array.isArray(header.associations) && header.associations.length > 0);
+  if (firstIndexedSource < 0 || headers.length - firstIndexedSource > maxOriginals) return null;
+  const rows = await db.select({ attempt: resultAttempts,
+    version: sql<string>`${resultAttempts}.xmin::text||'/'||${resultAttempts}.ctid::text`,
+  }).from(resultAttempts)
+    .where(eq(resultAttempts.simJobId, execution)).limit(maxPositions + 1);
+  const receipts = await db.execute(sql`SELECT h.sequence,h.point_content_signature,h.result_attempt_id,h.receipt,
+      ${receiptVersion} AS receipt_version,${attemptVersion} AS version,${rejectedRender} AS rejected
+    FROM progressive_worker_hub_receipts h JOIN result_attempts a ON a.id=h.result_attempt_id
+    WHERE h.sim_job_id=${execution}::uuid ORDER BY h.point_content_signature COLLATE "C" LIMIT ${maxPositions + 1}`);
+  if (!rows.length || rows.length > maxPositions || receipts.length !== rows.length) return null;
+  const attempts = new Map(rows.map(row => [row.attempt.id, row.attempt]));
+  const versions = new Map(rows.map(row => [row.attempt.id, row.version]));
+  const payloadHashes = new Map(rows.map(row => [row.attempt.id, analysisContentHash(row.attempt.evidencePayload)]));
+  const known = new Set<string>();
+  const byAngle = new Map<number, string>();
+  const raw = new Map<string, Receipt>();
+  const pins: RenderPin[] = [];
+  const reports: ReportPin[] = [];
+  const bodies = new Map<number, string>();
+  const receiptIdentities = new Set<string>();
+  const attemptIds = new Set<string>();
+  for (const row of receipts) {
+    if (attemptIds.has(String(row.result_attempt_id)) || versions.get(String(row.result_attempt_id)) !== row.version) return null;
+    attemptIds.add(String(row.result_attempt_id));
+    if (record(row.receipt) && row.receipt.kind === "retained-progressive-diagnostic") {
+      if (!diagnostics.pins.some(pin => pin.point === row.point_content_signature &&
+        pin.attempt === row.result_attempt_id && pin.sequence === Number(row.sequence) &&
+        analysisContentHash(pin.receipt) === analysisContentHash(row.receipt))) return null;
+      continue;
+    }
+    const receipt = normalizedReceipt(row.receipt);
+    const attempt = attempts.get(String(row.result_attempt_id));
+    if (!receipt || !attempt || row.rejected !== true ||
+      receipt.executionId !== execution || receipt.pointContentSignature !== row.point_content_signature ||
+      receipt.remoteResultId !== attempt.resultId || receipt.remoteResultAttemptId !== attempt.id ||
+      Number(row.sequence) < receipt.sequence || Number(row.sequence) > terminal.sequence ||
+      raw.has(receipt.pointContentSignature)) return null;
+    for (const key of ["resultId", "resultAttemptId", "remoteResultId", "remoteResultAttemptId"] as const) {
+      const identity = `${key}:${receipt[key]}`;
+      if (receiptIdentities.has(identity)) return null;
+      receiptIdentities.add(identity);
+    }
+    raw.set(receipt.pointContentSignature, receipt);
+    pins.push({ point: receipt.pointContentSignature, attempt: attempt.id, result: receipt.remoteResultId,
+      sequence: Number(row.sequence), receipt: row.receipt as Row, version: String(row.version),
+      receiptVersion: String(row.receipt_version) });
+  }
+  if (!raw.size) return null;
+  let firstSource: ProgressiveRemoteReport | null = null;
+  let previous: ProgressiveRemoteReport | null = null;
+  let originals = 0;
+  const validated: ProgressiveRemoteReport[] = [];
+  for (const [index, header] of headers.entries()) {
+    const sequence = index + 1;
+    if (Number(header.sequence) !== sequence || header.assignment_signature !== envelope.contentSignature ||
+      header.archive_bundle_id != null || header.acknowledged_at == null ||
+      !Array.isArray(header.associations) || header.associations.length > maxPositions ||
+      (header.staged_signature != null && header.staged_signature !== header.content_signature)) return null;
+    let original = header.empty_report;
+    if (original == null) {
+      if (++originals > maxOriginals) return null;
+      const cached = preparedOriginals.get(sequence);
+      const stored = cached ?? (await db.execute(sql`SELECT resolve_progressive_report(r.report,r.result_payload_hash) AS original,
+          (CASE WHEN r.result_payload_hash IS NULL THEN r.report->'result' ELSE payload.result END)::text AS body,
+          ${reportVersion} AS version
+        FROM progressive_worker_reports r LEFT JOIN progressive_report_result_payloads payload ON payload.content_hash=r.result_payload_hash
+        WHERE r.sim_job_id=${execution}::uuid AND r.sequence=${sequence} AND r.archive_bundle_id IS NULL`))[0];
+      if (!stored || stored.version !== header.version || typeof stored.body !== "string") return null;
+      original = stored.original;
+      bodies.set(sequence, stored.body);
+    }
+    let value: ReturnType<typeof validateProgressiveRemoteReport>;
+    try {
+      value = validateProgressiveRemoteReport(original, envelope);
+      if (value.contentSignature !== header.content_signature || value.report.sequence !== sequence) return null;
+      validateProgressiveRemoteReportOrder(value.report, previous);
+    } catch { return null; }
+    const report = value.report;
+    const sources = report.result ? progressiveReportedPointSources(report.result) : [];
+    const occurrences = report.result?.polars.reduce((count, polar) => count + polar.points.length + (polar.attempts?.length ?? 0), 0) ?? 0;
+    const associations = header.associations as Association[];
+    if (occurrences !== sources.length || sources.length !== associations.length || sources.length > maxPositions ||
+      (sources.length > 0 && header.staged_version == null) ||
+      (report.result === null && (associations.length || header.staged_version != null || header.result_payload_hash != null))) return null;
+    const present = new Set<string>();
+    for (const source of sources) {
+      const point = source.contentSignature;
+      const link = associations.filter(link => link.point === point);
+      if (link.length !== 1 || present.has(point)) return null;
+      present.add(point);
+      const row = receipts.find(receipt => receipt.point_content_signature === point && receipt.result_attempt_id === link[0]!.attempt);
+      const attempt = attempts.get(link[0]!.attempt);
+      if (!row || !attempt || !envelope.scope.units.some(unit => unit.alpha === source.point.aoa_deg) ||
+        (byAngle.has(source.point.aoa_deg) && byAngle.get(source.point.aoa_deg) !== point)) return null;
+      known.add(point);
+      byAngle.set(source.point.aoa_deg, point);
+      if (raw.has(point)) {
+        if (!isRenderSource(source)) return null;
+        try {
+          const projection = progressiveRemotePointProjection({ ...source, envelope, report });
+          if (projection.regime !== "rans" || projection.status !== "failed" || projection.converged !== false) return null;
+          assertProgressivePointMatchesAttempt(attempt, projection, payloadHashes.get(attempt.id));
+        } catch { return null; }
+      } else if (!diagnostics.pins.some(pin => pin.point === point && pin.attempt === attempt.id &&
+        pin.reports.some(report => report.sequence === sequence && report.signature === value.contentSignature))) return null;
+    }
+    if (sources.length) {
+      firstSource ??= report;
+    }
+    if (firstSource && (report.status.total_cases !== firstSource.status.total_cases ||
+      (report.status.started_at ?? null) !== (firstSource.status.started_at ?? null) ||
+      (report.status.task_id ?? null) !== (firstSource.status.task_id ?? null) ||
+      analysisContentHash(report.status.engine ?? null) !== analysisContentHash(firstSource.status.engine ?? null) ||
+      (report.result !== null && analysisContentHash(report.result.engine ?? null) !== analysisContentHash(firstSource.result?.engine ?? null)))) return null;
+    validated.push(report);
+    reports.push({ sequence, signature: value.contentSignature, version: String(header.version),
+      stagedVersion: header.staged_version == null ? null : String(header.staged_version), associations });
+    previous = report;
+  }
+  const final = validated.at(-1)!;
+  if (!firstSource || known.size !== receipts.length || byAngle.size !== envelope.scope.units.length ||
+    final.status.state !== "failed" || final.result?.state !== "failed" ||
+    final.status.active_solver != null || Boolean(final.status.active_pids?.length) ||
+    final.status.solver_budget_progress?.cases.some(item => item.solver_running) ||
+    final.status.completed_cases !== final.status.total_cases || !isFinalProgressiveRemoteReport(final) ||
+    final.stopProof?.fence !== "terminal_result" || headers.at(-1)!.stopped_engine_job_id !== execution ||
+    reports.at(-1)!.signature !== terminal.signature || analysisContentHash(final.stopProof) !== terminal.stopSignature ||
+    progressiveReportedPointSources(final.result).length !== known.size) return null;
+  for (const report of validated.slice(0, -1)) {
+    // Match complete-diagnostic maintenance's narrowly proved adjacent failed
+    // observation. It is never a substitute for the actual terminal stop.
+    const adjacent = report.sequence === terminal.sequence - 1 && report.status.state === "failed" &&
+      report.result?.state === "failed" && report.status.active_solver == null && !report.status.active_pids?.length &&
+      !report.status.solver_budget_progress?.cases.some(item => item.solver_running) &&
+      analysisContentHash(report.status) === analysisContentHash(final.status) &&
+      analysisContentHash(report.result) === analysisContentHash(final.result);
+    const emptyBeforeSource = report.sequence < firstSource.sequence && report.status.state === "pending";
+    if (report.stopProof !== null || headers[report.sequence - 1]!.stopped_engine_job_id != null ||
+      (report.status.state !== "running" && !adjacent && !emptyBeforeSource)) return null;
+  }
+  for (const pin of pins) {
+    for (const sequence of [raw.get(pin.point)!.sequence, pin.sequence]) {
+      if (!reports[sequence - 1]?.associations.some(link => link.point === pin.point && link.attempt === pin.attempt)) return null;
+    }
+  }
+  const normalized = [...raw.values()].sort((a, b) => a.pointContentSignature < b.pointContentSignature ? -1 : 1);
+  return { execution, assignmentSignature: envelope.contentSignature, pins, reports, bodies,
+    signature: analysisContentHash({ version: 1, kind: "rejected-render-receipts", executionId: execution,
+      promiseId, solverId: envelope.solverId, assignmentSignature: envelope.contentSignature, sequence: terminal.sequence,
+      reportSignature: terminal.signature, stopProofSignature: terminal.stopSignature, receipts: normalized }) };
+}
+
+/** Correlated with h in the unchanged missing-archive obligation. */
+export function provenTerminalRenderReceipt(verified: TerminalRenderReceipts | null) {
+  if (!verified) return sql`false`;
+  return sql`EXISTS(SELECT FROM jsonb_to_recordset(${JSON.stringify(verified.pins)}::jsonb)
+      proof(point text,attempt uuid,result uuid,sequence bigint,receipt jsonb,version text,"receiptVersion" text)
+    JOIN result_attempts a ON a.id=proof.attempt
+    WHERE h.sim_job_id=${verified.execution}::uuid AND h.point_content_signature=proof.point
+      AND h.result_attempt_id=proof.attempt AND h.sequence=proof.sequence AND h.receipt=proof.receipt
+      AND ${receiptVersion}=proof."receiptVersion" AND ${attemptVersion}=proof.version
+      AND a.result_id=proof.result AND a.sim_job_id=h.sim_job_id AND a.engine_job_id=h.sim_job_id::text
+      AND ${rejectedRender})`;
+}
+
+/** Only row identities and bounded metadata are rechecked under worker locks.
+ * Full report/history hashing and all remote I/O happen in the preflight. */
+export function terminalRenderReceiptsUnchanged(verified: TerminalRenderReceipts | null) {
+  if (!verified) return sql`true`;
+  const execution = verified.execution;
+  return sql`(SELECT count(*) FROM (SELECT 1 FROM progressive_worker_reports r
+      WHERE r.sim_job_id=${execution}::uuid LIMIT ${maxHeaders + 1}) bounded_reports)=${verified.reports.length}
+    AND NOT EXISTS(SELECT FROM jsonb_to_recordset(${JSON.stringify(verified.reports)}::jsonb)
+      proof(sequence bigint,signature text,version text,"stagedVersion" text,associations jsonb)
+      WHERE NOT EXISTS(SELECT FROM progressive_worker_reports r
+        LEFT JOIN progressive_worker_evidence_receipts e ON (e.sim_job_id,e.sequence)=(r.sim_job_id,r.sequence)
+        WHERE r.sim_job_id=${execution}::uuid AND r.sequence=proof.sequence AND ${reportVersion}=proof.version
+          AND r.content_signature=proof.signature AND r.assignment_signature=${verified.assignmentSignature}
+          AND r.archive_bundle_id IS NULL AND r.acknowledged_at IS NOT NULL
+          AND (${stagedVersion}) IS NOT DISTINCT FROM proof."stagedVersion"
+          AND (e.content_signature IS NULL OR e.content_signature=proof.signature)
+          AND ${reportAssociations}=proof.associations))
+    AND NOT EXISTS(SELECT FROM result_attempts a WHERE a.sim_job_id=${execution}::uuid
+      AND NOT EXISTS(SELECT FROM progressive_worker_hub_receipts h WHERE h.sim_job_id=a.sim_job_id AND h.result_attempt_id=a.id))
+    AND NOT EXISTS(SELECT FROM progressive_worker_hub_receipts h WHERE h.sim_job_id=${execution}::uuid
+      AND h.receipt->>'kind'='retained-progressive-attempt' AND NOT ${provenTerminalRenderReceipt(verified)})
+    AND NOT EXISTS(SELECT FROM progressive_worker_archive_receipts ar WHERE ar.sim_job_id=${execution}::uuid)
+    AND NOT EXISTS(SELECT FROM results result WHERE result.sim_job_id=${execution}::uuid AND result.status='done')
+    AND NOT EXISTS(SELECT FROM result_classifications c JOIN result_attempts a
+      ON c.result_attempt_id=a.id OR (c.result_id=a.result_id AND c.result_attempt_id IS NULL)
+      WHERE a.sim_job_id=${execution}::uuid AND c.state IN ('accepted','needs_urans'))
+    AND NOT EXISTS(SELECT FROM result_interpretations interpretation JOIN result_attempts a ON a.id=interpretation.result_attempt_id
+      WHERE a.sim_job_id=${execution}::uuid AND interpretation.state='accepted')
+    AND NOT EXISTS(SELECT FROM solver_evidence_artifacts art WHERE art.sim_job_id=${execution}::uuid OR art.engine_job_id=${execution})
+    AND NOT EXISTS(SELECT FROM result_media media JOIN result_attempts a ON a.id=media.result_attempt_id WHERE a.sim_job_id=${execution}::uuid)
+    AND NOT EXISTS(SELECT FROM result_media media JOIN results result ON result.id=media.result_id
+      WHERE result.sim_job_id=${execution}::uuid OR result.engine_job_id=${execution})
+    AND NOT EXISTS(SELECT FROM result_media_repairs repair JOIN result_attempts a ON a.id=repair.result_attempt_id WHERE a.sim_job_id=${execution}::uuid)
+    AND NOT EXISTS(SELECT FROM force_history force JOIN result_attempts a ON a.id=force.result_attempt_id WHERE a.sim_job_id=${execution}::uuid)
+    AND NOT EXISTS(SELECT FROM force_history force JOIN results result ON result.id=force.result_id
+      WHERE result.sim_job_id=${execution}::uuid OR result.engine_job_id=${execution})`;
+}

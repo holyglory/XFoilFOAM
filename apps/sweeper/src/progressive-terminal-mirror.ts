@@ -25,6 +25,14 @@ import {
   readTerminalCompletedResults,
   type TerminalCompletedResults,
 } from "./progressive-terminal-result";
+import {
+  provenTerminalRenderReceipt,
+  readTerminalRenderReceipts,
+  terminalRenderDiagnosticReads,
+  terminalRenderReceiptBounds,
+  terminalRenderReceiptsUnchanged,
+  type TerminalRenderReceipts,
+} from "./progressive-terminal-render";
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): value is Row =>
@@ -97,6 +105,7 @@ const terminal = sql`p.status='active' AND p.request_payload->>'remoteSolver'='t
 const settled = (
   diagnostics: TerminalDiagnostics,
   completed: TerminalCompletedResults,
+  renders: TerminalRenderReceipts | null = null,
 ) => sql`NOT EXISTS (SELECT FROM sync_remote_result_deliveries d
     WHERE (d.promise_id=p.id OR d.sim_job_id=j.id) AND d.state NOT IN ('delivered','superseded'))
   AND NOT EXISTS (SELECT FROM sync_remote_promise_cancellations c WHERE c.promise_id=p.id AND c.state<>'delivered')
@@ -122,7 +131,9 @@ const settled = (
         AND attempt.simulation_preset_revision_id=j.simulation_preset_revision_id AND j.bc_ids ? attempt.bc_id::text))
   AND NOT EXISTS (SELECT FROM progressive_worker_hub_receipts h WHERE h.sim_job_id=j.id
     AND NOT EXISTS(SELECT FROM progressive_worker_archive_receipts ar WHERE ar.sim_job_id=h.sim_job_id
-      AND ar.point_content_signature=h.point_content_signature) AND NOT ${provenTerminalDiagnostic(diagnostics)})`;
+      AND ar.point_content_signature=h.point_content_signature) AND NOT ${provenTerminalDiagnostic(diagnostics)}
+      AND NOT ${provenTerminalRenderReceipt(renders)})
+  AND ${terminalRenderReceiptsUnchanged(renders)}`;
 
 interface Mirror {
   id: string;
@@ -184,10 +195,11 @@ async function cancelledAtHub(
   m: Mirror,
   fetcher: typeof fetch,
   diagnosticReceiptSetSignature?: string | null,
+  failedRenderSetSignature?: string | null,
 ) {
   const reply = await fetchProgressiveRemote(
     fetcher,
-    `${m.url}/progressive-executions/${m.execution}`,
+    `${m.url}/progressive-executions/${m.execution}${failedRenderSetSignature == null ? "" : "?failedRenderReceipts=1"}`,
     {
       headers: { "x-xfoilfoam-solver-token": m.token },
       redirect: "error",
@@ -221,6 +233,8 @@ async function cancelledAtHub(
     (diagnosticReceiptSetSignature != null &&
       a.terminalReceipt.diagnosticReceiptSetSignature !==
         diagnosticReceiptSetSignature) ||
+    (failedRenderSetSignature != null &&
+      a.terminalReceipt.failedRenderSetSignature !== failedRenderSetSignature) ||
     a.receivedSequence !== m.sequence
   )
     return { confirmed: false, httpStatus: reply.status };
@@ -306,6 +320,7 @@ async function evidenceProof(
   scan: Scan,
   pageLimit: number,
   deadline = Infinity,
+  originalBodies?: ReadonlyMap<number, string>,
 ) {
   if (scan.proof) return scan.proof;
   const { anchors, required, verified, hash } = scan;
@@ -384,10 +399,12 @@ async function evidenceProof(
     if (checked >= pageLimit) return "checking";
     const anchor = anchors.get(key);
     if (!anchor) return null;
-    const [original] =
-      await db.execute(sql`SELECT CASE WHEN r.result_payload_hash IS NULL THEN (r.report->'result')::text ELSE payload.result::text END AS body
+    const cached = originalBodies?.get(anchor.sequence);
+    const original = cached === undefined
+      ? (await db.execute(sql`SELECT CASE WHEN r.result_payload_hash IS NULL THEN (r.report->'result')::text ELSE payload.result::text END AS body
       FROM progressive_worker_reports r LEFT JOIN progressive_report_result_payloads payload ON payload.content_hash=r.result_payload_hash
-      WHERE r.sim_job_id=${m.execution}::uuid AND r.sequence=${anchor.sequence} AND r.assignment_signature=${m.signature} AND r.archive_bundle_id IS NULL`);
+      WHERE r.sim_job_id=${m.execution}::uuid AND r.sequence=${anchor.sequence} AND r.assignment_signature=${m.signature} AND r.archive_bundle_id IS NULL`))[0]
+      : { body: cached };
     if (
       typeof original?.body !== "string" ||
       createHash("sha256").update(original.body).digest("hex") +
@@ -438,6 +455,8 @@ async function reconcileTerminalMirror(
     extendedDiagnosticChain?: boolean;
     /** Exclusive operator proof for one named promise outside background passes. */
     completeDiagnosticChain?: boolean;
+    /** Independent failed-render custody proof for one named operator action. */
+    failedRenderReceipts?: boolean;
   } = {},
 ) {
   if (configuredDeploymentRole() !== "remote-solver")
@@ -449,9 +468,14 @@ async function reconcileTerminalMirror(
       options.longDiagnosticChain,
       options.extendedDiagnosticChain,
       options.completeDiagnosticChain,
+      options.failedRenderReceipts,
     ].filter(Boolean).length > 1
   )
     throw new Error("Diagnostic chain maintenance modes cannot be combined");
+  if (options.failedRenderReceipts && (!options.promiseId || options.bounded))
+    throw new Error(
+      "Failed render receipt proof requires one explicit maintenance promise ID outside background passes",
+    );
   if (options.longDiagnosticChain && (!options.promiseId || options.bounded))
     throw new Error(
       "Long diagnostic proof requires one explicit maintenance promise ID outside background passes",
@@ -526,11 +550,15 @@ async function reconcileTerminalMirror(
     signature: m.finalSignature,
     stopSignature: m.stopSignature,
   };
+  if (options.failedRenderReceipts && (m.status !== "failed" || m.engine !== "failed" ||
+    !await terminalRenderReceiptBounds(db, m.execution, m.envelope, diagnosticStop)))
+    return { ...identity, outcome: "unsettled-reports" } as const;
+  const renderReads = options.failedRenderReceipts ? terminalRenderDiagnosticReads(db, m.execution) : null;
   const diagnostics = resume
     ? previous.diagnostics
-    : options.completeDiagnosticChain
+    : options.completeDiagnosticChain || options.failedRenderReceipts
       ? await readCompleteTerminalDiagnostics(
-          db,
+          renderReads?.db ?? db,
           m.execution,
           m.envelope,
           diagnosticStop,
@@ -561,7 +589,12 @@ async function reconcileTerminalMirror(
   const completed = resume
     ? previous.completed
     : await readTerminalCompletedResults(db, m.execution, m.envelope, m.token);
-  const obligations = settled(diagnostics, completed);
+  const renders = options.failedRenderReceipts
+    ? await readTerminalRenderReceipts(db, m.execution, m.envelope, diagnosticStop, m.id, diagnostics, renderReads?.originals)
+    : null;
+  if (options.failedRenderReceipts && (renders === null || completed.length))
+    return { ...identity, outcome: "unsettled-reports" } as const;
+  const obligations = settled(diagnostics, completed, renders);
   const [ready] = await db.execute(
     sql`SELECT 1 ${owner} WHERE ${binding(m)} AND ${terminal} AND ${obligations}`,
   );
@@ -581,6 +614,7 @@ async function reconcileTerminalMirror(
     scan,
     options.promiseId && !options.bounded ? Infinity : 2,
     deadline,
+    renders?.bodies,
   );
   if (proof === "checking") {
     if (!named) scans.set(db, scan);
@@ -594,7 +628,7 @@ async function reconcileTerminalMirror(
     if (named) cache.delete(named);
     return { ...identity, outcome: "unsettled-reports" } as const;
   }
-  let remote = await cancelledAtHub(m, fetcher, diagnostics.signature);
+  let remote = await cancelledAtHub(m, fetcher, diagnostics.signature, renders?.signature);
   // Under hub admission pressure, retain the in-memory proof during a
   // bounded named operation. Re-read the hub and rebind every local row
   // before writing. Normal transfer passes keep their short polling budget.
@@ -610,7 +644,7 @@ async function reconcileTerminalMirror(
     const wait = Math.max(10_000, remote.retryMs ?? 0);
     if (wait > 30_000) break;
     await delay(wait);
-    remote = await cancelledAtHub(m, fetcher, diagnostics.signature);
+    remote = await cancelledAtHub(m, fetcher, diagnostics.signature, renders?.signature);
   }
   if (!remote.confirmed)
     return {
@@ -626,7 +660,8 @@ async function reconcileTerminalMirror(
     reportBinding: proof,
     ...(options.longDiagnosticChain ||
     options.extendedDiagnosticChain ||
-    options.completeDiagnosticChain
+    options.completeDiagnosticChain ||
+    options.failedRenderReceipts
       ? {
           solverId: m.solver,
           engineJobId: m.engineJobId,
@@ -647,6 +682,7 @@ async function reconcileTerminalMirror(
           diagnosticReceiptSetSignature: diagnostics.signature,
         }
       : {}),
+    ...(renders ? { failedRenderReceipts: renders.pins.length, failedRenderSetSignature: renders.signature } : {}),
   };
   const qualified = sql`SELECT p.id ${owner} WHERE ${binding(m)} AND ${terminal} AND ${obligations}
     AND (SELECT encode(sha256(string_agg(${reportStamp},''::bytea ORDER BY r.sequence)),'hex')
@@ -678,7 +714,8 @@ async function reconcileTerminalMirror(
           'engineJobId',${m.engineJobId}::text,'stopProofSignature',${m.stopSignature}::text,
           'completedResultReceipts',${completed.length}::int,
           'completedResultReceiptSetSignature',${completed.length ? analysisContentHash(completed) : null}::text,
-          'diagnosticReceiptSetSignature',${diagnostics.signature}::text))
+          'diagnosticReceiptSetSignature',${diagnostics.signature}::text)
+          || ${JSON.stringify(renders ? { failedRenderSetSignature: renders.signature } : {})}::jsonb)
       WHERE id IN (${qualified}) AND status='active' RETURNING id`);
     if (update.length !== 1) return "changed";
     await tx.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled',"updatedAt"=clock_timestamp()
