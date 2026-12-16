@@ -77,6 +77,7 @@ PACKAGE_HASHES = {
     "amd64": "aa20712a33e41ad7cbe5ee895355aedd7fcbdaf456ae1d4f33db3135827bc07d",
     "arm64": "8d395ac52c284bc74c0aed774f692004d47ad7088596fabde5efc1f71991548a",
 }
+NATIVE_UTILITY_PROOF = Path("/etc/airfoilfoam-engine-foam-to-vtk-sha256")
 MEDIA_FIELDS = {
     "velocity_magnitude": (("U",), "magnitude_of_recorded_velocity"),
     "velocity_x": (("U",), "recorded_velocity_x"),
@@ -328,7 +329,7 @@ def materialize(archive, operator):
     return evidence, members
 
 
-def native_utility():
+def native_utility(output):
     installation = Path("/usr/lib/openfoam/openfoam2606").resolve(strict=True)
     executable = Path(shutil.which("foamToVTK") or "/missing-foamToVTK").resolve(strict=True)
     with executable.open("rb") as stream:
@@ -346,11 +347,16 @@ def native_utility():
     package_sha = Path("/etc/airfoilfoam-engine-package-sha256").read_text().strip()
     require(package_version == "2606.0~rc2-1" and package_sha == PACKAGE_HASHES.get(architecture),
             "Installed OpenCFD package pin differs from the worker recipe")
-    installed = Path("/var/lib/dpkg/info/openfoam2606.md5sums").read_text().splitlines()
-    sums = [row.split()[0] for row in installed if row.split()[1] == executable.as_posix().lstrip("/")]
-    with executable.open("rb") as stream:
-        md5 = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
-    require(sums == [md5], "foamToVTK differs from its pinned installed package member")
+    # The worker compares this installed ELF against the member extracted from
+    # its digest-verified .deb before retaining this path-bound SHA-256 proof.
+    # Debian's optional md5sums metadata is not present in the stock base image.
+    binary = record(executable)
+    proof = plain(NATIVE_UTILITY_PROOF).read_bytes()
+    retained_proof = output / "native-utility.sha256"
+    with retained_proof.open("xb") as stream:
+        stream.write(proof)
+    require(proof == f"{binary['sha256']}  {executable.as_posix()}\n".encode("utf-8"),
+            "foamToVTK differs from its SHA-256-pinned package member or path")
     environment = {"WM_PROJECT": "OpenFOAM", "WM_PROJECT_VERSION": "v2606",
                    "WM_OPTIONS": executable.parent.parent.name, "WM_PROJECT_DIR": str(installation),
                    "FOAM_ETC": str(installation / "etc"), "FOAM_APPBIN": str(executable.parent),
@@ -364,9 +370,10 @@ def native_utility():
             libraries.append(str(path))
     require(libraries, "No installed native OpenCFD library paths")
     environment["LD_LIBRARY_PATH"] = ":".join(libraries)
-    return executable, environment, {"path": str(executable), **record(executable),
+    return executable, environment, {"path": str(executable), **binary,
                                      "package_version": package_version, "architecture": architecture,
-                                     "package_sha256": package_sha, "installed_member_md5": md5}
+                                     "package_sha256": package_sha, "installed_member_sha256": binary["sha256"],
+                                     "installed_member_proof": record(retained_proof)}
 
 
 def xml_proof(case, frames, fields_by_time, *, times=TIMES):
@@ -818,11 +825,13 @@ def native():
         fields, raw_fields = time_fields(members, DIAGNOSTIC_FIELD_IDS)
         optional_fields = tuple(name for name in fields if name not in REQUIRED_FIELDS)
         fields_by_time = {time: tuple(name for name in fields if name in raw_fields[time]) for time in TIMES}
-        executable, environment, utility = native_utility()
         report.update({"members": members, "fields": list(fields), "raw_time_fields": raw_fields,
-                       "native_utility": utility, "native_environment": environment,
                        "unconverted_fields": {"phi": "Stored surface field; no volume-field substitution"}
                            if "phi" in raw_fields[TIMES[0]] else {}})
+        report["phase"] = "native-identity"
+        write(output / "report.json", report)
+        executable, environment, utility = native_utility(output)
+        report.update({"native_utility": utility, "native_environment": environment})
         report["phase"] = "conversion"
         write(output / "report.json", report)
         converted = convert_diagnostic_times(
@@ -866,6 +875,8 @@ def native():
                 and record(operator / "evidence.tar.zst") == PINS["archive"]
                 and record(Path("/fixture/evidence.tar.zst")) == PINS["archive"]
                 and record(executable) == {key: utility[key] for key in ("bytes", "sha256")}
+                and record(NATIVE_UTILITY_PROOF) == utility["installed_member_proof"]
+                and record(output / "native-utility.sha256") == utility["installed_member_proof"]
                 and record(converted.metadata_path) == report["conversion_metadata"]
                 and xml_proof(converted.case_dir, metadata["frames"], fields_by_time) == report["xml"],
                 "Original archive/conversion/native utility changed during rendering")
@@ -935,9 +946,15 @@ def verify(current):
     require(utility["package_version"] == "2606.0~rc2-1"
             and utility["package_sha256"] == PACKAGE_HASHES.get(utility["architecture"])
             and re.fullmatch(r"[0-9a-f]{64}", utility["sha256"])
-            and re.fullmatch(r"[0-9a-f]{32}", utility["installed_member_md5"])
+            and utility["installed_member_sha256"] == utility["sha256"]
+            and type(utility["bytes"]) is int and utility["bytes"] > 0
             and PurePosixPath(utility["path"]).is_relative_to("/usr/lib/openfoam/openfoam2606")
+            and relative(utility["path"].removeprefix("/")) == utility["path"].removeprefix("/")
             and PurePosixPath(utility["path"]).name == "foamToVTK", "Pinned native utility provenance differs")
+    proof = plain(root / "output/native-utility.sha256")
+    require(record(proof) == utility["installed_member_proof"]
+            and proof.read_bytes() == f"{utility['sha256']}  {utility['path']}\n".encode("utf-8"),
+            "Retained package-member SHA-256 proof differs from the native utility")
     metadata, converted_proof = conversion_proof(case, report["conversion_metadata"], members, utility, fields, raw_fields)
     require(converted_proof["xml"] == report["xml"], "Retained XML frame proof changed")
     require(media_proof(operator / "media", report["media_manifest"], reference, metadata,
@@ -962,9 +979,11 @@ def verify(current):
         "DC2_DEPLOYMENT": state["deployment_id"], "DC2_COMPONENT": "native", "DC2_GENERATION": "1"},
         "Conversion/rendering did not finish in the exact signed private generation")
     write(root / "receipt/verification.json", {"owner": owner, "report": record(root / "output/report.json"),
+          "output": file_tree(root / "output"),
           "two_recorded_times_verified": list(TIMES), "fields": list(fields),
           "unchanged_converted_inputs": converted_proof["unchanged_converted_inputs"],
           "reference": report["reference"], "media_manifest": report["media_manifest"],
+          "native_utility": utility,
           "single_still": single, "rejected_changed_inputs": report["rejected_changed_inputs"],
           "media_artifacts": report["media_proof"]["files"], "latest_png_time": TIMES[-1],
           "video_frame_count": len(TIMES), "temporal_statistic": "none",
@@ -975,27 +994,113 @@ def run(current):
     prepare(current)
     root, owner = owned(current)
     ref = {"path": current["path"], "name": NAME}
-    preflight = coordinator("deployment.preflight", ref)
-    write(root / "receipt/preflight.json", preflight)
-    require(preflight["ready"] and not preflight["blockers"], "Private finite deployment preflight is blocked")
-    write(root / "apply-intent.json", {"owner": owner, "expected_generation": 1})
-    state = coordinator("deployment.apply", ref, timeout=6600)
-    write(root / "receipt/deployment.json", state)
-    require(state["state"] == "completed", "Native recorded-field proof failed; preserve every output")
-    verify(current)
+    phase = "preflight"
+    try:
+        preflight = coordinator("deployment.preflight", ref)
+        write(root / "receipt/preflight.json", preflight)
+        require(preflight["ready"] and not preflight["blockers"], "Private finite deployment preflight is blocked")
+        write(root / "apply-intent.json", {"owner": owner, "expected_generation": 1})
+        phase = "apply"
+        state = coordinator("deployment.apply", ref, timeout=6600)
+        write(root / "receipt/deployment.json", state)
+        require(state["state"] == "completed", "Native recorded-field proof failed; preserve every output")
+        phase = "verification"
+        verify(current)
+    except Exception as error:
+        write(root / "receipt/host-error.json", {"owner": owner, "phase": phase,
+              "error": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()})
+        raise
     print('{"two_original_recorded_times_verified":true,"diagnostic_media_verified":true,"scientific_acceptance":"not_assessed"}', flush=True)
 
 
-def collect(current):
+def collect(current, *, receipt_name="evidence"):
     root = plain(CHECKOUT / ROOT)
     if not (root / "input/owner.json").exists():
         print('{"diagnostic_evidence":"unavailable_before_capture"}', flush=True)
         return
     root, owner = owned(current, live=False)
-    write(root / "receipt/evidence.json", {"owner": owner, "output": file_tree(root / "output"),
-          "conversion_verified": (root / "receipt/verification.json").exists(),
-          "media_verified": (root / "receipt/verification.json").exists()})
+    observation_errors = []
+    native_report, native_pin, retained_report = None, None, None
+    report_path = plain(root / "output/report.json")
+    if report_path.exists():
+        require(stat.S_ISREG(report_path.lstat().st_mode), "Native report is not a regular file")
+        raw_report = report_path.read_bytes()
+        native_pin = {"bytes": len(raw_report), "sha256": hashlib.sha256(raw_report).hexdigest()}
+        destination = plain(root / "receipt" / f"{receipt_name}-native-report.json")
+        if not destination.exists():
+            with destination.open("xb") as target:
+                target.write(raw_report)
+        require(record(destination) == native_pin, "Previously retained native report differs; preserve that snapshot")
+        retained_report = {"path": destination.name, **native_pin}
+        try:
+            native_report = strict_json(destination.read_bytes())
+            require(isinstance(native_report, dict), "Native report is not an object")
+        except Exception as error:
+            native_report = None
+            observation_errors.append(f"Native report: {type(error).__name__}: {error}")
+    else:
+        observation_errors.append("Native report unavailable; no native success is proven")
+    try:
+        state = coordinator("deployment.status", {"path": current["path"], "name": NAME}, absent=True)
+    except Exception as error:
+        state = None
+        observation_errors.append(f"Runtime state: {type(error).__name__}: {error}")
+    native_errors = native_report.get("errors") if native_report is not None else None
+    # The artifact exporter needs its declared directory even when no media was
+    # produced. Create only an empty directory after failure/termination, never
+    # while the renderer may still be about to reserve its new output tree.
+    media = plain(root / "output/operator/media")
+    if not media.exists() and (
+        not (root / "apply-intent.json").exists() or native_errors
+        or (state is not None and state["state"] in {"completed", "failed", "stopped"})
+    ):
+        media.mkdir(mode=0o700, parents=True)
+    verified = False
+    verification_pin = None
+    verified_output = None
+    verification = root / "receipt/verification.json"
+    if verification.exists():
+        try:
+            verification_pin = record(verification)
+            proof = strict_json(verification.read_bytes())
+            verified_output = proof["output"]
+            verified = (proof["owner"] == owner and proof["report"] == native_pin
+                        and native_report is not None and native_report.get("owner") == owner
+                        and native_report.get("phase") == "complete" and native_errors == [])
+        except Exception as error:
+            observation_errors.append(f"Host verification: {type(error).__name__}: {error}")
+        if not verified:
+            observation_errors.append("Retained verification does not match the current native report")
+    retained_utility = None
+    utility_proof = plain(root / "output/native-utility.sha256")
+    if utility_proof.exists():
+        utility_pin = record(utility_proof)
+        destination = plain(root / "receipt" / f"{receipt_name}-native-utility.sha256")
+        if not destination.exists():
+            with utility_proof.open("rb") as source, destination.open("xb") as target:
+                shutil.copyfileobj(source, target)
+        require(record(destination) == utility_pin and record(utility_proof) == utility_pin,
+                "Native package-member proof changed during retention")
+        retained_utility = {"path": destination.name, **utility_pin}
+    try:
+        output = file_tree(root / "output")
+    except Exception as error:
+        output = None
+        observation_errors.append(f"Output inventory: {type(error).__name__}: {error}")
+    if output is None or output.get("report.json") != native_pin:
+        verified = False
+        observation_errors.append("Output changed or could not be inventoried; retain final bytes after stopping")
+    elif verified and output != verified_output:
+        verified = False
+        observation_errors.append("Output differs from the exact successfully verified inventory")
+    evidence = {"owner": owner, "output": output, "native_report": retained_report,
+                "native_utility_proof": retained_utility, "host_verification": verification_pin,
+                "native_phase": native_report.get("phase") if native_report is not None else None,
+                "native_errors": native_errors, "runtime_state": state, "observation_errors": observation_errors,
+                "conversion_verified": verified, "media_verified": verified}
+    write(root / "receipt" / f"{receipt_name}.json", evidence)
     print('{"available_private_diagnostic_bytes_captured":true}', flush=True)
+    return evidence
 
 
 def cleanup(current):
@@ -1005,13 +1110,16 @@ def cleanup(current):
         return
     root, owner = owned(current, live=False)
     require(read(root / "apply-intent.json") == {"owner": owner, "expected_generation": 1}, "Apply intent differs")
-    retained = read(root / "receipt/evidence.json")
-    require(retained["owner"] == owner and retained["output"] == file_tree(root / "output"),
-            "Private output evidence changed before cleanup")
+    retention = root / "receipt/evidence.json"
+    retained = read(retention) if retention.exists() else None
+    require(retained is None or retained["owner"] == owner, "Private output evidence belongs to another run")
     ref = {"path": current["path"], "name": NAME}
     state = coordinator("deployment.status", ref, absent=True)
     if state is None:
-        write(root / "receipt/cleanup.json", {"verified_absent": True, "evidence_retained": True})
+        final = collect(current, receipt_name="cleanup-evidence")
+        require(final["output"] is not None, "Final diagnostic evidence could not be inventoried")
+        write(root / "receipt/cleanup.json", {"verified_absent": True, "evidence_retained": True,
+              "final_evidence": "cleanup-evidence.json"})
         return
     components = state["components"]
     require(state["name"] == NAME and not state["public"] and not state.get("route_port")
@@ -1034,13 +1142,24 @@ def cleanup(current):
                 "deployment.logs", {**exact, "component": component, "tail_lines": 100}, timeout=15))
         except Exception as error:
             write(root / f"receipt/{component}-log-error.json", {"error": str(error)})
-    coordinator("deployment.stop", exact)
-    require(retained["output"] == file_tree(root / "output"),
-            "Outputs changed while stopping; retain the generation and recapture before removal")
-    removed = coordinator("deployment.remove", {**exact, "delete_data": True})
-    require(removed["removed"] and coordinator("deployment.status", exact, absent=True) is None,
-            "Owned finite deployment removal was not verified")
-    write(root / "receipt/cleanup.json", {"verified_absent": True, "removed": removed, "evidence_retained": True})
+    try:
+        coordinator("deployment.stop", exact)
+        # A timeout/interruption can leave a writer active after the first
+        # retention pass. Keep that receipt and its exact report, then capture
+        # the final stopped output before removing only the owned runtime.
+        final = collect(current, receipt_name="cleanup-evidence")
+        require(final["output"] is not None, "Final diagnostic evidence could not be inventoried")
+        removed = coordinator("deployment.remove", {**exact, "delete_data": True})
+        require(removed["removed"] and coordinator("deployment.status", exact, absent=True) is None,
+                "Owned finite deployment removal was not verified")
+        require(final["output"] == file_tree(root / "output"), "Final diagnostic evidence changed during runtime removal")
+    except Exception as error:
+        write(root / "receipt/cleanup-error.json", {"owner": owner, **exact,
+              "error": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()})
+        raise
+    write(root / "receipt/cleanup.json", {"verified_absent": True, "removed": removed, "evidence_retained": True,
+          "final_evidence": "cleanup-evidence.json",
+          "output_changed_since_retain": None if retained is None else retained["output"] != final["output"]})
     print(json.dumps({"cleanup": "verified_absent", **exact}), flush=True)
 
 
