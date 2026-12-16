@@ -6659,3 +6659,40 @@ build = true
 port = false
 route = false
 timeout_seconds = 2040
+
+[test.diagnostic-times]
+timeout_seconds=7500
+[[test.diagnostic-times.check]]
+name="native-proof"
+tier="development"
+timeout_seconds=6900
+command=["/usr/bin/python3","-B","scripts/dev/verify-diagnostic-times.py","run"]
+[[test.diagnostic-times.check]]
+name="retain"
+tier="development"
+after=["native-proof"]
+timeout_seconds=240
+command=["/usr/bin/python3","-B","scripts/dev/verify-diagnostic-times.py","collect"]
+retained_artifacts=[{name="recorded-fields",path=".codex-artifacts/diagnostic-times-private/output",max_bytes=4294967296}]
+[[test.diagnostic-times.check]]
+name="cleanup"
+tier="development"
+phase="cleanup"
+after=["native-proof","retain"]
+timeout_seconds=240
+command=["/usr/bin/python3","-B","scripts/dev/verify-diagnostic-times.py","cleanup"]
+retained_artifacts=[{name="source-and-cleanup",path=".codex-artifacts/diagnostic-times-private/receipt",max_bytes=16777216}]
+[deployment.diagnostic-times-private]
+source=["worktree"]
+components=["native"]
+public=false
+ttl_seconds=7200
+[deployment.diagnostic-times-private.component.native]
+type="compose"
+files=["compose.diagnostic-times-private.yml"]
+services=["native"]
+finite_services=["native"]
+build=true
+port=false
+route=false
+timeout_seconds=4800

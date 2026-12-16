@@ -1,0 +1,54 @@
+services:
+  native:
+    # Only Coordinator builds/runs this disposable, private finite generation.
+    image: "xfoilfoam-diagnostic-times-private:${DC2_DEPLOYMENT:?Coordinator deployment required}-g${DC2_GENERATION:?Coordinator generation required}"
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+      pull: true
+      args:
+        AIRFOILFOAM_BUILD_ID: "diagnostic-times-private-${DC2_DEPLOYMENT:?Coordinator deployment required}-g${DC2_GENERATION:?Coordinator generation required}"
+    network_mode: none
+    read_only: true
+    cpus: 1
+    user: "1000:1003"
+    working_dir: /output
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    environment:
+      HOME: /tmp
+      TMPDIR: /tmp
+      PYTHONPATH: /input/app/src
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      AIRFOILFOAM_OPENFOAM_RUNNER: local
+      AIRFOILFOAM_OPENFOAM_BASHRC: /usr/lib/openfoam/openfoam2606/etc/bashrc
+      AIRFOILFOAM_ENGINE_FAMILY: openfoam
+      AIRFOILFOAM_ENGINE_DISTRIBUTION: opencfd
+      AIRFOILFOAM_ENGINE_VERSION: "2606"
+      AIRFOILFOAM_ENGINE_NUMERICS_REVISION: "2"
+      AIRFOILFOAM_ENGINE_ADAPTER_CONTRACT_VERSION: "1"
+      AIRFOILFOAM_WORKER_CPU_BUDGET: "1"
+      AIRFOILFOAM_SOLVER_PROCESSES: "1"
+      AIRFOILFOAM_CASE_CONCURRENCY: "1"
+      OMP_NUM_THREADS: "1"
+      AIRFOILFOAM_REDIS_URL: redis://127.0.0.1:1/0
+      AIRFOILFOAM_DATA_DIR: /output/data
+      AIRFOILFOAM_CACHE_DIR: /output/cache
+      AIRFOILFOAM_EVIDENCE_BUCKET: ""
+      AIRFOILFOAM_CONTROL_PLANE_TOKEN: ""
+      DC2_DEPLOYMENT: "${DC2_DEPLOYMENT}"
+      DC2_COMPONENT: "${DC2_COMPONENT}"
+      DC2_GENERATION: "${DC2_GENERATION}"
+    volumes:
+      - ./.codex-artifacts/diagnostic-times-private/input:/input:ro
+      - ./.codex-artifacts/ag09-private-VWHcecIc:/fixture:ro
+      - ./.codex-artifacts/diagnostic-times-private/output:/output
+    entrypoint: ["bash", "-lc"]
+    command:
+      - >-
+        source /usr/lib/openfoam/openfoam2606/etc/bashrc >/dev/null 2>&1 &&
+        export PATH=/opt/xfoilfoam-thermophysics/bin:/opt/airfoilfoam-venv/bin:$$PATH &&
+        umask 0002 &&
+        exec /opt/airfoilfoam-venv/bin/python -B /input/private/scripts/dev/verify-diagnostic-times.py native
