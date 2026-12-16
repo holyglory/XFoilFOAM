@@ -284,6 +284,19 @@ Workers without per-case budget support also require equal allocations. These
 seconds exclude meshing, packaging and evidence transfer, so this is not a
 one-hour wall-clock guarantee.
 
+For the temporary rho-only variant, pass
+`--policy subsonic-fast-targeted-rho-only-v1` on both preview and enable instead.
+It has identical full-group gates, with one additional restriction: every
+current effective recovery plan must already select exactly `rhoPimpleFoam`.
+The operator never converts a solver or changes its recipe. `simpleFoam`,
+`pimpleFoam`, `rhoSimpleFoam` and `rhoCentralFoam` groups wait; ordinary work
+cannot fill the gap. Selection, ordinary batch revalidation and final dispatch
+recheck every remaining sibling, including already claimed cases. Final
+dispatch also requires the sealed request to select `rhoPimpleFoam`. The new
+literal is included in the preview digest; existing signed windows and the
+original and general targeted policies retain their behavior. Quick recipes,
+precise settings, remaining budgets, grants and accepted results are unchanged.
+
 The group waits if any remaining sibling is ordinary, blocked, deferred,
 exhausted, foreign, or has a different recipe or parent. Checkpoint extensions
 and continued jobs are excluded. The operator neither trims a group nor falls
