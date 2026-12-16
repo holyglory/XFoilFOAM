@@ -170,7 +170,9 @@ async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[
 }
 
 async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteReport[]) {
-  const token = "isolated-targeted-diagnostic-recovery";
+  // Independent parents remain registered together. Each credential must
+  // authenticate exactly its own solver, including later deliveries.
+  const token = `isolated-targeted-diagnostic-recovery-${envelope.solverId}`;
   await db.execute(sql`UPDATE sync_api_settings SET enabled=true WHERE id=1`);
   await db.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type IN ('polars','sweeps')`);
   await db.execute(sql`UPDATE registered_remote_solvers SET auth_token_hash=${createHash("sha256").update(token).digest("hex")}
@@ -1281,6 +1283,13 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
   db: DB,blocked: Envelope,independent: Envelope,failureMode: "slow" | "unknown" = "slow",
 ) {
   await rollback(db,"Restore independent automatic diagnostic reviews",async connection => {
+    for (const key of ["solverId","promiseId"] as const)
+      expect(independent[key],key).not.toBe(blocked[key]);
+    for (const key of ["executionId","generationId"] as const)
+      expect(independent.scope[key],key).not.toBe(blocked.scope[key]);
+    expect(independent.scope.units.some(unit => blocked.scope.units.some(other => other.unitId === unit.unitId))).toBe(false);
+    const originals = await connection.execute(sql`SELECT id,recipe,active_budget_seconds FROM progressive_cfd_units
+      WHERE id IN (${unitIds(independent)}) ORDER BY id`);
     const [identity] = await connection.execute(sql`SELECT blocked.id<>independent.id AS distinct_target,
       blocked.physical->'flow'->'speedMps'<>independent.physical->'flow'->'speedMps' AS distinct_speed
       FROM polar_analysis_targets blocked CROSS JOIN polar_analysis_targets independent
@@ -1311,15 +1320,22 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
     installProgressiveReportArchiveReader({ read },{ timeoutMs: 25 });
     try {
       const result = await processDiagnosticRetryReviews(automaticReviewOperation(serialReviewRoot(connection),trace),2);
-      expect(result).toMatchObject({ inserted: independent.scope.units.length,deferred: 1,stale: 0 });
+      expect(result).toEqual({ inspected: blocked.scope.units.length+independent.scope.units.length,
+        inserted: independent.scope.units.length,deferred: 1,stale: 0 });
       expect(read).toHaveBeenCalled();
       assertNoColdReviewLockReads(trace);
       expect(await plans(connection,blocked)).toEqual([]);
       const independentPlans = await plans(connection,independent);
       expect(independentPlans).toHaveLength(independent.scope.units.length);
+      const [stop] = await connection.execute(sql`SELECT proof,proof_signature FROM progressive_cfd_execution_stops
+        WHERE sim_job_id=${independent.scope.executionId}::uuid`);
+      assertAuthenticAutomaticPlans(healthy,independentPlans,originals,stop,"hard_solver");
+      expect(await automaticReviews(connection,independent)).toEqual([]);
       expect(await protectedState(connection,blocked)).toEqual(beforeBlocked);
       expect(await protectedState(connection,independent)).toEqual(beforeHealthy);
-      const [review] = await automaticReviews(connection,blocked);
+      const blockedReviews = await automaticReviews(connection,blocked);
+      expect(blockedReviews).toHaveLength(blocked.scope.units.length);
+      const [review] = blockedReviews;
       expect(review).toMatchObject({ state: "pending",review_attempts: 1,lease_token: null,lease_until: null,reason: expect.any(String) });
       const [backoff] = await connection.execute(sql`SELECT next_review_at>clock_timestamp() AS future,
         next_review_at<=clock_timestamp()+interval '1 hour' AS bounded
@@ -1338,7 +1354,17 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
         const plan = independentPlans.find(plan => plan.unit_id === lease.id)!;
         expect(lease).toMatchObject({ targetId: independent.scope.targetId,generationId: independent.scope.generationId,
           recoveryPlanId: plan.id,recoveryParentJobId: independent.scope.executionId,recipe: plan.recipe });
+        const [unit] = await connection.execute(sql`SELECT attempts,active_seconds,active_budget_seconds FROM progressive_cfd_units
+          WHERE id=${lease.id}::uuid`);
+        expect(unit.attempts).toBe(2);
+        expect(Number(unit.active_seconds)).toBe(7);
+        expect(unit.active_budget_seconds).toEqual(originals.find(original => original.id === lease.id)!.active_budget_seconds);
+        expect(lease.remainingActiveSeconds).toBe(Number(unit.active_budget_seconds)-7);
       }
+      expect(read).toHaveBeenCalledTimes(reads);
+      expect(await automaticReviews(connection,blocked)).toEqual(blockedReviews);
+      expect(await plans(connection,blocked)).toEqual([]);
+      expect(await protectedState(connection,blocked)).toEqual(beforeBlocked);
       await assertNoDiagnosticPublication(connection,blocked);
       await assertNoDiagnosticPublication(connection,independent);
     } finally {
