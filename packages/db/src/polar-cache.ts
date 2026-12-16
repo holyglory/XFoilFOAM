@@ -15,7 +15,7 @@ import {
   type PolarEvidencePoint,
   type Point,
 } from "@aerodb/core";
-import { and, eq, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 
@@ -1176,8 +1176,33 @@ async function retireInvalidSelectedAttempts(
       )
     )
   )`;
+  // The attempt and its optional ledger projection must be withdrawn as one
+  // exact selection. A pair belonging to another generation is a conflict,
+  // never authority to clear that pair or to repair a pointer-null stale row.
+  const withdrawableSelection = sql<boolean>`(
+    (${results.currentResultInterpretationId} IS NULL
+      AND ${results.currentCanonicalSelectionId} IS NULL)
+    OR EXISTS (
+      SELECT 1
+      FROM ${resultCanonicalSelections} retiring_selection
+      JOIN ${resultInterpretations} retiring_interpretation
+        ON retiring_interpretation.id = retiring_selection.result_interpretation_id
+       AND retiring_interpretation.result_id = ${results.id}
+       AND retiring_interpretation.result_attempt_id = ${results.currentResultAttemptId}
+      WHERE retiring_selection.id = ${results.currentCanonicalSelectionId}
+        AND retiring_selection.result_id = ${results.id}
+        AND retiring_selection.result_attempt_id = ${results.currentResultAttemptId}
+        AND retiring_selection.result_interpretation_id = ${results.currentResultInterpretationId}
+    )
+  )`;
   const invalidSelected = await db
-    .select({ id: results.id })
+    .select({
+      id: results.id,
+      currentResultAttemptId: results.currentResultAttemptId,
+      currentResultInterpretationId: results.currentResultInterpretationId,
+      currentCanonicalSelectionId: results.currentCanonicalSelectionId,
+      withdrawableSelection,
+    })
     .from(results)
     .where(
       and(
@@ -1190,6 +1215,12 @@ async function retireInvalidSelectedAttempts(
     .orderBy(results.id)
     .for("update");
   if (!invalidSelected.length) return 0;
+  const conflict = invalidSelected.find((row) => !row.withdrawableSelection);
+  if (conflict) {
+    throw new Error(
+      `Cannot retire invalid selected attempt: conflicting interpretation/selection pair (${conflict.id})`,
+    );
+  }
 
   // Retire every current version for the affected revision/hash before the
   // pointer is removed. The normal refresh below creates the replacement fit;
@@ -1219,18 +1250,34 @@ async function retireInvalidSelectedAttempts(
 
   const cleared = await db
     .update(results)
-    .set({ currentResultAttemptId: null, updatedAt: new Date() })
+    .set({
+      currentResultAttemptId: null,
+      currentResultInterpretationId: null,
+      currentCanonicalSelectionId: null,
+      updatedAt: new Date(),
+    })
     .where(
       and(
-        inArray(
-          results.id,
-          invalidSelected.map((row) => row.id),
+        or(
+          ...invalidSelected.map((row) =>
+            and(
+              eq(results.id, row.id),
+              sql`${results.currentResultAttemptId} IS NOT DISTINCT FROM ${row.currentResultAttemptId}::uuid`,
+              sql`${results.currentResultInterpretationId} IS NOT DISTINCT FROM ${row.currentResultInterpretationId}::uuid`,
+              sql`${results.currentCanonicalSelectionId} IS NOT DISTINCT FROM ${row.currentCanonicalSelectionId}::uuid`,
+            ),
+          ),
         ),
-        isNotNull(results.currentResultAttemptId),
+        withdrawableSelection,
         sql`NOT (${eligibleExactClassification})`,
       ),
     )
     .returning({ id: results.id });
+  if (cleared.length !== invalidSelected.length) {
+    throw new Error(
+      "Selected result projection changed during invalid attempt retirement",
+    );
+  }
   return cleared.length;
 }
 

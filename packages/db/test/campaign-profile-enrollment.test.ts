@@ -20827,6 +20827,302 @@ describe("exact ambiguous RANS maintenance", () => {
     return { ...source, lease, retrySelection: selection, verification, immutable, mutable, archiveId: archive.archiveId };
   }
 
+  // Incident-only setup: reuse the existing archive/closed-execution setup,
+  // then reproduce the OLD retirement writer's incomplete projection update.
+  // No production classifier is asked to accept this ambiguous evidence.
+  async function staleSelectedRansSource(attempts: 1 | 2 = 1) {
+    const source = await withdrawnRetrySource(attempts);
+    const { POLAR_CLASSIFIER_VERSION } = await import("@aerodb/core");
+    const { stableSha256 } = await import("../../../apps/sweeper/src/result-interpretations");
+    const point = source.payload;
+    // Derive the historical input using the engine writer's hash contract,
+    // independently of the maintenance verifier and whole-point digest.
+    const inputSignature = stableSha256({ fidelity: "rans", unsteady: point.unsteady ?? null,
+      firstOrderFallback: null, iterations: point.iterations, forceHistory: null, frameTrack: null,
+      cycleCertificate: null, noSheddingCertificatePresent: false, noSheddingCertificate: null,
+      ransHoldCertificatePresent: true, ransHoldCertificate: point.rans_hold_certificate,
+      evidenceArtifacts: point.evidence_artifacts.map(artifact => ({ kind: artifact.kind, path: artifact.path,
+        sha256: undefined, byteSize: undefined })) });
+    const selectHistorical = async (overrides: { signature?: string; namespace?: string; regime?: string;
+      state?: "accepted" | "legacy_uncertified"; policySignature?: string } = {}) => {
+      const policy = { historicalRansHold: "isolated-before-force-generation-guard" };
+      const [reducer] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_reducer_versions
+        (reducer_key,reducer_version,build_id,policy_sha256,policy)
+        VALUES('airfoilfoam','result-interpretation-v1',${`${PREFIX}-${randomUUID()}`},
+          ${overrides.policySignature ?? stableSha256(policy)},${JSON.stringify(policy)}::jsonb) RETURNING id`);
+      const state = overrides.state ?? "accepted";
+      const [interpretation] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_interpretations
+        (result_id,result_attempt_id,reducer_version_id,source,input_evidence_signature,state,regime,cl,cd,cm)
+        VALUES(${source.resultId}::uuid,${source.id}::uuid,${reducer.id}::uuid,'engine_reported',
+          ${overrides.signature ?? inputSignature},${state}::result_interpretation_state,
+          ${state === "legacy_uncertified" ? "legacy_engine_reported" : overrides.regime ?? "rans_hold"}::result_interpretation_regime,
+          ${state === "accepted" ? 0.7 : null},${state === "accepted" ? 0.025 : null},${state === "accepted" ? -0.03 : null}) RETURNING id`);
+      const [selected] = await db.execute<MaintenanceRow>(sql`INSERT INTO result_canonical_selections
+        (result_id,result_attempt_id,result_interpretation_id,selection_namespace,reason,actor)
+        VALUES(${source.resultId}::uuid,${source.id}::uuid,${interpretation.id}::uuid,
+          ${overrides.namespace ?? "engine-proven-steady-v1"},'isolated original accepted RANS projection',${PREFIX}) RETURNING id`);
+      await db.execute(sql`UPDATE results SET current_result_interpretation_id=${interpretation.id}::uuid,
+        current_canonical_selection_id=${selected.id}::uuid WHERE id=${source.resultId}::uuid`);
+      // A later rejection, not a forged historical timestamp, establishes order.
+      await db.execute(sql`UPDATE result_classifications SET state='rejected',classifier_version=${POLAR_CLASSIFIER_VERSION},
+        reasons=ARRAY[${reason}],"updatedAt"=clock_timestamp() WHERE result_attempt_id=${source.id}::uuid`);
+      return { resultInterpretationId: String(interpretation.id), canonicalSelectionId: String(selected.id) };
+    };
+    const projection = await selectHistorical();
+    await db.execute(sql`UPDATE progressive_cfd_units SET state='complete',error=NULL WHERE id=${source.lease.id}::uuid`);
+    await db.execute(sql`UPDATE progressive_work SET state='complete',error=NULL,completed_at=clock_timestamp()
+      WHERE id=${source.lease.workId}::uuid`);
+    // The result-level classifier may still contain the original projection.
+    await db.execute(sql`UPDATE result_classifications SET state='accepted',reasons='{}',classifier_version='historical-result-projection'
+      WHERE result_id=${source.resultId}::uuid AND result_attempt_id IS NULL`);
+    const withdrawalSelection = { ...source.selection, recovery: "stale-selected-rans-v2" as const };
+    const state = () => db.execute<MaintenanceRow>(sql`SELECT to_jsonb(cell) AS cell,
+      (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c
+        WHERE c.result_attempt_id=${source.id}::uuid OR c.result_id=cell.id) AS classifications,
+      (SELECT jsonb_agg(to_jsonb(s) ORDER BY s."createdAt",s.id) FROM result_canonical_selections s WHERE s.result_id=cell.id) AS selections,
+      (SELECT jsonb_agg(to_jsonb(i) ORDER BY i."createdAt",i.id) FROM result_interpretations i WHERE i.result_id=cell.id) AS interpretations,
+      (SELECT to_jsonb(unit) FROM progressive_cfd_units unit WHERE unit.id=${source.lease.id}::uuid) AS unit,
+      (SELECT to_jsonb(work) FROM progressive_work work WHERE work.id=${source.lease.workId}::uuid) AS work,
+      (SELECT to_jsonb(fit) FROM progressive_polar_fit_work fit WHERE fit.prediction_id=${source.fixture.predictionId}) AS fit
+      FROM results cell WHERE cell.id=${source.resultId}::uuid`);
+    return { ...source, withdrawalSelection, projection, inputSignature, selectHistorical, state };
+  }
+
+  it.each([1, 2] as const)("withdraws ambiguous RANS force generations with explicit stale-pair recovery and a fresh ordinary RANS retry (%s attempts)", async attempts => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await staleSelectedRansSource(attempts), before = await source.state();
+    const immutable = await source.immutable();
+    const siblings = () => db.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+      WHERE work_id=${source.lease.workId}::uuid AND id<>${source.lease.id}::uuid ORDER BY id`);
+    const otherUnits = await siblings();
+    // V1 remains containment-only here. Replaying a signed old review cannot
+    // acquire the new authority or accidentally open a stale selected unit.
+    const legacy = await recover(db, source.selection);
+    expect(legacy.manifest.plan[0]).toMatchObject({ classificationBefore: "rejected", gapUnitId: null });
+    expect(legacy.manifest.plan[0]).not.toHaveProperty("clearCurrentProjection");
+    await expect(recover(db, source.withdrawalSelection, { apply: true, manifest: source.retrySelection.withdrawal }))
+      .rejects.toThrow("manifest changed");
+    await expect(retryWithdrawnAmbiguousRans(db, source.retrySelection)).rejects.toThrow("empty canonical pointer");
+    expect(await source.state()).toEqual(before);
+    const preview = await recover(db, source.withdrawalSelection);
+    expect(preview.manifest.kind).toBe("withdraw-stale-selected-ambiguous-rans-v2");
+    expect(preview.manifest.plan[0]).toMatchObject({ classificationBefore: "rejected", rejectAttempt: false,
+      currentResultAttemptId: null, clearCurrentPointer: false, clearCurrentProjection: source.projection,
+      historicalAcceptance: { ...source.projection, inputEvidenceSignature: source.inputSignature }, gapUnitId: source.lease.id });
+    expect(preview.manifest.plan[0].historicalAcceptance!.lineageSignature).toMatch(/^[a-f0-9]{64}$/);
+    expect(await source.state()).toEqual(before);
+    expect(await recover(db, source.withdrawalSelection, { apply: true, manifest: preview.manifest })).toMatchObject({ unchanged: false });
+    const withdrawn = await source.state();
+    expect(withdrawn[0]).toMatchObject({ cell: { current_result_attempt_id: null, current_result_interpretation_id: null,
+      current_canonical_selection_id: null }, unit: { state: "gap", attempts, active_seconds: immutable[0].active_seconds },
+      work: { state: "gap" } });
+    expect(withdrawn[0].classifications.every((row: MaintenanceRow) => row.state === "rejected" && row.reasons[0] === reason)).toBe(true);
+    expect(withdrawn[0].selections).toEqual(before[0].selections);
+    expect(withdrawn[0].interpretations).toEqual(before[0].interpretations);
+    expect(await source.immutable()).toEqual(immutable);
+    expect(await recover(db, source.withdrawalSelection, { apply: true, manifest: preview.manifest })).toMatchObject({ unchanged: true });
+    expect(await source.state()).toEqual(withdrawn);
+    // Old completed containment replays are no-ops too, without new authority.
+    expect(await recover(db, source.selection, { apply: true, manifest: source.retrySelection.withdrawal })).toMatchObject({ unchanged: true });
+    expect(await source.state()).toEqual(withdrawn);
+    const selection = { ...source.retrySelection, withdrawal: preview.manifest };
+    const retryPreview = await retryWithdrawnAmbiguousRans(db, selection);
+    expect(retryPreview.manifest.kind).toBe("retry-stale-selected-ambiguous-rans-v2");
+    await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retryPreview.manifest }))
+      .rejects.toThrow("BOTH hosts");
+    await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retryPreview.manifest,
+      engineVerification: { ...source.verification(), checkedAt: new Date(Date.now() - 16 * 60_000).toISOString() } }))
+      .rejects.toThrow("BOTH hosts");
+    expect(await source.state()).toEqual(withdrawn);
+    const applyRetry = () => retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retryPreview.manifest,
+      engineVerification: source.verification() });
+    expect(await applyRetry()).toMatchObject({ unchanged: false });
+    expect(await applyRetry()).toMatchObject({ unchanged: true });
+    expect(await source.immutable()).toEqual(immutable);
+    expect(await siblings()).toEqual(otherUnits);
+    const retry = (await claimProgressiveCfdUnit(db, { owner: "stale-selected-rans-retry", leaseSeconds: 120,
+      localTimeStepVersion: 1, preferredWorkId: source.lease.workId }))!;
+    expect(retry).toMatchObject({ id: source.lease.id, stage: 3, alpha: 0,
+      remainingActiveSeconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds - immutable[0].active_seconds });
+    expect(retry.token).not.toBe(source.lease.token);
+    const next = await cfdEvidenceFixture(undefined, 3, [], [0, 2], false,
+      { campaignId: source.lease.campaignId, leases: [retry] }, {}, 1);
+    expect(next.composed.jobId).not.toBe(source.fixture.composed.jobId);
+    expect(next.composed.request.continue_from).toBeUndefined();
+    expect(next.composed.request.solver?.force_transient).toBe(false);
+    expect(next.composed.request.execution_id).toBe(next.composed.jobId);
+    expect((await source.mutable())[0].unit).toMatchObject({ attempts: attempts + 1,
+      active_seconds: immutable[0].active_seconds, active_budget_seconds: immutable[0].active_budget_seconds });
+    await expect(applyRetry()).rejects.toBeInstanceOf(AmbiguousRansRetryRefused);
+    expect(await settleProgressiveCfdExecution(db, source.fixture.composed.jobId)).toMatchObject({ complete: 0 });
+    const fit = (await source.fixture.acquire())!, request = buildProgressiveFitRequest(fit);
+    expect(request.observations.find(row => row.attempt_id === source.id)).toMatchObject({ eligible: false,
+      exclusion_reason: reason, coefficients: null });
+    const response = await fitUsingPython(request);
+    expect(response.estimate.contributors.some(row => row.attempt_id === source.id)).toBe(false);
+    await storeProgressivePolarFit(db, fit, request, response);
+    expect((await publicProgressivePolars(db, originalId, source.lease.revisionId))
+      .flatMap(curve => curve.explanation.contributors ?? []).some(row => row.attemptId === source.id)).toBe(false);
+    const [retained] = await source.immutable();
+    expect({ ...retained, attempts: immutable[0].attempts }).toEqual(immutable[0]);
+  }, 120_000);
+
+  it("withdraws ambiguous RANS force generations with stale-pair authority only for unchanged exact lineage and atomic projection CAS", async () => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await staleSelectedRansSource(), preview = await recover(db, source.withdrawalSelection);
+    const before = await source.state(), immutable = await source.immutable();
+    const edited = structuredClone(preview.manifest);
+    edited.plan[0].historicalAcceptance!.lineageSignature = analysisContentHash("unreviewed lineage");
+    await expect(recover(db, source.withdrawalSelection, { apply: true, manifest: edited })).rejects.toThrow("manifest changed");
+    const { signature: _signature, ...unsigned } = edited;
+    edited.signature = analysisContentHash(unsigned);
+    await expect(recover(db, source.withdrawalSelection, { apply: true, manifest: edited })).rejects.toThrow("historical acceptance changed");
+    expect(await source.state()).toEqual(before);
+    const changed = await source.selectHistorical(), drifted = await source.state();
+    await expect(recover(db, source.withdrawalSelection, { apply: true, manifest: preview.manifest })).rejects.toThrow("historical acceptance changed");
+    expect(await source.state()).toEqual(drifted);
+    const fresh = await recover(db, source.withdrawalSelection);
+    expect(fresh.manifest.plan[0].clearCurrentProjection).toEqual(changed);
+    for (const drift of ["attempt", "pair"] as const) {
+      const casBefore = await source.state();
+      let injected = false;
+      const racing = { transaction: (run: (transaction: DB) => Promise<unknown>) => db.transaction(async transaction => {
+        const execute = transaction.execute.bind(transaction);
+        const spy = vi.spyOn(transaction, "execute").mockImplementation((async (statement: SQL) => {
+          if (new PgDialect().sqlToQuery(statement).sql.includes("UPDATE results SET current_result_attempt_id=NULL")) {
+            injected = true;
+            if (drift === "attempt") await execute(sql`UPDATE results SET current_result_attempt_id=${source.id}::uuid
+              WHERE id=${source.resultId}::uuid`);
+            else await execute(sql`UPDATE results SET current_result_interpretation_id=${source.projection.resultInterpretationId}::uuid,
+              current_canonical_selection_id=${source.projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+          }
+          return execute(statement);
+        }) as typeof transaction.execute);
+        try { return await run(transaction as unknown as DB); } finally { spy.mockRestore(); }
+      }) } as unknown as DB;
+      await expect(recover(racing, source.withdrawalSelection, { apply: true, manifest: fresh.manifest }))
+        .rejects.toThrow("current attempt/projection CAS failed");
+      expect(injected).toBe(true);
+      expect(await source.state()).toEqual(casBefore);
+    }
+    for (const invalid of [{ signature: analysisContentHash("different input") }, { namespace: "unrelated-selection" },
+      { regime: "periodic" }, { state: "legacy_uncertified" as const }, { policySignature: analysisContentHash("different reducer") }]) {
+      await source.selectHistorical(invalid);
+      const invalidBefore = await source.state();
+      await expect(recover(db, source.withdrawalSelection)).rejects.toThrow("exact verified input lineage");
+      expect(await source.state()).toEqual(invalidBefore);
+    }
+    const latest = await source.selectHistorical();
+    await db.execute(sql`UPDATE results SET current_result_interpretation_id=${changed.resultInterpretationId}::uuid,
+      current_canonical_selection_id=${changed.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+    // Reattaching an older valid pair cannot conceal a newer selection event.
+    await expect(recover(db, source.withdrawalSelection)).rejects.toThrow("exact verified input lineage");
+    await db.execute(sql`UPDATE results SET current_result_interpretation_id=${latest.resultInterpretationId}::uuid,
+      current_canonical_selection_id=${latest.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+    const other = await source.fixture.save(70, "urans", 0, { ...periodicPoint(0, 70, true) });
+    await attachCurrentInterpretationProjection(other);
+    const foreign = await source.state();
+    await expect(recover(db, source.withdrawalSelection)).rejects.toThrow("does not own the withdrawn attempt");
+    expect(await source.state()).toEqual(foreign);
+    // Only the intentional test setup updates classification timestamps; raw
+    // evidence, full archive, charged attempts and receipts stay byte-for-byte.
+    const [retained] = await source.immutable();
+    expect({ ...retained, quality: immutable[0].quality }).toEqual(immutable[0]);
+  }, 120_000);
+
+  it("withdraws ambiguous RANS force generations with stale-pair recovery refusing newer attempts and conflicting leases without releasing ownership", async () => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await staleSelectedRansSource(), preview = await recover(db, source.withdrawalSelection);
+    const { lease } = source, newerRawId = randomUUID(), laterToken = randomUUID();
+    const guards: Array<{ name: string; change: SQL; restore: SQL }> = [
+      { name: "attempt pointer", change: sql`UPDATE results SET current_result_attempt_id=${source.id}::uuid WHERE id=${source.resultId}::uuid`,
+        restore: sql`UPDATE results SET current_result_attempt_id=NULL WHERE id=${source.resultId}::uuid` },
+      { name: "unit lease", change: sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${lease.token}::uuid,
+          lease_owner='stale-pair-conflict',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${lease.id}::uuid`,
+        restore: sql`UPDATE progressive_cfd_units SET state='complete',lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${lease.id}::uuid` },
+      { name: "work lease", change: sql`UPDATE progressive_work SET state='leased',lease_token=${lease.token}::uuid,
+          lease_owner='stale-pair-conflict',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${lease.workId}::uuid`,
+        restore: sql`UPDATE progressive_work SET state='complete',lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${lease.workId}::uuid` },
+      { name: "live engine", change: sql`UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${source.fixture.composed.jobId}::uuid`,
+        restore: sql`UPDATE sim_jobs SET status='done',engine_state='completed' WHERE id=${source.fixture.composed.jobId}::uuid` },
+      { name: "newer closed attempt", change: sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,finished_at)
+          VALUES(${laterToken}::uuid,${lease.id}::uuid,'later-stale-pair-attempt',clock_timestamp(),'cancelled',clock_timestamp())`,
+        restore: sql`DELETE FROM progressive_cfd_attempts WHERE token=${laterToken}::uuid` },
+      { name: "newer raw evidence", change: sql`INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,
+          simulation_preset_revision_id,sim_job_id,engine_job_id,aoa_deg,regime,status,source,unsteady,evidence_payload)
+          SELECT ${newerRawId}::uuid,result_id,airfoil_id,bc_id,simulation_preset_revision_id,sim_job_id,engine_job_id,
+            aoa_deg,'urans','failed','solved',true,${JSON.stringify(periodicPoint(0, 70, true))}::jsonb
+          FROM result_attempts WHERE id=${source.id}::uuid`,
+        restore: sql`DELETE FROM result_attempts WHERE id=${newerRawId}::uuid` },
+    ];
+    for (const guard of guards) {
+      await db.execute(guard.change);
+      try {
+        const before = await source.state(), immutable = await source.immutable();
+        await expect(recover(db, source.withdrawalSelection, { apply: true, manifest: preview.manifest }), guard.name).rejects.toThrow();
+        expect(await source.state(), guard.name).toEqual(before);
+        expect(await source.immutable(), guard.name).toEqual(immutable);
+      } finally { await db.execute(guard.restore); }
+    }
+    // Restoring owners changes row timestamps, so use a new reviewed snapshot.
+    const fresh = await recover(db, source.withdrawalSelection);
+    await recover(db, source.withdrawalSelection, { apply: true, manifest: fresh.manifest });
+    const selection = { ...source.retrySelection, withdrawal: fresh.manifest };
+    const retry = await retryWithdrawnAmbiguousRans(db, selection);
+    await db.execute(sql`UPDATE results SET current_result_interpretation_id=${source.projection.resultInterpretationId}::uuid,
+      current_canonical_selection_id=${source.projection.canonicalSelectionId}::uuid WHERE id=${source.resultId}::uuid`);
+    const stale = await source.state();
+    await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retry.manifest,
+      engineVerification: source.verification() })).rejects.toThrow("empty canonical pointer");
+    expect(await source.state()).toEqual(stale);
+  }, 120_000);
+
+  it("withdraws ambiguous RANS force generations with stale-pair recovery after verified history shortening", async () => {
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const { archiveAttemptEvidence } = await import("../../../apps/sweeper/src/attempt-evidence-service");
+    const { AttemptEvidenceStore } = await import("../../../apps/sweeper/src/attempt-evidence-store");
+    const { SettlementGcs } = await import("../../../apps/sweeper/test-support/attempt-settlement-fixture");
+    const { configuredAttemptEvidenceSettlementDependencies, settleAttemptEvidenceHistory } =
+      await import("../../../apps/sweeper/src/attempt-evidence-settlement");
+    const { setAttemptEvidenceStoragePolicy } = await import("../src/attempt-evidence-projection");
+    const { env } = await import("../../../apps/api/src/env");
+    const source = await staleSelectedRansSource();
+    const memory = new SettlementGcs();
+    const store = new AttemptEvidenceStore(memory as unknown as ConstructorParameters<typeof AttemptEvidenceStore>[0]);
+    const realRead = store.read.bind(store);
+    const read = vi.spyOn(AttemptEvidenceStore.prototype, "read").mockImplementation(realRead);
+    const savedBucket = env.evidenceBucket;
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+    vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "fixture");
+    env.evidenceBucket = "fixture";
+    try {
+      await setAttemptEvidenceStoragePolicy(db, { enabled: true, consumerContractVersion: 1, receiptBearing: true });
+      const { archive } = await archiveAttemptEvidence(db, store, { attemptId: source.id, bucket: "fixture", sourceInstance: "fixture" });
+      await settleAttemptEvidenceHistory(db, { ...(await configuredAttemptEvidenceSettlementDependencies(db)), store },
+        { attemptId: source.id, archiveId: archive.id });
+      const before = await source.immutable(), state = await source.state();
+      expect(before[0].raw.evidence_archive_id).toBe(archive.id);
+      expect(before[0].raw.evidence_payload.steady_history).not.toHaveProperty("iterations");
+      const preview = await recover(db, source.withdrawalSelection);
+      expect(preview.manifest.plan[0]).toMatchObject({ classificationBefore: "rejected", clearCurrentProjection: source.projection,
+        historicalAcceptance: { inputEvidenceSignature: source.inputSignature }, gapUnitId: source.lease.id });
+      await recover(db, source.withdrawalSelection, { apply: true, manifest: preview.manifest });
+      const selection = { ...source.retrySelection, withdrawal: preview.manifest };
+      const retry = await retryWithdrawnAmbiguousRans(db, selection);
+      await retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retry.manifest, engineVerification: source.verification() });
+      expect(await source.immutable()).toEqual(before);
+      const after = await source.state();
+      expect(after[0].interpretations).toEqual(state[0].interpretations);
+      expect(after[0].selections).toEqual(state[0].selections);
+      expect(after[0].unit).toMatchObject({ state: "pending", attempts: 1, active_seconds: before[0].active_seconds });
+      expect((await store.read(archive)).payloadText).toContain("coefficient_0.dat");
+    } finally {
+      read.mockRestore();
+      env.evidenceBucket = savedBucket;
+      vi.unstubAllEnvs();
+    }
+  }, 120_000);
+
   it.each([1, 2] as const)("admits exactly one reviewed withdrawn RANS retry through the normal claim with %s historical attempts", async attempts => {
     const source = await withdrawnRetrySource(attempts);
     const { retrySelection: selection, lease } = source;

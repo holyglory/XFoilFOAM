@@ -18,9 +18,14 @@ import { assertProgressiveExecutionIdentity } from "./progressive-execution-iden
 import { effectiveProgressiveStageSql, progressiveCfdAdmissionSql,
   progressiveFastTargetSettledSql } from "./progressive-execution-policy";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
-import type { AmbiguousRansForceGenerationManifest } from "./recover-ambiguous-rans-force-generations";
+import {
+  verifyStaleSelectedRansAcceptance,
+  AmbiguousRansForceGenerationRecoveryRefused,
+  type AmbiguousRansForceGenerationManifest,
+} from "./recover-ambiguous-rans-force-generations";
 
 const KIND = "retry-withdrawn-ambiguous-rans-v1";
+const STALE_PAIR_KIND = "retry-stale-selected-ambiguous-rans-v2";
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SHA = /^[a-f0-9]{64}$/;
 // This exact existing reason admits attempts=2 through the NORMAL completion
@@ -77,7 +82,7 @@ export interface AmbiguousRansRetryPlan {
   recipeSignature: string;
 }
 export interface AmbiguousRansRetryManifest {
-  kind: typeof KIND;
+  kind: typeof KIND | typeof STALE_PAIR_KIND;
   selection: AmbiguousRansRetrySelection;
   plan: AmbiguousRansRetryPlan[];
   stateSignature: string;
@@ -110,7 +115,9 @@ function selection(input: AmbiguousRansRetrySelection): AmbiguousRansRetrySelect
   "Select 1–128 unique exact unit, attempt and result-attempt IDs in one current campaign generation");
   const withdrawal = input.withdrawal;
   requireRetry(withdrawal && Object.keys(withdrawal).sort().join(",") === "kind,plan,selection,signature,stateSignature" &&
-    withdrawal.kind === "withdraw-ambiguous-rans-force-generations-v1" && withdrawal.selection?.scope === "hub" &&
+    (withdrawal.kind === "withdraw-ambiguous-rans-force-generations-v1" && withdrawal.selection?.recovery === undefined ||
+      withdrawal.kind === "withdraw-stale-selected-ambiguous-rans-v2" && withdrawal.selection?.recovery === "stale-selected-rans-v2") &&
+    withdrawal.selection?.scope === "hub" &&
     Array.isArray(withdrawal.selection.attempts) && Array.isArray(withdrawal.plan) &&
     withdrawal.plan.length > 0 && withdrawal.plan.length <= 128 && withdrawal.plan.length === withdrawal.selection.attempts.length &&
     SHA.test(withdrawal.signature) && SHA.test(withdrawal.stateSignature), "Original reviewed hub withdrawal manifest is required");
@@ -119,9 +126,18 @@ function selection(input: AmbiguousRansRetrySelection): AmbiguousRansRetrySelect
   for (const unit of input.units) {
     const plans = withdrawal.plan.filter(plan => plan.resultAttemptId === unit.resultAttemptId);
     const sources = withdrawal.selection.attempts.filter(source => source.resultAttemptId === unit.resultAttemptId);
-    requireRetry(plans.length === 1 && sources.length === 1 && plans[0].gapUnitId === unit.unitId &&
-      plans[0].classificationBefore === "accepted" && plans[0].rejectAttempt && plans[0].clearCurrentPointer &&
-      plans[0].currentResultAttemptId === unit.resultAttemptId && plans[0].resultId === sources[0].resultId &&
+    const plan = plans[0], acceptance = plan?.historicalAcceptance;
+    const authority = withdrawal.kind === "withdraw-ambiguous-rans-force-generations-v1"
+      ? plan?.classificationBefore === "accepted" && plan.rejectAttempt && plan.clearCurrentPointer &&
+        plan.currentResultAttemptId === unit.resultAttemptId && acceptance === undefined
+      : plan?.classificationBefore === "rejected" && !plan.rejectAttempt && !plan.clearCurrentPointer &&
+        plan.currentResultAttemptId === null && acceptance &&
+        [acceptance.resultInterpretationId, acceptance.canonicalSelectionId].every(id => typeof id === "string" && UUID.test(id)) &&
+        SHA.test(acceptance.inputEvidenceSignature) && SHA.test(acceptance.lineageSignature) &&
+        same(plan.clearCurrentProjection, { resultInterpretationId: acceptance.resultInterpretationId,
+          canonicalSelectionId: acceptance.canonicalSelectionId });
+    requireRetry(plans.length === 1 && sources.length === 1 && plan.gapUnitId === unit.unitId && authority &&
+      plan.resultId === sources[0].resultId &&
       plans[0].simJobId === sources[0].simJobId && SHA.test(sources[0].evidenceSignature),
     "Only a previously accepted closed completion explicitly withdrawn by the original plan may retry");
   }
@@ -203,7 +219,8 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
       [undefined, null, "rans"].includes(raw.evidence_payload?.fidelity) &&
       matchesOriginalAttemptDigest(raw, original.evidenceSignature) && raw.compact_verified === true &&
       hasAmbiguousRansForceGeneration(raw.evidence_payload) &&
-      cell?.current_result_attempt_id === null && cell.sim_job_id === original.simJobId &&
+      cell?.current_result_attempt_id === null && cell.current_result_interpretation_id === null &&
+      cell.current_canonical_selection_id === null && cell.sim_job_id === original.simJobId &&
       cell.status === "done" && cell.airfoil_id === raw.airfoil_id && cell.aoa_deg === raw.aoa_deg &&
       cell.simulation_preset_revision_id === raw.simulation_preset_revision_id &&
       quality?.state === "rejected" && quality.classifier_version === POLAR_CLASSIFIER_VERSION &&
@@ -271,6 +288,16 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
     const owner = dispatch ? { sim_job_id: dispatch.sim_job_id, solver_id: dispatch.solver_id,
       promise_id: dispatch.promise_id, content_signature: dispatch.content_signature, envelope: dispatch.envelope } : { local: true };
     const originalPlan = chosen.withdrawal.plan.find(item => item.resultAttemptId === raw.id)!;
+    let historicalAcceptance: AmbiguousRansForceGenerationManifest["plan"][number]["historicalAcceptance"];
+    if (chosen.withdrawal.kind === "withdraw-stale-selected-ambiguous-rans-v2") {
+      try {
+        historicalAcceptance = await verifyStaleSelectedRansAcceptance(db, raw, originalPlan.historicalAcceptance!, lock);
+      } catch (error) {
+        if (error instanceof AmbiguousRansForceGenerationRecoveryRefused) throw new AmbiguousRansRetryRefused(error.message);
+        throw error;
+      }
+      requireRetry(same(historicalAcceptance, originalPlan.historicalAcceptance), "Original historical acceptance lineage changed");
+    }
     requireRetry(analysisContentHash(json({ raw: { ...raw, reviewed_job: job.id },
       source: { job: originalJob, owner, stop, scope } })) === originalPlan.sourceSignature,
     "Original withdrawal producer or immutable source pin changed");
@@ -335,7 +362,8 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
           EXISTS(SELECT FROM progressive_report_archive_members q WHERE q.sim_job_id=parent.id AND q.member_kind='conflict')))
       AS safe FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id WHERE unit.id=${unit.id}::uuid`);
     requireRetry(safe?.safe === true, "New evidence, manual review, recovery, delivery or conflicting execution ownership prevents retry");
-    pins.push(json({ context, history, raw, cell, classifications, receipts, recipe, jobs, dispatch: dispatch ?? null, remoteOwner, archive }));
+    pins.push(json({ context, history, raw, cell, classifications, receipts, recipe, jobs, dispatch: dispatch ?? null, remoteOwner, archive,
+      ...(historicalAcceptance ? { historicalAcceptance } : {}) }));
     plan.push({ unitId: unit.id, workId: work.id, attemptToken: latest.token, resultAttemptId: raw.id,
       resultId: raw.result_id, simJobId: job.id, sourceSolverId: remoteOwner?.id ?? null,
       attempts: unit.attempts, activeSeconds: unit.active_seconds, activeBudgetSeconds: unit.active_budget_seconds,
@@ -366,10 +394,11 @@ export async function retryWithdrawnAmbiguousRans(
   options: { apply?: boolean; manifest?: AmbiguousRansRetryManifest; engineVerification?: CorrectedRansEngineVerification } = {},
 ) {
   const chosen = selection(input), reviewed = options.manifest;
+  const kind = chosen.withdrawal.kind === "withdraw-stale-selected-ambiguous-rans-v2" ? STALE_PAIR_KIND : KIND;
   requireRetry(!options.apply || reviewed, "Apply requires its reviewed preview manifest");
   if (reviewed) {
     const { signature, ...unsigned } = reviewed;
-    requireRetry(reviewed.kind === KIND && SHA.test(reviewed.stateSignature) && SHA.test(reviewed.admittedStateSignature) &&
+    requireRetry(reviewed.kind === kind && SHA.test(reviewed.stateSignature) && SHA.test(reviewed.admittedStateSignature) &&
       SHA.test(signature) && same(reviewed.selection, chosen) && Array.isArray(reviewed.plan) &&
       analysisContentHash(unsigned) === signature, "Reviewed retry manifest changed");
   }
@@ -386,7 +415,7 @@ export async function retryWithdrawnAmbiguousRans(
     if (reviewed && options.apply && stateSignature === reviewed.admittedStateSignature && same(inspected.plan, reviewed.plan))
       return { applied: true, unchanged: true, manifest: reviewed };
     requireRetry(inspected.pins.units.every((pin: Row) => pin.context.unit.state === "gap"), "Admission was already consumed or changed; preview again");
-    const unsigned = { kind: KIND as typeof KIND, selection: chosen, plan: inspected.plan, stateSignature,
+    const unsigned = { kind, selection: chosen, plan: inspected.plan, stateSignature,
       admittedStateSignature: analysisContentHash(admittedPins(inspected.pins)) };
     const manifest: AmbiguousRansRetryManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
     if (!options.apply) return { applied: false, unchanged: false, manifest };

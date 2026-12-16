@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { createClient } from "../src/client";
+import { createClient, type DB } from "../src/client";
 import {
   refreshPolarCacheForRevision,
   refreshPolarCompatibilityCache,
@@ -24,13 +24,18 @@ import {
   polarFitSets,
   referenceGeometryProfiles,
   resultAttempts,
+  resultCanonicalSelections,
   resultClassifications,
+  resultInterpretations,
+  resultReducerVersions,
   resultMedia,
   results,
   schedulingProfiles,
   simulationPresets,
   simulationPresetRevisions,
   solverEvidenceArtifacts,
+  solverEvidenceArchives,
+  solverEvidenceBlobs,
   solverProfiles,
   sweepDefinitions,
 } from "../src/schema";
@@ -1301,6 +1306,569 @@ describe("revision polar cache transaction boundary", () => {
     // Restore classifier-derived accepted state for later tests.
     await refreshPolarCacheForRevision(db, airfoilId, revisionId);
   }, 60_000);
+
+  // Use real migrated PostgreSQL constraints/triggers and roll back the whole
+  // fixture, including append-only ledger rows, without deleting shared data.
+  async function withRetirementLedger(
+    verify: (tx: DB, reducerId: string) => Promise<void>,
+  ) {
+    const rollback = new Error("rollback retirement ledger fixture");
+    await expect(
+      db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as DB;
+        const [reducer] = await tx
+          .insert(resultReducerVersions)
+          .values({
+            reducerKey: `${PREFIX}-retirement`,
+            reducerVersion: "v1",
+            buildId: PREFIX,
+            policySha256: "a".repeat(64),
+          })
+          .returning();
+        await verify(tx, reducer.id);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+  }
+
+  async function retirementPair(
+    tx: DB,
+    reducerId: string,
+    resultId: string,
+    attemptId: string,
+    archiveId?: string,
+    archiveRegime: "periodic" | "steady_equivalent" = "steady_equivalent",
+  ) {
+    const [attempt] = await tx
+      .select()
+      .from(resultAttempts)
+      .where(eq(resultAttempts.id, attemptId));
+    const [interpretation] = await tx
+      .insert(resultInterpretations)
+      .values({
+        resultId,
+        resultAttemptId: attemptId,
+        reducerVersionId: reducerId,
+        source: archiveId ? "archive_backfill" : "engine_reported",
+        sourceArchiveId: archiveId ?? null,
+        inputEvidenceSignature: "b".repeat(64),
+        state: "accepted",
+        regime: archiveId
+          ? archiveRegime
+          : attempt.regime === "urans"
+            ? "periodic"
+            : "rans_hold",
+        cl: attempt.cl,
+        cd: attempt.cd,
+        cm: attempt.cm,
+        clCd: attempt.clCd,
+      })
+      .returning();
+    const [selection] = await tx
+      .insert(resultCanonicalSelections)
+      .values({
+        resultId,
+        resultAttemptId: attemptId,
+        resultInterpretationId: interpretation.id,
+        selectionNamespace: `${PREFIX}-retirement`,
+        reason: "original immutable acceptance before reclassification",
+        actor: "test",
+      })
+      .returning();
+    return {
+      interpretation,
+      selection,
+      pointers: {
+        currentResultAttemptId: attemptId,
+        currentResultInterpretationId: interpretation.id,
+        currentCanonicalSelectionId: selection.id,
+      },
+    };
+  }
+
+  async function retirementFixture(tx: DB, reducerId: string) {
+    const [target] = await tx
+      .select()
+      .from(results)
+      .where(
+        and(
+          eq(results.airfoilId, airfoilId),
+          eq(results.aoaDeg, 0),
+          eq(results.simulationPresetRevisionId, revisionId),
+        ),
+      );
+    expect(target.currentResultAttemptId).toBeTruthy();
+    const [attempt] = await tx
+      .insert(resultAttempts)
+      .values({
+        resultId: target.id,
+        airfoilId,
+        bcId,
+        simulationPresetRevisionId: revisionId,
+        aoaDeg: 0,
+        engineJobId: `${PREFIX}-retirement`,
+        engineCaseSlug: "a0-retirement",
+        status: "done",
+        source: "solved",
+        regime: "rans",
+        validForPolar: true,
+        cl: 0.4,
+        cd: 0.02,
+        cm: -0.03,
+        clCd: 20,
+        converged: true,
+        stalled: false,
+        solvedAt: new Date(),
+        evidencePayload: {
+          fidelity: "rans",
+          evidence_artifacts: ["coefficient.dat", "coefficient_0.dat"].map(
+            (name) => ({
+              kind: "force_coefficients",
+              path: `a0-retirement/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}`,
+            }),
+          ),
+        },
+      })
+      .returning();
+    await tx.insert(solverEvidenceArtifacts).values({
+      resultId: target.id,
+      resultAttemptId: attempt.id,
+      airfoilId,
+      engineJobId: attempt.engineJobId,
+      engineCaseSlug: attempt.engineCaseSlug,
+      aoaDeg: 0,
+      kind: "manifest",
+      storageKey: `${PREFIX}/retirement/manifest.json`,
+      mimeType: "application/json",
+      sha256: "c".repeat(64),
+      byteSize: 128,
+    });
+    await tx.insert(resultClassifications).values({
+      resultAttemptId: attempt.id,
+      airfoilId,
+      simulationPresetRevisionId: revisionId,
+      aoaDeg: 0,
+      regime: "rans",
+      classifierVersion: "previous-classifier-fixture",
+      state: "accepted",
+      region: "attached",
+      reasons: [],
+    });
+    const pair = await retirementPair(tx, reducerId, target.id, attempt.id);
+    const [selected] = await tx
+      .update(results)
+      .set(pair.pointers)
+      .where(eq(results.id, target.id))
+      .returning();
+    return { target, selected, attempt, ...pair };
+  }
+
+  it("withdraws the exact invalid RANS pair with its pointer and cache, retaining immutable history", async () => {
+    await withRetirementLedger(async (tx, reducerId) => {
+      const fixture = await retirementFixture(tx, reducerId);
+      const { selected, attempt, interpretation, selection } = fixture;
+      const fitsBefore = await tx
+        .select()
+        .from(polarFitSets)
+        .where(eq(polarFitSets.airfoilId, airfoilId))
+        .orderBy(polarFitSets.id);
+      const compatibilityBefore = await tx
+        .select()
+        .from(polarCompatibilityFitSets)
+        .where(eq(polarCompatibilityFitSets.airfoilId, airfoilId))
+        .orderBy(polarCompatibilityFitSets.id);
+      const failure = new Error("failure after matching-pair retirement");
+      await expect(
+        refreshPolarCacheForRevision(tx, airfoilId, revisionId, {
+          afterFitPointsDeleted: async () => {
+            const [during] = await tx
+              .select()
+              .from(results)
+              .where(eq(results.id, selected.id));
+            expect(during).toMatchObject({
+              currentResultAttemptId: null,
+              currentResultInterpretationId: null,
+              currentCanonicalSelectionId: null,
+            });
+            throw failure;
+          },
+        }),
+      ).rejects.toBe(failure);
+      expect(
+        await tx.select().from(results).where(eq(results.id, selected.id)),
+      ).toEqual([selected]);
+      expect(
+        await tx
+          .select()
+          .from(polarFitSets)
+          .where(eq(polarFitSets.airfoilId, airfoilId))
+          .orderBy(polarFitSets.id),
+      ).toEqual(fitsBefore);
+      expect(
+        await tx
+          .select()
+          .from(polarCompatibilityFitSets)
+          .where(eq(polarCompatibilityFitSets.airfoilId, airfoilId))
+          .orderBy(polarCompatibilityFitSets.id),
+      ).toEqual(compatibilityBefore);
+
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      const [after] = await tx
+        .select()
+        .from(results)
+        .where(eq(results.id, selected.id));
+      expect(after).toEqual({
+        ...selected,
+        currentResultAttemptId: null,
+        currentResultInterpretationId: null,
+        currentCanonicalSelectionId: null,
+        updatedAt: expect.any(Date),
+      });
+      expect(
+        await tx
+          .select()
+          .from(resultAttempts)
+          .where(eq(resultAttempts.id, attempt.id)),
+      ).toEqual([attempt]);
+      expect(
+        await tx
+          .select()
+          .from(resultInterpretations)
+          .where(eq(resultInterpretations.id, interpretation.id)),
+      ).toEqual([interpretation]);
+      expect(
+        await tx
+          .select()
+          .from(resultCanonicalSelections)
+          .where(eq(resultCanonicalSelections.id, selection.id)),
+      ).toEqual([selection]);
+      const [verdict] = await tx
+        .select()
+        .from(resultClassifications)
+        .where(eq(resultClassifications.resultAttemptId, attempt.id));
+      expect(verdict).toMatchObject({
+        state: "rejected",
+        reasons: expect.arrayContaining(["ambiguous-rans-force-generation"]),
+      });
+      const [resultVerdict] = await tx
+        .select()
+        .from(resultClassifications)
+        .where(eq(resultClassifications.resultId, selected.id));
+      expect(resultVerdict.state).toBe("rejected");
+      const members = await tx.execute(sql`
+        SELECT member.result_id
+        FROM polar_compatibility_fit_members member
+        JOIN polar_compatibility_fit_sets fit ON fit.id = member.fit_set_id
+        WHERE fit.airfoil_id = ${airfoilId} AND fit.is_current = true
+          AND member.result_id = ${selected.id}
+      `);
+      expect(members).toHaveLength(0);
+      const [currentFit] = await tx
+        .select()
+        .from(polarFitSets)
+        .where(
+          and(
+            eq(polarFitSets.airfoilId, airfoilId),
+            eq(polarFitSets.simulationPresetRevisionId, revisionId),
+            eq(polarFitSets.isCurrent, true),
+          ),
+        );
+      expect(
+        await tx
+          .select()
+          .from(polarFitPoints)
+          .where(
+            and(
+              eq(polarFitPoints.fitSetId, currentFit.id),
+              eq(polarFitPoints.aoaDeg, 0),
+            ),
+          ),
+      ).toHaveLength(0);
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      const [replayed] = await tx
+        .select()
+        .from(results)
+        .where(eq(results.id, selected.id));
+      expect(replayed).toMatchObject({
+        currentResultAttemptId: null,
+        currentResultInterpretationId: null,
+        currentCanonicalSelectionId: null,
+      });
+    });
+  }, 60_000);
+
+  it.each(["older", "newer"] as const)(
+    "refuses a pair from an %s attempt and rolls back without overwriting it",
+    async (generation) => {
+      await withRetirementLedger(async (tx, reducerId) => {
+        const fixture = await retirementFixture(tx, reducerId);
+        let foreignAttemptId = fixture.target.currentResultAttemptId!;
+        if (generation === "newer") {
+          const [original] = await tx
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, foreignAttemptId));
+          const { id: _id, ...values } = original;
+          const [newer] = await tx
+            .insert(resultAttempts)
+            .values({
+              ...values,
+              engineJobId: `${PREFIX}-newer-retirement`,
+              engineCaseSlug: "a0-newer-retirement",
+              solvedAt: new Date(fixture.attempt.solvedAt!.getTime() + 1_000),
+              createdAt: new Date(fixture.attempt.createdAt.getTime() + 1_000),
+            })
+            .returning();
+          foreignAttemptId = newer.id;
+        }
+        const foreign = await retirementPair(
+          tx,
+          reducerId,
+          fixture.target.id,
+          foreignAttemptId,
+        );
+        const [before] = await tx
+          .update(results)
+          .set({
+            ...foreign.pointers,
+            currentResultAttemptId: fixture.attempt.id,
+          })
+          .where(eq(results.id, fixture.target.id))
+          .returning();
+        const classificationsBefore = await tx
+          .select()
+          .from(resultClassifications)
+          .where(eq(resultClassifications.airfoilId, airfoilId))
+          .orderBy(resultClassifications.id);
+        const fitsBefore = await tx
+          .select()
+          .from(polarFitSets)
+          .where(eq(polarFitSets.airfoilId, airfoilId))
+          .orderBy(polarFitSets.id);
+        await expect(
+          refreshPolarCacheForRevision(tx, airfoilId, revisionId),
+        ).rejects.toThrow("conflicting interpretation/selection pair");
+        expect(
+          await tx.select().from(results).where(eq(results.id, before.id)),
+        ).toEqual([before]);
+        expect(
+          await tx
+            .select()
+            .from(resultClassifications)
+            .where(eq(resultClassifications.airfoilId, airfoilId))
+            .orderBy(resultClassifications.id),
+        ).toEqual(classificationsBefore);
+        expect(
+          await tx
+            .select()
+            .from(polarFitSets)
+            .where(eq(polarFitSets.airfoilId, airfoilId))
+            .orderBy(polarFitSets.id),
+        ).toEqual(fitsBefore);
+        expect(
+          await tx
+            .select()
+            .from(resultCanonicalSelections)
+            .where(eq(resultCanonicalSelections.id, foreign.selection.id)),
+        ).toEqual([foreign.selection]);
+        expect(
+          await tx
+            .select()
+            .from(resultInterpretations)
+            .where(eq(resultInterpretations.id, foreign.interpretation.id)),
+        ).toEqual([foreign.interpretation]);
+      });
+    },
+    60_000,
+  );
+
+  it("leaves pointer-null stale pairs to explicit recovery and preserves a newer eligible selection", async () => {
+    await withRetirementLedger(async (tx, reducerId) => {
+      const fixture = await retirementFixture(tx, reducerId);
+      await tx
+        .update(results)
+        .set({ currentResultAttemptId: null })
+        .where(eq(results.id, fixture.target.id));
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      const [stale] = await tx
+        .select()
+        .from(results)
+        .where(eq(results.id, fixture.target.id));
+      expect(stale).toMatchObject({
+        ...fixture.pointers,
+        currentResultAttemptId: null,
+      });
+      const newer = await retirementPair(
+        tx,
+        reducerId,
+        fixture.target.id,
+        fixture.target.currentResultAttemptId!,
+      );
+      await tx
+        .update(results)
+        .set(fixture.pointers)
+        .where(eq(results.id, fixture.target.id));
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId, {
+        afterAttemptClassifications: async (candidate) => {
+          await candidate
+            .update(results)
+            .set(newer.pointers)
+            .where(eq(results.id, fixture.target.id));
+        },
+      });
+      const [after] = await tx
+        .select()
+        .from(results)
+        .where(eq(results.id, fixture.target.id));
+      expect(after).toMatchObject(newer.pointers);
+      const [rejected] = await tx
+        .select()
+        .from(resultClassifications)
+        .where(eq(resultClassifications.resultAttemptId, fixture.attempt.id));
+      expect(rejected).toMatchObject({
+        state: "rejected",
+        reasons: expect.arrayContaining(["ambiguous-rans-force-generation"]),
+      });
+    });
+  }, 60_000);
+
+  it.each(["periodic", "steady_equivalent"] as const)(
+    "preserves an accepted current %s URANS archive pair until archive supersession",
+    async (archiveRegime) => {
+      await withRetirementLedger(async (tx, reducerId) => {
+        const fixture = await retirementFixture(tx, reducerId);
+        const { id: _id, ...values } = fixture.attempt;
+        const [attempt] = await tx
+          .insert(resultAttempts)
+          .values({
+            ...values,
+            regime: "urans",
+            engineJobId: `${PREFIX}-archive-retirement`,
+            engineCaseSlug: "a0-archive-retirement",
+            evidencePayload: { fidelity: "urans_precalc" },
+          })
+          .returning();
+        const [bundle] = await tx
+          .insert(solverEvidenceArtifacts)
+          .values({
+            resultId: fixture.target.id,
+            resultAttemptId: attempt.id,
+            airfoilId,
+            engineJobId: attempt.engineJobId,
+            engineCaseSlug: attempt.engineCaseSlug,
+            aoaDeg: 0,
+            kind: "engine_bundle",
+            storageKey: `${PREFIX}/archive-retirement/evidence.tar.zst`,
+            mimeType: "application/zstd",
+            sha256: "d".repeat(64),
+            byteSize: 256,
+          })
+          .returning();
+        const [blob] = await tx
+          .insert(solverEvidenceBlobs)
+          .values({
+            backend: "gcs",
+            bucket: `${PREFIX}-test-bucket`,
+            objectKey: `${PREFIX}/archive-retirement/evidence.tar.zst`,
+            generation: "1",
+            compression: "zstd",
+            mimeType: "application/zstd",
+            sha256: "d".repeat(64),
+            byteSize: 256,
+            crc32c: "AAAAAA==",
+            uncompressedTarSha256: "e".repeat(64),
+            uncompressedTarByteSize: 512,
+            verifiedAt: new Date(),
+          })
+          .returning();
+        const [archive] = await tx
+          .insert(solverEvidenceArchives)
+          .values({
+            resultId: fixture.target.id,
+            resultAttemptId: attempt.id,
+            sourceArtifactId: bundle.id,
+            blobId: blob.id,
+            state: "current",
+          })
+          .returning();
+        const pair = await retirementPair(
+          tx,
+          reducerId,
+          fixture.target.id,
+          attempt.id,
+          archive.id,
+          archiveRegime,
+        );
+        if (archiveRegime === "periodic") {
+          await tx.insert(resultMedia).values({
+            resultId: fixture.target.id,
+            resultAttemptId: attempt.id,
+            kind: "video",
+            field: "velocity_magnitude",
+            role: "instantaneous",
+            storageKey: `${PREFIX}/archive-retirement/velocity.mp4`,
+            mimeType: "video/mp4",
+            sha256: "f".repeat(64),
+            byteSize: 128,
+          });
+        }
+        await tx
+          .update(results)
+          .set(pair.pointers)
+          .where(eq(results.id, fixture.target.id));
+        await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+        const [accepted] = await tx
+          .select()
+          .from(results)
+          .where(eq(results.id, fixture.target.id));
+        expect(accepted).toMatchObject(pair.pointers);
+        const [rawVerdict] = await tx
+          .select()
+          .from(resultClassifications)
+          .where(eq(resultClassifications.resultAttemptId, attempt.id));
+        expect(rawVerdict.state).toBe("rejected");
+        const [archiveVerdict] = await tx
+          .select()
+          .from(resultClassifications)
+          .where(eq(resultClassifications.resultId, fixture.target.id));
+        expect(archiveVerdict.state).toBe("accepted");
+
+        await tx
+          .update(solverEvidenceArchives)
+          .set({ state: "superseded", supersededAt: new Date() })
+          .where(eq(solverEvidenceArchives.id, archive.id));
+        await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+        const [retired] = await tx
+          .select()
+          .from(results)
+          .where(eq(results.id, fixture.target.id));
+        expect(retired).toMatchObject({
+          currentResultAttemptId: null,
+          currentResultInterpretationId: null,
+          currentCanonicalSelectionId: null,
+        });
+        expect(
+          await tx
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, attempt.id)),
+        ).toEqual([attempt]);
+        expect(
+          await tx
+            .select()
+            .from(resultInterpretations)
+            .where(eq(resultInterpretations.id, pair.interpretation.id)),
+        ).toEqual([pair.interpretation]);
+        expect(
+          await tx
+            .select()
+            .from(resultCanonicalSelections)
+            .where(eq(resultCanonicalSelections.id, pair.selection.id)),
+        ).toEqual([pair.selection]);
+      });
+    },
+    60_000,
+  );
 
   it("rejects ambiguous raw RANS force generations in both attempt and result refreshes", async () => {
     const engineJobId = `${PREFIX}-ambiguous-rans-generation`;
