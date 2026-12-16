@@ -1,0 +1,659 @@
+import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { sql, type SQL } from "drizzle-orm";
+import { expect, vi } from "vitest";
+import { createClient, type DB } from "../src/client";
+import { analysisContentHash } from "../src/analysis-target";
+import { claimProgressiveCfdBatch, progressiveCfdUnitRecipeSql, type ProgressiveCfdLease } from "../src/progressive-cfd";
+import { progressiveCfdEffectiveBudgetSql } from "../src/progressive-cfd-budget-extension";
+import { recordProgressiveCfdEvidence } from "../src/progressive-cfd-evidence";
+import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
+import { recordProgressiveCfdRecoveryPlans } from "../src/progressive-cfd-numerical-recovery";
+import { acknowledgeProgressiveCfdExecutionStop, settleProgressiveCfdExecution } from "../src/progressive-cfd-settlement";
+import { bindProgressiveRemoteDispatch } from "../src/progressive-remote-dispatch";
+import { verifyProgressiveRemoteExecution } from "../src/progressive-remote-execution";
+import {
+  activeRegisteredShortWorkOnly, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
+  previewRegisteredShortWorkOnly, registeredShortWorkOnlyCandidateSql, registeredShortWorkOnlyStatus,
+} from "../src/registered-short-work-only";
+import { engineIdentityForSetup } from "../../../apps/sweeper/src/build-request";
+import { composeProgressiveCfdJob } from "../../../apps/sweeper/src/progressive-cfd-jobs";
+import { prepareProgressiveRemoteDispatch } from "../../../apps/sweeper/src/progressive-remote-admission";
+import { enableShortWork, previewShortWork } from "../../../apps/sweeper/src/short-work-window";
+import type { SimulationSetupSnapshot } from "../src/simulation-setup";
+import {
+  isolatedRegisteredShortWorkGroup as isolatedGroup,
+  rollbackRegisteredShortWork as rollback,
+} from "./registered-short-work-only-fixture";
+
+const TARGETED = "subsonic-fast-targeted-only-v1" as const;
+const V1 = "subsonic-fast-whole-group-v1" as const;
+export const registeredTargetedShortWorkScenarios = [
+  "signed policy and transitions", "complete groups and limits", "claim and dispatch rechecks", "activation races",
+] as const;
+type Scenario = typeof registeredTargetedShortWorkScenarios[number];
+type Scope = { campaignId: string; generationId: string; poolId: string };
+const ids = (values: string[]) => sql.join(values.map(id => sql`${id}::uuid`), sql`, `);
+const units = (db: DB, workId: string) => db.execute(sql`
+  SELECT to_jsonb(unit) AS value FROM progressive_cfd_units unit WHERE work_id=${workId}::uuid ORDER BY ordinal,id`);
+
+async function promiseFor(db: DB, solverId: string, jobId: string, leases: ProgressiveCfdLease[]) {
+  const promiseId = randomUUID();
+  await db.execute(sql`INSERT INTO sync_sweep_promises
+    (id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
+    SELECT ${promiseId}::uuid,${solverId}::uuid,airfoil_id,simulation_preset_revision_id,${leases.length},
+      clock_timestamp()+interval '1 hour' FROM sim_jobs WHERE id=${jobId}::uuid`);
+  for (const lease of leases) await db.execute(sql`INSERT INTO sync_sweep_promise_points
+    (promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg)
+    SELECT ${promiseId}::uuid,airfoil_id,simulation_preset_revision_id,${lease.alpha}
+    FROM sim_jobs WHERE id=${jobId}::uuid`);
+  return promiseId;
+}
+
+const claimOptions = (solverId: string) => ({
+  owner: "registered-targeted-short-work-fixture", leaseSeconds: 120, remoteSolverId: solverId,
+  solverBudgetVersion: 2, localTimeStepVersion: 1, allowPhysicalTime: true,
+});
+const composition = (solverId: string) => ({
+  cpuSlots: 96, remoteSolverId: solverId, solverBudgetVersion: 2, localTimeStepVersion: 1,
+  meshRecoveryVersion: 1, uransRecoveryVersion: 14,
+});
+
+// Snapshot the whole affected scheduling/evidence boundary, not just row counts:
+// refusal must not consume a claim, replace a plan, or manufacture a result.
+async function retained(db: DB, campaignId: string, solverId: string) {
+  const [snapshot] = await db.execute(sql`WITH own_units AS (
+    SELECT unit.* FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+    JOIN progressive_generations generation ON generation.id=work.generation_id
+    WHERE generation.campaign_id=${campaignId}::uuid
+  ), own_jobs AS (SELECT * FROM sim_jobs WHERE campaign_id=${campaignId}::uuid)
+  SELECT
+    (SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM own_units u) AS units,
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.unit_id IN(SELECT id FROM own_units)) AS attempts,
+    (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM progressive_cfd_recovery_plans p WHERE p.unit_id IN(SELECT id FROM own_units)) AS plans,
+    (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.attempt_token) FROM progressive_cfd_recovery_claims c
+      JOIN progressive_cfd_recovery_plans p ON p.id=c.recovery_plan_id WHERE p.unit_id IN(SELECT id FROM own_units)) AS claims,
+    (SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id) FROM own_jobs j) AS jobs,
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id IN(SELECT id FROM own_jobs)) AS raw,
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id IN(SELECT id FROM own_jobs)) AS results,
+    (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.attempt_token,e.result_attempt_id) FROM progressive_cfd_evidence e
+      WHERE e.attempt_token IN(SELECT a.token FROM progressive_cfd_attempts a WHERE a.unit_id IN(SELECT id FROM own_units))) AS evidence,
+    (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.sim_job_id) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id IN(SELECT id FROM own_jobs)) AS stops,
+    (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.sim_job_id) FROM progressive_remote_dispatches d WHERE d.solver_id=${solverId}::uuid) AS dispatches,
+    (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM sync_sweep_promises p WHERE p.registered_solver_id=${solverId}::uuid) AS promises,
+    (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.unit_id) FROM progressive_cfd_budget_extensions e WHERE e.unit_id IN(SELECT id FROM own_units)) AS extensions`);
+  return snapshot;
+}
+
+/** A genuine registered execution envelope and stopped parent, followed by the
+ * ordinary evidence linker, recovery planner and settlement. All raw rows are
+ * explicitly rejected fixture evidence; none is accepted or published. */
+async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverId: string,
+  remaining = [450, 450], variant: { ordinarySibling?: boolean } = {}) {
+  // Preferred-work admission requires 0 < Mach < 1. Build real stopped
+  // recovery history from the supported source; probe excluded Mach separately.
+  const isolated = await isolatedGroup(db, sourceWorkId, {
+    caseCount: remaining.length, budgetSeconds: Math.max(...remaining) + 1,
+  });
+  const leases = await claimProgressiveCfdBatch(db, { ...claimOptions(solverId), preferredWorkId: isolated.workId,
+    maximumUnits: remaining.length });
+  expect(leases).toHaveLength(remaining.length);
+  const composed = await composeProgressiveCfdJob(db, leases, composition(solverId));
+  const promiseId = await promiseFor(db, solverId, composed.jobId, leases);
+  const { envelope } = await bindProgressiveRemoteDispatch(db, { solverId, simJobId: composed.jobId, promiseId });
+  expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId, executionId: composed.jobId,
+    contentSignature: envelope.contentSignature })).toEqual(envelope);
+  expect(envelope.scope.units.map(unit => unit.unitId)).toEqual(leases.map(lease => lease.id));
+  expect(["simpleFoam", "rhoSimpleFoam", "rhoCentralFoam"]).toContain(composed.request.solver?.flow_solver_family);
+  await db.execute(sql`UPDATE sim_jobs SET status='running',engine_job_id=id::text,engine_state='running'
+    WHERE id=${composed.jobId}::uuid`);
+  const evidenceIds: string[] = [];
+  for (const [index, lease] of leases.entries()) {
+    const spent = Math.max(...remaining) + 1 - remaining[index]!;
+    const [raw] = await db.execute(sql`INSERT INTO result_attempts
+      (result_id,airfoil_id,bc_id,simulation_preset_revision_id,sim_job_id,engine_job_id,aoa_deg,
+        regime,status,source,valid_for_polar,converged,evidence_payload)
+      SELECT cell.id,cell.airfoil_id,cell.bc_id,cell.simulation_preset_revision_id,${composed.jobId}::uuid,
+        ${composed.jobId},cell.aoa_deg,'rans','failed','queued',false,false,
+        ${JSON.stringify({ solver_active_seconds: spent, failure_disposition: variant.ordinarySibling && index === leases.length - 1 ? "infrastructure" : "hard_solver",
+          error: "isolated rejected registered targeted-recovery fixture" })}::jsonb
+      FROM results cell WHERE cell.sim_job_id=${composed.jobId}::uuid AND cell.aoa_deg=${lease.alpha} RETURNING id`);
+    expect(raw).toBeDefined();
+    evidenceIds.push(String(raw.id));
+  }
+  expect(await recordProgressiveCfdEvidence(db, { simJobId: composed.jobId, engineJobId: composed.jobId,
+    resultAttemptIds: evidenceIds })).toMatchObject({ progressive: true, linked: leases.length });
+  await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: composed.jobId, proof: {
+    version: 1, job_id: composed.jobId, execution_stopped: true, producer_stopped: true,
+    namespace_verified: true, remaining: [], observed_at: new Date().toISOString(), error: null, fence: "terminal_result",
+  } });
+  await db.execute(sql`UPDATE sim_jobs SET status='failed',engine_state='failed',"ingestedAt"=clock_timestamp()
+    WHERE id=${composed.jobId}::uuid`);
+  const expectedPlans = leases.length - (variant.ordinarySibling ? 1 : 0);
+  expect(await recordProgressiveCfdRecoveryPlans(db, composed.jobId)).toBe(expectedPlans);
+  expect(await settleProgressiveCfdExecution(db, composed.jobId)).toMatchObject({ retry: leases.length, complete: 0 });
+  await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
+  await db.execute(sql`UPDATE progressive_cfd_units SET retry_after=NULL WHERE work_id=${isolated.workId}::uuid`);
+  const plans = await db.execute(sql`SELECT * FROM progressive_cfd_recovery_plans WHERE unit_id IN (${ids(leases.map(lease => lease.id))}) ORDER BY unit_id,ordinal`);
+  expect(plans).toHaveLength(expectedPlans);
+  expect(plans.every(plan => plan.scope === "targeted" && plan.parent_job_id === composed.jobId)).toBe(true);
+  expect(await db.execute(sql`SELECT active_budget_seconds-active_seconds AS remaining FROM progressive_cfd_units
+    WHERE work_id=${isolated.workId}::uuid ORDER BY ordinal`)).toEqual(remaining.map(value => ({ remaining: value })));
+  const reference = variant.ordinarySibling ? null : await rollback(db, async connection => {
+    const recovery = await claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), preferredWorkId: isolated.workId,
+      maximumUnits: remaining.length });
+    expect(recovery.map(lease => lease.id)).toEqual(leases.map(lease => lease.id));
+    return (await composeProgressiveCfdJob(connection, recovery, composition(solverId))).request;
+  });
+  return { ...isolated, leases, composed, promiseId, envelope, evidenceIds, plans, reference };
+}
+
+type Group = Awaited<ReturnType<typeof targetedGroup>>;
+type Activate = (db: DB, policy?: typeof TARGETED | typeof V1) => Promise<NonNullable<Awaited<ReturnType<typeof enableRegisteredShortWorkOnly>>>>;
+
+async function assertWaiting(db: DB, scope: Scope, solverId: string, label: string) {
+  const before = await retained(db, scope.campaignId, solverId);
+  const result = await prepareProgressiveRemoteDispatch(db, solverId);
+  expect(result.kind, label).toBe("waiting");
+  expect(await retained(db, scope.campaignId, solverId), label).toEqual(before);
+}
+
+async function assertPrepared(db: DB, solverId: string, group: Group, remaining: number[]) {
+  const beforePlans = await db.execute(sql`SELECT * FROM progressive_cfd_recovery_plans WHERE parent_job_id=${group.composed.jobId}::uuid ORDER BY unit_id,ordinal`);
+  const beforeEvidence = await db.execute(sql`SELECT to_jsonb(a) AS raw,to_jsonb(e) AS evidence
+    FROM result_attempts a JOIN progressive_cfd_evidence e ON e.result_attempt_id=a.id
+    WHERE a.sim_job_id=${group.composed.jobId}::uuid ORDER BY a.id`);
+  const prepared = await prepareProgressiveRemoteDispatch(db, solverId);
+  if (prepared.kind !== "prepared") throw new Error(prepared.reason);
+  const { envelope } = prepared;
+  expect(envelope.scope.stage).toBe(2);
+  expect(envelope.scope.generationId).toBe(group.generationId);
+  expect(envelope.scope.targetId).toBe(group.targetId);
+  expect(envelope.scope.units.map(unit => unit.unitId)).toEqual(group.leases.map(lease => lease.id));
+  expect(envelope.scope.units.map(unit => unit.activeBudgetSeconds)).toEqual(remaining);
+  expect(envelope.scope.units.reduce((total, unit) => total + unit.activeBudgetSeconds, 0)).toBeLessThanOrEqual(3600);
+  expect(envelope.scope.continuation ?? null).toBeNull();
+  expect(envelope.request.continue_from ?? null).toBeNull();
+  expect(envelope.request.aoa?.angles).toEqual([...group.leases.map(lease => lease.alpha)].sort((a, b) => a - b));
+  expect(envelope.scope.units.every(unit => unit.activeBudgetSeconds > 0)).toBe(true);
+  expect(group.reference).not.toBeNull();
+  expect({ ...envelope.request, execution_id: group.reference!.execution_id }).toEqual(group.reference);
+  expect(envelope.request.resources).toMatchObject({ case_concurrency: 1 });
+  expect(envelope.request.expected_solver_budget_version).toBe(2);
+  const claims = await db.execute(sql`SELECT claim.recovery_plan_id,plan.unit_id,plan.parent_job_id,plan.recipe,
+    attempt.token,attempt.sim_job_id,attempt.active_seconds
+    FROM progressive_cfd_recovery_claims claim JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id
+    JOIN progressive_cfd_attempts attempt ON attempt.token=claim.attempt_token WHERE attempt.sim_job_id=${envelope.scope.executionId}::uuid
+    ORDER BY plan.unit_id`);
+  expect(claims).toHaveLength(remaining.length);
+  expect(claims.map(claim => claim.recovery_plan_id).sort()).toEqual(group.plans.map(plan => plan.id).sort());
+  expect(claims.every(claim => claim.parent_job_id === group.composed.jobId && Number(claim.active_seconds) === 0)).toBe(true);
+  expect(new Set(claims.map(claim => analysisContentHash(claim.recipe))).size).toBe(1);
+  expect((await bindProgressiveRemoteDispatch(db, { solverId, simJobId: envelope.scope.executionId,
+    promiseId: envelope.promiseId })).envelope).toEqual(envelope);
+  expect(await db.execute(sql`SELECT * FROM progressive_cfd_recovery_plans WHERE parent_job_id=${group.composed.jobId}::uuid ORDER BY unit_id,ordinal`)).toEqual(beforePlans);
+  expect(await db.execute(sql`SELECT to_jsonb(a) AS raw,to_jsonb(e) AS evidence
+    FROM result_attempts a JOIN progressive_cfd_evidence e ON e.result_attempt_id=a.id
+    WHERE a.sim_job_id=${group.composed.jobId}::uuid ORDER BY a.id`)).toEqual(beforeEvidence);
+  expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${envelope.scope.executionId}::uuid`)).toEqual([]);
+  return prepared;
+}
+
+async function policyAndTransitions(db: DB, scope: Scope, solverId: string, until: Date, activate: Activate,
+  cli: (args: string[]) => Promise<unknown>) {
+  const ordinary = await previewRegisteredShortWorkOnly(db, solverId, until);
+  const [solver] = await db.execute(sql`SELECT instance_id,instance_name,credential_version,build_version,
+    cpu_capacity,cpu_budget,max_active_polar_promises FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+  const legacyPlan = {
+    version: 1, policy: V1, solverId, workerInstanceId: String(solver.instance_id), workerName: String(solver.instance_name),
+    credentialVersion: Number(solver.credential_version), workerBuild: solver.build_version == null ? null : String(solver.build_version),
+    cpuCapacity: Number(solver.cpu_capacity), cpuBudget: Number(solver.cpu_budget),
+    maxActivePolarPromises: Number(solver.max_active_polar_promises), expiresAt: until.toISOString(),
+    maxActiveSeconds: 3600, maxCases: 4,
+  };
+  expect(ordinary.plan).toEqual(legacyPlan);
+  expect(ordinary.planSha256).toBe(analysisContentHash(legacyPlan));
+  expect(ordinary.planSha256).toBe(analysisContentHash(ordinary.plan));
+  expect(await previewRegisteredShortWorkOnly(db, solverId, until, V1)).toEqual(ordinary);
+  const targeted = await previewRegisteredShortWorkOnly(db, solverId, until, TARGETED);
+  expect(targeted.plan).toEqual({ ...ordinary.plan, policy: TARGETED });
+  expect(targeted.planSha256).toBe(analysisContentHash(targeted.plan));
+  expect(targeted.planSha256).not.toBe(ordinary.planSha256);
+  expect(await cli(["preview", "--solver", solverId, "--until", until.toISOString()])).toEqual(ordinary);
+  expect(await cli(["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED])).toEqual(targeted);
+  for (const policy of ["", "targeted", "subsonic-fast-targeted-only-v2", null, {}, true]) {
+    await expect(previewRegisteredShortWorkOnly(db, solverId, until, policy as never)).rejects.toThrow(/policy|mode/i);
+  }
+  await expect(enableRegisteredShortWorkOnly(db, solverId, until, ordinary.planSha256, TARGETED)).rejects.toThrow(/preview changed/i);
+  await expect(enableRegisteredShortWorkOnly(db, solverId, until, targeted.planSha256)).rejects.toThrow(/preview changed/i);
+  for (const args of [
+    ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", "unknown"],
+    ["status", "--solver", solverId, "--policy", TARGETED],
+    ["end", "--solver", solverId, "--window", randomUUID(), "--policy", TARGETED],
+    ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--work", randomUUID()],
+    ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--max-seconds", "7200"],
+    ["enable", "--solver", solverId, "--until", until.toISOString(), "--expect-sha256", ordinary.planSha256, "--policy", TARGETED],
+    ["enable", "--solver", solverId, "--until", until.toISOString(), "--expect-sha256", targeted.planSha256],
+    ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--window", randomUUID()],
+    ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--expect-sha256", targeted.planSha256],
+    ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--solver", randomUUID()],
+    ["enable", "--solver", solverId, "--until", until.toISOString(), "--policy", TARGETED, "--window", randomUUID(), "--expect-sha256", targeted.planSha256],
+    ["preview", "--solver", solverId, "--until", until.toISOString(), "--policy", V1, "--policy", TARGETED],
+  ]) await expect(cli(args), args.join(" ")).rejects.toThrow();
+  for (const change of [
+    sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${solverId}::uuid`,
+    sql`UPDATE registered_remote_solvers SET auth_token_hash=NULL WHERE id=${solverId}::uuid`,
+    sql`UPDATE registered_remote_solvers SET credential_version=0 WHERE id=${solverId}::uuid`,
+    sql`UPDATE registered_remote_solvers SET last_heartbeat_at=clock_timestamp()-interval '3 minutes' WHERE id=${solverId}::uuid`,
+    sql`UPDATE sync_api_settings SET enabled=false WHERE id=1`,
+    sql`UPDATE sync_api_settings SET remote_solver_enabled=true WHERE id=1`,
+  ]) await rollback(db, async tx => {
+    await tx.execute(change);
+    await expect(previewRegisteredShortWorkOnly(tx, solverId, until, TARGETED)).rejects.toThrow(/authenticated hub registration/i);
+  });
+  const [head] = await db.execute(sql`SELECT work.id,pool.routing_key FROM progressive_work work
+    JOIN solver_execution_pools pool ON pool.id=${scope.poolId}::uuid
+    WHERE work.generation_id=${scope.generationId}::uuid AND work.stage=2 ORDER BY work.id LIMIT 1`);
+  const preference = { solverId, workId: String(head.id), pool: String(head.routing_key), maxActiveSeconds: 3600 };
+  // The existing one-shot preview requires an already materialized recipe.
+  // Match its registered E2E setup, retiring only these unsubmitted fixture
+  // claims; retain the genuine execution revision and all source unit values.
+  const materialization = await claimProgressiveCfdBatch(db, { ...claimOptions(solverId), preferredWorkId: preference.workId });
+  expect(materialization.length).toBeGreaterThan(0);
+  await materializeProgressiveCfdExecution(db, materialization[0]!);
+  await db.transaction(async tx => {
+    for (const lease of materialization) {
+      await tx.execute(sql`DELETE FROM progressive_cfd_attempts WHERE token=${lease.token}::uuid AND unit_id=${lease.id}::uuid AND sim_job_id IS NULL`);
+      await tx.execute(sql`UPDATE progressive_cfd_units SET state='pending',attempts=attempts-1,
+        lease_owner=NULL,lease_token=NULL,lease_until=NULL WHERE id=${lease.id}::uuid AND lease_token=${lease.token}::uuid`);
+    }
+  });
+  const preferred = await previewShortWork(db, preference);
+  expect(preferred).not.toBeNull();
+  await rollback(db, async tx => {
+    await enableShortWork(tx, preference, analysisContentHash(preferred), new Date(Date.now() + 1800_000));
+    await expect(previewRegisteredShortWorkOnly(tx, solverId, until, TARGETED)).rejects.toThrow(/other short-work preference/i);
+  });
+  try {
+    process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+    await expect(previewRegisteredShortWorkOnly(db, solverId, until, TARGETED)).rejects.toThrow(/hub role/i);
+  } finally { process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub"; }
+  const old = await enableRegisteredShortWorkOnly(db, solverId, until, ordinary.planSha256);
+  expect(old).toMatchObject({ current: true, plan: ordinary.plan, plan_sha256: ordinary.planSha256 });
+  await expect(enableRegisteredShortWorkOnly(db, solverId, until, targeted.planSha256, TARGETED)).rejects.toThrow(/already has/i);
+  await endRegisteredShortWorkOnly(db, solverId, String(old!.id));
+  const historical = await db.execute(sql`SELECT * FROM registered_short_work_only_windows WHERE id=${String(old!.id)}::uuid`);
+  expect(await enableRegisteredShortWorkOnly(db, solverId, until, ordinary.planSha256)).toMatchObject({ id: old!.id, current: false });
+  const opened = await cli(["enable", "--solver", solverId, "--until", until.toISOString(),
+    "--expect-sha256", targeted.planSha256, "--policy", TARGETED]) as NonNullable<Awaited<ReturnType<typeof enableRegisteredShortWorkOnly>>>;
+  expect(opened).toMatchObject({ current: true, plan: { policy: TARGETED, maxCases: 4, maxActiveSeconds: 3600 } });
+  expect(await activeRegisteredShortWorkOnly(db, solverId)).toMatchObject({ id: opened.id, plan: opened.plan });
+  await assertWaiting(db, scope, solverId, "targeted mode never falls through to untouched ordinary FAST work");
+  await expect(enableShortWork(db, preference, analysisContentHash(preferred), new Date(Date.now() + 1800_000)))
+    .rejects.toThrow(/short-work-only mode/i);
+  expect(await db.execute(sql`SELECT * FROM registered_short_work_only_windows WHERE id=${String(old!.id)}::uuid`)).toEqual(historical);
+  await endRegisteredShortWorkOnly(db, solverId, String(opened.id));
+  expect(await enableRegisteredShortWorkOnly(db, solverId, new Date(String((opened.plan as { expiresAt: string }).expiresAt)),
+    String(opened.plan_sha256), TARGETED)).toMatchObject({ id: opened.id, current: false });
+
+  // Existing assignment replay and end/expiry preserve the exact signed job.
+  await rollback(db, async tx => {
+    const prior = await prepareProgressiveRemoteDispatch(tx, solverId);
+    if (prior.kind !== "prepared") throw new Error(prior.reason);
+    const before = await retained(tx, scope.campaignId, solverId);
+    const window = await activate(tx);
+    expect(await retained(tx, scope.campaignId, solverId)).toEqual(before);
+    expect((await bindProgressiveRemoteDispatch(tx, { solverId, simJobId: prior.envelope.scope.executionId,
+      promiseId: prior.envelope.promiseId })).envelope).toEqual(prior.envelope);
+    await endRegisteredShortWorkOnly(tx, solverId, String(window.id));
+    expect(await retained(tx, scope.campaignId, solverId)).toEqual(before);
+  });
+  await rollback(db, async tx => {
+    const window = await activate(tx);
+    await tx.execute(sql`UPDATE registered_short_work_only_windows SET opened_at=clock_timestamp()-interval '2 minutes',
+      expires_at=clock_timestamp()-interval '1 second' WHERE id=${String(window.id)}::uuid`);
+    expect((await registeredShortWorkOnlyStatus(tx, solverId))?.current).toBe(false);
+    const normal = await prepareProgressiveRemoteDispatch(tx, solverId);
+    expect(normal.kind).toBe("prepared");
+  });
+}
+
+async function groupLimits(db: DB, scope: Scope, solverId: string, sourceWorkId: string, activate: Activate) {
+  for (const remaining of [[900], [450, 400], [300, 250, 100], [900, 900, 900, 900]]) await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId, remaining);
+    await activate(tx);
+    await assertPrepared(tx, solverId, group, remaining);
+  });
+  for (const remaining of [[1800, 1800.001], [100, 100, 100, 100, 100]]) await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId, remaining);
+    await activate(tx);
+    const before = await units(tx, group.workId);
+    await assertWaiting(tx, scope, solverId, `whole group with allocations ${remaining.join(",")}`);
+    expect(await units(tx, group.workId)).toEqual(before);
+  });
+  await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId, [400, 400]);
+    const before = await retained(tx, scope.campaignId, solverId);
+    const targetBefore = await tx.execute(sql`SELECT to_jsonb(target) AS value
+      FROM polar_analysis_targets target WHERE id=${group.targetId}`);
+    // Isolate the Mach predicate using a query-local target projection. The
+    // parent, units, plans, budgets, owner and history are the genuine fixture
+    // rows above. Preferred-work admission would refuse Mach 0 and >=1 before
+    // this guard is exercised. Do not invent execution history for those states
+    // or let a separate campaign-stage barrier mask the Mach boundary.
+    for (const mach of [null, -0.001, 0, 0.999, 1, 1.001, 3]) {
+      const [row] = await tx.execute(sql`WITH polar_analysis_targets AS (
+        SELECT id,${mach}::double precision AS mach FROM public.polar_analysis_targets
+        WHERE id=${group.targetId}
+      ) SELECT ${registeredShortWorkOnlyCandidateSql({
+        policy: TARGETED, solverId, maximumCases: 4,
+        recipe: progressiveCfdUnitRecipeSql(), budget: progressiveCfdEffectiveBudgetSql(sql`unit`),
+        recoveryParent: sql`(SELECT parent_job_id FROM progressive_cfd_recovery_plans
+          WHERE unit_id=unit.id ORDER BY ordinal DESC LIMIT 1)`,
+        eligibleUnit: sql`unit.purpose='initial' AND unit.attempts BETWEEN 1 AND 3
+          AND (unit.retry_after IS NULL OR unit.retry_after<=clock_timestamp())
+          AND unit.lease_owner IS NULL AND unit.lease_token IS NULL AND unit.lease_until IS NULL`,
+        allowClaimed: sql`false`,
+      })} AS eligible FROM progressive_work work
+      JOIN progressive_generations generation ON generation.id=work.generation_id
+      JOIN progressive_cfd_units unit ON unit.work_id=work.id
+      WHERE work.id=${group.workId}::uuid ORDER BY unit.ordinal LIMIT 1`);
+      expect(row).toBeDefined();
+      expect(row.eligible, `Mach ${mach}`).toBe(mach !== null && mach >= 0 && mach < 1);
+    }
+    expect(await tx.execute(sql`SELECT to_jsonb(target) AS value
+      FROM polar_analysis_targets target WHERE id=${group.targetId}`)).toEqual(targetBefore);
+    expect(await retained(tx, scope.campaignId, solverId)).toEqual(before);
+    await activate(tx);
+    await assertPrepared(tx, solverId, group, [400, 400]);
+  });
+}
+
+async function appendPlan(db: DB, group: Group, options: { differentRecipe?: boolean; otherParent?: Group } = {}) {
+  const head = group.leases[0]!;
+  const [plan] = await db.execute(sql`INSERT INTO progressive_cfd_recovery_plans
+    (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,reason,recipe)
+    SELECT current.unit_id,2,source.parent_attempt_token,source.parent_job_id,source.diagnostic_attempt_id,
+      source.diagnostic_signature,'targeted','accepted_precalc',
+      ${options.differentRecipe ? sql`jsonb_set(current.recipe,'{solver,transientMaxCourant}','0.125'::jsonb)` : sql`current.recipe`}
+    FROM progressive_cfd_recovery_plans current JOIN progressive_cfd_recovery_plans source
+      ON source.unit_id=${options.otherParent?.leases[0]!.id ?? head.id}::uuid AND source.ordinal=1
+    WHERE current.unit_id=${head.id}::uuid AND current.ordinal=1 RETURNING *`);
+  expect(plan).toBeDefined();
+  return plan;
+}
+
+async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWorkId: string, activate: Activate) {
+  await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    await activate(tx);
+    const head = group.leases[0]!;
+    const changes: Array<[string, SQL]> = [
+      ["exhausted targeted gap", sql`UPDATE progressive_cfd_units SET state='gap',active_seconds=active_budget_seconds WHERE id=${head.id}::uuid`],
+      ["blocked sibling", sql`UPDATE progressive_cfd_units SET state='blocked',error='isolated blocked targeted sibling' WHERE id=${head.id}::uuid`],
+      ["deferred sibling", sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id=${head.id}::uuid`],
+      ["retry ceiling", sql`UPDATE progressive_cfd_units SET attempts=5 WHERE id=${head.id}::uuid`],
+      ["missing retry history", sql`UPDATE progressive_cfd_units SET attempts=2 WHERE id=${head.id}::uuid`],
+      ["zero remaining budget", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${head.id}::uuid`],
+      ["negative remaining budget", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds+1 WHERE id=${head.id}::uuid`],
+      ["foreign lease", sql`UPDATE progressive_cfd_units SET state='leased',lease_owner='foreign-targeted-fixture',
+        lease_token=${randomUUID()}::uuid,lease_until=clock_timestamp()+interval '1 hour' WHERE id=${head.id}::uuid`],
+      ["parent still running", sql`UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${group.composed.jobId}::uuid`],
+      ["wrong stopped engine identity", sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${group.composed.jobId}::uuid`],
+      ["changed registered credentials", sql`UPDATE registered_remote_solvers SET credential_version=credential_version+1 WHERE id=${solverId}::uuid`],
+      ["later campaign stage", sql`UPDATE progressive_generation_cohorts SET stage=3 WHERE generation_id=${group.generationId}::uuid`],
+    ];
+    for (const [label, change] of changes) await rollback(tx, async connection => {
+      await connection.execute(change);
+      await assertWaiting(connection, scope, solverId, label);
+    });
+    await rollback(tx, async connection => {
+      const before = await retained(connection, scope.campaignId, solverId);
+      expect(await claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), maximumUnits: 1 })).toEqual([]);
+      expect(await claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), allowPhysicalTime: false })).toEqual([]);
+      await expect(claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), preferredWorkId: group.workId }))
+        .rejects.toThrow(/work preference/i);
+      expect(await retained(connection, scope.campaignId, solverId)).toEqual(before);
+    });
+    await rollback(tx, async connection => {
+      await appendPlan(connection, group, { differentRecipe: true });
+      await assertWaiting(connection, scope, solverId, "mixed effective recipes refuse the complete group");
+    });
+    for (const state of ["pending", "claimed", "consumed"] as const) await rollback(tx, async connection => {
+      // Adversarial scheduling metadata: the exclusion must hold even when the
+      // extension's remaining allowance would still fit the short-work cap.
+      await connection.execute(sql`INSERT INTO progressive_cfd_budget_extensions
+        (unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,source_engine_job_id,
+          source_engine_case_slug,extension_seconds,policy_version,state,claim_attempt_token,claimed_at,consumed_at)
+        SELECT unit_id,parent_attempt_token,diagnostic_attempt_id,diagnostic_signature,parent_job_id::text,
+          'isolated-unavailable-checkpoint',1,'progressive-fast-budget-extension-v1',${state},
+          ${state === "pending" ? sql`NULL` : sql`parent_attempt_token`},
+          ${state === "pending" ? sql`NULL` : sql`clock_timestamp()`},
+          ${state === "consumed" ? sql`clock_timestamp()` : sql`NULL`}
+        FROM progressive_cfd_recovery_plans WHERE unit_id=${head.id}::uuid AND ordinal=1`);
+      await assertWaiting(connection, scope, solverId, `checkpoint extension ${state}`);
+    });
+    // Final binding must pin the plan claim, even when a new current plan has
+    // byte-identical recipe/parent values and only its immutable identity differs.
+    await rollback(tx, async connection => {
+      const leases = await claimProgressiveCfdBatch(connection, claimOptions(solverId));
+      expect(leases).toHaveLength(2);
+      const composed = await composeProgressiveCfdJob(connection, leases, composition(solverId));
+      const promiseId = await promiseFor(connection, solverId, composed.jobId, leases);
+      await appendPlan(connection, group);
+      const before = await retained(connection, scope.campaignId, solverId);
+      await expect(bindProgressiveRemoteDispatch(connection, { solverId, simJobId: composed.jobId, promiseId }))
+        .rejects.toThrow(/short.work.only|whole|targeted|unchanged/i);
+      expect(await retained(connection, scope.campaignId, solverId)).toEqual(before);
+    });
+  });
+  await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    const otherParent = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    await tx.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE work_id=${otherParent.workId}::uuid`);
+    await appendPlan(tx, group, { otherParent });
+    await activate(tx);
+    await assertWaiting(tx, scope, solverId, "mixed current parent identities refuse the entire group");
+  });
+  await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    await activate(tx);
+    const leases = await claimProgressiveCfdBatch(tx, claimOptions(solverId));
+    expect(leases).toHaveLength(2);
+    const composed = await composeProgressiveCfdJob(tx, leases, composition(solverId));
+    const promiseId = await promiseFor(tx, solverId, composed.jobId, leases);
+    const changes: Array<[string, SQL]> = [
+      ["post-claim retry deferral", sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour' WHERE id=${leases[0]!.id}::uuid`],
+      ["post-claim exhaustion", sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds WHERE id=${leases[0]!.id}::uuid`],
+      ["post-claim parent restart", sql`UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${group.composed.jobId}::uuid`],
+      ["post-claim registration rotation", sql`UPDATE registered_remote_solvers SET credential_version=credential_version+1 WHERE id=${solverId}::uuid`],
+    ];
+    for (const [label, change] of changes) await rollback(tx, async connection => {
+      await connection.execute(change);
+      const before = await retained(connection, scope.campaignId, solverId);
+      await expect(bindProgressiveRemoteDispatch(connection, { solverId, simJobId: composed.jobId, promiseId }), label)
+        .rejects.toThrow(/short.work.only|whole|targeted|unchanged/i);
+      expect(await retained(connection, scope.campaignId, solverId), label).toEqual(before);
+    });
+    // The exact unchanged candidate is still dispatchable after every refused
+    // race is rolled back; negative cases cannot mask an invalid base fixture.
+    const bound = await bindProgressiveRemoteDispatch(tx, { solverId, simJobId: composed.jobId, promiseId });
+    expect(bound.envelope.scope.units.map(unit => unit.unitId)).toEqual(group.leases.map(lease => lease.id));
+  });
+  await rollback(db, async tx => {
+    await targetedGroup(tx, scope, sourceWorkId, solverId, [450, 450], { ordinarySibling: true });
+    await activate(tx);
+    await assertWaiting(tx, scope, solverId, "a targeted plan and ordinary retry cannot form a shortened group");
+  });
+  // A claimant used before activation can compose a subset. The last binder
+  // must refuse the missing pending sibling and also an omitted blocked sibling.
+  for (const blocked of [false, true]) await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    if (blocked) await tx.execute(sql`UPDATE progressive_cfd_units SET state='blocked' WHERE id=${group.leases[1]!.id}::uuid`);
+    const leases = await claimProgressiveCfdBatch(tx, { ...claimOptions(solverId), preferredWorkId: group.workId, maximumUnits: 1 });
+    expect(leases).toHaveLength(1);
+    const composed = await composeProgressiveCfdJob(tx, leases, composition(solverId));
+    const promiseId = await promiseFor(tx, solverId, composed.jobId, leases);
+    await activate(tx);
+    const before = await retained(tx, scope.campaignId, solverId);
+    await expect(bindProgressiveRemoteDispatch(tx, { solverId, simJobId: composed.jobId, promiseId }))
+      .rejects.toThrow(/short.work.only|whole|targeted|unchanged/i);
+    expect(await retained(tx, scope.campaignId, solverId)).toEqual(before);
+  });
+}
+
+async function activationRaces(db: DB, observer: DB, scope: Scope, solverId: string, sourceWorkId: string,
+  activate: Activate) {
+  // Activation is invisible to the claimant until commit. The final owner lock
+  // must see it and roll back every ordinary claim, job and promise atomically.
+  const [actor] = await observer.execute(sql`SELECT pg_backend_pid() AS pid`);
+  const before = await retained(db, scope.campaignId, solverId);
+  let dispatch: ReturnType<typeof prepareProgressiveRemoteDispatch> | undefined;
+  let windowId: string | undefined;
+  try {
+    await db.transaction(async raw => {
+      const tx = raw as unknown as DB;
+      windowId = String((await activate(tx)).id);
+      const [holder] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+      dispatch = rollback(observer, connection => prepareProgressiveRemoteDispatch(connection, solverId));
+      void dispatch.catch(() => {});
+      await vi.waitFor(async () => {
+        const [blocked] = await db.execute(sql`SELECT ${Number(holder.pid)}::int=ANY(pg_blocking_pids(${Number(actor.pid)}::int)) AS held`);
+        expect(blocked.held).toBe(true);
+      }, { timeout: 8000, interval: 25 });
+    });
+    expect((await dispatch)?.kind).toBe("waiting");
+    expect(await retained(db, scope.campaignId, solverId)).toEqual(before);
+  } finally {
+    try { if (dispatch) await dispatch; }
+    finally { if (windowId) await endRegisteredShortWorkOnly(db, solverId, windowId); }
+  }
+  // An old repeatable-read snapshot cannot bind a newly disallowed ordinary
+  // execution after activation, even when registration values are unchanged.
+  windowId = undefined;
+  try {
+    await expect(observer.transaction(async raw => {
+      const tx = raw as unknown as DB;
+      await tx.execute(sql`SELECT id FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+      windowId = String((await activate(db)).id);
+      await prepareProgressiveRemoteDispatch(tx, solverId);
+    }, { isolationLevel: "repeatable read" })).rejects.toThrow(/serialize/i);
+    expect(await retained(db, scope.campaignId, solverId)).toEqual(before);
+  } finally { if (windowId) await endRegisteredShortWorkOnly(db, solverId, windowId); }
+
+  // Lock one real member from a separate connection. SKIP LOCKED must not turn
+  // the remainder into a shortened targeted group.
+  const group = await targetedGroup(db, scope, sourceWorkId, solverId);
+  const window = await activate(db);
+  try {
+    await db.transaction(async holder => {
+      await holder.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${group.leases[0]!.id}::uuid FOR UPDATE`);
+      await rollback(observer, async connection => {
+        const beforeClaim = await retained(connection, scope.campaignId, solverId);
+        expect(await claimProgressiveCfdBatch(connection, claimOptions(solverId)),
+          "the claimant must not return a partial targeted group after SKIP LOCKED").toEqual([]);
+        expect(await retained(connection, scope.campaignId, solverId)).toEqual(beforeClaim);
+      });
+      await assertWaiting(observer, scope, solverId, "locked sibling cannot be trimmed at claim time");
+    });
+    await rollback(db, tx => assertPrepared(tx, solverId, group, [450, 450]));
+  } finally { await endRegisteredShortWorkOnly(db, solverId, String(window.id)); }
+}
+
+/** Runs inside the existing isolated campaign/registered-admission E2E suite.
+ * It uses that suite's campaign cleanup; no profiles, grants or solver evidence
+ * outside its own campaign are changed. Execution belongs to the parent run. */
+export async function verifyRegisteredTargetedShortWorkOnly(db: DB, scope: Scope, databaseUrl: string,
+  scenario: Scenario) {
+  const solverId = randomUUID();
+  const observer = createClient({ url: databaseUrl, max: 1 });
+  const [setting] = await db.execute(sql`SELECT enabled FROM sync_api_settings WHERE id=1`);
+  const [permission] = await db.execute(sql`SELECT can_fetch FROM sync_api_permissions WHERE data_type='sweeps'`);
+  const [source] = await db.execute(sql`SELECT work.id,revision.snapshot,pool.routing_key
+    FROM progressive_work work JOIN progressive_generation_targets target
+      ON target.generation_id=work.generation_id AND target.target_id=work.target_id
+    JOIN simulation_preset_revisions revision ON revision.id=target.revision_id
+    JOIN solver_execution_pools pool ON pool.id=${scope.poolId}::uuid
+    WHERE work.generation_id=${scope.generationId}::uuid AND work.stage=2 ORDER BY work.id LIMIT 1`);
+  if (!source) throw new Error("Missing registered targeted-admission source scope");
+  const sourceWorkId = String(source.id);
+  const sourceUnits = await units(db, sourceWorkId);
+  const [clock] = await db.execute(sql`SELECT clock_timestamp() AS at`);
+  const until = new Date(new Date(clock.at as Date | string).getTime() + 6 * 86400_000);
+  let sequence = 0;
+  const activate: Activate = async (connection, policy = TARGETED) => {
+    const expiry = new Date(until.getTime() + ++sequence);
+    const preview = await previewRegisteredShortWorkOnly(connection, solverId, expiry, policy);
+    const window = await enableRegisteredShortWorkOnly(connection, solverId, expiry, preview.planSha256, policy);
+    expect(window).toMatchObject({ current: true, plan: preview.plan, plan_sha256: preview.planSha256 });
+    return window!;
+  };
+  const capability = {
+    version: 1, meshRecoveryVersion: 1, solverBudgetVersion: 2, uransRecoveryVersion: 14, localTimeStepVersion: 1,
+    executionPools: [String(source.routing_key)], engine: engineIdentityForSetup(source.snapshot as SimulationSetupSnapshot),
+  };
+  const role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+  process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+  const cli = async (args: string[]): Promise<unknown> => {
+    const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx",
+      fileURLToPath(new URL("../src/registered-short-work-only-cli.ts", import.meta.url)), ...args], {
+      cwd: fileURLToPath(new URL("../../../", import.meta.url)), timeout: 20_000,
+      env: { ...process.env, DATABASE_URL: databaseUrl, AIRFOILFOAM_DEPLOYMENT_ROLE: "hub" },
+    });
+    return JSON.parse(stdout);
+  };
+  try {
+    await db.execute(sql`UPDATE sync_api_settings SET enabled=true WHERE id=1`);
+    await db.execute(sql`INSERT INTO sync_api_permissions(data_type,can_fetch) VALUES('sweeps',true)
+      ON CONFLICT(data_type) DO UPDATE SET can_fetch=true`);
+    await db.execute(sql`INSERT INTO registered_remote_solvers
+      (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,
+        auth_token_hash,credential_version,last_heartbeat_at,metadata)
+      VALUES(${solverId}::uuid,${solverId},'registered targeted short-work fixture',96,96,96,
+        ${"e".repeat(64)},1,clock_timestamp(),jsonb_build_object('progressiveExecution',${JSON.stringify(capability)}::jsonb,
+          'progressiveExecutionObservedAt',clock_timestamp()))`);
+    switch (scenario) {
+      case "signed policy and transitions": await policyAndTransitions(db, scope, solverId, until, activate, cli); break;
+      case "complete groups and limits": await groupLimits(db, scope, solverId, sourceWorkId, activate); break;
+      case "claim and dispatch rechecks": {
+        await dispatchRechecks(db, scope, solverId, sourceWorkId, activate);
+        await rollback(db, async tx => {
+          const peer = randomUUID();
+          await tx.execute(sql`INSERT INTO registered_remote_solvers
+            (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,
+              auth_token_hash,credential_version,last_heartbeat_at,metadata)
+            SELECT ${peer}::uuid,${peer},'other targeted execution owner',cpu_capacity,cpu_budget,max_active_polar_promises,
+              ${"f".repeat(64)},credential_version,clock_timestamp(),metadata
+            FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+          const foreign = await targetedGroup(tx, scope, sourceWorkId, peer);
+          await activate(tx);
+          await assertWaiting(tx, scope, solverId, "a current targeted plan retains its foreign execution owner");
+          const peerUntil = new Date(until.getTime() + 1000);
+          const preview = await previewRegisteredShortWorkOnly(tx, peer, peerUntil, TARGETED);
+          await enableRegisteredShortWorkOnly(tx, peer, peerUntil, preview.planSha256, TARGETED);
+          await assertPrepared(tx, peer, foreign, [450, 450]);
+        });
+        break;
+      }
+      case "activation races": await activationRaces(db, observer.db, scope, solverId, sourceWorkId, activate); break;
+    }
+    expect(await units(db, sourceWorkId)).toEqual(sourceUnits);
+  } finally {
+    try {
+      const current = await registeredShortWorkOnlyStatus(db, solverId);
+      if (current?.current) await endRegisteredShortWorkOnly(db, solverId, String(current.id));
+      await db.execute(sql`DELETE FROM progressive_remote_dispatches WHERE solver_id=${solverId}::uuid`);
+      await db.execute(sql`DELETE FROM sync_sweep_promises WHERE registered_solver_id=${solverId}::uuid`);
+      await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+      await db.execute(sql`UPDATE sync_api_settings SET enabled=${Boolean(setting.enabled)} WHERE id=1`);
+      if (permission) await db.execute(sql`UPDATE sync_api_permissions SET can_fetch=${Boolean(permission.can_fetch)} WHERE data_type='sweeps'`);
+      else await db.execute(sql`DELETE FROM sync_api_permissions WHERE data_type='sweeps'`);
+    } finally {
+      if (role === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+      else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = role;
+      await observer.sql.end();
+    }
+  }
+}

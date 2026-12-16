@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -605,6 +606,16 @@ def test_intentionally_unselected_unrelated_tests_may_be_skipped(tmp_path):
     assert result.returncode == 0
 
 
+# Independent exact Vitest names; never derive these from REQUIRED or the
+# TypeScript scenario list, or removing a case could silently remove its proof.
+REGISTERED_TARGETED_SHORT_WORK_CASES = (
+    "registered targeted short-work-only: signed policy and transitions",
+    "registered targeted short-work-only: complete groups and limits",
+    "registered targeted short-work-only: claim and dispatch rechecks",
+    "registered targeted short-work-only: activation races",
+)
+
+
 def completion_campaign_report() -> ET.Element:
     suite = ET.Element("testsuite", name="Vitest campaign completion fixture")
     # Independent journey names: deleting a requirement from the verifier must
@@ -644,6 +655,7 @@ def completion_campaign_report() -> ET.Element:
         "progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop",
         "composes a sequential stage-2 marched multi-AoA remote execution",
         "retains transient cases without spending attempts until the exact engine contract is available",
+        *REGISTERED_TARGETED_SHORT_WORK_CASES,
     ]
     for name in names:
         ET.SubElement(suite, "testcase", classname="test/campaign-profile-enrollment.test.ts", name=name)
@@ -668,6 +680,40 @@ def test_campaign_gate_refuses_missing_completion_or_policy_evidence(tmp_path, m
     result, coverage = verify(tmp_path, suite, "campaign")
     assert result.returncode == 1
     assert int(coverage.get("failures")) > 0
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_campaign_gate_accepts_exact_registered_targeted_short_work_names(tmp_path, qualified):
+    suite = completion_campaign_report()
+    for case in suite:
+        if qualified and case.get("name") in REGISTERED_TARGETED_SHORT_WORK_CASES:
+            case.set("name", "progressive CPU admission > " + case.get("name"))
+    result, coverage = verify(tmp_path, suite, "campaign")
+    assert result.returncode == 0, result.stdout
+    assert coverage.get("failures") == "0"
+
+
+@pytest.mark.parametrize("name", REGISTERED_TARGETED_SHORT_WORK_CASES)
+@pytest.mark.parametrize("change", ["absent", "skipped", "failure", "error", "wrong-module",
+                                    "name-prefix", "name-suffix", "duplicate-other-scenario"])
+def test_campaign_gate_requires_each_exact_registered_targeted_short_work_pass(tmp_path, name, change):
+    suite = completion_campaign_report()
+    case = next(case for case in suite if case.get("name") == name)
+    if change == "absent":
+        suite.remove(case)
+    elif change == "wrong-module":
+        case.set("classname", "test/unrelated.test.ts")
+    elif change == "name-prefix":
+        case.set("name", "unrelated " + name)
+    elif change == "name-suffix":
+        case.set("name", name + " unrelated")
+    elif change == "duplicate-other-scenario":
+        case.set("name", next(other for other in REGISTERED_TARGETED_SHORT_WORK_CASES if other != name))
+    else:
+        ET.SubElement(case, change)
+    result, coverage = verify(tmp_path, suite, "campaign")
+    assert result.returncode == 1, result.stdout
+    assert coverage.get("failures") == "1"
 
 
 def steady_media_report() -> ET.Element:
@@ -1169,6 +1215,20 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
     assert selected == ["@aerodb/sweeper", "test/retention.test.ts", "test/media-object-store.test.ts",
                         "-t", "media upload discovery|result media object storage"]
+
+
+def test_both_official_suites_select_all_registered_targeted_short_work_cases(tmp_path):
+    _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
+    assert campaign[:3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
+    mirror_driver = ROOT / "scripts/dev/check-registered-terminal-mirrors.sh"
+    mirror_args = shlex.split(mirror_driver.read_text(), comments=True)
+    assert mirror_args.count("-t") == 1
+    db_command = mirror_args.index("@aerodb/db")
+    assert mirror_args[db_command:db_command + 3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
+    mirror_filter = mirror_args[mirror_args.index("-t") + 1]
+    for pattern in (campaign[3], mirror_filter):
+        for name in REGISTERED_TARGETED_SHORT_WORK_CASES:
+            assert re.search(pattern, "progressive CPU admission > " + name), (pattern, name)
 
 
 def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):

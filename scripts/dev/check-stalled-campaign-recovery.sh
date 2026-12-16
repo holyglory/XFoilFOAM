@@ -35,6 +35,7 @@ case "$campaign_profile" in
   campaign)
     campaign_pattern='preserves candidate-prefix eligibility|completion-aware precise|alternates measured operator-requeued steady repairs|gives required low initial FAST retries|keeps a reserved low initial FAST retry batch|prioritizes untouched initial fast anchors|inherits priority on new-profile enrollment|claims multiple precise units in order|ingests native NUL failure diagnostics|polls long-unpolled and incremental jobs|budget continuation checkpoint authority|uses the effective stage for remote|admits one exact saved-case FAST continuation|continues one bounded precise full-URANS case|reopens only settled FAST budget gaps|refuses FAST budget extension|reconciles budget stops without releasing work|progressive remote dispatch composes only after authenticated capabilities|prefers one complete registered short-work group|progressive durable stage transitions|closes settled fast anchors without a NeuralFoil prior|progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop|composes a sequential stage-2 marched multi-AoA remote execution|excludes ambiguous RANS forces from fits and settlement before reclassification'
     campaign_pattern+='|withdraws ambiguous RANS force generations'
+    campaign_pattern+='|registered targeted short-work-only:'
     campaign_pattern+='|retains transient cases without spending attempts until the exact engine contract is available'
     set -- @aerodb/db test/campaign-profile-enrollment.test.ts -t "$campaign_pattern"
     ;;

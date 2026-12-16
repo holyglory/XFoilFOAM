@@ -5,8 +5,10 @@ import { analysisContentHash } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
+import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressive-cfd-numerical-recovery";
 
 export const REGISTERED_SHORT_WORK_ONLY_POLICY = "subsonic-fast-whole-group-v1";
+export const REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY = "subsonic-fast-targeted-only-v1";
 export const SHORT_WORK_ONLY_MAX_SECONDS = 3600;
 export const SHORT_WORK_ONLY_MAX_CASES = 4;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -15,7 +17,7 @@ export class RegisteredShortWorkOnlyWait extends Error {}
 
 export interface RegisteredShortWorkOnlyPlan {
   version: 1;
-  policy: typeof REGISTERED_SHORT_WORK_ONLY_POLICY;
+  policy: typeof REGISTERED_SHORT_WORK_ONLY_POLICY | typeof REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY;
   solverId: string;
   workerInstanceId: string;
   workerName: string;
@@ -39,9 +41,16 @@ function solverIdentity(solverId: string) {
   return solverId.toLowerCase();
 }
 
+function shortWorkOnlyPolicy(policy: string = REGISTERED_SHORT_WORK_ONLY_POLICY): RegisteredShortWorkOnlyPlan["policy"] {
+  if (policy !== REGISTERED_SHORT_WORK_ONLY_POLICY && policy !== REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY)
+    throw new Error("Unknown registered short-work-only policy");
+  return policy;
+}
+
 /** Read-only policy preview, not a reservation or a claim that work is eligible. */
-export async function previewRegisteredShortWorkOnly(db: DB, solverId: string, until: Date) {
+export async function previewRegisteredShortWorkOnly(db: DB, solverId: string, until: Date, policy?: string) {
   hubOperator();
+  const selectedPolicy = shortWorkOnlyPolicy(policy);
   solverId = solverIdentity(solverId);
   if (!Number.isFinite(until.getTime())) throw new Error("An absolute expiry is required");
   const [solver] = await db.execute(sql`
@@ -62,7 +71,7 @@ export async function previewRegisteredShortWorkOnly(db: DB, solverId: string, u
   `);
   if (preference) throw new Error("End the solver's other short-work preference before enabling short-work-only mode");
   const plan: RegisteredShortWorkOnlyPlan = {
-    version: 1, policy: REGISTERED_SHORT_WORK_ONLY_POLICY, solverId,
+    version: 1, policy: selectedPolicy, solverId,
     workerInstanceId: String(solver.instance_id), workerName: String(solver.instance_name),
     credentialVersion: Number(solver.credential_version),
     workerBuild: solver.build_version == null ? null : String(solver.build_version),
@@ -87,9 +96,10 @@ export async function registeredShortWorkOnlyStatus(db: DB, solverId: string) {
 }
 
 export async function enableRegisteredShortWorkOnly(
-  db: DB, solverId: string, until: Date, digest: string,
+  db: DB, solverId: string, until: Date, digest: string, policy?: string,
 ) {
   hubOperator();
+  const selectedPolicy = shortWorkOnlyPolicy(policy);
   solverId = solverIdentity(solverId);
   if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isFinite(until.getTime()))
     throw new Error("An exact preview digest and absolute expiry are required");
@@ -105,11 +115,13 @@ export async function enableRegisteredShortWorkOnly(
         ended_at IS NULL AND expires_at>clock_timestamp() AS current
       FROM registered_short_work_only_windows WHERE solver_id=${solverId}::uuid AND plan_sha256=${digest}
     `);
+    if (replay && (replay.plan as RegisteredShortWorkOnlyPlan)?.policy !== selectedPolicy)
+      throw new Error("The short-work-only preview changed: policy mismatch");
     if (replay && new Date(replay.expires_at as Date | string).getTime() === until.getTime()) return replay;
     // A replay never extends, reopens or replaces an ended/expired window.
     const prior = await registeredShortWorkOnlyStatus(tx, solverId);
     if (prior?.current) throw new Error("The solver already has an active short-work-only mode");
-    const preview = await previewRegisteredShortWorkOnly(tx, solverId, until);
+    const preview = await previewRegisteredShortWorkOnly(tx, solverId, until, selectedPolicy);
     if (preview.planSha256 !== digest) throw new Error("The short-work-only preview changed");
     await tx.execute(sql`UPDATE registered_short_work_only_windows SET ended_at=clock_timestamp()
       WHERE solver_id=${solverId}::uuid AND ended_at IS NULL AND expires_at<=clock_timestamp()`);
@@ -150,13 +162,54 @@ export async function activeRegisteredShortWorkOnly(db: DB, solverId: string) {
   `);
   if (!row) return null;
   const plan = row.plan as RegisteredShortWorkOnlyPlan;
-  if (!plan || plan.version !== 1 || plan.policy !== REGISTERED_SHORT_WORK_ONLY_POLICY
+  if (!plan || plan.version !== 1
+      || (plan.policy !== REGISTERED_SHORT_WORK_ONLY_POLICY && plan.policy !== REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY)
       || plan.solverId !== solverId || plan.maxCases !== SHORT_WORK_ONLY_MAX_CASES
       || plan.maxActiveSeconds !== SHORT_WORK_ONLY_MAX_SECONDS
       || plan.expiresAt !== new Date(row.expires_at as Date | string).toISOString()
       || analysisContentHash(plan) !== row.plan_sha256)
     throw new RegisteredShortWorkOnlyWait("The registered short-work-only policy binding is invalid");
   return { id: String(row.id), plan };
+}
+
+/** Include an exhausted targeted sibling so it cannot disappear from a batch.
+ * Completed evidence and terminal ordinary work are not remaining recovery work. */
+function targetedRemainingSql(alias: string) {
+  const unit = sql.identifier(alias);
+  return sql`(${unit}.state IN ('pending','leased','blocked') OR (${unit}.state='gap' AND EXISTS (
+    SELECT FROM progressive_cfd_recovery_plans recovery WHERE recovery.unit_id=${unit}.id
+      AND recovery.scope='targeted' AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans successor
+        WHERE successor.unit_id=recovery.unit_id AND successor.ordinal>recovery.ordinal))))`;
+}
+
+/** Extra restrictions only: the claimant still applies its original attempt,
+ * history, capability, budget, campaign and stage gates to every pending unit. */
+function targetedRecoveryReadySql(recipe: SQL, solverId: string) {
+  return sql`unit.attempts BETWEEN 1 AND CASE WHEN unit.state='leased' THEN 4 ELSE 3 END
+    AND (unit.retry_after IS NULL OR unit.retry_after<=clock_timestamp())
+    AND EXISTS (
+      SELECT FROM progressive_cfd_recovery_plans recovery
+      JOIN progressive_cfd_attempts parent_attempt ON parent_attempt.token=recovery.parent_attempt_token
+        AND parent_attempt.unit_id=unit.id AND parent_attempt.sim_job_id=recovery.parent_job_id
+        AND parent_attempt.outcome<>'running'
+      JOIN progressive_cfd_evidence diagnostic ON diagnostic.attempt_token=parent_attempt.token
+        AND diagnostic.result_attempt_id=recovery.diagnostic_attempt_id
+        AND diagnostic.evidence_signature=recovery.diagnostic_signature
+      JOIN sim_jobs parent ON parent.id=recovery.parent_job_id AND parent.status IN ('done','failed','cancelled')
+      JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=parent.id AND stopped.engine_job_id=parent.engine_job_id
+      JOIN progressive_remote_dispatches owner ON owner.sim_job_id=parent.id AND owner.solver_id=${solverId}::uuid
+      WHERE recovery.unit_id=unit.id AND recovery.scope='targeted'
+        AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans successor
+          WHERE successor.unit_id=recovery.unit_id AND successor.ordinal>recovery.ordinal)
+        AND ${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}=${recipe}
+        AND ((unit.state='pending' AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL)
+          OR (unit.state='leased' AND unit.lease_until>clock_timestamp() AND EXISTS (
+            SELECT FROM progressive_cfd_recovery_claims claim JOIN progressive_cfd_attempts attempt ON attempt.token=claim.attempt_token
+            WHERE claim.recovery_plan_id=recovery.id AND claim.attempt_token=unit.lease_token
+              AND attempt.unit_id=unit.id AND attempt.owner=unit.lease_owner AND attempt.outcome='running')))
+    ) AND (SELECT count(*)=unit.attempts AND bool_and(coalesce(
+        history.outcome<>'running' OR (unit.state='leased' AND history.token=unit.lease_token), false))
+      FROM (SELECT token,outcome FROM progressive_cfd_attempts WHERE unit_id=unit.id LIMIT 5) history)`;
 }
 
 /** Use the claimant's real eligibility predicates for EVERY remaining member.
@@ -171,7 +224,34 @@ export function registeredShortWorkOnlyCandidateSql(input: {
   recoveryParent: SQL;
   allowClaimed: SQL;
   maximumCases: number;
+  policy?: string;
+  solverId?: string;
+  /** Older workers cannot execute unequal per-case allocations in one batch. */
+  requireUniformBudget?: boolean;
 }) {
+  const policy = shortWorkOnlyPolicy(input.policy);
+  if (policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY) {
+    if (!input.solverId || !UUID.test(input.solverId))
+      throw new Error("Targeted short-work-only admission requires the exact registered solver");
+    return sql`work.stage=2 AND EXISTS (SELECT FROM polar_analysis_targets bounded_target
+        WHERE bounded_target.id=work.target_id AND bounded_target.mach>=0 AND bounded_target.mach<1)
+      AND EXISTS (SELECT FROM (SELECT ${input.recipe} AS value, ${input.recoveryParent} AS parent_id,
+        ${input.budget}-unit.active_seconds AS seconds) original_recipe WHERE (
+        SELECT count(*) BETWEEN 1 AND ${Math.min(input.maximumCases, SHORT_WORK_ONLY_MAX_CASES)}
+          AND bool_and(coalesce(${input.budget}-unit.active_seconds>0
+            AND ${input.budget}-unit.active_seconds<=${SHORT_WORK_ONLY_MAX_SECONDS}
+            AND ${input.recipe}=original_recipe.value AND ${input.recoveryParent}=original_recipe.parent_id
+            ${input.requireUniformBudget ? sql`AND ${input.budget}-unit.active_seconds=original_recipe.seconds` : sql``}
+            AND ${targetedRecoveryReadySql(input.recipe, input.solverId)}
+            AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id=unit.id
+              AND extension.state IN ('pending','claimed','consumed'))
+            AND ((unit.state='pending' AND ${input.eligibleUnit}) OR (${input.allowClaimed})),false))
+          AND sum(${input.budget}-unit.active_seconds)<=${SHORT_WORK_ONLY_MAX_SECONDS}
+        FROM (SELECT member.* FROM progressive_cfd_units member
+          WHERE member.work_id=work.id AND ${targetedRemainingSql("member")}
+          LIMIT ${SHORT_WORK_ONLY_MAX_CASES + 1}) unit
+      ))`;
+  }
   return sql`work.stage=2 AND EXISTS (SELECT FROM polar_analysis_targets bounded_target
       WHERE bounded_target.id=work.target_id AND bounded_target.mach>=0 AND bounded_target.mach<1)
     AND EXISTS (SELECT FROM (SELECT ${input.recipe} AS value) original_recipe WHERE (
@@ -208,6 +288,10 @@ export async function assertRegisteredShortWorkOnlyDispatch(db: DB, envelope: Pr
       AND NOT EXISTS (SELECT FROM registered_short_work_windows preference
         WHERE preference.solver_id=${envelope.solverId}::uuid AND preference.ended_at IS NULL AND preference.expires_at>clock_timestamp())
   `);
+  if (active.plan.policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY) {
+    await assertTargetedShortWorkOnlyDispatch(db, envelope, Boolean(registration));
+    return;
+  }
   const group = await db.execute(sql`
     SELECT unit.id,unit.aoa_deg,unit.state,unit.lease_token,unit.lease_until>clock_timestamp() AS live,
       target.mach,${progressiveCfdEffectiveBudgetSql(sql`unit`)}-unit.active_seconds AS seconds,
@@ -227,4 +311,47 @@ export async function assertRegisteredShortWorkOnlyDispatch(db: DB, envelope: Pr
       || Number(row.mach) < 0 || Number(row.mach) >= 1 || row.continuation || row.parent_id != null
       || Number(row.seconds) !== owned.activeBudgetSeconds;
   })) throw new RegisteredShortWorkOnlyWait("Short-work-only mode requires the unchanged whole eligible FAST group and registered owner");
+}
+
+/** The binder holds the solver, campaign, work and unit locks before this read.
+ * Its solver lock also serializes policy activation. Never trust a claim's old
+ * plan alone: compare it with the latest plan and the sealed execution recipe. */
+async function assertTargetedShortWorkOnlyDispatch(
+  db: DB, envelope: ProgressiveRemoteExecutionEnvelope, registrationMatches: boolean,
+) {
+  const { scope } = envelope;
+  const recipe = sql`(SELECT ${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}
+    FROM progressive_cfd_recovery_plans recovery WHERE recovery.unit_id=unit.id ORDER BY recovery.ordinal DESC LIMIT 1)`;
+  const group = await db.execute(sql`
+    SELECT unit.id,unit.aoa_deg,unit.state,unit.lease_token,unit.lease_until>clock_timestamp() AS live,
+      target.mach,${progressiveCfdEffectiveBudgetSql(sql`unit`)}-unit.active_seconds AS seconds,
+      (${targetedRecoveryReadySql(recipe, envelope.solverId)}) AS ready,
+      EXISTS (SELECT FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id=unit.id
+        AND extension.state IN ('pending','claimed','consumed')) AS continuation,
+      (SELECT parent_job_id FROM progressive_cfd_recovery_plans WHERE unit_id=unit.id ORDER BY ordinal DESC LIMIT 1) AS parent_id,
+      EXISTS (SELECT FROM progressive_cfd_attempts attempt
+        JOIN progressive_cfd_execution_recipes execution ON execution.id=attempt.execution_recipe_id
+        JOIN progressive_generation_targets source ON source.generation_id=work.generation_id AND source.target_id=work.target_id
+        JOIN sim_jobs child ON child.id=attempt.sim_job_id
+        JOIN progressive_cfd_recovery_claims claim ON claim.attempt_token=attempt.token
+        JOIN progressive_cfd_recovery_plans claimed_plan ON claimed_plan.id=claim.recovery_plan_id AND claimed_plan.unit_id=unit.id
+        WHERE attempt.token=unit.lease_token AND attempt.unit_id=unit.id AND attempt.owner=unit.lease_owner
+          AND attempt.outcome='running' AND attempt.sim_job_id=${scope.executionId}::uuid
+          AND execution.id=${scope.recipeId} AND execution.source_revision_id=source.revision_id
+          AND execution.recipe=${recipe} AND child.parent_job_id=claimed_plan.parent_job_id
+          AND claimed_plan.id=(SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=unit.id ORDER BY ordinal DESC LIMIT 1)) AS current_claim
+    FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+    JOIN polar_analysis_targets target ON target.id=work.target_id
+    WHERE work.generation_id=${scope.generationId}::uuid AND work.target_id=${scope.targetId}
+      AND work.stage=2 AND ${targetedRemainingSql("unit")}
+    ORDER BY unit.id LIMIT ${SHORT_WORK_ONLY_MAX_CASES + 1}
+  `);
+  const parent = group[0]?.parent_id;
+  if (!registrationMatches || !parent || group.length !== scope.units.length || group.some(row => {
+    const owned = scope.units.find(unit => unit.unitId === row.id);
+    return !owned || row.state !== "leased" || !row.live || row.lease_token !== owned.token
+      || Number(row.aoa_deg) !== owned.alpha || row.mach == null || !Number.isFinite(Number(row.mach))
+      || Number(row.mach)<0 || Number(row.mach)>=1 || row.continuation || row.parent_id !== parent
+      || row.ready !== true || row.current_claim !== true || Number(row.seconds) !== owned.activeBudgetSeconds;
+  })) throw new RegisteredShortWorkOnlyWait("Targeted short-work-only mode requires the unchanged whole ready targeted FAST recovery group and registered parent owner");
 }

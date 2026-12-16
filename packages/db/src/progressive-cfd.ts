@@ -48,6 +48,7 @@ import {
   activeRegisteredShortWorkOnly,
   registeredShortWorkOnlyCandidateSql,
   RegisteredShortWorkOnlyWait,
+  REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY,
   SHORT_WORK_ONLY_MAX_CASES,
 } from "./registered-short-work-only";
 
@@ -419,12 +420,17 @@ export async function claimProgressiveCfdUnit(
     const shortOnlyFilter = shortOnly ? sql`(${progressiveCohortInitializedSql()}) AND (
       ${registeredShortWorkOnlyCandidateSql({
         recipe: effectiveRecipe, budget: effectiveBudget, recoveryParent,
+        policy: shortOnly.plan.policy, solverId: input.remoteSolverId,
+        requireUniformBudget: input.solverBudgetVersion !== 2,
         maximumCases: Math.min(input.sameTarget ? SHORT_WORK_ONLY_MAX_CASES : input.maximumUnits ?? 1, SHORT_WORK_ONLY_MAX_CASES),
         eligibleUnit: sql`(${attemptAvailable}) AND (${familyFilter}) AND (${recoveryOwner})
           AND (unit.retry_after IS NULL OR unit.retry_after<=clock_timestamp())
           AND (unit.purpose<>'adaptive' OR ${progressiveInitialCoverageCompleteSql()})`,
         allowClaimed: input.sameTarget
-          ? sql`unit.state='leased' AND unit.lease_owner=${input.owner} AND unit.lease_until>clock_timestamp()`
+          ? sql`unit.state='leased' AND unit.lease_owner=${input.owner} AND unit.lease_until>clock_timestamp()
+              ${shortOnly.plan.policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY ? sql`AND EXISTS (
+                SELECT FROM progressive_cfd_attempts claimed WHERE claimed.token=unit.lease_token
+                  AND claimed.unit_id=unit.id AND claimed.sim_job_id IS NULL)` : sql``}`
           : sql`false`,
       })})` : sql`true`;
     if (input.requireSweeperEnabled) {
@@ -1024,8 +1030,7 @@ export async function claimProgressiveCfdBatch(
     if (!Number.isInteger(maximum) || maximum < 1 || maximum > 512)
       throw new Error("Invalid bounded CFD batch size");
     const batch = [first];
-    if (first.budgetExtension) return batch;
-    while (batch.length < maximum) {
+    while (!first.budgetExtension && batch.length < maximum) {
       const next = await claimProgressiveCfdUnit(connection, {
         ...input,
         acquireAdmissionAfterCampaign: false,
@@ -1040,6 +1045,35 @@ export async function claimProgressiveCfdBatch(
       if (!next) break;
       batch.push(next);
       if (next.budgetExtension) break;
+    }
+    const shortOnly = input.remoteSolverId
+      ? await activeRegisteredShortWorkOnly(connection, input.remoteSolverId)
+      : null;
+    if (shortOnly?.plan.policy === REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY) {
+      // SKIP LOCKED may have left an otherwise eligible sibling unclaimed.
+      // Recheck every remaining member against this batch's exact unbound
+      // tokens before committing any lease, attempt, recovery claim or turn.
+      const [group] = await connection.execute(sql`
+        SELECT (${registeredShortWorkOnlyCandidateSql({
+          policy: shortOnly.plan.policy, solverId: input.remoteSolverId,
+          recipe: progressiveCfdUnitRecipeSql(), budget: progressiveCfdEffectiveBudgetSql(sql`unit`),
+          recoveryParent: sql`(SELECT recovery.parent_job_id FROM progressive_cfd_recovery_plans recovery
+            WHERE recovery.unit_id=unit.id ORDER BY recovery.ordinal DESC LIMIT 1)`,
+          maximumCases: Math.min(maximum, SHORT_WORK_ONLY_MAX_CASES),
+          requireUniformBudget: input.solverBudgetVersion !== 2,
+          eligibleUnit: sql`false`,
+          allowClaimed: sql`unit.state='leased' AND unit.lease_owner=${input.owner}
+            AND unit.lease_until>clock_timestamp()
+            AND unit.lease_token IN (${sql.join(batch.map(lease => sql`${lease.token}::uuid`), sql`, `)})
+            AND EXISTS (SELECT FROM progressive_cfd_attempts claimed
+              WHERE claimed.token=unit.lease_token AND claimed.unit_id=unit.id
+                AND claimed.owner=unit.lease_owner AND claimed.outcome='running' AND claimed.sim_job_id IS NULL)`,
+        })}) AS eligible
+        FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+        JOIN progressive_generations generation ON generation.id=work.generation_id
+        WHERE unit.id=${first.id}::uuid AND work.id=${first.workId}::uuid
+      `);
+      if (group?.eligible !== true) throw emptyRegisteredBatch;
     }
     return batch.sort((left, right) => left.alpha - right.alpha);
   }).catch((error: unknown) => {
