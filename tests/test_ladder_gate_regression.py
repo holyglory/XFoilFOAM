@@ -591,7 +591,10 @@ def test_default_precalc_march_launches_real_per_angle_transients_and_archives(
         assert outcome.converged and outcome.unsteady and outcome.fidelity == "urans_precalc"
         assert outcome.cl == pytest.approx(0.47 + 0.02 * index, abs=0.01)
         assert outcome.steady_history is None
-        assert outcome.frame_track is not None and outcome.frame_track.periods_retained >= 3
+        assert outcome.frame_track is not None
+        # The raw time-span/period ratio can round just below three; the
+        # integer certificate and per-cycle evidence checks below stay strict.
+        assert outcome.frame_track.periods_retained >= 3 - 1e-10
         certificate = outcome.urans_cycle_certificate
         assert certificate is not None and certificate.certified
         assert certificate.required_clean_cycles == 3 and certificate.terminal_clean_cycles >= 3

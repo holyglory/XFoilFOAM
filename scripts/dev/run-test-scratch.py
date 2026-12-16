@@ -24,6 +24,12 @@ def has_archive_reserve(path: Path) -> bool:
     return usage.free >= max(4 * GIB, int(usage.total * 0.10)) + GIB
 
 
+def has_default_acl(path: Path) -> bool:
+    # New fixture directories inherit this ACL even when mkdtemp sets 0700.
+    # Retention must keep rejecting unrepresentable metadata in real evidence.
+    return "system.posix_acl_default" in os.listxattr(path)
+
+
 def local_tmpfs() -> Path:
     # An explicit, separate local tmpfs only: never tempfile's implicit search
     # through /var/tmp, the working directory, or another unapproved volume.
@@ -49,13 +55,15 @@ def scratch_parent(environment: dict[str, str], *, tmpfs_fallback: bool) -> Path
     parent = Path(configured).resolve(strict=True)
     if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
         raise RuntimeError("configured test scratch is not a writable directory")
-    if has_archive_reserve(parent):
+    if has_archive_reserve(parent) and not has_default_acl(parent):
         return parent
     if not tmpfs_fallback:
-        raise RuntimeError("configured test scratch lacks archive reserve; fallback was not authorized")
+        raise RuntimeError("configured test scratch lacks archive reserve or has a default ACL; fallback was not authorized")
     parent = local_tmpfs()
     if not os.access(parent, os.W_OK | os.X_OK) or not has_archive_reserve(parent):
         raise RuntimeError("local tmpfs test scratch lacks access or archive reserve")
+    if has_default_acl(parent):
+        raise RuntimeError("local tmpfs test scratch has a default ACL")
     return parent
 
 
@@ -75,6 +83,8 @@ def run(command: list[str], *, tmpfs_fallback: bool = False) -> int:
         # consumption. No alternate search or retry after an access refusal.
         if not has_archive_reserve(scratch):
             raise RuntimeError("test scratch lost its archive reserve before launch")
+        if has_default_acl(scratch):
+            raise RuntimeError("test scratch inherited a default ACL before launch")
         environment["TMPDIR"] = str(scratch)
         environment["PYTEST_DEBUG_TEMPROOT"] = str(scratch)
         # Node tmpdir() and Python child probes inherit the same TMPDIR.

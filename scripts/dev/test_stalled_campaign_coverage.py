@@ -58,19 +58,25 @@ def test_scratch_requires_real_free_bytes_above_archive_reserve(scratch_wrapper,
     assert scratch_wrapper.has_archive_reserve(tmp_path) is (delta >= 0)
 
 
-@pytest.mark.parametrize("low_configured", [False, True])
+@pytest.mark.parametrize("configured_defect", [None, "reserve", "default-acl"])
 @pytest.mark.parametrize("exit_status", [0, 19, -signal.SIGTERM])
 def test_scratch_scopes_children_keeps_diagnostics_and_cleans_only_owned_fixtures(
-    scratch_wrapper, scratch_environment, monkeypatch, capfd, low_configured, exit_status,
+    scratch_wrapper, scratch_environment, monkeypatch, capfd, configured_defect, exit_status,
 ):
     configured, fallback, diagnostics, evidence = scratch_environment
     gib = 1024**3
     def usage(path):
-        low = low_configured and Path(path).is_relative_to(configured)
+        low = configured_defect == "reserve" and Path(path).is_relative_to(configured)
         return SimpleNamespace(total=100 * gib, free=(9 if low else 40) * gib)
     monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", usage)
+    def attributes(path):
+        if Path(path) == configured:
+            return (["system.posix_acl_default"] if configured_defect == "default-acl"
+                    else ["system.posix_acl_access", "user.fixture-parent"])
+        return []
+    monkeypatch.setattr(scratch_wrapper.os, "listxattr", attributes)
     def local_tmpfs():
-        assert low_configured, "healthy configured scratch must stay preferred"
+        assert configured_defect, "healthy configured scratch must stay preferred"
         return fallback
     monkeypatch.setattr(scratch_wrapper, "local_tmpfs", local_tmpfs)
     parent_environment = {key: os.environ.get(key) for key in ("TMPDIR", "PYTEST_DEBUG_TEMPROOT")}
@@ -102,7 +108,7 @@ sys.exit(int(sys.argv[1]))
         assert (captured.out, captured.err) == ("test stdout\n", "test stderr\n")
         observed = json.loads((diagnostics / "scratch.json").read_text())
         scratch = Path(observed["scratch"])
-        assert scratch.parent == (fallback if low_configured else configured)
+        assert scratch.parent == (fallback if configured_defect else configured)
         assert scratch.name.startswith(f"xfoilfoam-test-{os.getpid()}-")
         assert observed["child"] == [str(scratch), str(scratch)]
         assert observed["argument"] == "argument with spaces"
@@ -117,6 +123,42 @@ sys.exit(int(sys.argv[1]))
         assert (path / "existing").read_text() == "keep these existing bytes"
     assert sorted(path.name for path in configured.iterdir()) == ["existing"]
     assert sorted(path.name for path in fallback.iterdir()) == ["existing"]
+
+
+@pytest.mark.parametrize("failure", ["not-authorized", "fallback-acl", "lost-acl",
+                                     "configured-probe-denied", "fallback-probe-denied", "scratch-probe-denied"])
+def test_scratch_refuses_inherited_acl_and_inspection_failures_before_launch(
+    scratch_wrapper, scratch_environment, monkeypatch, failure,
+):
+    configured, fallback, *_ = scratch_environment
+    monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", lambda path: SimpleNamespace(
+        total=100 * 1024**3, free=40 * 1024**3))
+    def attributes(path):
+        path = Path(path)
+        if path == configured:
+            if failure == "configured-probe-denied":
+                raise PermissionError("ACL probe refused")
+            return ["system.posix_acl_default"]
+        if path == fallback:
+            if failure == "fallback-probe-denied":
+                raise PermissionError("ACL probe refused")
+            return ["system.posix_acl_default"] if failure == "fallback-acl" else []
+        assert path.parent == fallback
+        if failure == "scratch-probe-denied":
+            raise PermissionError("ACL probe refused")
+        return ["system.posix_acl_default"]  # ACL inherited during the creation race.
+    monkeypatch.setattr(scratch_wrapper.os, "listxattr", attributes)
+    def local_tmpfs():
+        assert failure not in {"not-authorized", "configured-probe-denied"}, "must not escape the configured parent"
+        return fallback
+    monkeypatch.setattr(scratch_wrapper, "local_tmpfs", local_tmpfs)
+    monkeypatch.setattr(scratch_wrapper.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("must refuse before launch"))
+    match = "ACL probe refused" if failure.endswith("probe-denied") else "default ACL"
+    with pytest.raises((OSError, RuntimeError), match=match):
+        scratch_wrapper.run(["must-not-launch"], tmpfs_fallback=failure != "not-authorized")
+    for path in scratch_environment:
+        assert sorted(child.name for child in path.iterdir()) == ["existing"]
+        assert (path / "existing").read_text() == "keep these existing bytes"
 
 
 @pytest.mark.parametrize("configured", [None, "relative", "missing", "file", "denied"])
@@ -148,6 +190,7 @@ def test_scratch_refuses_unsafe_fallback_and_cleans_after_launch_errors(
         enough = Path(path) == fallback or (failure != "lost-reserve" and Path(path).is_relative_to(fallback))
         return SimpleNamespace(total=100 * gib, free=(40 if enough and failure != "low-fallback" else 9) * gib)
     monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", usage)
+    monkeypatch.setattr(scratch_wrapper.os, "listxattr", lambda path: [])
     monkeypatch.setattr(scratch_wrapper, "local_tmpfs", lambda: fallback)
     if failure == "not-authorized":
         monkeypatch.setattr(scratch_wrapper, "local_tmpfs", lambda: pytest.fail("fallback needs explicit authorization"))
@@ -191,6 +234,7 @@ def test_scratch_cleanup_failure_fails_success_without_masking_child_failure(
     configured, *_ = scratch_environment
     monkeypatch.setattr(scratch_wrapper.shutil, "disk_usage", lambda path: SimpleNamespace(
         total=100 * 1024**3, free=40 * 1024**3))
+    monkeypatch.setattr(scratch_wrapper.os, "listxattr", lambda path: [])
     def denied(path):
         assert Path(path).parent == configured and Path(path).name.startswith("xfoilfoam-test-")
         raise PermissionError("owned scratch cleanup refused")
@@ -1093,8 +1137,39 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     assert custody["case_command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "custody"]
     assert custody["cases"] == [{"id": "closed-job-database", "args": [], "postgres": "relation-retention"}]
     closed_driver = DRIVER.with_name("check-closed-retention.sh").read_text()
-    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 1
+    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 3
+    assert 'if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py -q; fi' in closed_driver
     assert 'exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts' in closed_driver.split('if [ "$1" = custody ]; then', 1)[1].split("\n    fi", 1)[0]
+    assert '    "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- corepack pnpm --filter @aerodb/sweeper exec vitest run --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts\n    exec corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t "delivers an exact physical case beside a retained terminal material diagnostic"' in closed_driver
+    retention = {check["name"]: check for check in graphs["closed-progressive-retention"]["check"]}
+    for name, mode in (("engine-retention", "engine"), ("retention", "node")):
+        assert retention[name]["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", mode]
+
+    commands = {
+        ("local-steady-startup", "startup-and-adjacent-contracts"): [
+            "/home/holyglory/XFoilFOAM/.venv/bin/python", "-m", "pytest", "tests/test_local_steady_startup.py",
+            "tests/test_compressible_execution.py", "tests/test_rans_hold_continuation.py", "tests/test_retention.py",
+            "tests/test_local_steady_convergence.py", "tests/test_material_domain.py", "tests/test_oscillating_steady.py",
+            "tests/test_mach3_failure_reproduction.py", "-q"],
+        ("pressure-initialization", "initialization"): [
+            "/home/holyglory/XFoilFOAM/.venv/bin/python", "-m", "pytest", "tests/test_potential_initialization.py",
+            "tests/test_compressible_execution.py", "tests/test_targeted_urans_warmstart.py", "tests/test_retention.py",
+            "tests/test_frame_track.py", "-q"],
+        ("progressive", "restart-retention-native"): [
+            "/home/holyglory/.local/bin/uv", "run", "--no-sync", "-m", "pytest", "tests/test_retention.py", "-q"],
+    }
+    direct = {(graph, check["name"]): check
+              for graph, declaration in graphs.items() if isinstance(declaration, dict)
+              for check in declaration.get("check", [])
+              if "tests/test_retention.py" in check.get("command", [])}
+    assert direct.keys() == commands.keys()
+    for key, command in commands.items():
+        python = "/usr/bin/python3" if key[0] == "progressive" else command[0]
+        assert direct[key]["command"] == [python, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--", *command]
+        if key[0] != "progressive":
+            assert graphs[key[0]]["timeout_seconds"] == 28800
+            assert {**graphs[key[0]].get("env", {}), **direct[key].get("env", {})} == {
+                "PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def r14_report(profile):

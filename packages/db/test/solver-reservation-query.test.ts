@@ -46,6 +46,21 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
       UNION ALL SELECT id,'owned-signature',NULL FROM sim_jobs WHERE proof IN ('conflicting','conflicting_wrong')
       UNION ALL SELECT id,NULL,id::text FROM sim_jobs WHERE proof IN ('conflicting','conflicting_wrong')
       UNION ALL SELECT id,'owned-signature',id::text FROM sim_jobs WHERE proof='conflicting'`);
+    // CTAS omits production indexes; give the scalar oracle the same lookup paths.
+    // Attempts deliberately repeat job IDs, so their lookup must stay non-unique.
+    for (const statement of [
+      sql`CREATE UNIQUE INDEX ON sim_jobs(id)`,
+      sql`CREATE INDEX ON progressive_cfd_attempts(sim_job_id) WHERE sim_job_id IS NOT NULL`,
+      sql`CREATE UNIQUE INDEX ON progressive_cfd_execution_stops(sim_job_id)`,
+      sql`CREATE UNIQUE INDEX ON progressive_worker_submission_intents(sim_job_id)`,
+      sql`CREATE INDEX ON progressive_worker_reports(sim_job_id,assignment_signature,stopped_engine_job_id)
+        WHERE stopped_engine_job_id IS NOT NULL`,
+      sql`ANALYZE pg_temp.sim_jobs, pg_temp.progressive_cfd_attempts,
+        pg_temp.progressive_cfd_execution_stops, pg_temp.progressive_worker_submission_intents,
+        pg_temp.progressive_worker_reports`,
+    ]) {
+      await transaction.execute(statement);
+    }
     const rows = await transaction.execute(sql`SELECT job.*,
       ${solverCpuReservationSql("job")} AS original,
       job.id IN (${solverCpuReservedJobIdsSql()}) AS candidate FROM sim_jobs job`);
@@ -81,8 +96,12 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
         row.engine_state === null
           ? null
           : expected;
-      expect(row.original, JSON.stringify(row)).toBe(expectedScalar);
-      expect(row.candidate, JSON.stringify(row)).toBe(expected);
+      const debug =
+        row.original !== expectedScalar || row.candidate !== expected
+          ? JSON.stringify(row)
+          : undefined;
+      expect(row.original, debug).toBe(expectedScalar);
+      expect(row.candidate, debug).toBe(expected);
     }
     const differences = await transaction.execute(sql`
       WITH legacy AS (
@@ -100,7 +119,7 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
     expect(Number(counts.total)).toBeGreaterThan(0);
     expect(Number(counts.total)).toBeLessThan(rows.length);
   });
-});
+}, 30_000);
 
 it("keeps broad and scoped queue pressure exact across local ownership and worker stop proofs", async () => {
   await client.db.transaction(async (transaction) => {

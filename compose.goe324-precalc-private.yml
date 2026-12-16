@@ -1,14 +1,23 @@
 services:
   native:
     # Dependency image only: the exact integrated candidate is captured at /input/app.
-    image: xfoilfoam-progressive-worker:local
+    # Coordinator supplies the private deployment/generation; never retag a shared worker.
+    image: "xfoilfoam-goe324-precalc-private:${DC2_DEPLOYMENT:?Coordinator deployment required}-g${DC2_GENERATION:?Coordinator generation required}"
     pull_policy: never
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+      # Only the governed build may fetch the Dockerfile's digest-pinned 2606 base.
+      pull: true
+      args:
+        AIRFOILFOAM_BUILD_ID: "goe324-precalc-private-${DC2_DEPLOYMENT:?Coordinator deployment required}-g${DC2_GENERATION:?Coordinator generation required}"
     network_mode: none
     cpus: 4
     user: "1000:1003"
     working_dir: /output
     environment:
       HOME: /tmp
+      TMPDIR: /tmp
       PYTHONPATH: /input/app/src
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
@@ -23,6 +32,8 @@ services:
       AIRFOILFOAM_SOLVER_PROCESSES: "4"
       AIRFOILFOAM_CASE_CONCURRENCY: "1"
       OMP_NUM_THREADS: "1"
+      # Four local ranks; do not require an SSH/rsh launcher in the private image.
+      OMPI_MCA_plm: isolated
       AIRFOILFOAM_REDIS_URL: redis://127.0.0.1:1/0
       AIRFOILFOAM_DATA_DIR: /output/data
       AIRFOILFOAM_CACHE_DIR: /output/cache
@@ -36,4 +47,9 @@ services:
       - ./.codex-artifacts/goe324-precalc-private/output:/output
     entrypoint: ["bash", "-lc"]
     command:
-      - source /usr/lib/openfoam/openfoam2606/etc/bashrc >/dev/null 2>&1 && exec python /input/driver.py native
+      # A login shell can replace the image PATH; select the dependency venv explicitly.
+      - >-
+        source /usr/lib/openfoam/openfoam2606/etc/bashrc >/dev/null 2>&1 &&
+        export PATH=/opt/xfoilfoam-thermophysics/bin:/opt/airfoilfoam-venv/bin:$$PATH &&
+        umask 0002 &&
+        exec /opt/airfoilfoam-venv/bin/python -B /input/driver.py native

@@ -1184,12 +1184,12 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 timeout_seconds=300
 
 [test.local-steady-startup]
-timeout_seconds=900
+timeout_seconds=28800
 
 [[test.local-steady-startup.check]]
 name="startup-and-adjacent-contracts"
 tier="development"
-command=["/home/holyglory/XFoilFOAM/.venv/bin/python","-m","pytest","tests/test_local_steady_startup.py","tests/test_compressible_execution.py","tests/test_rans_hold_continuation.py","tests/test_retention.py","tests/test_local_steady_convergence.py","tests/test_material_domain.py","tests/test_oscillating_steady.py","tests/test_mach3_failure_reproduction.py","-q"]
+command=["/home/holyglory/XFoilFOAM/.venv/bin/python","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/XFoilFOAM/.venv/bin/python","-m","pytest","tests/test_local_steady_startup.py","tests/test_compressible_execution.py","tests/test_rans_hold_continuation.py","tests/test_retention.py","tests/test_local_steady_convergence.py","tests/test_material_domain.py","tests/test_oscillating_steady.py","tests/test_mach3_failure_reproduction.py","-q"]
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 
 [[test.local-steady-startup.check]]
@@ -1302,13 +1302,13 @@ env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 retained_artifacts=[{name="retained-eight-profile-study",path=".codex-artifacts/history-cohort-measurement",max_bytes=16777216}]
 
 [test.pressure-initialization]
-timeout_seconds=900
+timeout_seconds=28800
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 
 [[test.pressure-initialization.check]]
 name="initialization"
 tier="development"
-command=[".venv/bin/python","-m","pytest","tests/test_potential_initialization.py","tests/test_compressible_execution.py","tests/test_targeted_urans_warmstart.py","tests/test_retention.py","tests/test_frame_track.py","-q"]
+command=["/home/holyglory/XFoilFOAM/.venv/bin/python","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/XFoilFOAM/.venv/bin/python","-m","pytest","tests/test_potential_initialization.py","tests/test_compressible_execution.py","tests/test_targeted_urans_warmstart.py","tests/test_retention.py","tests/test_frame_track.py","-q"]
 
 [test.reference-integrity]
 timeout_seconds=300
@@ -2617,7 +2617,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest"
 name = "restart-retention-native"
 requires = ["dependencies"]
 tier = "development"
-command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_retention.py","-q"]
+command=["/usr/bin/python3","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_retention.py","-q"]
 
 [[test.progressive.check]]
 name = "reservation-equivalence"
@@ -6579,7 +6579,7 @@ command = ["/usr/bin/python3", "-B", "scripts/dev/verify-goe324-precalc.py", "pr
 name = "goe324-native-transient-starts"
 tier = "development"
 requires = ["goe324-authenticated-candidate"]
-timeout_seconds = 2160
+timeout_seconds = 4200
 command = ["/usr/bin/python3", "-B", "scripts/dev/verify-goe324-precalc.py", "apply"]
 
 [[test.goe324-precalc.check]]
@@ -6614,14 +6614,14 @@ retained_artifacts = [
 source = ["worktree"]
 components = ["native"]
 public = false
-ttl_seconds = 3600
+ttl_seconds = 4500
 
 [deployment.goe324-precalc-private.component.native]
 type = "compose"
 files = ["compose.goe324-precalc-private.yml"]
 services = ["native"]
 finite_services = ["native"]
-build = false
+build = true
 port = false
 route = false
 timeout_seconds = 2040

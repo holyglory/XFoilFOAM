@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -32,6 +33,10 @@ EXPECTED_ENGINE = {"family": "openfoam", "distribution": "opencfd", "version": "
 ANGLES = [-5.0, -4.0]
 RANKS = 4
 PRIVATE_CASE_SECONDS = 900
+EXPECTED_STARTUP = {"uid": 1000, "gid": 1003,
+                    "python": "/opt/airfoilfoam-venv/bin/python",
+                    "python_prefix": "/opt/airfoilfoam-venv", "umask": "0002",
+                    "mpi_plm": "isolated"}
 PINS = {
     "request.json": (6599, "a4dabb45d55acb3907b49c3d4b1cc8f7eacdb90384a9d938fea2576f64febb33"),
     "mesh/constant/polyMesh/boundary": (1454, "144548944da733fd16011771f46a56a84277817c96ec6b62175b4c7901ee4517"),
@@ -309,6 +314,13 @@ def native():
         if not all(os.environ.get(k) for k in ("DC2_DEPLOYMENT", "DC2_COMPONENT", "DC2_GENERATION")):
             raise RuntimeError("Unavailable outside the governed finite native fixture")
         report["runtime"] = {k: os.environ[k] for k in ("DC2_DEPLOYMENT", "DC2_COMPONENT", "DC2_GENERATION")}
+        report["native_startup"] = {"uid": os.geteuid(), "gid": os.getegid(),
+            "python": sys.executable, "python_prefix": sys.prefix,
+            "umask": next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+                          if line.startswith("Umask:")),
+            "mpi_plm": os.environ.get("OMPI_MCA_plm")}
+        if report["native_startup"] != EXPECTED_STARTUP:
+            raise RuntimeError("Private non-root Python, MPI launcher, or output umask differs")
         if record(__file__) != owner["private_files"][str(DRIVER)]:
             raise RuntimeError("Mounted private driver differs")
         source = read("/input/source.json")
@@ -616,7 +628,8 @@ def apply(current):
     if not preflight["ready"] or preflight["blockers"]:
         raise RuntimeError("Private finite native fixture is unavailable; see preflight receipt")
     write(root / "apply-intent.json", owner)
-    state = coordinator("deployment.apply", ref, timeout=2100)
+    # Coordinator permits a 1800-second cold build before 2040-second finite readiness.
+    state = coordinator("deployment.apply", ref, timeout=3900)
     write(root / "receipt/deployment.json", state)
     if state["state"] != "completed":
         raise RuntimeError("Native startup proof failed; retain case data and command logs")
@@ -628,6 +641,8 @@ def verify(current):
     report = read(root / "output/report.json")
     if report["owner"] != owner or not report["startup_proven"] or report.get("diagnosis"):
         raise RuntimeError("Both original-mesh four-rank transient startups were not proven")
+    if report["native_startup"] != EXPECTED_STARTUP:
+        raise RuntimeError("Retained non-root dependency startup proof differs")
     for index, angle in enumerate(ANGLES):
         case = report["cases"][str(angle)]
         proof = case["proof"]
@@ -694,6 +709,11 @@ def cleanup(current):
         raise RuntimeError("Native receipt and private deployment generation differ")
     exact = {"deployment_id": state["deployment_id"]}
     write(root / "receipt/runtime-status.json", state)
+    try:
+        write(root / "receipt/build-logs.json", coordinator("deployment.logs",
+              {**exact, "component": "build", "tail_lines": 100}, timeout=15))
+    except Exception as error:
+        write(root / "receipt/build-log-observation-error.json", {"error": str(error)})
     try:
         write(root / "receipt/runtime-logs.json", coordinator("deployment.logs", {**exact, "component": "native", "tail_lines": 100}))
     except Exception as error:
