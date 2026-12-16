@@ -4,11 +4,13 @@ const [promiseId, action, diagnosticMode, ...rest] = process.argv.slice(2);
 if (
   !promiseId ||
   (action !== "--apply" && action !== "--preview") ||
-  (diagnosticMode !== undefined && diagnosticMode !== "--long-diagnostic-chain") ||
+  (diagnosticMode !== undefined &&
+    diagnosticMode !== "--long-diagnostic-chain" &&
+    diagnosticMode !== "--extended-diagnostic-chain") ||
   rest.length
 ) {
   throw new Error(
-    "Usage: reconcile-terminal-mirror <promise-uuid> --preview|--apply [--long-diagnostic-chain]",
+    "Usage: reconcile-terminal-mirror <promise-uuid> --preview|--apply [--long-diagnostic-chain|--extended-diagnostic-chain]",
   );
 }
 const { db, sql } = createClient({
@@ -28,6 +30,7 @@ try {
         preview: action === "--preview",
         waitForCapacity: true,
         longDiagnosticChain: diagnosticMode === "--long-diagnostic-chain",
+        extendedDiagnosticChain: diagnosticMode === "--extended-diagnostic-chain",
       }),
     ),
   );

@@ -14,6 +14,7 @@ import { configuredDeploymentRole } from "./config";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
 import {
   provenTerminalDiagnostic,
+  readExtendedTerminalDiagnostics,
   readLongTerminalDiagnostics,
   readTerminalDiagnostics,
   type TerminalDiagnostics,
@@ -432,15 +433,23 @@ async function reconcileTerminalMirror(
     bounded?: boolean;
     /** Explicit single-promise maintenance only; never used by transfer/intake. */
     longDiagnosticChain?: boolean;
+    /** Separate operator-only lane; mutually exclusive with longDiagnosticChain. */
+    extendedDiagnosticChain?: boolean;
   } = {},
 ) {
   if (configuredDeploymentRole() !== "remote-solver")
     return { outcome: "inactive-role" } as const;
   if (options.promiseId !== undefined && !uuid.test(options.promiseId))
     throw new Error("Invalid progressive promise ID");
+  if (options.longDiagnosticChain && options.extendedDiagnosticChain)
+    throw new Error("Diagnostic chain maintenance modes cannot be combined");
   if (options.longDiagnosticChain && (!options.promiseId || options.bounded))
     throw new Error(
       "Long diagnostic proof requires one explicit maintenance promise ID outside background passes",
+    );
+  if (options.extendedDiagnosticChain && (!options.promiseId || options.bounded))
+    throw new Error(
+      "Extended diagnostic proof requires one explicit maintenance promise ID outside background passes",
     );
   // The existing single-flight transfer pass advances a bounded page budget.
   // An explicit execution of the same operation can finish one named promise.
@@ -506,20 +515,28 @@ async function reconcileTerminalMirror(
   };
   const diagnostics = resume
     ? previous.diagnostics
-    : options.longDiagnosticChain
-      ? await readLongTerminalDiagnostics(
+    : options.extendedDiagnosticChain
+      ? await readExtendedTerminalDiagnostics(
           db,
           m.execution,
           m.envelope,
           diagnosticStop,
           m.id,
         )
-      : await readTerminalDiagnostics(
-          db,
-          m.execution,
-          m.envelope,
-          diagnosticStop,
-        );
+      : options.longDiagnosticChain
+        ? await readLongTerminalDiagnostics(
+            db,
+            m.execution,
+            m.envelope,
+            diagnosticStop,
+            m.id,
+          )
+        : await readTerminalDiagnostics(
+            db,
+            m.execution,
+            m.envelope,
+            diagnosticStop,
+          );
   const completed = resume
     ? previous.completed
     : await readTerminalCompletedResults(db, m.execution, m.envelope, m.token);
@@ -586,7 +603,7 @@ async function reconcileTerminalMirror(
     distinctResults: scan.required.size,
     provedResults: scan.verified.size,
     reportBinding: proof,
-    ...(options.longDiagnosticChain
+    ...(options.longDiagnosticChain || options.extendedDiagnosticChain
       ? {
           solverId: m.solver,
           engineJobId: m.engineJobId,

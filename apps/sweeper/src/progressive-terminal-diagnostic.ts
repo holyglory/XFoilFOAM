@@ -59,6 +59,7 @@ const associationVersion = sql`link.tableoid::text||'/'||link.xmin::text||'/'||l
 // Count the whole receipt-to-stop span, including intervening heartbeats.
 const maxRepeatGap = 8;
 const maxMaintenanceRepeatGap = 16;
+const maxExtendedMaintenanceRepeatGap = 32;
 const maxReportReads = 64;
 
 function matchesFailure(
@@ -126,12 +127,42 @@ export async function readLongTerminalDiagnostics(
   );
 }
 
+// Separate operator-only proof; the online and long-chain lanes keep their
+// existing bounds. All points still share the same 64-report read budget.
+export async function readExtendedTerminalDiagnostics(
+  db: DB,
+  execution: string,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  terminal: DiagnosticTerminalReport,
+  promiseId: string,
+): Promise<TerminalDiagnostics> {
+  if (
+    envelope.promiseId !== promiseId ||
+    envelope.scope.executionId !== execution
+  )
+    throw new Error(
+      "Extended diagnostic proof requires the exact local promise and execution",
+    );
+  return readDiagnostics(
+    db,
+    execution,
+    envelope,
+    terminal,
+    maxExtendedMaintenanceRepeatGap,
+    true,
+  );
+}
+
 async function readDiagnostics(
   db: DB,
   execution: string,
   envelope: ProgressiveRemoteExecutionEnvelope,
   terminal: DiagnosticTerminalReport | undefined,
-  maxSequenceDistance: typeof maxRepeatGap | typeof maxMaintenanceRepeatGap,
+  maxSequenceDistance:
+    | typeof maxRepeatGap
+    | typeof maxMaintenanceRepeatGap
+    | typeof maxExtendedMaintenanceRepeatGap,
+  verifyThroughStop = false,
 ): Promise<TerminalDiagnostics> {
   const rows =
     await db.execute(sql`SELECT h.sequence,h.result_attempt_id,h.point_content_signature,h.receipt,
@@ -267,11 +298,15 @@ async function readDiagnostics(
         associationVersion: association.version,
       };
     }
-    if (sequence !== originalSequence) {
+    if (sequence !== originalSequence || verifyThroughStop) {
+      // The extended lane also proves the tail of first-occurrence deliveries.
+      // Existing online and long-chain first-occurrence behavior is unchanged.
       // The receipt always identifies the first occurrence. Every sequence to
       // the current stop must independently prove a repeat or an empty heartbeat.
       // Maintenance checks the entire longer span in this same pass, retaining
       // the adjacent-pair state and one shared read budget across all points.
+      // This verifies every <=8-transition segment and its boundary pair:
+      // previous is never reset at a segment boundary or an empty heartbeat.
       if (
         !terminal ||
         !Number.isSafeInteger(terminal.sequence) ||
