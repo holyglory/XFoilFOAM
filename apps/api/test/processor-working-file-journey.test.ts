@@ -473,10 +473,38 @@ it("proves preview and operator registration across both gateways and real nativ
         }
         return files;
       }
-      const localOriginals = await originalFiles(join(volume, "jobs", f.job));
-      const processorOriginals = await originalFiles(join(work, "processor-tree"));
-      const ordinaryOriginals = await originalFiles(join(work, "ordinary-tree"));
-      const processorArchive = await readFile(join(work, "processor.tar.zst"));
+      let siblingOriginalsPath: string | undefined;
+      async function originals() {
+        return {
+          local: await originalFiles(join(volume, "jobs", f.job)),
+          processor: await originalFiles(join(work, "processor-tree")),
+          ordinary: await originalFiles(join(work, "ordinary-tree")),
+          processorArchive: await readFile(join(work, "processor.tar.zst")),
+          ordinaryArchive: await readFile(join(work, "ordinary.tar.zst")),
+          frame: await readFile(join(work, "expected.frame")),
+          sibling: siblingOriginalsPath ? {
+            processor: await originalFiles(join(siblingOriginalsPath, "processor-tree")),
+            archive: await readFile(join(siblingOriginalsPath, "processor.tar.zst")),
+          } : undefined,
+        };
+      }
+      type Originals = Awaited<ReturnType<typeof originals>>;
+      const initialOriginals = await originals();
+      const runningMarkerBytes = Buffer.from(JSON.stringify({ job_id: f.job, state: "running", process_count: 1 }));
+      // A fixture status write deliberately changes bytes and mtime, but no
+      // inode, mode or other original. Keep that change separate from the
+      // exact pre/post snapshots used to check the command under test.
+      async function writeMarker(before: Originals, bytes: Buffer): Promise<Originals> {
+        await writeFile(stoppedMarker, bytes);
+        const after = await originals();
+        const previous = before.local["status.json"] as Record<string, string>;
+        const changed = after.local["status.json"] as Record<string, string>;
+        expect(after).toEqual({ ...before, local: { ...before.local, "status.json": {
+          ...previous, sha256: sha(bytes), byteSize: String(bytes.length), mtimeNs: changed.mtimeNs,
+        } } });
+        expect(await readFile(stoppedMarker)).toEqual(bytes);
+        return after;
+      }
       const providerReads = async () => (JSON.parse(await readFile(join(work, "provider-reads.json"), "utf8")) as unknown[]).length;
       expect(expectedFrame.subarray(0, 4).toString()).toBe("XFP1");
       const scopeSize = expectedFrame.readUInt32BE(4), receiptSize = expectedFrame.readUInt32BE(8), manifestSize = expectedFrame.readUInt32BE(12);
@@ -648,26 +676,34 @@ it("proves preview and operator registration across both gateways and real nativ
       expect(dbQueries).toHaveLength(3);
       expect(JSON.parse(await readFile(join(work, "provider-reads.json"), "utf8"))).toHaveLength(4);
       expect(await f.snapshot()).toEqual(before);
+      await assertOriginals(initialOriginals);
       await expect(run({ tamper: true })).rejects.toThrow(/^Processor working-file probe refused or did not complete$/);
       expect(replayCalls).toBe(3); // no post-transfer preview after rejected native bytes
       expect(nativeVerify).toHaveBeenCalledTimes(2);
       expect(nativeProofs).toEqual([expected]);
       expect(await f.snapshot()).toEqual(before);
+      await assertOriginals(initialOriginals);
+      let previewOriginals = initialOriginals;
       await expect(run({ afterNative: async () => {
-        await writeFile(stoppedMarker, JSON.stringify({ job_id: f.job, state: "running", process_count: 1 }));
+        await assertOriginals(initialOriginals);
+        previewOriginals = await writeMarker(initialOriginals, runningMarkerBytes);
       } })).rejects.toThrow(/^Processor working-file probe refused or did not complete$/);
       expect(replayCalls).toBe(5); // the second real preview observes the changed source
       expect(nativeVerify).toHaveBeenCalledTimes(3);
       expect(nativeProofs).toEqual([expected, expected]);
-      await writeFile(stoppedMarker, markerBytes);
+      await assertOriginals(previewOriginals, runningMarkerBytes);
+      previewOriginals = await writeMarker(previewOriginals, markerBytes);
       await expect(run({ pins: { ...request, proofGeneration: "18446744073709551614" } })).rejects.toThrow(
         /^Processor working-file probe refused or did not complete$/);
+      await assertOriginals(previewOriginals);
+      expect(await f.snapshot()).toEqual(before);
       expect(await run()).toEqual(expected); // refusal releases every cold-transfer slot
       expect(nativeVerify).toHaveBeenCalledTimes(4);
       expect(nativeProofs).toEqual([expected, expected, expected]);
       expect(processorReads).toBe(5);
       expect(JSON.parse(await readFile(join(work, "provider-reads.json"), "utf8"))).toHaveLength(16);
       expect(await f.snapshot()).toEqual(before);
+      await assertOriginals(previewOriginals);
       expect(await readFile(originalPath)).toEqual(originalBytes);
       const [classification] = await f.db.execute(sql`SELECT status,valid_for_polar FROM result_attempts WHERE id=${f.attempt}::uuid`);
       expect(classification).toMatchObject({ status: "failed", valid_for_polar: false });
@@ -677,11 +713,29 @@ it("proves preview and operator registration across both gateways and real nativ
       // the helper supplies its exact session and checks actual read-only mode.
       // No successful preview is stored or supplied to this command.
       vi.stubEnv("AIRFOILFOAM_DATA_DIR", volume);
-      async function cli(mode: "--register" | "--verify-registered", pins = request,
+      async function invokeCli(mode: "--register" | "--verify-registered", pins = request,
         options: { argument?: string; beforeWrite?: () => Promise<void>; signal?: AbortSignal; onNativeSpawn?: () => void } = {}) {
         return runProcessorRegistrationCli({ db: f.db, files: backend, volume, mode, pins, ...options,
           assertNoTransaction: check => { assertNoCliTransaction = check; } });
       }
+      async function cli(mode: "--register" | "--verify-registered", pins = request,
+        options: Parameters<typeof invokeCli>[2] = {}) {
+        const before = await originals();
+        try { return await invokeCli(mode, pins, options); }
+        finally { await assertOriginals(before); }
+      }
+      // Independently spell out the registration serialization contract; the
+      // preview above still hashes the operator's original key order.
+      const canonicalPins = (pins: ProcessorProbePins): ProcessorProbePins => ({
+        source: { instanceId: pins.source.instanceId, solverId: pins.source.solverId,
+          engineJobId: pins.source.engineJobId, planSha256: pins.source.planSha256,
+          readbackSha256: pins.source.readbackSha256, scientificSha256: pins.source.scientificSha256,
+          casePath: pins.source.casePath },
+        scopeSha256: pins.scopeSha256, receiptSha256: pins.receiptSha256,
+        generation: pins.generation, proofGeneration: pins.proofGeneration,
+      });
+      const registrationRequest = JSON.stringify(canonicalPins(request));
+      const registrationProof = { ...expected, requestSha256: sha(registrationRequest) };
       const cliOutput = (pins: ProcessorProbePins): ProcessorRegistrationOutput => ({
         version: 1, registered: true, verified: true, casePath: pins.source.casePath,
         scopeSha256: pins.scopeSha256, receiptSha256: pins.receiptSha256, authorizesCleanup: false,
@@ -695,15 +749,10 @@ it("proves preview and operator registration across both gateways and real nativ
         await f.db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
           '{closedProcessorFileRead}',${JSON.stringify(value)}::jsonb) WHERE id=${f.job}::uuid`);
       }
-      async function assertOriginals() {
-        expect(await originalFiles(join(volume, "jobs", f.job))).toEqual(localOriginals);
-        expect(await originalFiles(join(work, "processor-tree"))).toEqual(processorOriginals);
-        expect(await originalFiles(join(work, "ordinary-tree"))).toEqual(ordinaryOriginals);
-        expect(await readFile(join(work, "processor.tar.zst"))).toEqual(processorArchive);
-        expect(await readFile(join(work, "ordinary.tar.zst"))).toEqual(ordinaryBytes);
-        expect(await readFile(join(work, "expected.frame"))).toEqual(expectedFrame);
+      async function assertOriginals(expected: Originals, statusBytes = markerBytes) {
+        expect(await originals()).toEqual(expected);
         expect(await readFile(originalPath)).toEqual(originalBytes);
-        expect(await readFile(stoppedMarker)).toEqual(markerBytes);
+        expect(await readFile(stoppedMarker)).toEqual(statusBytes);
         expect((await readdir(join(volume, "jobs", f.job))).sort()).toEqual(["cases", "status.json"]);
         const [classification] = await f.db.execute(sql`SELECT status,valid_for_polar,converged
           FROM result_attempts WHERE id=${f.attempt}::uuid`);
@@ -715,7 +764,7 @@ it("proves preview and operator registration across both gateways and real nativ
         const result = await cli(mode, pins, options);
         expect(result.ok).toBe(false);
         expect(await f.snapshot()).toEqual(state);
-        await assertOriginals();
+        expect(result.writes).toHaveLength(0);
         return result;
       }
       const unregistered = await registration();
@@ -750,9 +799,10 @@ it("proves preview and operator registration across both gateways and real nativ
       const entry = first.registrations![request.source.casePath]!;
       expect(Object.keys(entry).sort()).toEqual(["authoritySha256", "pins", "proof", "version"]);
       expect(entry.version).toBe(1);
-      expect(entry.pins).toEqual(request);
+      expect(entry.pins).toEqual(canonicalPins(request));
       expect(entry.authoritySha256).toMatch(/^[a-f0-9]{64}$/);
-      expect(entry.proof).toEqual({ ...expected, requestSha256: sha(cliRequests.at(-1)!) });
+      expect(cliRequests.at(-1)).toBe(registrationRequest);
+      expect(entry.proof).toEqual(registrationProof);
       const [exact] = await f.db.execute(sql`SELECT strip_report#>ARRAY['closedProcessorFileRead',${source.casePath}]
         =${JSON.stringify(entry)}::jsonb AS exact FROM sim_jobs WHERE id=${f.job}::uuid`);
       expect(exact.exact).toBe(true);
@@ -766,7 +816,6 @@ it("proves preview and operator registration across both gateways and real nativ
       const { sim_jobs: _beforeJobs, ...beforeOther } = beforeRegistration;
       const { sim_jobs: _afterJobs, ...afterOther } = await f.snapshot();
       expect(afterOther).toEqual(beforeOther);
-      await assertOriginals();
 
       for (const mode of ["--register", "--verify-registered"] as const) {
         const saved = await f.snapshot();
@@ -780,23 +829,35 @@ it("proves preview and operator registration across both gateways and real nativ
         expect(restored - reads.restored).toBe(2);
         expect(replayCalls - reads.replayCalls).toBe(2);
         expect(await providerReads() - reads.provider).toBe(4);
-        if (mode === "--verify-registered") {
-          expect(replay.clients.every(pool => pool.readOnly)).toBe(true);
-          expect(replay.writes).toHaveLength(0);
-        }
+        expect(cliRequests.at(-1)).toBe(registrationRequest);
+        expect(replay.writes).toHaveLength(0);
+        if (mode === "--verify-registered") expect(replay.clients.every(pool => pool.readOnly)).toBe(true);
         expect(await f.snapshot()).toEqual(saved);
         expect((await registration()).registrations![source.casePath]).toEqual(entry);
       }
-      // PostgreSQL's JSONB key order must never silently change requestSha256.
-      // Both documented policies are allowed: retain exact input serialization,
-      // or canonicalize it consistently before every registration and replay.
+      // Reordering input or loading pins from JSONB must retain the canonical
+      // request hash, freshly verify the remote bytes, and never rewrite proof.
       const reordered = JSON.stringify(Object.fromEntries(Object.entries({ ...request,
         source: Object.fromEntries(Object.entries(request.source).reverse()) }).reverse()));
-      const savedBeforeReorder = await f.snapshot();
-      const reorderReplay = await cli("--register", request, { argument: reordered });
-      if (reorderReplay.ok) expect(reorderReplay.receipt).toEqual(cliOutput(request));
-      expect(await f.snapshot()).toEqual(savedBeforeReorder);
-      expect((await registration()).registrations![source.casePath]!.proof.requestSha256).toBe(entry.proof.requestSha256);
+      expect(reordered).not.toBe(registrationRequest);
+      for (const mode of ["--register", "--verify-registered"] as const) {
+        const savedBeforeReorder = await f.snapshot();
+        const reads = { ordinaryReads, processorReads, restored, replayCalls, provider: await providerReads() };
+        const reorderReplay = await cli(mode, request, { argument: reordered });
+        expect(reorderReplay.ok).toBe(true);
+        if (!reorderReplay.ok) throw Error("Processor CLI rejected reordered equivalent registration pins");
+        expect(reorderReplay.receipt).toEqual(cliOutput(request));
+        expect(reorderReplay.writes).toHaveLength(0);
+        if (mode === "--verify-registered") expect(reorderReplay.clients.every(pool => pool.readOnly)).toBe(true);
+        expect(cliRequests.at(-1)).toBe(registrationRequest);
+        expect(ordinaryReads - reads.ordinaryReads).toBe(2);
+        expect(processorReads - reads.processorReads).toBe(1);
+        expect(restored - reads.restored).toBe(2);
+        expect(replayCalls - reads.replayCalls).toBe(2);
+        expect(await providerReads() - reads.provider).toBe(4);
+        expect(await f.snapshot()).toEqual(savedBeforeReorder);
+        expect((await registration()).registrations![source.casePath]).toEqual(entry);
+      }
 
       for (const mode of ["--register", "--verify-registered"] as const) {
         const state = await f.snapshot();
@@ -810,7 +871,6 @@ it("proves preview and operator registration across both gateways and real nativ
           expect(cancelled.writes).toHaveLength(0);
         } finally { afterCliFrame = undefined; }
         expect(await f.snapshot()).toEqual(state);
-        await assertOriginals();
       }
 
       // A stored receipt cannot replace fresh ordinary validation and remote
@@ -855,11 +915,26 @@ it("proves preview and operator registration across both gateways and real nativ
       }
       for (const mode of ["--register", "--verify-registered"] as const) {
         const state = await f.snapshot();
+        const before = await originals();
+        let changed: Originals | undefined;
         afterCliFrame = async () => {
-          await writeFile(stoppedMarker, JSON.stringify({ job_id: f.job, state: "running", process_count: 1 }));
+          await assertOriginals(before);
+          changed = await writeMarker(before, runningMarkerBytes);
         };
-        try { expect((await cli(mode)).ok).toBe(false); }
-        finally { afterCliFrame = undefined; await writeFile(stoppedMarker, markerBytes); }
+        try {
+          // This actor intentionally changes the marker during the command.
+          // Compare against its full captured state before restoring it.
+          const refused = await invokeCli(mode);
+          expect(refused.ok).toBe(false);
+          expect(refused.writes).toHaveLength(0);
+          expect(changed).toBeDefined();
+        } finally {
+          afterCliFrame = undefined;
+          if (changed) {
+            await assertOriginals(changed, runningMarkerBytes);
+            await assertOriginals(await writeMarker(changed, markerBytes));
+          } else await assertOriginals(before);
+        }
         expect(await f.snapshot()).toEqual(state);
       }
 
@@ -927,6 +1002,7 @@ it("proves preview and operator registration across both gateways and real nativ
           })]);
         clearTimeout(siblingTimer);
         const siblingReady = JSON.parse(line) as Ready;
+        siblingOriginalsPath = siblingWork;
         const siblingOriginals = await originalFiles(join(siblingWork, "processor-tree"));
         const siblingArchive = await readFile(join(siblingWork, "processor.tar.zst"));
         expect(siblingReady.port).toBeGreaterThan(0);
@@ -938,9 +1014,11 @@ it("proves preview and operator registration across both gateways and real nativ
         const siblings = await registration();
         expect(Object.keys(siblings.registrations!).sort()).toEqual([source.casePath, siblingSource.casePath].sort());
         expect(siblings.registrations![source.casePath]).toEqual(entry);
-        expect(siblings.registrations![siblingSource.casePath]!.pins).toEqual(siblingReady.pins);
+        expect(siblings.registrations![siblingSource.casePath]!.pins).toEqual(canonicalPins(siblingReady.pins));
+        const siblingRequest = JSON.stringify(canonicalPins(siblingReady.pins));
+        expect(cliRequests.at(-1)).toBe(siblingRequest);
         expect(siblings.registrations![siblingSource.casePath]!.proof).toEqual({ ...expected,
-          requestSha256: sha(cliRequests.at(-1)!), sourceSha256: sha(JSON.stringify(Object.fromEntries(
+          requestSha256: sha(siblingRequest), sourceSha256: sha(JSON.stringify(Object.fromEntries(
             Object.entries(siblingSource).sort(([a], [b]) => a.localeCompare(b)))) + "\n"),
           scopeSha256: siblingReady.pins.scopeSha256, receiptSha256: siblingReady.pins.receiptSha256,
           manifestSha256: siblingReady.manifestSha256, archiveSha256: siblingReady.archiveSha256,
@@ -974,12 +1052,13 @@ it("proves preview and operator registration across both gateways and real nativ
           }
         }
         const saved = await f.snapshot();
+        const beforePreview = await originals();
         expect(await run()).toEqual(expected); // preview remains unchanged after registration
         expect(await f.snapshot()).toEqual(saved);
         expect((await registration()).ordinary).toEqual(unregistered.ordinary);
         expect(await originalFiles(join(siblingWork, "processor-tree"))).toEqual(siblingOriginals);
         expect(await readFile(join(siblingWork, "processor.tar.zst"))).toEqual(siblingArchive);
-        await assertOriginals();
+        await assertOriginals(beforePreview);
       } finally {
         clearTimeout(siblingTimer);
         env.engineUrl = firstEngineUrl;
@@ -1001,6 +1080,8 @@ it("proves preview and operator registration across both gateways and real nativ
       const require = createRequire(import.meta.url);
       for (const args of [["--register"], ["--verify-registered", "{}"], ["--preview", JSON.stringify(request)],
         ["--register", JSON.stringify(request), "--cleanup"], ["--register", JSON.stringify(expected)]]) {
+        const beforeCli = await originals();
+        const beforeState = await f.snapshot();
         let code: number | undefined, stdout = "", stderr = "";
         try {
           const result = await executeFile(actualProcess.execPath, ["--import", require.resolve("tsx"),
@@ -1017,6 +1098,8 @@ it("proves preview and operator registration across both gateways and real nativ
           stdout = typeof child.stdout === "string" ? child.stdout : "invalid-output";
           stderr = typeof child.stderr === "string" ? child.stderr : "invalid-output";
         }
+        await assertOriginals(beforeCli);
+        expect(await f.snapshot()).toEqual(beforeState);
         expect(code).toBe(1);
         expect(stdout.length).toBe(0);
         expect(stderr.trim().split("\n").length).toBe(1);
