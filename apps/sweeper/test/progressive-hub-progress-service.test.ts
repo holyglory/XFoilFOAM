@@ -431,12 +431,16 @@ describe("slow sweeper phase diagnostics", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each([false, true])("reports a slow settled phase with monotonic time (failed=%s)", async (failed) => {
+  const completionCases = ([
+    "remote_claim", "report_apply_batch", "report_apply_exact",
+    "report_terminal_settlement", "report_historical_settlement", "retained_classification_job",
+  ] as const).flatMap(phase => [false, true].map(failed => ({ phase, failed })));
+  it.each(completionCases)("reports a slow settled $phase with monotonic time (failed=$failed)", async ({ phase, failed }) => {
     let elapsed = 0;
     const scope = diagnosticFixture(() => elapsed);
     const result = { id: "private-result-id", payload: "private-result-body" };
     const error = new Error("private-SQL-and-bound-values");
-    const work = scope.observe("remote_claim", async () => {
+    const work = scope.observe(phase, async () => {
       elapsed = 2500;
       vi.setSystemTime(Date.now() - 60_000);
       if (failed) throw error;
@@ -445,7 +449,7 @@ describe("slow sweeper phase diagnostics", () => {
     if (failed) await expect(work).rejects.toBe(error);
     else await expect(work).resolves.toBe(result);
     expect(scope.events()).toEqual([expect.objectContaining({
-      component: "sweeper-slow-phase", phase: "remote_claim", sampleIntervalMs: 100,
+      component: "sweeper-slow-phase", phase, sampleIntervalMs: 100,
       active: 0, completed: 1, failed: Number(failed), slowCompleted: 1,
       elapsedMaxMs: 2500, oldestActiveMs: 0,
       sample: expect.objectContaining({
@@ -468,17 +472,17 @@ describe("slow sweeper phase diagnostics", () => {
     let finishFirst!: () => void;
     let finishSecond!: () => void;
     let failProgress!: (error: Error) => void;
-    const first = scope.observe("remote_claim", () => new Promise<void>((resolve) => { finishFirst = resolve; }));
-    const second = scope.observe("remote_claim", () => new Promise<void>((resolve) => { finishSecond = resolve; }));
-    const progress = scope.observe("report_reconciliation", () => new Promise<void>((_resolve, reject) => { failProgress = reject; }));
+    const first = scope.observe("report_apply_batch", () => new Promise<void>((resolve) => { finishFirst = resolve; }));
+    const second = scope.observe("report_apply_batch", () => new Promise<void>((resolve) => { finishSecond = resolve; }));
+    const progress = scope.observe("retained_classification_job", () => new Promise<void>((_resolve, reject) => { failProgress = reject; }));
     const error = new Error("private-report-payload");
     const rejected = expect(progress).rejects.toBe(error);
     await vi.advanceTimersByTimeAsync(1999);
     expect(scope.log).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(scope.events()).toEqual([
-      expect.objectContaining({ phase: "remote_claim", active: 2, completed: 0, oldestActiveMs: 2000 }),
-      expect.objectContaining({ phase: "report_reconciliation", active: 1, completed: 0, oldestActiveMs: 2000 }),
+      expect.objectContaining({ phase: "report_apply_batch", active: 2, completed: 0, oldestActiveMs: 2000 }),
+      expect.objectContaining({ phase: "retained_classification_job", active: 1, completed: 0, oldestActiveMs: 2000 }),
     ]);
     expect(scope.delay).toHaveBeenCalledOnce();
     expect(scope.histogram.enable).toHaveBeenCalledOnce();
@@ -496,8 +500,8 @@ describe("slow sweeper phase diagnostics", () => {
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(29_900);
     expect(scope.events().slice(2)).toEqual([
-      expect.objectContaining({ phase: "remote_claim", active: 0, completed: 2, failed: 0, slowCompleted: 2, elapsedMaxMs: 2100 }),
-      expect.objectContaining({ phase: "report_reconciliation", active: 0, completed: 1, failed: 1, slowCompleted: 1, elapsedMaxMs: 2100 }),
+      expect.objectContaining({ phase: "report_apply_batch", active: 0, completed: 2, failed: 0, slowCompleted: 2, elapsedMaxMs: 2100 }),
+      expect.objectContaining({ phase: "retained_classification_job", active: 0, completed: 1, failed: 1, slowCompleted: 1, elapsedMaxMs: 2100 }),
     ]);
     expect(JSON.stringify(scope.events())).not.toContain("private-");
     expect(vi.getTimerCount()).toBe(0);

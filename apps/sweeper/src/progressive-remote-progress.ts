@@ -17,6 +17,7 @@ import { indexProgressiveRemoteReport } from "@aerodb/db/progressive-remote-inve
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { settleProgressiveRemoteJob } from "./progressive-remote-settlement";
 import { requestRetainedProgressiveClassification } from "./progressive-retained-classification";
+import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 import { issueProgressiveRemoteDiagnosticReceipts } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeReconcileConcurrency, runWithConcurrency } from "./reconcile";
 import {
@@ -220,10 +221,12 @@ export async function applyProgressiveRemoteProgress(
   db: DB,
   executionId: string,
 ) {
-  const result = await db.transaction(async (transaction) =>
-    applyProgressiveRemoteProgressInTransaction(
-      transaction as unknown as DB,
-      executionId,
+  const result = await observeSweeperPhase("report_apply_exact", () =>
+    db.transaction(async (transaction) =>
+      applyProgressiveRemoteProgressInTransaction(
+        transaction as unknown as DB,
+        executionId,
+      ),
     ),
   );
   if (result.kind === "applied" && result.stopped)
@@ -359,17 +362,22 @@ async function reconcileProgressiveRemoteCampaign(
   for (const job of jobs.slice(0, campaignJobLimit)) {
     const executionId = String(job.sim_job_id);
     try {
-      const batch = await applyProgressiveRemoteProgressBatch(
-        db,
-        executionId,
-        reportLimit,
+      // One span for the job's bounded drain, including preparation and exact
+      // fallback. Reports and individual angles do not start their own spans.
+      const batch = await observeSweeperPhase("report_apply_batch", () =>
+        applyProgressiveRemoteProgressBatch(db, executionId, reportLimit),
       );
       receipt.applied += batch.applied;
       receipt.indexed += batch.indexed;
       receipt.stopped += batch.stopped;
       receipt.errors.push(...batch.errors);
       if (batch.idle && batch.errors.length === 0) {
-        const terminal = await settleProgressiveRemoteJob(db, executionId);
+        // This boundary includes terminal ingestion, retention and settlement.
+        // Historical-only reviews have a separate fixed bucket.
+        const terminal = await observeSweeperPhase(
+          job.historical_only ? "report_historical_settlement" : "report_terminal_settlement",
+          () => settleProgressiveRemoteJob(db, executionId),
+        );
         if (terminal.kind === "settled") {
           receipt.settled += 1;
           // A historical review can still release real unit work. Only a

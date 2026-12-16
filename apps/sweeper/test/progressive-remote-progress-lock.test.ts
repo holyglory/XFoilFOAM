@@ -7,7 +7,19 @@ const hooks = vi.hoisted(() => ({
   verify: vi.fn(),
   settle: vi.fn(),
   settleCfd: vi.fn(),
+  phase: vi.fn(),
 }));
+
+vi.mock("../src/progressive-phase-diagnostics", async (original) => {
+  const actual = await original<typeof import("../src/progressive-phase-diagnostics")>();
+  return {
+    ...actual,
+    observeSweeperPhase: <T>(phase: Parameters<typeof actual.observeSweeperPhase>[0], work: () => Promise<T>) => {
+      hooks.phase(phase);
+      return actual.observeSweeperPhase(phase, work);
+    },
+  };
+});
 
 vi.mock("@aerodb/db", async (original) => ({
   ...(await original<typeof import("@aerodb/db")>()),
@@ -82,7 +94,7 @@ it("checks HZ worker reports when detecting a lost remote execution", () => {
   expect(query).not.toContain("result_payload");
 });
 
-it("rotates failed closed-settlement polls without weakening their proof or blocking healthy siblings", async () => {
+it.each([false, true])("rotates failed closed-settlement polls without weakening their proof or blocking healthy siblings (historical=%s)", async (historical) => {
   const ids = [
     "11111111-1111-4111-8111-111111111111",
     "22222222-2222-4222-8222-222222222222",
@@ -105,7 +117,7 @@ it("rotates failed closed-settlement polls without weakening their proof or bloc
     .mockResolvedValueOnce([{ jit: "on" }])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce(
-      ids.map((sim_job_id) => ({ sim_job_id, campaign_id: "campaign" })),
+      ids.map((sim_job_id) => ({ sim_job_id, campaign_id: "campaign", historical_only: historical })),
     )
     .mockResolvedValue([]);
   const dialect = new PgDialect();
@@ -171,6 +183,10 @@ it("rotates failed closed-settlement polls without weakening their proof or bloc
     ),
   ).toBe(true);
   expect(hooks.settle).toHaveBeenCalledTimes(3);
+  expect(hooks.phase.mock.calls).toEqual(ids.flatMap(() => [
+    ["report_apply_batch"],
+    [historical ? "report_historical_settlement" : "report_terminal_settlement"],
+  ]));
 });
 
 it("locks the campaign before the job when projecting an immutable remote report", async () => {
@@ -217,6 +233,7 @@ it("locks the campaign before the job when projecting an immutable remote report
   ).resolves.toEqual({
     kind: "idle",
   });
+  expect(hooks.phase.mock.calls).toEqual([["report_apply_exact"]]);
 
   const dialect = new PgDialect();
   const queries = execute.mock.calls.map(
@@ -240,6 +257,19 @@ it("locks the campaign before the job when projecting an immutable remote report
   expect(campaignQuery).not.toContain("SKIP LOCKED");
 
   expect(queries[jobIndex]).toContain("FOR UPDATE");
+});
+
+it("preserves the original exact-apply transaction failure without issuing a classification wake", async () => {
+  const failure = new Error("private-transaction-error-and-parameters");
+  const transaction = vi.fn().mockRejectedValue(failure);
+  const execute = vi.fn();
+  await expect(applyProgressiveRemoteProgress(
+    { execute, transaction } as unknown as DB,
+    "11111111-1111-4111-8111-111111111111",
+  )).rejects.toBe(failure);
+  expect(transaction).toHaveBeenCalledOnce();
+  expect(execute).not.toHaveBeenCalled();
+  expect(hooks.phase.mock.calls).toEqual([["report_apply_exact"]]);
 });
 
 it("uses a contiguous receipt prefix to bound retained report history", async () => {

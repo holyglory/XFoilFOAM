@@ -3,7 +3,10 @@ import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 type Phase =
   | "local_admission" | "local_claim" | "local_compose"
   | "remote_admission" | "remote_claim" | "remote_compose" | "remote_bind"
-  | "hub_progress_batch" | "report_reconciliation";
+  | "hub_progress_batch" | "report_reconciliation"
+  | "report_apply_batch" | "report_apply_exact"
+  | "report_terminal_settlement" | "report_historical_settlement"
+  | "retained_classification_job";
 
 const SAMPLE_MS = 100;
 const SLOW_MS = 2_000;

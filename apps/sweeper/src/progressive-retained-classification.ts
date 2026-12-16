@@ -1,6 +1,7 @@
 import { refreshPolarClassificationsForJob, type DB, type Sql } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 import { runNotificationDrain } from "./notification-drain";
+import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 
 export const RETAINED_CLASSIFICATION_CHANNEL = "progressive_retained_classification";
 const CLASSIFICATION_FALLBACK_INTERVAL_MS = 120_000;
@@ -131,11 +132,13 @@ export async function classifyRetainedProgressiveEvidence(
   let classified = 0;
   for (const candidate of candidates) {
     try {
-      const rows = await refreshPolarClassificationsForJob(
-        db,
-        String(candidate.airfoil_id),
-        String(candidate.simulation_preset_revision_id),
-        String(candidate.id),
+      const rows = await observeSweeperPhase("retained_classification_job", () =>
+        refreshPolarClassificationsForJob(
+          db,
+          String(candidate.airfoil_id),
+          String(candidate.simulation_preset_revision_id),
+          String(candidate.id),
+        ),
       );
       classified += rows.length;
     } catch (error) {

@@ -1,4 +1,4 @@
-import { afterAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseCoordinates } from "@aerodb/core";
@@ -23,6 +23,19 @@ import {
   progressiveReportBackpressureIsActive,
   reconcileProgressiveRemoteProgress,
 } from "../src/progressive-remote-progress";
+
+const phaseDiagnostics = vi.hoisted(() => ({ phase: vi.fn() }));
+vi.mock("../src/progressive-phase-diagnostics", async (original) => {
+  const actual = await original<typeof import("../src/progressive-phase-diagnostics")>();
+  return {
+    ...actual,
+    observeSweeperPhase: <T>(phase: Parameters<typeof actual.observeSweeperPhase>[0], work: () => Promise<T>) => {
+      phaseDiagnostics.phase(phase);
+      return actual.observeSweeperPhase(phase, work);
+    },
+  };
+});
+afterEach(() => phaseDiagnostics.phase.mockClear());
 
 it("preserves report-only backpressure and raises drain pressure for overdue or numerous terminal jobs", () => {
   expect(
@@ -144,6 +157,9 @@ it.each([
     ).toBe(true);
     expect(receipt.settled).toBe(0);
     expect(maximumActive).toBe(1);
+    expect(phaseDiagnostics.phase.mock.calls).toEqual(
+      processed.map(() => ["report_apply_batch"]),
+    );
   },
 );
 
@@ -172,6 +188,7 @@ it.each(["pressure", "report", "settlement"])(
       } as unknown as DB),
     ).rejects.toBe(failure);
     expect(execute).toHaveBeenCalledTimes(phase === "pressure" ? 1 : 2);
+    expect(phaseDiagnostics.phase).not.toHaveBeenCalled();
     if (phase !== "settlement") expect(transaction).not.toHaveBeenCalled();
     else expect(transaction).toHaveBeenCalledOnce();
   },
@@ -195,6 +212,7 @@ it("returns an empty scope without opening a selection transaction", async () =>
   });
   expect(transaction).not.toHaveBeenCalled();
   expect(execute).not.toHaveBeenCalled();
+  expect(phaseDiagnostics.phase).not.toHaveBeenCalled();
 });
 
 const classificationClient = createClient({ max: 1 });
@@ -321,6 +339,9 @@ it("classifies a healthy settled precise job through the native verifier after a
     const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       expect(await classifyRetainedProgressiveEvidence(broken, { cursor: {}, limit: 2 })).toBe(1);
+      expect(phaseDiagnostics.phase.mock.calls).toEqual([
+        ["retained_classification_job"], ["retained_classification_job"],
+      ]);
       const verdicts = await db.execute(sql`SELECT result_attempt_id,state,reasons FROM result_classifications
         WHERE result_attempt_id IN (${jobs[0].rawId}::uuid,${jobs[1].rawId}::uuid)`);
       expect(verdicts).toEqual([{ result_attempt_id: jobs[1].rawId, state: "needs_urans", reasons: ["missing-rans-hold-certificate"] }]);
@@ -328,6 +349,9 @@ it("classifies a healthy settled precise job through the native verifier after a
         jobId: jobs[0].id, reason: "job-classification-failed" }));
       expect(JSON.stringify(diagnostic.mock.calls)).not.toContain(sourceFailure.message);
       await expect(classifyRetainedProgressiveEvidence(broken, { jobIds: [jobs[0].id] })).resolves.toBe(1);
+      expect(phaseDiagnostics.phase.mock.calls).toEqual([
+        ["retained_classification_job"], ["retained_classification_job"], ["retained_classification_job"],
+      ]);
       expect(await db.execute(sql`SELECT id,evidence_payload FROM result_attempts WHERE id IN (${jobs[0].rawId}::uuid,${jobs[1].rawId}::uuid) ORDER BY id`)).toEqual(before);
       expect((await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id IN (${jobs[0].resultId}::uuid,${jobs[1].resultId}::uuid)`))
         .every(row => row.current_result_attempt_id === null)).toBe(true);
