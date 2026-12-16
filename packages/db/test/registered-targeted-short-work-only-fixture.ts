@@ -11,6 +11,7 @@ import { analysisContentHash } from "../src/analysis-target";
 import { claimProgressiveCfdBatch, progressiveCfdUnitRecipeSql, type ProgressiveCfdLease } from "../src/progressive-cfd";
 import { progressiveCfdEffectiveBudgetSql } from "../src/progressive-cfd-budget-extension";
 import { recordProgressiveCfdEvidence } from "../src/progressive-cfd-evidence";
+import { claimProgressivePolarFit, failProgressivePolarFit } from "../src/progressive-polar-cache";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
 import { recordProgressiveCfdRecoveryPlans } from "../src/progressive-cfd-numerical-recovery";
 import { acknowledgeProgressiveCfdExecutionStop, settleProgressiveCfdExecution } from "../src/progressive-cfd-settlement";
@@ -165,7 +166,36 @@ async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverI
       WHERE promise_id=${promiseId}::uuid ORDER BY aoa_deg`)).toEqual(parentLeases.map(lease => ({
       aoa_deg: lease.alpha, status: "cancelled", result_id: null, result_attempt_id: null,
     })));
-    expect(await settleProgressiveCfdExecution(db, composed.jobId)).toMatchObject({ retry: parentLeases.length, complete: 0 });
+    const settled = await settleProgressiveCfdExecution(db, composed.jobId);
+    if (variant.ordinarySibling) {
+      // Only the targeted angle can retry immediately. The ordinary angle
+      // first waits for a fit of the rejected evidence at this exact target.
+      expect(settled).toEqual({ retry: parentLeases.length - 1, complete: 0, waiting: 1, gaps: 0, cancelled: 0 });
+      const [fit] = await db.execute(sql`SELECT fit.prediction_id, fit.state FROM progressive_polar_fit_work fit
+        JOIN neuralfoil_predictions prediction ON prediction.id = fit.prediction_id
+        JOIN progressive_generations generation ON generation.epoch_id = prediction.epoch_id
+        WHERE generation.id = ${isolated.generationId}::uuid AND prediction.target_id = ${isolated.targetId}
+        ORDER BY prediction.created_at DESC, prediction.id DESC LIMIT 1`);
+      expect(fit.state).toBe("pending");
+      // Exhaust only the fixture's fit attempts via the real lease API. There
+      // are no usable coefficients here and no model should be manufactured.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const lease = await claimProgressivePolarFit(db, {
+          predictionId: String(fit.prediction_id), owner: "short-work-only-rejected-fit", leaseSeconds: 30,
+        });
+        if (!lease) break;
+        expect(await failProgressivePolarFit(db, lease, "Rejected fixture evidence has no coefficients")).toBe(true);
+      }
+      const [finished] = await db.execute(sql`SELECT state FROM progressive_polar_fit_work WHERE prediction_id=${fit.prediction_id}`);
+      expect(finished.state).toBe("gap");
+      const resumed = await settleProgressiveCfdExecution(db, composed.jobId);
+      expect(resumed).toEqual({ retry: 1, complete: 0, waiting: 0, gaps: 0, cancelled: 0 });
+      expect(settled.retry + resumed.retry).toBe(parentLeases.length);
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE work_id=${isolated.workId}::uuid
+        AND state='pending' AND lease_owner IS NULL AND lease_token IS NULL`)).toHaveLength(parentLeases.length);
+    } else {
+      expect(settled).toMatchObject({ retry: parentLeases.length, complete: 0 });
+    }
     expect(await evidence()).toEqual(beforeEvidence);
     return { leases: parentLeases, composed, promiseId, envelope, evidenceIds };
   };
