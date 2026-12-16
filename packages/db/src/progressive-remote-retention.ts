@@ -1,4 +1,4 @@
-import { freezeProgressiveReport, resolveStoredProgressiveReport, withPreparedRemoteReportReads, verifiedProgressiveReportMember } from "./progressive-report-reader";
+import { freezeProgressiveReport, progressiveReportIdentityError, resolveStoredProgressiveReport, withPreparedRemoteReportReads, verifiedProgressiveReportMember } from "./progressive-report-reader";
 import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { DB } from "./client";
@@ -146,9 +146,15 @@ export async function withPreparedProgressiveRemoteRetention<T>(
         throw new ProgressiveRemoteEvidenceConflict("Prepared retention report signature changed");
       return;
     }
-    const validated = validateProgressiveRemoteReport(report, assignment);
+    let validated: ReturnType<typeof validateProgressiveRemoteReport>;
+    try { validated = validateProgressiveRemoteReport(report, assignment); }
+    catch (error) {
+      // Validation here is synchronous, after the body read succeeded. A bad
+      // signed identity is a conflict, never an unknown transport failure.
+      throw error instanceof Error ? progressiveReportIdentityError(error) : error;
+    }
     if (validated.contentSignature !== signature)
-      throw new Error("Remote retention has changed prepared report bytes");
+      throw progressiveReportIdentityError(new Error("Remote retention has changed prepared report bytes"));
     // Keep the original object's verified archive-member pin available to
     // consumers which prepare another exact source inside the operation.
     freezeProgressiveReport(report);

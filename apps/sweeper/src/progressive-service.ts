@@ -16,6 +16,7 @@ import type { EngineClient } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { effectiveProgressiveStageSql } from "@aerodb/db/progressive-execution-policy";
 import { reconcileAcceptedProgressiveCfdEvidence } from "@aerodb/db/progressive-cfd-reuse";
+import { processDiagnosticRetryReviews } from "@aerodb/db/progressive-diagnostic-retry-reviews";
 import { runProgressiveBaselineBatch } from "./progressive-baselines";
 import { requeueExpiredProgressiveDeliveries } from "./progressive-expired-evidence-retry";
 import {
@@ -107,7 +108,14 @@ async function runProgressiveBaselineWork(
     if (signal.aborted) return;
     let pageDelay = PROGRESSIVE_MAINTENANCE_INTERVAL_MS;
     try {
-      const page = await settleSpentProgressiveMaterialGaps(db, afterMaterialCampaign);
+      const [page,reviews] = await Promise.all([
+        settleSpentProgressiveMaterialGaps(db, afterMaterialCampaign),
+        processDiagnosticRetryReviews(db),
+      ]);
+      if (reviews.inspected) {
+        report({ component:"progressive-diagnostic-retry-reviews",...reviews });
+        pageDelay = 1_000;
+      }
       afterMaterialCampaign = page.continueAfter;
       if (page.settled) {
         report({ component: "progressive-spent-material-gaps", settled: page.settled });
@@ -116,7 +124,7 @@ async function runProgressiveBaselineWork(
         pageDelay = 1_000;
         contentionDelay = 2_000;
       } else if (page.busy) {
-        pageDelay = contentionDelay;
+        pageDelay = Math.min(pageDelay,contentionDelay);
         contentionDelay = Math.min(30_000, contentionDelay * 2);
       } else {
         if (page.continueAfter) pageDelay = 1_000;

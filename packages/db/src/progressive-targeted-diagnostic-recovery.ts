@@ -23,6 +23,7 @@ import {
   targetedDiagnosticTransaction,
   TARGETED_DIAGNOSTIC_SHA,
   TARGETED_DIAGNOSTIC_UUID,
+  TargetedDiagnosticRecoveryRefused,
   type DiagnosticRow,
   type TargetedDiagnosticState,
 } from "./progressive-targeted-diagnostic-state";
@@ -51,7 +52,19 @@ const planValues = (row: DiagnosticRow): RecoveryPlan => ({
   diagnostic_signature:row.diagnostic_signature,scope:row.scope,reason:row.reason,recipe:row.recipe,
 });
 
-function candidates(state: TargetedDiagnosticState): Candidate[] {
+export interface DiagnosticRetryReviewIdentity extends Record<string,unknown> {
+  unit_id: string;
+  review_id: string;
+  parent_attempt_token: string;
+  parent_job_id: string;
+  last_attempt_token: string;
+  point_content_signature: string;
+  unit_version: string;
+}
+interface AutomaticReview { reviews: readonly DiagnosticRetryReviewIdentity[] }
+interface ReviewLease { token: string; signal: AbortSignal }
+
+function candidates(state: TargetedDiagnosticState, automatic?: AutomaticReview): Candidate[] {
   const context = state.context;
   if (!context || !state.epoch || !state.campaign) return [];
   const { work,generation,scope,target } = context;
@@ -68,6 +81,9 @@ function candidates(state: TargetedDiagnosticState): Candidate[] {
   const selected: Candidate[] = [];
   for (const row of state.units) {
     const unit = row.unit;
+    const review = automatic?.reviews.find(entry => entry.unit_id===unit.id);
+    if (automatic && (!review || review.unit_version!==row.unit_version ||
+      review.parent_job_id!==state.simJobId || review.parent_attempt_token!==row.parent_attempt_token)) continue;
     if (unit.state!=="pending" || unit.lease_token!==null || unit.lease_owner!==null || unit.lease_until!==null ||
       unit.purpose!=="initial" || row.retry_ready!==true || row.retry_available!==true ||
       unit.active_seconds>=unit.active_budget_seconds || row.extension || row.publication_recovery ||
@@ -92,10 +108,15 @@ function candidates(state: TargetedDiagnosticState): Candidate[] {
       state.plans.some(plan => plan.unit_id===unit.id &&
         (plan.ordinal!==1 || plan.scope!=="targeted" || plan.diagnostic_attempt_id!==null ||
           plan.parent_attempt_token!==parentAttempt.token || plan.parent_job_id!==state.simJobId))) continue;
+    // Automatic opportunities pin the exact requeued tuple and latest counted
+    // history, allowing only one trailing, separately authenticated no-start.
+    if (review && (history.at(-1)?.token!==review.last_attempt_token ||
+      noStarts.some(attempt => history.indexOf(attempt)<history.indexOf(parentAttempt)))) continue;
     // Omitted and nonphysical failures have no qualifying receipt. Excluding
     // them from preparation cannot authorize another angle in their place.
     const diagnostic = state.diagnostics.filter(receipt => receipt.sim_job_id===state.simJobId && receipt.aoa_deg===unit.aoa_deg);
-    if (diagnostic.length!==1 || !((diagnostic[0].receipt.version===2 && diagnostic[0].receipt.failureKind==="hard_solver") ||
+    if (diagnostic.length!==1 || (review && diagnostic[0].point_content_signature!==review.point_content_signature) ||
+      !((diagnostic[0].receipt.version===2 && diagnostic[0].receipt.failureKind==="hard_solver") ||
       (diagnostic[0].receipt.version===1 && physical.length===1 && unit.recipe.selection?.solver==="rhoSimpleFoam"))) continue;
     // These are current-state checks, not a way to infer a diagnostic from an
     // error string. Authentication of every physical/no-start source follows.
@@ -125,8 +146,42 @@ export async function recoverTargetedDiagnosticRetries(
     "the reviewed scope signature is invalid");
   requireRecovery(options.mode!=="apply" || options.expectedSignature!==undefined, "apply requires a fresh dry-run scope signature");
   requireRecovery(!is(db,PgTransaction), "use an unlocked root DB so report preparation cannot run under caller locks");
-  const state = await targetedDiagnosticTransaction(db,connection => readTargetedDiagnosticState(connection,options.simJobId,false));
-  const selected = candidates(state);
+  const apply = await prepareTargetedDiagnosticRetries(db,options);
+  const { eligible,inserted,scopeSignature } = await apply();
+  return { eligible,inserted,scopeSignature };
+}
+
+/** Internal automatic path: only database-owned NEW requeue identities may
+ * participate. It shares all operator proof/recipe/signature checks, prepares
+ * once, and can retry a short final comparison after admission contention. */
+export async function prepareDiagnosticRetryReviewPlans(
+  db: DB, reviews: readonly DiagnosticRetryReviewIdentity[], signal: AbortSignal,
+) {
+  requireRecovery(!is(db,PgTransaction), "automatic review requires an unlocked root DB");
+  requireRecovery(reviews.length>0 && reviews.length<=512 && reviews.every(row =>
+    row.parent_job_id===reviews[0].parent_job_id), "automatic review requires one bounded exact parent group");
+  const apply = await prepareTargetedDiagnosticRetries(db,
+    { simJobId:reviews[0].parent_job_id,mode:"apply" }, { reviews },signal);
+  return (token: string, currentSignal: AbortSignal) => apply({ token,signal:currentSignal });
+}
+
+async function prepareTargetedDiagnosticRetries(
+  db: DB,
+  options: { simJobId:string; mode:"dry-run" | "apply"; expectedSignature?:string },
+  automatic?: AutomaticReview,
+  signal?: AbortSignal,
+) {
+  const state = await targetedDiagnosticTransaction(db,
+    connection => readTargetedDiagnosticState(connection,options.simJobId,false,signal),signal);
+  signal?.throwIfAborted();
+  let selected: Candidate[];
+  try { selected = candidates(state,automatic); }
+  catch (error) {
+    // Candidate inspection is synchronous metadata/signature validation, with
+    // no archive or database failure to confuse with a changed identity.
+    if (automatic && error instanceof Error) throw new TargetedDiagnosticRecoveryRefused(error.message);
+    throw error;
+  }
   const physicalJobs = new Map<string,DiagnosticRow[]>();
   const noStartJobs = new Set<string>();
   for (const candidate of selected) {
@@ -141,16 +196,26 @@ export async function recoverTargetedDiagnosticRetries(
   const noStartSignatures = new Map<string,string>();
   // Distinct executions have independent immutable bodies. All preparations
   // finish (including failures) before the one fresh locked comparison.
-  const prepared = await Promise.allSettled([
-    ...[...physicalJobs].map(async ([jobId,attempts]) => {
+  const preparations = [
+    ...[...physicalJobs].map(([jobId,attempts]) => async () => {
       for (const source of await prepareTargetedDiagnosticSources(db,state,jobId,attempts)) sources.set(source.attemptToken,source);
     }),
-    ...[...noStartJobs].map(async jobId => {
+    ...[...noStartJobs].map(jobId => async () => {
       noStartSignatures.set(jobId,await prepareDiagnosticNoStart(db,state,jobId));
     }),
-  ]);
+  ];
+  const prepared: PromiseSettledResult<void>[] = [];
+  if (automatic) {
+    // Keep this small automatic pass on one client's transaction boundary;
+    // independent reviewer processes remain coordinated by the parent lease.
+    for (const prepare of preparations) {
+      try { await prepare(); prepared.push({ status:"fulfilled",value:undefined }); }
+      catch (reason) { prepared.push({ status:"rejected",reason }); }
+    }
+  } else prepared.push(...await Promise.allSettled(preparations.map(prepare => prepare())));
   const failures = prepared.filter((result): result is PromiseRejectedResult => result.status==="rejected");
   if (failures.length) throw failures[0].reason;
+  signal?.throwIfAborted();
   const plans: RecoveryPlan[] = [];
   const sourceSignatures: Array<{ unitId:string; physical:string[]; noStarts:string[] }> = [];
   for (const candidate of selected) {
@@ -193,13 +258,29 @@ export async function recoverTargetedDiagnosticRetries(
     sources:sourceSignatures,plans });
   requireRecovery(options.expectedSignature===undefined || options.expectedSignature===scopeSignature,
     "the reviewed source, eligibility, ownership or grouped units changed; nothing was applied");
-  return withRequiredPreparedRemoteReportReads(() => targetedDiagnosticTransaction(db,async connection => {
-    const current = await readTargetedDiagnosticState(connection,options.simJobId,true);
+  return (lease?: ReviewLease) => withRequiredPreparedRemoteReportReads(() => targetedDiagnosticTransaction(db,async connection => {
+    lease?.signal.throwIfAborted();
+    const current = await readTargetedDiagnosticState(connection,options.simJobId,true,lease?.signal);
     requireRecovery(targetedDiagnosticStateSignature(withoutMatchingPlans(current))===targetedDiagnosticStateSignature(normalized),
       "the prepared source or database scope changed before the final comparison; nothing was applied");
+    if (automatic) {
+      requireRecovery(lease, "the automatic review lost its lease");
+      const owned = await connection.execute<DiagnosticRetryReviewIdentity>(sql`SELECT review.*
+        FROM progressive_diagnostic_retry_reviews review
+        WHERE review.unit_id IN (${sql.join(automatic.reviews.map(row => sql`${row.unit_id}::uuid`),sql`,`)})
+          AND review.state='pending' AND review.lease_token=${lease.token}::uuid AND review.lease_until>clock_timestamp()
+        ORDER BY review.unit_id FOR UPDATE`);
+      requireRecovery(owned.length===automatic.reviews.length && automatic.reviews.every(row =>
+        owned.some(entry => entry.unit_id===row.unit_id && entry.review_id===row.review_id &&
+          entry.unit_version===row.unit_version && entry.parent_attempt_token===row.parent_attempt_token &&
+          entry.parent_job_id===row.parent_job_id && entry.last_attempt_token===row.last_attempt_token &&
+          entry.point_content_signature===row.point_content_signature)),
+        "the exact requeue review identity or lease changed; nothing was applied");
+    }
     const missing = plans.filter(plan => !current.plans.some(existing => same(planValues(existing),plan)));
-    if (options.mode==="dry-run" || missing.length===0) return { eligible:plans.length,inserted:0,scopeSignature };
-    const inserted = await connection.execute(sql`INSERT INTO progressive_cfd_recovery_plans
+    if (options.mode==="dry-run") return { eligible:plans.length,inserted:0,scopeSignature,stale:0 };
+    lease?.signal.throwIfAborted();
+    const inserted = missing.length ? await connection.execute(sql`INSERT INTO progressive_cfd_recovery_plans
       (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_point_content_signature,
         diagnostic_signature,scope,reason,recipe)
       SELECT unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_point_content_signature,
@@ -207,8 +288,21 @@ export async function recoverTargetedDiagnosticRetries(
       FROM jsonb_to_recordset(${JSON.stringify(diagnosticJson(missing))}::jsonb) AS plan(
         unit_id uuid,ordinal integer,parent_attempt_token uuid,parent_job_id uuid,diagnostic_attempt_id uuid,
         diagnostic_point_content_signature text,diagnostic_signature text,scope text,reason text,recipe jsonb)
-      RETURNING id`);
+      RETURNING id`) : [];
     requireRecovery(inserted.length===missing.length, "the immutable plan insert did not retain the exact reviewed count");
-    return { eligible:plans.length,inserted:inserted.length,scopeSignature };
-  }));
+    // Explicit apply/replay also discharges its exact matching scheduling fence;
+    // dry-run retains every obligation and all historical operator semantics.
+    if (plans.length) await connection.execute(sql`DELETE FROM progressive_diagnostic_retry_reviews review
+      WHERE ${sql.join(plans.map(plan => sql`(review.unit_id=${plan.unit_id}::uuid
+        AND review.parent_attempt_token=${plan.parent_attempt_token}::uuid AND review.parent_job_id=${plan.parent_job_id}::uuid
+        AND review.point_content_signature=${plan.diagnostic_point_content_signature})`),sql` OR `)}`);
+    const stale = automatic ? automatic.reviews.length-plans.length : 0;
+    if (automatic && stale) await connection.execute(sql`UPDATE progressive_diagnostic_retry_reviews
+      SET state='refused',lease_token=NULL,lease_until=NULL,
+        reason='The exact requeued unit is no longer an eligible diagnostic-only retry'
+      WHERE lease_token=${lease!.token}::uuid AND unit_id IN
+        (${sql.join(automatic.reviews.map(row => sql`${row.unit_id}::uuid`),sql`,`)})`);
+    lease?.signal.throwIfAborted();
+    return { eligible:plans.length,inserted:inserted.length,scopeSignature,stale };
+  },lease?.signal));
 }

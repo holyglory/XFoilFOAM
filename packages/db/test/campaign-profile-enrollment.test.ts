@@ -11187,6 +11187,56 @@ describe("bounded progressive numerical recovery", () => {
   }, 240_000);
 
   it.each([
+    { label: "completion retry of simpleFoam", speed: 32.19501, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, path: "completion" as const, bounded: true },
+    { label: "terminal retry of rhoSimpleFoam", speed: 166.19502, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "hard_solver" as const, path: "terminal" as const },
+    { label: "first rhoSimpleFoam material-domain retry", speed: 166.19503, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, path: "completion" as const },
+    { label: "settlement of one trailing never-started cancellation", speed: 32.19504, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, path: "never-started-settlement" as const },
+    { label: "low-Mach material-domain retry without a sonic margin", speed: 32.19505, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, path: "terminal" as const },
+    { label: "latest of two genuine physical failures", speed: 32.19510, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, path: "completion" as const, physicalFailures: 2 as const },
+  ])("automatically reviews a genuine diagnostic requeue before its normal resulting claim ($label)", async options => {
+    const { verifyAutomaticDiagnosticRetryReview } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(options.speed,[-4,9],async envelope => {
+      expect(envelope.request.solver?.flow_solver_family).toBe(options.solverFamily);
+      await verifyAutomaticDiagnosticRetryReview(db,envelope,options);
+    },options.minimumCriticalMach);
+  },240_000);
+
+  it.each([
+    { label: "ordinary infrastructure retry", speed: 32.19512, minimumCriticalMach: 0.8, failure: "infrastructure" as const },
+    { label: "simpleFoam material-domain failure", speed: 32.19513, minimumCriticalMach: 0.8, failure: "material_domain" as const },
+    { label: "supersonic steady failure", speed: 400.19514, minimumCriticalMach: undefined, failure: "hard_solver" as const },
+  ])("leaves automatic diagnostics outside the narrow eligible cohort unchanged ($label)", async options => {
+    const { verifyAutomaticDiagnosticNonEnrollment } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(options.speed,[9],envelope => verifyAutomaticDiagnosticNonEnrollment(db,envelope,options.failure),options.minimumCriticalMach);
+  },240_000);
+
+  it("refuses an automatic diagnostic when its one trailing cancellation loses proof or is no longer trailing", async () => {
+    const { verifyAutomaticNeverStartedProof } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19515,[9],envelope => verifyAutomaticNeverStartedProof(db,envelope),0.8);
+  },240_000);
+
+  it("refuses stale, unproven, exhausted and deferred automatic diagnostic reviews without releasing their claim fence", async () => {
+    const { verifyAutomaticDiagnosticReviewRefusals } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19506,[9],envelope => verifyAutomaticDiagnosticReviewRefusals(db,envelope),0.8);
+  },240_000);
+
+  it.each(["slow","unknown"] as const)("defers a %s diagnostic archive with persisted backoff while an independent job reaches its real claim", async failureMode => {
+    const { verifyAutomaticDiagnosticReviewDeferral } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19507,[9],blocked =>
+      withFreshDiagnosticExecution(32.19508,[9],independent => verifyAutomaticDiagnosticReviewDeferral(db,blocked,independent,failureMode),0.8),0.8);
+  },240_000);
+
+  it("leases overlapping automatic diagnostic review passes before cold proof and replays after restart", async () => {
+    const { verifyConcurrentAutomaticDiagnosticReviews } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19511,[9],envelope => verifyConcurrentAutomaticDiagnosticReviews(db,envelope),0.8);
+  },240_000);
+
+  it("refuses an automatic diagnostic whose unit or review identity changes during unlocked source preparation", async () => {
+    const { verifyAutomaticDiagnosticReviewPreparationRace } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFreshDiagnosticExecution(32.19509,[9],envelope => verifyAutomaticDiagnosticReviewPreparationRace(db,envelope),0.8);
+  },240_000);
+
+  it.each([
     { label: "simpleFoam hard failure", speed: 32.19471, minimumCriticalMach: 0.8, solverFamily: "simpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: true },
     { label: "rhoSimpleFoam hard failure", speed: 166.19472, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "hard_solver" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },
     { label: "first rhoSimpleFoam material failure", speed: 166.19473, minimumCriticalMach: undefined, solverFamily: "rhoSimpleFoam", failure: "material_domain" as const, physicalFailures: 1 as const, trailingNoStart: false, guards: false },

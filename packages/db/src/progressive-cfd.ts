@@ -359,7 +359,11 @@ export async function claimProgressiveCfdUnit(
     // Every ordinary retry, including the raw-three no-evidence exception,
     // retains the independent no-start ceiling and complete-history guard.
     // Explicit recovery grants and saved-case continuations keep their own gates.
-    const attemptAvailable = sql`(${progressiveCfdMaterialPlanAllowsAttemptSql()}
+    // The requeue transaction records this fence before either local or
+    // registered claimers can see the pending unit. No report/body reads here.
+    const attemptAvailable = sql`(NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review
+        WHERE review.unit_id = unit.id)
+      AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
       AND CASE WHEN unit.attempts = 0 THEN true ELSE (
       unit.attempts < 4 AND ((${progressiveCfdOrdinaryRetryHistoryAvailableSql()}
         AND (unit.attempts < 2 OR ${ordinaryAttempts} < 2
