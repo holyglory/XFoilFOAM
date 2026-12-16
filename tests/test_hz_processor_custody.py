@@ -17,7 +17,7 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import sys
@@ -2382,3 +2382,566 @@ def test_local_processor_inventory_installed_runtime_never_imports_scripts_or_wr
     assert result["authorizesCleanup"] is False
     assert _inventory_snapshot(state.root) == before
     assert _inventory_snapshot(state.frame.directory) == remote_before
+
+
+def _recover_processors(state, *, apply=False, job_root=None, frame=None):
+    from airfoilfoam.processor_file_recovery import restore_processor_files
+
+    return restore_processor_files(state.root if job_root is None else job_root,
+                                   state.frame if frame is None else frame, apply=apply)
+
+
+def _recovery_refused_unchanged(state, **kwargs):
+    from airfoilfoam.processor_file_restore import CustodyRefused
+
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    with pytest.raises(CustodyRefused):
+        _recover_processors(state, **kwargs)
+    assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+def _assert_recovery_additions(state, before, added):
+    """Only exact covered leaves and their immediate directory metadata change."""
+    after = _inventory_snapshot(state.root)
+    parents = {str(PurePosixPath(name).parent) for name in added}
+    assert set(after) - set(before) == set(added)
+    assert set(before) <= set(after)
+    for name in before.keys() - parents:
+        assert after[name] == before[name], name
+    for row in state.frame.manifest["files"]:
+        path = state.root / row["path"]
+        info = path.stat()
+        assert path.read_bytes() == state.pilot.members[row["path"]]
+        assert (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, info.st_mtime_ns) == (
+            row["mode"], row["uid"], row["gid"], row["mtimeNs"],
+        )
+        assert info.st_nlink == 1
+        restored = (state.frame.directory / row["path"]).stat()
+        assert (info.st_dev, info.st_ino) != (restored.st_dev, restored.st_ino)
+
+
+@pytest.mark.parametrize("processor_inventory_pilot,missing_kind", [
+    pytest.param({}, "none", id="unchanged-complete-native-inventory"),
+    pytest.param({}, "some", id="mixed-covered-files-and-nested-fields"),
+    pytest.param({"ranks": 4, "times": tuple(f"0.{index:02d}" for index in range(1, 25)),
+                  "latest": "0.370370914799"}, "all", id="real-pilot-shape-1152-files"),
+    pytest.param({"ranks": 16, "times": ("1e-1",), "fields": ("U", "p")}, "all",
+                 id="maximum-ranks-minimum-fields"),
+], indirect=["processor_inventory_pilot"])
+def test_processor_recovery_real_custody_restore_is_additive_durable_and_replayable(processor_inventory_pilot, missing_kind):
+    state = processor_inventory_pilot
+    rows = state.frame.manifest["files"]
+    missing = [] if missing_kind == "none" else rows if missing_kind == "all" else rows[::3]
+    for row in missing:
+        (state.root / row["path"]).unlink()
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    preview = _recover_processors(state)
+    expected = {
+        "version": 1, "verified": True, "applied": False,
+        "casePath": state.source["casePath"], "scopeSha256": state.pins["scopeSha256"],
+        "receiptSha256": state.pins["receiptSha256"], "fileCount": len(rows),
+        "byteSize": sum(row["byteSize"] for row in rows),
+        "missingCount": len(missing), "missingBytes": sum(row["byteSize"] for row in missing),
+        "restoredCount": 0, "restoredBytes": 0,
+        "latestTime": state.latest, "rankCount": state.frame.manifest["rankCount"],
+        "authorizesCleanup": False,
+    }
+    assert preview == expected and _recover_processors(state) == expected
+    assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+    applied = _recover_processors(state, apply=True)
+    assert applied == {**expected, "applied": True, "restoredCount": len(missing),
+                       "restoredBytes": expected["missingBytes"]}
+    _assert_recovery_additions(state, before, [row["path"] for row in missing])
+    # The unchanged strict verifier accepts every restored byte/metadata and
+    # retains its old result shape and lack of cleanup authority.
+    verified = state.verify()
+    assert verified["fileCount"] == len(rows) and verified["byteSize"] == expected["byteSize"]
+    assert verified["authorizesCleanup"] is False
+    complete = _inventory_snapshot(state.root)
+    replay = _recover_processors(state, apply=True)
+    assert replay == {**expected, "applied": True, "missingCount": 0, "missingBytes": 0}
+    assert _inventory_snapshot(state.root) == complete
+    assert _inventory_snapshot(state.frame.directory) == remote
+    assert state.verify() == verified
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("where,fault", [
+    ("local", "bytes"), ("local", "size"), ("local", "mode"), ("local", "mtime"),
+    ("local", "symlink"), ("local", "hardlink"), ("local", "fifo"), ("local", "directory"),
+    ("local", "xattr"), ("local", "extra-file"), ("local", "extra-nested-file"),
+    ("remote", "bytes"), ("remote", "size"), ("remote", "missing"), ("remote", "mode"),
+    ("remote", "symlink"), ("remote", "hardlink"), ("remote", "fifo"), ("remote", "xattr"),
+    ("remote", "extra-file"), ("remote", "extra-directory"), ("remote", "manifest"),
+])
+def test_processor_recovery_preflights_every_source_and_existing_byte_before_writing(
+        processor_inventory_pilot, tmp_path, where, fault, apply):
+    state = processor_inventory_pilot
+    rows = state.frame.manifest["files"]
+    # The first member is available but absent locally. A fault at the LAST
+    # member must still prevent even that first restoration.
+    (state.root / rows[0]["path"]).unlink()
+    base = state.root if where == "local" else state.frame.directory
+    path = base / rows[-1]["path"]
+    info, raw = path.stat(), path.read_bytes()
+    if fault == "bytes":
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    elif fault == "size":
+        path.write_bytes(raw[:-1])
+    elif fault == "mode":
+        path.chmod(stat.S_IMODE(info.st_mode) ^ 0o040)
+    elif fault == "mtime":
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1))
+    elif fault == "xattr":
+        os.setxattr(path, "user.processor-recovery-test", b"not represented by the manifest")
+    elif fault == "extra-file":
+        (path.parent / "unlisted").write_bytes(b"not covered\n")
+    elif fault == "extra-nested-file":
+        time = base.joinpath(*PurePosixPath(rows[-1]["path"]).parts[:5])
+        (time / "uniform/functionObjects/unlisted").write_bytes(b"not covered\n")
+    elif fault == "extra-directory":
+        (base / "unexpected-empty-directory").mkdir()
+    elif fault == "manifest":
+        (base / "evidence_manifest.json").write_bytes(b"{}\n")
+    else:
+        path.unlink()
+        if fault in {"symlink", "hardlink"}:
+            other = tmp_path / "substitute-member"
+            other.write_bytes(raw)
+            if fault == "symlink":
+                path.symlink_to(other)
+            else:
+                os.link(other, path)
+        elif fault == "fifo":
+            os.mkfifo(path)
+        elif fault == "directory":
+            path.mkdir()
+    _recovery_refused_unchanged(state, apply=apply)
+
+
+@pytest.mark.parametrize("fault", ["missing-rank", "missing-case-time", "missing-rank-time", "missing-field-directory",
+                                   "extra-rank", "rank-alias", "time-alias", "extra-time", "symlink-parent",
+                                   "latest-missing", "latest-symlink", "latest-hardlink", "preserved-symlink"])
+def test_processor_recovery_requires_intact_exact_shape_and_preserved_witnesses(processor_inventory_pilot, tmp_path, fault):
+    state = processor_inventory_pilot
+    state.local.unlink()
+    if fault in {"missing-rank", "missing-rank-time", "missing-field-directory"}:
+        path = state.case / "processor1"
+        if fault != "missing-rank":
+            path /= state.old_times[0]
+        if fault == "missing-field-directory":
+            path /= "uniform"
+        shutil.rmtree(path)
+    elif fault == "missing-case-time":
+        (state.case / state.old_times[0]).rmdir()
+    elif fault in {"extra-rank", "rank-alias"}:
+        (state.case / ("processor2" if fault == "extra-rank" else "processor01")).mkdir()
+    elif fault in {"time-alias", "extra-time"}:
+        (state.case / "processor1" / ("0.250" if fault == "time-alias" else "0.375")).mkdir()
+    elif fault == "symlink-parent":
+        parent = state.local.parent
+        parent.rename(tmp_path / "moved-source-time")
+        parent.symlink_to(tmp_path / "moved-source-time", target_is_directory=True)
+    else:
+        path = state.case / "processor1" / state.latest / "U"
+        if fault == "preserved-symlink":
+            path = state.case / "log.solver"
+        raw = path.read_bytes()
+        path.unlink()
+        if fault in {"latest-symlink", "latest-hardlink", "preserved-symlink"}:
+            other = tmp_path / "substitute-witness"
+            other.write_bytes(raw)
+            if fault == "latest-hardlink":
+                os.link(other, path)
+            else:
+                path.symlink_to(other)
+    _recovery_refused_unchanged(state, apply=True)
+
+
+@pytest.mark.parametrize("name,field,value", [
+    ("request.json", "execution_id", "00000009-1111-4111-8111-111111111111"),
+    ("status.json", "state", "running"), ("status.json", "phase", "running"),
+    ("status.json", "state", []),
+    ("status.json", "active_pids", [123]), ("status.json", "partial", True),
+    ("runtime.json", "process_count", 1), ("runtime.json", "process_count", False),
+    ("runtime.json", "processes", [{"pid": 123}]), ("runtime.json", "phase", "running"),
+    ("result.json", "state", "completed"), ("result.json", "is_partial", True),
+    ("closed_progressive_duplicate_files.intent.json", "plan", "0" * 64),
+    ("closed_progressive_duplicate_files.complete.json", "bytes", 0),
+    ("closed_progressive_duplicate_files.complete.json", "files", True),
+])
+def test_processor_recovery_refuses_changed_closed_job_bindings(processor_inventory_pilot, name, field, value):
+    state = processor_inventory_pilot
+    state.local.unlink()
+    path = state.root / name
+    record = json.loads(path.read_bytes())
+    record[field] = value
+    path.write_bytes(json.dumps(record).encode())
+    _recovery_refused_unchanged(state, apply=True)
+
+
+@pytest.mark.parametrize("name", [".execute.lock", ".publication.lock", "request.json", "status.json", "runtime.json",
+                                  "closed_progressive_duplicate_files.intent.json", "closed_progressive_duplicate_files.complete.json"])
+def test_processor_recovery_requires_existing_native_bindings(processor_inventory_pilot, name):
+    state = processor_inventory_pilot
+    state.local.unlink()
+    (state.root / name).unlink()
+    _recovery_refused_unchanged(state, apply=True)
+
+
+@pytest.mark.parametrize("apply", [0, 1, None, "true"])
+def test_processor_recovery_requires_explicit_boolean_apply(processor_inventory_pilot, apply):
+    _recovery_refused_unchanged(processor_inventory_pilot, apply=apply)
+
+
+@pytest.mark.parametrize("fault", ["wrong-job", "wrong-parent", "relative", "dotdot", "job-link", "ancestor-link",
+                                   "untyped-frame", "scratch-in-data", "proof", "manifest"])
+def test_processor_recovery_reuses_typed_frame_and_unaliased_root_contract(processor_inventory_pilot, tmp_path, fault):
+    from dataclasses import replace
+
+    state = processor_inventory_pilot
+    state.local.unlink()
+    candidate, frame = state.root, state.frame
+    if fault in {"wrong-job", "wrong-parent"}:
+        candidate = (state.root.with_name("00000009-1111-4111-8111-111111111111") if fault == "wrong-job"
+                     else tmp_path / "not-jobs" / state.root.name)
+        shutil.copytree(state.root, candidate)
+    elif fault == "relative":
+        candidate = Path(os.path.relpath(state.root))
+    elif fault == "dotdot":
+        candidate = state.root / ".." / state.root.name
+    elif fault == "job-link":
+        candidate = tmp_path / "alias/jobs" / state.root.name
+        candidate.parent.mkdir(parents=True)
+        candidate.symlink_to(state.root, target_is_directory=True)
+    elif fault == "ancestor-link":
+        alias = tmp_path / "aliased-data"
+        alias.symlink_to(state.root.parent.parent, target_is_directory=True)
+        candidate = alias / "jobs" / state.root.name
+    elif fault == "untyped-frame":
+        frame = SimpleNamespace(proof=frame.proof, manifest=frame.manifest, directory=frame.directory)
+    elif fault == "scratch-in-data":
+        frame = replace(frame, directory=state.root)
+    elif fault == "proof":
+        frame.proof["authorizesCleanup"] = True
+    else:
+        frame.manifest["rankCount"] = 1
+    _recovery_refused_unchanged(state, apply=True, job_root=candidate, frame=frame)
+
+
+@pytest.mark.parametrize("fault", ["short-write", "write-error", "metadata-error", "file-fsync", "readback-corruption"])
+def test_processor_recovery_never_publishes_partial_or_unflushed_files(processor_inventory_pilot, monkeypatch, fault):
+    from airfoilfoam import processor_file_recovery as recovery
+
+    state = processor_inventory_pilot
+    state.local.unlink()
+    write, fchmod, fsync = os.write, os.fchmod, os.fsync
+    fired, descriptors = [], []
+
+    def broken_write(descriptor, block):
+        descriptors.append(descriptor)
+        if fault == "short-write":
+            fired.append(True)
+            return write(descriptor, block[:-1])
+        if fault == "write-error":
+            fired.append(True)
+            raise OSError("private diagnostic must not become a success receipt")
+        return write(descriptor, block)
+
+    def broken_mode(descriptor, mode):
+        if fault == "metadata-error":
+            fired.append(True)
+            raise OSError("metadata write failed")
+        fchmod(descriptor, mode)
+
+    def broken_flush(descriptor):
+        if stat.S_ISREG(os.fstat(descriptor).st_mode) and os.fstat(descriptor).st_nlink == 0:
+            if fault == "file-fsync":
+                fired.append(True)
+                raise OSError("file fsync failed")
+            if fault == "readback-corruption":
+                fired.append(True)
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                write(descriptor, b"!")
+        fsync(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery.os, "write", broken_write)
+        patch.setattr(recovery.os, "fchmod", broken_mode)
+        patch.setattr(recovery.os, "fsync", broken_flush)
+        _recovery_refused_unchanged(state, apply=True)
+    assert fired and descriptors
+    for descriptor in set(descriptors):
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    assert _recover_processors(state)["missingCount"] == 1
+
+
+@pytest.mark.parametrize("when", ["copy-second", "after-link", "directory-fsync"])
+def test_processor_recovery_interrupted_replay_keeps_exact_published_prefix(processor_inventory_pilot, monkeypatch, when):
+    from airfoilfoam import processor_file_recovery as recovery
+    from airfoilfoam.processor_file_restore import CustodyRefused
+
+    state = processor_inventory_pilot
+    rows = state.frame.manifest["files"][:2]
+    for row in rows:
+        (state.root / row["path"]).unlink()
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    write, link, fsync = os.write, os.link, os.fsync
+    copied, published, fired = [], [], []
+
+    def interrupted_write(descriptor, block):
+        if when == "copy-second" and len(copied) == 1:
+            fired.append(True)
+            raise KeyboardInterrupt
+        result = write(descriptor, block)
+        copied.append(descriptor)
+        return result
+
+    def interrupted_link(*args, **kwargs):
+        link(*args, **kwargs)
+        published.append(True)
+        if when == "after-link":
+            fired.append(True)
+            raise KeyboardInterrupt
+
+    def interrupted_fsync(descriptor):
+        if when == "directory-fsync" and stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            fired.append(True)
+            raise OSError("directory durability could not be established")
+        fsync(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery.os, "write", interrupted_write)
+        patch.setattr(recovery.os, "link", interrupted_link)
+        patch.setattr(recovery.os, "fsync", interrupted_fsync)
+        with pytest.raises(CustodyRefused if when == "directory-fsync" else KeyboardInterrupt):
+            _recover_processors(state, apply=True)
+    assert fired and len(published) == 1
+    assert (state.root / rows[0]["path"]).read_bytes() == state.pilot.members[rows[0]["path"]]
+    assert not (state.root / rows[1]["path"]).exists()
+    preview = _recover_processors(state)
+    assert preview["missingCount"] == 1 and preview["missingBytes"] == rows[1]["byteSize"]
+    replay = _recover_processors(state, apply=True)
+    assert replay["restoredCount"] == 1 and replay["authorizesCleanup"] is False
+    _assert_recovery_additions(state, before, [row["path"] for row in rows])
+    assert _inventory_snapshot(state.frame.directory) == remote
+    assert state.verify()["fileCount"] == len(state.frame.manifest["files"])
+
+
+def test_processor_recovery_never_replaces_a_target_created_at_publication(processor_inventory_pilot, monkeypatch):
+    from airfoilfoam import processor_file_recovery as recovery
+    from airfoilfoam.processor_file_restore import CustodyRefused
+
+    state = processor_inventory_pilot
+    state.local.unlink()
+    link, raced = os.link, {}
+
+    def occupied(*args, **kwargs):
+        state.local.write_bytes(b"concurrent original must remain unchanged\n")
+        raced["snapshot"] = _inventory_snapshot(state.root)
+        return link(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery.os, "link", occupied)
+        with pytest.raises(CustodyRefused):
+            _recover_processors(state, apply=True)
+    assert raced and _inventory_snapshot(state.root) == raced["snapshot"]
+    _recovery_refused_unchanged(state, apply=True)
+
+
+@pytest.mark.parametrize("phase", ["preflight", "copy"])
+@pytest.mark.parametrize("fault", ["latest", "source", "parent", "proof"])
+def test_processor_recovery_refuses_drift_during_actual_reads(processor_inventory_pilot, tmp_path, monkeypatch, phase, fault):
+    from airfoilfoam import processor_file_recovery as recovery
+    from airfoilfoam.processor_file_restore import CustodyRefused
+
+    state = processor_inventory_pilot
+    state.local.unlink()
+    target = state.remote.stat()
+    read, fstat = os.read, os.fstat
+    visits, changed = [], {}
+
+    def drifting_read(descriptor, size):
+        info = fstat(descriptor)
+        block = read(descriptor, size)
+        if block and (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+            visits.append(True)
+            if len(visits) == (1 if phase == "preflight" else 2):
+                if fault in {"latest", "source"}:
+                    path = state.case / "processor1" / state.latest / "U" if fault == "latest" else state.remote
+                    old, raw = path.stat(), path.read_bytes()
+                    path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+                elif fault == "parent":
+                    moved = tmp_path / "moved-recovery-parent"
+                    state.local.parent.rename(moved)
+                    changed["moved"] = moved, _inventory_snapshot(moved)
+                else:
+                    state.frame.proof["receiptSha256"] = "0" * 64
+                changed["local"] = _inventory_snapshot(state.root)
+                changed["remote"] = _inventory_snapshot(state.frame.directory)
+        return block
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery.os, "read", drifting_read)
+        with pytest.raises(CustodyRefused):
+            _recover_processors(state, apply=True)
+    assert changed, "the fault must run while reading an actual restored member"
+    if phase == "copy" and fault == "latest":
+        # A late witness change invalidates success even if a complete additive
+        # member has already been published. No original is repaired or removed.
+        _assert_recovery_additions(state, changed["local"], [state.frame.manifest["files"][0]["path"]])
+    else:
+        assert _inventory_snapshot(state.root) == changed["local"]
+    assert _inventory_snapshot(state.frame.directory) == changed["remote"]
+    if "moved" in changed:
+        moved, before = changed["moved"]
+        assert _inventory_snapshot(moved) == before
+
+
+@pytest.mark.parametrize("field", ["uid", "gid", "dev"])
+def test_processor_recovery_rejects_existing_ownership_and_device_drift(processor_inventory_pilot, monkeypatch, field):
+    state = processor_inventory_pilot
+    rows = state.frame.manifest["files"]
+    (state.root / rows[0]["path"]).unlink()
+    target = (state.root / rows[-1]["path"]).stat()
+    fstat, seen = os.fstat, []
+
+    def changed_identity(descriptor):
+        info = fstat(descriptor)
+        if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+            seen.append(True)
+            values = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            values["st_" + field] += 1
+            return SimpleNamespace(**values)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", changed_identity)
+        _recovery_refused_unchanged(state, apply=True)
+    assert seen
+
+
+def test_processor_recovery_refuses_unsupported_atomic_publication_without_named_fallback(processor_inventory_pilot, monkeypatch):
+    from airfoilfoam import processor_file_recovery as recovery
+
+    state = processor_inventory_pilot
+    state.local.unlink()
+    open_file, tried = os.open, []
+
+    def no_anonymous_file(path, flags, *args, **kwargs):
+        if flags & os.O_TMPFILE == os.O_TMPFILE:
+            tried.append(True)
+            raise OSError("O_TMPFILE unavailable on this filesystem")
+        assert not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        return open_file(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery.os, "open", no_anonymous_file)
+        assert _recover_processors(state)["missingCount"] == 1
+        _recovery_refused_unchanged(state, apply=True)
+    assert tried
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_processor_recovery_runtime_has_only_additive_file_authority(processor_inventory_pilot, monkeypatch, apply):
+    import builtins
+    from airfoilfoam import processor_file_recovery as recovery
+
+    state = processor_inventory_pilot
+    state.local.unlink()
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    allowed_parents = {(info.st_dev, info.st_ino) for row in state.frame.manifest["files"]
+                       for info in [(state.root / row["path"]).parent.stat()]}
+    original_import, original_import_module = builtins.__import__, importlib.import_module
+    open_file, link, write = os.open, os.link, os.write
+    observed = []
+
+    def runtime_import(name, *args, **kwargs):
+        assert not name.startswith(("hz_processor_", "scripts"))
+        return original_import(name, *args, **kwargs)
+
+    def runtime_import_module(name, *args, **kwargs):
+        assert not name.startswith(("hz_processor_", "scripts"))
+        return original_import_module(name, *args, **kwargs)
+
+    def additive_open(path, flags, *args, **kwargs):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            assert apply and flags & os.O_TMPFILE == os.O_TMPFILE and path == "."
+            assert not flags & (os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+            parent = os.fstat(kwargs["dir_fd"])
+            assert (parent.st_dev, parent.st_ino) in allowed_parents
+            observed.append("anonymous-file")
+        return open_file(path, flags, *args, **kwargs)
+
+    def additive_link(source, destination, **kwargs):
+        assert apply and source.startswith("/proc/self/fd/") and "/" not in destination
+        assert kwargs["follow_symlinks"] is True
+        info = os.fstat(int(source.rsplit("/", 1)[1]))
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 0
+        parent = os.fstat(kwargs["dst_dir_fd"])
+        assert (parent.st_dev, parent.st_ino) in allowed_parents
+        observed.append("no-replace-link")
+        return link(source, destination, **kwargs)
+
+    def anonymous_write(descriptor, block):
+        assert apply and os.fstat(descriptor).st_nlink == 0
+        return write(descriptor, block)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("processor recovery cannot create directories, alter originals, clean up or access storage")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", runtime_import)
+        patch.setattr(importlib, "import_module", runtime_import_module)
+        importlib.reload(recovery)
+        patch.setattr(os, "open", additive_open)
+        patch.setattr(os, "link", additive_link)
+        patch.setattr(os, "write", anonymous_write)
+        for operation in ("mkdir", "makedirs", "unlink", "remove", "rmdir", "rename", "replace", "truncate", "ftruncate",
+                          "chmod", "chown", "symlink", "setxattr", "removexattr"):
+            patch.setattr(os, operation, forbidden)
+        patch.setattr(shutil, "rmtree", forbidden)
+        patch.setattr(native, "EvidenceObjectStore", forbidden)
+        result = _recover_processors(state, apply=apply)
+    assert result["authorizesCleanup"] is False
+    assert observed == (["anonymous-file", "no-replace-link"] if apply else [])
+    if apply:
+        _assert_recovery_additions(state, before, [state.frame.manifest["files"][0]["path"]])
+    else:
+        assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+def test_processor_recovery_rechecks_streamed_chunks_and_original_file_modes(processor_inventory_pilot, monkeypatch):
+    from airfoilfoam import processor_file_restore as custody
+
+    state = processor_inventory_pilot
+    state.local.unlink()
+    before = _inventory_snapshot(state.root)
+    write, sizes = os.write, []
+
+    def small_write(descriptor, block):
+        sizes.append(len(block))
+        return write(descriptor, block)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(custody, "CHUNK", 7)
+        patch.setattr(os, "write", small_write)
+        result = _recover_processors(state, apply=True)
+    assert len(sizes) > 1 and all(0 < size <= 7 for size in sizes)
+    assert result["restoredCount"] == 1
+    _assert_recovery_additions(state, before, [state.frame.manifest["files"][0]["path"]])
+    assert state.verify()["fileCount"] == len(state.frame.manifest["files"])
+
+
+@pytest.mark.parametrize("processor_inventory_pilot", [{"fields": ("U", "p")}], indirect=True)
+def test_processor_recovery_refuses_even_allowed_but_undeclared_field_directories(processor_inventory_pilot):
+    state = processor_inventory_pilot
+    state.local.unlink()
+    (state.local.parent / "uniform").mkdir()
+    _recovery_refused_unchanged(state, apply=True)
