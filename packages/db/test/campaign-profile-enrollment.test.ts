@@ -11234,8 +11234,10 @@ describe("bounded progressive numerical recovery", () => {
 
   it.each(["slow","unknown"] as const)("defers a %s diagnostic archive with persisted backoff while an independent job reaches its real claim", async failureMode => {
     const { verifyAutomaticDiagnosticReviewDeferral } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    // Campaign speeds are canonicalized to 0.001 m/s. A fifth-decimal
+    // difference would reuse the blocked target and its owned evidence cell.
     await withFreshDiagnosticExecution(32.19507,[9],blocked =>
-      withFreshDiagnosticExecution(32.19508,[9],independent => verifyAutomaticDiagnosticReviewDeferral(db,blocked,independent,failureMode),0.8),0.8);
+      withFreshDiagnosticExecution(33.19508,[9],independent => verifyAutomaticDiagnosticReviewDeferral(db,blocked,independent,failureMode),0.8),0.8);
   },240_000);
 
   it("leases overlapping automatic diagnostic review passes before cold proof and replays after restart", async () => {

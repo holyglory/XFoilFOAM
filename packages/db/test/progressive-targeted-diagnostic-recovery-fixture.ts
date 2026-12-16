@@ -1281,6 +1281,11 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
   db: DB,blocked: Envelope,independent: Envelope,failureMode: "slow" | "unknown" = "slow",
 ) {
   await rollback(db,"Restore independent automatic diagnostic reviews",async connection => {
+    const [identity] = await connection.execute(sql`SELECT blocked.id<>independent.id AS distinct_target,
+      blocked.physical->'flow'->'speedMps'<>independent.physical->'flow'->'speedMps' AS distinct_speed
+      FROM polar_analysis_targets blocked CROSS JOIN polar_analysis_targets independent
+      WHERE blocked.id=${blocked.scope.targetId} AND independent.id=${independent.scope.targetId}`);
+    expect(identity).toEqual({ distinct_target: true,distinct_speed: true });
     const unavailable = await diagnosticParent(connection,blocked,"hard_solver");
     const healthy = await diagnosticParent(connection,independent,"hard_solver");
     await genuineAutomaticRequeue(connection,unavailable,"completion");
@@ -1310,7 +1315,8 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
       expect(read).toHaveBeenCalled();
       assertNoColdReviewLockReads(trace);
       expect(await plans(connection,blocked)).toEqual([]);
-      expect(await plans(connection,independent)).toHaveLength(independent.scope.units.length);
+      const independentPlans = await plans(connection,independent);
+      expect(independentPlans).toHaveLength(independent.scope.units.length);
       expect(await protectedState(connection,blocked)).toEqual(beforeBlocked);
       expect(await protectedState(connection,independent)).toEqual(beforeHealthy);
       const [review] = await automaticReviews(connection,blocked);
@@ -1325,7 +1331,14 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
       expect(read).toHaveBeenCalledTimes(reads);
       // A fresh worker pass honors the persisted backoff, while ordinary
       // registered admission consumes the independent authenticated plan.
-      expect(await claim(connection,independent,true)).toHaveLength(independent.scope.units.length);
+      const leases = await claim(connection,independent,true);
+      expect(leases).toHaveLength(independent.scope.units.length);
+      expect(leases.map(lease => lease.id).sort()).toEqual(independent.scope.units.map(unit => unit.unitId).sort());
+      for (const lease of leases) {
+        const plan = independentPlans.find(plan => plan.unit_id === lease.id)!;
+        expect(lease).toMatchObject({ targetId: independent.scope.targetId,generationId: independent.scope.generationId,
+          recoveryPlanId: plan.id,recoveryParentJobId: independent.scope.executionId,recipe: plan.recipe });
+      }
       await assertNoDiagnosticPublication(connection,blocked);
       await assertNoDiagnosticPublication(connection,independent);
     } finally {
