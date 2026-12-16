@@ -21,6 +21,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import google_crc32c
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
 
 from .evidence_store import (MAX_EVIDENCE_MANIFEST_BYTES, EvidenceStoreError, RemoteEvidencePointer,
                              _safe_extraction_capacity, extract_verified_evidence_archive)
@@ -229,6 +231,57 @@ class VerifiedWorkingFile:
     snapshot: tuple
 
 
+class _LeasedResponse(FileResponse):
+    """Keep the last body chunk private until scratch and its cold slot close."""
+
+    def __init__(self, *args, lease, check=None,
+                 teardown_detail="Working-file scratch teardown refused", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lease, self.check = lease, check
+        self.teardown_detail = teardown_detail
+
+    async def __call__(self, scope, receive, send):
+        start, pending = None, None
+
+        async def guarded_send(message):
+            nonlocal start, pending
+            if message["type"] == "http.response.start":
+                start = message
+                return
+            _require(message["type"] == "http.response.body", "unexpected leased file response transport")
+            if pending is not None:
+                # FileResponse can terminate an exact chunk multiple with an
+                # empty body. Keep its last actual bytes until teardown too.
+                if not message.get("body") and not message.get("more_body", False):
+                    pending = {**pending, "more_body": False}
+                    return
+                if start is not None:
+                    await send(start)
+                    start = None
+                await send(pending)
+            pending = message
+
+        # A server-side path-send would outlive the private scratch lease.
+        scope = {**scope, "extensions": {key: value for key, value in scope.get("extensions", {}).items()
+                                         if key != "http.response.pathsend"}}
+        try:
+            if self.check is not None:
+                self.check()
+            await super().__call__(scope, receive, guarded_send)
+            if self.check is not None:
+                self.check()
+            _require(pending is not None and not pending.get("more_body", False), "incomplete leased file response")
+        finally:
+            try:
+                self.lease.close()
+            except (OSError, ValueError):
+                raise HTTPException(409, self.teardown_detail) from None
+        # HEAD and single-chunk responses also retain their status until teardown.
+        if start is not None:
+            await send(start)
+        await send(pending)
+
+
 def verified_working_file(root: Path, rel: str, target: Path, settings, *, allow_present=False):
     """Open the exact registered member and transfer ownership of its temporary-file lease."""
     if not _UUID.fullmatch(root.name) or not _key(rel) or not rel.startswith("cases/") or root / rel != target:
@@ -281,6 +334,7 @@ def verified_working_file(root: Path, rel: str, target: Path, settings, *, allow
                      and not target.is_symlink() and root / rel == target.resolve(), "original path or owner changed during restore")
             return VerifiedWorkingFile(file, lease.pop_all(), identity, plan, digest, row, selected[3], url, snapshot)
         except HTTPError as error:
+            error.close()
             if error.code == 404:
                 return None
             raise WorkingFileSourceError(503 if error.code == 503 else 409, "Registered working-file source unavailable") from error
@@ -291,9 +345,6 @@ def verified_working_file(root: Path, rel: str, target: Path, settings, *, allow
 
 def original_file(root: Path, rel: str, target: Path, settings):
     """Serve the verified member with byte-range support through the native endpoint."""
-    from fastapi import HTTPException
-    from fastapi.responses import FileResponse
-
     try:
         item = verified_working_file(root, rel, target, settings)
     except WorkingFileSourceError as exc:
@@ -306,13 +357,7 @@ def original_file(root: Path, rel: str, target: Path, settings):
             return original_processor_file(root, rel, target, settings)
         return None
 
-    class LeasedResponse(FileResponse):
-        async def __call__(self, scope, receive, send):
-            try:
-                await super().__call__(scope, receive, send)
-            finally:
-                item.lease.close()
-
-    return LeasedResponse(item.file, media_type=mimetypes.guess_type(item.file.name)[0] or "application/octet-stream",
-                          headers={"x-content-sha256": item.identity[1], "x-gcs-generation": str(item.pointer.generation),
-                                   "x-working-file-plan": item.plan})
+    return _LeasedResponse(item.file, lease=item.lease,
+                           media_type=mimetypes.guess_type(item.file.name)[0] or "application/octet-stream",
+                           headers={"x-content-sha256": item.identity[1], "x-gcs-generation": str(item.pointer.generation),
+                                    "x-working-file-plan": item.plan})

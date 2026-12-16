@@ -37,15 +37,88 @@ export async function verifyClosedWorkingFileRead(
   const origin = await app.listen({ host: "127.0.0.1", port: 0 });
   const launch = `
 import socket,sys,uvicorn
+from contextlib import contextmanager
 from airfoilfoam.api import main
 from airfoilfoam import working_file_restore
 from pathlib import Path
 settings=main.get_settings().model_copy(update={"data_dir":Path(sys.argv[1]),"control_plane_token":sys.argv[3]})
 main.get_settings=lambda:settings
 working_file_restore.GATEWAY=sys.argv[2]+"/internal/closed-working-files"
+temporary_directory=working_file_restore.TemporaryDirectory
+scratch_paths=[]
+active_scratch=set()
+completion_checks=[]
+stream_checks=0
+stream_errors=[]
+held=False
+
+@contextmanager
+def tracked_scratch(*args,**kwargs):
+    scratch=None
+    try:
+        with temporary_directory(*args,**kwargs) as scratch:
+            scratch_paths.append(scratch)
+            active_scratch.add(scratch)
+            yield scratch
+    finally:
+        if scratch is not None and not Path(scratch).exists():
+            active_scratch.discard(scratch)
+
+working_file_restore.TemporaryDirectory=tracked_scratch
+
+class ObserveCompletion:
+    def __init__(self,app):
+        self.app=app
+
+    async def __call__(self,scope,receive,send):
+        restored=False
+        async def observed_send(message):
+            nonlocal restored
+            global stream_checks
+            if message["type"]=="http.response.start":
+                restored=message["status"] in (200,206) and any(
+                    key==b"x-working-file-plan" for key,value in message["headers"])
+            elif restored and message["type"]=="http.response.body":
+                available=working_file_restore._COLD_READ.acquire(blocking=False)
+                if available:
+                    working_file_restore._COLD_READ.release()
+                if message.get("more_body",False):
+                    stream_checks+=1
+                    if available or not active_scratch:
+                        stream_errors.append("stream lost its scratch or cold slot")
+                else:
+                    completion_checks.append({"slotReleased":available,"scratchRemoved":not active_scratch
+                        and all(not Path(path).exists() for path in scratch_paths)})
+            await send(message)
+        await self.app(scope,receive,observed_send)
+
+app=main.create_app()
+app.add_middleware(ObserveCompletion)
+
+@app.get("/__fixture/working-file-leases")
+async def lease_state():
+    return {"completed":completion_checks,"streamChecks":stream_checks,"streamErrors":stream_errors,
+            "active":len(active_scratch)}
+
+@app.post("/__fixture/working-file-leases/{action}")
+async def lease_control(action:str):
+    global held
+    if action=="hold":
+        assert not held
+        held=working_file_restore._COLD_READ.acquire(blocking=False)
+        assert held
+    elif action=="release":
+        assert held
+        working_file_restore._COLD_READ.release()
+        held=False
+    else:
+        assert action=="one-byte-chunks"
+        working_file_restore._LeasedResponse.chunk_size=1
+    return {}
+
 sock=socket.socket();sock.bind(("127.0.0.1",0));sock.listen(16)
 print(sock.getsockname()[1],flush=True)
-uvicorn.Server(uvicorn.Config(main.create_app(),log_level="error",lifespan="off")).run(sockets=[sock])
+uvicorn.Server(uvicorn.Config(app,log_level="error",lifespan="off")).run(sockets=[sock])
 `;
   const engine = spawn(python, ["-B", "-c", launch, volume, origin, token], {
     cwd: root,
@@ -63,6 +136,27 @@ uvicorn.Server(uvicorn.Config(main.create_app(),log_level="error",lifespan="off"
     ]);
     expect(port).toBeGreaterThan(0);
     env.engineUrl = "http://127.0.0.1:" + port;
+    const leaseStateUrl = env.engineUrl + "/__fixture/working-file-leases";
+    let completedReads = 0;
+    async function expectClosedRead() {
+      const state = await (await fetch(leaseStateUrl)).json() as {
+        completed: { slotReleased: boolean; scratchRemoved: boolean }[];
+        streamChecks: number;
+        streamErrors: string[];
+        active: number;
+      };
+      expect(state.active).toBe(0);
+      expect(state.streamErrors).toEqual([]);
+      expect(state.completed).toEqual(Array.from({ length: ++completedReads }, () => ({
+        slotReleased: true, scratchRemoved: true,
+      })));
+      return state;
+    }
+    async function leaseControl(action: "hold" | "release" | "one-byte-chunks") {
+      const response = await fetch(leaseStateUrl + "/" + action, { method: "POST" });
+      expect(response.status).toBe(200);
+      await response.arrayBuffer();
+    }
     const [row] =
       await db.execute(sql`SELECT strip_report->'closedWorkingFileRead' AS witness,
       strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${job}::uuid`);
@@ -112,7 +206,15 @@ uvicorn.Server(uvicorn.Config(main.create_app(),log_level="error",lifespan="off"
       const response = await fetch(url);
       expect(response.status).toBe(200);
       expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+      await expectClosedRead();
     }
+    // Keep an actual last byte private even when FileResponse ends with an empty
+    // terminal chunk. Observe scratch/slot ownership at send(), without sleeps.
+    await leaseControl("one-byte-chunks");
+    const chunked = await fetch(direct);
+    expect(chunked.status).toBe(200);
+    expect(Buffer.from(await chunked.arrayBuffer())).toEqual(bytes);
+    expect((await expectClosedRead()).streamChecks).toBeGreaterThan(0);
     const range = await fetch(direct, { headers: { range: "bytes=4-13" } });
     expect(range.status).toBe(206);
     expect(range.headers.get("x-gcs-generation")).toBe("18446744073709551614");
@@ -120,6 +222,19 @@ uvicorn.Server(uvicorn.Config(main.create_app(),log_level="error",lifespan="off"
     expect(Buffer.from(await range.arrayBuffer())).toEqual(
       bytes.subarray(4, 14),
     );
+    expect((await expectClosedRead()).streamChecks).toBeGreaterThan(0);
+    // A genuinely occupied local restore slot still rejects both read surfaces.
+    await leaseControl("hold");
+    try {
+      for (const url of [direct, media]) {
+        const busy = await fetch(url);
+        expect(busy.status).toBe(503);
+        if (url === direct) expect(busy.headers.get("retry-after")).toBe("2");
+        expect(Buffer.from(await busy.arrayBuffer())).not.toEqual(bytes);
+      }
+    } finally {
+      await leaseControl("release");
+    }
     for (const mode of ["wrong-generation", "bad-bytes", "busy"] as const) {
       setUpstreamFailure(mode);
       const res = await fetch(direct);
@@ -129,6 +244,9 @@ uvicorn.Server(uvicorn.Config(main.create_app(),log_level="error",lifespan="off"
       expect(nodeFailure.status).toBeGreaterThanOrEqual(400);
       expect(Buffer.from(await nodeFailure.arrayBuffer())).not.toEqual(bytes);
     }
+    expect(await (await fetch(leaseStateUrl)).json()).toMatchObject({
+      active: 0, streamErrors: [],
+    });
     setUpstreamFailure("historical-owner");
     expect((await fetch(direct)).status).toBe(404);
     setUpstreamFailure(null);

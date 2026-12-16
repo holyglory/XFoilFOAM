@@ -16,11 +16,11 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse
 
 from . import processor_file_probe as probe
 from . import processor_file_restore as custody
 from .evidence_store import EvidenceCapacityError, EvidenceStoreError
+from .working_file_restore import _LeasedResponse
 
 GATEWAY = "http://node-api:4000/internal/processor-working-files"
 _REGISTRATION_LIMIT = 16 * 1024
@@ -167,52 +167,6 @@ def _path_snapshot(root, parts):
         return tuple(result)
 
 
-class _LeasedResponse(FileResponse):
-    def __init__(self, *args, lease, check, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.lease, self.check = lease, check
-
-    async def __call__(self, scope, receive, send):
-        start, pending = None, None
-
-        async def guarded_send(message):
-            nonlocal start, pending
-            if message["type"] == "http.response.start":
-                start = message
-                return
-            custody.require(message["type"] == "http.response.body", "unexpected processor response transport")
-            if pending is not None:
-                # FileResponse can terminate an exact chunk multiple with an
-                # empty body. Keep its last actual bytes until teardown too.
-                if not message.get("body") and not message.get("more_body", False):
-                    pending = {**pending, "more_body": False}
-                    return
-                if start is not None:
-                    await send(start)
-                    start = None
-                await send(pending)
-            pending = message
-
-        # A server-side path-send would outlive the private scratch lease.
-        scope = {**scope, "extensions": {key: value for key, value in scope.get("extensions", {}).items()
-                                         if key != "http.response.pathsend"}}
-        try:
-            self.check()
-            await super().__call__(scope, receive, guarded_send)
-            self.check()
-            custody.require(pending is not None and not pending.get("more_body", False),
-                            "incomplete processor response")
-        finally:
-            try:
-                self.lease.close()
-            except (OSError, ValueError):
-                raise HTTPException(409, "Processor working-file scratch teardown refused") from None
-        # HEAD and single-chunk responses also retain their status until teardown.
-        if start is not None:
-            await send(start)
-        await send(pending)
-
-
 def original_processor_file(root: Path, rel: str, target: Path, settings):
     """Force an exact registered remote read, even when the local member exists."""
     try:
@@ -275,6 +229,7 @@ def original_processor_file(root: Path, rel: str, target: Path, settings):
             check()
             _check_deadline(deadline)
             result = _LeasedResponse(Path(f"/proc/self/fd/{descriptor}"), lease=lease, check=check, stat_result=info,
+                                    teardown_detail="Processor working-file scratch teardown refused",
                                     media_type=mimetypes.guess_type(target.name)[0] or "application/octet-stream",
                                     headers={"x-content-sha256": row["sha256"], "x-gcs-generation": pins["generation"],
                                              "x-working-file-plan": pins["source"]["planSha256"]})
