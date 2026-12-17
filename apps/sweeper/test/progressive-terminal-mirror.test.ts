@@ -2836,6 +2836,8 @@ type FailedRenderShape = {
 };
 
 const failedRenderErrorMessages = {
+  ARCHIVED_SCIENCE_LOCKED: "Archived attempt scientific metadata is immutable; restore the exact original first",
+  PROGRESSIVE_LINK_LOCKED: "Restore the exact archived attempt before linking progressive CFD evidence",
   ATTEMPT_HISTORY_CUSTODY_REQUIRED: "Attempt history arrays require exact archive custody before omission",
   ATTEMPT_SOURCE_ARCHIVE_UNAVAILABLE: "Attempt evidence source archive is unavailable on this solver",
 } as const;
@@ -3481,9 +3483,9 @@ async function verifyFailedContinuationJourney(fixture: FailedRenderFixture, ful
         sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id=${receipt.resultAttemptId}::uuid`],
       [sql`UPDATE progressive_cfd_attempts SET active_seconds=1 WHERE sim_job_id=${executionId}::uuid`,
         sql`UPDATE progressive_cfd_attempts SET active_seconds=0 WHERE sim_job_id=${executionId}::uuid`],
-      [sql`UPDATE progressive_cfd_units SET lease_token=gen_random_uuid(),lease_owner='stale-continuation-owner',
+      [sql`UPDATE progressive_cfd_units SET state='leased',lease_token=gen_random_uuid(),lease_owner='stale-continuation-owner',
           lease_until=clock_timestamp()-interval '1 hour' WHERE id=${envelope.scope.units[0]!.unitId}::uuid`,
-        sql`UPDATE progressive_cfd_units SET lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${envelope.scope.units[0]!.unitId}::uuid`],
+        sql`UPDATE progressive_cfd_units SET state='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${envelope.scope.units[0]!.unitId}::uuid`],
     ]) {
       await hub.execute(query);
       try {
@@ -3978,10 +3980,20 @@ async function verifyOrdinaryFailedReceiptJourney(fixture: FailedRenderFixture, 
       ["accepted hub classification", [sql`UPDATE result_classifications SET state='accepted'
         WHERE result_attempt_id=${receipt.resultAttemptId}::uuid`], [sql`UPDATE result_classifications SET state='rejected'
         WHERE result_attempt_id=${receipt.resultAttemptId}::uuid`]],
-      ["polar eligibility changed", [sql`UPDATE result_attempts SET valid_for_polar=true
-        WHERE id=${receipt.resultAttemptId}::uuid`], [sql`UPDATE result_attempts SET valid_for_polar=false
-        WHERE id=${receipt.resultAttemptId}::uuid`]],
     ];
+    const changeEligibility = sql`UPDATE result_attempts SET valid_for_polar=true
+      WHERE id=${receipt.resultAttemptId}::uuid`;
+    if (cold) {
+      // Migration 0227 forbids changing scientific metadata after archival.
+      // The inline sibling still exercises the same drift through the API.
+      await expect(hub.execute(changeEligibility)).rejects.toMatchObject({
+        code: "P0001", message: failedRenderErrorMessages.ARCHIVED_SCIENCE_LOCKED,
+      });
+      expect(await snapshot(hub)).toEqual(hubBefore);
+    } else {
+      hubDrift.push(["polar eligibility changed", [changeEligibility], [sql`UPDATE result_attempts
+        SET valid_for_polar=false WHERE id=${receipt.resultAttemptId}::uuid`]]);
+    }
     if (!cold) for (const [label, patch] of [
       ["point hash substituted for evidence digest", { evidence_signature: receipt.pointContentSignature }],
       ["changed evidence duration", { solver_active_seconds: proof.solverActiveSeconds + 1 }],
