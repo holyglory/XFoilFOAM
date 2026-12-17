@@ -1,4 +1,60 @@
-# HZ mesh-cache parking for a report rewrite
+# HZ mesh-cache parking
+
+## Solver disk admission
+
+`--solver-admission` is a separate, bounded HZ operation for recovering ordinary solver disk admission. It never uses a PostgreSQL relation identity or a report-rewrite budget. It parks complete unused mesh entries on the independent HZ root disk, keeping a fully verified ZIP before releasing the original blocks. Solver results, active work, steady-solution seeds, cache capacity, scheduling policy, numerical acceptance and admission thresholds stay outside this operation.
+
+Every phase reads a fresh guard from the exact running HZ worker and its mounted cache. The guard binds the worker container ID and start, the results volume, cache root, engine namespace and parking parent to their device, inode and total size. It also checks the installed reader/recovery implementation and active task keys. A changed deployment, namespace, filesystem or worker generation requires a new attestation and operator inspection; an old guard cannot authorize a different generation.
+
+The measurement matches `/maintenance/disk`: total bytes are `f_frsize * f_blocks`, and available bytes are `f_frsize * f_bavail`. Strictly less than 95% used requires `total // 20 + 1` available bytes. When admission is blocked, the target release is that fresh shortfall plus an explicit margin. Use 8 GiB; the maximum margin is 12 GiB. If admission is already clear, even `prepare --all-attested` selects and copies nothing. If it clears during preparation, copying stops; if it clears before retirement, no new entries are retired.
+
+The hard bounds are 24 GiB of original allocated blocks and original file bytes, 12,000 entries, at least 30 days since original manifest last use, and at least 48 GiB remaining on the independent root filesystem. Both byte limits apply, so sparse files cannot cause an unbounded copy. Smaller pages and larger reserves are allowed. A page that cannot cover the measured shortfall and margin fails before retirement. The operation has no opportunistic cache cleanup or warm-copy mode.
+
+### Independent read-only attestation
+
+Use these commands in the maintenance window authorized by the deployment owner. `RUN` may name a directory that does not exist yet, but its parent must exist on the independent HZ root filesystem. Attestation and planning create no run directory. `ATTESTATION` is a new local file; keep its original bytes, owned by the operator with mode 0600.
+
+```bash
+P=scripts/deploy/park-hz-engine-cache.py
+RUN=/var/tmp/airfoils-hz-solver-admission-20261217
+ATTESTATION=/private/operator/hz-solver-admission-20261217.json
+page=(--solver-admission --ssh --run-dir "$RUN"
+      --margin-bytes 8589934592 --parking-reserve-bytes 51539607552
+      --max-bytes 25769803776 --max-entries 12000 --min-age-days 30)
+(umask 077; set -o noclobber; python3 "$P" attest "${page[@]}" > "$ATTESTATION")
+python3 "$P" plan "${page[@]}" --attestation "$ATTESTATION"
+```
+
+`attest` emits one JSON document on stdout for the operator to save privately. It opens the existing eviction lock read-only and refuses a busy, replaced or missing lock. It considers only complete SHA-256-named meshes in `engines/openfoam_opencfd_2606_numerics-2/mesh`; job directories, locks, temporary entries and the seed store are never candidates. Active/reachable keys and external open readers are excluded. Symlinks, hard links, special files, undeclared members, missing members and checksum or count mismatches fail closed. Every manifest-declared payload is read to EOF and checked against its actual byte size and SHA-256, including every `meshEvidence` sidecar. A fresh reader and deployment check follows the source read.
+
+The JSON has kind `hz-solver-admission-attestation`, the fresh `guard`, the exact `limits`, and an `entries` array. Each entry contains its original `inventory`, `manifestSha256`, `memberCount`, `sourceBytes`, and a `membersSha256` binding the member inventory to that manifest. Aggregate entry/member counts, allocated blocks, payload bytes and completed source bytes must agree. Source byte counts include the original manifest as well as payloads. The separate `plan` and `prepare` actions consume this document through `--attestation`; they cannot manufacture the attestation as a side effect. They check its exact bounds and deployment binding and reauthenticate selected original contents and identities.
+
+### Preparation, retirement and restoration
+
+```bash
+python3 "$P" prepare "${page[@]}" --attestation "$ATTESTATION"
+# Optional instead: prepare the whole bounded attested page while admission is blocked.
+# python3 "$P" prepare --all-attested "${page[@]}" --attestation "$ATTESTATION"
+python3 "$P" park --solver-admission --ssh --run-dir "$RUN"
+```
+
+Ordinary preparation copies only the prefix needed for the current gap and margin. Explicit `--all-attested` prepares the whole bounded cold page to accommodate concurrent writes; retirement still takes only the freshly required prefix. Whole ZIP bytes and every member are verified on the independent device. Source identities and available space are checked during copying and the worker/reader guard is checked again before sealing. Repeated preparation preserves and reauthenticates its existing seal. Reuse the same flags and attestation when resuming; changed originals or a larger gap beyond the prepared page require a new selection, never wider unreviewed retirement.
+
+`park` requires the explicit mode and the sealed run, without `--guard`. It rechecks archive hashes and every archived member, original contents and metadata, active keys, current available space, the independent reserve, and the original deployment binding. It then uses the existing deployment lock, eviction lock, Celery queue fence, bound master PID and independent recovery watchdog described below. No service is restarted. The final inode check and atomic renames keep the existing 12-second fence. A cleared guard releases no new meshes. An interrupted retirement whose admission guard has cleared must be restored rather than completed merely to release more space. A failed fresh space check leaves all unretired originals intact. `meetsRequiredBytes` reports the measured result; concurrent writers may still consume reclaimed space.
+
+Restore with the existing verified path and an explicit results-volume reserve chosen by the maintenance owner:
+
+```bash
+python3 "$P" restore --solver-admission --ssh --run-dir "$RUN" --restore-reserve-bytes "$RESULTS_RESERVE"
+# If reader recovery is outstanding, perform this first:
+# python3 "$P" recover-readers --solver-admission --ssh --run-dir "$RUN"
+```
+
+Restoration verifies complete sealed ZIPs before rebuilding missing entries, checks every restored byte on the source device, and restores original modes, owners, extended attributes and nanosecond modification times, including original manifest last use. A genuine newer cache hit may retain its later last use. A regenerated conflicting mesh remains at its live name; the original ZIP and conflict receipt remain available. Retain the parking copy through normal reader verification. Restoring meshes consumes results-volume space and may close admission again; this operator does not change policy to hide that result.
+
+Qualification must cover both modes through the existing two-filesystem parking journey: exact 95% boundary and distinct statvfs fields, fresh shortfall and margin, already-clear no-ops (including `--all-attested`), bounded cold selection, complete manifest/member proof, corruption and links, active keys and real open readers, changed worker/mount/namespace identity, concurrent growth, interrupted retirement, original timestamps, seed/result preservation, and normal-reader restoration.
+
+## Report rewrite
 
 This host operator copies a bounded set of cold mesh entries to the independent HZ root filesystem. It can then release their original ext4 blocks and restore their exact files. Every seed stays in the working cache. All mesh payloads, including evidence sidecars, have to pass independent readback. The cache retains its configured capacity and numerical recipes.
 

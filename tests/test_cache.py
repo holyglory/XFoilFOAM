@@ -619,6 +619,7 @@ def test_publish_steady_seed_skips_unsolved_cases(tmp_path, naca0012_selig_text)
 def parking_case(tmp_path, monkeypatch):
     import importlib.util
     import tempfile
+    from types import SimpleNamespace
 
     script = Path(__file__).parents[1] / "scripts/deploy/park-hz-engine-cache.py"
     spec = importlib.util.spec_from_file_location("hz_parking", script)
@@ -636,31 +637,167 @@ def parking_case(tmp_path, monkeypatch):
         sides = tmp_path / "sidecars"
         sides.mkdir()
         (sides / "force-evidence").write_bytes(b"unique original evidence\n")
+        (sides / "logs").mkdir()
+        (sides / "logs/checkMesh.log").write_bytes(b"original mesh verification\n")
         assert cache.publish_mesh(key, src, n_cells=4321, evidence_dir=sides)
         entry = ns / "mesh" / key
         epoch_ns = 1234567890123456789
+        for number, member in enumerate(sorted(p for p in entry.rglob("*") if p.is_file())):
+            os.chmod(member, 0o640)
+            os.utime(member, ns=(epoch_ns + number, epoch_ns + number))
         os.utime(entry / "manifest.json", ns=(epoch_ns, epoch_ns))
         item = op.inventory(entry)
+
+        seed_key = cache.seed_key(key, FLUID, 50.0)
+        signature = cache.solver_signature(SolverParams(), RoughnessParams())
+        seed_source = _fake_time_dir(tmp_path / "seed-source")
+        assert cache.publish_seed(seed_key, 0.0, signature, seed_source,
+                                  solver="simpleFoam", speed=50.0, fluid=FLUID)
+        jobs = base / "jobs/retained"
+        jobs.mkdir(parents=True)
+        for name in ("result.json", "status.json", "checkpoint", "raw-evidence"):
+            (jobs / name).write_bytes(("retained fixture " + name).encode())
 
         # A half-entry gap cannot be based on global /dev/shm free space: a
         # concurrent test can erase it (skipping retirement) or enlarge it beyond
         # the sealed page. Model a private capacity using actual allocated blocks,
         # including held originals, restore staging and reader-fence metadata.
         # All files, hashes, device checks, renames and worker RPCs remain real.
-        volume_capacity = 16 * 1024**2
+        space = {"capacity": 16 * 1024**2, "total": 16 * 1024**2, "fragment": 1}
         real_free = op.free
+        real_statvfs = os.statvfs
 
         def private_free(path):
             path = Path(path)
             if path == base or base in path.parents:
                 allocated = base.stat().st_blocks * 512
                 allocated += sum(p.lstat().st_blocks * 512 for p in base.rglob("*"))
-                return max(0, volume_capacity - allocated)
+                available = max(0, space["capacity"] - allocated)
+                return available // space["fragment"] * space["fragment"]
+            if "parking" in space and (path == tmp_path or tmp_path in path.parents):
+                allocated = tmp_path.stat().st_blocks * 512
+                allocated += sum(p.lstat().st_blocks * 512 for p in tmp_path.rglob("*"))
+                return max(0, space["parking"] - allocated)
             return real_free(path)
 
+        def private_statvfs(path):
+            path = Path(path)
+            if path == base or base in path.parents:
+                # Deliberately distinguish unprivileged availability from all
+                # free blocks and the fundamental block size from f_bsize.
+                # Device/inode identities and all payload I/O remain real.
+                available = private_free(path)
+                fragment = space["fragment"]
+                return SimpleNamespace(f_frsize=fragment, f_bsize=fragment * 8, f_blocks=space["total"] // fragment,
+                                       f_bavail=available // fragment, f_bfree=available // fragment + 1024)
+            return real_statvfs(path)
+
+        operator_os = SimpleNamespace(**vars(os))
+        operator_os.statvfs = private_statvfs
+        monkeypatch.setattr(op, "os", operator_os)
         monkeypatch.setattr(op, "free", private_free)
 
         class Case:
+            def set_space(self, available, total=None):
+                space["capacity"] += available - op.free(root)
+                if total is not None:
+                    space["total"] = total
+
+            def set_parking_space(self, available):
+                space["parking"] += available - op.free(tmp_path)
+
+            def set_fragment_size(self, fragment):
+                space["fragment"] = fragment
+
+            def block_admission(self):
+                total = 64 * 1024**2
+                self.set_space(total // 20 - self.item["allocated"] // 4, total)
+
+            def snapshot(self, paths):
+                return {str(p): (op.identity(p.lstat()), op.meta(p), p.read_bytes() if p.is_file() else None)
+                        for top in paths for p in (top, *sorted(top.rglob("*")))}
+
+            def assert_preserved(self):
+                assert self.snapshot(self.retained_paths) == self.retained_snapshot
+
+            def add_mesh(self, other_key, *, mtime_ns=epoch_ns):
+                assert cache.publish_mesh(other_key, src, n_cells=4321, evidence_dir=sides)
+                other = ns / "mesh" / other_key
+                os.utime(other / "manifest.json", ns=(mtime_ns, mtime_ns))
+                return op.inventory(other)
+
+            def admission_cli(self, action, *options):
+                import io
+                import sys
+                from contextlib import redirect_stdout
+
+                args = [str(script), action, "--solver-admission", "--run-dir", str(self.run), *map(str, options)]
+                output = io.StringIO()
+                old_umask = os.umask(0o077)
+                try:
+                    with monkeypatch.context() as invocation, redirect_stdout(output):
+                        invocation.setattr(sys, "argv", args)
+                        op.main()
+                finally:
+                    os.umask(old_umask)
+                return json.loads(output.getvalue())
+
+            def setup_admission(self):
+                # Only deployment discovery is substituted. Copying, locks,
+                # device/inode checks, hashing, ZIP readback and restore use
+                # the same disposable real filesystems as the legacy journey.
+                self.owner = {"container": "f" * 64, "hostname": "parking-fixture", "init": os.getpid(),
+                              "started": "2026-12-17T00:00:00.000000000Z"}
+                self.scope = {"meshKeys": [], "tasks": 0, "masterPid": os.getpid()}
+                self.observed_owners = []
+
+                def worker_call(owner, action, prior=None):
+                    assert owner == self.owner and action == "inspect"
+                    self.observed_owners.append(dict(owner))
+                    return dict(self.scope)
+
+                def worker_storage(owner):
+                    assert owner == self.owner
+                    return {name: {"id": [path.stat().st_dev, path.stat().st_ino], "totalBytes": space["total"]}
+                            for name, path in {"volume": base, "cache": root, "namespace": root / op.NAMESPACE}.items()}
+
+                def host_path(value):
+                    return {"/var/tmp": tmp_path, "/var/lib/docker": base,
+                            "/tmp/airfoils-pro-deploy.lock": tmp_path / "deploy.lock"}.get(str(value), Path(value))
+
+                def no_host_command(*args, **kwargs):
+                    pytest.fail("Disposable admission tests must not invoke a host command")
+
+                space["parking"] = 64 * 1024**3
+                monkeypatch.setattr(op, "Path", host_path)
+                monkeypatch.setattr(op, "VOLUME", base)
+                monkeypatch.setattr(op, "engine", lambda: dict(self.owner))
+                monkeypatch.setattr(op, "worker_call", worker_call)
+                monkeypatch.setattr(op, "worker_admission_storage", worker_storage)
+                monkeypatch.setattr(op, "docker", no_host_command)
+                import subprocess
+                operator_subprocess = SimpleNamespace(**vars(subprocess))
+                operator_subprocess.run = no_host_command
+                monkeypatch.setattr(op, "subprocess", operator_subprocess)
+                monkeypatch.setattr(op, "master", lambda owner, child: os.getpid())
+                readers = op.open_cache_readers
+                monkeypatch.setattr(op, "open_cache_readers", lambda keys: readers(keys, [Path("/proc/self")]))
+                monkeypatch.setattr(op, "live_fence", lambda run, keys, admission=None: _isolated_parking_fence(keys))
+                self.attestation_file = tmp_path / "admission-attestation.json"
+                self.admission_options = ["--margin-bytes", "65536", "--max-bytes", str(24 * 1024**3),
+                                          "--max-entries", "12000", "--min-age-days", "30",
+                                          "--parking-reserve-bytes", str(48 * 1024**3)]
+
+            def admission_attest(self):
+                attestation = self.admission_cli("attest", *self.admission_options)
+                with self.attestation_file.open("x", opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+                    json.dump(attestation, out)
+                return attestation
+
+            def admission_action(self, action, *options):
+                return self.admission_cli(action, "--attestation", self.attestation_file,
+                                          *self.admission_options, *options)
+
             def plan(self, wanted=None, protected=()):
                 if wanted is None:
                     wanted = item["allocated"] // 2
@@ -674,6 +811,9 @@ def parking_case(tmp_path, monkeypatch):
         case = Case()
         case.op, case.cache, case.root, case.key = op, cache, root, key
         case.entry, case.src, case.item, case.run = entry, src, item, tmp_path / "parking"
+        case.seed_key, case.seed_signature = seed_key, signature
+        case.retained_paths = [cache.seed_root, jobs]
+        case.retained_snapshot = case.snapshot(case.retained_paths)
         yield case
 
 
@@ -684,6 +824,7 @@ def _isolated_parking_fence(keys):
 
 def test_parking_roundtrip_budget_and_scientific_sidecars(parking_case, tmp_path):
     import tempfile
+    import zipfile
 
     c = parking_case
     p = c.plan()
@@ -698,6 +839,16 @@ def test_parking_roundtrip_budget_and_scientific_sidecars(parking_case, tmp_path
         competing.truncate(0)
         assert c.op.free(c.root) == prior
     c.op.prepare(c.run, p)
+    c.assert_preserved()
+    c.op.exact(c.entry, c.item, hashes=True)
+    with zipfile.ZipFile(c.run / (c.key + ".zip")) as archive:
+        assert set(archive.namelist()) == set(c.item["files"])
+        assert all(m.compress_type == zipfile.ZIP_STORED for m in archive.infolist())
+    receipt = c.op.read(c.run / "prepared.json")
+    assert receipt["verifiedPayloadBytes"] == c.item["payload"]
+    assert receipt["verifiedPayloadMembers"] == len(c.item["files"]) - 1
+    assert receipt["dataDevice"] == c.root.stat().st_dev
+    assert receipt["parkingDevice"] == c.run.stat().st_dev != receipt["dataDevice"]
     sealed = (c.run / "prepared.json").read_bytes()
     assert c.op.prepare(c.run, p)["reusedSealedCopy"] and (c.run / "prepared.json").read_bytes() == sealed
     with pytest.raises(ValueError, match="falls short"):
@@ -716,15 +867,22 @@ def test_parking_roundtrip_budget_and_scientific_sidecars(parking_case, tmp_path
     assert parked["parkedEntries"] == 1 and parked["meetsRequiredBytes"]
     assert parked["sourceAllocatedBytes"] == c.item["allocated"]
     assert not c.entry.exists() and c.op.free(c.root) > prior
+    c.assert_preserved()
     assert c.op.park(c.run, _isolated_parking_fence) == parked
     restored = c.op.restore(c.run, 65536, _isolated_parking_fence)
     assert restored["restoredEntries"] == 1
     assert c.op.restore(c.run, 65536, _isolated_parking_fence) == restored
     c.op.same_restored(c.entry, c.item)
+    c.assert_preserved()
     assert (c.entry / "manifest.json").stat().st_mtime_ns == c.item["lru"]
     assert c.cache.fetch_mesh(c.key, tmp_path / "case-mesh", tmp_path / "case-evidence")["nCells"] == 4321
     assert (tmp_path / "case-mesh/points").read_bytes() == (c.src / "points").read_bytes()
     assert (tmp_path / "case-evidence/force-evidence").read_bytes() == b"unique original evidence\n"
+    assert (tmp_path / "case-evidence/logs/checkMesh.log").read_bytes() == b"original mesh verification\n"
+    hit = c.cache.find_seed(c.seed_key, 0.0, c.seed_signature)
+    assert hit is not None
+    assert c.cache.materialize_seed(hit, tmp_path / "restored-seed")
+    assert (tmp_path / "restored-seed/U").read_bytes() == b"fake U field from donor\n"
 
 
 def test_parking_refuses_real_reader_between_hash_and_copy(parking_case, tmp_path, monkeypatch):
@@ -804,7 +962,434 @@ def test_parking_excludes_links_and_preserves_already_sufficient_volume(parking_
         c.plan()
 
 
-def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_path, monkeypatch, naca0012_selig_text):
+def test_parking_solver_admission_cli_roundtrip(parking_case, tmp_path):
+    import hashlib
+
+    c = parking_case
+    c.setup_admission()
+    total = 64 * 1024**2
+    c.set_space(total // 20 - c.item["allocated"] // 4, total)
+    attestation = c.admission_attest()
+    assert not c.run.exists(), "Read-only attestation must allow a not-yet-created run directory"
+    assert attestation["issues"] == []
+    binding = attestation["guard"]["binding"]
+    assert binding["worker"] == c.owner
+    for name, path in {"volume": c.root.parent, "cache": c.root, "namespace": c.root / c.op.NAMESPACE}.items():
+        assert binding["storage"][name] == {"path": str(path), "id": [path.stat().st_dev, path.stat().st_ino], "totalBytes": total}
+    assert binding["storage"]["parking"]["id"] == [tmp_path.stat().st_dev, tmp_path.stat().st_ino]
+    assert attestation["sourceCompletedBytes"] == attestation["allSourceMemberBytesRead"] == sum(f["id"][4] for f in c.item["files"].values())
+    assert attestation["payloadBytes"] == c.item["payload"]
+    assert attestation["entryCount"] == len(attestation["entries"]) == 1
+    assert attestation["memberCount"] == len(c.item["files"])
+    attested = attestation["entries"][0]
+    assert attested["entry"] == str(c.op.NAMESPACE / c.key)
+    assert attested["manifestSha256"] == hashlib.sha256((c.entry / "manifest.json").read_bytes()).hexdigest()
+    assert attested["inventory"] == c.item
+    assert attested["memberCount"] == len(c.item["files"])
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+    planned = c.admission_action("plan")
+    assert planned["entries"] == 1 and not c.run.exists()
+    assert planned["required"] == total // 20 + 1 + 65536
+    prepared = c.admission_action("prepare")
+    assert prepared["verifiedEntries"] == 1
+    plan = c.op.load_prepared(c.run)
+    assert "dbIdentity" not in plan
+    assert "progressive_worker_reports" not in json.dumps(plan)
+    assert "solver-admission" in json.dumps(plan)
+    assert plan["entries"] == [c.item]
+    assert plan["attestation"] == hashlib.sha256(c.attestation_file.read_bytes()).hexdigest()
+    assert c.run.stat().st_dev != c.root.stat().st_dev
+    c.op.verified_zip(c.run / (c.key + ".zip"), c.item)
+    original_receipt = (c.run / "prepared.json").read_bytes()
+    assert c.admission_action("prepare")["reusedSealedCopy"]
+    assert (c.run / "prepared.json").read_bytes() == original_receipt
+    c.assert_preserved()
+
+    parked = c.admission_action("park")
+    assert parked["parkedEntries"] == 1 and parked["meetsRequiredBytes"]
+    assert parked["requiredBytes"] == total // 20 + 1 + 65536
+    assert parked["sourceAllocatedBytes"] == c.item["allocated"]
+    assert parked["netDataVolumeAvailableChange"] > 0 and not c.entry.exists()
+    assert c.admission_action("park")["parkedEntries"] == 1
+    c.assert_preserved()
+    assert c.admission_action("restore", "--restore-reserve-bytes", 65536)["restoredEntries"] == 1
+    c.op.same_restored(c.entry, c.item)
+    c.assert_preserved()
+    assert c.observed_owners and all(owner == c.owner for owner in c.observed_owners)
+    assert c.cache.fetch_mesh(c.key, tmp_path / "admission-mesh", tmp_path / "admission-evidence")["nCells"] == 4321
+    assert (tmp_path / "admission-mesh/points").read_bytes() == (c.src / "points").read_bytes()
+    assert (tmp_path / "admission-evidence/logs/checkMesh.log").read_bytes() == b"original mesh verification\n"
+
+
+@pytest.mark.parametrize("clearance", [0, 1, 65536])
+@pytest.mark.parametrize("total", [20 * 4 * 1024**2, 20 * 4 * 1024**2 + 7])
+def test_parking_solver_admission_strict_95_percent_and_no_warm_copy(parking_case, clearance, total):
+    c = parking_case
+    c.setup_admission()
+    c.set_space(total // 20 + clearance, total)
+    c.admission_attest()
+    planned = c.admission_action("plan")
+    expected_count = 1 if clearance == 0 else 0
+    assert planned["entries"] == expected_count
+    prepared = c.admission_action("prepare", "--all-attested")
+    assert prepared["verifiedEntries"] == expected_count
+    assert len(list(c.run.glob("*.zip"))) == expected_count
+    if expected_count:
+        assert c.op.load_prepared(c.run)["expectedReturn"] == c.item["allocated"]
+    else:
+        assert not c.run.exists(), "Clear admission must not create even an empty parking run"
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--margin-bytes", 12 * 1024**3 + 1),
+    ("--max-bytes", 24 * 1024**3 + 1),
+    ("--max-entries", 12001),
+    ("--min-age-days", 29.999),
+    ("--parking-reserve-bytes", 48 * 1024**3 - 1),
+])
+def test_parking_solver_admission_refuses_outside_operator_bounds(parking_case, option, value):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    with pytest.raises(ValueError):
+        c.admission_cli("attest", *c.admission_options, option, value)
+    assert not c.run.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize("member", [
+    "polyMesh/points", "polyMesh/faces", "polyMesh/owner", "polyMesh/neighbour", "polyMesh/boundary",
+    "meshEvidence/force-evidence", "meshEvidence/logs/checkMesh.log",
+])
+def test_parking_solver_admission_attests_actual_bytes_of_every_member(parking_case, member):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    path = c.entry / member
+    original = path.read_bytes()
+    prior = path.stat()
+    changed = bytes([original[0] ^ 1]) + original[1:]
+    path.write_bytes(changed)
+    os.utime(path, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+    # A same-length corruption with the original mtime must fail the full
+    # checksum pass before a usable source attestation can be emitted.
+    with pytest.raises(ValueError):
+        c.admission_cli("attest", *c.admission_options)
+    assert not c.run.exists() and path.read_bytes() == changed
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize("action", ["plan", "prepare", "park"])
+@pytest.mark.parametrize("change", ["container", "started", "total", "namespace"])
+def test_parking_solver_admission_rechecks_deployment_and_storage(parking_case, action, change):
+    c = parking_case
+    c.setup_admission()
+    total = 64 * 1024**2
+    c.set_space(total // 20 - c.item["allocated"] // 4, total)
+    c.admission_attest()
+    assert c.admission_action("plan")["entries"] == 1
+    if action == "park":
+        assert c.admission_action("prepare")["verifiedEntries"] == 1
+    original_entry = c.entry
+    if change == "container":
+        c.owner["container"] = "e" * 64
+    elif change == "started":
+        c.owner["started"] = "2026-12-17T00:01:00.000000000Z"
+    elif change == "total":
+        c.set_space(c.op.free(c.root), total * 2)
+    else:
+        namespace = c.root / c.op.NAMESPACE
+        held = namespace.with_name("original-mesh-namespace")
+        namespace.rename(held)
+        namespace.mkdir()
+        original_entry = held / c.key
+    with pytest.raises(ValueError):
+        c.admission_action(action)
+    c.op.exact(original_entry, c.item, hashes=True)
+    c.assert_preserved()
+    assert not (c.run / "retiring.json").exists()
+
+
+@pytest.mark.parametrize("action", ["attest", "plan", "prepare"])
+def test_parking_solver_admission_refuses_a_real_open_reader(parking_case, action):
+    c = parking_case
+    c.setup_admission()
+    total = 64 * 1024**2
+    c.set_space(total // 20 - c.item["allocated"] // 4, total)
+    if action != "attest":
+        c.admission_attest()
+        assert c.admission_action("plan")["entries"] == 1
+    with (c.entry / "meshEvidence/force-evidence").open("rb") as reader:
+        if action == "attest":
+            with pytest.raises(ValueError):
+                c.admission_cli("attest", *c.admission_options)
+        else:
+            with pytest.raises(ValueError):
+                c.admission_action(action)
+        assert reader.read() == b"unique original evidence\n"
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+    assert not (c.run / "retiring.json").exists()
+
+
+def test_parking_solver_admission_excludes_active_and_young_meshes(parking_case):
+    import time
+
+    c = parking_case
+    c.setup_admission()
+    young = c.add_mesh("b" * 64, mtime_ns=time.time_ns() - 29 * 86400 * 10**9)
+    eligible = c.add_mesh("c" * 64, mtime_ns=c.item["lru"] + 1)
+    c.scope.update(meshKeys=[c.key], tasks=1)
+    total = 64 * 1024**2
+    c.set_space(total // 20 - eligible["allocated"] // 4, total)
+    attestation = c.admission_attest()
+    assert [Path(a["entry"]).name for a in attestation["entries"]] == [eligible["key"]]
+    assert c.admission_action("prepare")["verifiedEntries"] == 1
+    assert [q["key"] for q in c.op.load_prepared(c.run)["entries"]] == [eligible["key"]]
+    assert c.admission_action("park")["parkedEntries"] == 1
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.op.exact(c.root / c.op.NAMESPACE / young["key"], young, hashes=True)
+    c.assert_preserved()
+    assert c.admission_action("restore", "--restore-reserve-bytes", 65536)["restoredEntries"] == 1
+    c.op.same_restored(c.root / c.op.NAMESPACE / eligible["key"], eligible)
+
+
+def test_parking_solver_admission_all_attested_retires_only_the_fresh_prefix(parking_case):
+    c = parking_case
+    c.setup_admission()
+    second = c.add_mesh("b" * 64, mtime_ns=c.item["lru"] + 1)
+    total = 64 * 1024**2
+    c.set_space(total // 20 - c.item["allocated"] // 4, total)
+    assert c.admission_attest()["entryCount"] == 2
+    assert c.admission_action("plan")["entries"] == 1
+    assert c.admission_action("prepare", "--all-attested")["verifiedEntries"] == 2
+    assert {p.stem for p in c.run.glob("*.zip")} == {c.key, second["key"]}
+    assert c.admission_action("park")["parkedEntries"] == 1
+    assert not c.entry.exists()
+    c.op.exact(c.root / c.op.NAMESPACE / second["key"], second, hashes=True)
+    c.assert_preserved()
+    assert c.admission_action("restore", "--restore-reserve-bytes", 65536)["restoredEntries"] == 1
+    c.op.same_restored(c.entry, c.item)
+    c.op.exact(c.root / c.op.NAMESPACE / second["key"], second, hashes=True)
+
+
+@pytest.mark.parametrize("action", ["prepare", "park"])
+def test_parking_solver_admission_stops_when_new_capacity_clears_admission(parking_case, action):
+    c = parking_case
+    c.setup_admission()
+    total = 64 * 1024**2
+    c.set_space(total // 20 - c.item["allocated"] // 4, total)
+    c.admission_attest()
+    if action == "park":
+        assert c.admission_action("prepare")["verifiedEntries"] == 1
+    c.set_space(total // 20 + 1)
+    if action == "prepare":
+        assert c.admission_action(action, "--all-attested")["verifiedEntries"] == 0
+        assert not list(c.run.glob("*.zip"))
+    else:
+        result = c.admission_action(action)
+        assert result["parkedEntries"] == 0 and result["meetsRequiredBytes"]
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize("action", ["prepare", "park"])
+def test_parking_solver_admission_preserves_48_gib_parking_floor(parking_case, action):
+    c = parking_case
+    c.setup_admission()
+    total = 64 * 1024**2
+    c.set_space(total // 20 - c.item["allocated"] // 4, total)
+    c.admission_attest()
+    if action == "park":
+        assert c.admission_action("prepare")["verifiedEntries"] == 1
+    c.set_parking_space(48 * 1024**3 - 1)
+    with pytest.raises(ValueError):
+        c.admission_action(action)
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+    assert not (c.run / "retiring.json").exists()
+
+
+@pytest.mark.parametrize("change", ["entry-count", "member-count", "bytes-read", "manifest-sha", "issues", "legacy-kind"])
+def test_parking_solver_admission_refuses_incomplete_or_unbound_attestation(parking_case, change):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    attestation = c.admission_attest()
+    assert c.admission_action("plan")["entries"] == 1
+    if change == "entry-count":
+        attestation["entryCount"] += 1
+    elif change == "member-count":
+        attestation["memberCount"] -= 1
+    elif change == "bytes-read":
+        attestation["allSourceMemberBytesRead"] -= 1
+    elif change == "manifest-sha":
+        attestation["entries"][0]["manifestSha256"] = "0" * 64
+    elif change == "issues":
+        attestation["issues"] = ["incomplete source"]
+    else:
+        attestation["kind"] = "report-rewrite-source-attestation"
+    c.attestation_file.write_text(json.dumps(attestation))
+    with pytest.raises(ValueError):
+        c.admission_action("prepare")
+    assert not c.run.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+def test_parking_solver_admission_attestation_respects_the_real_eviction_lock(parking_case):
+    import fcntl
+
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    with (c.root / ".evict.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            c.admission_cli("attest", *c.admission_options)
+    assert not c.run.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "undeclared", "missing"])
+def test_parking_solver_admission_refuses_incomplete_or_linked_source(parking_case, kind):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    target = c.entry / "meshEvidence/force-evidence"
+    if kind == "symlink":
+        (c.entry / "linked").symlink_to(target)
+    elif kind == "hardlink":
+        os.link(target, c.entry / "linked")
+    elif kind == "undeclared":
+        (c.entry / "undeclared").write_bytes(b"not in the manifest")
+    else:
+        target.unlink()
+    with pytest.raises(ValueError):
+        c.admission_cli("attest", *c.admission_options)
+    assert not c.run.exists() and not c.attestation_file.exists()
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o400])
+def test_parking_solver_admission_requires_a_private_attestation(parking_case, mode):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    c.admission_attest()
+    os.chmod(c.attestation_file, mode)
+    with pytest.raises(ValueError, match="private 0600"):
+        c.admission_action("plan")
+    assert not c.run.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+def test_parking_solver_admission_refuses_same_device_and_a_rewrite_guard(parking_case):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    c.admission_attest()
+    with pytest.raises(ValueError, match="not a PostgreSQL rewrite guard"):
+        c.admission_action("plan", "--guard", c.attestation_file)
+    c.run = c.root.parent / "illegal-parking"
+    with pytest.raises(ValueError, match="independent HZ root and results mounts"):
+        c.admission_cli("attest", *c.admission_options)
+    assert not c.run.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+def test_parking_solver_admission_uses_statvfs_fragment_and_available_blocks(parking_case):
+    c = parking_case
+    c.setup_admission()
+    c.set_fragment_size(4096)
+    total = 20 * 4 * 1024**2
+    c.set_space(total // 20, total)
+    attestation = c.admission_attest()
+    assert attestation["guard"]["disk"] == {
+        "total_bytes": total, "free_bytes": total // 20, "used_pct": 95.0,
+        "requiredFreeBytes": total // 20 + 1, "shortfallBytes": 1,
+    }
+    assert c.admission_action("plan")["required"] == total // 20 + 1 + 65536
+    assert c.admission_action("prepare")["verifiedEntries"] == 1
+    assert c.admission_action("park")["meetsRequiredBytes"]
+    assert c.admission_action("restore", "--restore-reserve-bytes", 65536)["restoredEntries"] == 1
+    c.op.same_restored(c.entry, c.item)
+    c.assert_preserved()
+
+
+def test_parking_solver_admission_refuses_growth_beyond_the_sealed_page(parking_case):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    c.admission_attest()
+    assert c.admission_action("prepare")["verifiedEntries"] == 1
+    pressure = c.root.parent / "concurrent-growth"
+    try:
+        pressure.write_bytes(b"x" * (2 * c.item["allocated"]))
+        with pytest.raises(ValueError, match="gap exceeds"):
+            c.admission_action("park")
+        c.op.exact(c.entry, c.item, hashes=True)
+        c.assert_preserved()
+        assert not (c.run / "retiring.json").exists()
+    finally:
+        pressure.unlink()
+
+
+def test_parking_solver_admission_corruption_crash_and_regenerated_generation(parking_case, monkeypatch):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    c.admission_attest()
+    assert c.admission_action("prepare")["verifiedEntries"] == 1
+    archive = c.run / (c.key + ".zip")
+    original_zip = archive.read_bytes()
+    archive.write_bytes(original_zip + b"trailing corruption")
+    with pytest.raises(ValueError, match="Sealed parking ZIP"):
+        c.admission_action("prepare")
+    archive.write_bytes(original_zip[:-3])
+    with pytest.raises(ValueError, match="ZIP changed"):
+        c.admission_action("park")
+    c.op.exact(c.entry, c.item, hashes=True)
+    assert not (c.run / "retiring.json").exists()
+    archive.write_bytes(original_zip)
+    real_rename = c.op.noreplace
+
+    def interrupted(source, dest):
+        real_rename(source, dest)
+        raise RuntimeError("interrupted after original rename")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(c.op, "noreplace", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            c.admission_action("park")
+    assert not c.entry.exists()
+    c.op.same_restored(c.op.hold_for(c.root, c.op.load_prepared(c.run)) / c.key, c.item)
+    assert c.admission_action("park")["parkedEntries"] == 1
+    with pytest.raises(ValueError, match="reserve"):
+        c.admission_action("restore", "--restore-reserve-bytes", c.op.free(c.root) + 1)
+    (c.src / "points").write_bytes(b"new independently regenerated mesh")
+    assert c.cache.publish_mesh(c.key, c.src, n_cells=2)
+    with pytest.raises(SystemExit) as conflict:
+        c.admission_action("restore", "--restore-reserve-bytes", 65536)
+    assert conflict.value.code == 2
+    receipt = c.op.read(c.run / "restore-conflicts.json")
+    assert receipt["restoredEntries"] == 0 and [r["key"] for r in receipt["conflicts"]] == [c.key]
+    assert (c.entry / "polyMesh/points").read_bytes() == b"new independently regenerated mesh"
+    assert archive.read_bytes() == original_zip
+    c.op.verified_zip(archive, c.item)
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize("solver_admission", [False, True], ids=["rewrite", "solver-admission"])
+def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_path, monkeypatch, naca0012_selig_text, solver_admission):
     import importlib.util
     import signal
     import socket
@@ -840,12 +1425,17 @@ def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_p
     import hashlib, inspect
     monkeypatch.setattr(reader, "PINS", {fn.__name__: hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()
                         for fn in (jobs.execute_job, pipeline.prepare_mesh, pipeline.prepare_mesh_with_recovery)})
-    owner = {"container": "disposable", "init": os.getpid(), "started": "fixture"}
+    owner = {"container": "f" * 64, "init": os.getpid(), "started": "fixture"}
+    real_readers, real_fence = c.op.open_cache_readers, c.op.live_fence
+    if solver_admission:
+        c.setup_admission()
+        c.owner = owner
+        c.block_admission()
+        monkeypatch.setattr(c.op, "live_fence", real_fence)
     monkeypatch.setattr(c.op, "VOLUME", c.root.parent)
     monkeypatch.setattr(c.op, "engine", lambda: owner)
     monkeypatch.setattr(reader, "RESULTS_ROOT", c.root.parent)
-    readers = c.op.open_cache_readers
-    monkeypatch.setattr(c.op, "open_cache_readers", lambda keys: readers(keys, [Path("/proc/self")]))
+    monkeypatch.setattr(c.op, "open_cache_readers", lambda keys: real_readers(keys, [Path("/proc/self")]))
     monkeypatch.setattr(c.op, "master", lambda owner, child: proc.pid if proc.pid == child else pytest.fail("foreign worker"))
     epochs = []
     def rpc(owner, action, prior=None):
@@ -878,15 +1468,23 @@ def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_p
             time.sleep(0.04)
         prior = reader.control("inspect")
         assert prior["tasks"] == 1 and prior["meshKeys"] and prior["bindings"]
-        c.op.prepare(c.run, c.plan())
+        if solver_admission:
+            c.admission_attest()
+            assert c.admission_action("prepare")["verifiedEntries"] == 1
+        else:
+            c.op.prepare(c.run, c.plan())
+
+        def live(keys):
+            return c.op.live_fence(c.run, keys, admission=c.op.load_prepared(c.run).get("admissionGuard"))
+
         with pytest.raises(ValueError, match="Active solver"):
-            with c.op.live_fence(c.run, {prior["meshKeys"][0]}):
+            with live({prior["meshKeys"][0]}):
                 pytest.fail("Active mesh must stay accessible")
         with (c.entry / "polyMesh/points").open("rb"):
             with pytest.raises(ValueError, match="external process"):
-                with c.op.live_fence(c.run, {c.key}):
+                with live({c.key}):
                     pytest.fail("A live file handle must veto retirement")
-        with c.op.live_fence(c.run, {c.key}) as check:
+        with live({c.key}) as check:
             check()
             assert c.op.proc(proc.pid)[0] == "T"
             # The actual solver pool child keeps executing while the consumer master holds admission.
@@ -895,14 +1493,18 @@ def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_p
             assert (broker / "solver-progress").stat().st_mtime_ns > t
         assert reader.control("inspect")["bindings"] == prior["bindings"]
         assert c.op.proc(proc.pid)[0] != "T" and not (c.run / "reader-state.json").exists()
-        live = lambda keys: c.op.live_fence(c.run, keys)
-        assert c.op.park(c.run, live)["parkedEntries"] == 1
-        assert c.op.restore(c.run, 65536, live)["restoredEntries"] == 1
+        if solver_admission:
+            assert c.admission_action("park")["parkedEntries"] == 1
+            assert c.admission_action("restore", "--restore-reserve-bytes", 65536)["restoredEntries"] == 1
+        else:
+            assert c.op.park(c.run, live)["parkedEntries"] == 1
+            assert c.op.restore(c.run, 65536, live)["restoredEntries"] == 1
         c.op.same_restored(c.entry, c.item)
+        c.assert_preserved()
 
         service.app.control.cancel_consumer(prior["queue"], destination=[node], reply=True, timeout=4)
         assert not reader.control("inspect")["bindings"]
-        with c.op.live_fence(c.run, {c.key}) as check:
+        with live({c.key}) as check:
             check()
         assert not reader.control("inspect")["bindings"]
         service.app.control.add_consumer(prior["queue"], destination=[node], reply=True, timeout=4)
@@ -917,7 +1519,7 @@ def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_p
         if child == 0:
             os.close(rd)
             try:
-                with c.op.live_fence(c.run, {c.key}):
+                with live({c.key}):
                     os.write(wr, b"R")
                     time.sleep(30)
             finally:
