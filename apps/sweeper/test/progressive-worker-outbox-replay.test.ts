@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { crc32c } from "@aerodb/core/result-history-storage";
+import { HistoryOperationError } from "@aerodb/core/point-history-protocol";
 import { reportTextIdentity } from "@aerodb/db/progressive-report-archive";
 import { readStoredAttemptEvidenceText } from "../../api/src/attempt-evidence-reader";
 import { storeWorkerReportVolume } from "../src/worker-report-volume";
@@ -46,6 +47,8 @@ import { requeueExpiredProgressiveDeliveries } from "../src/progressive-expired-
 import { reconcileProgressiveRemoteWorker } from "../src/progressive-remote-reconciliation";
 import { observeProgressiveRemoteJob } from "../src/progressive-remote-observation";
 import { publishProgressiveWorkerReport } from "../src/progressive-remote-publication";
+import { claimJobForIngest, releaseIngestLeaseToRunning } from "../src/ingest-lease";
+import { hzAttemptRpcFailure } from "../src/hz-attempt-transfer-fence";
 import { deliverNextProgressiveWorkerEvidence } from "../src/progressive-worker-evidence-delivery";
 import {
   replayProgressiveWorkerOutbox,
@@ -966,6 +969,94 @@ it.each(["stopped", "active", "different-archive", "generic-error"] as const)(
     }, { pendingCount: 1 });
   }, 120000,
 );
+
+it("retries only an authorized live ingest owner and replays after its lease expires or releases", async () => {
+  await withFixture(async ({ connection, input }) => {
+    await connection.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${input.executionId}::uuid`);
+    const lease = await claimJobForIngest(connection, input.executionId);
+    expect(lease).not.toBeNull();
+    const before = await snapshot(connection);
+    for (const apply of [false, true]) {
+      const error = await replayProgressiveWorkerOutbox(connection, input, { apply }).then(
+        () => null, (error: unknown) => error,
+      );
+      expect(error).toBeInstanceOf(HistoryOperationError);
+      expect(error).toMatchObject({
+        operation: "attempt_replay_ingest_active", category: "database_busy", retryable: true,
+      });
+      expect(hzAttemptRpcFailure("attempt_replay", error)).toEqual({
+        operation: "attempt_replay_ingest_active", category: "transport", retryable: true,
+      });
+      expect(await snapshot(connection)).toEqual(before);
+    }
+    await connection.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=clock_timestamp()-interval '1 second'
+      WHERE id=${input.executionId}::uuid`);
+    const expired = await snapshot(connection);
+    expect((await replayProgressiveWorkerOutbox(connection, input)).points[0].outcome).toBe("would_requeue");
+    expect(await snapshot(connection)).toEqual(expired);
+    expect(await releaseIngestLeaseToRunning(connection, lease!)).toBe(true);
+    const released = await snapshot(connection);
+    expect((await replayProgressiveWorkerOutbox(connection, input)).points[0].outcome).toBe("would_requeue");
+    expect(await snapshot(connection)).toEqual(released);
+  }, { pendingCount: 1 });
+});
+
+it("keeps missing or mismatched replay owners and unproven ingest leases permanent during ingestion", async () => {
+  await withFixture(async ({ connection, input }) => {
+    await connection.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${input.executionId}::uuid`);
+    expect(await claimJobForIngest(connection, input.executionId)).not.toBeNull();
+    const mutations = [
+      ["missing submission owner", sql`DELETE FROM progressive_worker_submission_intents`],
+      ["wrong job engine", sql`UPDATE sim_jobs SET engine_job_id='foreign-engine' WHERE id=${input.executionId}::uuid`],
+      ["wrong attempt execution", sql`UPDATE result_attempts SET sim_job_id=gen_random_uuid()`],
+      ["wrong attempt engine", sql`UPDATE result_attempts SET engine_job_id='foreign-engine'`],
+      ["wrong selected point", sql`UPDATE progressive_worker_evidence_attempts SET point_content_signature=repeat('d',64)`],
+      ["unacknowledged source", sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`],
+      ["changed staging receipt", sql`UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('d',64)`],
+      ["report conflict", sql`INSERT INTO progressive_worker_report_conflicts SELECT sim_job_id,sequence FROM progressive_worker_reports`],
+      ["wrong promise owner", sql`UPDATE sync_sweep_promises SET registered_solver_id=gen_random_uuid()`],
+      ["revoked solver", sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()`],
+      ["wrong solver instance", sql`UPDATE registered_remote_solvers SET instance_id='foreign-instance'`],
+      ["wrong upstream", sql`UPDATE sync_api_settings SET upstream_base_url='https://foreign.invalid/api/sync/v1'`],
+      ["invalid boundary", sql`UPDATE sim_jobs SET bc_ids='["not-a-uuid"]'::jsonb WHERE id=${input.executionId}::uuid`],
+      ["multiple boundaries", sql`UPDATE sim_jobs SET bc_ids=bc_ids||bc_ids WHERE id=${input.executionId}::uuid`],
+      ["changed boundary owner", sql`UPDATE sim_jobs SET bc_ids=jsonb_build_array(gen_random_uuid()) WHERE id=${input.executionId}::uuid`],
+      ["wrong attempt boundary", sql`UPDATE result_attempts SET bc_id=gen_random_uuid()`],
+      ["wrong result boundary", sql`UPDATE results SET bc_id=gen_random_uuid()`],
+      ["wrong result revision", sql`UPDATE results SET simulation_preset_revision_id=gen_random_uuid()`],
+      ["changed engine request", sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,chord_lengths}','[2]'::jsonb)
+        WHERE id=${input.executionId}::uuid`],
+      ["changed authorization", sql`UPDATE progressive_worker_submission_intents SET authorization='{}'::jsonb`],
+      ["changed assignment", sql`UPDATE progressive_worker_submission_intents SET assignment_signature=repeat('d',64)`],
+      ["disabled solver", sql`UPDATE sync_api_settings SET remote_solver_enabled=false`],
+      ["missing credential", sql`UPDATE sync_api_settings SET remote_solver_auth_token=''`],
+      ["unknown transfer state", sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=NULL`],
+      ["unknown lease expiry", sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL WHERE id=${input.executionId}::uuid`],
+      ["token outside ingestion", sql`UPDATE sim_jobs SET status='done' WHERE id=${input.executionId}::uuid`],
+    ] as const;
+    for (const [label, mutation] of mutations) {
+      const rollback = new Error(label);
+      try {
+        await connection.transaction(async tx => {
+          const scoped = tx as unknown as DB;
+          await scoped.execute(mutation);
+          const before = await snapshot(scoped);
+          for (const apply of [false, true]) {
+            const error = await replayProgressiveWorkerOutbox(scoped, input, { apply }).then(
+              () => null, (error: unknown) => error,
+            );
+            expect(error, label).toBeInstanceOf(Error);
+            expect(hzAttemptRpcFailure("attempt_replay", error), label).toEqual({
+              operation: "attempt_replay", category: "integrity", retryable: false,
+            });
+            expect(await snapshot(scoped), label).toEqual(before);
+          }
+          throw rollback;
+        });
+      } catch (error) { if (error !== rollback) throw error; }
+    }
+  }, { pendingCount: 1 });
+});
 
 it.each([
   [

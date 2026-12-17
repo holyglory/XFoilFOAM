@@ -1,5 +1,10 @@
 import { PassThrough } from "node:stream";
-import { expect, it } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { HistorySshEndpoint } from "../src/hz-point-history-relay";
+import { hzAttemptRpcFailure } from "../src/hz-attempt-transfer-fence";
 import {
   HistoryMessages,
   boundedPacked,
@@ -26,6 +31,57 @@ it("reads fragmented and combined messages without closing stdin after the first
   await expect(channel.read()).rejects.toMatchObject({ category: "transport" });
   expect(() => boundedPacked("not base64")).toThrow();
 });
+
+it("keeps SQL lock and exact ingest-owner retries typed across the history wire without retrying integrity failures", async () => {
+  const root = await mkdtemp(join(tmpdir(), "history-replay-wire-"));
+  vi.stubEnv("PATH", root + ":" + process.env.PATH);
+  try {
+    const cases = [
+      {
+        wire: hzAttemptRpcFailure("attempt_replay", {cause:{code:"55P03"}}),
+        expected: {operation:"attempt_replay_lock_timeout",category:"database_busy",retryable:true},
+      },
+      {
+        wire: hzAttemptRpcFailure("attempt_replay", new HistoryOperationError("attempt_replay_ingest_active", "database_busy", true)),
+        expected: {operation:"attempt_replay_ingest_active",category:"database_busy",retryable:true},
+      },
+      {
+        wire: hzAttemptRpcFailure("attempt_replay", new Error("attempt_replay_ingest_active")),
+        expected: {operation:"attempt_replay",category:"integrity",retryable:false},
+      },
+      {
+        wire: hzAttemptRpcFailure("attempt_replay", new HistoryOperationError("attempt_replay", "integrity")),
+        expected: {operation:"attempt_replay",category:"integrity",retryable:false},
+      },
+      {
+        wire: {operation:"attempt_replay_ingest_active",category:"integrity",retryable:false},
+        expected: {operation:"attempt_replay_ingest_active",category:"integrity",retryable:false},
+      },
+    ];
+    for (const {wire, expected} of cases) {
+      // This executable replaces ssh entirely; only the real message codec
+      // and endpoint error decoder run, with no network or remote processes.
+      await writeFile(join(root, "ssh"), `#!${process.execPath}\nimport('node:readline').then(({createInterface}) => {
+        createInterface({input:process.stdin}).once('line', line => {
+          process.stdout.write(JSON.stringify({id:JSON.parse(line).id,error:${JSON.stringify(wire)}})+'\\n');
+          process.stdin.destroy();
+        });
+      });\n`, {mode:0o700});
+      const endpoint = new HistorySshEndpoint("fixture-worker", "fixture-sweeper", "/app/fixture.ts");
+      try {
+        const error = await endpoint.ask({operation:"replay"}).then(() => null, (error: unknown) => error);
+        expect(error).toBeInstanceOf(HistoryOperationError);
+        expect(error).toMatchObject(expected);
+      } finally {
+        await endpoint.close();
+      }
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(root, {recursive:true,force:true});
+  }
+});
+
 it("acknowledges the real hub handshake before any upload, keeps exact generations and refuses wrong account/corruption", async () => {
   const account = "canonical@fixture-project.iam.gserviceaccount.com",
     objects = new Map<
