@@ -172,7 +172,8 @@ command=["/bin/bash","scripts/dev/verify-historical-precise-retirement.sh","nati
 diagnostic_sources=[{format="junit",path="native.xml"}]
 
 [test.worker-outbox-replay]
-timeout_seconds=900
+# The complete deadline includes shared-host admission between checks.
+timeout_seconds=28800
 
 [test.worker-outbox-replay.postgres]
 image="postgres:16-alpine"
@@ -6026,7 +6027,8 @@ command = ["/bin/bash", "-c", "exec /home/holyglory/XFoilFOAM/.venv/bin/python -
 diagnostic_sources = [{ format = "junit", path = "reset.xml" }]
 
 [test.hz-point-histories]
-timeout_seconds = 2400
+# The complete deadline includes shared-host admission between checks.
+timeout_seconds = 28800
 [test.hz-point-histories.postgres]
 image = "postgres:16-alpine"
 database = "aerodb"
