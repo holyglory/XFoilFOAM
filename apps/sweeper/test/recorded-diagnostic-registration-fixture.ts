@@ -249,6 +249,7 @@ async function createFixture(db: DB, directory: string, options: FixtureOptions)
     canonical_result_attempt_id=${attemptId}::uuid,canonical_artifact_id=${bundle.id}::uuid WHERE id=${uploadId}::uuid`);
   return { db, directory, prefix, resultId: result.id, attemptId, selectedAttemptId, selectedResultId: selectedResult.id, jobId, selectedJobId,
     bcId, revision, referenceChordM: revision.referenceLengthM, speedMps, airfoilId: foil.id, revisionId: revision.id,
+    solverId, promiseId, pointId, instanceId,
     archiveId: archive.id, blobId: blob.id, bundleId: bundle.id, manifestId: manifest.id, uploadId, times, rawFields, manifestBytes, remote,
     playbackFps: options.playbackFps ?? 0.5 };
 }
@@ -273,11 +274,7 @@ async function addArchivedAttempt(
   const verifiedAt = new Date(), remote = { schemaVersion: 1 as const, format: "tar+zstd" as const, bucket: "recorded-diagnostic-fixture",
     objectKey, generation: diagnosticGeneration, storedSha256: archiveSha, storedSize: 4096,
     tarSha256: diagnosticSha(`test-only tar bytes ${options.attemptId}`), tarSize: 8192, crc32c: "AAAAAA==", zstdLevel: 10, createdAt: verifiedAt.toISOString() };
-  const solverId = randomUUID(), promiseId = randomUUID(), pointId = randomUUID(), uploadId = randomUUID(), instanceId = randomUUID();
-  await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash)
-    VALUES(${solverId}::uuid,${instanceId},'test-only recorded diagnostic source',1,1,1,${diagnosticSha(instanceId)})`);
-  await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt",status,source_instance_id,request_payload)
-    VALUES(${promiseId}::uuid,${solverId}::uuid,${base.airfoilId}::uuid,${base.revisionId}::uuid,1,clock_timestamp()+interval '1 hour','active',${instanceId},${JSON.stringify({ solverId })}::jsonb)`);
+  const solverId = base.solverId, promiseId = base.promiseId, instanceId = base.instanceId, pointId = randomUUID(), uploadId = randomUUID();
   await db.execute(sql`INSERT INTO sync_sweep_promise_points(id,promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
     VALUES(${pointId}::uuid,${promiseId}::uuid,${base.airfoilId}::uuid,${base.revisionId}::uuid,${options.aoaDeg},'active')`);
   await db.execute(sql`INSERT INTO sync_brokered_evidence_uploads(id,idempotency_key,promise_id,promise_point_id,solver_id,source_instance_id,
@@ -306,7 +303,7 @@ async function addArchivedAttempt(
     ...members.map((member, index) => ({ archiveId: archive.id, artifactId: member.id, memberPath: entries[index].path }))]);
   await db.execute(sql`UPDATE sync_brokered_evidence_uploads SET state='bound',bound_at=clock_timestamp(),canonical_result_id=${options.resultId}::uuid,
     canonical_result_attempt_id=${options.attemptId}::uuid,canonical_artifact_id=${bundle.id}::uuid WHERE id=${uploadId}::uuid`);
-  return { archiveId: archive.id, blobId: blob.id, bundleId: bundle.id, manifestId: manifest.id, uploadId, times: options.recordedTimes!,
+  return { archiveId: archive.id, blobId: blob.id, bundleId: bundle.id, manifestId: manifest.id, uploadId, pointId, times: options.recordedTimes!,
     rawFields: options.rawFields ?? base.rawFields, manifestBytes, remote, playbackFps: options.playbackFps ?? 5, directory: options.directory };
 }
 
@@ -496,7 +493,7 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
     const row = { id: unitId, token, resultAttemptId: String(raw.id), workId };
     units.push(row); unitRows.push({ aoaDeg, token, caseSlug: String(raw.engine_case_slug), attemptId: String(raw.id), failed });
   }
-  const solverId = randomUUID(), promiseId = randomUUID(), sourceInstanceId = randomUUID();
+  const solverId = f.solverId, promiseId = f.promiseId;
   const engineRequest = {
     execution_id: f.jobId, airfoil: { name: "MH44 recorded diagnostic", points: source.points as [number, number][] },
     chord_lengths: [snapshot.referenceGeometry.referenceLengthM], speeds: [snapshot.flowState.speedMps], aoa: { angles: [...MH44_ANGLES] },
@@ -511,14 +508,15 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
       alpha: unit.aoaDeg, activeBudgetSeconds: caseBudgetSeconds })),
   } });
   const request = { setupSnapshot: snapshot, progressive: envelope.scope, engineRequest: envelope.request };
-  await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash)
-    VALUES(${solverId}::uuid,${sourceInstanceId},'MH44 recorded diagnostic source',1,1,1,${diagnosticSha(sourceInstanceId)})`);
-  await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt",status,source_instance_id,request_payload)
-    VALUES(${promiseId}::uuid,${solverId}::uuid,${f.airfoilId}::uuid,${f.revisionId}::uuid,7,clock_timestamp()+interval '1 hour','active',${sourceInstanceId},${JSON.stringify({ solverId })}::jsonb)`);
-  for (const aoaDeg of MH44_ANGLES) await db.execute(sql`INSERT INTO sync_sweep_promise_points(id,promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+  const existingPoints = await db.execute(sql`SELECT aoa_deg FROM sync_sweep_promise_points
+    WHERE promise_id=${promiseId}::uuid AND status='active'`);
+  const existingAngles = new Set(existingPoints.map(point => Number(point.aoa_deg)));
+  for (const aoaDeg of MH44_ANGLES) if (!existingAngles.has(aoaDeg)) await db.execute(sql`INSERT INTO sync_sweep_promise_points(id,promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
     VALUES(${randomUUID()}::uuid,${promiseId}::uuid,${f.airfoilId}::uuid,${f.revisionId}::uuid,${aoaDeg},'active')`);
   await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
     VALUES(${f.jobId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+  await db.execute(sql`UPDATE sync_sweep_promises SET aoa_count=7,request_payload=${JSON.stringify({ solverId, promiseId, executionId: f.jobId, assignmentSignature: envelope.contentSignature })}::jsonb
+    WHERE id=${promiseId}::uuid`);
   await db.execute(sql`UPDATE sim_jobs SET campaign_id=${campaignId}::uuid,status='done',engine_state='completed',"ingestedAt"=clock_timestamp(),
     request_payload=${JSON.stringify({ ...request, remoteProgressiveExecution: envelope })}::jsonb WHERE id=${f.jobId}::uuid`);
 

@@ -630,7 +630,8 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         }
         return object;
       });
-      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(/changed since preview|no classification\/repair/);
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature }))
+        .rejects.toThrow(/changed since preview|compatible classification and no repair is required/);
       expect(changed).toBe(true); expect(f.putFile).toHaveBeenCalledTimes(preview.plan.files.length);
       expect(await mediaState(f)).toEqual(before); expect(await scientificState(f)).toEqual(science);
       if (drift === "repair claim") expect(await f.db.select().from(schema.resultMediaRepairs).where(eq(schema.resultMediaRepairs.resultId, f.resultId)))
