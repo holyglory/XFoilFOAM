@@ -93,6 +93,11 @@ import {
 } from "./progressive-polar-import";
 import { refreshPolarCacheForRevision } from "@aerodb/db/polar-cache";
 import {
+  ProgressiveLateStopStorageRefused,
+  prepareProgressiveStoppedStorageProofGuard,
+  readProgressiveLateStopStorageInspection,
+} from "@aerodb/db/progressive-late-stop-storage";
+import {
   ensureEnabledSimulationPresetRevisions,
   methodCompatibilityHashForSnapshot,
   physicsHashForSnapshot,
@@ -4457,6 +4462,19 @@ export async function importPolarPush(
   let progressive = new Map() as Awaited<
     ReturnType<typeof prepareProgressivePolarImport>
   >;
+  const stoppedProofGuards = new Map<string, Awaited<ReturnType<typeof prepareProgressiveStoppedStorageProofGuard>>>();
+  const assertImportScope = async (connection: DB, selection = progressive) => {
+    const publishable = await assertProgressivePolarImportScope(connection, selection);
+    try {
+      for (const executionId of new Set([...selection.values()].map(entry => entry.delivery.engineJobId)))
+        await stoppedProofGuards.get(executionId)?.(connection);
+    } catch (error) {
+      if (error instanceof ProgressiveLateStopStorageRefused)
+        throw new ProgressiveRemoteEvidenceConflict(error.message);
+      throw error;
+    }
+    return publishable;
+  };
 
   if (payload.promiseId) {
     [promise] = await db
@@ -4492,7 +4510,24 @@ export async function importPolarPush(
         throw new ProgressiveRemoteEvidenceConflict(
           "Stopped storage accepts only exact progressive evidence without presentation updates",
         );
-      await assertProgressivePolarImportScope(db, progressive);
+      await assertImportScope(db);
+      // Preserve current failed-storage and immutable receipt replay admission.
+      // New closed-source storage additionally binds the actual acknowledgement
+      // to the authenticated final report before any attempt is inserted.
+      if (promise?.status !== "active") {
+        try {
+          for (const entry of progressive.values()) {
+            if (entry.receipt?.storageOnly || stoppedProofGuards.has(entry.delivery.engineJobId)) continue;
+            stoppedProofGuards.set(entry.delivery.engineJobId,
+              await prepareProgressiveStoppedStorageProofGuard(db, entry.source.envelope));
+          }
+        } catch (error) {
+          if (error instanceof ProgressiveLateStopStorageRefused)
+            throw new ProgressiveRemoteEvidenceConflict(error.message);
+          throw error;
+        }
+        await assertImportScope(db);
+      }
       for (const alpha of progressive.keys())
         retentionOnlyProgressive.add(alpha);
     }
@@ -4621,7 +4656,7 @@ export async function importPolarPush(
         "Progressive evidence changed its immutable setup ownership",
       );
     bcId = job.bcIds[0];
-    await assertProgressivePolarImportScope(db, progressive);
+    await assertImportScope(db);
     if (options.referenceOnlyReplay && promise?.status === "cancelled" && payload.sourceInstanceId && progressive.size === 1) {
       const entry = progressive.values().next().value!;
       const original = await readBoundPolarReplayReceipt(db, entry, payload.sourceInstanceId);
@@ -4963,7 +4998,7 @@ export async function importPolarPush(
     const resolution = await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as DB;
       if (progressivePoint)
-        await assertProgressivePolarImportScope(
+        await assertImportScope(
           tx,
           new Map([[point.aoaDeg, progressivePoint]]),
         );
@@ -5041,6 +5076,13 @@ export async function importPolarPush(
             .for("update")
             .limit(1)
         : [];
+
+      if (progressivePoint && stoppedProofGuards.has(progressivePoint.delivery.engineJobId) && existing &&
+          (["running","stale"].includes(existing.status) ||
+            (existing.simJobId !== null && ["pending","queued"].includes(existing.status))))
+        throw new ProgressiveRemoteEvidenceConflict(
+          "Stopped storage requires closed ownership and its exact stop acknowledgement",
+        );
 
       const [ownedGeneration] =
         existing && payload.promiseId
@@ -5734,7 +5776,7 @@ export async function importPolarPush(
   }
 
   const recordProgressiveEvidenceReceipts = async (tx: DB) => {
-    const publishableProgressive = await assertProgressivePolarImportScope(
+    const publishableProgressive = await assertImportScope(
       tx,
       progressive,
     );
@@ -7286,7 +7328,10 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
           .code(400)
           .send({ error: "invalid progressive assignment identity" });
       const query = z
-        .object({ failedRenderReceipts: z.literal("1").optional() })
+        .object({
+          failedRenderReceipts: z.literal("1").optional(),
+          lateStopStorageSequences: z.string().regex(/^[1-9][0-9]{0,15}(?:,[1-9][0-9]{0,15}){0,7}$/).optional(),
+        })
         .safeParse(req.query);
       if (!query.success)
         return reply
@@ -7303,6 +7348,26 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
         return reply
           .code(404)
           .send({ error: "progressive assignment not found" });
+      if (query.data.lateStopStorageSequences !== undefined) {
+        // Same registered-worker authentication and sweeps permission as this
+        // assignment. This read grants no polar push or storage authority.
+        try {
+          const lateStopStorage = await readProgressiveLateStopStorageInspection(db, {
+            solverId: solver.id,
+            executionId: params.data.executionId,
+            failedSequences: query.data.lateStopStorageSequences.split(",").map(Number),
+          });
+          if (assignment.envelope.contentSignature !== lateStopStorage.assignmentSignature ||
+              assignment.envelope.promiseId !== lateStopStorage.promiseId ||
+              assignment.envelope.scope.executionId !== lateStopStorage.executionId)
+            throw new ProgressiveLateStopStorageRefused("Late-stop ownership changed while authenticating reports");
+          return { assignment, lateStopStorage };
+        } catch (error) {
+          if (error instanceof ProgressiveLateStopStorageRefused)
+            return reply.code(409).send({ error: error.message });
+          throw error;
+        }
+      }
       const continuation = await readProgressiveRemoteContinuation(db, {
         solverId: solver.id,
         executionId: params.data.executionId,

@@ -33,6 +33,7 @@ import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-f
 import { progressiveArchiveManifestBytes, progressiveArchiveManifestSha256, progressiveArchiveMembers } from "./progressive-archive-data";
 import { verifyDiagnosticWorkerDrain } from "./progressive-diagnostic-worker-drain-fixture";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
+import { verifyConvergedUransLateStopStorage } from "../../../apps/api/test/progressive-late-stop-storage-fixture";
 import { applyProgressiveRemoteProgress } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { settleProgressiveRemoteJob, promoteRetainedProgressiveAttempts } from "../../../apps/sweeper/src/progressive-remote-settlement";
 import { progressiveSettlementJobsSql } from "../../../apps/sweeper/src/progressive-progress-selection";
@@ -919,11 +920,21 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
       request_payload=coalesce(request_payload,'{}'::jsonb)||${JSON.stringify({ solverId: envelope.solverId, executionContract: "progressive-cfd-v1" })}::jsonb
       WHERE id=${envelope.promiseId}::uuid`);
     const ids: string[] = [];
-    await withProgressiveSyncApi(connection, async (app) => {
+    await withProgressiveSyncApi(connection, async (app, setConnection) => {
       for (const source of progressiveReportedPointSources(result).filter((entry) => entry.point.evidence_artifacts?.length)) {
         const delivery = { solverId: envelope.solverId, promiseId: envelope.promiseId, engineJobId: executionId,
           aoaDeg: source.point.aoa_deg, engineCaseSlug: source.point.case_slug!, remoteResultId: randomUUID(), remoteResultAttemptId: randomUUID(),
           progressiveEvidence: { sequence: 1, reportContentSignature: analysisContentHash(report), pointContentSignature: source.contentSignature } };
+        if (fullUrans && ids.length === 0) {
+          const [canonical] = await connection.execute(sql`SELECT id FROM results
+            WHERE sim_job_id=${executionId}::uuid AND aoa_deg=${delivery.aoaDeg}`);
+          expect(canonical).toBeDefined();
+          await verifyConvergedUransLateStopStorage({
+            db: connection, app, token, delivery, canonicalResultId: String(canonical.id), setConnection,
+            payload: { promiseId: envelope.promiseId, sourceInstanceId: String(solver.instance_id), fieldColorScales: [],
+              results: [{ ...delivery, fieldExtents: [], evidenceArtifacts: [], media: [] }] },
+          });
+        }
         const response = await app.inject({ method: "POST", url: "/api/sync/v1/polars", headers: { "x-xfoilfoam-solver-token": token },
           payload: { promiseId: envelope.promiseId, sourceInstanceId: String(solver.instance_id), fieldColorScales: [],
             results: [{ ...delivery, fieldExtents: [], evidenceArtifacts: [], media: [] }] } });

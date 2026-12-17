@@ -5,8 +5,6 @@ import { eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import {
   analysisContentHash,
-  acknowledgeProgressiveCfdExecutionStop,
-  storeProgressiveRemoteReport,
   type ProgressiveRemoteReport,
   progressiveRemotePointProjection,
   resolveProgressiveRemoteEvidence,
@@ -21,6 +19,7 @@ import { verifyProgressivePolarArchiveImport } from "./progressive-polar-archive
 import { assembleSim } from "../src/services/sim";
 import { verifyAdoptedEvidenceAccess } from "./progressive-adopted-evidence-fixture";
 import { readProgressiveRemoteRetention } from "../../../packages/db/src/progressive-remote-retention";
+import { verifyProgressiveLateStopStorage } from "./progressive-late-stop-storage-fixture";
 
 const isolated = vi.hoisted(() => ({
   connection: null as DB | null,
@@ -54,7 +53,10 @@ vi.mock("../src/db", () => {
   };
 });
 
-export async function withProgressiveSyncApi<T>(db: DB, run: (app: ReturnType<typeof Fastify>) => Promise<T>) {
+export async function withProgressiveSyncApi<T>(db: DB, run: (
+  app: ReturnType<typeof Fastify>,
+  setConnection: (connection: DB) => void,
+) => Promise<T>) {
   if (isolated.connection) throw new Error("Isolated API fixture is already active");
   isolated.connection = db;
   const app = Fastify({ logger: false });
@@ -64,7 +66,7 @@ export async function withProgressiveSyncApi<T>(db: DB, run: (app: ReturnType<ty
   try {
     await app.register(multipart);
     await registerSyncRoutes(app);
-    return await run(app);
+    return await run(app, (connection) => { isolated.connection = connection; });
   } finally {
     await app.close();
     isolated.connection = null;
@@ -287,16 +289,17 @@ export async function verifyProgressivePolarImport(
               fence: "terminal_result",
             },
           };
-          await storeProgressiveRemoteReport(scoped, {
-            solverId: delivery.solverId,
-            promiseId: delivery.promiseId,
-            executionId: delivery.engineJobId,
-            report: terminal,
-          });
         }
-        await acknowledgeProgressiveCfdExecutionStop(scoped, {
-          simJobId: delivery.engineJobId,
-          proof: terminal.stopProof!,
+        const published = await app.inject({
+          method: "POST",
+          url: `/api/sync/v1/progressive-executions/${delivery.engineJobId}/reports`,
+          headers: { "x-xfoilfoam-solver-token": token },
+          payload: { promiseId: delivery.promiseId, report: terminal },
+        });
+        expect(published.statusCode, published.body).toBe(200);
+        expect(published.json()).toMatchObject({
+          received: true,
+          receipt: { executionId: delivery.engineJobId, sequence: terminal.sequence },
         });
         await scoped.execute(
           sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${delivery.promiseId}::uuid`,
@@ -310,6 +313,11 @@ export async function verifyProgressivePolarImport(
         await scoped.execute(
           sql`UPDATE progressive_cfd_attempts SET outcome='cancelled' WHERE sim_job_id=${delivery.engineJobId}::uuid`,
         );
+        const assertStorageScopeUnchanged = await verifyProgressiveLateStopStorage({
+          db: scoped, app, token, payload, delivery, terminal,
+          canonicalResultId: String(existing.id),
+          setConnection: (connection) => { isolated.connection = connection; },
+        });
         const [before] = await scoped.execute(
           sql`SELECT to_jsonb(canonical) AS row FROM results canonical WHERE id=${existing.id}::uuid`,
         );
@@ -326,16 +334,16 @@ export async function verifyProgressivePolarImport(
         expect((await storage(payload, "wrong-credential")).statusCode).toBe(
           401,
         );
-        for (const mutation of [
-          sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${delivery.engineJobId}::uuid`,
-          sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${delivery.solverId}::uuid`,
-          sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${delivery.engineJobId}::uuid`,
-          sql`UPDATE sim_jobs SET status='ingesting' WHERE id=${delivery.engineJobId}::uuid`,
-          sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,ingest_lease_expires_at=clock_timestamp()+interval '1 minute'
-            WHERE id=${delivery.engineJobId}::uuid`,
-          sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE sim_job_id=${delivery.engineJobId}::uuid`,
-          sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${delivery.promiseId}::uuid`,
-        ]) {
+        for (const [mutation, status] of [
+          [sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${delivery.engineJobId}::uuid`, 409],
+          [sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${delivery.solverId}::uuid`, 401],
+          [sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${delivery.engineJobId}::uuid`, 409],
+          [sql`UPDATE sim_jobs SET status='ingesting' WHERE id=${delivery.engineJobId}::uuid`, 409],
+          [sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,ingest_lease_expires_at=clock_timestamp()+interval '1 minute'
+            WHERE id=${delivery.engineJobId}::uuid`, 409],
+          [sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE sim_job_id=${delivery.engineJobId}::uuid`, 409],
+          [sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${delivery.promiseId}::uuid`, 409],
+        ] as const) {
           const rollbackRejection = new Error(
             "Rollback stopped-storage rejection fixture",
           );
@@ -344,7 +352,7 @@ export async function verifyProgressivePolarImport(
               isolated.connection = nested as unknown as DB;
               await nested.execute(mutation);
               const rejected = await storage();
-              expect([401, 409], rejected.body).toContain(rejected.statusCode);
+              expect(rejected.statusCode, rejected.body).toBe(status);
               throw rollbackRejection;
             });
           } catch (error) {
@@ -444,13 +452,42 @@ export async function verifyProgressivePolarImport(
         expect(retained.json().conflictIds).toEqual([]);
         expect(retained.json().fulfilledAoas).toEqual([]);
         expect(retained.json().progressiveEvidenceReceipts).toMatchObject([
-          { storageOnly: true },
+          {
+            storageOnly: true,
+            executionId: delivery.engineJobId,
+            sequence: delivery.progressiveEvidence.sequence,
+            pointContentSignature: delivery.progressiveEvidence.pointContentSignature,
+            remoteResultId: delivery.remoteResultId,
+            remoteResultAttemptId: delivery.remoteResultAttemptId,
+          },
         ]);
+        const [storedAttempt] = await scoped.select().from(resultAttempts)
+          .where(eq(resultAttempts.id, retained.json().progressiveEvidenceReceipts[0].resultAttemptId));
+        expect(storedAttempt).toMatchObject({
+          simJobId: delivery.engineJobId,
+          engineJobId: delivery.engineJobId,
+          cl: projection.cl,
+          cd: projection.cd,
+          converged: projection.converged,
+          validForPolar: Boolean(projection.converged),
+        });
+        expect(analysisContentHash(storedAttempt.evidencePayload)).toBe(analysisContentHash(projection.evidencePayload));
         const replay = await storage();
         expect(replay.statusCode, replay.body).toBe(200);
         expect(replay.json().progressiveEvidenceReceipts).toEqual(
           retained.json().progressiveEvidenceReceipts,
         );
+        expect(replay.json().attempts).toBe(0);
+        for (const changedIdentity of [
+          { remoteResultId: randomUUID() },
+          { remoteResultAttemptId: randomUUID() },
+        ]) {
+          const changed = await storage({
+            ...payload, results: [{ ...payload.results[0], ...changedIdentity }],
+          });
+          expect(changed.statusCode, changed.body).toBe(409);
+          expect(changed.json()).toEqual({ error: "Progressive delivery changed its immutable remote evidence identity" });
+        }
         await verifyProgressivePolarArchiveImport({
           db: scoped,
           app,
@@ -484,6 +521,7 @@ export async function verifyProgressivePolarImport(
           sql`SELECT status FROM sync_sweep_promises WHERE id=${delivery.promiseId}::uuid`,
         );
         expect(closed.status).toBe("cancelled");
+        await assertStorageScopeUnchanged();
         throw storageRollback;
       });
     } catch (error) {
