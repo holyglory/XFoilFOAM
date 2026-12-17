@@ -1,4 +1,5 @@
-import { sql } from "drizzle-orm";
+import { is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { EngineExecutionStopProof, PolarRequest } from "../../engine-client/src/types";
@@ -14,6 +15,7 @@ import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import { validateProgressiveRemoteReport } from "./progressive-remote-report";
+import { readProgressiveReport, recheckRemoteReportMember, verifiedProgressiveReportMember } from "./progressive-report-reader";
 import type { DB } from "./client";
 import { LEGACY_CHECKPOINT_REARM, PRECISE_SAME_OWNER_CHECKPOINT_REARM, assertCheckpointDeployment, prepareLegacyCheckpointRearm,
   recheckLegacyCheckpointRearm, proveLegacyCheckpointUsable, checkpointRearmTransaction,
@@ -23,6 +25,8 @@ const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const SHA = /^[a-f0-9]{64}$/;
 const REARMED = "Explicitly rearmed unused cross-host checkpoint allocation v1:";
 const CHECKPOINT_CONFIRMATION_MAX_AGE_MS = 15 * 60 * 1000;
+const MAX_UNUSED_REPORTS = 64;
+const MAX_UNUSED_REPORT_BYTES = 1024 * 1024;
 // Raw SQL uses stored snake_case names (unlike Drizzle's mapped schema rows).
 type StoredRow = Record<string, any>;
 
@@ -116,6 +120,72 @@ function unusedReport(report: ReturnType<typeof validateProgressiveRemoteReport>
       c => c.solver_active_seconds === 0 && c.solver_running === false));
 }
 
+/** Only SQL representations are read here. In particular, rechecking a prepared
+ * cold report under the recovery locks must never call the archive reader. */
+async function unusedReportHistory(db: DB, jobId: string, lock = false) {
+  const rows = await db.execute<StoredRow>(sql`SELECT sequence,content_signature,archive_bundle_id,
+    archived_at::text AS archived_at,result_payload_hash,
+    octet_length(report::text) AS representation_bytes,
+    CASE WHEN octet_length(report::text)<=${MAX_UNUSED_REPORT_BYTES}
+      THEN encode(sha256(convert_to(report::text,'UTF8')),'hex') END AS representation_sha256
+    FROM progressive_remote_reports WHERE sim_job_id=${jobId}::uuid
+    ORDER BY sequence LIMIT ${MAX_UNUSED_REPORTS + 1} ${lock ? sql`FOR SHARE` : sql``}`);
+  requireProof(rows.length > 0 && rows.length <= MAX_UNUSED_REPORTS && rows.every(row =>
+    row.result_payload_hash === null && Number.isSafeInteger(Number(row.representation_bytes)) &&
+    Number(row.representation_bytes) > 0 && Number(row.representation_bytes) <= MAX_UNUSED_REPORT_BYTES &&
+    SHA.test(row.representation_sha256) &&
+    ((row.archive_bundle_id === null && row.archived_at === null) ||
+      (row.archive_bundle_id !== null && row.archived_at !== null))),
+  "Original signed zero-work report history is unavailable or exceeds the recovery bound");
+  requireProof(rows.every((row, index) => Number(row.sequence) === index + 1),
+    "Signed report history contains work, missing sequences or changed evidence");
+  return rows;
+}
+
+/** Authenticate the full bounded history before opening the recovery transaction.
+ * Short headers are representation pins, never proof that no physical work ran. */
+async function prepareUnusedCrossHostReports(db: DB, chosen: UnusedCheckpointSelection) {
+  const [dispatch] = await db.execute<StoredRow>(sql`SELECT * FROM progressive_remote_dispatches
+    WHERE sim_job_id=${chosen.failedJobId}::uuid`);
+  if (!dispatch) return null;
+  const envelope = verifyProgressiveRemoteExecution(dispatch.envelope, {
+    executionId: chosen.failedJobId, solverId: String(dispatch.solver_id),
+    promiseId: String(dispatch.promise_id), contentSignature: String(dispatch.content_signature),
+  });
+  const history = await unusedReportHistory(db, chosen.failedJobId);
+  // Opening our own transaction later does not release locks already owned by
+  // a caller transaction. Keep DB-only callers, but refuse before any cold I/O.
+  requireProof(!history.some(pin => pin.archive_bundle_id !== null) || !is(db, PgTransaction),
+    "Archived checkpoint reports must be prepared outside a caller transaction");
+  // The extra inventory row above detects an over-bound history without loading
+  // its bodies. Warm originals are fetched only after that count/size check.
+  const warm = history.some(pin => pin.archive_bundle_id === null)
+    ? await db.execute<StoredRow>(sql`SELECT sequence,content_signature,
+      CASE WHEN octet_length(report::text)<=${MAX_UNUSED_REPORT_BYTES} THEN report END AS report
+      FROM progressive_remote_reports WHERE sim_job_id=${chosen.failedJobId}::uuid
+        AND archive_bundle_id IS NULL AND archived_at IS NULL AND result_payload_hash IS NULL
+      ORDER BY sequence LIMIT ${MAX_UNUSED_REPORTS}`) : [];
+  const reports = [];
+  for (const pin of history) {
+    const inlineReport = warm.find(row => row.sequence === pin.sequence && row.content_signature === pin.content_signature)?.report;
+    const restored = pin.archive_bundle_id === null ? inlineReport : await readProgressiveReport(db, {
+      sourceKind: "remote", executionId: chosen.failedJobId,
+      sequence: Number(pin.sequence), contentSignature: pin.content_signature,
+    }, { solverId: String(dispatch.solver_id), promiseId: String(dispatch.promise_id),
+      assignmentSignature: String(dispatch.content_signature) }, { maxArchiveReportBytes: MAX_UNUSED_REPORT_BYTES });
+    const member = verifiedProgressiveReportMember(restored);
+    requireProof(pin.archive_bundle_id === null || member && member.bundleId === pin.archive_bundle_id &&
+      member.identity.reportByteSize <= MAX_UNUSED_REPORT_BYTES,
+    "Original signed zero-work report lacks exact verified archive custody");
+    const verified = validateProgressiveRemoteReport(restored, envelope);
+    requireProof(verified.contentSignature === pin.content_signature &&
+      verified.report.sequence === Number(pin.sequence) && unusedReport(verified.report),
+    "Signed report history contains work, missing sequences or changed evidence");
+    reports.push({ pin, verified, member });
+  }
+  return { envelope, reports };
+}
+
 /** Explicit operator action only; no scheduler/maintenance caller. Preview is
  * read-only. Apply reuses the same allocation and retains every failed attempt.
  * One prior continuation is allowed, so a second unused failure cannot become
@@ -139,6 +209,7 @@ export async function rearmUnusedProgressiveCheckpoint(
   }
   const legacy = chosen.recoveryKind === LEGACY_CHECKPOINT_REARM;
   const sameOwner = chosen.recoveryKind === PRECISE_SAME_OWNER_CHECKPOINT_REARM;
+  const preparedReports = !legacy && !sameOwner ? await prepareUnusedCrossHostReports(db, chosen) : null;
   const preparedLegacy = legacy || sameOwner ? await prepareLegacyCheckpointRearm(db, chosen) : null;
   const liveLease = preparedLegacy && options.apply
     ? await proveLegacyCheckpointUsable(chosen, preparedLegacy, options.verifyLegacyCheckpoint, options.checkpoint) : null;
@@ -253,28 +324,27 @@ export async function rearmUnusedProgressiveCheckpoint(
       String(failedJob.error).includes("continuation_source_permanent:") &&
       String(failedJob.error).includes("continuation source case directory not found"),
     "Continuation did not fail before physical work on the wrong host");
-    const reportPins: Array<{ sequence: number; contentSignature: string }> = [];
+    const reportPins: Array<{ sequence: number; contentSignature: string; representation: StoredRow;
+      archiveMember?: ReturnType<typeof verifiedProgressiveReportMember> }> = [];
+    if (!legacy && !sameOwner) requireProof(Boolean(failedDispatch) === Boolean(preparedReports),
+      "Signed report owner changed during recovery preparation");
     if (failedDispatch && !legacy && !sameOwner) {
-      const [inventory] = await tx.execute<StoredRow>(sql`SELECT count(*)::int AS count,
-        bool_and(archive_bundle_id IS NULL AND result_payload_hash IS NULL AND octet_length(report::text)<=1048576) AS readable
-        FROM (SELECT report,archive_bundle_id,result_payload_hash FROM progressive_remote_reports
-          WHERE sim_job_id=${failedJob.id}::uuid ORDER BY sequence LIMIT 65) bounded`);
-      requireProof(inventory && Number(inventory.count) > 0 && Number(inventory.count) <= 64 && inventory.readable === true,
-        "Original signed zero-work report history is unavailable or exceeds the recovery bound");
-      const reports = await tx.execute<StoredRow>(sql`SELECT sequence,report,content_signature FROM progressive_remote_reports
-        WHERE sim_job_id=${failedJob.id}::uuid ORDER BY sequence ${options.apply ? sql`FOR SHARE` : sql``}`);
+      const reports = await unusedReportHistory(tx, failedJob.id, Boolean(options.apply));
       const sealed = verifyProgressiveRemoteExecution(failedDispatch.envelope, {
         executionId: failedJob.id, solverId: String(failedDispatch.solver_id),
         promiseId: String(failedDispatch.promise_id), contentSignature: String(failedDispatch.content_signature),
       });
-      const verifiedReports = reports.map((row, index) => {
-        const verified = validateProgressiveRemoteReport(row.report, sealed);
-        requireProof(verified.contentSignature === row.content_signature && verified.report.sequence === Number(row.sequence) &&
-          Number(row.sequence) === index + 1 && unusedReport(verified.report),
-        "Signed report history contains work, missing sequences or changed evidence");
-        reportPins.push({ sequence: verified.report.sequence, contentSignature: verified.contentSignature });
-        return verified;
-      });
+      requireProof(preparedReports && canonicalAnalysisJson(sealed) === canonicalAnalysisJson(preparedReports.envelope) &&
+        canonicalAnalysisJson(reports) === canonicalAnalysisJson(preparedReports.reports.map(row => row.pin)),
+      "Signed report custody changed during recovery preparation");
+      const verifiedReports = [];
+      for (const { pin, verified, member } of preparedReports.reports) {
+        if (member) requireProof(await recheckRemoteReportMember(tx, member, Boolean(options.apply)),
+          "Verified zero-work report archive member changed during recovery preparation");
+        reportPins.push({ sequence: verified.report.sequence, contentSignature: verified.contentSignature,
+          representation: pin, ...(member ? { archiveMember: member } : {}) });
+        verifiedReports.push(verified);
+      }
       const verified = verifiedReports.at(-1)!;
       requireProof(verified.report.status.state === "failed" &&
         verified.report.status.continuation_failure_kind === "permanent" && verified.report.status.completed_cases === 0 &&
@@ -369,7 +439,11 @@ export async function rearmUnusedProgressiveCheckpoint(
       sourceJob, failedJob, sourceSignature: extension.source_evidence_signature,
       stops, dispatches, reportPins, claimRecipe: scope.claim_recipe,
       ...(preparedLegacy ? { legacyCustody: preparedLegacy.custodyPin } : {}),
-      sourcePin: { id: raw.id, archiveId: raw.evidence_archive_id, eventId: raw.evidence_storage_event_id },
+      sourcePin: { id: raw.id, archiveId: raw.evidence_archive_id, eventId: raw.evidence_storage_event_id,
+        ...(!legacy && !sameOwner ? {
+          originalDigest: raw.archived_application_sha256 ?? analysisContentHash(raw.evidence_payload),
+          representationSignature: analysisContentHash(raw.evidence_payload),
+        } : {}) },
       sourceAuthority: sourceDispatch?.content_signature ?? "hub" })));
     const unsigned = { version: 1 as const, selection: chosen, stateSignature };
     const manifest = { ...unsigned, signature: analysisContentHash(unsigned) };
