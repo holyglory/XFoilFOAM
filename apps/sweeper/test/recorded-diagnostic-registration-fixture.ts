@@ -14,7 +14,7 @@ import * as schema from "@aerodb/db/schema";
 import { validateProgressiveExecutionStopProof } from "@aerodb/db/progressive-cfd-settlement";
 import { ensureSimulationPresetRevision, type SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
 import { createAcceptedPrecalcAttemptFixture } from "@aerodb/db/test-fixtures";
-import { OPENCFD_2606_ENGINE, type PolarRequest, type VerifyRemoteEvidenceManifestRequest, type VerifyRemoteEvidenceManifestResponse } from "@aerodb/engine-client";
+import { OPENCFD_2606_NUMERICS2_ENGINE, type PolarRequest, type VerifyRemoteEvidenceManifestRequest, type VerifyRemoteEvidenceManifestResponse } from "@aerodb/engine-client";
 import { sealProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-execution";
 import { progressiveReportedPointSources } from "@aerodb/db/progressive-remote-report";
 import { storeProgressiveRemoteReport } from "@aerodb/db/progressive-remote-reports";
@@ -452,6 +452,7 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
   const campaignId = randomUUID(), planRevisionId = randomUUID(), generationId = randomUUID(), workId = randomUUID();
   const recipe = { selection: { solver: "pimpleFoam", regime: "urans" }, fidelity: "urans_full" };
   const recipeId = analysisContentHash({ sourceRevisionId: f.revisionId, recipe });
+  const caseBudgetSeconds = 32400;
   const epochId = String(epoch.id);
   await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,status)
     VALUES(${campaignId}::uuid,${campaignId},'MH44 recorded diagnostic',${campaignId},'active')`);
@@ -482,7 +483,7 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
     await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,
       active_budget_seconds,active_seconds,state,attempts,error)
       VALUES(${unitId}::uuid,${workId}::uuid,${aoaDeg},${units.length},'precise',${JSON.stringify(recipe)}::jsonb,
-        'original precise calculation','mh44-recorded-diagnostic',32400,${activeSeconds},${failed ? "gap" : "complete"},1,${failed ? "terminal URANS diagnostic" : null})`);
+        'original precise calculation','mh44-recorded-diagnostic',${caseBudgetSeconds},${activeSeconds},${failed ? "gap" : "complete"},1,${failed ? "terminal URANS diagnostic" : null})`);
     await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,sim_job_id,
       started_at,lease_until,outcome,active_seconds,finished_at,error)
       VALUES(${token}::uuid,${unitId}::uuid,'MH44 original precise owner',${recipeId},${f.jobId}::uuid,
@@ -495,21 +496,21 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
     const row = { id: unitId, token, resultAttemptId: String(raw.id), workId };
     units.push(row); unitRows.push({ aoaDeg, token, caseSlug: String(raw.engine_case_slug), attemptId: String(raw.id), failed });
   }
-  const request = { setupSnapshot: snapshot, progressive: { executionId: f.jobId, epochId, generationId, targetId: target.signature,
-    stage: 3, recipeId, tokens: units.map(unit => unit.token) }, engineRequest: { execution_id: f.jobId } };
   const solverId = randomUUID(), promiseId = randomUUID(), sourceInstanceId = randomUUID();
   const engineRequest = {
     execution_id: f.jobId, airfoil: { name: "MH44 recorded diagnostic", points: source.points as [number, number][] },
-    chord_lengths: [f.referenceChordM], speeds: [f.speedMps], aoa: { angles: [...MH44_ANGLES] },
+    chord_lengths: [snapshot.referenceGeometry.referenceLengthM], speeds: [snapshot.flowState.speedMps], aoa: { angles: [...MH44_ANGLES] },
     solver: { warm_start: true, flow_solver_family: "pimpleFoam", force_transient: true, urans_fidelity: "full" },
-    resources: { case_concurrency: 1, case_solver_budget_seconds: 32400 }, expected_engine: OPENCFD_2606_ENGINE,
+    resources: { case_concurrency: 1, case_solver_budget_seconds: caseBudgetSeconds }, expected_engine: OPENCFD_2606_NUMERICS2_ENGINE,
     expected_execution_pool: "mh44-recorded-diagnostic", expected_mesh_recovery_version: 0, expected_solver_budget_version: 2,
   } as PolarRequest;
   const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, request: engineRequest, scope: {
-    executionId: f.jobId, epochId, generationId, targetId: target.signature, stage: 3, recipeId,
+    executionContract: "progressive-cfd-v1", executionId: f.jobId, epochId, generationId, targetId: target.signature, stage: 3, recipeId,
+    tokens: units.map(unit => unit.token),
     units: unitRows.map(unit => ({ unitId: units.find(row => row.resultAttemptId === unit.attemptId)!.id, token: unit.token,
-      alpha: unit.aoaDeg, activeBudgetSeconds: 32400 })),
+      alpha: unit.aoaDeg, activeBudgetSeconds: caseBudgetSeconds })),
   } });
+  const request = { setupSnapshot: snapshot, progressive: envelope.scope, engineRequest: envelope.request };
   await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash)
     VALUES(${solverId}::uuid,${sourceInstanceId},'MH44 recorded diagnostic source',1,1,1,${diagnosticSha(sourceInstanceId)})`);
   await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt",status,source_instance_id,request_payload)
@@ -521,12 +522,13 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
   await db.execute(sql`UPDATE sim_jobs SET campaign_id=${campaignId}::uuid,status='done',engine_state='completed',"ingestedAt"=clock_timestamp(),
     request_payload=${JSON.stringify({ ...request, remoteProgressiveExecution: envelope })}::jsonb WHERE id=${f.jobId}::uuid`);
 
-  const runtime = { ...OPENCFD_2606_ENGINE, build_id: "mh44-recorded-diagnostic", application_source_sha256: diagnosticSha("MH44 recorded runtime") };
+  const runtime = { ...OPENCFD_2606_NUMERICS2_ENGINE, build_id: "mh44-recorded-diagnostic", application_source_sha256: diagnosticSha("MH44 recorded runtime") };
   const points = unitRows.map(unit => ({ aoa_deg: unit.aoaDeg, case_slug: unit.caseSlug, engine: runtime, cl: unit.failed ? -0.5 : 0.4 + unit.aoaDeg / 100,
     cd: unit.failed ? 0.031 : 0.02, cm: unit.failed ? -0.08 : -0.03, cl_cd: unit.failed ? -16.129032258064516 : 20 + unit.aoaDeg,
     cl_std: unit.failed ? 0.08 : 0.02, cd_std: unit.failed ? 0.004 : 0.001, cm_std: unit.failed ? 0.02 : 0.005,
     converged: !unit.failed, unsteady: true, stalled: unit.failed, first_order_fallback: false, strouhal: unit.failed ? 0.2 : 0.1,
     solver_active_seconds: unit.failed ? 12548.5 : 9000, method_key: "openfoam.urans", fidelity: "urans_full", images: {},
+    solver_budget: { version: 1 as const, scope: "physical_case_v1" as const, limit_seconds: caseBudgetSeconds, exhausted: false },
     error: unit.failed ? "MH44 recorded terminal URANS diagnostic" : null, failure_disposition: unit.failed ? "hard_solver" : undefined,
     evidence_artifacts: [] }));
   const proof = { version: 1 as const, job_id: f.jobId, execution_stopped: true as const, producer_stopped: true as const,
@@ -536,7 +538,7 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
   const report = { version: 1 as const, solverId, promiseId, executionId: f.jobId, assignmentSignature: envelope.contentSignature, sequence: 1,
     status: { job_id: f.jobId, state: "completed" as const, total_cases: 7, completed_cases: 7 },
     result: { job_id: f.jobId, state: "completed" as const, engine: runtime, execution_pool: engineRequest.expected_execution_pool,
-      polars: [{ chord: f.referenceChordM, speed: f.speedMps, reynolds: 1234567, mach: 0.07, points: [], attempts: points }] }, stopProof: proof };
+      polars: [{ chord: snapshot.referenceGeometry.referenceLengthM, speed: snapshot.flowState.speedMps, reynolds: snapshot.derived.reynolds, mach: snapshot.derived.mach, points: [], attempts: points }] }, stopProof: proof };
   const stored = await storeProgressiveRemoteReport(db, { solverId, promiseId, executionId: f.jobId, report });
   for (const unit of unitRows.filter(row => row.failed)) {
     const [sourceRow] = await db.execute(sql`SELECT point_content_signature FROM progressive_remote_report_sources
