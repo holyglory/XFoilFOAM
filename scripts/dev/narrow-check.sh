@@ -63,10 +63,6 @@ case "$1" in
   progressive-compressible)
     exec /home/holyglory/.local/bin/uv run --no-sync -m pytest tests/test_calorics.py tests/test_material_fitting.py tests/test_transport.py tests/test_material_domain.py tests/test_native_thermophysics_verifier.py tests/test_compressible_case.py tests/test_compressible_execution.py tests/test_numerical_canary.py tests/test_images_extra.py tests/test_media_grind_guardrails.py tests/test_cache.py tests/test_warm_boundary_velocity.py -q
     ;;
-  # test.local-steady-startup / startup-and-adjacent-contracts
-  startup-contracts)
-    exec /home/holyglory/XFoilFOAM/.venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- /home/holyglory/XFoilFOAM/.venv/bin/python -m pytest tests/test_local_steady_startup.py tests/test_compressible_execution.py tests/test_rans_hold_continuation.py tests/test_retention.py tests/test_local_steady_convergence.py tests/test_material_domain.py tests/test_oscillating_steady.py tests/test_mach3_failure_reproduction.py -q
-    ;;
   # test.sparse-mean-study / frozen-screening
   sparse-mean-screening)
     exec .venv/bin/python -m scripts.materials.screen_sparse_polar_means --sg6051 .codex-artifacts/sg6051-polar-diagnosis-20260930/model.json --native .codex-artifacts/numerics2-native-sg6051-20260930/report.json --cohort .codex-artifacts/history-population-20260919/cohort.json --producing-api .codex-artifacts/production-engine-383b2fc/src/airfoilfoam/api/predictions.py --runs-directory .codex-artifacts/group-conditional-screening-20260930
