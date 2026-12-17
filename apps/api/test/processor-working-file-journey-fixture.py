@@ -83,6 +83,54 @@ def restore(root, supplied):
                       "memberCount": state["memberCount"], "sample": state["sample"]}), flush=True)
 
 
+def maintenance(root, volume):
+    """Independent disposable native target for the registered recovery CLI.
+
+    Its preserved tree is complete, with one authentic old member retained and
+    all other covered leaves absent. No solver result or acceptance is seeded.
+    """
+    from shutil import copy2
+
+    volume = Path(volume)
+    assert volume.is_absolute() and volume.parent == root and not volume.exists()
+    manifest = json.loads((root / "processor-tree" / custody.MANIFEST).read_bytes())
+    source, rows = manifest["source"], manifest["files"]
+    job = volume / "jobs" / source["engineJobId"]
+    case = job / source["casePath"]
+    case.mkdir(parents=True)
+    for row in rows:
+        (job / row["path"]).parent.mkdir(parents=True, exist_ok=True)
+    copy2(root / "processor-tree" / rows[0]["path"], job / rows[0]["path"])
+    for relative in (Path("."), *(Path(f"processor{rank}") for rank in range(manifest["rankCount"]))):
+        for time in ("0.125", manifest["latestTime"]):
+            (case / relative / time).mkdir(parents=True, exist_ok=True)
+        for field in ("U", "p"):
+            (case / relative / manifest["latestTime"] / field).write_bytes(b"preserved latest witness\n")
+        (case / relative / "constant").mkdir()
+        (case / relative / "constant" / "mesh-witness").write_bytes(b"preserved mesh\n")
+    (case / "system").mkdir()
+    (case / "system" / "controlDict").write_bytes(b"preserved dictionary\n")
+    (case / "stored-media.png").write_bytes(b"fixture retained media bytes\n")
+    for name in (".execute.lock", ".publication.lock"):
+        (job / name).write_bytes(b"")
+    (job / "request.json").write_text(json.dumps({"execution_id": source["engineJobId"]}))
+    (job / "status.json").write_text(json.dumps({"job_id": source["engineJobId"], "state": "failed", "phase": "failed"}))
+    (job / "runtime.json").write_text(json.dumps({"job_id": source["engineJobId"], "phase": "failed",
+                                                "process_count": 0, "processes": []}))
+    ordinary = json.loads((root / "ordinary-tree" / custody.MANIFEST).read_bytes())
+    intended = sorted([[source["casePath"] + "/0.125/" + Path(row["path"]).name, row["sha256"], row["byteSize"]]
+                       for row in ordinary["files"]])
+    (job / "closed_progressive_duplicate_files.intent.json").write_text(json.dumps({
+        "job_id": source["engineJobId"], "plan": source["planSha256"], "files": intended,
+        "allocationBaseline": []}))
+    (job / "closed_progressive_duplicate_files.complete.json").write_text(json.dumps({
+        "job_id": source["engineJobId"], "plan": source["planSha256"], "files": len(intended),
+        "bytes": sum(row[2] for row in intended)}))
+    print(json.dumps({"files": [{"path": row["path"], "byteSize": row["byteSize"], "sha256": row["sha256"],
+                                 "mode": row["mode"], "uid": row["uid"], "gid": row["gid"],
+                                 "mtimeNs": str(row["mtimeNs"])} for row in rows]}), flush=True)
+
+
 def configure_reader(root, gateway, volume):
     from airfoilfoam import processor_file_probe as probe
     from airfoilfoam import processor_file_read as reader
@@ -270,5 +318,7 @@ if __name__ == "__main__":
         serve(root, json.loads((root / "source.json").read_text()))
     elif mode == "read":
         read_processor(root, *arguments)
+    elif mode == "maintenance":
+        maintenance(root, arguments[0])
     else:
         raise ValueError("Unknown journey fixture mode")

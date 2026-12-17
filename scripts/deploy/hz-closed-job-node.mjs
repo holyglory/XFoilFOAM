@@ -103,6 +103,23 @@ export async function withReadbackTransport(undici, verify, onBusy = () => {}) {
 async function run(next) {
   const boot = await next(),
     scope = boot.scope;
+  const terminalRanks = scope.terminalRanks === true;
+  if (
+    (Object.prototype.hasOwnProperty.call(scope, "terminalRanks") && !terminalRanks) ||
+    (terminalRanks &&
+      (scope.standaloneSibling !== true || scope.keepMedia !== true ||
+        scope.historicalRaw || scope.linkedContinuation !== undefined ||
+        !["proof", "reclaim", "verify"].includes(scope.mode) ||
+        (scope.mode === "proof" ? scope.plan != null : !/^[0-9a-f]{64}$/.test(scope.plan)) ||
+        typeof scope.terminalRanksNativeSha256 !== "string" ||
+        !/^[0-9a-f]{64}$/.test(scope.terminalRanksNativeSha256) ||
+        typeof scope.id !== "string" ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(scope.id) ||
+        typeof scope.preserveSolver !== "string" ||
+        !/^cases\/[A-Za-z0-9_.-]+\/transient_a[0-9]+$/.test(scope.preserveSolver) ||
+        scope.preserveSolver.split("/").some(p => p === "." || p === "..")))
+  )
+    throw Error("Invalid explicit terminal-rank maintenance scope");
   if (
     process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver" ||
     process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim()
@@ -209,7 +226,7 @@ async function run(next) {
     const [mode] = await client.sql.unsafe("SHOW transaction_read_only");
     if ((mode.transaction_read_only === "on") !== inspect)
       throw Error("Unexpected database transaction mode");
-    if (!inspect) {
+    if (!inspect && !terminalRanks) {
       // A lost operator response after commit is an observation of the recorded outcome.
       // It neither authorizes a second unlink nor fabricates a new cloud readback.
       const [prior] = await client.sql.unsafe(
@@ -245,20 +262,25 @@ async function run(next) {
         };
       }
     }
-    const backend = {
-      async reclaimClosedProgressiveFiles(
+    async function nativeCall(
         id,
         manifests,
         expectedPlan,
         readbacks = [],
+        ranks = false,
       ) {
         ++step;
         if (
           id !== scope.id ||
-          !(
+          !(terminalRanks ? (
+            (step === 1 && !ranks && expectedPlan === undefined && readbacks.length === 0) ||
+            (step === 2 && ranks && expectedPlan === undefined && readbacks.length === 0) ||
+            (step === 3 && ranks && !inspect && expectedPlan === scope.plan &&
+              readbacks.length === manifests.length && readbacks.length > 0)
+          ) : !ranks && (
             (step === 1 && expectedPlan === undefined) ||
             (step === 2 && !inspect && expectedPlan === scope.plan)
-          )
+          ))
         )
           throw Error("Unexpected maintenance step");
         const body = JSON.stringify({
@@ -270,9 +292,10 @@ async function run(next) {
           ...(scope.historicalRaw ? {historicalRaw:true} : {}),
           ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
           ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
+          ...(ranks ? {terminalRanks:true}:{}),
           manifests,
           expectedPlan,
-          readbacks,
+          ...(terminalRanks && step === 1 ? {} : {readbacks}),
         });
         emit({
           type: "engine",
@@ -297,7 +320,16 @@ async function run(next) {
         if (scope.plan && (!response.result.files || !response.result.bytes))
           throw Error("Pinned plan has no positive exact duplicates");
         return response.result;
+    }
+    const backend = {
+      reclaimClosedProgressiveFiles(id, manifests, expectedPlan, readbacks = []) {
+        return nativeCall(id, manifests, expectedPlan, readbacks);
       },
+      ...(terminalRanks ? {
+        reclaimClosedTerminalRankScratch(id, manifests, expectedPlan, readbacks = []) {
+          return nativeCall(id, manifests, expectedPlan, readbacks, true);
+        },
+      } : {}),
     };
     let admissionRetries = 0;
     const result = await withReadbackTransport(
@@ -314,6 +346,7 @@ async function run(next) {
           keepMedia: scope.keepMedia === true,
           historicalRaw: scope.historicalRaw === true,
           preserveSolver: scope.preserveSolver,
+          ...(terminalRanks ? {terminalRanks:true, standaloneSibling:true}:{}),
           expectedRegisteredStopSha256: scope.expectedTerminalStop,
           linkedContinuation: scope.linkedContinuation,
           expectedMediaSha256: scope.expectedMedia ?? undefined,

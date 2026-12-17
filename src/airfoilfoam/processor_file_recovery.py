@@ -14,15 +14,21 @@ replay authenticates every present member again before adding anything else.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import stat
+import signal
+import sys
 
 from . import processor_file_inventory as inventory
 from . import processor_file_restore as custody
-from .processor_file_probe import RestoredProcessorFrame
+from .processor_file_probe import (
+    RestoredProcessorFrame, DEADLINE_SECONDS, INTERRUPT_SIGNALS,
+    _exact, _resource_guard, parse_pins, restored_processor_frame,
+)
 
 
 _INTENT = "closed_progressive_duplicate_files.intent.json"
@@ -314,3 +320,81 @@ def restore_processor_files(job_root: Path, frame: RestoredProcessorFrame, *, ap
         "latestTime": manifest["latestTime"], "rankCount": manifest["rankCount"],
         "authorizesCleanup": False,
     }
+
+
+@contextmanager
+def _maintenance_owner(job_root):
+    """Lease both existing native locks; never create or replace a binding."""
+    with inventory._root(job_root) as (root, path_check, _):
+        opened = []
+        try:
+            for name in (".execute.lock", ".publication.lock"):
+                descriptor = os.open(name, custody._FILE_FLAGS, dir_fd=root)
+                opened.append((name, descriptor, custody._identity(os.fstat(descriptor))))
+                info = os.fstat(descriptor)
+                custody.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                                "processor recovery requires existing regular native locks")
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def recheck():
+                path_check()
+                for name, descriptor, identity in opened:
+                    custody.require(custody._identity(os.fstat(descriptor)) == identity
+                                    == custody._identity(os.stat(name, dir_fd=root, follow_symlinks=False)),
+                                    "processor recovery native lock binding changed")
+
+            recheck()
+            yield recheck
+            recheck()
+        finally:
+            for _name, descriptor, _identity in reversed(opened):
+                os.close(descriptor)
+
+
+def main(*, data_root: Path = Path("/data/airfoilfoam"), scratch_parent: Path = Path("/tmp")):
+    """One exact maintenance restore, authorized over a separate private pipe.
+
+    The ready message is emitted only after complete authenticated restoration
+    and read-only recovery preflight. The parent then rechecks the registered
+    authority in a database-only transaction before closing fd 3 with the exact
+    requested mode. Both native locks and the ORIGINAL scratch lease remain
+    open across that recheck and the complete recovery call.
+    """
+    def interrupted(_signum, _frame):
+        signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPT_SIGNALS)
+        raise custody.CustodyRefused("processor recovery interrupted")
+
+    try:
+        custody.require(os.environ.get("AIRFOILFOAM_DEPLOYMENT_ROLE") == "remote-solver",
+                        "remote-solver recovery required")
+        custody.require(len(sys.argv) == 3 and sys.argv[1] in {"--restore-dry-run", "--restore-apply"},
+                        "expected one exact processor recovery mode and compact pins")
+        mode, pins = sys.argv[1], parse_pins(sys.argv[2])
+        for signum in INTERRUPT_SIGNALS:
+            signal.signal(signum, interrupted)
+        signal.alarm(DEADLINE_SECONDS)
+        _resource_guard()
+        inventory._absolute(data_root)
+        job_root = data_root / "jobs" / pins["source"]["engineJobId"]
+        with os.fdopen(3, "rb", buffering=0) as control, _maintenance_owner(job_root) as owner:
+            with restored_processor_frame(sys.stdin.buffer, pins, data_root=data_root,
+                                          scratch_parent=scratch_parent) as frame:
+                restore_processor_files(job_root, frame, apply=False)
+                owner()
+                print(json.dumps({"ready": frame.proof}, separators=(",", ":")), flush=True)
+                expected = (mode + "\n").encode("ascii")
+                custody.require(_exact(control, len(expected)) == expected and control.read(1) == b"",
+                                "processor recovery lacks current database authorization")
+                owner()
+                result = restore_processor_files(job_root, frame, apply=mode == "--restore-apply")
+                owner()
+        print(json.dumps({"result": result}, separators=(",", ":")), flush=True)
+    except Exception:
+        print('{"refused":"Processor archive recovery refused"}', flush=True)
+        raise SystemExit(1)
+    finally:
+        signal.alarm(0)
+
+
+if __name__ == "__main__":
+    main()
