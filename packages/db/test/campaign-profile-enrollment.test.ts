@@ -5647,6 +5647,8 @@ describe("progressive CPU admission", () => {
     }
   }
 
+  // Include cold campaign/prediction setup and fixture-state restoration in
+  // the deadline; the verifier retains the exact claim-deferral assertions.
   it.each(["local", "remote"] as const)(
     "defers owned result cells without blocking another target on the %s path",
     async (mode) => {
@@ -5655,6 +5657,7 @@ describe("progressive CPU admission", () => {
         [32.1793],
       );
     },
+    120_000,
   );
 
   it.each(["ingesting", "cancelled"])("numerical revision transition hands off only stopped remote archives (%s) and retains evidence through settlement", async (status) => {

@@ -8,7 +8,7 @@ import { reconcileCurrentPreciseEvidenceReuse, type CurrentPreciseReuseCursor } 
 import { reconcileAcceptedProgressiveCfdEvidence } from "../src/progressive-cfd-reuse";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
-import { withPreparedProgressiveRemoteRetention, readProgressiveRemoteRetention, progressiveRetentionReader } from "../src/progressive-remote-retention";
+import { withPreparedProgressiveRemoteRetention, readProgressiveRemoteRetention, readProgressiveRemoteSourceClassifications, progressiveRetentionReader } from "../src/progressive-remote-retention";
 import * as reportProtocol from "../src/progressive-remote-report";
 import { claimProgressiveCfdUnit } from "../src/progressive-cfd";
 import { acknowledgeProgressiveCfdExecutionStop } from "../src/progressive-cfd-settlement";
@@ -329,9 +329,13 @@ export async function verifySelectedIncompleteUnitReuse(
   db: DB, envelope: ProgressiveRemoteExecutionEnvelope, rawIds: string[], eligibleOriginalRequest: boolean,
 ) {
   const job = envelope.scope.executionId;
+  expect(envelope.scope.units).toHaveLength(8);
+  expect(rawIds).toHaveLength(5);
   const units = envelope.scope.units.slice(0, 5);
   const ids = units.map(unit => unit.unitId);
   const missing = envelope.scope.units.slice(5).map(unit => unit.unitId);
+  const missingPhysical = envelope.scope.units.slice(5, 7);
+  const diagnostic = envelope.scope.units[7];
   const [parent] = await db.execute(sql`SELECT campaign_id FROM sim_jobs WHERE id=${job}::uuid`);
   const exact = { campaignId: String(parent.campaign_id), unitIds: ids };
   const states = (c: DB) => c.execute(sql`SELECT u.id,u.state,reuse.source_result_attempt_id AS credited
@@ -341,6 +345,10 @@ export async function verifySelectedIncompleteUnitReuse(
   const immutable = async (c: DB) => analysisContentHash(await c.execute(sql`SELECT
     to_jsonb(a) AS original,to_jsonb(u)-'state'-'error' AS unit_budget,to_jsonb(e) AS receipt,to_jsonb(raw) AS raw,
     to_jsonb(cell) AS canonical,to_jsonb(proof) AS stop,to_jsonb(j) AS job,
+    (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.point_content_signature) FROM progressive_remote_diagnostic_receipts d
+      WHERE d.sim_job_id=j.id) AS diagnostics,
+    (SELECT jsonb_agg(to_jsonb(review) ORDER BY review.unit_id) FROM progressive_diagnostic_retry_reviews review
+      WHERE review.parent_job_id=j.id) AS diagnostic_reviews,
     (SELECT jsonb_agg(to_jsonb(f) ORDER BY f.id) FROM polar_fit_sets f WHERE f.is_current
       AND f.airfoil_id=j.airfoil_id AND f.simulation_preset_revision_id=j.simulation_preset_revision_id) AS fit,
     (SELECT count(*) FROM sim_jobs j2 WHERE j2.campaign_id=j.campaign_id) AS jobs,
@@ -360,6 +368,24 @@ export async function verifySelectedIncompleteUnitReuse(
     expect(await immutable(db)).toBe(before);
     return;
   }
+
+  const sources = await readProgressiveRemoteSourceClassifications(db, job,
+    envelope.scope.units.slice(5).map(unit => unit.alpha));
+  expect(sources.map(source => ({ alpha: source.aoaDeg, kind: source.kind }))
+    .sort((left, right) => left.alpha - right.alpha)).toEqual([
+      ...missingPhysical.map(unit => ({ alpha: unit.alpha, kind: "requires_evidence" })),
+      { alpha: diagnostic.alpha, kind: "material_diagnostic" },
+    ]);
+  const solver = envelope.request.solver?.flow_solver_family;
+  expect(["rhoSimpleFoam", "rhoPimpleFoam"]).toContain(solver);
+  const requiresDiagnosticReview = solver === "rhoSimpleFoam";
+  const reviews = (c: DB) => c.execute(sql`SELECT * FROM progressive_diagnostic_retry_reviews
+    WHERE parent_job_id=${job}::uuid ORDER BY unit_id`);
+  expect(await reviews(db)).toEqual(requiresDiagnosticReview ? [expect.objectContaining({
+    unit_id: diagnostic.unitId, parent_attempt_token: diagnostic.token, parent_job_id: job,
+    last_attempt_token: diagnostic.token, state: "pending",
+    point_content_signature: sources.find(source => source.aoaDeg === diagnostic.alpha)!.pointContentSignature,
+  })] : []);
 
   await rollback(db, "withdraw selected points after discovery", async c => {
     let discovered = false;
@@ -465,19 +491,34 @@ export async function verifySelectedIncompleteUnitReuse(
     expect(entire).toMatchObject({kind:"waiting",reason:"raw_evidence",pendingCount:2});
   } finally {installProgressiveReportArchiveReader(null);}
 
-  // Drive the ordinary claimant. Only the three still-unresolved siblings can
-  // be issued, and the rollback leaves their original attempt histories intact.
-  await rollback(db,"do not re-execute completed selected angles",async c => {
-    const [unit] = await c.execute(sql`SELECT recipe,active_budget_seconds-active_seconds AS remaining FROM progressive_cfd_units WHERE id=${ids[0]}::uuid`);
-    const offered: string[] = [];
-    for (let n=0;n<=envelope.scope.units.length;n++) {
-      const lease=await claimProgressiveCfdUnit(c,{owner:"selected-precise-reuse",leaseSeconds:120,solverBudgetVersion:2,
-        localTimeStepVersion:1,sameTarget:{generationId:envelope.scope.generationId,targetId:envelope.scope.targetId,
-          recipe:unit.recipe as Record<string,unknown>,remainingActiveSeconds:Number(unit.remaining),recoveryParentJobId:null}});
-      if(!lease) break;
-      offered.push(lease.id);
-    }
-    expect(offered.sort()).toEqual([...missing].sort());
-  });
-  expect(await immutable(db)).toBe(before);
+  // Both missing physical siblings remain ordinary retries. Migration 0255
+  // fences the steady material diagnostic for review; a refusal must not turn
+  // it into a blind retry. The already-transient variant has no such review.
+  const claimableMissing = requiresDiagnosticReview ? missingPhysical.map(unit => unit.unitId) : missing;
+  const diagnosticHistory = (c: DB) => c.execute(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(attempt) AS attempt
+    FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+    WHERE unit.id=${diagnostic.unitId}::uuid ORDER BY attempt.token`);
+  for (const reviewState of requiresDiagnosticReview ? ["pending", "refused"] as const : [null]) {
+    await rollback(db,`do not re-execute completed or review-fenced angles (${reviewState})`,async c => {
+      if (reviewState === "refused") await c.execute(sql`UPDATE progressive_diagnostic_retry_reviews SET state='refused',
+        reason='fixture: diagnostic proof refused' WHERE unit_id=${diagnostic.unitId}::uuid`);
+      const reviewBefore = await reviews(c);
+      expect(reviewBefore).toEqual(requiresDiagnosticReview
+        ? [expect.objectContaining({ unit_id: diagnostic.unitId, state: reviewState })] : []);
+      const diagnosticBefore = requiresDiagnosticReview ? await diagnosticHistory(c) : null;
+      const [unit] = await c.execute(sql`SELECT recipe,active_budget_seconds-active_seconds AS remaining FROM progressive_cfd_units WHERE id=${ids[0]}::uuid`);
+      const offered: string[] = [];
+      for (let n=0;n<=envelope.scope.units.length;n++) {
+        const lease=await claimProgressiveCfdUnit(c,{owner:"selected-precise-reuse",leaseSeconds:120,solverBudgetVersion:2,
+          localTimeStepVersion:1,sameTarget:{generationId:envelope.scope.generationId,targetId:envelope.scope.targetId,
+            recipe:unit.recipe as Record<string,unknown>,remainingActiveSeconds:Number(unit.remaining),recoveryParentJobId:null}});
+        if(!lease) break;
+        offered.push(lease.id);
+      }
+      expect(offered.sort()).toEqual([...claimableMissing].sort());
+      expect(await reviews(c)).toEqual(reviewBefore);
+      if (requiresDiagnosticReview) expect(await diagnosticHistory(c)).toEqual(diagnosticBefore);
+    });
+    expect(await immutable(db)).toBe(before);
+  }
 }

@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { DB, Sql } from "@aerodb/db";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -10,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   unbound: vi.fn(),
   inactive: vi.fn(),
   terminal: vi.fn(),
+  expiredDeliveries: vi.fn(),
   spent: vi.fn(),
+  diagnosticReviews: vi.fn(),
   classifyRetained: vi.fn(),
   invalidate: vi.fn(),
   baseline: vi.fn(),
@@ -35,8 +37,14 @@ vi.mock("@aerodb/db/progressive-execution-policy", () => ({
 vi.mock("@aerodb/db/progressive-cfd-reuse", () => ({
   reconcileAcceptedProgressiveCfdEvidence: mocks.reuse,
 }));
+vi.mock("@aerodb/db/progressive-diagnostic-retry-reviews", () => ({
+  processDiagnosticRetryReviews: mocks.diagnosticReviews,
+}));
 vi.mock("../src/progressive-baselines", () => ({
   runProgressiveBaselineBatch: mocks.baseline,
+}));
+vi.mock("../src/progressive-expired-evidence-retry", () => ({
+  requeueExpiredProgressiveDeliveries: mocks.expiredDeliveries,
 }));
 vi.mock("../src/progressive-fitting", () => ({
   PROGRESSIVE_FIT_POLICY_ID: "test-policy",
@@ -57,6 +65,11 @@ function notifications() {
     unlisten,
   } as unknown as Pick<Sql, "listen"> & { unlisten: typeof unlisten };
 }
+
+beforeEach(() => {
+  mocks.expiredDeliveries.mockResolvedValue(0);
+  mocks.diagnosticReviews.mockResolvedValue({ inspected: 0, inserted: 0, deferred: 0, stale: 0 });
+});
 
 afterEach(() => {
   vi.useRealTimers();
@@ -87,16 +100,20 @@ it("runs stage maintenance again without a solver notification and cleans its wa
     waiting: 0,
     campaignsCompleted: 0,
   });
+  const dialect = new PgDialect();
   const db = {
-    execute: vi.fn().mockResolvedValue([{ enabled: true, remote: false }]),
+    execute: vi.fn(async (query: SQL) =>
+      dialect.sqlToQuery(query).sql.includes("FROM sweeper_state") ? [{ enabled: true, remote: false }] : []),
   } as unknown as DB;
   const channel = notifications();
   const owner = new AbortController();
+  const reports: Record<string, unknown>[] = [];
   const running = runProgressiveBaselineService(
     db,
     channel,
     {} as never,
     owner.signal,
+    receipt => reports.push(receipt),
   );
 
   await vi.advanceTimersByTimeAsync(0);
@@ -106,6 +123,10 @@ it("runs stage maintenance again without a solver notification and cleans its wa
   await vi.advanceTimersByTimeAsync(120_000);
   expect(mocks.initialize).toHaveBeenCalledTimes(2);
   expect(mocks.stages).toHaveBeenCalledTimes(2);
+  expect(mocks.diagnosticReviews).toHaveBeenCalledTimes(2);
+  expect(mocks.classifyRetained).not.toHaveBeenCalled();
+  expect(mocks.expiredDeliveries).not.toHaveBeenCalled();
+  expect(reports.filter(receipt => "error" in receipt)).toEqual([]);
 
   owner.abort();
   await running;
@@ -145,7 +166,9 @@ it("keeps retained evidence classification on the maintenance cadence", async ()
       const text = dialect.sqlToQuery(query).sql;
       if (text.includes("FROM sweeper_state")) return [{ enabled: true, remote: true }];
       if (text.includes("SELECT DISTINCT receipt.sim_job_id")) return [{ id: "11111111-1111-4111-8111-111111111111" }];
-      return [{ id: "job-1", airfoil_id: "airfoil-1", simulation_preset_revision_id: "preset-1" }];
+      if (text.includes("FROM sim_jobs job"))
+        return [{ id: "job-1", airfoil_id: "airfoil-1", simulation_preset_revision_id: "preset-1" }];
+      return [];
     }),
   } as unknown as DB;
   const reports: Record<string, unknown>[] = [];
@@ -170,6 +193,10 @@ it("keeps retained evidence classification on the maintenance cadence", async ()
     component: "progressive-terminal-evidence-classification",
     classified: 1,
   });
+  expect(mocks.diagnosticReviews).toHaveBeenCalledWith(db);
+  expect(mocks.expiredDeliveries).toHaveBeenCalledOnce();
+  expect(mocks.expiredDeliveries).toHaveBeenCalledWith(db);
+  expect(reports.filter(receipt => "error" in receipt)).toEqual([]);
 
   owner.abort();
   await running;
@@ -221,6 +248,8 @@ it.each([false, true])("continues committed spent pages through contention and a
     finishRead();
     await vi.advanceTimersByTimeAsync(120_000);
     expect(mocks.spent).toHaveBeenCalledTimes(7);
+    expect(mocks.diagnosticReviews).toHaveBeenCalledTimes(7);
+    expect(reports.filter(receipt => "error" in receipt)).toEqual([]);
     expect(mocks.terminal).toHaveBeenCalledTimes(remote ? 1 : 2);
     if (remote) {
       expect(mocks.baseline).not.toHaveBeenCalled();
@@ -231,6 +260,165 @@ it.each([false, true])("continues committed spent pages through contention and a
     }
   } finally {
     finishRead();
+    owner.abort();
+    await run;
+  }
+  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+// Keep foreground work idle while exercising the real maintenance lifecycle.
+function maintenanceFixture(remote = false) {
+  mocks.reconcileScope.mockResolvedValue(null);
+  mocks.initialize.mockResolvedValue(0);
+  mocks.reuse.mockResolvedValue(0);
+  mocks.unbound.mockResolvedValue({ retried: 0, gaps: 0 });
+  mocks.inactive.mockResolvedValue(0);
+  mocks.terminal.mockResolvedValue(0);
+  const dialect = new PgDialect();
+  const db = { execute: vi.fn(async (query: SQL) =>
+    dialect.sqlToQuery(query).sql.includes("FROM sweeper_state") ? [{ enabled: false, remote }] : []) } as unknown as DB;
+  const channel = notifications(), owner = new AbortController();
+  const reports: Record<string, unknown>[] = [];
+  const run = runProgressiveBaselineService(db, channel, {} as never, owner.signal, row => reports.push(row));
+  return { db, channel, owner, reports, run };
+}
+
+it.each([false, true])("keeps committed pages and campaign cursors while diagnostic reviews back off (remote=%s)", async remote => {
+  vi.useFakeTimers();
+  const first = "11111111-1111-4111-8111-111111111111";
+  const second = "22222222-2222-4222-8222-222222222222";
+  mocks.spent.mockResolvedValueOnce({ settled: 64, busy: false })
+    .mockResolvedValueOnce({ settled: 0, busy: true })
+    .mockResolvedValueOnce({ settled: 0, busy: true })
+    .mockResolvedValueOnce({ settled: 0, busy: false, continueAfter: first })
+    .mockResolvedValueOnce({ settled: 64, busy: false, continueAfter: first })
+    .mockResolvedValueOnce({ settled: 2, busy: false, continueAfter: first })
+    .mockResolvedValueOnce({ settled: 0, busy: false, continueAfter: second })
+    .mockResolvedValue({ settled: 0, busy: false });
+  mocks.diagnosticReviews.mockRejectedValueOnce(new Error("diagnostic review unavailable"));
+  const { db, channel, owner, reports, run } = maintenanceFixture(remote);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    for (const [elapsed, pages, reviews] of [
+      [999, 1, 1], [1, 2, 1], [1_999, 2, 1], [1, 3, 1], [3_999, 3, 1], [1, 4, 1],
+      [999, 4, 1], [1, 5, 1], [999, 5, 1], [1, 6, 1],
+      [999, 6, 1], [1, 7, 1], [999, 7, 1], [1, 8, 1],
+      [18_999, 8, 1], [1, 9, 2], [119_999, 9, 2], [1, 10, 3],
+    ] as const) {
+      await vi.advanceTimersByTimeAsync(elapsed);
+      expect(mocks.spent).toHaveBeenCalledTimes(pages);
+      expect(mocks.diagnosticReviews).toHaveBeenCalledTimes(reviews);
+    }
+    expect(mocks.spent.mock.calls.map(([connection, after]) => {
+      expect(connection).toBe(db);
+      return after;
+    })).toEqual([undefined, undefined, undefined, undefined, first, first, first, second, undefined, undefined]);
+    expect(reports.filter(row => row.component === "progressive-spent-material-gaps").map(row => row.settled))
+      .toEqual([64, 64, 2]);
+    expect(reports.filter(row => "error" in row)).toEqual([{
+      component: "progressive-diagnostic-retry-reviews", error: "Error: diagnostic review unavailable",
+    }]);
+    expect(mocks.reconcileScope).toHaveBeenCalledOnce();
+  } finally {
+    owner.abort();
+    await run;
+  }
+  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps contention delays capped at thirty seconds while diagnostic retries wait", async () => {
+  vi.useFakeTimers();
+  mocks.spent.mockResolvedValue({ settled: 0, busy: true });
+  mocks.diagnosticReviews.mockResolvedValueOnce({ inspected: 0, inserted: 0, deferred: 0, stale: 0 })
+    .mockRejectedValueOnce(new Error("diagnostic review unavailable"));
+  const { channel, owner, reports, run } = maintenanceFixture();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    for (const [elapsed, pages, reviews] of [
+      [1_999, 1, 1], [1, 2, 2], [3_999, 2, 2], [1, 3, 2],
+      [7_999, 3, 2], [1, 4, 2], [15_999, 4, 2], [1, 5, 2],
+      [29_999, 5, 2], [1, 6, 3], [29_999, 6, 3], [1, 7, 4],
+    ] as const) {
+      await vi.advanceTimersByTimeAsync(elapsed);
+      expect(mocks.spent).toHaveBeenCalledTimes(pages);
+      expect(mocks.diagnosticReviews).toHaveBeenCalledTimes(reviews);
+    }
+    expect(reports.filter(row => "error" in row)).toEqual([{
+      component: "progressive-diagnostic-retry-reviews", error: "Error: diagnostic review unavailable",
+    }]);
+  } finally {
+    owner.abort();
+    await run;
+  }
+  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["spent", "diagnostic"] as const)("waits for the other maintenance operation after a %s failure, including on shutdown", async failed => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const slow = new Promise<void>(resolve => { finish = resolve; });
+  const review = { inspected: 1, inserted: 0, deferred: 1, stale: 0 };
+  const page = { settled: 64, busy: false };
+  mocks.spent.mockResolvedValue(page);
+  mocks.diagnosticReviews.mockResolvedValue(review);
+  if (failed === "spent") {
+    mocks.spent.mockRejectedValueOnce(new Error("spent page unavailable"));
+    mocks.diagnosticReviews.mockImplementationOnce(async () => { await slow; return review; });
+  } else {
+    mocks.diagnosticReviews.mockRejectedValueOnce(new Error("diagnostic review unavailable"));
+    mocks.spent.mockImplementationOnce(async () => { await slow; return page; });
+  }
+  const { channel, owner, reports, run } = maintenanceFixture();
+  let finished = false;
+  const completion = run.then(() => { finished = true; });
+  try {
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(mocks.spent).toHaveBeenCalledOnce();
+    expect(mocks.diagnosticReviews).toHaveBeenCalledOnce();
+    expect(mocks.reconcileScope).not.toHaveBeenCalled();
+    owner.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(finished).toBe(false);
+    finish();
+    await completion;
+    expect(reports).toContainEqual(failed === "spent"
+      ? { component: "progressive-diagnostic-retry-reviews", ...review }
+      : { component: "progressive-spent-material-gaps", settled: 64 });
+    expect(reports.filter(row => "error" in row)).toEqual([failed === "spent"
+      ? { component: "progressive-spent-material-gaps", error: "Error: spent page unavailable" }
+      : { component: "progressive-diagnostic-retry-reviews", error: "Error: diagnostic review unavailable" }]);
+  } finally {
+    finish();
+    owner.abort();
+    await completion;
+  }
+  expect(mocks.spent).toHaveBeenCalledOnce();
+  expect(mocks.diagnosticReviews).toHaveBeenCalledOnce();
+  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps the spent-page error delay when diagnostic reviews have inspected work", async () => {
+  vi.useFakeTimers();
+  mocks.spent.mockRejectedValueOnce(new Error("spent page unavailable"))
+    .mockResolvedValue({ settled: 0, busy: false });
+  mocks.diagnosticReviews.mockResolvedValue({ inspected: 1, inserted: 0, deferred: 1, stale: 0 });
+  const { channel, owner, reports, run } = maintenanceFixture();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(mocks.spent).toHaveBeenCalledOnce();
+    expect(mocks.diagnosticReviews).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.spent).toHaveBeenCalledTimes(2);
+    expect(mocks.diagnosticReviews).toHaveBeenCalledTimes(2);
+    expect(reports.filter(row => "error" in row)).toEqual([{
+      component: "progressive-spent-material-gaps", error: "Error: spent page unavailable",
+    }]);
+  } finally {
     owner.abort();
     await run;
   }

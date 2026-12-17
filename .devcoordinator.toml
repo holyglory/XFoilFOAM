@@ -5176,6 +5176,8 @@ name = "media-recovery"
 timeout_seconds = 1200
 tier = "development"
 requires = ["seed"]
+# Keep lease contention out of suite hooks; still run after diagnostic failures.
+after = ["recorded-diagnostics", "saved-points"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]
 
 [[test.stored-media-recovery.check]]
@@ -5199,6 +5201,8 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]
 name="saved-points"
 tier="development"
 requires=["seed"]
+# Both API files take the exclusive lease, so shared diagnostics must finish first.
+after=["recorded-diagnostics"]
 timeout_seconds=900
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","--no-file-parallelism","test/solver-work.test.ts","test/catalog.test.ts","-t","simulation media evidence|solverWorkStateForPoint|GET /api/airfoils/:slug/solver-work"]
 diagnostic_sources=[{format="junit",path="report.xml"}]

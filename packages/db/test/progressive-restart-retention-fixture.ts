@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { expect, vi } from "vitest";
 import type { DB } from "../src/client";
-import { EngineClient } from "../../engine-client/src";
+import { EngineClient, type EngineCoveredStripJobResponse } from "../../engine-client/src";
 import {
   readBoundProgressiveRawArchive,
   type ProgressiveEvidenceCustodyReceipt,
@@ -164,8 +164,9 @@ export async function verifyProgressiveRestartRetention(
         }, { status: checkpointHeld ? 409 : 200, headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } });
       });
       restoreFetch = () => fetcher.mockRestore();
-      const stripJob = vi.fn(async () => ({
+      const stripCoveredJob = vi.fn(async (): Promise<EngineCoveredStripJobResponse> => ({
         job_id: executionId,
+        covered_strip_version: 1,
         unknown_entries: [],
         bytes_freed: 8192,
         files_removed: 3,
@@ -180,11 +181,11 @@ export async function verifyProgressiveRestartRetention(
       expect(
         await reclaimProgressiveRestartState(
           connection,
-          { stripJob },
+          { stripCoveredJob },
           executionId,
         ),
       ).toEqual({ stripped: 0, bytesFreed: 0 });
-      expect(stripJob).not.toHaveBeenCalled();
+      expect(stripCoveredJob).not.toHaveBeenCalled();
       await connection.execute(
         sql`UPDATE sweeper_state SET disk_admission_blocked=true WHERE id=1`,
       );
@@ -198,7 +199,7 @@ export async function verifyProgressiveRestartRetention(
         expect(
           await reclaimProgressiveRestartState(
             connection,
-            { stripJob },
+            { stripCoveredJob },
             executionId,
           ),
         ).toEqual({ stripped: 0, bytesFreed: 0 });
@@ -209,7 +210,7 @@ export async function verifyProgressiveRestartRetention(
       expect(
         await reclaimProgressiveRestartState(
           connection,
-          { stripJob },
+          { stripCoveredJob },
           executionId,
         ),
       ).toEqual({ stripped: 0, bytesFreed: 0 });
@@ -219,11 +220,11 @@ export async function verifyProgressiveRestartRetention(
       expect(
         await reclaimProgressiveRestartState(
           connection,
-          { stripJob },
+          { stripCoveredJob },
           executionId,
         ),
       ).toEqual({ stripped: 0, bytesFreed: 0 });
-      expect(stripJob).not.toHaveBeenCalled();
+      expect(stripCoveredJob).not.toHaveBeenCalled();
       await connection.execute(
         sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL WHERE id=${executionId}::uuid`,
       );
@@ -239,38 +240,43 @@ export async function verifyProgressiveRestartRetention(
         const inventory = { audit, [field]: plan };
         await connection.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(inventory)}::jsonb
           WHERE id=${executionId}::uuid`);
-        expect(await reclaimProgressiveRestartState(connection, { stripJob }, executionId))
+        expect(await reclaimProgressiveRestartState(connection, { stripCoveredJob }, executionId))
           .toEqual({ stripped: 0, bytesFreed: 0 });
         const [guarded] = await connection.execute(sql`SELECT stripped_at,strip_report FROM sim_jobs WHERE id=${executionId}::uuid`);
         expect(guarded).toMatchObject({ stripped_at: null, strip_report: inventory });
       }
-      expect(stripJob).not.toHaveBeenCalled();
+      expect(stripCoveredJob).not.toHaveBeenCalled();
       const previousStrip = { audit, no_op: true, marker_path: "previous-engine-marker" };
       await connection.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(previousStrip)}::jsonb
         WHERE id=${executionId}::uuid`);
       checkpointHeld = true;
-      expect(await reclaimProgressiveRestartState(connection, { stripJob }, executionId))
+      expect(await reclaimProgressiveRestartState(connection, { stripCoveredJob }, executionId))
         .toMatchObject({ stripped: 0, bytesFreed: 0, error: expect.stringContaining("HTTP 409") });
-      expect(stripJob).not.toHaveBeenCalled();
+      expect(stripCoveredJob).not.toHaveBeenCalled();
       checkpointHeld = false;
       expect(
         await reclaimProgressiveRestartState(
           connection,
-          { stripJob },
+          { stripCoveredJob },
           executionId,
         ),
       ).toEqual({ stripped: 1, bytesFreed: 8192 });
-      expect(stripJob).toHaveBeenCalledOnce();
+      expect(stripCoveredJob).toHaveBeenCalledOnce();
+      expect(stripCoveredJob).toHaveBeenCalledWith(
+        executionId,
+        { keep_case_state: false },
+        { timeoutMs: 30000 },
+      );
       const [saved] = await connection.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${executionId}::uuid`);
-      expect(saved.strip_report).toEqual({ audit, ...(await stripJob.mock.results[0].value) });
+      expect(saved.strip_report).toEqual({ audit, ...(await stripCoveredJob.mock.results[0].value) });
       expect(
         await reclaimProgressiveRestartState(
           connection,
-          { stripJob },
+          { stripCoveredJob },
           executionId,
         ),
       ).toEqual({ stripped: 0, bytesFreed: 0 });
-      expect(stripJob).toHaveBeenCalledOnce();
+      expect(stripCoveredJob).toHaveBeenCalledOnce();
       // Exercise the real selector, ownership checks, engine HTTP client and
       // database acknowledgement with the custody established by this fixture.
       await connection.execute(
@@ -304,20 +310,21 @@ export async function verifyProgressiveRestartRetention(
       const originalFiles = { ...files };
       const retainedReport = {
         job_id: executionId,
+        covered_strip_version: 1,
         kept_case_state: false,
         bytes_freed: 0,
         files_removed: 0,
         unknown_entries: Object.keys(files).map(
           (name) => `${directory}/${name}`,
         ),
-      };
+      } satisfies EngineCoveredStripJobResponse;
       const requests: string[] = [];
       const server = createServer(async (request, response) => {
         requests.push(`${request.method} ${request.url}`);
         response.setHeader("content-type", "application/json");
         if (
           request.method === "POST" &&
-          request.url === `/jobs/${executionId}/strip`
+          request.url === `/jobs/${executionId}/strip-covered-v1`
         ) {
           const chunks = [];
           for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -388,7 +395,7 @@ export async function verifyProgressiveRestartRetention(
         expect(requests).toHaveLength(calls);
         expect(
           requests.filter((request) => request.startsWith("POST")),
-        ).toEqual(Array(3).fill(`POST /jobs/${executionId}/strip`));
+        ).toEqual(Array(3).fill(`POST /jobs/${executionId}/strip-covered-v1`));
         expect(files).toEqual(originalFiles);
         expect(await evidence()).toEqual(retainedBefore);
       } finally {
