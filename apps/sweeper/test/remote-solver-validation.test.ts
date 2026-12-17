@@ -4,6 +4,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 
 import {
   EngineError,
@@ -76,6 +77,8 @@ const { refreshProgressiveWorkerCapabilities } =
   await import("../src/progressive-worker-capabilities");
 const { submitPendingJobWithLifecycleGuard } =
   await import("../src/submit-lifecycle");
+const { submitProgressiveRemoteJob } = await import("../src/progressive-remote-submission");
+const { loadCandidateDiskAdmissionScope, refreshSubmissionDiskAdmission } = await import("../src/disk-admission");
 const { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } =
   await import("../src/build-request");
 const { submitUransRetryForJob } = await import("../src/reconcile");
@@ -8649,4 +8652,401 @@ describe("remote solver push validation regressions", () => {
       ).toBe(status);
     },
   );
+});
+
+describe("guarded remote whole-job disk submission", () => {
+  // This suite already owns the exclusive global-admission test lease. These
+  // cases use the migrated database and real submission transactions, including
+  // a second independent client. No DB scope, permit, intent or CPU predicate is
+  // mocked. The engine sample/start and the exact hub grant are fixture edges;
+  // these cases do not run CFD or create solved results/evidence. Legacy jobs
+  // retain real queued claim rows so their ordinary ownership gate stays real.
+  const GIB = 1024 ** 3;
+  const disk = { total_bytes: 330 * GIB, free_bytes: 33 * GIB, used_pct: 90 };
+  const ownedJobs: string[] = [];
+  let nextLegacyAngle = 0;
+
+  beforeEach(async () => {
+    nextLegacyAngle = 0;
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    for (const [name, value] of Object.entries({
+      SWEEPER_DISK_MAX_USED_PCT: "95", SWEEPER_DISK_MIN_FREE_GIB: "20",
+      SWEEPER_DISK_JOB_RESERVE_GIB: "40", SWEEPER_DISK_IDLE_SLOT_RESERVE_GIB: "30",
+      SWEEPER_DISK_RANS_CASE_RESERVE_GIB: "0.3125", SWEEPER_DISK_PRECALC_CASE_RESERVE_GIB: "1.5",
+      SWEEPER_DISK_FULL_CASE_RESERVE_GIB: "6",
+    })) vi.stubEnv(name, value);
+    await db.update(sweeperState).set({ enabled: true, cpuSlots: 40, maxConcurrentJobs: 40 }).where(eq(sweeperState.id, 1));
+    await db.update(syncApiSettings).set({ remoteSolverCpuBudget: 40 }).where(eq(syncApiSettings.id, 1));
+  });
+
+  afterEach(async () => {
+    // Intents use RESTRICT; remove only this scenario's fixture intents before
+    // the existing suite cleanup removes its jobs and promise/profile graph.
+    try {
+      if (ownedJobs.length) await db.execute(dsql`DELETE FROM progressive_worker_submission_intents
+        WHERE sim_job_id IN (${dsql.join(ownedJobs.map(id => dsql`${id}::uuid`), dsql`, `)})`);
+      ownedJobs.length = 0;
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  async function candidate(label: string, worker = true) {
+    const firstAngle = worker ? 0 : nextLegacyAngle++;
+    const aoas = [firstAngle, firstAngle + 6];
+    const promise = await seedMirroredPromise(`disk-${label}`, aoas);
+    const id = randomUUID();
+    const units = aoas.map(alpha => ({ alpha, unitId: randomUUID(), token: randomUUID(), activeBudgetSeconds: 30 }));
+    const envelope = sealProgressiveRemoteExecution({
+      solverId: promise.registeredSolverId!, promiseId: promise.id,
+      scope: {
+        executionContract: "progressive-cfd-v1", executionId: id,
+        epochId: randomUUID(), generationId: randomUUID(), targetId: "a".repeat(64), recipeId: "b".repeat(64),
+        stage: 3, units, tokens: units.map(unit => unit.token),
+      },
+      request: {
+        execution_id: id, expected_engine: OPENCFD_2606_NUMERICS2_ENGINE,
+        expected_execution_pool: "guarded-disk-fixture", expected_mesh_recovery_version: 3,
+        expected_solver_budget_version: 2, airfoil: { name: airfoilSlug },
+        chord_lengths: [CHORD], speeds: [SPEED], aoa: { angles: aoas },
+        solver: { warm_start: true, force_transient: true, transient_fallback: false, urans_fidelity: "full" },
+        resources: { cpu_budget: 1, case_concurrency: 1, case_solver_budget_seconds: 30 },
+      },
+    });
+    await db.insert(simJobs).values({
+      id, airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+      referenceChordM: CHORD, jobKind: "targeted", wave: 2,
+      status: "pending", totalCases: 2, completedCases: 0, admissionCpuSlots: 1,
+      requestPayload: {
+        remoteSolver: true, syncPromiseId: promise.id, upstreamBaseUrl: UPSTREAM,
+        aoas, engineRequest: envelope.request,
+        ...(worker ? { remoteProgressiveExecution: envelope } : {}),
+      },
+    });
+    ownedJobs.push(id);
+    if (!worker) {
+      await db.insert(results).values(aoas.map(aoaDeg => ({
+        airfoilId, bcId, simulationPresetRevisionId: revisionId, aoaDeg,
+        speed: SPEED, chord: CHORD, reynolds, mach,
+        status: "queued" as const, source: "queued" as const,
+        regime: "urans" as const, fidelity: "urans_full" as const, simJobId: id,
+      })));
+    }
+    return { id, envelope, worker };
+  }
+
+  function authorization(envelopes: ProgressiveRemoteExecutionEnvelope[], duration = 10_000) {
+    return vi.fn<typeof fetch>(async (url, options) => {
+      const envelope = envelopes.find(entry => String(url).endsWith(`/progressive-executions/${entry.scope.executionId}/start`));
+      expect(envelope).toBeDefined();
+      expect(JSON.parse(String(options?.body))).toEqual({ contentSignature: envelope!.contentSignature });
+      const now = Date.now();
+      return Response.json({ checkedAt: new Date(now).toISOString(), decision: {
+        kind: "authorized", executionId: envelope!.scope.executionId, contentSignature: envelope!.contentSignature,
+        authorizedAt: new Date(now).toISOString(), expiresAt: new Date(now + duration).toISOString(),
+      } });
+    });
+  }
+
+  function engineFixture() {
+    const submitPolar = vi.fn(async (request: PolarRequest): Promise<JobStatus> => ({
+      job_id: request.execution_id!, state: "pending", total_cases: 2, completed_cases: 0,
+    }));
+    const maintenanceDisk = vi.fn(async () => disk);
+    return { submitPolar, maintenanceDisk, engine: { submitPolar, maintenanceDisk } as unknown as EngineClient };
+  }
+
+  function submit(source: DB, job: Awaited<ReturnType<typeof candidate>>, engine: EngineClient, fetcher: typeof fetch) {
+    return job.worker
+      ? submitProgressiveRemoteJob(source, engine, job.id, fetcher)
+      : submitPendingJobWithLifecycleGuard({ db: source, engine, jobId: job.id, admissionLane: "remote",
+        campaignId: null, request: job.envelope.request, connectionErrorPrefix: "disk fixture connection: ", submitErrorPrefix: "disk fixture submit: " });
+  }
+
+  it.each([true, false])("serializes two independent DB submitters so only one whole job fits (worker=%s)", async (worker) => {
+    const firstJob = await candidate("race-first", worker);
+    const secondJob = await candidate("race-second", worker);
+    const observer = createClient({ max: 1 });
+    const [observerIdentity] = await observer.sql`SELECT pg_backend_pid() AS pid`;
+    const f = engineFixture();
+    const grant = authorization([firstJob.envelope, secondJob.envelope]);
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    let releaseEngine!: () => void;
+    const engineBarrier = new Promise<void>(resolve => { releaseEngine = resolve; });
+    f.maintenanceDisk.mockImplementationOnce(async () => { await barrier; return disk; });
+    f.submitPolar.mockImplementationOnce(async request => {
+      await engineBarrier;
+      return { job_id: request.execution_id!, state: "pending", total_cases: 2, completed_cases: 0 };
+    });
+    const first = submit(db, firstJob, f.engine, grant);
+    let second: ReturnType<typeof submit> | undefined;
+    try {
+      await vi.waitFor(() => expect(f.maintenanceDisk).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      second = submit(observer.db, secondJob, f.engine, grant);
+      await vi.waitFor(async () => {
+        const [waiting] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${observerIdentity.pid}`);
+        expect(waiting?.wait_event_type).toBe("Lock");
+      }, { timeout: 4_000 });
+      expect(f.submitPolar).not.toHaveBeenCalled();
+      expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+      release();
+      await vi.waitFor(() => expect(f.submitPolar).toHaveBeenCalledTimes(1));
+      const [stillWaiting] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${observerIdentity.pid}`);
+      expect(stillWaiting?.wait_event_type).toBe("Lock");
+      expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+      releaseEngine();
+      expect(await first).toMatchObject({ kind: "submitted" });
+      expect(await second).toMatchObject({ kind: worker ? "stop_required" : "lifecycle_stopped" });
+      expect(f.submitPolar).toHaveBeenCalledTimes(1);
+      expect(f.submitPolar).toHaveBeenCalledWith(firstJob.envelope.request);
+      const rows = await db.select({ id: simJobs.id, status: simJobs.status }).from(simJobs).where(inArray(simJobs.id, [firstJob.id, secondJob.id]));
+      expect(rows.filter(row => row.status === "submitted").map(row => row.id)).toEqual([firstJob.id]);
+    } finally {
+      release();
+      releaseEngine();
+      await Promise.allSettled([first, ...(second ? [second] : [])]);
+      await observer.sql.end();
+    }
+  }, 120_000);
+
+  it.each(["failed", "done", "cancelled"] as const)("includes a different local owner's %s reservation without stop proof", async (status) => {
+    const reserved = await candidate(`terminal-${status}`);
+    const next = await candidate(`after-${status}`);
+    // Completed terminal bookkeeping must not make a surviving intent vanish;
+    // do not let the separate pending-packaging branch mask that regression.
+    await db.update(simJobs).set({ status, engineJobId: reserved.id,
+      engineState: status === "done" ? "completed" : status,
+      completedCases: status === "done" ? 2 : 0,
+      ingestedAt: new Date(), strippedAt: new Date(),
+      requestPayload: { engineRequest: reserved.envelope.request, remoteSolver: true,
+        remoteProgressiveExecution: reserved.envelope,
+        syncPromiseId: reserved.envelope.promiseId,
+        upstreamBaseUrl: "https://different-owner.invalid/api/sync/v1" },
+    }).where(eq(simJobs.id, reserved.id));
+    await db.execute(dsql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
+      VALUES(${reserved.id}::uuid,gen_random_uuid(),${reserved.envelope.contentSignature},
+        ${JSON.stringify({ kind: "authorized", executionId: reserved.id, contentSignature: reserved.envelope.contentSignature })}::jsonb)`);
+    const scope = await loadCandidateDiskAdmissionScope(db);
+    expect(scope.complete).toBe(true);
+    expect(scope.activeJobs).toEqual(expect.arrayContaining([expect.objectContaining({ id: reserved.id, reserved: true, status })]));
+    const f = engineFixture();
+    expect(await submit(db, next, f.engine, authorization([next.envelope]))).toMatchObject({
+      kind: "stop_required", reason: expect.stringContaining("Storage admission stopped"),
+    });
+    expect(f.submitPolar).not.toHaveBeenCalled();
+    expect(await solverQueuePressureForDisk(reserved.id)).toBe(1);
+  }, 120_000);
+
+  async function solverQueuePressureForDisk(jobId: string) {
+    const { solverQueuePressure } = await import("../src/submit-lifecycle");
+    return solverQueuePressure(db, { jobIds: [jobId] });
+  }
+
+  it("retains packaging growth for completed local work that no longer reserves CPU", async () => {
+    const packaging = await candidate("packaging", false);
+    const next = await candidate("after-packaging");
+    await db.update(simJobs).set({ status: "done", engineJobId: packaging.id,
+      engineState: "completed", completedCases: 2, ingestedAt: null, strippedAt: null,
+    }).where(eq(simJobs.id, packaging.id));
+    expect(await solverQueuePressureForDisk(packaging.id)).toBe(0);
+    const scope = await loadCandidateDiskAdmissionScope(db);
+    expect(scope.activeJobs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: packaging.id, reserved: false, completedCases: 2 }),
+    ]));
+    const f = engineFixture();
+    f.maintenanceDisk.mockResolvedValue({ ...disk, free_bytes: 38 * GIB });
+    expect(await refreshSubmissionDiskAdmission(db, f.engine, next.id)).toMatchObject({ allowed: false, requiredFreeBytes: 38 * GIB });
+    expect(f.submitPolar).not.toHaveBeenCalled();
+  }, 120_000);
+
+  it.each([
+    { freeGiB: 21.5, allowed: false },
+    { freeGiB: 22, allowed: true },
+  ])("guards a genuine remote PRECALC recovery at its whole-job boundary ($freeGiB GiB)", async ({ freeGiB, allowed }) => {
+    const seeded = await seedRemoteRejectedParent("disk-recovery", 6);
+    const priorAttempt = await db.select().from(resultAttempts).where(eq(resultAttempts.id, seeded.attempt.id));
+    const submitPolar = vi.fn(async (_request: PolarRequest) => acceptedStatus("disk-recovery", 1));
+    const maintenanceDisk = vi.fn(async () => ({ ...disk, free_bytes: freeGiB * GIB,
+      used_pct: (330 - freeGiB) / 330 * 100 }));
+    const engine = { submitPolar, maintenanceDisk } as unknown as EngineClient;
+    // Use real remote ownership and the existing evidence-preserving route.
+    // The recovery composer must persist its complete request before the guard;
+    // missing request projection must fail this positive case, never earn a
+    // guessed cheap reserve or weaken the exact-evidence eligibility checks.
+    await submitUransRetryForJob(db, engine, seeded.parent, {
+      recordRoutesOnly: true, meshRecoveryVersion: 3,
+      uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION,
+    });
+    expect(submitPolar).not.toHaveBeenCalled();
+    expect(await submitRemotePromisePrecalcRecoveries(db, engine, 3, REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION)).toBe(allowed);
+    expect(submitPolar).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    const [child] = await db.select().from(simJobs).where(and(eq(simJobs.parentJobId, seeded.parent.id), eq(simJobs.wave, 2)));
+    expect(child).toBeDefined();
+    expect(child.status).toBe(allowed ? "submitted" : "cancelled");
+    expect(child.requestPayload).toMatchObject({ remoteSolver: true, syncPromiseId: seeded.promise.id,
+      engineRequest: { chord_lengths: [CHORD], speeds: [SPEED], aoa: { angles: [6] },
+        solver: { force_transient: true, urans_fidelity: "precalc" } },
+    });
+    if (!allowed) expect(child.error).toContain("Storage admission stopped");
+    expect(await db.select().from(resultAttempts).where(eq(resultAttempts.id, seeded.attempt.id))).toEqual(priorAttempt);
+    expect(await db.select({ id: resultAttempts.id }).from(resultAttempts).where(eq(resultAttempts.simJobId, child.id))).toHaveLength(0);
+  }, 120_000);
+
+  it("retains ambiguous engine acceptance across restart and cancellation without freeing disk", async () => {
+    const job = await candidate("lost-response");
+    const next = await candidate("after-lost-response");
+    const f = engineFixture();
+    f.submitPolar.mockRejectedValueOnce(new Error("engine accepted but the response was lost"));
+    const grant = authorization([job.envelope, next.envelope]);
+    expect(await submit(db, job, f.engine, grant)).toMatchObject({ kind: "observe" });
+    const restarted = createClient({ max: 1 });
+    try {
+      expect(await submit(restarted.db, job, f.engine, grant)).toMatchObject({ kind: "observe" });
+      await db.update(simJobs).set({ status: "cancelled", engineState: "cancel_pending" }).where(eq(simJobs.id, job.id));
+      expect(await solverQueuePressureForDisk(job.id)).toBe(1);
+      expect(await submit(restarted.db, next, f.engine, grant)).toMatchObject({ kind: "stop_required" });
+      expect(f.submitPolar).toHaveBeenCalledTimes(1);
+      expect(await db.execute(dsql`SELECT sim_job_id FROM progressive_worker_submission_intents WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(1);
+    } finally { await restarted.sql.end(); }
+  }, 120_000);
+
+  it("rechecks the hub deadline after the disk measurement and retains the committed intent", async () => {
+    const job = await candidate("expired-after-sample");
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const f = engineFixture();
+    f.maintenanceDisk.mockImplementation(async () => { now = 10_000; return disk; });
+    expect(await submit(db, job, f.engine, authorization([job.envelope]))).toMatchObject({
+      kind: "stop_required", reason: expect.stringContaining("withdrawn before the engine call"),
+    });
+    expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+    expect(f.submitPolar).not.toHaveBeenCalled();
+    expect(await solverQueuePressureForDisk(job.id)).toBe(1);
+    expect(await db.execute(dsql`SELECT sim_job_id FROM progressive_worker_submission_intents WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(1);
+  }, 120_000);
+
+  it("rechecks the exact request after the disk sample before contacting the engine", async () => {
+    const job = await candidate("request-drift");
+    let activeConnection: DB | undefined;
+    const observing = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") return (work: (connection: DB) => Promise<unknown>) => target.transaction(async raw => {
+          activeConnection = raw as unknown as DB;
+          return work(activeConnection);
+        });
+        return Reflect.get(target, key);
+      },
+    }) as DB;
+    const f = engineFixture();
+    f.maintenanceDisk.mockImplementation(async () => {
+      // Controlled drift on the permit's real transaction connection avoids
+      // inventing a second connection that could bypass the scheduler lock.
+      await activeConnection!.execute(dsql`UPDATE sim_jobs SET request_payload = jsonb_set(
+        request_payload, '{engineRequest,aoa,angles}', '[0,7]'::jsonb) WHERE id=${job.id}::uuid`);
+      return disk;
+    });
+    expect(await submit(observing, job, f.engine, authorization([job.envelope]))).toMatchObject({
+      kind: "stop_required", reason: expect.stringContaining("withdrawn before the engine call"),
+    });
+    expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+    expect(f.submitPolar).not.toHaveBeenCalled();
+    expect(await solverQueuePressureForDisk(job.id)).toBe(1);
+    const [changed] = await db.execute(dsql`SELECT request_payload#>'{engineRequest,aoa,angles}' AS angles
+      FROM sim_jobs WHERE id=${job.id}::uuid`);
+    expect(changed.angles).toEqual([0, 7]);
+  }, 120_000);
+
+  it("retains the committed intent if the final permit transaction rolls back after engine acceptance", async () => {
+    const job = await candidate("permit-rollback");
+    const next = await candidate("after-permit-rollback");
+    const f = engineFixture();
+    let failAfterAcceptance = false;
+    f.submitPolar.mockImplementation(async request => {
+      failAfterAcceptance = true;
+      return { job_id: request.execution_id!, state: "pending", total_cases: 2, completed_cases: 0 };
+    });
+    const failingCommit = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") return (work: (connection: DB) => Promise<unknown>) => target.transaction(async raw => {
+          const value = await work(raw as unknown as DB);
+          if (failAfterAcceptance) {
+            failAfterAcceptance = false;
+            throw new Error("fixture final admission transaction could not commit");
+          }
+          return value;
+        });
+        return Reflect.get(target, key);
+      },
+    }) as DB;
+    const grant = authorization([job.envelope, next.envelope]);
+    expect(await submit(failingCommit, job, f.engine, grant)).toMatchObject({
+      kind: "observe", reason: expect.stringContaining("transaction did not commit"),
+    });
+    expect(await submit(db, job, f.engine, grant)).toMatchObject({ kind: "observe" });
+    expect(await submit(db, next, f.engine, grant)).toMatchObject({ kind: "stop_required" });
+    expect(f.submitPolar).toHaveBeenCalledTimes(1);
+    expect(await solverQueuePressureForDisk(job.id)).toBe(1);
+    expect(await db.execute(dsql`SELECT assignment_signature FROM progressive_worker_submission_intents WHERE sim_job_id=${job.id}::uuid`))
+      .toEqual([expect.objectContaining({ assignment_signature: job.envelope.contentSignature })]);
+  }, 120_000);
+
+  it("rejects an unknown queued sibling through the real projected DB read", async () => {
+    const job = await candidate("known-candidate");
+    const sibling = await candidate("unknown-sibling", false);
+    await db.execute(dsql`UPDATE sim_jobs SET request_payload = jsonb_set(request_payload,
+      '{engineRequest,continue_from}', '{"engine_job_id":"old","case_slug":"a0"}'::jsonb) WHERE id=${sibling.id}::uuid`);
+    const f = engineFixture();
+    expect(await submit(db, job, f.engine, authorization([job.envelope]))).toMatchObject({
+      kind: "stop_required", reason: expect.stringContaining("unknown"),
+    });
+    expect(f.submitPolar).not.toHaveBeenCalled();
+    const scope = await loadCandidateDiskAdmissionScope(db);
+    expect(scope.queuedJobs.find(row => row.id === sibling.id)?.requestPayload).toMatchObject({
+      engineRequest: { continue_from: { engine_job_id: "old", case_slug: "a0" } },
+    });
+  }, 120_000);
+
+  it("proves the entire 4,096-row queue and refuses an overflow instead of a cheap partial read", async () => {
+    const job = await candidate("queue-bound");
+    const { execution_id: _executionId, ...request } = job.envelope.request;
+    const pending = Array.from({ length: 4_095 }, () => ({
+      id: randomUUID(), airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+      referenceChordM: CHORD, status: "pending" as const, totalCases: 2,
+      completedCases: 0, admissionCpuSlots: 1, requestPayload: { engineRequest: request },
+    }));
+    await db.insert(simJobs).values(pending);
+    const exact = await loadCandidateDiskAdmissionScope(db);
+    expect(exact.complete).toBe(true);
+    expect(exact.queuedJobs).toHaveLength(4_096);
+    const f = engineFixture();
+    expect(await refreshSubmissionDiskAdmission(db, f.engine, job.id)).toMatchObject({ allowed: true, requiredFreeBytes: 32 * GIB });
+    await db.insert(simJobs).values([0, 1].map(() => ({ ...pending[0], id: randomUUID() })));
+    const overflow = await loadCandidateDiskAdmissionScope(db);
+    expect(overflow.complete).toBe(false);
+    expect(overflow.queuedJobs).toHaveLength(4_097);
+    expect(await submit(db, job, f.engine, authorization([job.envelope]))).toMatchObject({
+      kind: "stop_required", reason: expect.stringContaining("4,096"),
+    });
+    expect(f.submitPolar).not.toHaveBeenCalled();
+  }, 120_000);
+
+  it("times out the real submit boundary without a late engine start or overlapping probe", async () => {
+    const job = await candidate("slow-probe");
+    const next = await candidate("after-slow-probe");
+    const f = engineFixture();
+    let release!: (value: typeof disk) => void;
+    const slow = new Promise<typeof disk>(resolve => { release = resolve; });
+    f.maintenanceDisk.mockImplementationOnce(() => slow);
+    const running = submit(db, job, f.engine, authorization([job.envelope]));
+    try {
+      expect(await running).toMatchObject({ kind: "stop_required", reason: expect.stringContaining("timed out") });
+      expect(await refreshSubmissionDiskAdmission(db, f.engine, next.id)).toMatchObject({ allowed: false, reason: expect.stringContaining("in flight") });
+      expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+      release(disk);
+      await slow;
+      expect(f.submitPolar).not.toHaveBeenCalled();
+      expect(await solverQueuePressureForDisk(job.id)).toBe(1);
+    } finally { release(disk); await running; }
+  }, 120_000);
 });

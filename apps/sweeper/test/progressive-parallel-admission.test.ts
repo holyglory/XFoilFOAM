@@ -8,6 +8,11 @@ const hooks = vi.hoisted(() => ({
   submit: vi.fn(),
   observe: vi.fn(),
   precalcRecoveries: vi.fn(),
+  disk: vi.fn(),
+}));
+vi.mock("../src/disk-admission", async (original) => ({
+  ...await original<typeof import("../src/disk-admission")>(),
+  refreshDiskAdmission: hooks.disk,
 }));
 vi.mock("../src/progressive-remote-submission", () => ({
   submitProgressiveRemoteJob: hooks.submit,
@@ -28,6 +33,7 @@ import { admitRemoteSolverTick } from "../src/remote-solver";
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "");
   vi.stubEnv("AIRFOILFOAM_EVIDENCE_REMOTE_ONLY", "false");
   vi.stubEnv(
@@ -37,6 +43,7 @@ beforeEach(() => {
   vi.stubEnv("SWEEPER_ACTIVE_RECONCILE_CONCURRENCY", "4");
   vi.stubEnv("SWEEPER_REMOTE_MAX_ADMISSIONS_PER_TICK", "");
   hooks.precalcRecoveries.mockResolvedValue(false);
+  hooks.disk.mockResolvedValue({ allowed: true });
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -109,6 +116,80 @@ function fixture(
     engine: {} as EngineClient,
   };
 }
+
+it.each(["submitted", "waiting", "stop_required", "observe"])(
+  "considers only the first assigned job when the guarded fallback returns %s",
+  async (kind) => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: true });
+    const scope = fixture(0, 40, 0, [4, 1, 1, 1]);
+    hooks.submit.mockResolvedValue({ kind, reason: "fixture outcome" });
+    expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+      kind: "allow", meshRecoveryVersion: 1,
+    })).toBe(kind === "submitted");
+    expect(scope.assignmentLimits).toEqual([1]);
+    expect(hooks.submit.mock.calls.map(call => call[2])).toEqual([scope.expectedIds[0]]);
+    expect(hooks.precalcRecoveries).toHaveBeenCalledTimes(1);
+    expect(hooks.precalcRecoveries.mock.invocationCallOrder[0]).toBeLessThan(hooks.submit.mock.invocationCallOrder[0]);
+  },
+);
+
+it("keeps recovery ahead of assigned work and spends the single fallback on that recovery", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: true });
+  hooks.precalcRecoveries.mockResolvedValue(true);
+  const scope = fixture();
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1,
+  })).toBe(true);
+  expect(hooks.precalcRecoveries).toHaveBeenCalledTimes(1);
+  expect(scope.assignmentLimits).toEqual([]);
+  expect(hooks.submit).not.toHaveBeenCalled();
+});
+
+it("does not skip an unaffordable first assignment to search for a smaller fallback", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: true });
+  const scope = fixture(3, 4, 0, [2, 1]);
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1,
+  })).toBe(false);
+  expect(scope.assignmentLimits).toEqual([1]);
+  expect(hooks.submit).not.toHaveBeenCalled();
+});
+
+it("refuses remote fallback consideration when the disk proof itself is unsafe", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: false });
+  const scope = fixture();
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1, diskCandidateFallback: true,
+  })).toBe(false);
+  expect(hooks.precalcRecoveries).not.toHaveBeenCalled();
+  expect(hooks.submit).not.toHaveBeenCalled();
+});
+
+it("keeps ordinary remote admission parallel when the complete fleet envelope fits", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  const scope = fixture();
+  hooks.submit.mockResolvedValue({ kind: "submitted" });
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1,
+  })).toBe(true);
+  expect(scope.assignmentLimits).toEqual([4]);
+  expect(hooks.submit.mock.calls.map(call => call[2])).toEqual(scope.expectedIds);
+});
+
+it("ignores a candidate-fallback hint on the hub and retains its ordinary policy", async () => {
+  const scope = fixture();
+  hooks.submit.mockResolvedValue({ kind: "submitted" });
+  expect(await admitRemoteSolverTick(scope.db, scope.engine, {
+    kind: "allow", meshRecoveryVersion: 1, diskCandidateFallback: true,
+  })).toBe(true);
+  expect(hooks.disk).not.toHaveBeenCalled();
+  expect(scope.assignmentLimits).toEqual([4]);
+  expect(hooks.submit).toHaveBeenCalledTimes(4);
+});
 
 it("starts independent authorization requests without waiting for the first slow response", async () => {
   const scope = fixture();

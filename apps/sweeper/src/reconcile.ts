@@ -2679,6 +2679,7 @@ export async function submitUransRetryForJob(
         hardRejectedCount: retry.hardRejectedCount,
         resources: pinnedAdmissionResources,
         setupSnapshot: setup.snapshot,
+        engineRequest: request,
       },
     },
   });
@@ -3055,6 +3056,7 @@ async function submitCampaignUransRetries(
           hardRejectedCount: retry.hardRejectedCount,
           resources: pinnedAdmissionResources,
           setupSnapshot: snapshot,
+          engineRequest: request,
         },
       },
     });

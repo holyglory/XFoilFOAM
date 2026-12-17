@@ -327,6 +327,40 @@ subset. The query excludes geometry, dispatched remote work, uncertain engine
 ownership and durable CPU reservations. Actual admission still rechecks its normal
 ownership, priority, capacity, campaign and storage gates.
 
+Dedicated `remote-solver` deployments have a separate, guarded whole-job
+fallback when only the fleet standby envelope prevents admission. The fleet
+forecast above, including known queued forecasts, is unchanged. The fallback
+considers one candidate serially per pass in the existing recovery and assignment
+order; a disk refusal ends that pass rather than searching for cheaper work.
+Hub deployments and local admission lanes cannot use this fallback.
+
+The engine submission boundary holds the existing global admission lock through
+fresh exposure queries, disk measurement, final authorization/request checks and
+engine acceptance. It prices every local active job and durable CPU reservation
+across owners, including reservations that survive `failed`, `done` or `cancelled`
+status, and retains packaging headroom for stopped work awaiting ingestion.
+Both active and queued scope reads must be complete within 4,096 rows each.
+Unknown queued or active exposure, ambiguous ownership, continuations without an
+exact fresh shape, and incomplete reads deny the fallback. Queued siblings remain
+future work only because every start must cross this same serialized boundary.
+
+Required free bytes are the system floor plus all other active/in-flight growth
+plus the candidate's **entire** `queuedJobReserve`; CPU slots never divide that
+job's cost. An existing submitting reservation counts the candidate once. Usage
+must be strictly below the configured maximum and free bytes must strictly exceed
+the requirement. Exposure is read before sampling free space. Queries and lock
+acquisition have five-second limits, the pre-submit gate has a twenty-second wait
+budget, and disk probes have a five-second budget. A timeout denies admission;
+an unfinished probe keeps its owner until it settles. A normal fleet batch cannot
+switch silently to repeated fallback starts. Lost responses and commit failures
+retain progressive reservations for the existing physical-stop proof path. A
+remote legacy transport failure retains cancellation ownership; absent an engine
+identity, it remains unresolved rather than pretending that no work started.
+
+For example, 158 GiB free with 178.5 GiB active growth and a 20 GiB floor permits
+zero starts even before adding a candidate. Usage of 95.3% independently refuses
+admission at the 95% limit. This fallback does not justify a start in that snapshot.
+
 Assigned worker jobs have their own observation and cancellation path. Ordinary
 orphan recovery and retention cannot clear their ownership. A worker releases its
 local reservation only after recording a verified stop proof; the hub independently

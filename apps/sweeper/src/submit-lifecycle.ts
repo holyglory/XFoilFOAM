@@ -38,11 +38,15 @@ import {
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { effectiveProgressiveStageSql } from "@aerodb/db/progressive-execution-policy";
 
-import { configuredAdmissionFencePolicy } from "./config";
+import { configuredAdmissionFencePolicy, configuredDeploymentRole } from "./config";
 
 import { isEngineConnectionFailure } from "./engine-backoff";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { effectiveMaxConcurrentJobs } from "./solver-capacity";
+import { performance } from "node:perf_hooks";
+import { refreshSubmissionDiskAdmission } from "./disk-admission";
+
+export const GLOBAL_ADMISSION_WAIT_MS = 20_000;
 
 export type GuardedSubmitOutcome =
   | { kind: "submitted"; status: JobStatus }
@@ -468,7 +472,7 @@ function pendingSubmitWhere(jobId: string, campaignId: string | null) {
               FROM sync_sweep_promises remote_promise
               WHERE remote_promise.id::text = ${simJobs.requestPayload} ->> 'syncPromiseId'
                 AND remote_promise.status = 'active'
-                AND remote_promise."expiresAt" > now()
+                AND remote_promise."expiresAt" > clock_timestamp()
                 AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
                 AND ${simJobs.requestPayload} ->> 'remoteSolver' = 'true'
                 AND remote_promise.source_base_url = ${simJobs.requestPayload} ->> 'upstreamBaseUrl'
@@ -764,12 +768,25 @@ export async function withGlobalAdmissionPermit<Value>(
   admissionLane: SubmissionAdmissionLane | undefined,
   request: PolarRequest,
   operation: (connection: DB) => Promise<Value>,
+  options: {
+    engine?: EngineClient;
+    beforeSubmit?: (connection: DB) => Promise<string | null>;
+  } = {},
 ): Promise<GlobalAdmissionResult<Value>> {
   let acceptedValue: Value | undefined;
   let operationCompleted = false;
+  let operationStarted = false;
+  let operationError: unknown;
+  let waitExpired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = performance.now() + GLOBAL_ADMISSION_WAIT_MS;
   try {
-    return await db.transaction(async (rawTx) => {
+    const pending = db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as DB;
+      if (waitExpired || performance.now() >= deadline)
+        return { kind: "check_failed" as const, error: "global admission wait timed out" };
+      await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
       const [scheduler] = (await tx.execute(sql`
         SELECT id, enabled, max_concurrent_jobs, cpu_slots
         FROM sweeper_state
@@ -864,6 +881,13 @@ export async function withGlobalAdmissionPermit<Value>(
           .returning({ id: simJobs.id });
         if (!resized) return false;
         request.resources = fitted.resources;
+        // Keep a newly composed exact legacy/ladder request bound to the fitted
+        // execution policy too. Its physical/numerical request is unchanged.
+        await tx.update(simJobs).set({
+          requestPayload: sql`CASE WHEN ${simJobs.requestPayload} ? 'engineRequest'
+            THEN jsonb_set(${simJobs.requestPayload}, '{engineRequest,resources}', ${JSON.stringify(fitted.resources)}::jsonb, true)
+            ELSE ${simJobs.requestPayload} END`,
+        }).where(eq(simJobs.id, jobId));
         requestedSlots = fitted.slots;
         return true;
       };
@@ -979,14 +1003,40 @@ export async function withGlobalAdmissionPermit<Value>(
           error: `global admission safety stop (${fence.trigger?.reason ?? "latched critical solver outcome"})`,
         };
       }
+      if (options.engine) {
+        const disk = await refreshSubmissionDiskAdmission(tx, options.engine, jobId, effectiveAdmissionLane === "remote");
+        if (!disk.allowed)
+          return { kind: "denied" as const, error: disk.reason ?? "Storage admission stopped" };
+      }
+      if (options.beforeSubmit) {
+        const reason = await options.beforeSubmit(tx);
+        if (reason) return { kind: "denied" as const, error: reason };
+      }
+      if (waitExpired || performance.now() >= deadline)
+        return { kind: "check_failed" as const, error: "global admission wait timed out before the admitted operation" };
       try {
+        operationStarted = true;
+        if (timer) clearTimeout(timer);
         acceptedValue = await operation(tx);
         operationCompleted = true;
         return { kind: "accepted" as const, value: acceptedValue };
       } catch (error) {
+        operationError = error;
         return { kind: "operation_error" as const, error };
       }
     });
+    // A caller waiting for a pooled connection also has a bounded wait. A late
+    // transaction retains its promise owner but can no longer invoke operation.
+    return await Promise.race([
+      pending,
+      new Promise<GlobalAdmissionResult<Value>>(resolve => {
+        timer = setTimeout(() => {
+          if (operationStarted) return;
+          waitExpired = true;
+          resolve({ kind: "check_failed", error: "global admission wait timed out" });
+        }, GLOBAL_ADMISSION_WAIT_MS);
+      }),
+    ]);
   } catch (error) {
     const message = errorMessage(error);
     if (operationCompleted) {
@@ -996,6 +1046,8 @@ export async function withGlobalAdmissionPermit<Value>(
         error: `global admission transaction failed after the admitted operation: ${message}`,
       };
     }
+    if (operationStarted)
+      return { kind: "operation_error", error: operationError ?? error };
     console.error(
       "[sweeper] submit-boundary admission check failed; holding engine submission:",
       error,
@@ -1004,6 +1056,8 @@ export async function withGlobalAdmissionPermit<Value>(
       kind: "check_failed",
       error: `global admission safety check unavailable: ${message}`,
     };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -1012,7 +1066,9 @@ async function submitWithGlobalAdmissionPermit(
   jobId: string,
   admissionLane: SubmissionAdmissionLane | undefined,
   request: PolarRequest,
-  submit: () => Promise<JobStatus>,
+  submit: (connection: DB) => Promise<JobStatus>,
+  engine: EngineClient,
+  beforeSubmit: (connection: DB) => Promise<string | null>,
 ): Promise<GlobalAdmissionSubmitResult> {
   const result = await withGlobalAdmissionPermit(
     db,
@@ -1020,6 +1076,7 @@ async function submitWithGlobalAdmissionPermit(
     admissionLane,
     request,
     submit,
+    { engine, beforeSubmit },
   );
   if (result.kind === "accepted")
     return { kind: "submitted", status: result.value };
@@ -1865,6 +1922,18 @@ export async function submitPendingJobWithLifecycleGuard(opts: {
     throw new Error(
       "Progressive submission differs from its immutable registered request",
     );
+  if (!progressive && configuredDeploymentRole() === "remote-solver" && submissionPayload?.engineRequest == null) {
+    // Old composers did not persist the complete request. Capture the actual
+    // newly composed request before claiming it; never infer one for other jobs.
+    await opts.db.update(simJobs).set({
+      requestPayload: sql`jsonb_set(coalesce(${simJobs.requestPayload}, '{}'::jsonb),
+        '{engineRequest}', ${JSON.stringify(opts.request)}::jsonb, true)`,
+    }).where(and(
+      eq(simJobs.id, opts.jobId), eq(simJobs.status, "pending"),
+      isNull(simJobs.engineState), isNull(simJobs.engineJobId),
+      sql`(${simJobs.requestPayload}->'engineRequest' IS NULL OR ${simJobs.requestPayload}->'engineRequest' = 'null'::jsonb)`,
+    ));
+  }
   if (opts.precalcObligationIds?.length && opts.ladderSubmitOwner) {
     throw new Error(
       "a submit cannot use both precalc-obligation and full-ladder retry ledgers",
@@ -1961,6 +2030,21 @@ export async function submitPendingJobWithLifecycleGuard(opts: {
     opts.admissionLane,
     opts.request,
     () => opts.engine.submitPolar(opts.request),
+    opts.engine,
+    async (connection) => {
+      // Disk measurement may spend seconds awaiting the engine. Recheck the
+      // exact lifecycle and immutable request after it, immediately before submit.
+      const [current] = await connection.select({ payload: simJobs.requestPayload })
+        .from(simJobs).where(and(
+          pendingSubmitWhere(opts.jobId, campaignId),
+          eq(simJobs.engineState, SUBMITTING_ENGINE_STATE),
+        )).limit(1);
+      const currentRequest = (current?.payload as { engineRequest?: unknown } | null)?.engineRequest;
+      if (!current || ((progressive || currentRequest !== undefined) &&
+          canonicalAnalysisJson(currentRequest) !== canonicalAnalysisJson(JSON.parse(JSON.stringify(opts.request)))))
+        return "The exact job lifecycle or request changed before engine submission";
+      return null;
+    },
   );
   if (admission.kind === "denied" || admission.kind === "check_failed") {
     const reason = `${admission.error} before engine submission`;
@@ -1996,9 +2080,11 @@ export async function submitPendingJobWithLifecycleGuard(opts: {
   }
 
   let status: JobStatus;
+  let acceptedEngineJobId: string | null = null;
   try {
     if (admission.kind === "engine_error") throw admission.error;
     status = admission.status;
+    acceptedEngineJobId = status.job_id;
     if (progressive && status.job_id !== opts.request.execution_id) {
       await opts.db
         .update(simJobs)
@@ -2028,6 +2114,18 @@ export async function submitPendingJobWithLifecycleGuard(opts: {
       return { kind: "submission_in_progress" };
     }
     if (isEngineConnectionFailure(error)) {
+      if (configuredDeploymentRole() === "remote-solver") {
+        // A transport error does not prove that the engine rejected the call.
+        // A legacy response may not even supply an addressable engine UUID;
+        // retain that uncertainty instead of releasing work on restart.
+        await opts.db.update(simJobs).set({
+          status: "cancelled", engineState: "cancel_pending",
+          ...(acceptedEngineJobId ? { engineJobId: acceptedEngineJobId } : {}),
+          error: `Engine acceptance is uncertain; cancellation ownership retained: ${message}`,
+          updatedAt: new Date(),
+        }).where(and(eq(simJobs.id, opts.jobId), eq(simJobs.engineState, SUBMITTING_ENGINE_STATE)));
+        return { kind: "submission_in_progress" };
+      }
       await recordUnexecutedTransientSubmitFailure(
         opts.db,
         opts.jobId,
