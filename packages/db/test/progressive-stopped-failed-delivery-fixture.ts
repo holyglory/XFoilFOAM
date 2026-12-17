@@ -1,7 +1,7 @@
 import {sharedAnchorReaderFixture} from "../../../apps/sweeper/test-support/shared-anchor-reader-fixture";
 import {memoryReportObjects} from "../../../apps/sweeper/test/shared-report-object-fixture";
 import {readSharedReport} from "../../../apps/sweeper/src/shared-report-archive";
-import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
+import { installProgressiveReportArchiveReader, resolveStoredProgressiveReport } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
@@ -291,7 +291,8 @@ async function verifyDiagnosticOnlyRemoteSettlement(db: DB, envelope: Progressiv
         }
         const [stored] = await connection.execute(sql`SELECT public.resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,content_signature FROM progressive_remote_reports
           WHERE sim_job_id=${executionId}::uuid AND sequence=1`);
-        expect(stored).toMatchObject({ report, content_signature: analysisContentHash(report) });
+        expect(stored).toMatchObject({ content_signature: analysisContentHash(report) });
+        expect(await resolveStoredProgressiveReport(connection, "remote", stored, executionId)).toEqual(report);
         throw restore;
         });
         throw new Error("Diagnostic-only settlement fixture did not reach its rollback sentinel");
@@ -582,7 +583,8 @@ export async function verifyDiagnosticMixedPromotionRecovery(
     expect(await connection.execute(sql`SELECT raw.id FROM result_attempts raw WHERE raw.sim_job_id=${executionId}::uuid AND raw.aoa_deg<>0`)).toHaveLength(0);
     const [original] = await connection.execute(sql`SELECT public.resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,content_signature FROM progressive_remote_reports
       WHERE sim_job_id=${executionId}::uuid AND sequence=${early.sequence}`);
-    expect(original).toMatchObject({ report: early, content_signature: analysisContentHash(early) });
+    expect(original).toMatchObject({ content_signature: analysisContentHash(early) });
+    expect(await resolveStoredProgressiveReport(connection, "remote", original, executionId)).toEqual(early);
     throw restore;
     });
     throw new Error("Promotion-custody fixture did not reach its rollback sentinel");

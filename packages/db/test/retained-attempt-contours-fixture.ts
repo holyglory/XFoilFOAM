@@ -8,7 +8,7 @@ import { assertAttemptSourcePins, loadAttemptSourcePins, prepareAttemptSources }
 import { readProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
 import { progressiveRetentionReader } from "../src/progressive-remote-retention";
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
-import type { ProgressiveRemoteReport } from "../src/progressive-remote-report";
+import { resolveStoredProgressiveReport } from "../src/progressive-report-reader";
 import {
   prepareRetainedAttemptContourScope,
   registerRetainedAttemptContours,
@@ -171,6 +171,21 @@ async function protectedState(db: DB, input: RetainedAttemptContourImportInput) 
   return state;
 }
 
+async function readOriginalContourReport(db: DB, input: RetainedAttemptContourImportInput) {
+  const { delivery, receipt } = input.scope;
+  // `report` is also a JSONB column: passing an unqualified alias can pass
+  // that envelope instead of the storage row. Cold headers also require the
+  // genuine archive reader and the original signed sequence/signature.
+  const [stored] = await db.execute(sql`SELECT public.resolve_progressive_report(to_jsonb(r.*)) AS report,r.content_signature
+    FROM progressive_remote_reports r WHERE r.sim_job_id=${delivery.engineJobId}::uuid
+      AND r.sequence=${receipt.sequence} AND r.content_signature=${delivery.progressiveEvidence.reportContentSignature}`);
+  expect(stored).toMatchObject({ content_signature: delivery.progressiveEvidence.reportContentSignature });
+  const report = await resolveStoredProgressiveReport(db, "remote", stored, delivery.engineJobId);
+  expect(report).toMatchObject({ version: 1, executionId: delivery.engineJobId,
+    solverId: delivery.solverId, promiseId: delivery.promiseId, sequence: receipt.sequence });
+  return report;
+}
+
 /** Real SQL source registration/readback, with the same closed receipt and
  * archive as the importer. No asserted source hash substitutes for ownership. */
 async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImportInput) {
@@ -234,9 +249,7 @@ async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImpor
     await expect(readRetainedContourSource(racing, input)).rejects.toThrow();
     expect(await rows(connection)).toEqual(stored);
     await rollback(connection, "DB registered-source report alias", async aliasConnection => {
-      const [original] = await aliasConnection.execute(sql`SELECT public.resolve_progressive_report(to_jsonb(report)) AS report
-        FROM progressive_remote_reports report WHERE sim_job_id=${s.delivery.engineJobId}::uuid AND sequence=${s.receipt.sequence}`);
-      const report = structuredClone(original.report) as ProgressiveRemoteReport;
+      const report = structuredClone(await readOriginalContourReport(aliasConnection, input));
       report.sequence++;
       const published = await storeProgressiveRemoteReport(aliasConnection, { executionId: report.executionId,
         solverId: report.solverId, promiseId: report.promiseId, report });
@@ -504,9 +517,7 @@ export async function verifyRetainedAttemptContourInventory(
     // A genuinely signed later report may repeat the same point. It cannot
     // alias the original immutable receipt sequence or its archive identity.
     await rollback(db, "DB import signed-report alias", async connection => {
-      const [stored] = await connection.execute(sql`SELECT public.resolve_progressive_report(to_jsonb(r)) AS report
-        FROM progressive_remote_reports r WHERE sim_job_id=${s.delivery.engineJobId}::uuid AND sequence=${s.receipt.sequence}`);
-      const alias = structuredClone(stored.report) as ProgressiveRemoteReport;
+      const alias = structuredClone(await readOriginalContourReport(connection, input));
       alias.sequence++;
       const published = await storeProgressiveRemoteReport(connection, { executionId: alias.executionId,
         solverId: alias.solverId, promiseId: alias.promiseId, report: alias });
