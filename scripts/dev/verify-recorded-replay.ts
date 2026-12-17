@@ -93,27 +93,30 @@ function sanitizedReason(error: unknown): string {
 
 async function main(): Promise<void> {
   // The real reader authenticates every file against the pinned manifest,
-  // verifies provenance/times, and validates PNG pixels and MP4 avc1/avcC AVC.
+  // verifies provenance/times, and validates PNG scanlines and MP4 avc1/avcC AVC samples.
   // Diagnostic replay does not assess or alter scientific eligibility.
   const proof = await readRecordedDiagnosticProof(INPUT);
   requireReplay(proof.manifestSha256 === INPUT.expectedManifestSha256, "manifest SHA-256 differs from the explicit pin");
   requireReplay(proof.frameCount === 2, "expected exactly two recorded source frames");
-  requireReplay(proof.files.length === FIELDS.length * 2, "expected exactly eight PNG/MP4 pairs");
+  requireReplay(proof.files.length === FIELDS.length * 2, "expected exactly sixteen media files (eight PNG/MP4 pairs)");
 
   for (const field of FIELDS) {
     for (const kind of ["image", "video"] as const) {
       const matches = proof.files.filter(file => file.field === field && file.kind === kind);
       const file = matches[0];
       requireReplay(matches.length === 1 && file, `expected exactly one ${kind} for ${field}`);
-      requireReplay(file.width === 900 && file.height === 600, `expected 900x600 ${kind} for ${field}`);
       if (kind === "image") {
-        // A PNG is the matching latest-time still, not a two-frame sequence.
+        // diagnostic_media.py saves the latest-time 9x6-inch still at 110 dpi.
+        requireReplay(file.width === 990 && file.height === 660, `expected 990x660 PNG still for ${field}`);
         requireReplay(file.mimeType === "image/png" && file.frameCount === 1 && file.durationS === null,
           `expected one-frame PNG still for ${field}`);
       } else {
+        // images.write_animation_mp4 uses 9x6 inches at 100 dpi. The pinned
+        // replay holds each of its two recorded frames for two playback seconds.
+        requireReplay(file.width === 900 && file.height === 600, `expected 900x600 MP4 for ${field}`);
         requireReplay(file.mimeType === "video/mp4" && file.frameCount === 2
-          && file.durationS !== null && Number.isFinite(file.durationS) && file.durationS > 0,
-        `expected two-frame H.264 MP4 for ${field}`);
+          && file.durationS !== null && Number.isFinite(file.durationS) && file.durationS === 4,
+        `expected two-frame, four-second H.264 MP4 for ${field}`);
       }
     }
   }
