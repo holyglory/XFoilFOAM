@@ -31,7 +31,7 @@ import {
   isDiskPressureEmergency,
   refreshDiskAdmission,
 } from "./disk-admission";
-import { configuredAdmissionFencePolicy } from "./config";
+import { configuredAdmissionFencePolicy, configuredDeploymentRole } from "./config";
 import { admitProgressiveCfdBatch } from "./progressive-admission";
 import { submitPendingPointCorrectionFastRequest } from "./urans-ladder";
 import { engineProgressiveCapabilities } from "./engine-capabilities";
@@ -799,7 +799,12 @@ export async function tick(
     !admissionFenced &&
     diskAdmission.allowed &&
     inFlightJobs < state.maxConcurrentJobs;
-  if ((!admissionEligible && !remediationDue) || engineBackoffActive()) {
+  const remoteCandidateEligible =
+    configuredDeploymentRole() === "remote-solver" &&
+    state.enabled && !admissionFenced && !admissionFenceGuardFailed &&
+    remoteAdmissionReady && diskAdmission.candidateFallbackEligible === true &&
+    inFlightJobs < state.maxConcurrentJobs;
+  if ((!admissionEligible && !remoteCandidateEligible && !remediationDue) || engineBackoffActive()) {
     await markTickCompleted(db);
     return;
   }
@@ -824,7 +829,7 @@ export async function tick(
     admissionFenced =
       admissionFenced || remediatedFence.blocked || remediatedFence.guardFailed;
   }
-  if (!admissionEligible || admissionFenced || meshRecoveryVersion == null) {
+  if ((!admissionEligible && !remoteCandidateEligible) || admissionFenced || meshRecoveryVersion == null) {
     await markTickCompleted(db);
     return;
   }
@@ -835,7 +840,12 @@ export async function tick(
       kind: "allow",
       meshRecoveryVersion,
       uransRecoveryVersion,
+      ...(remoteCandidateEligible ? { diskCandidateFallback: true } : {}),
     });
+  }
+  if (!admissionEligible) {
+    await markTickCompleted(db);
+    return;
   }
   if (uransRecoveryVersion != null)
     await submitPendingPointCorrectionFastRequest(
