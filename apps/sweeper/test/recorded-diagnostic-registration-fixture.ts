@@ -7,9 +7,12 @@ import { deflateSync } from "node:zlib";
 import { CRC32C, Storage } from "@google-cloud/storage";
 import { eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
+import { analysisContentHash, createAnalysisTarget } from "@aerodb/db";
+import { attemptDigestColumns, originalAttemptDigest } from "@aerodb/db/attempt-evidence-digest";
 import type { DB } from "@aerodb/db/client";
 import * as schema from "@aerodb/db/schema";
-import { ensureSimulationPresetRevision } from "@aerodb/db/simulation-setup";
+import { validateProgressiveExecutionStopProof } from "@aerodb/db/progressive-cfd-settlement";
+import { ensureSimulationPresetRevision, type SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
 import { createAcceptedPrecalcAttemptFixture } from "@aerodb/db/test-fixtures";
 import type { VerifyRemoteEvidenceManifestRequest, VerifyRemoteEvidenceManifestResponse } from "@aerodb/engine-client";
 import { withRepairedPreciseMediaFixture } from "../../../packages/db/test/progressive-publication-recovery-fixture";
@@ -20,6 +23,7 @@ import { registerRecordedDiagnosticMedia, type RecordedDiagnosticRegistrationOpt
 
 export const diagnosticSha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 export const diagnosticGeneration = "9007199254740993123";
+const queuedActiveSeconds = 12548.5;
 
 function u32(value: number) { const bytes = Buffer.alloc(4); bytes.writeUInt32BE(value); return bytes; }
 function u16(value: number) { const bytes = Buffer.alloc(2); bytes.writeUInt16BE(value); return bytes; }
@@ -132,6 +136,7 @@ async function setup(db: DB, prefix: string) {
 
 type FixtureOptions = {
   queuedOrigin?: boolean;
+  queuedUnitAoaDeg?: number;
   rawFields?: string[];
   renderedFields?: string[];
   singleState?: boolean;
@@ -176,7 +181,8 @@ async function createFixture(db: DB, directory: string, options: FixtureOptions)
     methodKey: "openfoam.urans", solverImplementationId: revision.solverImplementationId,
     status: "failed", source: options.queuedOrigin ? "queued" : "solved", regime: "urans", unsteady: true, validForPolar: false, converged: false,
     ...(options.queuedOrigin ? { cl: -0.4, cd: 0.02, cm: -0.03 } : {}),
-    error: "isolated integration fixture: interrupted URANS", evidencePayload: { fidelity: "urans_full", fixture: prefix } }).returning();
+    error: "isolated integration fixture: interrupted URANS", evidencePayload: { fidelity: "urans_full", fixture: prefix,
+      ...(options.queuedOrigin ? { solver_active_seconds: queuedActiveSeconds, solver_budget: { exhausted: false } } : {}) } }).returning();
   await db.insert(schema.forceHistory).values({ resultId: result.id, resultAttemptId: attemptId,
     t: [0, 1.25, 2.5], cl: [-0.3, -0.5, -0.4], cd: [0.02, 0.03, 0.02], cm: [-0.02, -0.04, -0.03] });
   const times = options.singleState ? ["1.2500"] : ["1.2500", "2.5"];
@@ -231,6 +237,68 @@ async function createFixture(db: DB, directory: string, options: FixtureOptions)
   return { db, directory, resultId: result.id, attemptId, selectedAttemptId, selectedResultId: selectedResult.id, jobId, selectedJobId,
     referenceChordM: revision.referenceLengthM, speedMps, airfoilId: foil.id, revisionId: revision.id,
     archiveId: archive.id, blobId: blob.id, bundleId: bundle.id, manifestId: manifest.id, uploadId, times, rawFields, manifestBytes, remote };
+}
+
+type RegistrationScope = Parameters<Parameters<typeof withRepairedPreciseMediaFixture>[2]>[1];
+
+// The repair fixture describes a completed job. A queued-origin diagnostic
+// instead needs a finished failed owner, its original digest and a real stop
+// proof. Establish that state before inserting either immutable receipt.
+async function createQueuedOriginScope(db: DB, f: Awaited<ReturnType<typeof createFixture>>, options: FixtureOptions): Promise<RegistrationScope> {
+  const [epoch] = await db.execute(sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`);
+  if (!epoch) throw new Error("Recorded diagnostic fixture requires a current epoch");
+  const [source] = await db.execute(sql`SELECT ${attemptDigestColumns(sql`attempt`, true)},
+    foil.points,revision.snapshot FROM result_attempts attempt
+    JOIN airfoils foil ON foil.id=attempt.airfoil_id
+    JOIN simulation_preset_revisions revision ON revision.id=attempt.simulation_preset_revision_id
+    WHERE attempt.id=${f.attemptId}::uuid`);
+  const snapshot = source.snapshot as SimulationSetupSnapshot, digest = originalAttemptDigest(source);
+  if (!snapshot.material || !digest) throw new Error("Recorded diagnostic fixture requires the original material and attempt digest");
+  const target = createAnalysisTarget({ airfoilId: f.airfoilId, points: source.points as Array<{ x: number; y: number }>, snapshot,
+    material: { ...snapshot.material, speedOfSound: snapshot.material.speedOfSound ?? null },
+    transition: { model: "fully_turbulent", nCrit: 9, upper: 0, lower: 0 }, branch: "increasing" });
+  const campaignId = randomUUID(), planRevisionId = randomUUID(), generationId = randomUUID(), workId = randomUUID();
+  const unitId = randomUUID(), token = randomUUID(), epochId = String(epoch.id);
+  const recipe = { selection: { solver: "pimpleFoam", regime: "urans" }, fidelity: "urans_full" };
+  const recipeId = analysisContentHash({ sourceRevisionId: f.revisionId, recipe });
+  await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,status)
+    VALUES(${campaignId}::uuid,${campaignId},'Recorded failed precise diagnostic',${campaignId},'active')`);
+  await db.execute(sql`INSERT INTO sim_campaign_plan_revisions(id,campaign_id,revision_number,kind,plan,summary)
+    VALUES(${planRevisionId}::uuid,${campaignId}::uuid,1,'initial','{}','{}')`);
+  await db.execute(sql`UPDATE sim_campaigns SET current_plan_revision_id=${planRevisionId}::uuid WHERE id=${campaignId}::uuid`);
+  await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,stage,status)
+    VALUES(${generationId}::uuid,${epochId}::uuid,${campaignId}::uuid,${planRevisionId}::uuid,${generationId},
+      ${analysisContentHash({ targetId: target.signature, angles: [-4], recipeId })},3,'active')`);
+  await db.execute(sql`INSERT INTO polar_analysis_targets(id,airfoil_id,physical)
+    VALUES(${target.signature},${f.airfoilId}::uuid,${JSON.stringify(target.physical)}::jsonb)`);
+  await db.execute(sql`INSERT INTO progressive_generation_targets(generation_id,target_id,revision_id,angles,recipes)
+    VALUES(${generationId}::uuid,${target.signature},${f.revisionId}::uuid,ARRAY[-4]::float8[],${JSON.stringify({ precise: recipe })}::jsonb)`);
+  await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+    VALUES(${workId}::uuid,${generationId}::uuid,${target.signature},3,'gap')`);
+  await db.execute(sql`INSERT INTO progressive_cfd_execution_recipes(id,source_revision_id,recipe,execution_revision_id)
+    VALUES(${recipeId},${f.revisionId}::uuid,${JSON.stringify(recipe)}::jsonb,${f.revisionId}::uuid)`);
+  await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,
+    active_budget_seconds,active_seconds,state,attempts,error)
+    VALUES(${unitId}::uuid,${workId}::uuid,${options.queuedUnitAoaDeg ?? -4},0,'precise',${JSON.stringify(recipe)}::jsonb,
+      'original precise calculation','recorded-diagnostic-fixture',32400,${queuedActiveSeconds},'gap',1,'interrupted URANS')`);
+  await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,sim_job_id,
+    started_at,lease_until,outcome,active_seconds,finished_at,error)
+    VALUES(${token}::uuid,${unitId}::uuid,'original precise owner',${recipeId},${f.jobId}::uuid,
+      clock_timestamp()-interval '4 hours',clock_timestamp()-interval '15 minutes','failed',${queuedActiveSeconds},
+      clock_timestamp()-interval '10 minutes','interrupted URANS')`);
+  const request = { setupSnapshot: snapshot, progressive: { executionId: f.jobId, epochId, generationId,
+    targetId: target.signature, stage: 3, recipeId, tokens: [token] }, engineRequest: { execution_id: f.jobId } };
+  await db.execute(sql`UPDATE sim_jobs SET campaign_id=${campaignId}::uuid,status='failed',engine_state='failed',
+    request_payload=${JSON.stringify(request)}::jsonb WHERE id=${f.jobId}::uuid`);
+  await db.execute(sql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds,budget_guard_exhausted)
+    VALUES(${token}::uuid,${f.attemptId}::uuid,${digest},${queuedActiveSeconds},false)`);
+  const proof = { version: 1 as const, job_id: f.jobId, execution_stopped: true as const, producer_stopped: true as const,
+    namespace_verified: true as const, remaining: [], error: null, fence: "terminal_result" as const,
+    ownership_basis: "recorded_execution_namespace" as const, observed_at: new Date().toISOString() };
+  validateProgressiveExecutionStopProof(proof);
+  await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+    VALUES(${f.jobId}::uuid,${f.jobId},${epochId}::uuid,${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},${proof.observed_at}::timestamptz)`);
+  return { campaignId, planRevisionId, generationId, epochId, recoveries: [], units: [{ id: unitId, token, resultAttemptId: f.attemptId, workId }] };
 }
 
 async function attachMedia(f: Awaited<ReturnType<typeof createFixture>>, renderedFields?: string[]) {
@@ -319,7 +387,7 @@ async function transport(f: Awaited<ReturnType<typeof createFixture>>) {
 }
 
 export type RecordedRegistrationFixture = Awaited<ReturnType<typeof createFixture>> & Awaited<ReturnType<typeof attachMedia>> &
-  Awaited<ReturnType<typeof transport>> & { scope: Parameters<Parameters<typeof withRepairedPreciseMediaFixture>[2]>[1] };
+  Awaited<ReturnType<typeof transport>> & { scope: RegistrationScope };
 
 /** Real PostgreSQL rows and savepoints, always rolled back. This does not
  * launch campaigns, mutate global policy, or retain fixture archive/media rows.
@@ -330,18 +398,14 @@ export async function withRecordedRegistrationFixture(db: DB, verify: (fixture: 
   try {
     await db.transaction(async rawTx => {
       const tx = rawTx as unknown as DB, f = await createFixture(tx, directory, options);
-      await withRepairedPreciseMediaFixture(tx, [f.attemptId], async (connection, scope) => {
+      const verifyScope = async (connection: DB, scope: RegistrationScope) => {
         await connection.execute(sql`UPDATE sim_jobs SET request_payload=request_payload || jsonb_build_object('setupSnapshot',revision.snapshot)
           FROM simulation_preset_revisions revision WHERE sim_jobs.id=${f.jobId}::uuid AND revision.id=sim_jobs.simulation_preset_revision_id`);
-        if (options.queuedOrigin) {
-          await connection.execute(sql`UPDATE sim_jobs SET status='failed',engine_state='failed' WHERE id=${f.jobId}::uuid`);
-          await connection.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=12548.5 WHERE token=${scope.units[0].token}::uuid`);
-          await connection.execute(sql`UPDATE progressive_cfd_evidence SET solver_active_seconds=12548.5 WHERE result_attempt_id=${f.attemptId}::uuid`);
-          await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=12548.5 WHERE id=${scope.units[0].id}::uuid`);
-        }
         const fixture = { ...f, db: connection }, media = await attachMedia(fixture, options.renderedFields);
         await verify({ ...fixture, ...media, ...await transport(fixture), scope });
-      });
+      };
+      if (options.queuedOrigin) await verifyScope(tx, await createQueuedOriginScope(tx, f, options));
+      else await withRepairedPreciseMediaFixture(tx, [f.attemptId], verifyScope);
       throw rollback;
     }, { isolationLevel: "serializable" });
   } catch (error) { if (error !== rollback) throw error; }
