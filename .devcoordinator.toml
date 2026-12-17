@@ -1201,7 +1201,7 @@ timeout_seconds=28800
 [[test.local-steady-startup.check]]
 name="startup-and-adjacent-contracts"
 tier="development"
-command=["/bin/bash","scripts/dev/narrow-check.sh","startup-contracts"]
+command=["/home/holyglory/XFoilFOAM/.venv/bin/python","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/XFoilFOAM/.venv/bin/python","-m","pytest","tests/test_local_steady_startup.py","tests/test_compressible_execution.py","tests/test_rans_hold_continuation.py","tests/test_retention.py","tests/test_local_steady_convergence.py","tests/test_material_domain.py","tests/test_oscillating_steady.py","tests/test_mach3_failure_reproduction.py","-q"]
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 
 [[test.local-steady-startup.check]]
@@ -6719,10 +6719,16 @@ timeout_seconds=4800
 
 # Opt-in read-only proof of operator-provided media; no native run or services.
 [test.recorded-replay]
-timeout_seconds=180
+timeout_seconds=900
+[[test.recorded-replay.check]]
+name="workspace"
+tier="development"
+timeout_seconds=600
+command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]
 [[test.recorded-replay.check]]
 name="pinned-ag09-proof"
 tier="development"
+requires=["workspace"]
 timeout_seconds=180
 env={TSX_DISABLE_CACHE="1"}
 command=["/usr/bin/corepack","pnpm","exec","node","--import","tsx","scripts/dev/verify-recorded-replay.ts"]
