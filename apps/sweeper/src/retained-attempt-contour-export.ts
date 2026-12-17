@@ -446,12 +446,16 @@ export function applyRetainedAttemptContourExport(db: DB, request: RetainedAttem
       await response.body?.cancel().catch(() => {});
       return new Response(null, { status: response.status, headers: response.headers });
     };
+    // Node's RequestInit omits the standard cache option in some type versions.
+    // Keep the runtime option and explicit proxy directives on every retry.
+    const transferInit: RequestInit & { cache: "no-store" } = {
+      method: "POST", redirect: "error", cache: "no-store", signal,
+      headers: { "content-type": "application/json", "cache-control": "no-store, no-cache", pragma: "no-cache",
+        "x-xfoilfoam-solver-token": String(owner.auth_token) },
+      body: canonicalAnalysisJson(prepared.inventory),
+    };
     const response = await fetchProgressiveRemote(boundedFetcher,
-      `${prepared.baseUrl}/progressive-executions/${prepared.receipt.executionId}/retained-contour-source`, {
-        method: "POST", redirect: "error", cache: "no-store", signal,
-        headers: { "content-type": "application/json", "x-xfoilfoam-solver-token": String(owner.auth_token) },
-        body: canonicalAnalysisJson(prepared.inventory),
-      });
+      `${prepared.baseUrl}/progressive-executions/${prepared.receipt.executionId}/retained-contour-source`, transferInit);
     const stored = await boundedResponse(response, signal);
     return { version: 1, kind: "retained-attempt-contour-export-applied", dryRunSignature: expectedSignature,
       requestSha256: prepared.receipt.requestSha256, sourceSha256: stored.sourceSha256, executionId: prepared.receipt.executionId,

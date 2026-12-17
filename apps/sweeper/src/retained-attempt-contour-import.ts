@@ -16,7 +16,7 @@ import type { DB } from "@aerodb/db/client";
 import { analysisContentHash, canonicalAnalysisJson } from "@aerodb/db/analysis-target";
 import { parseEvidenceManifest, manifestMemberSetSha256 } from "@aerodb/db/evidence-archive-manifest";
 import { prepareProgressiveRemoteEvidence } from "@aerodb/db/progressive-remote-evidence";
-import { canonicalReportJson, parseReportJson, type ReportJson } from "@aerodb/db/progressive-report-archive";
+import { canonicalReportJson, parseReportJson, ReportJsonNumber, type ReportJson } from "@aerodb/db/progressive-report-archive";
 import {
   prepareRetainedAttemptContourScope, registerRetainedAttemptContours, readRetainedAttemptContours, readRetainedContourSource,
   type RetainedAttemptContourImportInput,
@@ -132,6 +132,16 @@ function requireImport(condition: unknown, message: string): asserts condition {
   if (!condition) throw new RetainedContourOperatorError("inventory-conflict", `Original retained contour import: ${message}`);
 }
 
+function isReportObject(value: ReportJson | undefined): value is Record<string, ReportJson> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof ReportJsonNumber);
+}
+
+function matchesReportNumber(value: ReportJson | undefined, expected: number): boolean {
+  // Compare exact numeric identities without rounding the original token.
+  return value instanceof ReportJsonNumber && Number.isFinite(expected) &&
+    canonicalReportJson(value) === canonicalAnalysisJson(expected);
+}
+
 function exactKeys(value: unknown, keys: readonly string[]): asserts value is Record<string, unknown> {
   requireImport(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === keys.length &&
     keys.every((key) => Object.hasOwn(value, key)), "unexpected operator inventory shape");
@@ -176,24 +186,24 @@ function copiedInventory(value: RetainedContourImportInventory): RetainedContour
   return freeze(copy);
 }
 
-function pointerRecord(document: unknown, pointer: string) {
+function pointerRecord(document: ReportJson, pointer: string) {
   requireImport(pointer === "" || pointer.startsWith("/"), "proof must use an exact JSON pointer");
-  let value = document;
+  let value: ReportJson | undefined = document;
   for (const raw of pointer === "" ? [] : pointer.slice(1).split("/")) {
     requireImport(!/~(?![01])/.test(raw), "invalid proof pointer escape");
     const key = raw.replace(/~1/g, "/").replace(/~0/g, "~");
-    requireImport(!["__proto__", "prototype", "constructor"].includes(key) && value && typeof value === "object" &&
+    requireImport(!["__proto__", "prototype", "constructor"].includes(key) && (isReportObject(value) || Array.isArray(value)) &&
       (!Array.isArray(value) || /^(0|[1-9][0-9]*)$/.test(key)) && Object.hasOwn(value, key), "original media identity is absent from the retained document");
-    value = (value as Record<string, unknown>)[key];
+    value = Array.isArray(value) ? value[Number(key)] : value[key];
   }
-  requireImport(value && typeof value === "object" && !Array.isArray(value), "original media proof must select a complete identity record");
-  return value as Record<string, unknown>;
+  requireImport(isReportObject(value), "original media proof must select a complete identity record");
+  return value;
 }
 
 function assertOriginalMedia(inventory: RetainedContourOperatorInventory, documents: Record<RetainedContourMediaProof["document"], ReportJson>) {
-  const matches = (record: Record<string, unknown>, expected: Record<string, unknown>) =>
+  const matches = (record: Record<string, ReportJson>, expected: Record<string, unknown>) =>
     Object.entries(expected).every(([key, value]) => Object.hasOwn(record, key) &&
-      canonicalReportJson(record[key] as ReportJson) === canonicalReportJson(parseReportJson(canonicalAnalysisJson(value))));
+      canonicalReportJson(record[key]!) === canonicalReportJson(parseReportJson(canonicalAnalysisJson(value))));
   const records = inventory.input.images.map((image) => {
     const proof = inventory.mediaProofs.find((candidate) => candidate.remoteMediaId === image.remoteMediaId);
     requireImport(proof, "original media proof does not own this inventory image");
@@ -204,14 +214,14 @@ function assertOriginalMedia(inventory: RetainedContourOperatorInventory, docume
     if (Object.hasOwn(record, "originalSource") || Object.hasOwn(record, "retainedMedia")) {
       const source = record.originalSource;
       const media = record.retainedMedia;
-      requireImport(source && typeof source === "object" && !Array.isArray(source) &&
-        matches(source as Record<string, unknown>, { ...owner, executionId: inventory.input.scope.delivery.engineJobId,
+      requireImport(isReportObject(source) &&
+        matches(source, { ...owner, executionId: inventory.input.scope.delivery.engineJobId,
           caseSlug: inventory.input.scope.delivery.engineCaseSlug, aoaDeg: inventory.input.scope.delivery.aoaDeg }) &&
         Array.isArray(media) && media.length === 8 && inventory.input.images.every((expected) =>
-          media.filter((candidate) => candidate && typeof candidate === "object" && !Array.isArray(candidate) &&
-            matches(candidate as Record<string, unknown>, { ...expected }) &&
+          media.filter((candidate) => isReportObject(candidate) &&
+            matches(candidate, { ...expected }) &&
             Object.entries(owner).every(([key, value]) => !Object.hasOwn(candidate, key) ||
-              canonicalReportJson((candidate as Record<string, ReportJson>)[key]!) === canonicalReportJson(parseReportJson(canonicalAnalysisJson(value))))).length === 1),
+              canonicalReportJson(candidate[key]!) === canonicalReportJson(parseReportJson(canonicalAnalysisJson(value))))).length === 1),
       "retained original inventory group differs from its exact source owner or eight original media records");
     } else {
       requireImport(matches(record, { ...owner, ...image }),
@@ -234,11 +244,11 @@ async function authenticatedSource(db: DB, input: RetainedAttemptContourImportIn
 }
 
 function assertRegisteredSourceManifest(input: RetainedAttemptContourImportInput, manifest: ReportJson) {
-  requireImport(manifest && typeof manifest === "object" && !Array.isArray(manifest), "original manifest must be an object");
+  requireImport(isReportObject(manifest), "original manifest must be an object");
   const media = manifest.media;
-  requireImport(media && typeof media === "object" && !Array.isArray(media), "original manifest has no media declaration");
+  requireImport(isReportObject(media), "original manifest has no media declaration");
   const instantaneous = media.instantaneous;
-  requireImport(instantaneous && typeof instantaneous === "object" && !Array.isArray(instantaneous) &&
+  requireImport(isReportObject(instantaneous) &&
     Object.keys(instantaneous).length === 8 && input.images.length === 8 &&
     input.images.every((image) => Object.hasOwn(instantaneous, image.field)),
   "original manifest must declare exactly the eight authenticated instantaneous fields");
@@ -358,9 +368,10 @@ async function prepare(db: DB, value: RetainedContourImportInventory, options: R
   let mediaProofSha256: string;
   if ("sourceProof" in inventory) {
     assertRegisteredSourceManifest(inventory.input, manifest);
-    requireImport(manifest && typeof manifest === "object" && !Array.isArray(manifest) &&
-      manifest.aoaDeg === inventory.input.scope.delivery.aoaDeg && manifest.speedMps === source.polar.speed &&
-      manifest.chordM === source.polar.chord && manifest.unsteady === false,
+    requireImport(isReportObject(manifest) &&
+      matchesReportNumber(manifest.aoaDeg, inventory.input.scope.delivery.aoaDeg) &&
+      matchesReportNumber(manifest.speedMps, source.polar.speed) &&
+      matchesReportNumber(manifest.chordM, source.polar.chord) && manifest.unsteady === false,
     "original manifest differs from the authenticated physical point");
     mediaProofSha256 = inventory.sourceProof.sourceSha256;
   } else {

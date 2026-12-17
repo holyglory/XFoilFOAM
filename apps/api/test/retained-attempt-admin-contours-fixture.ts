@@ -42,6 +42,16 @@ export async function verifyRetainedAttemptAdminContours(
     promise: [...await db.execute(sql`SELECT to_jsonb(p) AS row FROM sync_sweep_promises p WHERE id=${s.delivery.promiseId}::uuid`)],
     media: [...await db.execute(sql`SELECT to_jsonb(m) AS row FROM result_media m WHERE result_id=${s.resultId}::uuid ORDER BY id`)],
     receipt: [...await db.execute(sql`SELECT to_jsonb(r) AS row FROM progressive_remote_evidence_receipts r WHERE result_attempt_id=${s.resultAttemptId}::uuid`)],
+    classifications: [...await db.execute(sql`SELECT to_jsonb(c) AS row FROM result_classifications c
+      WHERE c.result_attempt_id IN (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid) ORDER BY c.result_attempt_id`)],
+    canonicalSelections: [...await db.execute(sql`SELECT to_jsonb(c) AS row FROM result_canonical_selections c
+      WHERE c.result_id=${s.resultId}::uuid ORDER BY c.id`)],
+    cfdEvidence: [...await db.execute(sql`SELECT to_jsonb(e) AS row FROM progressive_cfd_evidence e
+      WHERE e.result_attempt_id IN (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid) ORDER BY e.result_attempt_id`)],
+    evidenceReuses: [...await db.execute(sql`SELECT to_jsonb(e) AS row FROM progressive_cfd_evidence_reuses e
+      WHERE e.source_result_attempt_id IN (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid) ORDER BY e.successor_unit_id`)],
+    polarModelEvidence: [...await db.execute(sql`SELECT to_jsonb(e) AS row FROM progressive_polar_model_evidence e
+      WHERE e.result_attempt_id IN (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid) ORDER BY e.model_id`)],
   });
   try {
     process.env.ADMIN_AUTH_REQUIRED = "true";
@@ -54,6 +64,18 @@ export async function verifyRetainedAttemptAdminContours(
     await registerRoutes(app);
     await registerSyncRoutes(app);
     const before = await state();
+    expect(before.classifications).toEqual([]);
+    expect(before.canonicalSelections).toEqual([]);
+    expect(before.cfdEvidence).toEqual([]);
+    expect(before.evidenceReuses).toEqual([]);
+    expect(before.polarModelEvidence).toEqual([]);
+    const [result] = await db.execute(sql`SELECT status,current_result_attempt_id
+      FROM results WHERE id=${s.resultId}::uuid`);
+    expect(result).toEqual({ status: "pending", current_result_attempt_id: null });
+    const [attempt] = await db.execute(sql`SELECT status,source,converged,stalled,regime,unsteady,valid_for_polar
+      FROM result_attempts WHERE id=${s.resultAttemptId}::uuid`);
+    expect(attempt).toEqual({ status: "done", source: "solved", converged: true, stalled: false,
+      regime: "urans", unsteady: false, valid_for_polar: true });
     const headers = { cookie: `${COOKIE_NAME}=${signSession("operator@example.test")}` };
     await verifyRetainedContourSourceSync(db, app, input, headers);
     const first = source.images[0];
@@ -91,8 +113,10 @@ export async function verifyRetainedAttemptAdminContours(
       s.custody.remote.objectKey, input.provenance.reason]) expect(response.body).not.toContain(privateValue);
 
     const beforeInvalid = cloud.reads;
-    for (const invalid of [url(first.remoteMediaId, randomUUID()), url(first.remoteMediaId, s.resultId, randomUUID()),
-      url(first.remoteMediaId, s.resultId, s.delivery.remoteResultAttemptId), url(randomUUID())])
+    const invalidAttemptPaths = [url(first.remoteMediaId, randomUUID()), url(first.remoteMediaId, s.resultId, randomUUID()),
+      ...(s.resultAttemptId === s.delivery.remoteResultAttemptId ? [] : [url(first.remoteMediaId, s.resultId, s.delivery.remoteResultAttemptId)]),
+      url(randomUUID())];
+    for (const invalid of invalidAttemptPaths)
       expect((await app.inject({ url: invalid, headers })).statusCode).toBe(404);
     for (const invalid of [url(first.remoteMediaId, s.resultId, "0.00"), url("pressure"),
       `${url(first.remoteMediaId)}?bucket=${cloud.bucket}`, `${url(first.remoteMediaId)}?generation=9007199254740993124`,

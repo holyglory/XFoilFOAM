@@ -263,6 +263,8 @@ BEGIN
   AND retained->>'remoteResultId'=NEW.remote_result_id::text AND retained->>'remoteResultAttemptId'=NEW.remote_result_attempt_id::text,false) THEN
   RAISE EXCEPTION 'Retained contour input differs from its exact receipt and archive owners' USING ERRCODE='23503';
  END IF;
+ -- Attempt validity is immutable solver evidence, not a result selection.
+ -- Only unclassified pending cells with no selection may retain these images.
  PERFORM 1 FROM public.result_attempts a JOIN public.results r ON r.id=a.result_id
   AND r.airfoil_id=a.airfoil_id AND r.bc_id=a.bc_id AND r.aoa_deg=a.aoa_deg
   AND r.simulation_preset_revision_id=a.simulation_preset_revision_id
@@ -302,8 +304,9 @@ BEGIN
   AND manifest.result_id=r.id AND manifest.result_attempt_id=a.id AND manifest.kind='manifest'
   AND manifest.sha256=upload.manifest_sha256 AND manifest.byte_size=upload.manifest_byte_size
  WHERE a.id=NEW.result_attempt_id AND r.id=NEW.result_id AND j.id=NEW.sim_job_id
-  AND a.status='done' AND a.source='solved' AND a.regime='urans' AND a.converged AND NOT a.stalled AND NOT a.unsteady AND NOT a.valid_for_polar
-  AND r.current_result_attempt_id IS DISTINCT FROM a.id AND generation.retained_benchmark_campaign_id IS NULL AND NOT generation.benchmark_only
+  AND a.status='done' AND a.source='solved' AND a.regime='urans' AND a.converged AND NOT a.stalled AND NOT a.unsteady AND a.valid_for_polar
+  AND r.status='pending' AND r.current_result_attempt_id IS NULL
+  AND generation.retained_benchmark_campaign_id IS NULL AND NOT generation.benchmark_only
   AND j.status IN ('done','failed','cancelled') AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
   AND a.aoa_deg=(delivery->>'aoaDeg')::float8 AND a.engine_case_slug=delivery->>'engineCaseSlug'
   AND receipt.storage_only AND receipt.sequence=NEW.sequence AND receipt.point_content_signature=NEW.point_content_signature
@@ -321,7 +324,10 @@ BEGIN
    'manifestByteSize',upload.manifest_byte_size,'zstdLevel',upload.zstd_level,'bundledFileCount',upload.bundled_file_count)
   AND scope#>>'{custody,canonical,artifactId}'=upload.canonical_artifact_id::text
   AND (scope#>>'{custody,boundAt}')::timestamptz=date_trunc('milliseconds',upload.bound_at)
-  AND NOT EXISTS(SELECT FROM public.result_canonical_selections selected WHERE selected.result_attempt_id=a.id)
+  AND NOT EXISTS(SELECT FROM public.result_classifications classification
+   WHERE classification.result_id=r.id OR classification.result_attempt_id=a.id)
+  AND NOT EXISTS(SELECT FROM public.result_canonical_selections selected
+   WHERE selected.result_id=r.id OR selected.result_attempt_id=a.id)
   AND NOT EXISTS(SELECT FROM public.progressive_cfd_evidence evidence WHERE evidence.result_attempt_id=a.id)
   AND NOT EXISTS(SELECT FROM public.progressive_cfd_evidence_reuses evidence WHERE evidence.source_result_attempt_id=a.id)
   AND NOT EXISTS(SELECT FROM public.progressive_polar_model_evidence evidence WHERE evidence.result_attempt_id=a.id)
