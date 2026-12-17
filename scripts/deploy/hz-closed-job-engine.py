@@ -53,6 +53,40 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
 
+def terminal_rank_selection(scope):
+    terminal_ranks = scope.get("terminalRanks") is True
+    require("terminalRanks" not in scope or terminal_ranks, "invalid terminal-rank selection")
+    require(terminal_ranks == ("terminalRanksNativeSha256" in scope), "terminal-rank source binding differs")
+    if terminal_ranks:
+        preserved = scope.get("preserveSolver")
+        require(scope.get("standaloneSibling") is True and scope.get("keepMedia") is True and
+                scope.get("mode") in ("proof", "reclaim", "verify") and not scope.get("historicalRaw") and
+                scope.get("linkedContinuation") is None and isinstance(scope.get("id"), str) and
+                re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", scope["id"]) and
+                isinstance(preserved, str) and re.fullmatch(r"cases/[A-Za-z0-9_.-]+/transient_a[0-9]+", preserved) and
+                not any(part in (".", "..") for part in preserved.split("/")) and
+                isinstance(scope["terminalRanksNativeSha256"], str) and
+                re.fullmatch("[0-9a-f]{64}", scope["terminalRanksNativeSha256"]),
+                "terminal ranks require one named standalone keep-media preserved-solver operation without continuation links")
+        require((scope["mode"] == "proof" and scope.get("plan") is None) or
+                isinstance(scope.get("plan"), str) and re.fullmatch("[0-9a-f]{64}", scope["plan"]),
+                "terminal-rank reclaim and verification require the exact rank plan")
+    return terminal_ranks
+
+
+def terminal_rank_request(scope, req):
+    """Keep the ordinary replay, rank preview and exact rank apply distinct."""
+    require(type(req.get("step")) is int, "invalid terminal-rank step")
+    ordinary = (req["step"] == 1 and "terminalRanks" not in req and "expectedPlan" not in req and
+                not req.get("readbacks", []))
+    preview = (req["step"] == 2 and req.get("terminalRanks") is True and "expectedPlan" not in req and
+               not req.get("readbacks", []))
+    apply = (req["step"] == 3 and req.get("terminalRanks") is True and scope["mode"] == "reclaim" and
+             isinstance(scope.get("plan"), str) and re.fullmatch("[0-9a-f]{64}", scope["plan"]) and
+             req.get("expectedPlan") == scope["plan"])
+    require(ordinary or preview or apply, "operation differs from the authorized terminal-rank plan")
+
+
 def standalone_probe(runtime, job):
     """Read only the independent installed sweeper runtime and its shared lock paths."""
     require(isinstance(runtime, dict) and set(runtime) == {"witnessRevision", "witnessHashes", "moduleHashes",
@@ -109,14 +143,17 @@ def standalone_probe(runtime, job):
 
 def standalone_binding(scope):
     binding = scope["standaloneRuntime"]
+    helper_binding = {"sourceHelper": scope["sourceHelper"], "standaloneSibling": True,
+                      "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]}
+    if terminal_rank_selection(scope):
+        helper_binding.update(terminalRanks=True, terminalRanksNativeSha256=scope["terminalRanksNativeSha256"])
     require(set(binding) == {"sources", "sourceRevision", "deployedRevision", "containers", "deployLockInode", "probes"} and
             all(re.fullmatch("[0-9a-f]{40}", binding[k]) for k in ("sourceRevision", "deployedRevision")) and
             set(binding["probes"]) == {"worker", "gateway", "sweeper"} and
             set(binding["containers"]) == {"worker", "api", "sweeper", "node-api"} and
             fingerprint(binding) == scope["standaloneRuntimeSha256"] and
             re.fullmatch("[0-9a-f]{64}", scope["sourceHelper"]) and
-            fingerprint({"sourceHelper": scope["sourceHelper"], "standaloneSibling": True,
-                         "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]}) == scope["helper"],
+            fingerprint(helper_binding) == scope["helper"],
             "standalone signed runtime binding differs")
     for probe in binding["probes"].values():
         require(all(probe[k] == scope[k] for k in ("jobsInode", "jobInode", "lockInode")) and
@@ -130,8 +167,14 @@ def standalone_binding(scope):
     return binding
 
 
-def run_engine(scope, packet, source, settings):
+def run_engine(scope, packet, source, settings, terminal_rank_source=None):
     standalone = scope.get("standaloneSibling") is True
+    terminal_ranks = terminal_rank_selection(scope)
+    require(terminal_ranks == (terminal_rank_source is not None), "terminal-rank native source and operation differ")
+    if terminal_ranks:
+        require(isinstance(terminal_rank_source, str) and
+                hashlib.sha256(terminal_rank_source.encode()).hexdigest() == scope["terminalRanksNativeSha256"],
+                "terminal-rank native source differs from the signed candidate")
     require("standaloneSibling" not in scope or standalone, "invalid standalone runtime selection")
     require(standalone == ("standaloneRuntime" in scope), "standalone and gateway runtime profiles cannot be mixed")
     if standalone:
@@ -147,10 +190,16 @@ def run_engine(scope, packet, source, settings):
     require(req["id"] == scope["id"] and req["helper"] == scope["helper"] and req["mode"] == scope["mode"],
             "request does not belong to this maintenance operation")
     plan = req.get("expectedPlan")
-    require((plan is None and req["step"] == 1) or
-            (scope["mode"] == "reclaim" and plan == scope["plan"] and plan is not None and req["step"] == 2),
-            "operation differs from the authorized plan")
-    manifests, readbacks = req["manifests"], req["readbacks"]
+    if terminal_ranks:
+        terminal_rank_request(scope, req)
+        signed_state = fingerprint([scope, req, packet])
+    else:
+        require("terminalRanks" not in req, "terminal ranks were not explicitly authorized")
+        require((plan is None and req["step"] == 1) or
+                (scope["mode"] == "reclaim" and plan == scope["plan"] and plan is not None and req["step"] == 2),
+                "operation differs from the authorized plan")
+    manifests = req["manifests"]
+    readbacks = req.get("readbacks", []) if terminal_ranks else req["readbacks"]
     keep_media = scope.get("keepMedia") is True
     require((req.get("keepMedia") is True) == keep_media and
             all(("keepMedia" in manifest) == keep_media for manifest in manifests),
@@ -197,8 +246,9 @@ def run_engine(scope, packet, source, settings):
         info = os.fstat(descriptor)
         require(stat.S_ISREG(info.st_mode) and [info.st_dev, info.st_ino] == scope["lockInode"],
                 "gateway and worker execution locks differ")
-        if plan is None:
-            # Inspect holds the existing inode without creating a lock or writing an intent.
+        if plan is None or terminal_ranks:
+            # Rank calls retain this same exclusive lock through replay, preview or apply.
+            # Ordinary apply keeps its existing native guard below.
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -213,11 +263,37 @@ def run_engine(scope, packet, source, settings):
             module = types.ModuleType("airfoilfoam.closed_progressive_maintenance")
             module.__package__ = "airfoilfoam"
             exec(compile(source, "<closed-progressive-retention>", "exec"), module.__dict__)
-        result = module.reclaim_closed_progressive_files(root, req["manifests"], plan, req["readbacks"],
-                                                        lock_identity=scope["lockInode"], preserve_solver=preserved, linked_continuation=linked)
+        if terminal_ranks and req["step"] != 1:
+            rank_module = types.ModuleType("airfoilfoam.hz_terminal_rank_scratch")
+            rank_module.__package__ = "airfoilfoam"
+            exec(compile(terminal_rank_source, "<hz-terminal-rank-scratch>", "exec"), rank_module.__dict__)
+            result = rank_module.terminal_rank_scratch(root, manifests, preserved, plan,
+                                                       lock_identity=scope["lockInode"], readbacks=readbacks)
+            result = {**result, "preservedSolver": {"directory": preserved}}
+            require(scope.get("plan") is None or result.get("plan") == scope["plan"],
+                    "native terminal-rank preview differs from the pinned rank plan")
+            if scope["mode"] == "verify":
+                require(result.get("replayed") is True and result.get("remainingFiles") == 0 and
+                        stat.S_ISREG((root / rank_module._DONE).lstat().st_mode),
+                        "terminal-rank completion receipt or retired files changed")
+        else:
+            result = module.reclaim_closed_progressive_files(root, manifests, plan, readbacks,
+                                                            lock_identity=scope["lockInode"], preserve_solver=preserved, linked_continuation=linked)
+            if terminal_ranks:
+                require(result.get("replayed") is True and result.get("state") == "planned" and
+                        isinstance(result.get("plan"), str) and re.fullmatch("[0-9a-f]{64}", result["plan"]) and
+                        result.get("preservedSolver", {}).get("directory") == preserved,
+                        "terminal ranks require the intact completed ordinary sibling receipt")
         require(inode(lock) == scope["lockInode"], "execution lock was replaced")
         if standalone:
             standalone_binding(scope)
+        if terminal_ranks:
+            terminal_rank_request(scope, req)
+            require(fingerprint([scope, req, packet]) == signed_state and
+                    hmac.compare_digest(signature(token, "request", scope["nonce"], packet["body"]), packet["mac"]),
+                    "signed terminal-rank controls changed during the native call")
+            body = json.dumps({"id": scope["id"], "step": req["step"], "result": result}, separators=(",", ":"))
+            return {"body": body, "mac": signature(token, "response", scope["nonce"], body)}
     finally:
         os.close(descriptor)
     body = json.dumps({"id": scope["id"], "step": req["step"], "result": result}, separators=(",", ":"))
@@ -244,12 +320,24 @@ def main():
     from airfoilfoam.retention import JobRetentionRefused
     source = boot["native"]
     require(hashlib.sha256(source.encode()).hexdigest() == boot["nativeSha"], "native helper digest differs")
+    terminal_ranks = terminal_rank_selection(boot["scope"])
+    require(terminal_ranks == ("terminalRanksNative" in boot) == ("terminalRanksNativeSha" in boot),
+            "terminal-rank bootstrap source and operation differ")
+    if terminal_ranks:
+        require(boot["terminalRanksNativeSha"] == boot["scope"]["terminalRanksNativeSha256"] and
+                isinstance(boot["terminalRanksNative"], str) and
+                hashlib.sha256(boot["terminalRanksNative"].encode()).hexdigest() == boot["terminalRanksNativeSha"],
+                "terminal-rank bootstrap source differs from the signed candidate")
     def expired(*_):
         raise JobRetentionRefused("bounded native maintenance time expired")
     signal.signal(signal.SIGALRM, expired)
     signal.alarm(14*60)
     try:
-        reply = run_engine(boot["scope"], boot["packet"], source, get_settings())
+        if terminal_ranks:
+            reply = run_engine(boot["scope"], boot["packet"], source, get_settings(),
+                               terminal_rank_source=boot["terminalRanksNative"])
+        else:
+            reply = run_engine(boot["scope"], boot["packet"], source, get_settings())
     except JobRetentionRefused as exc:
         # Include the filed refusal, never a signed request or secret.
         print(json.dumps({"refused": str(exc)[:400]}))
