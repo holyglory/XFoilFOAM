@@ -527,7 +527,8 @@ async function createMh44Scope(db: DB, f: FixtureBase, rows: Mh44Rows): Promise<
     converged: !unit.failed, unsteady: true, stalled: unit.failed, first_order_fallback: false, strouhal: unit.failed ? 0.2 : 0.1,
     solver_active_seconds: unit.failed ? 12548.5 : 9000, method_key: "openfoam.urans", fidelity: "urans_full", images: {},
     solver_budget: { version: 1 as const, scope: "physical_case_v1" as const, limit_seconds: caseBudgetSeconds, exhausted: false },
-    error: unit.failed ? "MH44 recorded terminal URANS diagnostic" : null, failure_disposition: unit.failed ? "hard_solver" : undefined,
+    error: unit.failed ? "MH44 recorded terminal URANS diagnostic" : null,
+    ...(unit.failed ? { failure_disposition: "hard_solver" as const } : {}),
     evidence_artifacts: [] }));
   const proof = { version: 1 as const, job_id: f.jobId, execution_stopped: true as const, producer_stopped: true as const,
     namespace_verified: true as const, remaining: [], error: null, fence: "terminal_result" as const,
