@@ -16,8 +16,11 @@ import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { createClient, signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
   type DB, type ProgressiveEvidenceCustodyReceipt } from "@aerodb/db";
 import { NativeProcessorProbe, parseProcessorProbeArguments, probeProcessorWorkingFiles,
-  PROCESSOR_PROBE_URL, type ProcessorProbePins, type ProcessorProbeResult } from "../../sweeper/src/processor-working-file-probe";
+  PROCESSOR_PROBE_URL, type ProcessorProbePins, type ProcessorProbeResult,
+  type ProcessorRecoveryResult } from "../../sweeper/src/processor-working-file-probe";
 import type { ClosedProgressiveBackend, VerifiedArchiveRestore } from "../../sweeper/src/closed-progressive-retention";
+import type { ProcessorDeployedReaderReceipt, ProcessorDeployedReaderVerifier,
+  ProcessorReleaseMode } from "../../sweeper/src/processor-working-file-release";
 import { processorControlToken, processorFixtureToken, runProcessorRegistrationCli,
   type ProcessorRegistrationOutput, type ProcessorRegistrationValue } from "./processor-working-file-fixture";
 import { withArchiveFixture } from "../../sweeper/test/progressive-report-archive-fixture";
@@ -240,7 +243,7 @@ it("keeps journey diagnostics limited to fixed codes through bounded causes", ()
   expect(safeJourneyGuard(cyclic)).toBe("unclassified");
 });
 
-it("proves preview, registration and registered native reads across both gateways, preserving exact PG receipts and rejecting corruption or authority races", async () => {
+it("keeps registration, native reads, recovery and journaled release bound to exact PostgreSQL custody across both gateways", async () => {
   if (!process.env.DEVCOORDINATOR_RUN_ID || !process.env.DEVCOORDINATOR_DIAGNOSTICS_DIR)
     throw Error("Processor journey requires its registered isolated PostgreSQL/scratch check");
   // Check the actual pool again before the first fixture SQL access.
@@ -1670,7 +1673,7 @@ it("proves preview, registration and registered native reads across both gateway
         expect(result.ok).toBe(false);
         expect(await maintenanceInventory()).toEqual(before);
       }
-      function recoveryReceipt(applied: boolean, absent: typeof maintenanceFiles) {
+      function recoveryReceipt(applied: boolean, absent: typeof maintenanceFiles): ProcessorRecoveryResult {
         const bytes = absent.reduce((sum, row) => sum + row.byteSize, 0);
         return { version: 1, verified: true, applied, casePath: source.casePath,
           scopeSha256: request.scopeSha256, receiptSha256: request.receiptSha256,
@@ -1828,6 +1831,475 @@ it("proves preview, registration and registered native reads across both gateway
       expect(fullRestore.receipt).toEqual(recoveryReceipt(true, maintenanceFiles));
       await assertRestored(fullyAbsent, maintenanceFiles);
       expect((await registration()).registrations).toEqual(registeredCases);
+
+      // Exercise the new release operation against the SAME real PG authority,
+      // authenticated source frame and complete native case. The deployed-reader
+      // receipt below is explicitly a fixture, never deployment evidence. The
+      // installed peer must still refuse this unmounted scratch volume. For the
+      // remaining integration cases, enter its production _operation directly:
+      // only mount admission is outside that test boundary; both native locks,
+      // complete frame authentication, DB fences, immutable publication, fsyncs,
+      // leaf checks and journal replay all remain real.
+      const childProcessModule = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      let fixtureReleasePeer = false, journalInterrupt: "B" | "A" | undefined;
+      let releaseTransactions = 0, releaseNativeStarts = 0;
+      const releaseViolations: string[] = [];
+      const releaseChildren: { child: ReturnType<typeof spawn>; closed: Promise<void>; done: boolean }[] = [];
+      const releaseGuard = (condition: boolean, code: string) => {
+        if (!condition) { releaseViolations.push(code); throw Error("Processor release journey boundary was violated"); }
+      };
+      const noReleaseTransaction = () => releaseGuard(releaseTransactions === 0, "release-transaction-across-io");
+      const fixtureReleaseProgram = (interrupt: typeof journalInterrupt) => [
+        "import os,signal,sys", "from pathlib import Path",
+        "sys.path.insert(0,sys.argv.pop(1)); volume=Path(sys.argv.pop(1))",
+        "from airfoilfoam import processor_file_release_dispatch as dispatch",
+        "from airfoilfoam import processor_file_recovery as recovery",
+        "from airfoilfoam.processor_file_probe import DEADLINE_SECONDS,INTERRUPT_SIGNALS,_resource_guard,parse_pins,restored_processor_frame",
+        "def interrupted(signum,frame): raise RuntimeError('fixture interrupted')",
+        "for signum in INTERRUPT_SIGNALS: signal.signal(signum,interrupted)",
+        "signal.alarm(DEADLINE_SECONDS); _resource_guard()",
+        ...(interrupt ? [
+          "append=dispatch._Metadata.append",
+          "def interrupt_append(self,tag):",
+          " append(self,tag)",
+          ` if tag == ${JSON.stringify(interrupt)}.encode(): raise RuntimeError('fixture journal interruption')`,
+          "dispatch._Metadata.append=interrupt_append",
+        ] : []),
+        "try:",
+        " dispatch.custody.require(os.environ.get('AIRFOILFOAM_DEPLOYMENT_ROLE')=='remote-solver','fixture role differs')",
+        " dispatch.custody.require(len(sys.argv)==3 and sys.argv[1] in {'--preview','--apply','--readback'},'fixture mode differs')",
+        " mode,pins=sys.argv[1][2:],parse_pins(sys.argv[2])",
+        " with os.fdopen(3,'rb',buffering=0) as control:",
+        "  context=dispatch._control(control)",
+        "  dispatch.custody._keys(context,'version authoritySha256 stateSha256 expectedIntentSha256 reader')",
+        "  dispatch.custody.require(type(context['version']) is int and context['version']==1,'fixture context differs')",
+        "  with recovery._maintenance_owner(volume/'jobs'/pins['source']['engineJobId']) as owner:",
+        "   with restored_processor_frame(sys.stdin.buffer,pins,data_root=volume) as frame:",
+        "    result=dispatch._operation(volume,pins,mode,context,control,frame,owner)",
+        "    owner()",
+        " dispatch._emit({'result':result})",
+        "except Exception:",
+        " dispatch._emit({'refused':'Processor working-file release refused'}); raise SystemExit(1)",
+      ].join("\n");
+      vi.resetModules();
+      vi.doMock("node:child_process", () => ({ ...childProcessModule,
+        spawn(command: string, args: readonly string[], options: import("node:child_process").SpawnOptions) {
+          noReleaseTransaction();
+          if (!args.some(arg => arg.includes("from airfoilfoam.processor_file_release_dispatch import main")))
+            return childProcessModule.spawn(command, args, options);
+          releaseNativeStarts++;
+          releaseGuard(command === python && args[4] === maintenanceVolume, "release-wrong-native-root");
+          const arguments_ = [...args];
+          if (fixtureReleasePeer) arguments_[2] = fixtureReleaseProgram(journalInterrupt);
+          const child = childProcessModule.spawn(command, arguments_, options);
+          const state = { child, closed: Promise.resolve(), done: false };
+          state.closed = new Promise<void>(done => child.once("close", () => { state.done = true; done(); }));
+          releaseChildren.push(state);
+          return child;
+        },
+      }));
+      try {
+        const { releaseRegisteredProcessorWorkingFiles, parseProcessorReleaseArguments, unavailableProcessorDeployedReaders,
+          processorReleaseCanonical } = await import("../../sweeper/src/processor-working-file-release");
+        const { NativeProcessorRelease } = await import("../../sweeper/src/processor-working-file-release-native");
+        const releaseNative = new NativeProcessorRelease(maintenanceVolume);
+        expect(releaseNative.available()).toBe(true);
+        const download = maintenanceFiles.find(row => row.path === absentMember)!;
+        expect(download).toBeDefined();
+        const fixtureReader: ProcessorDeployedReaderReceipt = {
+          version: 1, purpose: "closed-hz-processor-deployed-readers", pins: canonicalPins(request),
+          authoritySha256: entry.authoritySha256, proof: entry.proof,
+          deployment: { buildId: "isolated-reader-fixture", sourceRevision: "0".repeat(40), sourceSha256: "1".repeat(64) },
+          DOWNLOAD: { route: "/jobs/{job_id}/files/{path:path}", path: download.path, byteSize: download.byteSize,
+            sha256: download.sha256, contentSha256: download.sha256, status: 200,
+            gcsGeneration: request.generation, workingFilePlan: source.planSha256 },
+          MAINTENANCE: { operation: "restore-dry-run", proof: entry.proof, result: recoveryReceipt(false, []) },
+        };
+        const fixtureReaders: ProcessorDeployedReaderVerifier = { async verify() { return structuredClone(fixtureReader); } };
+        let readerChecks = 0, releaseFenceCount = 0;
+        async function releaseReadOnly<T>(operation: (tx: DB) => Promise<T>): Promise<T> {
+          const rollback = new Error("Rollback release read-only session view");
+          let value: T | undefined, failure: unknown, failed = false;
+          try {
+            await f.db.transaction(async raw => {
+              const tx = raw as unknown as DB;
+              await tx.execute(sql`SELECT set_config('transaction_read_only','on',true)`);
+              const [mode] = await tx.execute(sql`SELECT current_setting('transaction_read_only') AS mode`);
+              releaseGuard(mode.mode === "on", "release-read-only-session");
+              releaseTransactions++;
+              try { value = await operation(releaseFacade(tx, true, true)); }
+              catch (error) { failed = true; failure = error; }
+              finally { releaseTransactions--; }
+              throw rollback;
+            });
+          } catch (error) { if (error !== rollback) throw error; }
+          if (failed) throw failure;
+          return value as T;
+        }
+        function releaseFacade(db: DB, readOnly: boolean, transaction = false): DB {
+          return new Proxy(db, { get(target, key) {
+            if (key === "execute") return async (...args: Parameters<DB["execute"]>) => {
+              const query = new PgDialect().sqlToQuery(args[0]);
+              releaseGuard(!/\b(?:INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP|CREATE)\b/i.test(query.sql), "release-database-write");
+              if (readOnly && !transaction) return releaseReadOnly(tx => Promise.resolve(tx.execute(...args)));
+              return target.execute(...args);
+            };
+            if (key === "transaction") return async (callback: (tx: DB) => Promise<unknown>, options?: {
+              isolationLevel?: string; accessMode?: string;
+            }) => {
+              if (readOnly && !transaction) return releaseReadOnly(callback);
+              releaseGuard(!transaction && options?.isolationLevel === "serializable" && options.accessMode === "read write",
+                "release-fence-isolation");
+              releaseFenceCount++;
+              const [prior] = await target.execute(sql`SELECT current_setting('statement_timeout') AS statement,
+                current_setting('lock_timeout') AS lock,current_setting('idle_in_transaction_session_timeout') AS idle`);
+              releaseTransactions++;
+              try { return await target.transaction(tx => callback(releaseFacade(tx as unknown as DB, false, true))); }
+              finally {
+                releaseTransactions--;
+                await target.execute(sql`SELECT set_config('statement_timeout',${String(prior.statement)},true),
+                  set_config('lock_timeout',${String(prior.lock)},true),
+                  set_config('idle_in_transaction_session_timeout',${String(prior.idle)},true)`);
+              }
+            };
+            const value = Reflect.get(target, key, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          } });
+        }
+        async function release(mode: ProcessorReleaseMode, intent = "a".repeat(64), options: {
+          pins?: ProcessorProbePins; readers?: ProcessorDeployedReaderVerifier;
+          beforeReader?: (ordinal: number) => Promise<void>;
+        } = {}) {
+          let expectedState = await f.snapshot();
+          readerChecks = 0;
+          const verifiedReaders: ProcessorDeployedReaderVerifier = { async verify(pins, saved, signal) {
+            noReleaseTransaction();
+            expect(pins).toEqual(canonicalPins(request));
+            expect(saved).toEqual(entry);
+            readerChecks++;
+            if (options.beforeReader) { await options.beforeReader(readerChecks); expectedState = await f.snapshot(); }
+            return (options.readers ?? fixtureReaders).verify(pins, saved, signal);
+          } };
+          assertNoCliTransaction = noReleaseTransaction;
+          try {
+            const command = parseProcessorReleaseArguments(["--" + mode, JSON.stringify(options.pins ?? request),
+              ...(mode === "preview" ? [] : [intent])]);
+            return await releaseRegisteredProcessorWorkingFiles(releaseFacade(f.db, true), releaseFacade(f.db, false),
+              backend, command, releaseNative, verifiedReaders, new AbortController().signal);
+          } finally {
+            assertNoCliTransaction = () => {};
+            expect(releaseTransactions).toBe(0);
+            expect(releaseViolations).toEqual([]);
+            expect(releaseChildren.every(child => child.done)).toBe(true);
+            expect(await f.snapshot()).toEqual(expectedState);
+            expect(await originals()).toEqual(originalReadFixtures);
+          }
+        }
+        const releaseRoot = join(maintenanceVolume, "processor-file-release-v1");
+        const noReleaseMetadata = () => expect(lstat(releaseRoot)).rejects.toMatchObject({ code: "ENOENT" });
+        async function refusedRelease(mode: ProcessorReleaseMode = "preview", intent?: string,
+          options: Parameters<typeof release>[2] = {}) {
+          const before = await maintenanceInventory();
+          await expect(release(mode, intent, options)).rejects.toThrow("Processor working-file release refused or did not complete");
+          expect(await maintenanceInventory()).toEqual(before);
+        }
+
+        // A registered read, successful native probe or caller assertion does
+        // not authorize deletion. Offline deployed readers block EVERY mode,
+        // before any remote transfer, native child or durable journal exists.
+        const noReaderRequests = cliRequests.length, noReaderStarts = releaseNativeStarts;
+        for (const mode of ["preview", "apply", "readback"] as const)
+          await refusedRelease(mode, undefined, { readers: unavailableProcessorDeployedReaders });
+        expect(cliRequests.length).toBe(noReaderRequests);
+        expect(releaseNativeStarts).toBe(noReaderStarts);
+        await noReleaseMetadata();
+        for (const invalid of [
+          { ...fixtureReader, DOWNLOAD: { ...fixtureReader.DOWNLOAD, status: 503 } },
+          { ...fixtureReader, DOWNLOAD: { ...fixtureReader.DOWNLOAD, contentSha256: "f".repeat(64) } },
+          { ...fixtureReader, deployment: { ...fixtureReader.deployment, sourceRevision: "unavailable" } },
+          { ...fixtureReader, proof: { ...fixtureReader.proof, archiveSha256: "f".repeat(64) } },
+          { ...fixtureReader, MAINTENANCE: { ...fixtureReader.MAINTENANCE,
+            result: { ...fixtureReader.MAINTENANCE.result, applied: true } } },
+        ]) await refusedRelease("preview", undefined, { readers: {
+          async verify() { return invalid as ProcessorDeployedReaderReceipt; },
+        } });
+        expect(cliRequests.length).toBe(noReaderRequests);
+        expect(releaseNativeStarts).toBe(noReaderStarts);
+
+        // Registration is an exact case/generation/proof binding. Siblings and
+        // earlier successful previews cannot supply a missing or changed entry.
+        await setRegistrations(Object.fromEntries(Object.entries(registeredCases).filter(([key]) => key !== source.casePath)));
+        try { await refusedRelease(); } finally { await setRegistrations(registeredCases); }
+        for (const pins of [{ ...request, generation: "1" }, { ...request, proofGeneration: "1" },
+          { ...request, source: { ...source, casePath: source.casePath.replace(/transient_a0$/, "transient_a2") } }])
+          await refusedRelease("preview", undefined, { pins });
+        expect(cliRequests.length).toBe(noReaderRequests);
+        expect(releaseNativeStarts).toBe(noReaderStarts);
+        const rollbackRunning = new Error("Rollback active release fixture");
+        await expect(f.db.transaction(async () => {
+          await f.db.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${f.job}::uuid`);
+          await refusedRelease("apply");
+          throw rollbackRunning;
+        })).rejects.toBe(rollbackRunning);
+        expect(cliRequests.length).toBe(noReaderRequests);
+        expect(releaseNativeStarts).toBe(noReaderStarts);
+
+        // Preserve the installed durable-volume requirement. A passing fixture
+        // reader must not turn a scratch directory into a deployed release.
+        await refusedRelease();
+        expect(releaseNativeStarts).toBe(noReaderStarts + 1);
+        await noReleaseMetadata();
+        fixtureReleasePeer = true;
+        const completeBeforeRelease = await maintenanceInventory();
+        const fencesBeforePreview = releaseFenceCount;
+        const previewRelease = await release("preview");
+        expect(previewRelease).toMatchObject({ mode: "preview", verified: true, applied: false,
+          fileCount: maintenanceFiles.length, byteSize: totalBytes, missingCount: 0, removedCount: 0,
+          complete: false, replayed: false, latestTime: "0.5", rankCount: 2, authorizesCleanup: false,
+          metadata: { logicalBytes: 0, allocatedBytes: 0 } });
+        expect(previewRelease.intentSha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(previewRelease.readerSha256).toBe(sha(processorReleaseCanonical(fixtureReader)));
+        expect(readerChecks).toBe(3);
+        expect(releaseFenceCount - fencesBeforePreview).toBe(2);
+        expect(await maintenanceInventory()).toEqual(completeBeforeRelease);
+        await noReleaseMetadata();
+        await refusedRelease("apply", "0".repeat(64));
+        await refusedRelease("readback", previewRelease.intentSha256);
+        await noReleaseMetadata();
+
+        // No CLI path selector can widen the immutable membership to ordinary
+        // working files, latest state, mesh, media or an arbitrary old leaf.
+        for (const path of [source.casePath + "/0.125/U", source.casePath + "/processor0/0.5/U",
+          source.casePath + "/processor0/constant/mesh-witness", source.casePath + "/stored-media.png",
+          source.casePath + "/processor0/0.125/not-authorized"]) {
+          expect(() => parseProcessorReleaseArguments(["--apply", JSON.stringify({ ...request, paths: [path] }),
+            previewRelease.intentSha256])).toThrow();
+          expect(() => parseProcessorReleaseArguments(["--apply", registrationRequest,
+            previewRelease.intentSha256, path])).toThrow();
+        }
+        for (const args of [["--apply", registrationRequest], ["--readback", registrationRequest],
+          ["--preview", registrationRequest, previewRelease.intentSha256],
+          ["--apply", registrationRequest, previewRelease.intentSha256, "--cleanup"],
+          ["--latest", registrationRequest], ["--working", registrationRequest]])
+          expect(() => parseProcessorReleaseArguments(args)).toThrow();
+        // A well-shaped download receipt outside the authenticated manifest is
+        // also unusable, even when it names a real preserved latest file.
+        await refusedRelease("preview", undefined, { readers: { async verify() {
+          return { ...structuredClone(fixtureReader), DOWNLOAD: { ...fixtureReader.DOWNLOAD,
+            path: source.casePath + "/processor0/0.5/U" } };
+        } } });
+        await noReleaseMetadata();
+
+        // Change real PG authority at the first native/DB handoff. No metadata
+        // or removal may survive a lost registration, revoked owner or changed
+        // scientific evidence; the actor's exact change stays in PG.
+        for (const change of [
+          async () => setRegistrations({ ...registeredCases, [source.casePath]: { ...entry,
+            proof: { ...entry.proof, archiveSha256: "f".repeat(64) } } }),
+          async () => { await f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=NULL WHERE id=1`); },
+          async () => { await f.db.execute(sql`UPDATE result_attempts SET error='release fixture actor'
+            WHERE id=${f.attempt}::uuid`); },
+        ]) {
+          const rollback = new Error("Rollback release authority actor");
+          await expect(f.db.transaction(async () => {
+            await refusedRelease("apply", previewRelease.intentSha256, { beforeReader: async ordinal => {
+              if (ordinal === 2) await change();
+            } });
+            await noReleaseMetadata();
+            throw rollback;
+          })).rejects.toBe(rollback);
+        }
+        const changedReader: ProcessorDeployedReaderVerifier = { async verify() {
+          return { ...structuredClone(fixtureReader), deployment: { ...fixtureReader.deployment,
+            buildId: readerChecks === 1 ? fixtureReader.deployment.buildId : "different-reader-fixture" } };
+        } };
+        await refusedRelease("apply", previewRelease.intentSha256, { readers: changedReader });
+        await noReleaseMetadata();
+
+        // A stopped PG row cannot authorize a case whose real native status
+        // still says working. Retain the original marker inode for fixture reset.
+        const nativeStatus = join(maintenanceJob, "status.json");
+        const heldNativeStatus = join(maintenanceVolume, "held-release-status");
+        await rename(nativeStatus, heldNativeStatus);
+        try {
+          await writeFile(nativeStatus, JSON.stringify({ job_id: f.job, state: "running", phase: "running", process_count: 1 }));
+          await refusedRelease();
+          await noReleaseMetadata();
+        } finally { await rm(nativeStatus); await rename(heldNativeStatus, nativeStatus); }
+
+        // Equal bytes on a replacement inode do not inherit a preview's grant.
+        // Retain the original only as fixture setup, then obtain a NEW preview.
+        const heldReleaseMember = join(maintenanceVolume, "held-release-member");
+        await rename(presentPath, heldReleaseMember);
+        try {
+          await executeFile(python, ["-IB", "-c", "import shutil,sys; shutil.copy2(sys.argv[1],sys.argv[2])",
+            heldReleaseMember, presentPath], { cwd: work, env: childEnv, timeout: 10_000, maxBuffer: 4096 });
+          expect((await stat(presentPath, { bigint: true })).ino).not.toBe((await stat(heldReleaseMember, { bigint: true })).ino);
+          await refusedRelease("apply", previewRelease.intentSha256);
+          await noReleaseMetadata();
+        } finally { await rm(presentPath); await rename(heldReleaseMember, presentPath); }
+        const releasePreview = await release("preview");
+        const digest = releasePreview.intentSha256;
+        const metadataDirectory = join(releaseRoot, f.job, sha(source.casePath), digest);
+        const journalPath = join(metadataDirectory, "progress.bin");
+        let immutableIntent: Buffer | undefined, immutableGrant: Buffer | undefined;
+        async function assertJournal(tags: readonly string[]) {
+          const names = (await readdir(metadataDirectory)).sort();
+          expect(names).toEqual(["grant.json", "intent.json", "progress.bin"]);
+          const intent = await readFile(join(metadataDirectory, "intent.json"));
+          const grant = await readFile(join(metadataDirectory, "grant.json"));
+          expect(sha(intent)).toBe(digest);
+          expect(intent.at(-1)).toBe(10);
+          expect(grant.at(-1)).toBe(10);
+          immutableIntent ??= intent; immutableGrant ??= grant;
+          expect(intent).toEqual(immutableIntent); expect(grant).toEqual(immutableGrant);
+          expect(JSON.parse(grant.toString())).toMatchObject({ version: 1, purpose: "closed-hz-processor-file-release",
+            pinsJson: registrationRequest, authoritySha256: entry.authoritySha256, reader: fixtureReader });
+          for (const name of names) {
+            const info = await lstat(join(metadataDirectory, name));
+            expect(info.isFile() && !info.isSymbolicLink() && info.nlink === 1).toBe(true);
+            expect(info.mode & 0o7777).toBe(0o600);
+          }
+          expect((await stat(metadataDirectory)).mode & 0o7777).toBe(0o700);
+          const journal = await readFile(journalPath);
+          const header = Buffer.concat([Buffer.from("XFR1"), Buffer.from(digest, "hex"), createHash("sha256").update(grant).digest()]);
+          expect(journal.subarray(0, 68)).toEqual(header);
+          expect(journal.length).toBe(68 + tags.length * 37);
+          let chain = createHash("sha256").update(header).digest(), completed = 0;
+          for (let i = 0; i < tags.length; i++) {
+            const offset = 68 + i * 37;
+            expect(journal.subarray(offset, offset + 1).toString()).toBe(tags[i]);
+            expect(journal.readUInt32BE(offset + 1)).toBe(completed);
+            chain = createHash("sha256").update(Buffer.concat([chain, journal.subarray(offset, offset + 5)])).digest();
+            expect(journal.subarray(offset + 5, offset + 37)).toEqual(chain);
+            if (tags[i] === "A") completed++;
+          }
+          return journal;
+        }
+        const releaseBaseline = await maintenanceInventory();
+        async function assertReleased(removed: typeof maintenanceFiles) {
+          const current = await maintenanceInventory();
+          const absent = new Set(removed.map(row => row.path));
+          expect(Object.keys(current).sort()).toEqual(Object.keys(releaseBaseline).filter(path => !absent.has(path)).sort());
+          const parents = new Set(removed.map(row => row.path.slice(0, row.path.lastIndexOf("/"))));
+          for (const [path, original] of Object.entries(releaseBaseline)) {
+            if (absent.has(path)) continue;
+            if (parents.has(path)) {
+              const { size, mtimeNs, ctimeNs, ...fixed } = original;
+              const { size: nextSize, mtimeNs: nextMtime, ctimeNs: nextCtime, ...nextFixed } = current[path]!;
+              expect(nextFixed).toEqual(fixed);
+            } else expect(current[path]).toEqual(original);
+          }
+        }
+        // Each fault fires AFTER the production append and its fsync. A B-only
+        // journal owns a possible unlink, never a completed deletion; an A
+        // record owns exactly one absent leaf. Both survive a new peer process.
+        journalInterrupt = "B";
+        await refusedRelease("apply", digest);
+        await assertJournal(["B"]);
+        await assertReleased([]);
+        journalInterrupt = "A";
+        await expect(release("apply", digest)).rejects.toThrow("Processor working-file release refused or did not complete");
+        await assertJournal(["B", "A"]);
+        await assertReleased(maintenanceFiles.slice(0, 1));
+        journalInterrupt = undefined;
+        const partialReadback = await release("readback", digest);
+        expect(partialReadback).toMatchObject({ mode: "readback", applied: false, complete: false, replayed: true,
+          missingCount: 1, removedCount: 0, missingBytes: maintenanceFiles[0]!.byteSize });
+        await assertJournal(["B", "A"]);
+
+        // The second DB fence controls COMPLETION as well as removal admission.
+        // Lost authority retains the durable prefix and truthful absent leaves;
+        // restoring authority permits replay, not an invented success receipt.
+        try {
+          await expect(release("apply", digest, { beforeReader: async ordinal => {
+            if (ordinal === 3) await setRegistrations({ ...registeredCases, [source.casePath]: { ...entry,
+              proof: { ...entry.proof, archiveSha256: "f".repeat(64) } } });
+          } })).rejects.toThrow("Processor working-file release refused or did not complete");
+        } finally { await setRegistrations(registeredCases); }
+        const leafRecords = maintenanceFiles.flatMap(() => ["B", "A"]);
+        await assertJournal(leafRecords);
+        await assertReleased(maintenanceFiles);
+        const beforeCompletion = await release("readback", digest);
+        expect(beforeCompletion).toMatchObject({ complete: false, replayed: true, missingCount: maintenanceFiles.length, removedCount: 0 });
+        const finishedRelease = await release("apply", digest);
+        expect(finishedRelease).toMatchObject({ mode: "apply", verified: true, applied: true, complete: true, replayed: true,
+          missingCount: maintenanceFiles.length, missingBytes: totalBytes, removedCount: 0, removedBytes: 0,
+          removedAllocatedBytes: 0, authorizesCleanup: false });
+        const completeJournal = await assertJournal([...leafRecords, "C"]);
+        expect(finishedRelease.metadata.maximumJournalBytes).toBe(completeJournal.length);
+        const completedMetadata = await originalFiles(releaseRoot);
+        const completedNative = await maintenanceInventory();
+        for (const mode of ["apply", "readback"] as const) {
+          const replayRelease = await release(mode, digest);
+          expect(replayRelease).toMatchObject({ mode, applied: mode === "apply", complete: true, replayed: true,
+            missingCount: maintenanceFiles.length, missingBytes: totalBytes, removedCount: 0, removedBytes: 0,
+            missingAllocatedBytes: releasePreview.eligibleAllocatedBytes, authorizesCleanup: false });
+          expect(readerChecks).toBe(3);
+          expect(await originalFiles(releaseRoot)).toEqual(completedMetadata);
+          expect(await maintenanceInventory()).toEqual(completedNative);
+        }
+        // A finished journal does not bypass reader readiness on replay.
+        await refusedRelease("apply", digest, { readers: unavailableProcessorDeployedReaders });
+        expect(await originalFiles(releaseRoot)).toEqual(completedMetadata);
+
+        // Recovery restores every exact archived member using the real PG/native
+        // path. Newly restored inodes need a NEW preview; the old completed
+        // journal must never authorize their removal. Then prove an ordinary
+        // uninterrupted apply reports its actual removals, followed by a no-op
+        // replay, without changing any scientific row or retained witness.
+        const { restoreRegisteredProcessorWorkingFiles } = await import("../../sweeper/src/processor-working-file-recovery");
+        const recoveryState = await f.snapshot();
+        const beforeReleaseRecovery = await maintenanceInventory();
+        assertNoCliTransaction = noReleaseTransaction;
+        try {
+          const recovered = await restoreRegisteredProcessorWorkingFiles(releaseFacade(f.db, true), releaseFacade(f.db, false),
+            backend, canonicalPins(request), new NativeProcessorProbe(maintenanceVolume), true, new AbortController().signal);
+          expect(recovered).toEqual(recoveryReceipt(true, maintenanceFiles));
+        } finally { assertNoCliTransaction = () => {}; }
+        expect(await f.snapshot()).toEqual(recoveryState);
+        await assertRestored(beforeReleaseRecovery, maintenanceFiles);
+        await refusedRelease("apply", digest);
+        expect(await originalFiles(releaseRoot)).toEqual(completedMetadata);
+        const freshReleasePreview = await release("preview");
+        expect(freshReleasePreview.intentSha256).not.toBe(digest);
+        const freshApply = await release("apply", freshReleasePreview.intentSha256);
+        expect(freshApply).toMatchObject({ verified: true, mode: "apply", applied: true, complete: true, replayed: false,
+          missingCount: 0, missingBytes: 0, missingAllocatedBytes: 0, removedCount: maintenanceFiles.length,
+          removedBytes: totalBytes, removedAllocatedBytes: freshReleasePreview.eligibleAllocatedBytes, authorizesCleanup: false });
+        expect(readerChecks).toBe(3);
+        await assertReleased(maintenanceFiles);
+        const freshJournalPath = join(releaseRoot, f.job, sha(source.casePath), freshReleasePreview.intentSha256, "progress.bin");
+        const freshJournal = await readFile(freshJournalPath);
+        expect(freshJournal.length).toBe(freshApply.metadata.maximumJournalBytes);
+        expect(freshJournal.subarray(-37, -36).toString()).toBe("C");
+        const freshMetadata = await originalFiles(releaseRoot);
+        const freshReplay = await release("apply", freshReleasePreview.intentSha256);
+        expect(freshReplay).toMatchObject({ verified: true, complete: true, replayed: true,
+          missingCount: maintenanceFiles.length, removedCount: 0, removedBytes: 0, removedAllocatedBytes: 0 });
+        expect(await originalFiles(releaseRoot)).toEqual(freshMetadata);
+        await assertReleased(maintenanceFiles);
+
+        // Torn forensic bytes must survive both readback and replay unchanged.
+        await writeFile(journalPath, Buffer.concat([completeJournal, Buffer.from([0x42])]));
+        const tornMetadata = await originalFiles(releaseRoot);
+        for (const mode of ["readback", "apply"] as const) {
+          await refusedRelease(mode, digest);
+          expect(await originalFiles(releaseRoot)).toEqual(tornMetadata);
+          expect(await readFile(journalPath)).toEqual(Buffer.concat([completeJournal, Buffer.from([0x42])]));
+        }
+        await assertReleased(maintenanceFiles);
+        expect((await registration()).registrations).toEqual(registeredCases);
+      } finally {
+        vi.doUnmock("node:child_process");
+        assertNoCliTransaction = () => {};
+        await Promise.allSettled(releaseChildren.filter(state => !state.done).map(async state => {
+          state.child.kill("SIGTERM");
+          const timer = setTimeout(() => { if (!state.done) state.child.kill("SIGKILL"); }, 1000);
+          timer.unref();
+          try { await state.closed; } finally { clearTimeout(timer); }
+        }));
+      }
       const [unchangedClassification] = await f.db.execute(sql`SELECT status,valid_for_polar,converged
         FROM result_attempts WHERE id=${f.attempt}::uuid`);
       expect(unchangedClassification).toEqual({ status: "failed", valid_for_polar: false, converged: false });

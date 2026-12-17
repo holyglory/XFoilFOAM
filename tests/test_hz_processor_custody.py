@@ -20,6 +20,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import struct
 import sys
 import tarfile
 from types import SimpleNamespace
@@ -3449,3 +3450,646 @@ def test_processor_release_apply_has_only_exact_regular_leaf_unlink_authority(pr
         result = _release_processors(state)
     assert removed == [row["path"] for row in state.frame.manifest["files"]]
     assert result["removedCount"] == len(removed) and len(flushed) >= len(removed)
+
+
+@pytest.fixture
+def processor_dispatch_pilot(processor_inventory_pilot):
+    """Use the real custody/recovery journey and real durable metadata IO.
+
+    Only the external deployment observation and the parent's private control
+    pipe are fixtures. They do not attest a deployed reader or grant production
+    authority. Both original native locks remain held by the existing fixture;
+    every dispatch below independently restores a new authenticated frame.
+    """
+    from airfoilfoam import processor_file_release_dispatch as dispatch
+    from airfoilfoam.processor_file_restore import CustodyRefused, _identity
+
+    state = processor_inventory_pilot
+    state.dispatch = dispatch
+    state.data_root = state.root.parent.parent
+    row = state.frame.manifest["files"][0]
+    reader = {
+        "version": 1, "purpose": "closed-hz-processor-deployed-readers",
+        "pins": deepcopy(state.pins), "authoritySha256": "d" * 64, "proof": deepcopy(state.frame.proof),
+        "deployment": {"buildId": "fixture-reader", "sourceRevision": "a" * 40, "sourceSha256": "b" * 64},
+        "DOWNLOAD": {"route": "/jobs/{job_id}/files/{path:path}", "path": row["path"],
+                     "byteSize": row["byteSize"], "sha256": row["sha256"], "status": 200,
+                     "contentSha256": _sha(state.remote.read_bytes()), "gcsGeneration": state.pins["generation"],
+                     "workingFilePlan": state.source["planSha256"]},
+        "MAINTENANCE": {"operation": "restore-dry-run", "proof": deepcopy(state.frame.proof),
+                        "result": _recover_processors(state, apply=False)},
+    }
+    state.dispatch_context = {"version": 1, "authoritySha256": "d" * 64, "stateSha256": "f" * 64,
+                              "expectedIntentSha256": None, "reader": reader}
+    locks = {name: _identity((state.root / name).lstat()) for name in (".execute.lock", ".publication.lock")}
+    state.dispatch_owns = True
+
+    def owner():
+        if not state.dispatch_owns or any(_identity((state.root / name).lstat()) != identity
+                                        for name, identity in locks.items()):
+            raise CustodyRefused("fixture owner or original lock changed")
+
+    state.dispatch_owner = owner
+    return state
+
+
+def _dispatch_processor_release(state, monkeypatch, mode, *, context=None, acknowledgements=None,
+                                before_ack=None, owner=None, expected_intent=...):
+    from airfoilfoam.processor_file_probe import restored_processor_frame
+
+    context = deepcopy(state.dispatch_context if context is None else context)
+    if expected_intent is not ...:
+        context["expectedIntentSha256"] = expected_intent
+    elif context["expectedIntentSha256"] is None and mode != "preview":
+        context["expectedIntentSha256"] = state.dispatch_digest
+    packets, reads = [], []
+    state.dispatch_packets, state.dispatch_reads = packets, reads
+
+    class Control:
+        def readline(self, limit):
+            phase = "before" if not reads else "after"
+            assert len(reads) < 2, "dispatch must use two bulk fences, never per-leaf IPC"
+            packet = packets[-1]
+            digest = packet["ready" if phase == "before" else "checked"]["intentSha256"]
+            if before_ack is not None:
+                before_ack(phase, digest)
+            raw = (state.inventory._canonical({"authorize": phase, "intentSha256": digest})
+                   if acknowledgements is None else acknowledgements[len(reads)])
+            reads.append((phase, digest))
+            assert len(raw) <= limit
+            return raw
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.dispatch, "_emit", lambda value: packets.append(deepcopy(value)))
+        with restored_processor_frame(io.BytesIO(state.frame_bytes), state.pins, data_root=state.data_root,
+                                      scratch_parent=state.scratch) as fresh:
+            assert fresh.directory != state.frame.directory
+            result = state.dispatch._operation(state.data_root, state.pins, mode, context, Control(), fresh,
+                                               state.dispatch_owner if owner is None else owner)
+    if mode == "preview":
+        state.dispatch_digest = result["intentSha256"]
+    return result
+
+
+def _dispatch_plan_path(state):
+    return (state.data_root / state.dispatch.DIRECTORY / state.source["engineJobId"]
+            / _sha(state.source["casePath"].encode()) / state.dispatch_digest)
+
+
+def _dispatch_refused_unchanged(state, monkeypatch, mode="apply", **kwargs):
+    before, remote = _inventory_snapshot(state.data_root), _inventory_snapshot(state.frame.directory)
+    with pytest.raises((ValueError, OSError)):
+        _dispatch_processor_release(state, monkeypatch, mode, **kwargs)
+    assert _inventory_snapshot(state.data_root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+def _interrupted_dispatch(state, monkeypatch, *, when="after-unlink"):
+    unlink, fsync = os.unlink, os.fsync
+    fired = False
+    first = state.frame.manifest["files"][0]["path"]
+    parent = state.root / PurePosixPath(first).parent
+
+    def interrupt_unlink(name, **kwargs):
+        nonlocal fired
+        path = (Path(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}")) / name
+                if kwargs.get("dir_fd") is not None else Path(name))
+        if path == state.root / first and when in {"before-unlink", "after-unlink"} and not fired:
+            fired = True
+            if when == "after-unlink":
+                unlink(name, **kwargs)
+            raise KeyboardInterrupt
+        return unlink(name, **kwargs)
+
+    def interrupt_flush(descriptor):
+        nonlocal fired
+        if when == "parent-fsync" and Path(os.readlink(f"/proc/self/fd/{descriptor}")) == parent and not fired:
+            assert not (state.root / first).exists(), "inject only after a genuine unlink"
+            fired = True
+            raise KeyboardInterrupt
+        return fsync(descriptor)
+
+    def interrupt_ack(phase, digest):
+        nonlocal fired
+        if when == "after-fence" and phase == "after":
+            fired = True
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", interrupt_unlink)
+        patch.setattr(os, "fsync", interrupt_flush)
+        with pytest.raises(KeyboardInterrupt):
+            _dispatch_processor_release(state, monkeypatch, "apply", before_ack=interrupt_ack)
+    assert fired, "interruption must reach the intended real disk operation"
+
+
+@pytest.mark.parametrize("processor_inventory_pilot", [
+    {},
+    {"ranks": 4, "times": tuple(f"0.{index:02d}" for index in range(1, 25)), "latest": "0.370370914799"},
+], indirect=True)
+def test_processor_dispatch_real_durable_release_readback_replay_and_metadata_cost(processor_dispatch_pilot, monkeypatch):
+    state = processor_dispatch_pilot
+    # Keep real fixture archive bytes and a reconstructed field alongside the
+    # covered partition. Neither becomes a release candidate through location.
+    canonical = state.case / state.old_times[0] / "U"
+    canonical.write_bytes(state.pilot.members[next(iter(state.pilot.members))])
+    retained = state.root / "stored-evidence"
+    retained.mkdir()
+    (retained / "original.tar.zst").write_bytes(state.pilot.archive_bytes)
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    data_before = _inventory_snapshot(state.data_root)
+    rows = state.frame.manifest["files"]
+    allocation = sum((state.root / row["path"]).stat().st_blocks * 512 for row in rows)
+    preview = _dispatch_processor_release(state, monkeypatch, "preview")
+    assert preview["applied"] is preview["complete"] is preview["replayed"] is False
+    assert preview["metadata"]["logicalBytes"] == preview["metadata"]["allocatedBytes"] == 0
+    assert _inventory_snapshot(state.data_root) == data_before
+
+    applied = _dispatch_processor_release(state, monkeypatch, "apply")
+    packets = state.dispatch_packets
+    assert list(map(set, packets)) == [{"ready"}, {"checked", "proof"}]
+    assert [phase for phase, _ in state.dispatch_reads] == ["before", "after"]
+    assert packets[0]["ready"]["paths"] == [row["path"] for row in rows]
+    assert applied["verified"] is applied["applied"] is applied["complete"] is True
+    assert applied["replayed"] is applied["authorizesCleanup"] is False
+    assert applied["missingCount"] == applied["missingBytes"] == applied["missingAllocatedBytes"] == 0
+    assert applied["removedCount"] == len(rows)
+    assert applied["removedBytes"] == sum(row["byteSize"] for row in rows)
+    assert applied["removedAllocatedBytes"] == applied["eligibleAllocatedBytes"] == allocation
+    _assert_processor_release_leaves(state, before, state.pilot.members)
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+    plan = _dispatch_plan_path(state)
+    assert {path.name for path in plan.iterdir()} == {"intent.json", "grant.json", "progress.bin"}
+    intent, grant, journal = [(plan / name).read_bytes() for name in ("intent.json", "grant.json", "progress.bin")]
+    assert _sha(intent) == state.dispatch_digest
+    assert state.inventory._canonical(json.loads(intent)) == intent
+    assert json.loads(intent)["manifest"] == state.frame.manifest
+    assert json.loads(grant)["reader"] == state.dispatch_context["reader"]
+    # Independent decoder: a bounded fixed-width journal, not another path or
+    # manifest copy per member. Preserve every B/A pair and the final receipt.
+    header = b"XFR1" + bytes.fromhex(state.dispatch_digest) + hashlib.sha256(grant).digest()
+    record = struct.Struct(">cI32s")
+    assert state.dispatch.HEADER == len(header) == 68 and state.dispatch.RECORD.size == record.size == 37
+    assert journal[:68] == header
+    expected = [(tag, index) for index in range(len(rows)) for tag in (b"B", b"A")] + [(b"C", len(rows))]
+    assert len(journal) == 68 + len(expected) * record.size
+    chain = hashlib.sha256(header).digest()
+    for offset, (tag, index) in zip(range(68, len(journal), record.size), expected):
+        chain = hashlib.sha256(chain + tag + struct.pack(">I", index)).digest()
+        assert record.unpack_from(journal, offset) == (tag, index, chain)
+    # Actual extents AND directory inodes are costs. Do not equate removed
+    # blocks with filesystem free-space growth or hide the durable overhead.
+    paths = [plan.parents[2], plan.parents[1], plan.parent, plan, plan.parent / ".owner.lock",
+             *(plan / name for name in ("intent.json", "grant.json", "progress.bin"))]
+    infos = [path.stat() for path in paths]
+    assert applied["metadata"] == {
+        "logicalBytes": sum(info.st_size for info in infos),
+        "allocatedBytes": sum(info.st_blocks * 512 for info in infos),
+        "intentBytes": len(intent), "grantBytes": len(grant), "maximumJournalBytes": len(journal),
+    }
+    assert applied["metadata"]["logicalBytes"] - packets[1]["checked"]["metadata"]["logicalBytes"] == record.size
+    for path in paths[4:]:
+        info = path.lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+        assert stat.S_IMODE(info.st_mode) == 0o600 and not os.listxattr(path)
+
+    after = _inventory_snapshot(state.data_root)
+    for mode in ("readback", "apply"):
+        replay = _dispatch_processor_release(state, monkeypatch, mode)
+        assert replay["complete"] is replay["replayed"] is True
+        assert replay["missingCount"] == len(rows) and replay["missingBytes"] == applied["byteSize"]
+        assert replay["missingAllocatedBytes"] == allocation
+        assert replay["removedCount"] == replay["removedBytes"] == replay["removedAllocatedBytes"] == 0
+        assert replay["metadata"] == applied["metadata"]
+        assert _inventory_snapshot(state.data_root) == after
+    assert _recover_processors(state, apply=True)["restoredCount"] == len(rows)
+    assert state.verify()["fileCount"] == len(rows)
+    _dispatch_refused_unchanged(state, monkeypatch)
+
+
+def test_processor_dispatch_fsyncs_linked_intent_grant_and_write_ahead_before_real_unlink(processor_dispatch_pilot, monkeypatch):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    plan = _dispatch_plan_path(state)
+    fsync, link, unlink, write = os.fsync, os.link, os.unlink, os.write
+    synced, linked, directory_sync, removed = {}, {}, {}, []
+    sequence = 0
+
+    def durable(descriptor):
+        nonlocal sequence
+        fsync(descriptor)  # Observe successful real fsync, never substitute it.
+        sequence += 1
+        info = os.fstat(descriptor)
+        path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+        if stat.S_ISDIR(info.st_mode):
+            directory_sync[path] = sequence
+        elif stat.S_ISREG(info.st_mode) and path.is_relative_to(plan):
+            synced[info.st_dev, info.st_ino] = (info.st_size, _sha(os.pread(descriptor, info.st_size, 0)), sequence)
+
+    def publish(source, name, **kwargs):
+        nonlocal sequence
+        link(source, name, **kwargs)
+        if "dst_dir_fd" in kwargs and Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}")) == plan:
+            sequence += 1
+            info = (plan / name).stat()
+            assert synced[info.st_dev, info.st_ino][2] < sequence
+            linked[name] = sequence
+
+    def remove(name, **kwargs):
+        absolute = (Path(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}")) / name
+                    if kwargs.get("dir_fd") is not None else Path(name))
+        if absolute.is_relative_to(state.root):
+            index = len(removed)
+            assert absolute == state.root / state.frame.manifest["files"][index]["path"]
+            for entry in ("intent.json", "grant.json", "progress.bin"):
+                path = plan / entry
+                info, raw = path.stat(), path.read_bytes()
+                size, digest, flushed = synced[info.st_dev, info.st_ino]
+                assert (size, digest) == (len(raw), _sha(raw))
+                assert linked[entry] < directory_sync[plan]
+                if entry == "progress.bin":
+                    assert state.dispatch.RECORD.unpack(raw[-37:])[:2] == (b"B", index)
+                    assert flushed > linked[entry]
+                elif entry == "intent.json":
+                    assert _sha(raw) == state.dispatch_digest
+            removed.append((absolute, sequence))
+        return unlink(name, **kwargs)
+
+    def append(descriptor, raw):
+        path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+        if path == plan / "progress.bin" and len(raw) == 37 and raw[:1] == b"A":
+            absolute, unlinked_at = removed[-1]
+            assert not absolute.exists() and directory_sync[absolute.parent] > unlinked_at
+        return write(descriptor, raw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", durable)
+        patch.setattr(os, "link", publish)
+        patch.setattr(os, "unlink", remove)
+        patch.setattr(os, "write", append)
+        result = _dispatch_processor_release(state, monkeypatch, "apply")
+    assert result["removedCount"] == len(removed) == len(state.pilot.members)
+    assert set(linked) == {"intent.json", "grant.json", "progress.bin"}
+
+
+@pytest.mark.parametrize("when", ["before-unlink", "after-unlink", "parent-fsync", "after-fence"])
+def test_processor_dispatch_replays_only_real_durable_interrupted_prefix(processor_dispatch_pilot, monkeypatch, when):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    _interrupted_dispatch(state, monkeypatch, when=when)
+    rows = state.frame.manifest["files"]
+    count = 0 if when == "before-unlink" else len(rows) if when == "after-fence" else 1
+    _assert_processor_release_leaves(state, before, [row["path"] for row in rows[:count]])
+    plan = _dispatch_plan_path(state)
+    intent, grant, progress = [(plan / name).read_bytes() for name in ("intent.json", "grant.json", "progress.bin")]
+    assert _sha(intent) == state.dispatch_digest
+    assert len(progress) == 68 + 37 * (2 * len(rows) if when == "after-fence" else 1)
+    assert state.dispatch.RECORD.unpack(progress[-37:])[:2] == (
+        (b"A", len(rows) - 1) if when == "after-fence" else (b"B", 0))
+    state.dispatch_owns = False
+    _dispatch_refused_unchanged(state, monkeypatch)
+    state.dispatch_owns = True
+    resumed = _dispatch_processor_release(state, monkeypatch, "apply")
+    assert resumed["complete"] is resumed["replayed"] is True
+    assert resumed["missingCount"] == count and resumed["removedCount"] == len(rows) - count
+    assert (plan / "intent.json").read_bytes() == intent and (plan / "grant.json").read_bytes() == grant
+    assert (plan / "progress.bin").read_bytes().startswith(progress)
+    _assert_processor_release_leaves(state, before, state.pilot.members)
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+@pytest.mark.parametrize("fault", ["survivor-bytes", "restored-inode", "unowned-absence", "authority", "state", "reader",
+                                   "intent-bytes", "grant-bytes", "journal-chain", "journal-torn", "extra-metadata"])
+def test_processor_dispatch_interrupted_intent_never_absorbs_changed_bytes_or_owner(processor_dispatch_pilot, monkeypatch, fault):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    _interrupted_dispatch(state, monkeypatch)
+    plan, context = _dispatch_plan_path(state), deepcopy(state.dispatch_context)
+    if fault == "survivor-bytes":
+        path = state.root / state.frame.manifest["files"][-1]["path"]
+        info, raw = path.stat(), path.read_bytes()
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    elif fault == "restored-inode":
+        assert _recover_processors(state, apply=True)["restoredCount"] == 1
+    elif fault == "unowned-absence":
+        (state.root / state.frame.manifest["files"][-1]["path"]).unlink()
+    elif fault == "authority":
+        context["authoritySha256"] = context["reader"]["authoritySha256"] = "c" * 64
+    elif fault == "state":
+        context["stateSha256"] = "c" * 64
+    elif fault == "reader":
+        context["reader"]["deployment"]["buildId"] = "another-reader"
+    elif fault in {"intent-bytes", "grant-bytes"}:
+        path = plan / ("intent.json" if fault == "intent-bytes" else "grant.json")
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif fault.startswith("journal-"):
+        path = plan / "progress.bin"
+        raw = path.read_bytes()
+        path.write_bytes(raw + b"B" if fault == "journal-torn" else raw[:-1] + bytes([raw[-1] ^ 1]))
+    else:
+        (plan / "unowned.json").write_bytes(b"not this release\n")
+    _dispatch_refused_unchanged(state, monkeypatch, context=context)
+
+
+@pytest.mark.parametrize("part", ["root", "job", "case", "plan", "lock", "intent.json", "grant.json", "progress.bin"])
+def test_processor_dispatch_refuses_metadata_symlinks_without_touching_the_target(processor_dispatch_pilot, monkeypatch, tmp_path, part):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    _interrupted_dispatch(state, monkeypatch, when="before-unlink")
+    plan = _dispatch_plan_path(state)
+    path = {"root": plan.parents[2], "job": plan.parents[1], "case": plan.parent,
+            "plan": plan, "lock": plan.parent / ".owner.lock"}.get(part, plan / part)
+    moved = tmp_path / "metadata-link-target"
+    path.rename(moved)
+    path.symlink_to(moved, target_is_directory=moved.is_dir())
+    target = _inventory_snapshot(moved)
+    _dispatch_refused_unchanged(state, monkeypatch)
+    assert _inventory_snapshot(moved) == target
+
+
+@pytest.mark.parametrize("when", ["intent", "intent-directory", "grant", "journal-header", "write-ahead"])
+def test_processor_dispatch_failed_durable_intent_never_removes_an_original(processor_dispatch_pilot, monkeypatch, when):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    plan = _dispatch_plan_path(state)
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    fsync, fired = os.fsync, False
+
+    def fail_sync(descriptor):
+        nonlocal fired
+        info = os.fstat(descriptor)
+        path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+        if (when == "intent-directory" and not fired and stat.S_ISDIR(info.st_mode) and path == plan
+                and (plan / "intent.json").exists()):
+            fired = True
+            raise OSError("injected immutable name directory fsync failure")
+        if stat.S_ISREG(info.st_mode) and path.is_relative_to(plan) and info.st_size:
+            raw = os.pread(descriptor, info.st_size, 0)
+            if raw.startswith(b"XFR1"):
+                phase = "journal-header" if len(raw) == 68 else "write-ahead"
+            elif info.st_nlink == 0:
+                value = json.loads(raw)
+                phase = "intent" if "manifest" in value else "grant"
+            else:
+                phase = None
+            if phase == when and not fired:
+                fired = True
+                raise OSError("injected durable metadata fsync failure")
+        return fsync(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_sync)
+        with pytest.raises((ValueError, OSError)):
+            _dispatch_processor_release(state, monkeypatch, "apply")
+    assert fired
+    assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+    assert not any("checked" in packet for packet in state.dispatch_packets)
+
+
+def test_processor_dispatch_preserves_a_genuine_short_journal_write_and_refuses_repair(processor_dispatch_pilot, monkeypatch):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    before = _inventory_snapshot(state.root)
+    write, fired = os.write, False
+
+    def short_append(descriptor, raw):
+        nonlocal fired
+        if Path(os.readlink(f"/proc/self/fd/{descriptor}")) == _dispatch_plan_path(state) / "progress.bin" and not fired:
+            assert len(raw) == 37 and raw[:1] == b"B"
+            fired = True
+            return write(descriptor, raw[:7])
+        return write(descriptor, raw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", short_append)
+        with pytest.raises(ValueError):
+            _dispatch_processor_release(state, monkeypatch, "apply")
+    assert fired and _inventory_snapshot(state.root) == before
+    journal = _dispatch_plan_path(state) / "progress.bin"
+    torn = journal.read_bytes()
+    assert len(torn) == 68 + 7 and torn[68:69] == b"B"
+    for mode in ("readback", "apply"):
+        _dispatch_refused_unchanged(state, monkeypatch, mode)
+        assert journal.read_bytes() == torn, "a torn journal is forensic material, never truncate or repack it"
+
+
+@pytest.mark.parametrize("where", ["latest", "canonical", "unlisted", "sibling-case", "traversal"])
+def test_processor_dispatch_download_receipt_cannot_widen_registered_membership(processor_dispatch_pilot, monkeypatch, where):
+    state = processor_dispatch_pilot
+    context = deepcopy(state.dispatch_context)
+    case = state.source["casePath"]
+    context["reader"]["DOWNLOAD"]["path"] = {
+        "latest": f"{case}/processor0/{state.latest}/U",
+        "canonical": f"{case}/{state.old_times[0]}/U",
+        "unlisted": str(PurePosixPath(state.pilot.manifest["files"][0]["path"]).with_name("unlisted")),
+        "sibling-case": f"cases/c2_u90/transient_a3/processor0/{state.old_times[0]}/U",
+        "traversal": f"{case}/processor0/{state.old_times[0]}/../{state.latest}/U",
+    }[where]
+    _dispatch_refused_unchanged(state, monkeypatch, "preview", context=context)
+    assert not (state.data_root / state.dispatch.DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("preview", "a" * 64), ("apply", None), ("readback", None),
+    ("apply", "0" * 64), ("readback", "0" * 64),
+])
+def test_processor_dispatch_requires_the_separate_exact_preview_digest(processor_dispatch_pilot, monkeypatch, mode, expected):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    _dispatch_refused_unchanged(state, monkeypatch, mode, expected_intent=expected)
+    assert not (state.data_root / state.dispatch.DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_processor_dispatch_bad_database_fence_cannot_publish_completion(processor_dispatch_pilot, monkeypatch, phase):
+    state = processor_dispatch_pilot
+    _dispatch_processor_release(state, monkeypatch, "preview")
+    before = _inventory_snapshot(state.root)
+    digest = state.dispatch_digest
+    acknowledgements = [state.inventory._canonical({"authorize": name, "intentSha256": digest})
+                        for name in ("before", "after")]
+    acknowledgements[0 if phase == "before" else 1] = state.inventory._canonical(
+        {"authorize": phase, "intentSha256": "0" * 64})
+    with pytest.raises(ValueError):
+        _dispatch_processor_release(state, monkeypatch, "apply", acknowledgements=acknowledgements)
+    if phase == "before":
+        assert _inventory_snapshot(state.root) == before
+        assert not (state.data_root / state.dispatch.DIRECTORY).exists()
+    else:
+        _assert_processor_release_leaves(state, before, state.pilot.members)
+        journal = _dispatch_plan_path(state) / "progress.bin"
+        prefix = journal.read_bytes()
+        assert prefix[-37:-36] == b"A"
+        after = _inventory_snapshot(state.data_root)
+        readback = _dispatch_processor_release(state, monkeypatch, "readback")
+        assert readback["complete"] is False and readback["missingCount"] == len(state.pilot.members)
+        assert _inventory_snapshot(state.data_root) == after
+        resumed = _dispatch_processor_release(state, monkeypatch, "apply")
+        assert resumed["complete"] is True and resumed["removedCount"] == 0
+        assert journal.read_bytes()[:-37] == prefix and journal.read_bytes()[-37:-36] == b"C"
+
+
+@pytest.mark.parametrize("part", ["proof", "maintenance-proof"])
+@pytest.mark.parametrize("key,value", [
+    ("version", True), ("version", 1.0), ("preview", 1), ("verified", 1),
+    ("authorizesRegistration", 0), ("authorizesCleanup", 0),
+])
+def test_processor_dispatch_reader_proofs_require_exact_json_types(processor_dispatch_pilot, monkeypatch, part, key, value):
+    state = processor_dispatch_pilot
+    context = deepcopy(state.dispatch_context)
+    reader = context["reader"]
+    proof = reader["proof"] if part == "proof" else reader["MAINTENANCE"]["proof"]
+    proof[key] = value
+    # Python mapping equality aliases True/1 and False/0. A native dispatch
+    # must enforce the same immutable JSON proof types as the parent verifier.
+    _dispatch_refused_unchanged(state, monkeypatch, "preview", context=context)
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize("fault", ["missing-newline", "wrong-phase", "wrong-intent", "extra-key", "duplicate-key", "nan", "oversized"])
+def test_processor_dispatch_control_fences_are_bounded_exact_and_strict(phase, fault):
+    from airfoilfoam import processor_file_release_dispatch as dispatch
+    from airfoilfoam.processor_file_restore import CustodyRefused
+
+    digest = "a" * 64
+    value = {"authorize": phase, "intentSha256": digest}
+    dispatch._ack(io.BytesIO(dispatch.inventory._canonical(value)), phase, digest)
+    if fault == "wrong-phase":
+        value["authorize"] = "after" if phase == "before" else "before"
+    elif fault == "wrong-intent":
+        value["intentSha256"] = "b" * 64
+    elif fault == "extra-key":
+        value["authorizesCleanup"] = True
+    raw = dispatch.inventory._canonical(value)
+    if fault == "missing-newline":
+        raw = raw[:-1]
+    elif fault == "duplicate-key":
+        raw = b'{"authorize":"' + phase.encode() + b'",' + raw[1:]
+    elif fault == "nan":
+        raw = b'{"authorize":NaN,"intentSha256":"' + digest.encode() + b'"}\n'
+    elif fault == "oversized":
+        raw = b" " * dispatch.MAX_CONTROL_BYTES + raw
+    with pytest.raises(CustodyRefused):
+        dispatch._ack(io.BytesIO(raw), phase, digest)
+
+
+@pytest.mark.parametrize("fault", ["no-mode", "unknown-mode", "missing-pins", "extra-argument", "noncompact", "generation", "role"])
+def test_processor_dispatch_cli_rejects_nonexact_requests_before_any_io(processor_dispatch_pilot, monkeypatch, capsys, fault):
+    state = processor_dispatch_pilot
+    from airfoilfoam.processor_file_probe import _compact
+
+    pins = deepcopy(state.pins)
+    arguments = ["--preview", _compact(pins).decode()]
+    if fault == "no-mode":
+        arguments = [arguments[1]]
+    elif fault == "unknown-mode":
+        arguments[0] = "--release"
+    elif fault == "missing-pins":
+        arguments.pop()
+    elif fault == "extra-argument":
+        arguments.append("--force")
+    elif fault == "noncompact":
+        arguments[1] = json.dumps(pins)
+    elif fault == "generation":
+        pins["proofGeneration"] = "0"
+        arguments[1] = _compact(pins).decode()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("invalid dispatch must refuse before resource, mount, control or custody IO")
+
+    before = _inventory_snapshot(state.data_root)
+    with monkeypatch.context() as patch:
+        patch.setenv("AIRFOILFOAM_DEPLOYMENT_ROLE", "catalog" if fault == "role" else "remote-solver")
+        patch.setattr(sys, "argv", ["processor-release", *arguments])
+        patch.setattr(state.dispatch.signal, "alarm", lambda seconds: None)
+        patch.setattr(state.dispatch.signal, "signal", forbidden)
+        patch.setattr(state.dispatch, "_resource_guard", forbidden)
+        patch.setattr(state.dispatch, "_mounted", forbidden)
+        patch.setattr(state.dispatch, "restored_processor_frame", forbidden)
+        with pytest.raises(SystemExit) as exc:
+            state.dispatch.main(data_root=state.data_root, scratch_parent=state.scratch)
+    assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().out) == {"refused": "Processor working-file release refused"}
+    assert _inventory_snapshot(state.data_root) == before
+
+
+@pytest.mark.parametrize("fault", ["version-bool", "version-float", "extra-key", "missing-key", "duplicate-key", "incomplete"])
+def test_processor_dispatch_cli_context_refuses_before_leasing_a_source(processor_dispatch_pilot, monkeypatch, capsys, fault):
+    state = processor_dispatch_pilot
+    from airfoilfoam.processor_file_probe import _compact
+
+    value = deepcopy(state.dispatch_context)
+    if fault.startswith("version-"):
+        value["version"] = True if fault == "version-bool" else 1.0
+    elif fault == "extra-key":
+        value["authorizesCleanup"] = True
+    elif fault == "missing-key":
+        del value["reader"]
+    raw = state.inventory._canonical(value)
+    if fault == "duplicate-key":
+        raw = b'{"version":1,' + raw[1:]
+    elif fault == "incomplete":
+        raw = raw[:-1]
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("malformed control must not lease a job or a restored frame")
+
+    fdopen = os.fdopen
+
+    def control(descriptor, *args, **kwargs):
+        return io.BytesIO(raw) if descriptor == 3 else fdopen(descriptor, *args, **kwargs)
+
+    before = _inventory_snapshot(state.data_root)
+    with monkeypatch.context() as patch:
+        patch.setenv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver")
+        patch.setattr(sys, "argv", ["processor-release", "--preview", _compact(state.pins).decode()])
+        patch.setattr(state.dispatch.signal, "alarm", lambda seconds: None)
+        patch.setattr(state.dispatch.signal, "signal", lambda *args: None)
+        patch.setattr(state.dispatch, "_resource_guard", lambda: None)
+        patch.setattr(state.dispatch, "_mounted", lambda root: None)
+        patch.setattr(os, "fdopen", control)
+        patch.setattr(state.dispatch.recovery, "_maintenance_owner", forbidden)
+        patch.setattr(state.dispatch, "restored_processor_frame", forbidden)
+        with pytest.raises(SystemExit) as exc:
+            state.dispatch.main(data_root=state.data_root, scratch_parent=state.scratch)
+    assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().out) == {"refused": "Processor working-file release refused"}
+    assert _inventory_snapshot(state.data_root) == before
+
+
+@pytest.mark.parametrize("fault", [None, "unmounted", "overlay", "tmpfs", "read-only", "duplicate", "writable", "symlink"])
+def test_processor_dispatch_requires_the_real_owned_durable_mount(tmp_path, monkeypatch, fault):
+    import builtins
+    from airfoilfoam import processor_file_release_dispatch as dispatch
+
+    volume = tmp_path / "durable volume"
+    volume.mkdir(mode=0o700)
+    filesystem = fault if fault in {"overlay", "tmpfs"} else "ext4"
+    options = "ro" if fault == "read-only" else "rw"
+    escaped = str(volume).replace(" ", "\\040")
+    line = f"42 24 8:1 / {escaped} {options},relatime - {filesystem} /dev/fixture {options}\n"
+    mountinfo = "" if fault == "unmounted" else line * (2 if fault == "duplicate" else 1)
+    if fault == "writable":
+        volume.chmod(0o777)
+    elif fault == "symlink":
+        moved = tmp_path / "real-volume"
+        volume.rename(moved)
+        volume.symlink_to(moved, target_is_directory=True)
+    opened = builtins.open
+
+    def mount_table(path, *args, **kwargs):
+        # Substitute only kernel mount discovery. The no-follow ancestor,
+        # ownership and permission checks still inspect actual disk inodes.
+        return io.StringIO(mountinfo) if path == "/proc/self/mountinfo" else opened(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", mount_table)
+        if fault is None:
+            dispatch._mounted(volume)
+        else:
+            with pytest.raises((ValueError, OSError)):
+                dispatch._mounted(volume)
