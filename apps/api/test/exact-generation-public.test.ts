@@ -357,7 +357,7 @@ beforeAll(async () => {
       mimeType: "image/png",
       evidenceSha256: oldManifestSha,
       sha256: sha(`${PREFIX}-old-image`),
-      byteSize: 20,
+      byteSize: Buffer.byteLength(`${PREFIX}-old-image`),
     },
     {
       resultId,
@@ -369,7 +369,7 @@ beforeAll(async () => {
       mimeType: "image/png",
       evidenceSha256: currentManifestSha,
       sha256: sha(`${PREFIX}-current-image`),
-      byteSize: 24,
+      byteSize: Buffer.byteLength(`${PREFIX}-current-image`),
     },
   ]);
   await db.insert(forceHistory).values([
@@ -576,6 +576,8 @@ describe("public exact-generation reads", () => {
   });
 
   it("offers a custom render only for the exact current manifest and preserves historical downloads", async () => {
+    const { Readable } = await import("node:stream");
+    const { mediaStore } = await import("../src/media-store");
     const publicUrl = `/api/airfoils/${PREFIX}-foil/sim?resultId=${resultId}`;
     const adminUrl = `/api/admin/point-history/${resultId}/sim?resultAttemptId=`;
     async function read(url: string) {
@@ -584,29 +586,77 @@ describe("public exact-generation reads", () => {
       return response.json();
     }
     const old = await read(adminUrl + oldAttemptId);
-    expect(old).toMatchObject({ resultAttemptId: oldAttemptId, renderTarget: null });
+    expect(old).toMatchObject({
+      resultAttemptId: oldAttemptId, renderTarget: null, availableFields: ["pressure"],
+      media: { pressure: { resultId, resultAttemptId: oldAttemptId, evidenceSha256: sha(`${PREFIX}-old-manifest`) } },
+    });
     expect(old.evidenceArtifacts).toContainEqual(expect.objectContaining({ sha256: sha(`${PREFIX}-old-manifest`) }));
-    expect(await read(adminUrl + currentAttemptId)).toMatchObject({
+    const current = await read(adminUrl + currentAttemptId);
+    expect(current).toMatchObject({
+      status: "solved", resultAttemptId: currentAttemptId, availableFields: ["vorticity"],
       renderTarget: { resultAttemptId: currentAttemptId, manifestSha256: currentManifestSha },
+      media: { vorticity: { resultId, resultAttemptId: currentAttemptId, evidenceSha256: currentManifestSha } },
     });
 
+    const downloads = [
+      { media: old.media.pressure, storageKey: `${PREFIX}/old/pressure.png`, bytes: Buffer.from(`${PREFIX}-old-image`) },
+      { media: current.media.vorticity, storageKey: `${PREFIX}/current/vorticity.png`, bytes: Buffer.from(`${PREFIX}-current-image`) },
+    ];
+    const stream = vi.spyOn(mediaStore, "stream").mockImplementation(async key => {
+      const original = downloads.find(item => item.storageKey === key);
+      if (!original) throw new Error(`Unexpected media owner: ${key}`);
+      return { stream: Readable.from(original.bytes), mime: original.media.mimeType, size: original.bytes.length };
+    });
+    async function verifyDownloads() {
+      for (const { media, storageKey, bytes } of downloads) {
+        expect(media.url).toBe(`/api/result-media/${media.id}`);
+        const response = await app.inject({ method: "GET", url: media.url });
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.headers["content-type"]).toBe(media.mimeType);
+        expect(Number(response.headers["content-length"])).toBe(media.byteSize);
+        expect(response.rawPayload).toEqual(bytes);
+        expect(response.rawPayload.length).toBe(media.byteSize);
+        expect(createHash("sha256").update(response.rawPayload).digest("hex")).toBe(media.sha256);
+        expect(stream).toHaveBeenLastCalledWith(storageKey);
+      }
+    }
+
     const rollback = new Error("roll back render manifest fixture");
-    await expect(db.transaction(async tx => {
-      attemptReadScope.connection = tx as unknown as DB;
+    try {
       try {
-        const owned = and(eq(solverEvidenceArtifacts.resultAttemptId, currentAttemptId), eq(solverEvidenceArtifacts.kind, "manifest"));
-        await tx.update(solverEvidenceArtifacts).set({ engineCaseSlug: "old-case" }).where(owned);
-        for (const url of [publicUrl, adminUrl + currentAttemptId]) {
-          expect(await read(url)).toMatchObject({ renderTarget: null,
-            evidenceArtifacts: [expect.objectContaining({ sha256: currentManifestSha })] });
-        }
-        await tx.delete(solverEvidenceArtifacts).where(owned);
-        for (const url of [publicUrl, adminUrl + currentAttemptId]) {
-          expect(await read(url)).toMatchObject({ renderTarget: null, availableFields: ["vorticity"], evidenceArtifacts: [] });
-        }
-      } finally { attemptReadScope.connection = null; }
-      throw rollback;
-    })).rejects.toBe(rollback);
+        await db.transaction(async tx => {
+          attemptReadScope.connection = tx as unknown as DB;
+          try {
+            const owned = and(eq(solverEvidenceArtifacts.resultAttemptId, currentAttemptId), eq(solverEvidenceArtifacts.kind, "manifest"));
+            await tx.update(solverEvidenceArtifacts).set({ engineCaseSlug: "old-case" }).where(owned);
+            for (const url of [publicUrl, adminUrl + currentAttemptId]) {
+              expect(await read(url)).toMatchObject({ renderTarget: null, availableFields: [], media: null,
+                evidenceArtifacts: [expect.objectContaining({ sha256: currentManifestSha })] });
+            }
+            // Direct downloads retain their immutable media identity even when
+            // the manifest can no longer authorize field display or rendering.
+            await verifyDownloads();
+            await tx.delete(solverEvidenceArtifacts).where(owned);
+            for (const url of [publicUrl, adminUrl + currentAttemptId]) {
+              expect(await read(url)).toMatchObject({ renderTarget: null, availableFields: [], media: null, evidenceArtifacts: [] });
+            }
+            await verifyDownloads();
+          } finally { attemptReadScope.connection = null; }
+          throw rollback;
+        });
+      } catch (error) {
+        // Preserve assertion failures instead of replacing them with a failed
+        // matcher against the expected rollback sentinel.
+        if (error !== rollback) throw error;
+      }
+      for (const url of [publicUrl, adminUrl + currentAttemptId]) {
+        expect(await read(url)).toMatchObject({
+          renderTarget: current.renderTarget, availableFields: ["vorticity"],
+          media: current.media, evidenceArtifacts: current.evidenceArtifacts,
+        });
+      }
+      expect((await read(adminUrl + oldAttemptId)).media).toEqual(old.media);
+    } finally { stream.mockRestore(); }
   });
 
   it("reports only numerical convergence and URANS outcomes recorded on the requested generation", async () => {
