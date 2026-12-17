@@ -33,6 +33,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { availableDisk } from "./admission-disk-fixture";
 
 const MEDIA_DIR = join(
   tmpdir(),
@@ -3326,7 +3327,7 @@ describe("remote solver submit lifecycle", () => {
     const submitPolar = vi.fn(async () => acceptedStatus("wrong-aoa"));
     const outcome = await submitPendingJobWithLifecycleGuard({
       db,
-      engine: { submitPolar } as unknown as EngineClient,
+      engine: { submitPolar, maintenanceDisk: availableDisk } as unknown as EngineClient,
       jobId: job.id,
       admissionLane: "remote",
       request: {
@@ -3383,7 +3384,7 @@ describe("remote solver submit lifecycle", () => {
 
     const outcome = await submitPendingJobWithLifecycleGuard({
       db,
-      engine: { submitPolar } as unknown as EngineClient,
+      engine: { submitPolar, maintenanceDisk: availableDisk } as unknown as EngineClient,
       jobId: job.id,
       admissionLane: "remote",
       request: {

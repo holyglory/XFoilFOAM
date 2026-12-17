@@ -27,6 +27,7 @@ import {
   type MinimalSolverFixture,
 } from "../../../packages/db/test/solver-fixture";
 import { submitPendingJobWithLifecycleGuard } from "../src/submit-lifecycle";
+import { availableDisk } from "./admission-disk-fixture";
 
 const { db, sql } = createClient({ max: 8 });
 const PREFIX = `admission-predicates-${process.pid}-${Date.now().toString(36)}`;
@@ -104,10 +105,10 @@ async function createRemoteJob(label: string) {
   return job.id;
 }
 
-function submit(jobId: string, engine: EngineClient) {
+function submit(jobId: string, engine: Pick<EngineClient, "submitPolar">) {
   return submitPendingJobWithLifecycleGuard({
     db,
-    engine,
+    engine: { ...engine, maintenanceDisk: availableDisk } as EngineClient,
     jobId,
     admissionLane: "remote",
     campaignId: null,
@@ -115,6 +116,15 @@ function submit(jobId: string, engine: EngineClient) {
     connectionErrorPrefix: "unreachable: ",
     submitErrorPrefix: "failed: ",
   });
+}
+
+async function waitForSubmit(entered: Promise<void>, operation: Promise<unknown>) {
+  await Promise.race([
+    entered,
+    operation.then((outcome) => {
+      throw new Error(`Submission ended before reaching the engine. ${JSON.stringify(outcome)}`);
+    }),
+  ]);
 }
 
 const acceptedStatus = (label: string): JobStatus => ({
@@ -366,7 +376,7 @@ describe("migration 0075 predicate-transition admission safety", () => {
           submitCalls += 1;
           throw new Error("resume-first hazard must deny admission");
         },
-      } as unknown as EngineClient);
+      });
       await waitForLockWait("submit lifecycle global admission permit");
       expect(submitCalls).toBe(0);
       releaseResume.resolve(undefined);
@@ -399,8 +409,8 @@ describe("migration 0075 predicate-transition admission safety", () => {
           submitEntered.resolve(undefined);
           return releaseSubmit.promise;
         },
-      } as unknown as EngineClient);
-      await submitEntered.promise;
+      });
+      await waitForSubmit(submitEntered.promise, acceptedSubmit);
       resumeSecond = Promise.resolve(
         db.execute(drizzleSql`
           UPDATE sim_campaigns SET status = 'active'
@@ -420,7 +430,7 @@ describe("migration 0075 predicate-transition admission safety", () => {
           submitCalls += 1;
           throw new Error("post-resume hazard must deny the next submit");
         },
-      } as unknown as EngineClient);
+      });
       expect(next).toMatchObject({ kind: "lifecycle_stopped" });
       expect(submitCalls).toBe(1);
     } finally {
@@ -474,7 +484,7 @@ describe("migration 0075 predicate-transition admission safety", () => {
           submitCalls += 1;
           throw new Error("attachment-first hazard must deny admission");
         },
-      } as unknown as EngineClient);
+      });
       await waitForLockWait("submit lifecycle global admission permit");
       releaseAttachment.resolve(undefined);
       await attachFirst;
@@ -505,8 +515,8 @@ describe("migration 0075 predicate-transition admission safety", () => {
           submitEntered.resolve(undefined);
           return releaseSubmit.promise;
         },
-      } as unknown as EngineClient);
-      await submitEntered.promise;
+      });
+      await waitForSubmit(submitEntered.promise, acceptedSubmit);
       attachSecond = Promise.resolve(
         db.execute(drizzleSql`
           INSERT INTO sim_urans_request_campaigns
@@ -527,7 +537,7 @@ describe("migration 0075 predicate-transition admission safety", () => {
           submitCalls += 1;
           throw new Error("attached blocked owner must deny the next submit");
         },
-      } as unknown as EngineClient);
+      });
       expect(next).toMatchObject({ kind: "lifecycle_stopped" });
       expect(submitCalls).toBe(1);
     } finally {

@@ -31,7 +31,7 @@ import type {
   PolarRequest,
 } from "@aerodb/engine-client";
 import { and, eq, inArray, sql as drizzleSql, type SQL } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   createMinimalSolverFixture,
@@ -39,6 +39,7 @@ import {
 } from "../../../packages/db/test/solver-fixture";
 import { tick } from "../src/loop";
 import { submitPendingJobWithLifecycleGuard } from "../src/submit-lifecycle";
+import { availableDisk } from "./admission-disk-fixture";
 
 const { db, sql } = createClient({ max: 3 });
 const PREFIX = `admission-breaker-${process.pid}-${Date.now().toString(36)}`;
@@ -1048,11 +1049,7 @@ describe("global solver admission circuit breaker", () => {
         let submissions = 0;
         const engine = {
           baseUrl: "http://breaker.test",
-          maintenanceDisk: async () => ({
-            total_bytes: 500 * 1024 ** 3,
-            free_bytes: 400 * 1024 ** 3,
-            used_pct: 20,
-          }),
+          maintenanceDisk: availableDisk,
           maintenanceJobs: async () => ({ items: [] }),
           health: async () => true,
           healthDetails: async () => ({ status: "ok" }),
@@ -1180,6 +1177,7 @@ describe("global solver admission circuit breaker", () => {
 
     let submitCalls = 0;
     const engine = {
+      maintenanceDisk: availableDisk,
       submitPolar: async () => {
         submitCalls += 1;
         throw new Error("admission permit must stop the engine call");
@@ -1597,7 +1595,9 @@ describe("global solver admission circuit breaker", () => {
     let pauseWriter: Promise<unknown> | null = null;
     let localSubmit: Promise<unknown> | null = null;
     let submitCalls = 0;
+    const maintenanceDisk = vi.fn(availableDisk);
     const engine = {
+      maintenanceDisk,
       submitPolar: async (): Promise<JobStatus> => {
         submitCalls += 1;
         return {
@@ -1652,6 +1652,7 @@ describe("global solver admission circuit breaker", () => {
       ).toMatch(/global scheduler is paused/i);
       expect(submitCalls).toBe(0);
 
+      expect(maintenanceDisk).not.toHaveBeenCalled();
       const remoteOutcome = await submitPendingJobWithLifecycleGuard({
         db,
         engine,
@@ -1663,6 +1664,7 @@ describe("global solver admission circuit breaker", () => {
         submitErrorPrefix: "failed: ",
       });
       expect(remoteOutcome).toMatchObject({ kind: "submitted" });
+      expect(maintenanceDisk).toHaveBeenCalledTimes(1);
       expect(submitCalls).toBe(1);
     } finally {
       releasePause.resolve(undefined);
@@ -1889,6 +1891,7 @@ describe("global solver admission circuit breaker", () => {
     let remoteSubmit: Promise<unknown> | null = null;
     let submitCalls = 0;
     const engine = {
+      maintenanceDisk: availableDisk,
       submitPolar: async () => {
         submitCalls += 1;
         throw new Error("full shared capacity must stop the engine call");
