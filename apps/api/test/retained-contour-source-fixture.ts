@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { createHash, randomUUID } from "node:crypto";
 import { expect } from "vitest";
+import { retainedContourFixtureError } from "../../../packages/db/test/retained-attempt-contours-fixture";
 
 /** Extends the real closed-receipt fixture through the production sync router.
  * No authentication, signed source, archive proof or DB registration is mocked.
@@ -46,6 +47,7 @@ export async function verifyRetainedContourSourceSync(
   };
   const originalSources = await sourceRows(db);
   const originalState = await scientificState(db);
+  let stage = "source API authentication";
   try {
     process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
     await db.transaction(async transaction => {
@@ -64,6 +66,7 @@ export async function verifyRetainedContourSourceSync(
         const response = await app.inject({ method: "POST", url, headers: unauthorized, payload });
         expect(response.statusCode, response.body).toBe(401);
       }
+      stage = "source API malformed input guards";
       const malformed: unknown[] = [
         { ...payload, version: 2 },
         { ...payload, solverToken: token },
@@ -99,6 +102,7 @@ export async function verifyRetainedContourSourceSync(
       }
       expect(await sourceRows(connection)).toEqual(originalSources);
 
+      stage = "source API exact registration and replay";
       const registered = await post();
       expect(registered.statusCode, registered.body).toBe(200);
       expect(registered.headers["cache-control"]).toBe("private, no-store");
@@ -120,6 +124,7 @@ export async function verifyRetainedContourSourceSync(
       expect(reorderedReplay.json()).toEqual(registered.json());
       expect(await sourceRows(connection)).toEqual(stored);
 
+      stage = "source API ownership drift guards";
       const otherHash = (hash: string) => `${hash[0] === "a" ? "b" : "a"}${hash.slice(1)}`;
       const drift: Array<[string, (value: RetainedAttemptContourImportInput) => void]> = [
         ["campaign", value => { value.scope.campaignId = randomUUID(); }],
@@ -165,6 +170,7 @@ export async function verifyRetainedContourSourceSync(
       expect(unbound.statusCode, unbound.body).toBe(503);
       expect(await sourceRows(connection)).toEqual(stored);
 
+      stage = "source API permissions and revocation guards";
       await connection.execute(sql`UPDATE sync_api_permissions SET can_push=false WHERE data_type='evidence_artifacts'`);
       expect((await post()).statusCode).toBe(403);
       await connection.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='evidence_artifacts'`);
@@ -190,7 +196,7 @@ export async function verifyRetainedContourSourceSync(
       throw rollback;
     });
   } catch (error) {
-    if (error !== rollback) throw error;
+    if (error !== rollback) throw retainedContourFixtureError(stage, error);
   } finally {
     if (priorRole === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = priorRole;
