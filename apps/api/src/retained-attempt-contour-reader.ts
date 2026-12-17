@@ -11,6 +11,8 @@ import {
 import { CRC32C, Storage } from "@google-cloud/storage";
 import { createHash } from "node:crypto";
 import { addAbortSignal } from "node:stream";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { resultAttempts, results, retainedAttemptContours, solverEvidenceArchives, solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "@aerodb/db/schema";
 import { env } from "./env";
 
 const HASH = /^[a-f0-9]{64}$/;
@@ -54,6 +56,96 @@ export function retainedAttemptContourUrl(
   attachmentId: string,
 ): string {
   return `/api/admin/point-history/${scope.resultId}/attempts/${scope.resultAttemptId}/contours/${attachmentId}`;
+}
+
+export function retainedAttemptArtifactUrl(resultId: string, artifactId: string): string {
+  return `/api/admin/point-history/${resultId}/retained-artifacts/${artifactId}`;
+}
+
+/** Resolve the attempt from the artifact's stored owner, never a browser
+ * attempt hint or a rounded physical value. Keep the detail's artifact kinds
+ * and exact result/attempt ownership checks on this private read boundary. */
+export async function retainedAttemptArtifactOwner(db: DB, resultId: string, artifactId: string) {
+  try {
+    const [row] = await db.select({ artifact: solverEvidenceArtifacts, retained: retainedAttemptContours })
+      .from(solverEvidenceArtifacts)
+      .innerJoin(retainedAttemptContours, and(
+        eq(retainedAttemptContours.resultId, solverEvidenceArtifacts.resultId),
+        eq(retainedAttemptContours.resultAttemptId, solverEvidenceArtifacts.resultAttemptId),
+      ))
+      .innerJoin(syncBrokeredEvidenceUploads, and(
+        eq(syncBrokeredEvidenceUploads.id, retainedAttemptContours.brokeredUploadId),
+        sql`retained_contour_bound_upload_valid(${syncBrokeredEvidenceUploads})`,
+      ))
+      .innerJoin(solverEvidenceArchives, and(
+        eq(solverEvidenceArchives.id, retainedAttemptContours.archiveId),
+        eq(solverEvidenceArchives.resultId, retainedAttemptContours.resultId),
+        eq(solverEvidenceArchives.resultAttemptId, retainedAttemptContours.resultAttemptId),
+        eq(solverEvidenceArchives.sourceArtifactId, syncBrokeredEvidenceUploads.canonicalArtifactId),
+        eq(solverEvidenceArchives.state, "current"),
+      ))
+      .innerJoin(resultAttempts, and(
+        eq(resultAttempts.id, solverEvidenceArtifacts.resultAttemptId),
+        eq(resultAttempts.resultId, solverEvidenceArtifacts.resultId),
+        eq(resultAttempts.source, "solved"),
+      ))
+      .innerJoin(results, and(
+        eq(results.id, resultAttempts.resultId),
+        eq(results.airfoilId, resultAttempts.airfoilId),
+        eq(results.bcId, resultAttempts.bcId),
+        eq(results.simulationPresetRevisionId, resultAttempts.simulationPresetRevisionId),
+        eq(results.aoaDeg, resultAttempts.aoaDeg),
+      ))
+      .where(and(
+        eq(solverEvidenceArtifacts.id, artifactId), eq(solverEvidenceArtifacts.resultId, resultId),
+        inArray(solverEvidenceArtifacts.kind, ["manifest", "engine_bundle", "openfoam_bundle", "vtk_window", "log", "force_coefficients", "field_data"]),
+        // A retained inventory is immutable history, not permission to serve a
+        // cell after its private, current-campaign visibility has changed.
+        sql`${results.status}='pending' AND ${results.currentResultAttemptId} IS NULL
+          AND ${resultAttempts.status}='done' AND ${resultAttempts.converged} AND NOT ${resultAttempts.stalled}
+          AND ${resultAttempts.regime}='urans' AND NOT ${resultAttempts.unsteady} AND ${resultAttempts.validForPolar}
+          AND NOT EXISTS(SELECT FROM result_classifications c WHERE c.result_id=${results.id} OR c.result_attempt_id=${resultAttempts.id})
+          AND NOT EXISTS(SELECT FROM result_canonical_selections s WHERE s.result_id=${results.id})
+          AND NOT EXISTS(SELECT FROM progressive_cfd_evidence e WHERE e.result_attempt_id=${resultAttempts.id})
+          AND NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses e WHERE e.source_result_attempt_id=${resultAttempts.id})
+          AND NOT EXISTS(SELECT FROM progressive_polar_model_evidence e WHERE e.result_attempt_id=${resultAttempts.id})
+          AND EXISTS(SELECT FROM progressive_cfd_attempts execution
+            JOIN progressive_cfd_units unit ON unit.id=execution.unit_id AND unit.aoa_deg=${resultAttempts.aoaDeg}
+            JOIN progressive_work work ON work.id=unit.work_id
+            JOIN progressive_generations generation ON generation.id=work.generation_id
+            JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+            JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+              AND campaign.current_plan_revision_id=generation.plan_revision_id
+            JOIN sim_jobs job ON job.id=execution.sim_job_id AND job.campaign_id=campaign.id
+            JOIN sync_sweep_promises promise ON promise.id=${retainedAttemptContours.promiseId}
+              AND promise.registered_solver_id=${retainedAttemptContours.solverId}
+              AND promise.source_instance_id=${retainedAttemptContours.sourceInstanceId}
+            JOIN sync_api_settings settings ON settings.id=1 AND NOT settings.remote_solver_enabled
+            WHERE execution.token=${retainedAttemptContours.executionToken} AND execution.sim_job_id=${retainedAttemptContours.simJobId}
+              AND execution.sim_job_id=${resultAttempts.simJobId} AND execution.outcome<>'running'
+              AND campaign.id=${retainedAttemptContours.campaignId} AND campaign.status NOT IN ('cancelled','archived')
+              AND generation.retained_benchmark_campaign_id IS NULL AND NOT generation.benchmark_only
+              AND job.status IN ('done','failed','cancelled') AND promise.status IN ('cancelled','expired','fulfilled')
+              AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at<=clock_timestamp())
+              AND epoch.id::text=${retainedAttemptContours.ownership}->>'epochId'
+              AND generation.id::text=${retainedAttemptContours.ownership}->>'generationId'
+              AND unit.id::text=${retainedAttemptContours.ownership}->>'unitId'
+              AND work.id::text=${retainedAttemptContours.ownership}->>'workId')`,
+        sql`(${solverEvidenceArtifacts.airfoilId},${solverEvidenceArtifacts.simJobId},${solverEvidenceArtifacts.engineJobId},
+          ${solverEvidenceArtifacts.engineCaseSlug},${solverEvidenceArtifacts.methodKey},${solverEvidenceArtifacts.solverImplementationId},
+          ${solverEvidenceArtifacts.solverRuntimeBuildId},${solverEvidenceArtifacts.aoaDeg}) IS NOT DISTINCT FROM
+          (${resultAttempts.airfoilId},${resultAttempts.simJobId},${resultAttempts.engineJobId},${resultAttempts.engineCaseSlug},
+          ${resultAttempts.methodKey},${resultAttempts.solverImplementationId},${resultAttempts.solverRuntimeBuildId},${resultAttempts.aoaDeg})`,
+      )).limit(1);
+    if (!row) return null;
+    const inventory = await exactInventory(db, { resultId, resultAttemptId: row.retained.resultAttemptId });
+    if (!inventory) return null;
+    if (inventory.scope.resultId !== row.artifact.resultId || inventory.scope.resultAttemptId !== row.artifact.resultAttemptId)
+      throw new RetainedAttemptContourReadError(409, "Retained artifact owner is inconsistent");
+    return { artifact: row.artifact, inventory };
+  } catch (error) {
+    return inventoryFailure(error);
+  }
 }
 
 async function exactInventory(db: DB, scope: RetainedAttemptContourReadInput) {

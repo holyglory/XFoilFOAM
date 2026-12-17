@@ -36,11 +36,19 @@ export async function verifyRetainedAttemptAdminContours(
   const simUrl = `${exact}/sim?resultAttemptId=${s.resultAttemptId}`;
   const url = (attachmentId: string, resultId = s.resultId, attemptId = s.resultAttemptId) =>
     `/api/admin/point-history/${resultId}/attempts/${attemptId}/contours/${attachmentId}`;
+  const artifactUrl = (artifactId: string, resultId = s.resultId) =>
+    `/api/admin/point-history/${resultId}/retained-artifacts/${artifactId}`;
   const state = async () => ({
     result: [...await db.execute(sql`SELECT to_jsonb(r) AS row FROM results r WHERE id=${s.resultId}::uuid`)],
     attempts: [...await db.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${s.delivery.engineJobId}::uuid ORDER BY id`)],
     promise: [...await db.execute(sql`SELECT to_jsonb(p) AS row FROM sync_sweep_promises p WHERE id=${s.delivery.promiseId}::uuid`)],
     media: [...await db.execute(sql`SELECT to_jsonb(m) AS row FROM result_media m WHERE result_id=${s.resultId}::uuid ORDER BY id`)],
+    artifacts: [...await db.execute(sql`SELECT to_jsonb(a) AS row FROM solver_evidence_artifacts a
+      WHERE result_id=${s.resultId}::uuid ORDER BY id`)],
+    archives: [...await db.execute(sql`SELECT to_jsonb(a) AS row FROM solver_evidence_archives a
+      WHERE result_id=${s.resultId}::uuid ORDER BY id`)],
+    contours: [...await db.execute(sql`SELECT to_jsonb(c) AS row FROM retained_attempt_contours c
+      WHERE result_attempt_id=${s.resultAttemptId}::uuid ORDER BY id`)],
     receipt: [...await db.execute(sql`SELECT to_jsonb(r) AS row FROM progressive_remote_evidence_receipts r WHERE result_attempt_id=${s.resultAttemptId}::uuid`)],
     classifications: [...await db.execute(sql`SELECT to_jsonb(c) AS row FROM result_classifications c
       WHERE c.result_attempt_id IN (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid) ORDER BY c.result_attempt_id`)],
@@ -79,14 +87,27 @@ export async function verifyRetainedAttemptAdminContours(
     const headers = { cookie: `${COOKIE_NAME}=${signSession("operator@example.test")}` };
     await verifyRetainedContourSourceSync(db, app, input, headers);
     const first = source.images[0];
+    const artifacts = await db.execute<{
+      id: string; kind: string; field: string | null; role: string | null; storage_key: string;
+      mime_type: string | null; sha256: string | null; byte_size: number | null;
+    }>(sql`SELECT id,kind,field,role,storage_key,mime_type,sha256,byte_size::float8 AS byte_size
+      FROM solver_evidence_artifacts WHERE result_id=${s.resultId}::uuid
+        AND result_attempt_id=${s.resultAttemptId}::uuid
+        AND kind IN ('manifest','engine_bundle','openfoam_bundle','vtk_window','log','force_coefficients','field_data')
+      ORDER BY id`);
+    expect(artifacts.map(artifact => artifact.kind)).toEqual(expect.arrayContaining(["manifest", "engine_bundle"]));
+    expect(artifacts.map(artifact => artifact.id)).toContain(s.sourceManifest.artifactId);
     const reads = cloud.reads;
+    const storageCalls = transport.mock.calls.length, storageRequests = cloud.requests.length;
     for (const unauthorized of [undefined, { cookie: `${COOKIE_NAME}=invalid` },
       { cookie: `${COOKIE_NAME}=${signSession("operator@example.test", -1)}` },
       { authorization: "Bearer disposable-worker-token" }, { "x-xfoilfoam-solver-token": "disposable-worker-token" }]) {
-      for (const path of [simUrl, url(first.remoteMediaId)])
+      for (const path of [simUrl, url(first.remoteMediaId), ...artifacts.map(artifact => artifactUrl(artifact.id))])
         expect((await app.inject({ url: path, headers: unauthorized })).statusCode).toBe(401);
     }
     expect(cloud.reads).toBe(reads);
+    expect(transport.mock.calls).toHaveLength(storageCalls);
+    expect(cloud.requests).toHaveLength(storageRequests);
 
     const response = await app.inject({ url: simUrl, headers });
     expect(response.statusCode, response.body).toBe(200);
@@ -97,6 +118,23 @@ export async function verifyRetainedAttemptAdminContours(
     expect(detail.availableFields.slice().sort()).toEqual(source.images.map(image => image.field).sort());
     expect(Object.keys(detail.media).sort()).toEqual(source.images.map(image => image.field).sort());
     expect(response.body.split(s.resultAttemptId).length - 1).toBe(1 + source.images.length * 2);
+    // Keep every real artifact, its immutable identity and both working-link
+    // affordances; sanitizing storage must never suppress the evidence list.
+    expect(detail.evidenceArtifacts.map((artifact: { id: string }) => artifact.id).sort())
+      .toEqual(artifacts.map(artifact => artifact.id).sort());
+    for (const artifact of artifacts) {
+      const path = artifactUrl(artifact.id);
+      expect(path).not.toContain(s.resultAttemptId);
+      expect(detail.evidenceArtifacts.find((candidate: { id: string }) => candidate.id === artifact.id))
+        .toMatchObject({ id: artifact.id, kind: artifact.kind, field: artifact.field, role: artifact.role,
+          url: path, downloadUrl: path, mimeType: artifact.mime_type, sha256: artifact.sha256, byteSize: artifact.byte_size });
+      expect(response.body).not.toContain(artifact.storage_key);
+      expect(response.body).not.toContain(encodeURIComponent(artifact.storage_key));
+    }
+    // Inspect the complete serialized response, including nested metadata.
+    for (const property of ["storageKey", "storage_key", "objectKey", "bucket", "generation", "crc32c",
+      "storageBackend", "remoteEvidenceUploadId", "evidenceBase", "originalPath"])
+      expect(response.body).not.toContain(`"${property}":`);
     for (let index = 0; index < source.images.length; index++) {
       const image = source.images[index], path = url(image.remoteMediaId);
       expect(detail.media[image.field]).toEqual({ field: image.field, kind: "image", url: path, imageUrl: path });
@@ -110,11 +148,13 @@ export async function verifyRetainedAttemptAdminContours(
       expect(contourSha256(imageResponse.rawPayload)).toBe(image.sha256);
       for (const privateValue of [image.originalPath, source.objects[index].objectKey]) expect(response.body).not.toContain(privateValue);
     }
-    const privateValues = [cloud.bucket, s.sourceManifest.originalPath, s.custody.remote.objectKey, input.provenance.reason,
+    const privateValues = [cloud.bucket, s.custody.remote.bucket, s.custody.remote.generation, s.custody.remote.crc32c,
+      s.sourceManifest.originalPath, s.custody.remote.objectKey, input.provenance.reason,
       ...(s.delivery.remoteResultAttemptId === s.resultAttemptId ? [] : [s.delivery.remoteResultAttemptId])];
     for (const privateValue of privateValues) expect(response.body).not.toContain(privateValue);
 
     const beforeInvalid = cloud.reads;
+    const beforeInvalidStorageCalls = transport.mock.calls.length, beforeInvalidRequests = cloud.requests.length;
     const invalidAttemptPaths = [url(first.remoteMediaId, randomUUID()), url(first.remoteMediaId, s.resultId, randomUUID()),
       ...(s.resultAttemptId === s.delivery.remoteResultAttemptId ? [] : [url(first.remoteMediaId, s.resultId, s.delivery.remoteResultAttemptId)]),
       url(randomUUID())];
@@ -125,6 +165,39 @@ export async function verifyRetainedAttemptAdminContours(
       `${url(first.remoteMediaId)}?key=${encodeURIComponent(source.objects[0].objectKey)}`])
       expect((await app.inject({ url: invalid, headers })).statusCode).toBe(400);
     expect(cloud.reads).toBe(beforeInvalid);
+
+    // Include real sibling artifacts which have no retained contour inventory:
+    // a known artifact UUID in the same result is not sufficient authority.
+    const otherAttemptArtifacts = await db.execute<{ id: string }>(sql`SELECT artifact.id
+      FROM solver_evidence_artifacts artifact WHERE artifact.result_id=${s.resultId}::uuid
+        AND artifact.result_attempt_id<>${s.resultAttemptId}::uuid
+        AND NOT EXISTS (SELECT 1 FROM retained_attempt_contours retained
+          WHERE retained.result_attempt_id=artifact.result_attempt_id)`);
+    const invalidArtifactPaths = [artifactUrl(randomUUID()), artifactUrl(first.remoteMediaId), artifactUrl(s.resultAttemptId),
+      ...otherAttemptArtifacts.map(artifact => artifactUrl(artifact.id)),
+      ...artifacts.flatMap(artifact => [artifactUrl(artifact.id, randomUUID()),
+        ...(s.delivery.remoteResultId === s.resultId ? [] : [artifactUrl(artifact.id, s.delivery.remoteResultId)])])];
+    for (const invalid of invalidArtifactPaths) {
+      const refused = await app.inject({ url: invalid, headers });
+      expect(refused.statusCode, refused.body).toBe(404);
+      expect(refused.headers["cache-control"]).toBe("private, no-store");
+      expect(refused.headers.location).toBeUndefined();
+      for (const privateValue of privateValues) expect(refused.body).not.toContain(privateValue);
+    }
+    const firstArtifactUrl = artifactUrl(artifacts[0].id);
+    for (const invalid of [artifactUrl("force_coefficients"), artifactUrl(artifacts[0].id, "0.00"),
+      `${firstArtifactUrl}?resultAttemptId=${s.resultAttemptId}`, `${firstArtifactUrl}?bucket=${cloud.bucket}`,
+      `${firstArtifactUrl}?generation=9007199254740993124`,
+      `${firstArtifactUrl}?key=${encodeURIComponent(s.custody.remote.objectKey)}`]) {
+      const refused = await app.inject({ url: invalid, headers });
+      expect(refused.statusCode, refused.body).toBe(400);
+      expect(refused.headers["cache-control"]).toBe("private, no-store");
+      expect(refused.headers.location).toBeUndefined();
+      for (const privateValue of privateValues) expect(refused.body).not.toContain(privateValue);
+    }
+    expect(cloud.reads).toBe(beforeInvalid);
+    expect(transport.mock.calls).toHaveLength(beforeInvalidStorageCalls);
+    expect(cloud.requests).toHaveLength(beforeInvalidRequests);
 
     const [airfoil] = await db.execute(sql`SELECT a.slug FROM airfoils a JOIN results r ON r.airfoil_id=a.id WHERE r.id=${s.resultId}::uuid`);
     expect(airfoil).toBeDefined();
