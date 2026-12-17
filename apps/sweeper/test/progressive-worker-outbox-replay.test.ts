@@ -67,6 +67,17 @@ import {
   progressiveWorkerOutboxReplayCliError,
   replayProgressiveWorkerOutboxFromCli,
 } from "../src/progressive-worker-outbox-replay-bootstrap";
+import {
+  LATE_STOP_STORAGE_REFUSAL,
+  parseProgressiveWorkerLateStopRecoveryInput,
+  ProgressiveWorkerLateStopRecoveryRefused,
+  recoverProgressiveWorkerLateStopStorage,
+  type ProgressiveWorkerLateStopRecoveryInput,
+} from "../src/progressive-worker-late-stop-recovery";
+import {
+  progressiveWorkerLateStopRecoveryCliError,
+  recoverProgressiveWorkerLateStopStorageFromCli,
+} from "../src/progressive-worker-late-stop-recovery-bootstrap";
 
 const client = createClient({ max: 1 });
 afterAll(() => client.sql.end());
@@ -132,6 +143,7 @@ async function withFixture(
     tinyHistory = false,
     steadySamples = 1100,
     singleUncertifiedPeriod = false,
+    storeProjectedRegime = false,
     unsubmitted = false,
   }: {
     pendingCount?: number;
@@ -147,6 +159,7 @@ async function withFixture(
     tinyHistory?: boolean;
     steadySamples?: number;
     singleUncertifiedPeriod?: boolean;
+    storeProjectedRegime?: boolean;
     unsubmitted?: boolean;
   } = {},
 ) {
@@ -530,7 +543,7 @@ async function withFixture(
         ${executionId},${resultId}::uuid,${airfoilId}::uuid,${bcId}::uuid,${revisionId}::uuid,${alpha},
         ${reported.point.case_slug!},${JSON.stringify(projection.evidencePayload)}::jsonb,
         ${projection.cl},${projection.cd},${projection.cm},${projection.converged},${projection.unsteady},
-        ${projection.status},${projection.source},${runningDiagnostics ? projection.regime : unconvergedMeasured ? (projection.unsteady ? "urans" : "rans") : null},
+        ${projection.status},${projection.source},${runningDiagnostics || storeProjectedRegime ? projection.regime : unconvergedMeasured ? (projection.unsteady ? "urans" : "rans") : null},
         ${projection.status === "done" && !(unconvergedMeasured && alpha >= 7)})`);
       await connection.execute(sql`INSERT INTO results
         (id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,reynolds,speed,chord,mach,status,source,converged)
@@ -2854,6 +2867,743 @@ it("accepts the maximum 64 exact points in one finite operation", async () => {
   );
 });
 
+type LateStopPoint = ProgressiveWorkerLateStopRecoveryInput["points"][number];
+type LateStopInspection = {
+  version: 1;
+  executionId: string;
+  promiseId: string;
+  assignmentSignature: string;
+  closedOwner: true;
+  stop: {
+    proof: NonNullable<ProgressiveRemoteReport["stopProof"]>;
+    proofSignature: string;
+    acknowledgedAt: string;
+  };
+  finalReport: ProgressiveWorkerLateStopRecoveryInput["finalReport"];
+  reports: ProgressiveWorkerLateStopRecoveryInput["finalReport"][];
+};
+type LateStopFixture = {
+  connection: DB;
+  input: ProgressiveWorkerLateStopRecoveryInput;
+  earlier: ProgressiveRemoteReport;
+  final: ProgressiveRemoteReport;
+  hub: LateStopInspection;
+  receipt: (point: LateStopPoint) => Record<string, unknown>;
+  fetcher: ReturnType<typeof vi.fn<typeof fetch>>;
+};
+
+// These real-DB cases authenticate complete reports and repeatedly snapshot
+// retained evidence. Let each fixture finish before Vitest restores its env stubs.
+const LATE_STOP_TEST_TIMEOUT_MS = 120_000;
+
+const LATE_STOP_TABLES = [
+  ...TABLES,
+  "sync_sweep_promise_points",
+  "sync_import_conflicts",
+  "progressive_worker_archive_deliveries",
+  "progressive_worker_archive_reclaims",
+  "progressive_worker_delivery_points",
+  "progressive_worker_delivery_order",
+  "progressive_worker_delivery_diagnostics",
+] as const;
+
+async function lateStopSnapshot(connection: DB): Promise<Record<string, unknown>> {
+  return {
+    ...await snapshot(connection, LATE_STOP_TABLES),
+    progressive_cfd_evidence: await connection.execute(sql`SELECT to_jsonb(e) AS row
+      FROM progressive_cfd_evidence e WHERE result_attempt_id IN (SELECT id FROM result_attempts)
+      ORDER BY to_jsonb(e)::text`),
+  };
+}
+
+async function withLateStopRecoveryFixture(
+  run: (fixture: LateStopFixture) => Promise<void>,
+  { count = 2, sameReport = false }: { count?: number; sameReport?: boolean } = {},
+) {
+  await withFixture(async ({ connection, input: staged, receipt }) => {
+    // Keep the existing real-DB fixture and its delivery-index triggers. Only
+    // worker-local outboxes and unrelated conflict/claim registries are shadowed.
+    for (const table of ["sync_sweep_promise_points", "sync_import_conflicts",
+      "progressive_worker_archive_deliveries", "progressive_worker_archive_reclaims"])
+      await connection.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)}
+        (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS) ON COMMIT DROP`);
+    const [row] = await connection.execute(sql`SELECT report FROM progressive_worker_reports WHERE sequence=3`);
+    const earlier = structuredClone(row.report) as ProgressiveRemoteReport;
+    const final = structuredClone(earlier);
+    earlier.status.state = "running";
+    earlier.result!.state = "running";
+    earlier.stopProof = null;
+    final.sequence = 7;
+    final.status.state = "cancelled";
+    final.result!.state = "cancelled";
+    const originalPin = await storeDiagnosticReplayReport(connection, earlier);
+    const finalPin = await storeDiagnosticReplayReport(connection, final);
+    const points: LateStopPoint[] = [];
+    const sources = new Map<string, { aoaDeg: number; engineCaseSlug: string }>();
+    for (const point of staged.points) {
+      const [attempt] = await connection.execute(sql`SELECT result_id,aoa_deg,engine_case_slug FROM result_attempts
+        WHERE id=${point.resultAttemptId}::uuid`);
+      sources.set(point.pointContentSignature, { aoaDeg: Number(attempt.aoa_deg), engineCaseSlug: String(attempt.engine_case_slug) });
+      await connection.execute(sql`INSERT INTO progressive_worker_evidence_attempts VALUES
+        (${staged.executionId}::uuid,${final.sequence},${point.resultAttemptId}::uuid,${point.pointContentSignature})`);
+      await connection.execute(sql`UPDATE results SET current_result_attempt_id=${point.resultAttemptId}::uuid
+        WHERE id=${attempt.result_id}::uuid`);
+      points.push({ resultId: String(attempt.result_id), resultAttemptId: point.resultAttemptId,
+        pointContentSignature: point.pointContentSignature, failedReport: sameReport ? finalPin : originalPin });
+    }
+    const input = parseProgressiveWorkerLateStopRecoveryInput({
+      version: 1, executionId: staged.executionId, promiseId: final.promiseId,
+      assignmentSignature: final.assignmentSignature, finalReport: finalPin, points,
+    });
+    for (const [index, point] of input.points.entries())
+      await connection.execute(sql`UPDATE progressive_worker_delivery_failures SET
+        sequence=${point.failedReport.sequence},attempt_count=2,last_error=${LATE_STOP_STORAGE_REFUSAL},
+        updated_at='2026-12-16T00:00:00.123450Z'::timestamptz+${index}*interval '1 microsecond'
+        WHERE point_content_signature=${point.pointContentSignature}`);
+    await connection.execute(sql`UPDATE sync_sweep_promises SET status='cancelled'`);
+    await connection.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${input.executionId}::uuid`);
+    const hub: LateStopInspection = {
+      version: 1, executionId: input.executionId, promiseId: input.promiseId,
+      assignmentSignature: input.assignmentSignature, closedOwner: true,
+      stop: { proof: final.stopProof!, proofSignature: analysisContentHash(final.stopProof),
+        acknowledgedAt: "2026-12-16T00:00:00.123460Z" },
+      finalReport: finalPin, reports: sameReport ? [finalPin] : [originalPin, finalPin],
+    };
+    // One immutable hub receipt per exact source, including repeated responses.
+    const receipts = new Map(input.points.map(point => [point.pointContentSignature, {
+      ...receipt({ sequence: final.sequence, resultAttemptId: point.resultAttemptId,
+        pointContentSignature: point.pointContentSignature }), storageOnly: true,
+    }]));
+    const retainedReceipt = (point: LateStopPoint) => receipts.get(point.pointContentSignature)!;
+    const [instance] = await connection.execute(sql`SELECT instance_id,instance_name FROM sync_api_settings WHERE id=1`);
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const target = new URL(String(url));
+      expect(init?.redirect).toBe("error");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe("fixture-credential");
+      if (target.pathname.endsWith(`/progressive-executions/${input.executionId}`)) {
+        expect(init?.method ?? "GET").toBe("GET");
+        expect(target.href).toBe(`https://worker-replay.invalid/api/sync/v1/progressive-executions/${input.executionId}` +
+          `?lateStopStorageSequences=${sameReport ? final.sequence : earlier.sequence}`);
+        return Response.json({ lateStopStorage: hub });
+      }
+      expect(target.href).toBe("https://worker-replay.invalid/api/sync/v1/retained-progressive-evidence");
+      expect(init?.method).toBe("POST");
+      const body = JSON.parse(String(init?.body));
+      expect(body.promiseId).toBe(input.promiseId);
+      expect(body.results).toHaveLength(1);
+      const sent = body.results[0];
+      const point = input.points.find(point => point.pointContentSignature === sent.progressiveEvidence.pointContentSignature)!;
+      expect(point).toBeDefined();
+      expect(body).toEqual({ promiseId: input.promiseId, sourceInstanceId: instance.instance_id,
+        sourceInstanceName: instance.instance_name, results: [sent] });
+      expect(sent).toEqual({ ...sources.get(point.pointContentSignature)!, engineJobId: input.executionId, remoteResultId: point.resultId,
+        remoteResultAttemptId: point.resultAttemptId,
+        progressiveEvidence: { ...input.finalReport, pointContentSignature: point.pointContentSignature } });
+      return Response.json({ conflictIds: [], progressiveEvidenceReceipts: [retainedReceipt(point)] });
+    });
+    await run({ connection, input, earlier, final, hub, receipt: retainedReceipt, fetcher });
+  }, { pendingCount: count, periodicHistory: true, includeManifest: true, storeProjectedRegime: true });
+}
+
+// Every refusal case rolls back only its own intentional fixture mutation.
+async function isolatedLateStopCase(connection: DB, run: (connection: DB) => Promise<void>) {
+  const rollback = new Error("rollback isolated late-stop fixture case");
+  try {
+    await connection.transaction(async transaction => {
+      await run(transaction as unknown as DB);
+      throw rollback;
+    });
+  } catch (error) {
+    if (error !== rollback) throw error;
+  }
+}
+
+async function expectLateStopRefused(
+  connection: DB,
+  input: ProgressiveWorkerLateStopRecoveryInput,
+  fetcher: typeof fetch,
+  { apply = false, reason }: { apply?: boolean; reason?: string | RegExp } = {},
+) {
+  const before = await lateStopSnapshot(connection);
+  await expect(Promise.resolve().then(() => recoverProgressiveWorkerLateStopStorage(connection, input, { apply, fetcher })))
+    .rejects.toThrow(reason);
+  expect(await lateStopSnapshot(connection)).toEqual(before);
+}
+
+it.each([false, true])("previews and directly retains exact signed late-stop URANS originals (same report=%s)", async sameReport => {
+  await withLateStopRecoveryFixture(async ({ connection, input, earlier, final, fetcher, receipt }) => {
+    expect(earlier.stopProof).toBeNull();
+    expect(final.stopProof).toMatchObject({ execution_stopped: true, producer_stopped: true });
+    expect(await connection.execute(progressiveDeliverySelectionSql(false))).toHaveLength(0);
+    const before = await lateStopSnapshot(connection);
+    const preview = await recoverProgressiveWorkerLateStopStorageFromCli(connection, input, { fetcher });
+    expect(preview).toMatchObject({ mode: "dry-run", selectedCount: 2, storedCount: 0,
+      points: input.points.map(point => ({ ...point, outcome: "would_store" })) });
+    expect(preview.manifest).toMatchObject(input);
+    expect(preview.manifest.dryRun).toEqual({ inspectedAt: expect.any(String), manifestSignature: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(await lateStopSnapshot(connection)).toEqual(before);
+    // A strict subset leaves the other refused source, canonical selection and
+    // all report/evidence bytes intact. A new preview binds that exact subset.
+    const selected = { ...input, points: input.points.slice(0, 1) };
+    const subset = await recoverProgressiveWorkerLateStopStorage(connection, selected, { fetcher });
+    const applied = await recoverProgressiveWorkerLateStopStorage(connection, subset.manifest, { apply: true, fetcher });
+    expect(applied).toMatchObject({ mode: "apply", selectedCount: 1, storedCount: 1,
+      points: [{ pointContentSignature: selected.points[0].pointContentSignature, outcome: "stored" }] });
+    const after = await lateStopSnapshot(connection);
+    for (const table of Object.keys(before).filter(table => ![
+      "progressive_worker_delivery_failures", "progressive_worker_hub_receipts", "progressive_worker_delivery_points",
+      "progressive_worker_delivery_order", "progressive_worker_delivery_diagnostics",
+    ].includes(table))) expect(after[table as keyof typeof after]).toEqual(before[table as keyof typeof before]);
+    expect(await connection.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts
+      WHERE point_content_signature=${selected.points[0].pointContentSignature}`))
+      .toEqual([{ receipt: receipt(selected.points[0]) }]);
+    expect(await connection.execute(sql`SELECT to_jsonb(f) AS row FROM progressive_worker_delivery_failures f`))
+      .toEqual((before.progressive_worker_delivery_failures as { row: Record<string, unknown> }[])
+        .filter(({ row }) => row.point_content_signature !== selected.points[0].pointContentSignature));
+    expect(await connection.execute(sql`SELECT received FROM progressive_worker_delivery_points
+      WHERE point_content_signature=${selected.points[0].pointContentSignature}`)).toEqual([{ received: true }]);
+    expect(await connection.execute(progressiveDeliverySelectionSql(false))).toHaveLength(0);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).pathname.endsWith("/polars"))).toBe(false);
+    const delivered = await lateStopSnapshot(connection);
+    await expectLateStopRefused(connection, subset.manifest, fetcher, { apply: true });
+    expect(await lateStopSnapshot(connection)).toEqual(delivered);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  }, { sameReport });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("keeps the late-stop limit at eight originals and allows only the fifth final storage attempt", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher }) => {
+    expect(input.points).toHaveLength(8);
+    await connection.execute(sql`UPDATE progressive_worker_delivery_failures SET attempt_count=4`);
+    const before = await lateStopSnapshot(connection);
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const applied = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher });
+    expect(applied).toMatchObject({ selectedCount: 8, storedCount: 8 });
+    expect(applied.points.every(point => point.outcome === "stored")).toBe(true);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(8);
+    expect(await connection.execute(sql`SELECT FROM progressive_worker_delivery_failures`)).toHaveLength(0);
+    expect(await snapshot(connection, ["results", "result_attempts", "sim_jobs", "sync_sweep_promises"]))
+      .toEqual(Object.fromEntries(["results", "result_attempts", "sim_jobs", "sync_sweep_promises"].map(table => [table, before[table as keyof typeof before]])));
+    expect(await connection.execute(sql`SELECT receipt->>'storageOnly' AS storage_only
+      FROM progressive_worker_hub_receipts WHERE sequence=${input.finalReport.sequence}`))
+      .toEqual(Array.from({ length: 8 }, () => ({ storage_only: "true" })));
+    expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).pathname.endsWith("/polars"))).toBe(false);
+  }, { count: 8 });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("keeps unrelated conflicts, expired ownership and a different canonical attempt eligible and unchanged", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher }) => {
+    const point = input.points[0];
+    const currentAttemptId = randomUUID();
+    await connection.execute(sql`INSERT INTO result_attempts
+      (id,sim_job_id,engine_job_id,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
+        engine_case_slug,evidence_payload,cl,cd,cm,converged,unsteady,status,source,regime,valid_for_polar)
+      SELECT ${currentAttemptId}::uuid,sim_job_id,engine_job_id,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
+        engine_case_slug,evidence_payload,cl,cd,cm,converged,unsteady,status,source,regime,valid_for_polar
+      FROM result_attempts WHERE id=${point.resultAttemptId}::uuid`);
+    await connection.execute(sql`UPDATE results SET current_result_attempt_id=${currentAttemptId}::uuid
+      WHERE id=${point.resultId}::uuid`);
+    await connection.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
+      ingest_lease_expires_at=clock_timestamp()-interval '1 hour' WHERE id=${input.executionId}::uuid`);
+    await connection.execute(sql`INSERT INTO sync_import_conflicts
+      (id,data_type,natural_key,status,incoming_payload,local_snapshot)
+      VALUES (${randomUUID()}::uuid,'polars','unrelated-late-stop-import','pending',
+        ${JSON.stringify({ engineJobId: randomUUID(), promiseId: randomUUID() })}::jsonb,'{}'::jsonb)`);
+    await connection.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+      SELECT sim_job_id,sequence,result_attempt_id,point_content_signature,${randomUUID()}::uuid,
+        clock_timestamp()-interval '1 hour' FROM progressive_worker_evidence_attempts
+      WHERE result_attempt_id NOT IN (${sql.join(input.points.map(point => sql`${point.resultAttemptId}::uuid`), sql`,`)}) LIMIT 1`);
+    for (const table of ["progressive_worker_archive_deliveries", "progressive_worker_archive_reclaims"])
+      await connection.execute(sql`INSERT INTO ${sql.identifier(table)} (sim_job_id,point_content_signature,claim_token,claim_expires_at)
+        VALUES (${input.executionId}::uuid,${point.pointContentSignature},${randomUUID()}::uuid,clock_timestamp()-interval '1 hour')`);
+    const before = await lateStopSnapshot(connection);
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    expect(await lateStopSnapshot(connection)).toEqual(before);
+    expect(await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher }))
+      .toMatchObject({ storedCount: 2 });
+    for (const table of ["sim_jobs", "sync_import_conflicts", "results", "result_attempts",
+      "progressive_worker_evidence_delivery_claims", "progressive_worker_archive_deliveries", "progressive_worker_archive_reclaims"])
+      expect((await snapshot(connection, [table]))[table]).toEqual(before[table]);
+    expect(await connection.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${point.resultId}::uuid`))
+      .toEqual([{ current_result_attempt_id: currentAttemptId }]);
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("refuses unpinned late-stop selections and requires a fresh exact dry run before apply", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher }) => {
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    fetcher.mockClear();
+    const point = input.points[0];
+    const invalid = [
+      { ...input, version: 2 },
+      { ...input, executionId: randomUUID() },
+      { ...input, promiseId: randomUUID() },
+      { ...input, assignmentSignature: "0".repeat(64) },
+      { ...input, finalReport: { ...input.finalReport, reportContentSignature: "0".repeat(64) } },
+      { ...input, points: [{ ...point, failedReport: { ...point.failedReport, reportContentSignature: "0".repeat(64) } }] },
+      { ...input, points: [{ ...point, failedReport: { ...point.failedReport, sequence: input.finalReport.sequence + 1 } }] },
+      { ...input, points: [{ ...point, resultId: randomUUID() }] },
+      { ...input, points: [{ ...point, resultAttemptId: randomUUID() }] },
+      { ...input, points: [{ ...point, pointContentSignature: "0".repeat(64) }] },
+      { ...input, points: [] },
+      { ...input, points: Array.from({ length: 9 }, (_, index) => ({ ...point,
+        resultId: randomUUID(), resultAttemptId: randomUUID(), pointContentSignature: analysisContentHash(index) })) },
+      { ...input, points: [point, point] },
+      ...["resultId", "resultAttemptId", "pointContentSignature"].map(key => ({ ...input,
+        points: [point, { ...input.points[1], [key]: point[key as keyof LateStopPoint] }] })),
+      { ...input, expectedCount: 2 },
+      { ...input, points: [{ ...point, resultId: undefined }] },
+      { ...input, finalReport: { ...input.finalReport, extra: true } },
+    ];
+    for (const candidate of invalid)
+      await expectLateStopRefused(connection, candidate as ProgressiveWorkerLateStopRecoveryInput, fetcher);
+    expect(fetcher).not.toHaveBeenCalled();
+    await expectLateStopRefused(connection, input, fetcher, { apply: true, reason: "fresh exact dry-run" });
+    for (const inspectedAt of [new Date(Date.now() - 6 * 60_000).toISOString(), new Date(Date.now() + 60_000).toISOString()])
+      await expectLateStopRefused(connection, { ...preview.manifest,
+        dryRun: { ...preview.manifest.dryRun, inspectedAt } }, fetcher, { apply: true, reason: "stale" });
+    expect(fetcher).not.toHaveBeenCalled();
+    await expectLateStopRefused(connection, { ...preview.manifest,
+      dryRun: { ...preview.manifest.dryRun, manifestSignature: "0".repeat(64) } }, fetcher,
+    { apply: true, reason: "dry-run state changed" });
+    await expectLateStopRefused(connection, { ...preview.manifest, points: input.points.slice(0, 1) }, fetcher,
+      { apply: true, reason: "dry-run state changed" });
+    expect(fetcher.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+    fetcher.mockClear();
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+    await expectLateStopRefused(connection, input, fetcher, { reason: "remote-solver" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("compares the hub acknowledgement to every actual refused worker timestamp at microsecond precision", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher, hub }) => {
+    const [first, second] = input.points;
+    await connection.execute(sql`UPDATE progressive_worker_delivery_failures SET
+      updated_at=CASE WHEN point_content_signature=${first.pointContentSignature}
+        THEN '2026-12-16T00:00:00.123455Z'::timestamptz ELSE '2026-12-16T00:00:00.123457Z'::timestamptz END`);
+    // The local report acknowledgement is old. Only the authenticated hub's
+    // acknowledgement is evidence that the formerly missing stop arrived.
+    await connection.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at='2026-12-15T00:00:00Z'`);
+    for (const acknowledgedAt of ["2026-12-16T00:00:00.123454Z", "2026-12-16T00:00:00.123456Z",
+      "2026-12-16T00:00:00.123457Z"]) {
+      hub.stop.acknowledgedAt = acknowledgedAt;
+      await expectLateStopRefused(connection, input, fetcher, { reason: "strictly later than every selected last failure" });
+    }
+    hub.stop.acknowledgedAt = "2026-12-16T00:00:00.123458Z";
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    expect(preview.selectedCount).toBe(2);
+    expect(fetcher.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+    // A later refusal for only the second point invalidates the whole apply.
+    await connection.execute(sql`UPDATE progressive_worker_delivery_failures
+      SET updated_at='2026-12-16T00:00:00.123459Z' WHERE point_content_signature=${second.pointContentSignature}`);
+    await expectLateStopRefused(connection, preview.manifest, fetcher, { apply: true, reason: "strictly later" });
+    expect(fetcher.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("refuses changed hub owner, exact report pins, physical proof and inspection availability", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher, hub }) => {
+    await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const original = structuredClone(hub);
+    const changes: Array<(hub: LateStopInspection) => void> = [
+      hub => { hub.executionId = randomUUID(); },
+      hub => { hub.promiseId = randomUUID(); },
+      hub => { hub.assignmentSignature = "0".repeat(64); },
+      hub => { (hub as { closedOwner: boolean }).closedOwner = false; },
+      hub => { hub.finalReport.reportContentSignature = "0".repeat(64); },
+      hub => { hub.finalReport.sequence++; },
+      hub => { hub.reports[0].reportContentSignature = "0".repeat(64); },
+      hub => { hub.reports.pop(); },
+      hub => { hub.reports.reverse(); },
+      hub => { hub.reports.push({ ...hub.reports[0] }); },
+      hub => { hub.stop.proofSignature = "0".repeat(64); },
+      hub => { hub.stop.proof.job_id = randomUUID(); },
+      hub => { hub.stop.proof.remaining = [12345]; },
+      hub => { hub.stop.acknowledgedAt = "not-a-date"; },
+    ];
+    for (const change of changes) {
+      Object.assign(hub, structuredClone(original));
+      change(hub);
+      await expectLateStopRefused(connection, input, fetcher);
+    }
+    Object.assign(hub, structuredClone(original));
+    for (const status of [401, 403, 409, 503]) {
+      const refused = vi.fn<typeof fetch>(async () => Response.json({ error: "inspection unavailable" }, { status }));
+      await expectLateStopRefused(connection, input, refused, { reason: "inspection refused or is unavailable" });
+      expect(refused).toHaveBeenCalledOnce();
+    }
+    const missing = vi.fn<typeof fetch>(async () => Response.json({ executionId: input.executionId }));
+    await expectLateStopRefused(connection, input, missing, { reason: "stop acknowledgement is missing" });
+    expect(fetcher.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("requires unchanged cancelled ownership with no active ingest, delivery, archive, reclaim or import work", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher, hub }) => {
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const point = input.points[0];
+    const mutations = [
+      sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true`,
+      sql`UPDATE sync_api_settings SET remote_solver_enabled=false`,
+      sql`UPDATE sync_api_settings SET remote_solver_auth_token='changed-fixture-credential'`,
+      sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()`,
+      sql`UPDATE sync_sweep_promises SET status='active'`,
+      sql`UPDATE sim_jobs SET status='running' WHERE id=${input.executionId}::uuid`,
+      sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
+        ingest_lease_expires_at=clock_timestamp()+interval '1 hour' WHERE id=${input.executionId}::uuid`,
+      sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
+        ingest_lease_expires_at=NULL WHERE id=${input.executionId}::uuid`,
+      sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,speeds}','[31]'::jsonb)
+        WHERE id=${input.executionId}::uuid`,
+      sql`UPDATE progressive_worker_submission_intents SET "authorization"='{"kind":"denied"}'::jsonb`,
+      sql`INSERT INTO sync_sweep_promise_points (promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+        SELECT id,airfoil_id,simulation_preset_revision_id,10,'active' FROM sync_sweep_promises
+        WHERE id=${input.promiseId}::uuid`,
+      sql`INSERT INTO progressive_worker_evidence_delivery_claims VALUES
+        (${input.executionId}::uuid,${point.failedReport.sequence},${point.resultAttemptId}::uuid,${point.pointContentSignature},
+          ${randomUUID()}::uuid,clock_timestamp()+interval '1 hour')`,
+      sql`INSERT INTO progressive_worker_evidence_delivery_claims
+        SELECT sim_job_id,sequence,result_attempt_id,point_content_signature,${randomUUID()}::uuid,
+          clock_timestamp()+interval '1 hour' FROM progressive_worker_evidence_attempts
+        WHERE result_attempt_id NOT IN (${sql.join(input.points.map(point => sql`${point.resultAttemptId}::uuid`), sql`,`)}) LIMIT 1`,
+      // Even an expired selected claim remains someone else's exact retained
+      // path; recovery is never permission to replace or delete it.
+      sql`INSERT INTO progressive_worker_evidence_delivery_claims VALUES
+        (${input.executionId}::uuid,${point.failedReport.sequence},${point.resultAttemptId}::uuid,${point.pointContentSignature},
+          ${randomUUID()}::uuid,clock_timestamp()-interval '1 hour')`,
+      ...["progressive_worker_archive_deliveries", "progressive_worker_archive_reclaims"].map(table =>
+        sql`INSERT INTO ${sql.identifier(table)} (sim_job_id,point_content_signature,claim_token,claim_expires_at)
+          VALUES (${input.executionId}::uuid,${point.pointContentSignature},${randomUUID()}::uuid,clock_timestamp()+interval '1 hour')`),
+      sql`INSERT INTO progressive_worker_report_conflicts VALUES (${input.executionId}::uuid,${input.finalReport.sequence})`,
+      sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sequence=${input.finalReport.sequence}`,
+      ...["engineJobId", "promiseId"].map(key => sql`INSERT INTO sync_import_conflicts
+        (id,data_type,natural_key,status,incoming_payload,local_snapshot)
+        VALUES (${randomUUID()}::uuid,'polars',${`late-stop-${key}`},'pending',
+          ${JSON.stringify({ [key]: key === "engineJobId" ? input.executionId : input.promiseId })}::jsonb,'{}'::jsonb)`),
+      sql`INSERT INTO sync_import_conflicts (id,data_type,natural_key,status,incoming_payload,local_snapshot,artifact_manifest)
+        VALUES (${randomUUID()}::uuid,'polars','late-stop-artifact','pending','{}'::jsonb,'{}'::jsonb,
+          ${JSON.stringify({ promiseId: input.promiseId })}::jsonb)`,
+    ];
+    for (const mutation of mutations) {
+      await isolatedLateStopCase(connection, async connection => {
+        await connection.execute(mutation);
+        const posts: string[] = [];
+        const inspect: typeof fetch = async (url, init) => {
+          if (init?.method === "POST") posts.push(String(url));
+          // A changed credential must still fail the preview's signature even
+          // when the newly authenticated hub inspection would otherwise pass.
+          return new URL(String(url)).pathname.endsWith(`/progressive-executions/${input.executionId}`)
+            ? Response.json({ lateStopStorage: hub })
+            : Response.json({ conflictIds: [] });
+        };
+        await expectLateStopRefused(connection, preview.manifest, inspect, { apply: true });
+        expect(posts).toHaveLength(0);
+      });
+    }
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("refuses mismatched original/final aliases, changed evidence and exhausted or different refusal histories", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher }) => {
+    await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    fetcher.mockClear();
+    const [point, other] = input.points;
+    const mutations = [
+      sql`DELETE FROM progressive_worker_evidence_attempts WHERE sequence=${input.finalReport.sequence}
+        AND result_attempt_id=${point.resultAttemptId}::uuid`,
+      sql`DELETE FROM progressive_worker_evidence_attempts WHERE sequence=${point.failedReport.sequence}
+        AND result_attempt_id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE progressive_worker_evidence_attempts SET point_content_signature=${other.pointContentSignature}
+        WHERE sequence=${input.finalReport.sequence} AND result_attempt_id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE progressive_worker_evidence_receipts SET content_signature=${"0".repeat(64)}
+        WHERE sequence=${point.failedReport.sequence}`,
+      sql`UPDATE progressive_worker_reports SET content_signature=${"0".repeat(64)} WHERE sequence=${input.finalReport.sequence}`,
+      sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET converged=false WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET status='failed' WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET regime='rans' WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET source='queued' WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET unsteady=false WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET cl=cl+0.01 WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET engine_job_id=${randomUUID()} WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET result_id=${other.resultId}::uuid WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{solver_active_seconds}','0'::jsonb)
+        WHERE id=${point.resultAttemptId}::uuid`,
+      sql`UPDATE results SET aoa_deg=aoa_deg+1
+        WHERE id=${point.resultId}::uuid`,
+      sql`UPDATE results SET reynolds=reynolds+1 WHERE id=${point.resultId}::uuid`,
+      sql`UPDATE results SET speed=speed+1 WHERE id=${point.resultId}::uuid`,
+      sql`UPDATE progressive_worker_delivery_failures SET sequence=${input.finalReport.sequence}
+        WHERE point_content_signature=${point.pointContentSignature}`,
+      sql`UPDATE progressive_worker_delivery_failures SET result_attempt_id=${other.resultAttemptId}::uuid
+        WHERE point_content_signature=${point.pointContentSignature}`,
+      ...[0, 5, 6].map(count => sql`UPDATE progressive_worker_delivery_failures SET attempt_count=${count}
+        WHERE point_content_signature=${point.pointContentSignature}`),
+      sql`UPDATE progressive_worker_delivery_failures SET last_error='Progressive evidence delivery failed (409): progressive_scope_closed unrelated'
+        WHERE point_content_signature=${point.pointContentSignature}`,
+      sql`UPDATE progressive_worker_delivery_failures SET last_http_status=503
+        WHERE point_content_signature=${point.pointContentSignature}`,
+      sql`UPDATE progressive_worker_delivery_failures SET state='retry'
+        WHERE point_content_signature=${point.pointContentSignature}`,
+      sql`UPDATE progressive_worker_delivery_failures SET remote_conflict_ids=${JSON.stringify([randomUUID()])}::jsonb
+        WHERE point_content_signature=${point.pointContentSignature}`,
+    ];
+    for (const mutation of mutations)
+      await isolatedLateStopCase(connection, async connection => {
+        await connection.execute(mutation);
+        await expectLateStopRefused(connection, input, fetcher);
+      });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("authenticates both signed report bodies instead of trusting their staging signatures", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, earlier, final, fetcher }) => {
+    await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    fetcher.mockClear();
+    const changes: Array<(report: ProgressiveRemoteReport) => void> = [
+      report => { report.result!.polars[0]!.points.find(point => point.aoa_deg === 10)!.cl! += 0.1; },
+      report => { report.result!.polars[0]!.points.find(point => point.aoa_deg === 10)!.force_history!.cl[0] += 0.1; },
+      report => { report.result!.engine!.build_id = "different-signed-engine"; },
+      report => { report.result!.polars[0]!.speed = 31; },
+      report => { report.result!.polars[0]!.points = report.result!.polars[0]!.points.filter(point => point.aoa_deg !== 10); },
+    ];
+    for (const source of [earlier, final])
+      for (const change of changes)
+        await isolatedLateStopCase(connection, async connection => {
+          const report = structuredClone(source);
+          change(report);
+          const pin = await storeDiagnosticReplayReport(connection, report);
+          const candidate = { ...input,
+            finalReport: source === final ? pin : input.finalReport,
+            points: input.points.map(point => ({ ...point, failedReport: source === earlier ? pin : point.failedReport })),
+          };
+          await expectLateStopRefused(connection, candidate, fetcher);
+        });
+    await isolatedLateStopCase(connection, async connection => {
+      const report = structuredClone(final);
+      report.stopProof = null;
+      report.status.state = "running";
+      report.result!.state = "running";
+      const pin = await storeDiagnosticReplayReport(connection, report);
+      await expectLateStopRefused(connection, { ...input, finalReport: pin }, fetcher);
+    });
+    await isolatedLateStopCase(connection, async connection => {
+      const newer = structuredClone(final);
+      newer.sequence++;
+      await storeDiagnosticReplayReport(connection, newer);
+      await expectLateStopRefused(connection, input, fetcher, { reason: "no longer the latest" });
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("rechecks the authenticated hub immediately before storage and leaves a changed inspection unspent", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, hub, fetcher }) => {
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const before = await lateStopSnapshot(connection);
+    let inspections = 0;
+    const changed = vi.fn<typeof fetch>(async (url, init) => {
+      expect(init?.method ?? "GET").toBe("GET");
+      inspections++;
+      const inspection = structuredClone(hub);
+      if (inspections === 2) inspection.stop.acknowledgedAt = "2026-12-16T00:00:00.123461Z";
+      return Response.json({ lateStopStorage: inspection });
+    });
+    const result = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher: changed });
+    expect(result).toMatchObject({ storedCount: 0, points: [
+      { pointContentSignature: input.points[0].pointContentSignature, outcome: "blocked", reason: expect.stringContaining("changed before direct storage") },
+      { pointContentSignature: input.points[1].pointContentSignature, outcome: "not_sent" },
+    ] });
+    expect(inspections).toBe(2);
+    expect(await lateStopSnapshot(connection)).toEqual(before);
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("accepts storage-only acknowledgements only from the retained path and refuses changed receipt identities or import conflicts", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher, receipt }) => {
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const point = input.points[0];
+    const exact = receipt(point);
+    const conflictId = randomUUID();
+    const changes: Array<{ name: string; receipt?: Record<string, unknown>; body?: unknown; status?: number }> = [
+      { name: "ordinary publication receipt", receipt: { ...exact, storageOnly: false } },
+      { name: "missing storage-only classification", receipt: { ...exact, storageOnly: undefined } },
+      { name: "wrong version", receipt: { ...exact, version: 2 } },
+      { name: "diagnostic receipt", receipt: { ...exact, kind: "retained-progressive-diagnostic" } },
+      { name: "old worker alias", receipt: { ...exact, sequence: point.failedReport.sequence } },
+      { name: "another execution", receipt: { ...exact, executionId: randomUUID() } },
+      { name: "another point", receipt: { ...exact, pointContentSignature: input.points[1].pointContentSignature } },
+      { name: "another original result", receipt: { ...exact, remoteResultId: input.points[1].resultId } },
+      { name: "another original attempt", receipt: { ...exact, remoteResultAttemptId: input.points[1].resultAttemptId } },
+      { name: "invalid retained result", receipt: { ...exact, resultId: "not-a-uuid" } },
+      { name: "invalid retained attempt", receipt: { ...exact, resultAttemptId: "not-a-uuid" } },
+      { name: "invalid receipt date", receipt: { ...exact, receivedAt: "not-a-date" } },
+      { name: "missing explicit conflict result", body: { progressiveEvidenceReceipts: [exact] } },
+      { name: "multiple receipts", body: { conflictIds: [], progressiveEvidenceReceipts: [exact, exact] } },
+      { name: "unrelated response shape", body: { conflictIds: [], receipt: exact } },
+      { name: "import conflict", body: { conflictIds: [conflictId], progressiveEvidenceReceipts: [exact] }, status: 409 },
+      { name: "success status with import conflict", body: { conflictIds: [conflictId], progressiveEvidenceReceipts: [exact] } },
+      { name: "refused with plausible receipt", receipt: exact, status: 409 },
+      { name: "unavailable with plausible receipt", receipt: exact, status: 503 },
+    ];
+    for (const change of changes)
+      await isolatedLateStopCase(connection, async connection => {
+        const before = await lateStopSnapshot(connection);
+        const exchange = vi.fn<typeof fetch>(async (url, init) => {
+          const response = await fetcher(url, init);
+          return init?.method !== "POST" ? response : Response.json(change.body ?? {
+            conflictIds: [], progressiveEvidenceReceipts: [change.receipt],
+          }, { status: change.status ?? 200 });
+        });
+        const result = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher: exchange });
+        expect(result, change.name).toMatchObject({ storedCount: 0, points: [
+          { pointContentSignature: point.pointContentSignature, outcome: "blocked" },
+          { pointContentSignature: input.points[1].pointContentSignature, outcome: "not_sent" },
+        ] });
+        const after = await lateStopSnapshot(connection);
+        expect({ ...after, progressive_worker_delivery_failures: before.progressive_worker_delivery_failures }, change.name).toEqual(before);
+        const [failure] = await connection.execute(sql`SELECT sequence,result_attempt_id,state,attempt_count,retry_after,
+          last_http_status,last_error,remote_conflict_ids FROM progressive_worker_delivery_failures
+          WHERE point_content_signature=${point.pointContentSignature}`);
+        expect(failure, change.name).toEqual({ sequence: String(point.failedReport.sequence), result_attempt_id: point.resultAttemptId,
+          state: "conflict", attempt_count: 3, retry_after: null, last_http_status: change.status ?? 200,
+          last_error: "Operator late-stop retained storage blocked",
+          remote_conflict_ids: change.name.includes("import conflict") ? [conflictId] : [] });
+        expect(exchange.mock.calls.filter(([, init]) => init?.method === "POST"), change.name).toHaveLength(1);
+        expect(exchange.mock.calls.every(([url]) => !new URL(String(url)).pathname.endsWith("/polars")), change.name).toBe(true);
+        // A bad acknowledgement must never make this original automatically
+        // selectable, nor may another operator attempt silently reset its cap.
+        expect(await connection.execute(progressiveDeliverySelectionSql(false)), change.name).toHaveLength(0);
+        const sent = exchange.mock.calls.length;
+        await expectLateStopRefused(connection, input, exchange);
+        expect(exchange.mock.calls, change.name).toHaveLength(sent);
+      });
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("keeps a lost retained response terminal without inventing a receipt or repeating the exact hub write", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher, receipt }) => {
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const before = await lateStopSnapshot(connection);
+    const point = input.points[0];
+    const remotelyRetained = new Map<string, Record<string, unknown>>();
+    const lost = vi.fn<typeof fetch>(async (url, init) => {
+      if (init?.method === "POST") {
+        // The refusal is spent before the hub can retain anything. Rolling
+        // back the later receipt transaction must not restore its eligibility.
+        expect(await connection.execute(sql`SELECT sequence,result_attempt_id,state,attempt_count,retry_after,
+          last_http_status,last_error,remote_conflict_ids FROM progressive_worker_delivery_failures
+          WHERE point_content_signature=${point.pointContentSignature}`))
+          .toEqual([{ sequence: String(point.failedReport.sequence), result_attempt_id: point.resultAttemptId,
+            state: "conflict", attempt_count: 3, retry_after: null, last_http_status: null,
+            last_error: "Operator late-stop retained storage blocked", remote_conflict_ids: [] }]);
+      }
+      const response = await fetcher(url, init);
+      if (init?.method !== "POST") return response;
+      const body = JSON.parse(String(init.body));
+      expect(body.results[0].remoteResultId).toBe(point.resultId);
+      expect(body.results[0].remoteResultAttemptId).toBe(point.resultAttemptId);
+      const acknowledged = await response.json() as { progressiveEvidenceReceipts: Record<string, unknown>[] };
+      remotelyRetained.set(point.pointContentSignature, acknowledged.progressiveEvidenceReceipts[0]);
+      throw new Error("fixture lost response after remote immutable storage");
+    });
+    const result = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher: lost });
+    expect(result).toMatchObject({ storedCount: 0, points: [
+      { pointContentSignature: point.pointContentSignature, outcome: "blocked",
+        reason: "Late-stop exchange did not produce an authenticated exact storage-only receipt" },
+      { pointContentSignature: input.points[1].pointContentSignature, outcome: "not_sent" },
+    ] });
+    expect(remotelyRetained.size).toBe(1);
+    expect(remotelyRetained.get(point.pointContentSignature)).toEqual(receipt(point));
+    const after = await lateStopSnapshot(connection);
+    expect({ ...after, progressive_worker_delivery_failures: before.progressive_worker_delivery_failures }).toEqual(before);
+    expect(await connection.execute(sql`SELECT state,attempt_count,retry_after,last_http_status,last_error FROM progressive_worker_delivery_failures
+      WHERE point_content_signature=${point.pointContentSignature}`))
+      .toEqual([{ state: "conflict", attempt_count: 3, retry_after: null, last_http_status: null,
+        last_error: "Operator late-stop retained storage blocked" }]);
+    expect(await connection.execute(sql`SELECT FROM progressive_worker_hub_receipts
+      WHERE point_content_signature=${point.pointContentSignature}`)).toHaveLength(0);
+    expect(await connection.execute(progressiveDeliverySelectionSql(false))).toHaveLength(0);
+    const calls = lost.mock.calls.length;
+    for (const apply of [false, true])
+      await expectLateStopRefused(connection, preview.manifest, lost, { apply });
+    expect(lost.mock.calls).toHaveLength(calls);
+    expect(lost.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(progressiveWorkerLateStopRecoveryCliError(new Error("fixture private cause")))
+      .toBe("Late-stop storage recovery stopped without a completion receipt. Inspect authenticated receipt history before any further operator action.");
+    expect(progressiveWorkerLateStopRecoveryCliError(new ProgressiveWorkerLateStopRecoveryRefused("exact refused selection")))
+      .toBe("exact refused selection");
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("stores only the exact completed prefix and leaves the remaining late-stop originals untouched after a refusal", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher, receipt }) => {
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const before = await lateStopSnapshot(connection);
+    let posts = 0;
+    const exchange = vi.fn<typeof fetch>(async (url, init) => {
+      const response = await fetcher(url, init);
+      if (init?.method !== "POST") return response;
+      posts++;
+      return posts === 1 ? response : Response.json({ conflictIds: [], error: "stop recheck refused" }, { status: 409 });
+    });
+    const result = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher: exchange });
+    expect(result).toMatchObject({ selectedCount: 3, storedCount: 1, points: [
+      { pointContentSignature: input.points[0].pointContentSignature, outcome: "stored" },
+      { pointContentSignature: input.points[1].pointContentSignature, outcome: "blocked" },
+      { pointContentSignature: input.points[2].pointContentSignature, outcome: "not_sent" },
+    ] });
+    expect(posts).toBe(2);
+    expect(await connection.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts
+      WHERE sequence=${input.finalReport.sequence}`)).toEqual([{ receipt: receipt(input.points[0]) }]);
+    expect(await connection.execute(sql`SELECT to_jsonb(f) AS row FROM progressive_worker_delivery_failures f
+      WHERE point_content_signature=${input.points[2].pointContentSignature}`))
+      .toEqual((before.progressive_worker_delivery_failures as { row: Record<string, unknown> }[])
+        .filter(({ row }) => row.point_content_signature === input.points[2].pointContentSignature));
+    expect(await snapshot(connection, ["results", "result_attempts", "sim_jobs", "sync_sweep_promises"]))
+      .toEqual(Object.fromEntries(["results", "result_attempts", "sim_jobs", "sync_sweep_promises"].map(table => [table, before[table]])));
+    expect(await connection.execute(progressiveDeliverySelectionSql(false))).toHaveLength(0);
+    expect(exchange.mock.calls.some(([url]) => new URL(String(url)).pathname.endsWith("/polars"))).toBe(false);
+  }, { count: 3 });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
+it("honors cancellation before inspection and during an uncertain retained exchange without granting automatic retry", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher }) => {
+    const controller = new AbortController();
+    controller.abort();
+    const before = await lateStopSnapshot(connection);
+    await expect(recoverProgressiveWorkerLateStopStorage(connection, input, { signal: controller.signal, fetcher })).rejects.toThrow();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(await lateStopSnapshot(connection)).toEqual(before);
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const interrupted = new AbortController();
+    const exchange = vi.fn<typeof fetch>(async (url, init) => {
+      const response = await fetcher(url, init);
+      if (init?.method === "POST") interrupted.abort();
+      return response;
+    });
+    const result = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest,
+      { apply: true, fetcher: exchange, signal: interrupted.signal });
+    expect(result).toMatchObject({ storedCount: 0, points: [
+      { outcome: "blocked", reason: expect.stringMatching(/cancelled|deadline/) }, { outcome: "not_sent" },
+    ] });
+    expect(exchange.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(await connection.execute(sql`SELECT attempt_count,state,retry_after FROM progressive_worker_delivery_failures
+      WHERE point_content_signature=${input.points[0].pointContentSignature}`))
+      .toEqual([{ attempt_count: 3, state: "conflict", retry_after: null }]);
+    expect(await connection.execute(sql`SELECT FROM progressive_worker_hub_receipts
+      WHERE sequence=${input.finalReport.sequence}`)).toHaveLength(0);
+    expect(await snapshot(connection, ["results", "result_attempts"]))
+      .toEqual({ results: before.results, result_attempts: before.result_attempts });
+    expect(await connection.execute(progressiveDeliverySelectionSql(false))).toHaveLength(0);
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
 it("runs CLI help and refuses ambiguous flags before connecting to a database", async () => {
   const cli = fileURLToPath(
     new URL("../src/progressive-worker-outbox-replay-cli.ts", import.meta.url),
@@ -2925,9 +3675,6 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
         WHERE id=${input.executionId}::uuid`);
           await db.execute(
             sql`UPDATE sync_sweep_promises SET status='cancelled'`,
-          );
-          await db.execute(
-            sql`UPDATE result_attempts SET regime=${periodic || tiny ? "urans" : "rans"} WHERE id=${id}::uuid`,
           );
           const ack = { ...receipt(p), storageOnly: true };
           if (kind !== "tiny undelivered") await db.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES(${input.executionId}::uuid,${p.sequence},
@@ -3001,7 +3748,6 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           expect(await read()).toBe(source);
           if (kind === "contended") {
             const other = input.points.find(v => v.resultAttemptId !== id)!;
-            await db.execute(sql`UPDATE result_attempts SET regime='rans' WHERE id=${other.resultAttemptId}::uuid`);
             await db.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES(${input.executionId}::uuid,${other.sequence},
               ${other.resultAttemptId}::uuid,${other.pointContentSignature},${JSON.stringify({ ...receipt(other), storageOnly: true })}::jsonb)`);
             await verifyHzAttemptTransition(db, id, input, source, root, full, false, other.resultAttemptId);
@@ -3048,6 +3794,7 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           tinyHistory: tiny,
           steadySamples: kind === "canonical result" ? 36 : 1100,
           singleUncertifiedPeriod: kind === "canonical frames",
+          storeProjectedRegime: true,
           failedPoints: periodic || tiny,
         },
       );

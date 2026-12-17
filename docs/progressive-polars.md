@@ -1304,6 +1304,110 @@ Production admission and distributed runtime verification remain unfinished.
 
 Stop acknowledgements are persisted immutably against the exact epoch, engine job
 and unit tokens. Unit settlement waits for both this proof and terminal ingestion.
+
+### Explicit recovery after a late hub stop acknowledgement
+
+The operator command `apps/sweeper/src/progressive-worker-late-stop-recovery-cli.ts`
+stores exact historical URANS originals when their previous retained-storage
+request reached the hub before its physical-stop acknowledgement. It is separate
+from ordinary outbox replay and automatic retry. Its only eligible failure text is
+exactly:
+
+```text
+Stopped progressive storage delivery failed (409): Stopped storage requires closed ownership and its exact stop acknowledgement
+```
+
+Use one manifest per execution, with 1..8 exact points. The SD7062/SD7003 recovery
+requires two separate manifests for the six originals, bound to their actual
+signed final reports (844 or 1188); obtain each execution's association from its
+retained records rather than guessing which final report belongs to it. Manifest
+fields are:
+
+```json
+{
+  "version": 1,
+  "executionId": "EXECUTION_UUID",
+  "promiseId": "ORIGINAL_PROMISE_UUID",
+  "assignmentSignature": "ASSIGNMENT_SHA256",
+  "finalReport": {
+    "sequence": null,
+    "reportContentSignature": "FINAL_REPORT_SHA256"
+  },
+  "points": [{
+    "resultId": "ORIGINAL_WORKER_RESULT_UUID",
+    "resultAttemptId": "ORIGINAL_WORKER_ATTEMPT_UUID",
+    "pointContentSignature": "POINT_SHA256",
+    "failedReport": {
+      "sequence": null,
+      "reportContentSignature": "ORIGINAL_FAILED_REPORT_SHA256"
+    }
+  }]
+}
+```
+
+Replace the uppercase strings and both null sequence placeholders with the exact
+stored identities and integer sequences. The failed sequence must be the
+sequence actually recorded in the delivery failure, even when it differs from
+the final sequence. Both sequences must have acknowledged, staged associations
+to the same original result attempt and point signature. Both complete signed
+reports must contain the same physical point, engine identity, mesh version and
+evidence. Missing associations cause refusal; a later sequence alone proves
+nothing. Stored attempts must already be done, solved, valid, converged URANS
+with finite coefficients. This command never changes those classifications.
+
+Run the command in the registered worker environment:
+
+```sh
+pnpm --filter @aerodb/sweeper exec tsx src/progressive-worker-late-stop-recovery-cli.ts --manifest /operator/late-stop.json --dry-run
+```
+
+Dry-run is the default and creates no delivery claim, receipt or requeue. It uses
+the existing authenticated archive broker and the registered assignment GET with
+`lateStopStorageSequences` to authenticate the failed and final hub reports, the
+exact final stop proof, and the hub stop row's actual `acknowledged_at`. That
+timestamp must be strictly later than every selected failure's `updated_at`;
+worker report receipt time and proof `observed_at` cannot substitute for it.
+Timestamp comparison retains database microseconds. Both owners must be closed
+and their promise cancelled, transfers unpaused, and worker registration and
+original submission authorization intact. Active ingestion/delivery/archive
+claims, active unit leases or settlement ownership, foreign ownership and
+pending import conflicts refuse inspection. Existing stopped-storage ownership
+rules still govern admission; later owners and published selections are never
+updated by this operation.
+
+Save exactly the returned `manifest` as the apply manifest, including its
+`dryRun.inspectedAt` and `dryRun.manifestSignature`, and inspect the selection
+before applying:
+
+```sh
+pnpm --filter @aerodb/sweeper exec tsx src/progressive-worker-late-stop-recovery-cli.ts --manifest /operator/late-stop-inspected.json --apply
+```
+
+The inspection expires after five minutes. Apply recomputes its exact state
+signature, then revalidates ownership, both report associations, original
+storage, failure timestamp/count, empty conflict IDs and authenticated hub stop
+before every send. The existing failure count must remain below five. Each send
+consumes one attempt while keeping the original failure sequence and conflict
+state; there is no generic requeue or promise/claim mutation. Only
+`POST /api/sync/v1/retained-progressive-evidence` receives the pinned final source.
+The existing retained admission and worker receipt recorder remain responsible
+for accepting and storing it, and the response must contain the exact
+`storageOnly: true` receipt with no import conflicts. Ordinary `/polars` delivery,
+publication, selected CFD evidence and aerodynamic acceptance are unchanged.
+
+A fresh refusal, malformed receipt, cancellation or deadline stops the remaining
+points, leaves the attempted failure blocked, and produces no forced receipt.
+The entire operation has a two-minute deadline. Earlier authenticated receipts
+may already be stored when a later point is blocked; inspect the per-point
+outcomes and actual receipt history. An uncertain exchange may have stored
+evidence on the hub without returning a receipt, so never edit failure text or
+insert acknowledgements to force another replay. Resolve it through authenticated
+receipt history. These boundaries preserve the confirmed registered-owner,
+immutable-evidence and historical-storage assumptions in
+[security-assumptions.md](../security-assumptions.md).
+
+### Terminal ingestion and settlement
+
 The normal reconciliation pass performs these stop checks even while scheduling is
 paused. Progressive jobs use a separate ingestion path: cancelled final histories
 are retained after a physical-stop proof, omitted angles stay absent, and the legacy
