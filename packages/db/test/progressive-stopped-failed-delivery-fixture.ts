@@ -123,10 +123,15 @@ async function retainStoppedArchive(
     aoaDeg: delivery.aoaDeg, engineJobId: delivery.engineJobId, engineCaseSlug: delivery.engineCaseSlug,
   });
   if (revokedRetry) {
+    const claimToken = randomUUID();
     await db.update(syncBrokeredEvidenceUploads).set({ state: "issuing", attemptCount: 1,
+      claimToken, claimExpiresAt: new Date(Date.now() + 60_000),
       sessionCancellationAcknowledgedAt: null }).where(eq(syncBrokeredEvidenceUploads.id, uploadId));
-    await db.update(syncBrokeredEvidenceUploads).set({ state: "verified", verifiedAt: identity.verifiedAt })
-      .where(eq(syncBrokeredEvidenceUploads.id, uploadId));
+    const verified = await db.update(syncBrokeredEvidenceUploads).set({ state: "verified", verifiedAt: identity.verifiedAt,
+      claimToken: null, claimExpiresAt: null })
+      .where(sql`id=${uploadId}::uuid AND state='issuing' AND claim_token=${claimToken}::uuid`)
+      .returning({ id: syncBrokeredEvidenceUploads.id });
+    expect(verified).toEqual([{ id: uploadId }]);
   }
   const owner = {
     resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
@@ -140,7 +145,12 @@ async function retainStoppedArchive(
       ...(evidenceBase ? { evidenceBase } : {}) },
   }).returning();
   const [manifest] = await db.insert(solverEvidenceArtifacts).values({
-    ...owner, kind: "manifest", storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json",
+    ...owner, kind: "manifest",
+    // Both sides of the integration journey use one database. When the
+    // receipt preserves the attempt ID, the worker and hub own the same row.
+    storageKey: sourceManifest?.originalPaths && owner.resultAttemptId === delivery.remoteResultAttemptId
+      ? sourceManifest.originalPath : `${identity.objectKey}.manifest`,
+    mimeType: "application/json",
     sha256: identity.manifestSha256, byteSize: identity.manifestByteSize,
   }).returning();
   await db.update(syncBrokeredEvidenceUploads).set({
@@ -1909,6 +1919,11 @@ async function verifyLegacyClosedProgressiveStorage(
       const originalAttemptId = randomUUID();
       let contourSource: ReturnType<typeof retainedAttemptContourSourceFixture> | undefined;
       if (contours) {
+        if (variant !== "retained-contours") {
+          // HZ reports fractional Re and may leave Mach to the preset revision.
+          result.polars[0].reynolds -= 0.25;
+          delete result.polars[0].mach;
+        }
         const [owner] = await connection.execute(sql`SELECT result.id,solver.instance_id
           FROM results result CROSS JOIN registered_remote_solvers solver
           WHERE result.airfoil_id=${job.airfoil_id}::uuid
@@ -2127,13 +2142,19 @@ async function verifyLegacyClosedProgressiveStorage(
           const receipt = stored.receipt as RetainedAttemptContourReceipt;
           if (contourSource.originalPaths) {
             await connection.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='evidence_artifacts'`);
-            // These are isolated HZ rows recorded after solving, not additional
-            // records in the original manifest or the hub storage-only receipt.
-            await connection.insert(solverEvidenceArtifacts).values({ resultId: raw.resultId!, resultAttemptId: raw.id,
+            // Only a remapped worker ID needs a distinct original manifest.
+            if (receipt.resultAttemptId !== raw.id) await connection.insert(solverEvidenceArtifacts).values({ resultId: raw.resultId!, resultAttemptId: raw.id,
               airfoilId: raw.airfoilId, simJobId: raw.simJobId, engineJobId: raw.engineJobId,
               engineCaseSlug: raw.engineCaseSlug, aoaDeg: raw.aoaDeg, kind: "manifest",
               storageKey: contourSource.originalPath, mimeType: "application/json",
               sha256: contourSource.manifestSha256, byteSize: contourSource.manifestBytes.byteLength });
+            const manifests = await connection.execute(sql`SELECT id, result_id, storage_key, sha256, byte_size::text AS size
+              FROM solver_evidence_artifacts WHERE result_attempt_id=${raw.id}::uuid AND kind='manifest'`);
+            expect([...manifests]).toEqual([{
+              id: receipt.resultAttemptId === raw.id ? archive.manifestArtifactId : expect.any(String),
+              result_id: raw.resultId, storage_key: contourSource.originalPath,
+              sha256: contourSource.manifestSha256, size: String(contourSource.manifestBytes.byteLength),
+            }]);
             await connection.insert(resultMedia).values(contourSource.images.map(image => ({ id: image.remoteMediaId,
               resultId: raw.resultId!, resultAttemptId: raw.id, kind: "image" as const, field: image.field,
               role: image.role, storageKey: image.originalPath, mimeType: image.mimeType, width: image.width, height: image.height,

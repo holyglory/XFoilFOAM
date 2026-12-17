@@ -231,8 +231,15 @@ async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImpor
       const value = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     } });
-    await expect(registerRetainedContourSource(racing, input, s.delivery.solverId, s.sourceInstanceId)).rejects.toThrow();
+    // Only rejection after the revocation exercises the ownership race.
+    // Keep an earlier failure (including the original SQL state) actionable.
+    const refusal = await registerRetainedContourSource(racing, input, s.delivery.solverId, s.sourceInstanceId)
+      .then(() => null, (cause: unknown) => {
+        if (!raced) throw retainedContourFixtureError("before registered-source revocation", cause);
+        return cause;
+      });
     expect(raced).toBe(true);
+    expect(refusal).toBeInstanceOf(Error);
     expect(await rows(connection)).toEqual([]);
     expect(await protectedState(connection, input)).toEqual(before);
     const registered = await registerRetainedContourSource(connection, input, s.delivery.solverId, s.sourceInstanceId);

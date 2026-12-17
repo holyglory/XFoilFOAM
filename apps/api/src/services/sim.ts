@@ -50,7 +50,7 @@ import { mediaStore, resultMediaUrl } from "../media-store";
 import { readStoredForceHistory } from "../solver-history-reader";
 import { readSelectedAttemptDetailFields } from "../selected-attempt-detail-fields";
 import { publicSimAttemptVisibleSql } from "./sim-attempt";
-import { retainedAttemptContourMedia } from "../retained-attempt-contour-reader";
+import { retainedAttemptArtifactUrl, retainedAttemptContourMedia } from "../retained-attempt-contour-reader";
 
 type ReviewDisclosure = {
   verdict: "exclude";
@@ -979,6 +979,14 @@ export async function assembleAdminSim(
       error: selected.attempt.error?.slice(0, 600) ?? null,
     },
     renderTarget: null,
+    evidenceArtifacts: detail.evidenceArtifacts?.map((artifact) => ({
+      ...artifact,
+      url: retainedAttemptArtifactUrl(resultId, artifact.id),
+      downloadUrl: retainedAttemptArtifactUrl(resultId, artifact.id),
+      // Storage/provenance metadata stays in the immutable server-side rows.
+      // The exact artifact id, MIME type, size and digest remain available.
+      metadata: {},
+    })),
     media,
     availableFields: Object.keys(media) as FieldId[],
   };
