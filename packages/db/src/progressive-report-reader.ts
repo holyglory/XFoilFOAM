@@ -279,7 +279,8 @@ export async function executeWorkerReportReadSql(db: DB, query: SQL, options: {
 }
 
 /** Use for source preparation/rechecks and their atomic receipt, never failure
- * persistence. Keep the exact caller connection and ordinary statement limits. */
+ * persistence. Preserve the caller's pool/transaction and ordinary statement
+ * limits behind a scoped cancellable view. */
 export function workerReportDeliveryReadDatabase(db: DB): DB {
   const scope = workerDeliveryReads.getStore();
   if (!scope || scope.closed || !scope.connections.has(db)) return db;
@@ -289,7 +290,11 @@ export function workerReportDeliveryReadDatabase(db: DB): DB {
   const connection = Object.create(db) as DB;
   connection.execute = ((query: SQL) => {
     if (scope.closed) return Promise.reject(new Error("Worker delivery preparation ended"));
-    const reading = cancellableWorkerReadSql(db, query, scope.signal);
+    // A member's shorter deadline must also stop SQL issued by its adapter.
+    // Retain delivery cancellation for reads outside a particular member.
+    const memberSignal = reportReadSignal.getStore();
+    const signal = memberSignal ? AbortSignal.any([scope.signal, memberSignal]) : scope.signal;
+    const reading = cancellableWorkerReadSql(db, query, signal);
     const joined = reading.then(() => undefined, () => undefined);
     scope.joins.add(joined);
     void joined.then(() => scope.joins.delete(joined));
@@ -810,7 +815,8 @@ async function materializeProgressiveReport(
           }
           const body = await observeWorkerReportRead("worker_report_restore", () => {
             checkDeadline();
-            const reading = active.reader.read(identity, db, { deadlineAtMs });
+            const reading = reportReadSignal.run(identity.signal, () =>
+              active.reader.read(identity, workerReportDeliveryReadDatabase(db), { deadlineAtMs }));
             if (active.reader.join) {
               const joined = active.reader.join(identity.signal);
               delivery.joins.add(joined);

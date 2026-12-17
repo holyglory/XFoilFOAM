@@ -14,7 +14,9 @@ export async function recordProgressiveWorkerArchiveCustody(
     ProgressiveEvidenceCustodyReceipt,
     "source" | "brokeredUploadId" | "remote"
   >,
+  options: { signal?: AbortSignal } = {},
 ) {
+  options.signal?.throwIfAborted();
   const reference = await progressiveWorkerEvidenceReference(
     db,
     expected.source.engineJobId,
@@ -71,7 +73,9 @@ export async function recordProgressiveWorkerArchiveCustody(
     throw new Error(
       "Archive custody changed the hub's retained-attempt identity",
     );
+  options.signal?.throwIfAborted();
   await db.transaction(async (transaction) => {
+    options.signal?.throwIfAborted();
     await transaction.execute(sql`
       INSERT INTO progressive_worker_archive_receipts(sim_job_id, point_content_signature, brokered_upload_id, receipt)
       VALUES (${expected.source.engineJobId}::uuid, ${reference.pointContentSignature}, ${receipt.brokeredUploadId}::uuid, ${JSON.stringify(signed)}::jsonb)
@@ -87,6 +91,7 @@ export async function recordProgressiveWorkerArchiveCustody(
         analysisContentHash(receipt)
     )
       throw new Error("Archive custody replay changed its immutable receipt");
+    options.signal?.throwIfAborted();
   });
   return receipt;
 }

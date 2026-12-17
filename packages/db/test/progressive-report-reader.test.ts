@@ -12,6 +12,10 @@ import {
   withRequiredPreparedRemoteReportReads,
   verifiedProgressiveReportMember,
   withWorkerReportPageReads,
+  withWorkerReportDeliveryConnection,
+  withWorkerReportDeliveryReads,
+  workerReportArchiveTimeout,
+  workerReportDeliveryReadDatabase,
   type ProgressiveReportArchiveIdentity,
   type ProgressiveReportSourceKind,
 } from "../src/progressive-report-reader";
@@ -21,9 +25,6 @@ import { OPENCFD_2606_ENGINE } from "../../engine-client/src/engine-identity";
 import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execution";
 import * as reportProtocol from "../src/progressive-remote-report";
 import { readProgressiveRemoteRetention, validatePreparedProgressiveRemoteReport, withPreparedProgressiveRemoteRetention } from "../src/progressive-remote-retention";
-import {
-  withWorkerReportDeliveryConnection, withWorkerReportDeliveryReads, workerReportArchiveTimeout,
-} from "../src/progressive-report-reader";
 
 const client = createClient({ max: 1 });
 afterAll(() => client.sql.end());
@@ -512,7 +513,7 @@ function workerDeliveryFixture(timeoutMs = 1000) {
     _delivery?: { deadlineAtMs: number }) => body);
   const reader = { read };
   installProgressiveReportArchiveReader(reader, { timeoutMs });
-  const restore = (connection = db) => readProgressiveReport(connection, reference);
+  const restore = (connection = db) => readProgressiveReport(workerReportDeliveryReadDatabase(connection), reference);
   const run = <T>(action: () => Promise<T>, connection = db) => withWorkerReportDeliveryReads(connection, action);
   return { report, reference, body, owned, owner, row, execute, db, read, reader, restore, run };
 }
@@ -696,7 +697,8 @@ it("passes the remaining original deadline to a supervised restore after owner c
     return owned as Awaited<ReturnType<typeof workerOwnership.registeredWorkerArchiveOwner>>;
   });
   read.mockImplementation(async (pin, connection, delivery) => {
-    expect(connection).toBe(db);
+    expect(connection === workerReportDeliveryReadDatabase(db)).toBe(true);
+    expect(Object.getPrototypeOf(connection) === db).toBe(true);
     identity = pin;
     deadlineAtMs = delivery?.deadlineAtMs;
     opened.resolve();

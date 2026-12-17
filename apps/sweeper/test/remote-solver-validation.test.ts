@@ -4,6 +4,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { Readable } from "node:stream";
 
 import {
   EngineError,
@@ -7163,6 +7164,97 @@ describe("remote solver push validation regressions", () => {
         }
         expect(refusals).toHaveLength(0);
         expect(cloudUploads).toBe(0);
+      }
+      // Exercise the real delivery, file streams, claim settlement and custody
+      // path. Mocking deliverNextProgressiveWorkerArchive in the service test
+      // cannot prove that cancellation reaches an already-active transfer.
+      const transferEvidence = await db.execute(dsql`SELECT id,status,converged,valid_for_polar,evidence_payload
+        FROM result_attempts WHERE sim_job_id=${job.id}::uuid ORDER BY id`);
+      for (const step of ["issue", "upload", "upload-status", "verify", "manifest", "custody", "receipt"] as const) {
+        await db.execute(dsql`UPDATE progressive_worker_archive_deliveries SET retry_after=clock_timestamp()-interval '1 second'
+          WHERE sim_job_id=${job.id}::uuid`);
+        archiveReply = step === "custody" ? "missing" : "valid";
+        const stop = new AbortController();
+        const reason = new DOMException(`fixture cancelled during archive ${step}`, "AbortError");
+        let opened!: () => void, finishLateResponse!: () => void;
+        const entered = new Promise<void>(resolve => { opened = resolve; });
+        const lateResponse = new Promise<void>(resolve => { finishLateResponse = resolve; });
+        let requestSignal: AbortSignal | null | undefined;
+        let requestStream: Readable | undefined;
+        let transferredBytes = 0;
+        const transport = fetchMock.getMockImplementation()!;
+        const cancelledFetch = vi.fn(async (input: string | URL, init?: RequestInit): Promise<Response> => {
+          const url = String(input);
+          if (step === "upload-status" && url.startsWith("https://storage.googleapis.com/upload/") && init?.body)
+            throw new TypeError("fixture range transport failed before status recovery");
+          const target = step === "issue" ? url.endsWith("/evidence-uploads")
+            : step === "upload" || step === "upload-status" ? url.startsWith("https://storage.googleapis.com/upload/")
+            : step === "verify" ? url.endsWith("/verify")
+            : step === "custody" ? url.endsWith("/custody")
+            : url.endsWith("/polars");
+          if (!target) return transport(input, init);
+          requestSignal = init?.signal;
+          if (step === "receipt") {
+            const response = await transport(input, init);
+            const json = response.json.bind(response);
+            response.json = async () => {
+              const body = await json();
+              opened();
+              await lateResponse;
+              return body; // A transport may return valid custody after abort.
+            };
+            return response;
+          }
+          if (step === "upload" || step === "manifest") {
+            requestStream = init?.body as unknown as Readable;
+            const first = await requestStream[Symbol.asyncIterator]().next();
+            if (!first.done) transferredBytes = Buffer.byteLength(first.value);
+          }
+          let abort!: () => void;
+          let guard: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await new Promise<Response>((_resolve, reject) => {
+              abort = () => reject(requestSignal?.reason ?? reason);
+              guard = setTimeout(() => reject(new Error("Archive transport ignored caller cancellation")), 1_500);
+              requestSignal?.addEventListener("abort", abort, { once: true });
+              opened();
+              if (requestSignal?.aborted) abort();
+            });
+          } finally {
+            clearTimeout(guard);
+            requestSignal?.removeEventListener("abort", abort);
+          }
+        });
+        vi.stubGlobal("fetch", cancelledFetch);
+        const pending = deliverNextProgressiveWorkerArchive(db, {} as EngineClient, { signal: stop.signal })
+          .then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await Promise.race([entered, pending.then(() => {
+            throw new Error(`Archive delivery ended before its ${step} transfer started`);
+          })]);
+          stop.abort(reason);
+          expect(requestSignal?.aborted, `${step} request must receive caller cancellation`).toBe(true);
+          if (step === "receipt") finishLateResponse();
+          expect(await pending).toEqual({ value: false });
+          if (requestStream) {
+            expect(transferredBytes).toBeGreaterThan(0);
+            expect(requestStream.destroyed).toBe(true);
+            expect(requestStream.closed).toBe(true);
+          }
+          const [retry] = await db.execute(dsql`SELECT claim_token,last_error FROM progressive_worker_archive_deliveries
+            WHERE sim_job_id=${job.id}::uuid`);
+          expect(retry.claim_token).toBeNull();
+          expect(retry.last_error).toContain(reason.message);
+          expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_archive_receipts
+            WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+          expect(await db.execute(dsql`SELECT id,status,converged,valid_for_polar,evidence_payload
+            FROM result_attempts WHERE sim_job_id=${job.id}::uuid ORDER BY id`)).toEqual(transferEvidence);
+        } finally {
+          stop.abort(reason);
+          finishLateResponse();
+          await pending;
+          vi.stubGlobal("fetch", fetchMock);
+        }
       }
       for (const reply of ["missing", "altered", "valid"] as const) {
         archiveReply = reply;

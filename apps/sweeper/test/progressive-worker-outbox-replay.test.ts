@@ -39,6 +39,12 @@ import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { progressiveDeliverySelectionSql } from "../src/progressive-delivery-selection";
 import {
   installProgressiveReportArchiveReader,
+  readProgressiveReport,
+  withWorkerReportDeliveryConnection,
+  withWorkerReportDeliveryReads,
+  workerReportArchiveTimeout,
+  workerReportDeliveryReadDatabase,
+  workerReportDeliverySignal,
   type ProgressiveReportArchiveIdentity,
 } from "@aerodb/db/progressive-report-reader";
 import { archiveReportFixture } from "../../../packages/db/test-support/progressive-report-archive-fixture";
@@ -1006,7 +1012,8 @@ it.each([
           const owner = vi.spyOn(workerArchiveOwner, "registeredWorkerArchiveOwner");
           const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, connection: DB,
             delivery?: { deadlineAtMs: number }) => {
-            expect(connection).toBe(db);
+            expect(connection === workerReportDeliveryReadDatabase(db)).toBe(true);
+            expect(Object.getPrototypeOf(connection) === db).toBe(true);
             expect(identity).toMatchObject({
               sourceKind: "worker", executionId: input.executionId, sequence: point.sequence,
               signature: archived.contentSignature,
@@ -1082,6 +1089,90 @@ it.each([
             expect(await db.execute(sql`SELECT 1 FROM progressive_worker_evidence_delivery_claims
               WHERE sim_job_id=${input.executionId}::uuid`)).toHaveLength(0);
           } finally { installProgressiveReportArchiveReader(null); owner.mockRestore(); }
+          throw rollback;
+        });
+      } catch (error) { if (error !== rollback) throw error; }
+    }, { pendingCount: 1, includeHistory: true });
+  }, 120000,
+);
+
+it.each(["root", "child"] as const)(
+  "cancels supervised adapter SQL at its member deadline and recovers the scoped %s transaction", async scope => {
+    await withFixture(async ({ connection, input }) => {
+      const rollback = new Error("rollback adapter SQL deadline fixture");
+      try {
+        await connection.transaction(async transaction => {
+          const db = transaction as unknown as DB;
+          const point = input.points[0]!;
+          const archived = await archiveReportFixture(db, "worker", input.executionId, point.sequence);
+          const evidenceTables = ["result_attempts", "results", "progressive_worker_evidence_receipts",
+            "progressive_worker_evidence_attempts", "progressive_worker_reports", "sim_jobs"];
+          const before = await snapshot(db, evidenceTables);
+          const limits = sql`SELECT current_setting('statement_timeout') AS statement,
+            current_setting('lock_timeout') AS lock`;
+          const callerLimits = await db.execute(limits);
+          let selected = db;
+          let signal: AbortSignal | undefined;
+          let sqlJoined = false;
+          const reads = new Map<AbortSignal, Promise<unknown>>();
+          const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, connection: DB) => {
+            expect(connection === workerReportDeliveryReadDatabase(selected)).toBe(true);
+            expect(Object.getPrototypeOf(connection) === selected).toBe(true);
+            signal = identity.signal;
+            // Deliberately omit the adapter's optional explicit SQL deadline.
+            // The member context must cancel this actual PostgreSQL statement.
+            const reading = Promise.resolve(connection.execute(sql`SELECT pg_sleep(10) /* worker_member_deadline */`));
+            reads.set(identity.signal, reading);
+            await reading;
+            return archived.text;
+          });
+          const join = vi.fn(async (signal: AbortSignal) => {
+            const reading = reads.get(signal);
+            if (reading) {
+              await Promise.allSettled([reading]);
+              sqlJoined = true;
+            }
+          });
+          installProgressiveReportArchiveReader({ read, join }, { timeoutMs: 1_500 });
+          try {
+            await withWorkerReportDeliveryReads(db, async () => {
+              const check = async (target: DB) => {
+                selected = target;
+                const scoped = workerReportDeliveryReadDatabase(target);
+                const reference = { sourceKind: "worker" as const, executionId: input.executionId,
+                  sequence: point.sequence, contentSignature: archived.contentSignature };
+                const started = performance.now();
+                const failure = await readProgressiveReport(scoped, reference).then(
+                  () => { throw new Error("Slow adapter SQL escaped its member deadline"); },
+                  (error: unknown) => error,
+                );
+                expect(workerReportArchiveTimeout(failure)).toMatchObject({
+                  sourceKind: "worker", executionId: input.executionId, sequence: point.sequence,
+                });
+                expect(performance.now() - started).toBeLessThan(5_000);
+                expect(read).toHaveBeenCalledOnce();
+                expect(signal?.aborted).toBe(true);
+                expect(join).toHaveBeenCalledWith(signal);
+                expect(sqlJoined).toBe(true);
+                expect(workerReportDeliverySignal()?.aborted).toBe(false);
+                // Cancellation must roll back only its SQL savepoint, leaving
+                // the selecting transaction and its statement limits usable.
+                expect(await target.execute(limits)).toEqual(callerLimits);
+                expect(await target.execute(sql`SELECT 1 AS recovered`)).toEqual([{ recovered: 1 }]);
+                read.mockResolvedValue(archived.text);
+                await expect(readProgressiveReport(scoped, reference)).resolves.toMatchObject({
+                  executionId: input.executionId, sequence: point.sequence,
+                });
+                expect(read).toHaveBeenCalledTimes(2);
+              };
+              if (scope === "root") await check(db);
+              else await db.transaction(async child => {
+                const target = child as unknown as DB;
+                await withWorkerReportDeliveryConnection(db, target, () => check(target));
+              });
+            });
+            expect(await snapshot(db, evidenceTables)).toEqual(before);
+          } finally { installProgressiveReportArchiveReader(null); }
           throw rollback;
         });
       } catch (error) { if (error !== rollback) throw error; }
