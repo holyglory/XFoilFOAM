@@ -1,0 +1,389 @@
+import { randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { CRC32C } from "@google-cloud/storage";
+import { acquireResultEvidenceLock, claimNextResultMediaRepair } from "@aerodb/db";
+import { createClient } from "@aerodb/db/client";
+import * as schema from "@aerodb/db/schema";
+import { ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS } from "@aerodb/engine-client";
+import type { RecordedDiagnosticRegistrationOptions } from "../src/recorded-diagnostic-registration";
+import {
+  diagnosticGeneration, diagnosticSha, register, withRecordedRegistrationFixture,
+  type RecordedRegistrationFixture,
+} from "./recorded-diagnostic-registration-fixture";
+
+// media-repair.test.ts has the closest real-DB owner/archive journeys, but its
+// renderer-driven repair contract and file ownership exclude this new explicit
+// registration path. Reuse its rollback progressive-publication fixture here.
+// The proof parser, catalog readers, SQL fences, claims and binding writes are
+// all real. Only external archive verification and GCS transport are mocked.
+// Match the adjacent live-DB repair suite's fixture budget under shared load.
+vi.setConfig({ testTimeout: 120_000 });
+const client = createClient({ max: 3 });
+afterAll(() => client.sql.end());
+
+async function scientificState(f: RecordedRegistrationFixture) {
+  const [row] = await f.db.execute(sql`SELECT jsonb_build_object(
+    'results',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.airfoil_id=${f.airfoilId}::uuid),
+    'attempts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.airfoil_id=${f.airfoilId}::uuid),
+    'forces',(SELECT jsonb_agg(to_jsonb(h) ORDER BY h.id) FROM force_history h WHERE h.result_id=${f.resultId}::uuid),
+    'quality',(SELECT jsonb_agg(to_jsonb(q) ORDER BY q.id) FROM result_classifications q WHERE q.airfoil_id=${f.airfoilId}::uuid),
+    'interpretations',(SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM result_interpretations i WHERE i.result_id=${f.resultId}::uuid),
+    'selections',(SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM result_canonical_selections s WHERE s.result_id=${f.resultId}::uuid),
+    'reviews',(SELECT jsonb_agg(to_jsonb(v) ORDER BY v.id) FROM result_review_verdicts v WHERE v.result_id=${f.resultId}::uuid),
+    'artifacts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE a.airfoil_id=${f.airfoilId}::uuid),
+    'archives',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_archives a WHERE a.result_id=${f.resultId}::uuid),
+    'members',(SELECT jsonb_agg(to_jsonb(m) ORDER BY m.member_path) FROM solver_evidence_artifact_members m WHERE m.archive_id=${f.archiveId}::uuid),
+    'blob',(SELECT to_jsonb(b) FROM solver_evidence_blobs b WHERE b.id=${f.blobId}::uuid),
+    'broker',(SELECT to_jsonb(b) FROM sync_brokered_evidence_uploads b WHERE b.id=${f.uploadId}::uuid),
+    'jobs',(SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id) FROM sim_jobs j WHERE j.airfoil_id=${f.airfoilId}::uuid),
+    'revision',(SELECT to_jsonb(r) FROM simulation_preset_revisions r WHERE r.id=${f.revisionId}::uuid),
+    'units',(SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM progressive_cfd_units u WHERE u.work_id=${f.scope.units[0].workId}::uuid),
+    'execution',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.sim_job_id=${f.jobId}::uuid),
+    'receipts',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.attempt_token) FROM progressive_cfd_evidence e WHERE e.result_attempt_id=${f.attemptId}::uuid)
+  ) AS value`);
+  return row.value;
+}
+
+async function mediaState(f: RecordedRegistrationFixture) {
+  const [row] = await f.db.execute(sql`SELECT jsonb_build_object(
+    'media',(SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m WHERE m.result_id=${f.resultId}::uuid),
+    'bindings',(SELECT jsonb_agg(to_jsonb(b) ORDER BY b.result_media_id) FROM result_media_storage_bindings b
+      JOIN result_media m ON m.id=b.result_media_id WHERE m.result_id=${f.resultId}::uuid),
+    'uploads',(SELECT jsonb_agg(to_jsonb(u) ORDER BY u.result_media_id) FROM result_media_storage_uploads u
+      JOIN result_media m ON m.id=u.result_media_id WHERE m.result_id=${f.resultId}::uuid),
+    'blobs',(SELECT jsonb_agg(to_jsonb(b) ORDER BY b.id) FROM result_media_blobs b WHERE b.bucket=${`diagnostic-media-${f.attemptId}`})
+  ) AS value`);
+  return row.value;
+}
+
+async function assertRefusedWithoutWrites(f: RecordedRegistrationFixture, input: Partial<RecordedDiagnosticRegistrationOptions> = {}, message: RegExp = /Recorded diagnostic registration refused:/) {
+  const science = await scientificState(f), media = await mediaState(f), puts = f.putFile.mock.calls.length;
+  await expect(register(f, input)).rejects.toThrow(message);
+  expect(await scientificState(f)).toEqual(science);
+  expect(await mediaState(f)).toEqual(media);
+  expect(f.putFile).toHaveBeenCalledTimes(puts);
+}
+
+async function apply(f: RecordedRegistrationFixture) {
+  const preview = await register(f);
+  return register(f, { mode: "apply", expectedSignature: preview.plan.signature });
+}
+
+async function claimedRepair(f: RecordedRegistrationFixture) {
+  await f.db.insert(schema.resultMediaRepairs).values({ resultId: f.resultId, resultAttemptId: f.attemptId,
+    evidenceSignature: diagnosticSha(`repair ${f.attemptId}`), nextAttemptAt: new Date(0) });
+  const claim = await claimNextResultMediaRepair(f.db, { resultId: f.resultId });
+  expect(claim).toMatchObject({ resultId: f.resultId, resultAttemptId: f.attemptId, state: "running", attemptCount: 1, maxAttempts: 3 });
+  expect(claim?.claimToken).toMatch(/^[0-9a-f-]{36}$/);
+  return claim!;
+}
+
+describe("recorded diagnostic registration against PostgreSQL", () => {
+  it("previews an exact public failed attempt without uploads, scientific writes, or rendering", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const science = await scientificState(f), media = await mediaState(f);
+      expect(f.selectedJobId).not.toBe(f.jobId);
+      expect(science).toMatchObject({
+        results: [{ id: f.resultId, current_result_attempt_id: f.selectedAttemptId, sim_job_id: f.selectedJobId, engine_job_id: f.selectedJobId }],
+        attempts: expect.arrayContaining([
+          { id: f.selectedAttemptId, result_id: f.resultId, sim_job_id: f.selectedJobId, engine_job_id: f.selectedJobId, status: "done", valid_for_polar: true },
+          { id: f.attemptId, result_id: f.resultId, sim_job_id: f.jobId, engine_job_id: f.jobId, status: "failed", valid_for_polar: false },
+        ].map(attempt => expect.objectContaining(attempt))),
+        jobs: expect.arrayContaining([
+          expect.objectContaining({ id: f.selectedJobId, reference_chord_m: f.referenceChordM }),
+          expect.objectContaining({ id: f.jobId, reference_chord_m: f.referenceChordM }),
+        ]),
+      });
+      const [physical] = await f.db.execute(sql`SELECT bc.reynolds::float8 AS legacy_reynolds,revision.reynolds::float8 AS revision_reynolds,
+        revision.reference_length_m,revision.snapshot->'flowState' AS flow
+        FROM results r JOIN boundary_conditions bc ON bc.id=r.bc_id
+        JOIN simulation_preset_revisions revision ON revision.id=r.simulation_preset_revision_id WHERE r.id=${f.resultId}::uuid`);
+      expect(Number.isSafeInteger(physical.legacy_reynolds)).toBe(true);
+      expect(physical.legacy_reynolds).toBe(physical.revision_reynolds);
+      expect(physical.reference_length_m).toBe(f.referenceChordM);
+      expect(physical.flow).toMatchObject({ speedMps: f.speedMps });
+      const preview = await register(f);
+      expect(preview).toMatchObject({ mode: "dry-run", idempotent: false, media: [], plan: {
+        kind: "recorded-diagnostic-registration-v1", resultId: f.resultId, attemptId: f.attemptId,
+        archiveId: f.archiveId, archiveGeneration: diagnosticGeneration, frameCount: 2,
+        sourceManifestSha256: diagnosticSha(f.manifestBytes), renderProfileKey: `diagnostic:v1:${f.attemptId}:${f.input.proof.expectedManifestSha256}`,
+      } });
+      expect(preview.plan.files).toHaveLength(4);
+      expect(preview.plan.files.map(file => `${file.field}:${file.kind}`).sort()).toEqual([
+        "pressure:image", "pressure:video", "pressure_coefficient:image", "pressure_coefficient:video",
+      ].sort());
+      expect(preview.plan.files.filter(file => file.kind === "video")).toMatchObject([
+        { frameCount: 2, durationS: 4, width: 16, height: 16 }, { frameCount: 2, durationS: 4, width: 16, height: 16 },
+      ]);
+      expect(f.verify).toHaveBeenCalledTimes(1);
+      expect(f.verify).toHaveBeenCalledWith(expect.objectContaining({ remote: f.remote }), { timeoutMs: ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS });
+      expect(f.putFile).not.toHaveBeenCalled(); expect(f.reads).toEqual([]);
+      expect(await scientificState(f)).toEqual(science); expect(await mediaState(f)).toEqual(media);
+      expect((await register(f)).plan.signature).toBe(preview.plan.signature);
+    });
+  });
+
+  it("atomically stores exact still/video bindings and replays both modes without duplication or acceptance changes", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      // Another render profile on the failed attempt and media on the selected
+      // accepted attempt must survive, even when the field names overlap.
+      const untouched = await f.db.insert(schema.resultMedia).values([
+        { resultId: f.resultId, resultAttemptId: f.attemptId, field: "pressure", kind: "image", role: "instantaneous",
+          storageKey: `${f.attemptId}/other-profile.png`, mimeType: "image/png", renderProfileKey: "another:profile" },
+        { resultId: f.resultId, resultAttemptId: f.selectedAttemptId, field: "pressure", kind: "image", role: "instantaneous",
+          storageKey: `${f.selectedAttemptId}/selected.png`, mimeType: "image/png", renderProfileKey: "default:v1:zoom2" },
+      ]).returning();
+      const science = await scientificState(f), preview = await register(f);
+      const registered = await register(f, { mode: "apply", expectedSignature: preview.plan.signature });
+      expect(registered.idempotent).toBe(false); expect(registered.media).toHaveLength(4);
+      expect(f.putFile).toHaveBeenCalledTimes(4); expect(f.reads).toHaveLength(4);
+      for (const media of registered.media) {
+        const file = registered.plan.files.find(file => file.field === media.field && file.kind === media.kind)!;
+        expect(media).toMatchObject({ resultId: f.resultId, resultAttemptId: f.attemptId, role: "instantaneous",
+          storageKey: file.storageKey, sha256: file.sha256, byteSize: file.byteSize, mimeType: file.mimeType,
+          frameCount: file.frameCount, durationS: file.durationS, evidenceSha256: diagnosticSha(f.manifestBytes),
+          renderProfileKey: preview.plan.renderProfileKey, colorScaleId: null, colorScaleVersion: null,
+          scaleVmin: null, scaleVmax: null, scalePolicy: null, engineUrl: null });
+        const [binding] = await f.db.execute(sql`SELECT b.local_storage_key,b.state,u.state AS upload_state,blob.*
+          FROM result_media_storage_bindings b JOIN result_media_blobs blob ON blob.id=b.blob_id
+          JOIN result_media_storage_uploads u ON u.result_media_id=b.result_media_id WHERE b.result_media_id=${media.id}::uuid`);
+        expect(binding).toMatchObject({ local_storage_key: file.storageKey, state: "pending", upload_state: "bound",
+          generation: diagnosticGeneration, sha256: file.sha256, mime_type: file.mimeType });
+        expect(Number(binding.byte_size)).toBe(file.byteSize);
+      }
+      const committed = await mediaState(f), ids = registered.media.map(row => row.id).sort();
+      for (const mode of ["dry-run", "apply"] as const) {
+        const replay = await register(f, { mode, expectedSignature: preview.plan.signature });
+        expect(replay.idempotent).toBe(true); expect(replay.plan.signature).toBe(preview.plan.signature);
+        expect(replay.media.map(row => row.id).sort()).toEqual(ids);
+        expect(await mediaState(f)).toEqual(committed);
+      }
+      expect(f.putFile).toHaveBeenCalledTimes(4); expect(f.reads).toHaveLength(12);
+      expect(await scientificState(f)).toEqual(science);
+      expect(await f.db.select().from(schema.resultMedia).where(sql`${schema.resultMedia.id} IN (${sql.join(untouched.map(row => sql`${row.id}::uuid`), sql`,`)})`).orderBy(schema.resultMedia.id))
+        .toEqual([...untouched].sort((a, b) => a.id.localeCompare(b.id)));
+    });
+  });
+
+  it("registers one genuine saved state as stills without inventing video, velocity or turbulence", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const science = await scientificState(f), registered = await apply(f);
+      expect(registered.plan.frameCount).toBe(1); expect(registered.media).toHaveLength(2);
+      expect(registered.media.every(row => row.kind === "image" && row.frameCount === 1 && row.durationS === null)).toBe(true);
+      expect(registered.media.map(row => row.field).sort()).toEqual(["pressure", "pressure_coefficient"]);
+      expect(await scientificState(f)).toEqual(science);
+    }, { singleState: true });
+  });
+
+  it.each(["result", "attempt", "generation", "setup", "provenance", "archive", "source manifest", "source bytes", "source time spelling"])(
+    "refuses a mismatched %s authority before uploads", async pin => {
+      await withRecordedRegistrationFixture(client.db, async f => {
+        const proof = { ...f.input.proof };
+        const overrides: Partial<RecordedDiagnosticRegistrationOptions> = { proof };
+        if (pin === "result") overrides.resultId = randomUUID();
+        if (pin === "attempt") overrides.attemptId = f.selectedAttemptId;
+        if (pin === "generation") overrides.archiveGeneration = "9007199254740993124";
+        if (pin === "setup") overrides.expectedSetupSha256 = diagnosticSha("different setup");
+        if (pin === "provenance") proof.expectedProvenanceSignature = diagnosticSha("different provenance");
+        if (pin === "archive") proof.expectedArchiveSha256 = diagnosticSha("different archive");
+        if (pin === "source manifest") proof.expectedSourceManifestSha256 = diagnosticSha("different manifest");
+        if (pin === "source bytes") overrides.sourceManifestBytes = Buffer.from(f.manifestBytes.toString().replace("files", "other"));
+        if (pin === "source time spelling") proof.expectedSourceTimes = ["1.25", "2.5"];
+        await assertRefusedWithoutWrites(f, overrides);
+        expect(f.verify).not.toHaveBeenCalled();
+      });
+    },
+  );
+
+  it.each(["selected", "classified", "successful attempt", "polar-eligible attempt", "private benchmark", "cancelled generation", "stale plan", "unlinked evidence", "foreign public execution", "wrong request snapshot", "ambiguous manifest"])(
+    "refuses %s database state rather than repairing authority", async fault => {
+      await withRecordedRegistrationFixture(client.db, async f => {
+        if (fault === "selected") await f.db.update(schema.results).set({ currentResultAttemptId: f.attemptId }).where(eq(schema.results.id, f.resultId));
+        if (fault === "successful attempt") await f.db.update(schema.resultAttempts).set({ status: "done" }).where(eq(schema.resultAttempts.id, f.attemptId));
+        if (fault === "polar-eligible attempt") await f.db.update(schema.resultAttempts).set({ validForPolar: true }).where(eq(schema.resultAttempts.id, f.attemptId));
+        if (fault === "classified") await f.db.execute(sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,region,confidence,reasons)
+          VALUES(${f.attemptId}::uuid,${f.airfoilId}::uuid,${f.revisionId}::uuid,-4,'urans','recorded-registration-refusal','rejected','unknown',1,ARRAY['failed-solver'])`);
+        if (fault === "private benchmark") await f.db.execute(sql`UPDATE progressive_generations SET benchmark_only=true WHERE id=${f.scope.generationId}::uuid`);
+        if (fault === "cancelled generation") await f.db.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE id=${f.scope.generationId}::uuid`);
+        if (fault === "stale plan") {
+          const planId = randomUUID();
+          await f.db.execute(sql`INSERT INTO sim_campaign_plan_revisions(id,campaign_id,revision_number,kind,plan,summary)
+            VALUES(${planId}::uuid,${f.scope.campaignId}::uuid,2,'edit','{}','{}')`);
+          await f.db.execute(sql`UPDATE sim_campaigns SET current_plan_revision_id=${planId}::uuid WHERE id=${f.scope.campaignId}::uuid`);
+        }
+        if (fault === "unlinked evidence") await f.db.execute(sql`DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${f.attemptId}::uuid`);
+        if (fault === "foreign public execution") await f.db.execute(sql`UPDATE progressive_cfd_attempts SET sim_job_id=NULL WHERE token=${f.scope.units[0].token}::uuid`);
+        if (fault === "wrong request snapshot") await f.db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload || '{"setupSnapshot":{}}'::jsonb WHERE id=${f.jobId}::uuid`);
+        if (fault === "ambiguous manifest") {
+          const [original] = await f.db.select().from(schema.solverEvidenceArtifacts).where(eq(schema.solverEvidenceArtifacts.id, f.manifestId));
+          await f.db.insert(schema.solverEvidenceArtifacts).values({ ...original, id: randomUUID(), storageKey: `${f.attemptId}/another-manifest.json` });
+        }
+        await assertRefusedWithoutWrites(f); expect(f.verify).not.toHaveBeenCalled();
+      });
+    },
+  );
+
+  it.each(["bundle method", "manifest method", "member method", "archive generation", "incomplete members", "invented field", "omitted field"])("refuses %s original evidence or output", async fault => {
+    const options = fault === "bundle method" ? { bundleMethod: "openfoam.rans" }
+      : fault === "manifest method" ? { manifestMethod: "openfoam.rans" }
+      : fault === "member method" ? { memberMethod: "openfoam.rans" }
+      : fault === "archive generation" ? { blobGeneration: "9007199254740993124" }
+      : fault === "incomplete members" ? { omitMember: true }
+      : fault === "invented field" ? { renderedFields: ["p", "k"] } : { rawFields: ["p", "k"], renderedFields: ["p"] };
+    await withRecordedRegistrationFixture(client.db, f => assertRefusedWithoutWrites(f), options);
+  });
+
+  it("requires a fresh exact preview signature before the first immutable upload", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      await assertRefusedWithoutWrites(f, { mode: "apply" });
+      await assertRefusedWithoutWrites(f, { mode: "apply", expectedSignature: diagnosticSha("unrelated preview") }, /dry-run signature changed/);
+      const preview = await register(f);
+      await f.db.update(schema.results).set({ currentResultAttemptId: null }).where(eq(schema.results.id, f.resultId));
+      await assertRefusedWithoutWrites(f, { mode: "apply", expectedSignature: preview.plan.signature }, /dry-run signature changed/);
+    });
+  });
+
+  it("preserves a real running repair claim and refuses diagnostic registration in the same scope", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const claim = await claimedRepair(f);
+      const before = await f.db.select().from(schema.resultMediaRepairs).where(eq(schema.resultMediaRepairs.id, claim.id));
+      await assertRefusedWithoutWrites(f);
+      expect(await f.db.select().from(schema.resultMediaRepairs).where(eq(schema.resultMediaRepairs.id, claim.id))).toEqual(before);
+      expect(await claimNextResultMediaRepair(f.db, { resultId: f.resultId })).toBeNull();
+    });
+  });
+
+  it.each(["selection", "repair claim"])("fences a %s that changes after upload without committing partial media", async drift => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const preview = await register(f), before = await mediaState(f), upload = f.putFile.getMockImplementation()!;
+      let changed = false, science: unknown;
+      f.putFile.mockImplementation(async input => {
+        const object = await upload(input);
+        if (!changed) {
+          changed = true;
+          if (drift === "selection") await f.db.update(schema.results).set({ currentResultAttemptId: null }).where(eq(schema.results.id, f.resultId));
+          else await claimedRepair(f);
+          science = await scientificState(f);
+        }
+        return object;
+      });
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(/changed since preview|no classification\/repair/);
+      expect(changed).toBe(true); expect(f.putFile).toHaveBeenCalledTimes(preview.plan.files.length);
+      expect(await mediaState(f)).toEqual(before); expect(await scientificState(f)).toEqual(science);
+      if (drift === "repair claim") expect(await f.db.select().from(schema.resultMediaRepairs).where(eq(schema.resultMediaRepairs.resultId, f.resultId)))
+        .toMatchObject([{ state: "running", attemptCount: 1, maxAttempts: 3 }]);
+    });
+  });
+
+  it("rolls back earlier media, blob, binding and upload writes when a later real PG content conflict refuses binding", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const preview = await register(f), last = preview.plan.files[preview.plan.files.length - 1];
+      const checksum = new CRC32C(); checksum.update(await readFile(last.absolutePath));
+      await f.db.insert(schema.resultMediaBlobs).values({ backend: "gcs", bucket: `diagnostic-media-${f.attemptId}`,
+        objectKey: "other-immutable-generation", generation: "9007199254740993124", sha256: last.sha256,
+        byteSize: last.byteSize, mimeType: last.mimeType, crc32c: checksum.toString(), verifiedAt: new Date() });
+      const before = await mediaState(f), science = await scientificState(f);
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(/content identity conflicts with stored object/);
+      expect(f.putFile).toHaveBeenCalledTimes(preview.plan.files.length); expect(f.reads).toHaveLength(preview.plan.files.length);
+      expect(await mediaState(f)).toEqual(before); expect(await scientificState(f)).toEqual(science);
+    });
+  });
+
+  it.each(["upload failure", "changed bytes", "missing generation"])("leaves no registry writes after %s", async fault => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const preview = await register(f), science = await scientificState(f), media = await mediaState(f), upload = f.putFile.getMockImplementation()!;
+      f.putFile.mockImplementation(async input => {
+        if (fault === "upload failure" && f.putFile.mock.calls.length === 2) throw new Error("external upload failed");
+        const object = await upload(input);
+        if (fault === "changed bytes") f.objects.get(object.objectKey)!.bytes = Buffer.alloc(input.byteSize, 0);
+        if (fault === "missing generation") f.objects.delete(object.objectKey);
+        return object;
+      });
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(/external upload failed|media generation bytes changed|missing exact generation/);
+      expect(await mediaState(f)).toEqual(media); expect(await scientificState(f)).toEqual(science);
+    });
+  });
+
+  it.each(["row", "incomplete profile", "binding", "missing object", "corrupt object"])("refuses a conflicting existing %s without replacing it or reuploading", async fault => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const registered = await apply(f), first = registered.media[0];
+      if (fault === "row") await f.db.update(schema.resultMedia).set({ width: 17 }).where(eq(schema.resultMedia.id, first.id));
+      if (fault === "incomplete profile") await f.db.delete(schema.resultMedia).where(eq(schema.resultMedia.id, first.id));
+      if (fault === "binding") await f.db.delete(schema.resultMediaStorageBindings).where(eq(schema.resultMediaStorageBindings.resultMediaId, first.id));
+      const object = [...f.objects.values()].find(item => item.object.sha256 === first.sha256)!;
+      if (fault === "missing object") f.objects.delete(object.object.objectKey);
+      if (fault === "corrupt object") object.bytes = Buffer.alloc(object.bytes.length, 0);
+      await assertRefusedWithoutWrites(f, { mode: "apply", expectedSignature: registered.plan.signature },
+        /existing diagnostic media differs|existing diagnostic profile is incomplete|no exact immutable storage binding|missing exact generation|media generation bytes changed/);
+    });
+  });
+
+  it.each(["generation", "size", "MIME type", "content encoding", "CRC32C"])("refuses changed GCS %s on replay without registry changes", async fault => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const registered = await apply(f), object = [...f.objects.values()][0].object;
+      const metadata = fault === "generation" ? { generation: "9007199254740993124" }
+        : fault === "size" ? { size: String(object.byteSize + 1) }
+        : fault === "MIME type" ? { contentType: "application/octet-stream" }
+        : fault === "content encoding" ? { contentEncoding: "gzip" }
+        : { crc32c: object.crc32c === "AAAAAA==" ? "AQAAAA==" : "AAAAAA==" };
+      f.metadataOverrides.set(object.objectKey, metadata);
+      await assertRefusedWithoutWrites(f, { mode: "apply", expectedSignature: registered.plan.signature }, /media generation metadata changed/);
+    });
+  });
+
+  it("keeps the existing recorded-state and uint64 generation limits before external work", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      for (const expectedSourceTimes of [[], ["0"], ["2.5", "1.2500"], Array.from({ length: 221 }, (_, index) => String(index + 1))])
+        await assertRefusedWithoutWrites(f, { proof: { ...f.input.proof, expectedSourceTimes } }, /existing frame limit/);
+      await assertRefusedWithoutWrites(f, { archiveGeneration: "18446744073709551616" }, /require exact result\/attempt/);
+      expect(f.verify).not.toHaveBeenCalled();
+    });
+  });
+
+  it("authenticates every original archive-verifier response pin before reading or uploading media", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const verify = f.verify.getMockImplementation()!;
+      for (const pin of ["state", "remote", "manifestSha256", "manifestByteSize", "manifestMemberSetSha256", "manifestMemberCount"] as const) {
+        f.verify.mockImplementationOnce(async request => {
+          const proof = await verify(request);
+          if (pin === "state") return { ...proof, state: "incomplete" } as unknown as typeof proof;
+          if (pin === "remote") return { ...proof, remote: { ...proof.remote, generation: "9007199254740993124" } };
+          if (pin === "manifestSha256" || pin === "manifestMemberSetSha256") return { ...proof, [pin]: diagnosticSha("mismatched verifier receipt") };
+          return { ...proof, [pin]: proof[pin] + 1 };
+        });
+        await assertRefusedWithoutWrites(f, {}, /fresh GCS verification did not authenticate/);
+      }
+    });
+  });
+
+  it("uses the real result evidence advisory fence and refuses an occupied lock before external work", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      await client.db.transaction(async contender => {
+        await acquireResultEvidenceLock(contender as unknown as typeof f.db, f.resultId);
+        let failure: unknown;
+        try { await register(f); } catch (error) { failure = error; }
+        expect(failure).toBeDefined();
+        const pg = failure as { code?: string; cause?: { code?: string } };
+        expect(pg.cause?.code ?? pg.code).toBe("55P03");
+        expect(f.verify).not.toHaveBeenCalled(); expect(f.putFile).not.toHaveBeenCalled();
+      });
+      await register(f);
+      await client.db.transaction(async contender => {
+        const [row] = await contender.execute(sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`result-evidence:${f.resultId}`},0)) AS acquired`);
+        expect(row.acquired).toBe(false);
+      });
+    });
+  }, 20_000);
+
+  it("refuses changed local output on apply and keeps all solver evidence unchanged", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const preview = await register(f), media = await mediaState(f), science = await scientificState(f);
+      await writeFile(join(f.directory, "pressure.png"), Buffer.from("modified output"), { mode: 0o600 });
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(/artifact bytes differ/);
+      expect(f.putFile).not.toHaveBeenCalled(); expect(await mediaState(f)).toEqual(media); expect(await scientificState(f)).toEqual(science);
+    });
+  });
+});

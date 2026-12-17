@@ -65,7 +65,7 @@ name="stopped-progressive-history"
 tier="development"
 requires=["schema"]
 timeout_seconds=300
-command=["/bin/bash","-c","export PATH=\"$PWD/.venv/bin:$PATH\"; exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'shortens and replays a stopped progressive stage-3 history|republishes current-scope storage-only evidence append-only and remains idempotent [(](accepted|rejected)[)]' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/narrow-check.sh","stopped-history-consumers"]
 env={PYTHONDONTWRITEBYTECODE="1"}
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
@@ -539,7 +539,7 @@ name="frozen-screening"
 tier="development"
 requires=["research-contracts"]
 env={OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1"}
-command=[".venv/bin/python","-m","scripts.materials.screen_sparse_polar_means","--sg6051",".codex-artifacts/sg6051-polar-diagnosis-20260930/model.json","--native",".codex-artifacts/numerics2-native-sg6051-20260930/report.json","--cohort",".codex-artifacts/history-population-20260919/cohort.json","--producing-api",".codex-artifacts/production-engine-383b2fc/src/airfoilfoam/api/predictions.py","--runs-directory",".codex-artifacts/group-conditional-screening-20260930"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","sparse-mean-screening"]
 retained_artifacts=[{name="sparse-mean-screening",path=".codex-artifacts/group-conditional-screening-20260930",max_bytes=67108864}]
 
 [[test.sparse-mean-study.check]]
@@ -547,7 +547,7 @@ name="independent-cohort-screening"
 tier="development"
 requires=["research-contracts"]
 env={OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1"}
-command=[".venv/bin/python","-m","scripts.materials.validate_grouped_history_cohort","--fit",".codex-artifacts/independent-history-cohort-20260920/fit.json","--calibration",".codex-artifacts/independent-history-cohort-20260920/calibration.json","--heldout",".codex-artifacts/independent-history-cohort-20260920/heldout.json","--pilot",".codex-artifacts/history-population-20260919/cohort.json","--runs-directory",".codex-artifacts/group-conditional-cohort-20260930"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","independent-mean-screening"]
 retained_artifacts=[{name="grouped-history-cohort",path=".codex-artifacts/group-conditional-cohort-20260930",max_bytes=268435456}]
 
 [test.source-numerics-adoption]
@@ -627,7 +627,7 @@ command=[".venv/bin/python","-m","pytest","tests/test_compressible_case.py","tes
 [[test.precise-diffusion.check]]
 name="retained-energy-and-diffusion"
 tier="development"
-command=[".venv/bin/python","-m","scripts.materials.inspect_cartesian_startup","--destination",".codex-artifacts/precise-diffusion-20260930","--groups","mach3-precise-energy","mach3-precise-energy-small","mach3-diffusion-minimum","mach3-diffusion-strict","mach3-pressure-updates","mach3-pressure-strict","mach3-precise-diffusion","mach3-fast-diffusion","mach3-precise-bounded","--comparison-source",".codex-artifacts/precise-native-repair-20260930/mach3-precise-initialized/7adafad1-74c2-4093-afa0-953f2432650d/report.json"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","energy-diffusion"]
 retained_artifacts=[{name="precise-diffusion",path=".codex-artifacts/precise-diffusion-20260930",max_bytes=1073741824}]
 
 [[test.acoustic-classification.check]]
@@ -649,7 +649,7 @@ command=[".venv/bin/python","-m","pytest","tests/test_numerical_canary.py","test
 [[test.precise-reconstruction-study.check]]
 name="retained-comparisons"
 tier="development"
-command=[".venv/bin/python","-m","scripts.materials.inspect_cartesian_startup","--destination",".codex-artifacts/precise-reconstruction-20260930","--groups","mach3-density-gradients","mach3-all-gradients","mach3-density-minmod","mach3-all-minmod","mach3-all-minmod-guarded","mach3-precise-pressure","--probe-build","acoustic-probe-build-r1","--comparison-source",".codex-artifacts/precise-native-repair-20260930/mach3-precise-initialized/7adafad1-74c2-4093-afa0-953f2432650d/report.json"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","reconstruction-comparisons"]
 retained_artifacts=[{name="precise-reconstruction",path=".codex-artifacts/precise-reconstruction-20260930",max_bytes=1073741824}]
 
 [[test.precise-reconstruction-study.check]]
@@ -813,7 +813,7 @@ timeout_seconds=600
 [[test.history-transfer.check]]
 name="frozen-production-cohort"
 tier="development"
-command=[".venv/bin/python","-m","scripts.materials.validate_history_transfer","--source",".codex-artifacts/history-transfer-export-20260922.json","--selection",".codex-artifacts/history-transfer-selection-20260922.json","--parameters",".codex-artifacts/history-diagnostics-worktree/.codex-artifacts/history-bias-comparison/frozen-parameters.json","--prior-directory",".codex-artifacts/independent-history-cohort-20260920","--pilot",".codex-artifacts/history-population-20260919/cohort.json","--destination",".codex-artifacts/history-transfer-study-20260928-r2"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","history-cohort"]
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 retained_artifacts=[{name="frozen-history-transfer",path=".codex-artifacts/history-transfer-study-20260928-r2",max_bytes=33554432}]
 
@@ -923,7 +923,7 @@ command=["/home/holyglory/.local/bin/uv","sync","--frozen","--extra","dev","--py
 name="contract"
 tier="development"
 requires=["python"]
-command=["/home/holyglory/.local/bin/uv","run","--frozen","--extra","dev","--python","/usr/bin/python3","-m","pytest","tests/test_local_time_step_smoothing.py","tests/test_compressible_case.py","tests/test_compressible_execution.py","tests/test_local_steady_startup.py","tests/test_mach3_failure_reproduction.py","tests/test_models.py","tests/test_api.py","tests/test_cache.py","tests/test_unsteady.py","tests/test_submission.py","tests/test_worker_control.py","tests/test_control_canary.py","tests/test_control_rpc_pool.py","-q"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","step-smoothing"]
 
 [deployment.local-step-smoothing]
 source=["worktree"]
@@ -1201,13 +1201,13 @@ timeout_seconds=28800
 [[test.local-steady-startup.check]]
 name="startup-and-adjacent-contracts"
 tier="development"
-command=["/home/holyglory/XFoilFOAM/.venv/bin/python","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/XFoilFOAM/.venv/bin/python","-m","pytest","tests/test_local_steady_startup.py","tests/test_compressible_execution.py","tests/test_rans_hold_continuation.py","tests/test_retention.py","tests/test_local_steady_convergence.py","tests/test_material_domain.py","tests/test_oscillating_steady.py","tests/test_mach3_failure_reproduction.py","-q"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","startup-contracts"]
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 
 [[test.local-steady-startup.check]]
 name="complete-native-startup-archive"
 tier="development"
-command=["/home/holyglory/XFoilFOAM/.venv/bin/python","-c","import hashlib,json; from pathlib import Path; from airfoilfoam.evidence_store import verify_local_archive_manifest_members; root=Path('/home/holyglory/XFoilFOAM/.codex-artifacts/mach3-startup-study-20260919'); manifest=(root/'cold-evidence_manifest.json').read_bytes(); archive=root/'cold-engine_evidence.tar.zst'; assert hashlib.sha256(manifest).hexdigest()=='05d34fdd77e12986f5ea329414ce1969239675665261496ebc3d707b207532f2'; record,count=verify_local_archive_manifest_members(archive,expected_manifest=manifest); assert record.stored_sha256=='6df963a7c50a36a0a695f64eba703df8a1a31efa7d77bfdb826c76d483c49637'; assert count==46; print(json.dumps({'authenticated_members':count,'archive_sha256':record.stored_sha256,'production_evidence':False}))"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","startup-archive"]
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 
 [deployment.local-steady-parallel]
@@ -1255,7 +1255,7 @@ env={PYTHONPATH="src"}
 name="retained-source-preflight"
 tier="development"
 requires=["checkpoint-and-budget-contract"]
-command=["/home/holyglory/XFoilFOAM/.venv/bin/python","-c","import json; from scripts.materials.continue_mach3_startup import load_checkpoint; manifest,report,request,remaining=load_checkpoint('/home/holyglory/XFoilFOAM/.codex-artifacts/mach3-startup-study-20260919/gen3-reduced-checkpoint','592a115e33c2a87d344682e456f06666e552376b606542de133034f2c07142c3','packages/db/seed/selig-database/fx60100.dat','tests/fixtures/air-thermophysics-audit.json'); print(json.dumps({'start_iteration':manifest['coordinate'],'end_iteration':request.solver.n_iterations,'remaining_seconds':remaining,'verified_files':len(manifest['files'])}))"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","startup-preflight"]
 env={PYTHONPATH="src"}
 
 [deployment.mach3-startup-continuation]
@@ -1334,7 +1334,7 @@ command=[".venv/bin/python","-m","pytest","tests/test_npl3635_reference.py","tes
 name="primary-source"
 tier="development"
 requires=["reference-and-clock-contract"]
-command=[".venv/bin/python","-c","import json; from scripts.materials.npl3635_reference import load_reference; reference=load_reference('tests/fixtures/npl3635/table2.json','.codex-artifacts/npl3635-source-20260919/arc-rm-3635.pdf'); assert reference['source_artifact_verified'] and not reference['campaign_compatible']; print(json.dumps({'source_sha256':reference['provenance']['source_artifact_sha256'],'verified':reference['source_artifact_verified'],'campaign_compatible':reference['campaign_compatible']}))"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","reference-source"]
 retained_artifacts=[{name="primary-npl-source",path=".codex-artifacts/npl3635-source-20260919",max_bytes=4194304}]
 
 [test.python]
@@ -2605,7 +2605,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","ru
 name = "services"
 requires = ["workspace"]
 tier = "development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/service-lifecycle.test.ts","test/progressive-report-service.test.ts","test/progressive-evidence-service.test.ts","test/progressive-service.test.ts","test/progressive-tick.test.ts","test/progressive-capabilities.test.ts","test/retention-service.test.ts","test/progressive-intake-service.test.ts","test/progressive-hub-progress-service.test.ts"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","progressive-services"]
 
 [[test.progressive.check]]
 name = "progressive-service-maintenance"
@@ -3068,7 +3068,7 @@ retained_artifacts = [{ name = "source-pressure", path = ".codex-artifacts/mater
 name = "compressible"
 tier = "development"
 requires = ["dependencies"]
-command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_calorics.py","tests/test_material_fitting.py","tests/test_transport.py","tests/test_material_domain.py","tests/test_native_thermophysics_verifier.py","tests/test_compressible_case.py","tests/test_compressible_execution.py","tests/test_numerical_canary.py","tests/test_images_extra.py","tests/test_media_grind_guardrails.py","tests/test_cache.py","tests/test_warm_boundary_velocity.py","-q"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","progressive-compressible"]
 
 [[test.progressive.check]]
 name = "warm-boundaries"
@@ -3313,7 +3313,7 @@ command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/
 name = "local-steady"
 tier = "development"
 requires = ["dependencies"]
-command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_local_steady_convergence.py","tests/test_local_steady_startup.py","tests/test_local_time_step_smoothing.py","tests/test_compressible_case.py","tests/test_compressible_execution.py","tests/test_oscillating_steady.py","tests/test_cache.py","tests/test_mach3_failure_reproduction.py","tests/test_mach3_startup_fields.py","tests/test_mach3_startup_continuation.py","-q"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","progressive-local-steady"]
 
 [[test.progressive.check]]
 name = "local-step-client"
@@ -5164,6 +5164,14 @@ requires = ["schema"]
 command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
 
 [[test.stored-media-recovery.check]]
+name="recorded-diagnostics"
+tier="development"
+requires=["seed"]
+timeout_seconds=900
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","--no-file-parallelism","test/recorded-diagnostic-proof.test.ts","test/recorded-diagnostic-registration.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[[test.stored-media-recovery.check]]
 name = "media-recovery"
 timeout_seconds = 1200
 tier = "development"
@@ -5328,7 +5336,7 @@ name = "campaign-lock-order-and-guards"
 tier = "development"
 requires = ["types"]
 timeout_seconds = 300
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","locks the campaign before|serializes .* with one transaction|does not hold the sweeper state lock|progressive remote dispatch pins mixed terminal|keeps prior-generation stop safety|does not duplicate an expired execution|allows no new work on pause|prioritizes subsonic CFD targets|keeps low precise in-flight retries|requires a persisted exact physical stop"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","campaign-lock-order"]
 
 [deployment.checkpoint-placement]
 source = ["worktree"]
@@ -5421,7 +5429,7 @@ name = "retention-test-types"
 tier = "development"
 timeout_seconds = 600
 requires = ["workspace"]
-command=["/usr/bin/corepack","pnpm","exec","tsc","--noEmit","--target","ES2022","--lib","ES2022","--module","ESNext","--moduleResolution","Bundler","--moduleDetection","force","--strict","--noImplicitOverride","--noFallthroughCasesInSwitch","--skipLibCheck","--esModuleInterop","--allowSyntheticDefaultImports","--resolveJsonModule","--isolatedModules","--types","node","packages/db/test/progressive-report-retention.test.ts","packages/db/test/progressive-stopped-failed-delivery-fixture.ts","packages/db/test/progressive-worker-evidence-delivery-fixture.ts","packages/db/test/progressive-delivery-selection.test.ts"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","retention-types"]
 
 [[test.ingestion-recovery-final.check]]
 name = "report-contracts"
@@ -5468,7 +5476,7 @@ name = "settlement-campaign-regressions"
 tier = "development"
 timeout_seconds = 1200
 requires = ["seed"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","retains exact stopped failed attempts|recovers terminal remote material failure ingestion|delivers an exact physical case beside a retained terminal material diagnostic|reopens an evidence-bearing material-domain gap|reopens an attempt-two material-domain gap|progressive remote dispatch pins one exact request|bounded progressive numerical recovery|bounded completion retry eligibility|recovers an all-diagnostic original sweep"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","settlement-campaigns"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
 
@@ -5477,7 +5485,7 @@ name = "campaign-lock-order-and-guards"
 tier = "development"
 timeout_seconds = 1200
 requires = ["seed"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","preserves candidate-prefix eligibility and lazily falls back beyond unavailable heads|preserves full-history admission decisions with the first-attempt shortcut|rejects obsolete calculation epochs|reopens only settled FAST budget gaps|claims multiple precise units in order|does not skip locked, deferred|waits for a contended campaign during normal remote admission|locks the campaign before|serializes .* with one transaction|does not hold the sweeper state lock|progressive remote dispatch pins mixed terminal|keeps prior-generation stop safety|does not duplicate an expired execution|allows no new work on pause|prioritizes subsonic CFD targets|keeps low precise in-flight retries|requires a persisted exact physical stop|keeps never-started retry accounting attempt-local|caps repeated never-started submissions|only retries diagnosed infrastructure|progressive remote dispatch retains recovery on its original execution owner|transfers a terminal stopped local recovery parent"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","campaign-lock-order-final"]
 diagnostic_sources = [{ format = "junit", path = "report.xml" }]
 env = { XFOILFOAM_PYTHON = "/home/holyglory/XFoilFOAM/.venv/bin/python" }
 resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
@@ -5609,7 +5617,7 @@ name = "fixture-types"
 tier = "development"
 timeout_seconds = 300
 requires = ["workspace"]
-command=["/usr/bin/corepack","pnpm","exec","tsc","--noEmit","--target","ES2022","--lib","ES2022","--module","ESNext","--moduleResolution","Bundler","--strict","--skipLibCheck","--esModuleInterop","--types","node","packages/db/test/progressive-report-retention.test.ts","packages/db/test/progressive-worker-report-fixture.ts","packages/db/test/progressive-worker-evidence-fixture.ts","packages/db/test/progressive-evidence-custody-fixture.ts","packages/db/test/progressive-evidence-reuse-fixture.ts","packages/db/test/progressive-stopped-failed-delivery-fixture.ts"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","payload-fixture-types"]
 
 [[test.progressive-report-payloads.check]]
 name = "seed"
@@ -5864,7 +5872,7 @@ name="stopped-progressive-history"
 tier="development"
 requires=["schema"]
 timeout_seconds=600
-command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && export PATH=\"${repo_git%/*}/.venv/bin:$PATH\" && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'shortens and replays a stopped progressive stage-3 history|shortens current and historical receipt-bearing RANS histories|publishes the exact pointerless URANS cycle history after verified offload|replays a signed remote point after its receipt-bearing RANS history moves to storage|republishes current-scope storage-only evidence append-only and remains idempotent [(](accepted|rejected)[)]' --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+command=["/bin/bash","scripts/dev/narrow-check.sh","stopped-history-archive"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]
@@ -6671,3 +6679,40 @@ build = true
 port = false
 route = false
 timeout_seconds = 2040
+
+[test.diagnostic-times]
+timeout_seconds=7500
+[[test.diagnostic-times.check]]
+name="native-proof"
+tier="development"
+timeout_seconds=6900
+command=["/usr/bin/python3","-B","scripts/dev/verify-diagnostic-times.py","run"]
+[[test.diagnostic-times.check]]
+name="retain"
+tier="development"
+after=["native-proof"]
+timeout_seconds=240
+command=["/usr/bin/python3","-B","scripts/dev/verify-diagnostic-times.py","collect"]
+retained_artifacts=[{name="recorded-fields",path=".codex-artifacts/diagnostic-times-private/output/operator/media",max_bytes=134217728}]
+[[test.diagnostic-times.check]]
+name="cleanup"
+tier="development"
+phase="cleanup"
+after=["native-proof","retain"]
+timeout_seconds=240
+command=["/usr/bin/python3","-B","scripts/dev/verify-diagnostic-times.py","cleanup"]
+retained_artifacts=[{name="source-and-cleanup",path=".codex-artifacts/diagnostic-times-private/receipt",max_bytes=16777216}]
+[deployment.diagnostic-times-private]
+source=["worktree"]
+components=["native"]
+public=false
+ttl_seconds=7200
+[deployment.diagnostic-times-private.component.native]
+type="compose"
+files=["compose.diagnostic-times-private.yml"]
+services=["native"]
+finite_services=["native"]
+build=true
+port=false
+route=false
+timeout_seconds=4800

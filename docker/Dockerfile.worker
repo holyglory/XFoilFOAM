@@ -77,6 +77,13 @@ RUN sh /tmp/ubuntu-apt-https.sh && apt-get update \
     && test -n "${binary}" \
     && test -f "/tmp/openfoam2606-root${binary}" \
     && cmp -s "${binary}" "/tmp/openfoam2606-root${binary}" \
+    && vtk_binary="$(bash -lc 'source /usr/lib/openfoam/openfoam2606/etc/bashrc >/dev/null 2>&1; command -v foamToVTK')" \
+    && test -n "${vtk_binary}" \
+    && vtk_binary="$(readlink -f "${vtk_binary}")" \
+    && test -x "${vtk_binary}" \
+    && test -f "/tmp/openfoam2606-root${vtk_binary}" \
+    && cmp -s "${vtk_binary}" "/tmp/openfoam2606-root${vtk_binary}" \
+    && sha256sum "${vtk_binary}" > /etc/airfoilfoam-engine-foam-to-vtk-sha256 \
     && echo "${package_sha}" > /etc/airfoilfoam-engine-package-sha256 \
     && sha256sum "${binary}" | cut -d " " -f 1 > /etc/airfoilfoam-engine-binary-sha256 \
     && rm -rf /tmp/openfoam2606.deb /tmp/openfoam2606-root \

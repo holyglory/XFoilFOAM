@@ -18,6 +18,7 @@ export * from "./progressive-publication-recovery";
 export * from "./progressive-storage-evidence-recovery";
 export * from "./retained-solver-reports";
 export * from "./progressive-public";
+export * from "./public-sim-attempt";
 export * from "./progressive-catalog";
 export * from "./progressive-polar-cache";
 export * from "./progressive-evidence-geometry";
