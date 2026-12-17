@@ -23,6 +23,7 @@ import { recordProgressiveCfdRecoveryPlans, type ProgressiveRansPromotion } from
 import { claimProgressiveCfdBatch } from "../src/progressive-cfd";
 import { acknowledgeProgressiveWorkerReport, enqueueProgressiveWorkerReport } from "../src/progressive-worker-reports";
 import { resultAttempts, resultMedia, solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "../src/schema";
+import { releaseResultClaimsForJob } from "../src/result-claim-lifecycle";
 import { refreshPolarClassificationsForJob } from "../src/polar-cache";
 import { readStoppedAcceptedProgressivePublication } from "../src/progressive-stopped-publication";
 import { registerRoutes } from "../../../apps/api/src/routes";
@@ -1891,7 +1892,9 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
       await storeProgressiveRemoteReport(connection, {
         executionId, solverId: envelope.solverId, promiseId: envelope.promiseId, report,
       });
-      await applyProgressiveRemoteProgress(connection, executionId);
+      expect(await applyProgressiveRemoteProgress(connection, executionId)).toMatchObject({
+        kind: "applied", sequence: report.sequence, stopped: true,
+      });
       await connection.execute(sql`UPDATE progressive_cfd_attempts SET outcome='cancelled',finished_at=clock_timestamp()
         WHERE sim_job_id=${executionId}::uuid`);
       await connection.execute(sql`UPDATE progressive_cfd_units SET state='gap',lease_token=NULL,lease_owner=NULL,lease_until=NULL
@@ -1915,9 +1918,6 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
       const projection = progressiveRemotePointProjection({ ...source, envelope, report });
       expect(projection.status).toBe(measured ? "done" : "failed");
       if (variant === "untyped-failed") expect(projection.evidencePayload.failure_disposition ?? null).toBeNull();
-      const [cell] = await connection.execute(sql`SELECT id,status,current_result_attempt_id FROM results
-        WHERE airfoil_id=${job.airfoil_id}::uuid AND simulation_preset_revision_id=${job.simulation_preset_revision_id}::uuid
-          AND aoa_deg=${point.aoa_deg}`);
       const token = "isolated-legacy-storage-credential";
       const baseUrl = "https://isolated-legacy-storage.invalid/api/sync/v1";
       const [solver] = await connection.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${envelope.solverId}::uuid`);
@@ -1935,6 +1935,13 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
       await connection.execute(sql`UPDATE sim_jobs SET status='cancelled',ingest_lease_token=NULL,ingest_lease_expires_at=NULL,
         request_payload=request_payload||${JSON.stringify({ remoteSolver: true, syncPromiseId: envelope.promiseId,
           upstreamBaseUrl: baseUrl, remoteProgressiveExecution: envelope })}::jsonb WHERE id=${executionId}::uuid`);
+      // Completed cancellation releases queued result ownership as well as the
+      // execution. Retention must preserve the resulting unowned canonical row.
+      await releaseResultClaimsForJob(connection, executionId, ["pending", "queued", "running", "stale", "failed"]);
+      const [cell] = await connection.execute(sql`SELECT id,status,sim_job_id,current_result_attempt_id FROM results
+        WHERE airfoil_id=${job.airfoil_id}::uuid AND simulation_preset_revision_id=${job.simulation_preset_revision_id}::uuid
+          AND aoa_deg=${point.aoa_deg}`);
+      expect(cell).toMatchObject({ status: "pending", sim_job_id: null, current_result_attempt_id: null });
       await connection.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
         VALUES(${executionId}::uuid,${randomUUID()}::uuid,${envelope.contentSignature},${JSON.stringify({
           kind: "authorized", executionId, contentSignature: envelope.contentSignature,
@@ -2004,6 +2011,24 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
         } finally {
           setConnection(connection);
         }
+        for (const status of ["pending", "queued", "running", "stale"] as const) {
+          try {
+            await withRollbackFixture(connection, `Restore ${status} result ownership`, async (nested) => {
+              setConnection(nested);
+              await nested.execute(sql`UPDATE results SET status=${status}::result_status,sim_job_id=${executionId}::uuid
+                WHERE id=${cell.id}::uuid`);
+              const rejected = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
+              expect(rejected.statusCode, rejected.body).toBe(409);
+              expect(rejected.json()).toEqual({
+                error: "Stopped storage requires closed ownership and its exact stop acknowledgement",
+              });
+              expect(await nested.execute(sql`SELECT result_attempt_id FROM progressive_remote_evidence_receipts
+                WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
+            });
+          } finally {
+            setConnection(connection);
+          }
+        }
         paths.length = 0;
         if (expired) {
           await connection.execute(sql`INSERT INTO progressive_worker_delivery_failures
@@ -2038,7 +2063,7 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
           sources: [{ archived: true, storageOnly: true }] });
       });
       expect(await connection.execute(ownership)).toEqual(before);
-      expect(await connection.execute(sql`SELECT id,status,current_result_attempt_id FROM results WHERE id=${cell.id}::uuid`)).toEqual([cell]);
+      expect(await connection.execute(sql`SELECT id,status,sim_job_id,current_result_attempt_id FROM results WHERE id=${cell.id}::uuid`)).toEqual([cell]);
       expect(await connection.select().from(resultAttempts).where(eq(resultAttempts.id, raw.id))).toEqual([raw]);
       expect(await connection.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${executionId}::uuid AND valid_for_polar`)).toHaveLength(accepted ? 1 : 0);
       expect(await connection.execute(sql`SELECT classification.result_attempt_id FROM result_classifications classification
