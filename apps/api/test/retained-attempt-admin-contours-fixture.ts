@@ -96,6 +96,7 @@ export async function verifyRetainedAttemptAdminContours(
       observation: { method: "URANS", converged: true } });
     expect(detail.availableFields.slice().sort()).toEqual(source.images.map(image => image.field).sort());
     expect(Object.keys(detail.media).sort()).toEqual(source.images.map(image => image.field).sort());
+    expect(response.body.split(s.resultAttemptId).length - 1).toBe(1 + source.images.length * 2);
     for (let index = 0; index < source.images.length; index++) {
       const image = source.images[index], path = url(image.remoteMediaId);
       expect(detail.media[image.field]).toEqual({ field: image.field, kind: "image", url: path, imageUrl: path });
@@ -109,8 +110,9 @@ export async function verifyRetainedAttemptAdminContours(
       expect(contourSha256(imageResponse.rawPayload)).toBe(image.sha256);
       for (const privateValue of [image.originalPath, source.objects[index].objectKey]) expect(response.body).not.toContain(privateValue);
     }
-    for (const privateValue of [cloud.bucket, s.sourceManifest.originalPath, s.delivery.remoteResultAttemptId,
-      s.custody.remote.objectKey, input.provenance.reason]) expect(response.body).not.toContain(privateValue);
+    const privateValues = [cloud.bucket, s.sourceManifest.originalPath, s.custody.remote.objectKey, input.provenance.reason,
+      ...(s.delivery.remoteResultAttemptId === s.resultAttemptId ? [] : [s.delivery.remoteResultAttemptId])];
+    for (const privateValue of privateValues) expect(response.body).not.toContain(privateValue);
 
     const beforeInvalid = cloud.reads;
     const invalidAttemptPaths = [url(first.remoteMediaId, randomUUID()), url(first.remoteMediaId, s.resultId, randomUUID()),
