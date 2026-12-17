@@ -682,10 +682,15 @@ export async function verifyDiagnosticOnlyPromotionRecovery(
         const alteredSource = progressiveReportedPointSources(altered.result!).find((source) =>
           source.point.aoa_deg === repeatedSource.point.aoa_deg)!;
         expect(alteredSource.contentSignature).toBe(repeatedSource.contentSignature);
+        // Construct the changed row while seeding the isolated table. A full
+        // replacement body must not retain the original normalized-result hash.
         await scoped.execute(sql`CREATE TEMP TABLE progressive_remote_reports ON COMMIT DROP AS
-          SELECT * FROM public.progressive_remote_reports WHERE sim_job_id=${executionId}::uuid`);
-        await scoped.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(altered)}::jsonb,
-          content_signature=${analysisContentHash(altered)} WHERE sim_job_id=${executionId}::uuid AND sequence=${altered.sequence}`);
+          SELECT (jsonb_populate_record(NULL::public.progressive_remote_reports,
+            to_jsonb(original) || CASE WHEN original.sequence=${altered.sequence}
+              THEN jsonb_build_object('report',${JSON.stringify(altered)}::jsonb,
+                'content_signature',${analysisContentHash(altered)}::text,'result_payload_hash',NULL)
+              ELSE '{}'::jsonb END)).*
+          FROM public.progressive_remote_reports original WHERE sim_job_id=${executionId}::uuid`);
         const alteredDelivery = { ...repeatedDelivery, progressiveEvidence: {
           ...repeatedDelivery.progressiveEvidence, reportContentSignature: analysisContentHash(altered),
         } };
@@ -1689,7 +1694,7 @@ export async function verifyStoppedFailedProgressiveDelivery(
       await connection.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
         request_payload=coalesce(request_payload,'{}'::jsonb)||${JSON.stringify({ solverId: envelope.solverId, executionContract: "progressive-cfd-v1" })}::jsonb
         WHERE id=${envelope.promiseId}::uuid`);
-      await withProgressiveSyncApi(connection, async (app) => {
+      await withProgressiveSyncApi(connection, async (app, setConnection) => {
         const headers = { "x-xfoilfoam-solver-token": token };
         const payload = {
           promiseId: envelope.promiseId, sourceInstanceId: String(solver.instance_id), fieldColorScales: [],
@@ -1721,16 +1726,21 @@ export async function verifyStoppedFailedProgressiveDelivery(
             ];
             for (const [guardIndex, mutation] of guards.entries()) {
               const rollback = new Error("Restore stopped failure refusal");
-              await connection.transaction(async (nested) => {
-                await nested.execute(mutation);
-                const rejected = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
-                if (![409, 503].includes(rejected.statusCode))
-                  throw new Error(`Stopped failure guard ${guardIndex} returned ${rejected.statusCode}: ${rejected.body}`);
-                expect([409, 503], rejected.body).toContain(rejected.statusCode);
-                throw rollback;
-              }).catch((error) => {
-                if (error !== rollback) throw error;
-              });
+              try {
+                await connection.transaction(async (nested) => {
+                  setConnection(nested as unknown as DB);
+                  await nested.execute(mutation);
+                  const rejected = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
+                  if (![409, 503].includes(rejected.statusCode))
+                    throw new Error(`Stopped failure guard ${guardIndex} returned ${rejected.statusCode}: ${rejected.body}`);
+                  expect([409, 503], rejected.body).toContain(rejected.statusCode);
+                  throw rollback;
+                }).catch((error) => {
+                  if (error !== rollback) throw error;
+                });
+              } finally {
+                setConnection(connection);
+              }
             }
           }
           const response = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
@@ -1770,20 +1780,25 @@ export async function verifyStoppedFailedProgressiveDelivery(
           const [canonical] = await connection.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${receipt.resultId}::uuid`);
           expect(canonical.current_result_attempt_id).toBeNull();
           if (variant === "physical") {
-            await withRollbackFixture(connection, "Restore lost stopped-failure ACK after retry", async (nested) => {
-              const [original] = await nested.execute(sql`SELECT attempt.unit_id,attempt.execution_recipe_id,attempt.started_at
-                FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
-                WHERE attempt.sim_job_id=${executionId}::uuid AND unit.aoa_deg=${point.aoa_deg}`);
-              await nested.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,started_at,lease_until,outcome)
-                VALUES(${randomUUID()}::uuid,${original.unit_id}::uuid,'retry-after-ACK',${original.execution_recipe_id},
-                  ${new Date(original.started_at as string | Date).toISOString()}::timestamptz+interval '1 second',clock_timestamp(),'failed')`);
-              const retried = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
-              expect(retried.statusCode, retried.body).toBe(200);
-              expect(retried.json().progressiveEvidenceReceipts[0]).toEqual(receipt);
-              const changed = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers,
-                payload: { ...payload, results: [{ ...payload.results[0], progressiveEvidence: { ...reference, pointContentSignature: "0".repeat(64) } }] } });
-              expect(changed.statusCode, changed.body).toBe(409);
-            });
+            try {
+              await withRollbackFixture(connection, "Restore lost stopped-failure ACK after retry", async (nested) => {
+                setConnection(nested);
+                const [original] = await nested.execute(sql`SELECT attempt.unit_id,attempt.execution_recipe_id,attempt.started_at
+                  FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+                  WHERE attempt.sim_job_id=${executionId}::uuid AND unit.aoa_deg=${point.aoa_deg}`);
+                await nested.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,started_at,lease_until,outcome)
+                  VALUES(${randomUUID()}::uuid,${original.unit_id}::uuid,'retry-after-ACK',${original.execution_recipe_id},
+                    ${new Date(original.started_at as string | Date).toISOString()}::timestamptz+interval '1 second',clock_timestamp(),'failed')`);
+                const retried = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
+                expect(retried.statusCode, retried.body).toBe(200);
+                expect(retried.json().progressiveEvidenceReceipts[0]).toEqual(receipt);
+                const changed = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers,
+                  payload: { ...payload, results: [{ ...payload.results[0], progressiveEvidence: { ...reference, pointContentSignature: "0".repeat(64) } }] } });
+                expect(changed.statusCode, changed.body).toBe(409);
+              });
+            } finally {
+              setConnection(connection);
+            }
           }
           await retainStoppedArchive(connection, delivery, String(receipt.resultAttemptId));
           expect(await readProgressiveRemoteRetention(connection, executionId)).toMatchObject({ kind: "retained",
@@ -1954,7 +1969,7 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
         aoaDeg: point.aoa_deg, engineCaseSlug: point.case_slug!, remoteResultId: String(cell.id), remoteResultAttemptId: raw.id,
         progressiveEvidence: { sequence: queued.sequence, reportContentSignature: queued.contentSignature,
           pointContentSignature: source.contentSignature } };
-      await withProgressiveSyncApi(connection, async (app) => {
+      await withProgressiveSyncApi(connection, async (app, setConnection) => {
         const headers = { "x-xfoilfoam-solver-token": token };
         const payload = { promiseId: envelope.promiseId, sourceInstanceId: String(solver.instance_id), fieldColorScales: [],
           results: [{ ...delivery, fieldExtents: [], evidenceArtifacts: [], media: [] }] };
@@ -1966,24 +1981,29 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
             headers: Object.fromEntries(new Headers(options?.headers)), payload: JSON.parse(String(options?.body)) });
           return new Response(response.body, { status: response.statusCode, headers: { "content-type": "application/json" } });
         };
-        await withRollbackFixture(connection, "Restore active promise refusal for cancelled original", async (nested) => {
-          await nested.execute(sql`UPDATE sync_sweep_promises SET status='active',
-            "expiresAt"=clock_timestamp()+interval '1 hour' WHERE id=${envelope.promiseId}::uuid`);
-          if (variant === "untyped-failed") {
-            await nested.execute(sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL
-              WHERE sim_job_id=${executionId}::uuid AND token=${envelope.scope.units[0].token}::uuid`);
-            await nested.execute(sql`UPDATE progressive_cfd_units SET state='blocked'
-              WHERE id=(SELECT unit_id FROM progressive_cfd_attempts WHERE token=${envelope.scope.units[0].token}::uuid)`);
-          }
-          const rejected = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
-          expect(rejected.statusCode, rejected.body).toBe(409);
-          if (variant === "untyped-failed") {
-            await expect(deliverNextProgressiveWorkerEvidence(nested as unknown as DB, fetcher)).rejects.toThrow("409");
-            expect(paths).toEqual(["/api/sync/v1/polars"]);
-            expect(await nested.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts
-              WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
-          }
-        });
+        try {
+          await withRollbackFixture(connection, "Restore active promise refusal for cancelled original", async (nested) => {
+            setConnection(nested);
+            await nested.execute(sql`UPDATE sync_sweep_promises SET status='active',
+              "expiresAt"=clock_timestamp()+interval '1 hour' WHERE id=${envelope.promiseId}::uuid`);
+            if (variant === "untyped-failed") {
+              await nested.execute(sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL
+                WHERE sim_job_id=${executionId}::uuid AND token=${envelope.scope.units[0].token}::uuid`);
+              await nested.execute(sql`UPDATE progressive_cfd_units SET state='blocked'
+                WHERE id=(SELECT unit_id FROM progressive_cfd_attempts WHERE token=${envelope.scope.units[0].token}::uuid)`);
+            }
+            const rejected = await app.inject({ method: "POST", url: "/api/sync/v1/retained-progressive-evidence", headers, payload });
+            expect(rejected.statusCode, rejected.body).toBe(409);
+            if (variant === "untyped-failed") {
+              await expect(deliverNextProgressiveWorkerEvidence(nested as unknown as DB, fetcher)).rejects.toThrow("409");
+              expect(paths).toEqual(["/api/sync/v1/polars"]);
+              expect(await nested.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts
+                WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
+            }
+          });
+        } finally {
+          setConnection(connection);
+        }
         paths.length = 0;
         if (expired) {
           await connection.execute(sql`INSERT INTO progressive_worker_delivery_failures

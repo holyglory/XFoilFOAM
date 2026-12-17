@@ -19,6 +19,7 @@ import { verifyProgressivePolarArchiveImport } from "./progressive-polar-archive
 import { assembleSim } from "../src/services/sim";
 import { verifyAdoptedEvidenceAccess } from "./progressive-adopted-evidence-fixture";
 import { readProgressiveRemoteRetention } from "../../../packages/db/src/progressive-remote-retention";
+import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import { verifyProgressiveLateStopStorage } from "./progressive-late-stop-storage-fixture";
 
 const isolated = vi.hoisted(() => ({
@@ -264,9 +265,13 @@ export async function verifyProgressivePolarImport(
         const scoped = transaction as unknown as DB;
         isolated.connection = scoped;
         const [latest] =
-          await scoped.execute(sql`SELECT report FROM progressive_remote_reports
+          await scoped.execute(sql`SELECT content_signature,
+          public.resolve_progressive_report(to_jsonb(report.*)) AS report FROM progressive_remote_reports report
           WHERE sim_job_id=${delivery.engineJobId}::uuid ORDER BY sequence DESC LIMIT 1`);
-        let terminal = latest.report as ProgressiveRemoteReport;
+        if (!latest) throw new Error("Missing stopped-storage source report");
+        let terminal: ProgressiveRemoteReport = await resolveStoredProgressiveReport(
+          scoped, "remote", latest, delivery.engineJobId,
+        );
         if (!terminal.stopProof) {
           terminal = {
             ...terminal,
@@ -516,7 +521,7 @@ export async function verifyProgressivePolarImport(
           await scoped.execute(
             sql`SELECT result_attempt_id FROM progressive_cfd_evidence WHERE result_attempt_id=${retained.json().progressiveEvidenceReceipts[0].resultAttemptId}::uuid`,
           ),
-        ).toEqual([]);
+        ).toHaveLength(0);
         const [closed] = await scoped.execute(
           sql`SELECT status FROM sync_sweep_promises WHERE id=${delivery.promiseId}::uuid`,
         );

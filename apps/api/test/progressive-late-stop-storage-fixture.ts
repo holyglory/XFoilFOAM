@@ -170,25 +170,25 @@ export async function verifyProgressiveLateStopStorage(input: {
     } }],
   };
   const assertScopeUnchanged = async () => expect(await readScope()).toEqual(before);
-  const readImports = () => db.execute(sql`
+  const readImports = async () => Array.from(await db.execute(sql`
     SELECT to_jsonb(receipt) AS receipt FROM progressive_remote_evidence_receipts receipt
     WHERE sim_job_id=${executionId}::uuid ORDER BY point_content_signature
-  `);
+  `));
   const importsBefore = await readImports();
-  expect(importsBefore).toEqual([]);
-  const attemptsBefore = await db.execute(sql`SELECT to_jsonb(attempt) AS attempt
-    FROM result_attempts attempt WHERE sim_job_id=${executionId}::uuid ORDER BY id`);
+  expect(importsBefore).toHaveLength(0);
+  const readAttempts = async () => Array.from(await db.execute(sql`SELECT to_jsonb(attempt) AS attempt
+    FROM result_attempts attempt WHERE sim_job_id=${executionId}::uuid ORDER BY id`));
+  const attemptsBefore = await readAttempts();
   const assertNoImport = async () => {
     expect(await readImports()).toEqual(importsBefore);
-    expect(await db.execute(sql`SELECT to_jsonb(attempt) AS attempt
-      FROM result_attempts attempt WHERE sim_job_id=${executionId}::uuid ORDER BY id`)).toEqual(attemptsBefore);
+    expect(await readAttempts()).toEqual(attemptsBefore);
     await assertScopeUnchanged();
   };
 
   // Possessing a final report is insufficient: the real hub stop receipt has
   // not been written yet. Preserve this exact refusal for the worker recovery.
   expect(await db.execute(sql`SELECT sim_job_id FROM progressive_cfd_execution_stops
-    WHERE sim_job_id=${executionId}::uuid`)).toEqual([]);
+    WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
   for (const payload of [input.payload, finalPayload]) {
     const unacknowledged = await storage(payload);
     expect(unacknowledged.statusCode, unacknowledged.body).toBe(409);
@@ -200,6 +200,36 @@ export async function verifyProgressiveLateStopStorage(input: {
   expect(inspectionBefore.statusCode, inspectionBefore.body).toBe(409);
   expect(inspectionBefore.json()).toEqual({
     error: "Late-stop storage requires the original cancelled owner without active work, leases or import conflicts",
+  });
+  await assertNoImport();
+
+  // Build each invalid receipt before its first insert. Stop acknowledgements
+  // are immutable, so updating the real acknowledgement cannot probe the API.
+  if (!terminal.stopProof) throw new Error("Missing terminal late-stop proof");
+  const otherProof = { ...terminal.stopProof,
+    observed_at: new Date(Date.parse(terminal.stopProof.observed_at) - 1000).toISOString() };
+  for (const [label, proof, observedAt, acknowledgedAt, error] of [
+    ["different valid stop proof", otherProof, sql`${otherProof.observed_at}::timestamptz`, sql`clock_timestamp()`,
+      "Late-stop final hub report and acknowledged stop are not paired"],
+    ["observed time differs from proof", terminal.stopProof,
+      sql`${terminal.stopProof.observed_at}::timestamptz-interval '1 second'`, sql`clock_timestamp()`,
+      "Late-stop storage stop proof or immutable dispatch differs"],
+    ["acknowledgement precedes observation", terminal.stopProof,
+      sql`${terminal.stopProof.observed_at}::timestamptz`,
+      sql`${terminal.stopProof.observed_at}::timestamptz-interval '1 second'`,
+      "Late-stop storage stop proof or immutable dispatch differs"],
+  ] as const) await rollbackCase(label, async (connection) => {
+    const inserted = await connection.execute(sql`INSERT INTO progressive_cfd_execution_stops
+      (sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at,acknowledged_at)
+      SELECT sim_job_id,sim_job_id::text,(envelope->'scope'->>'epochId')::uuid,
+        ${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},${observedAt},${acknowledgedAt}
+      FROM progressive_remote_dispatches WHERE sim_job_id=${executionId}::uuid RETURNING sim_job_id`);
+    expect(inserted, label).toHaveLength(1);
+    const refused = await inspect();
+    expect.soft(refused.statusCode, `${label}: ${refused.body}`).toBe(409);
+    expect.soft(refused.json(), label).toEqual({ error });
+    const deniedStorage = await storage();
+    expect.soft(deniedStorage.statusCode, `${label}: ${deniedStorage.body}`).toBe(409);
   });
   await assertNoImport();
   const [failure] = await db.execute(sql`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC',
@@ -393,43 +423,36 @@ export async function verifyProgressiveLateStopStorage(input: {
     expect(allowed.json()).toEqual(inspection);
   });
 
-  // Both proofs are individually valid and hashed correctly, but only the
-  // exact terminal-report/acknowledgement pair can authorize historical storage.
-  const otherProof = { ...terminal.stopProof!, observed_at: new Date(Date.parse(terminal.stopProof!.observed_at) - 1000).toISOString() };
-  await rollbackCase("different valid stop proof", async (connection) => {
-    await connection.execute(sql`UPDATE progressive_cfd_execution_stops SET proof=${JSON.stringify(otherProof)}::jsonb,
+  // Database refusal is a separate boundary from the pre-insert API probes.
+  // A rejected statement must abort only its own savepoint, allowing every
+  // remaining positive and negative case to run on the original evidence.
+  for (const mutation of [
+    sql`UPDATE progressive_cfd_execution_stops SET proof=${JSON.stringify(otherProof)}::jsonb,
       proof_signature=${analysisContentHash(otherProof)},observed_at=${otherProof.observed_at}::timestamptz
-      WHERE sim_job_id=${executionId}::uuid`);
-    const refused = await inspect();
-    expect.soft(refused.statusCode, refused.body).toBe(409);
-    expect.soft(refused.json()).toEqual({ error: "Late-stop final hub report and acknowledged stop are not paired" });
-    const deniedStorage = await storage();
-    expect.soft(deniedStorage.statusCode, deniedStorage.body).toBe(409);
-  });
-  for (const [mutation, refusesStorage] of [
-    [sql`UPDATE progressive_cfd_execution_stops SET observed_at=observed_at-interval '1 second' WHERE sim_job_id=${executionId}::uuid`, true],
-    [sql`UPDATE progressive_cfd_execution_stops SET acknowledged_at=observed_at-interval '1 second' WHERE sim_job_id=${executionId}::uuid`, true],
-    [sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,expected_execution_pool}', '"foreign-late-stop-pool"'::jsonb)
-      WHERE id=${executionId}::uuid`, false],
-  ] as const) {
-    await rollbackCase("stop time or immutable request differs", async (connection) => {
-      await connection.execute(mutation);
-      const refused = await inspect();
-      expect.soft(refused.statusCode, refused.body).toBe(409);
-      expect.soft(refused.json()).toEqual({ error: "Late-stop storage stop proof or immutable dispatch differs" });
-      if (refusesStorage) {
-        const deniedStorage = await storage();
-        expect.soft(deniedStorage.statusCode, deniedStorage.body).toBe(409);
-      }
+      WHERE sim_job_id=${executionId}::uuid`,
+    sql`UPDATE progressive_cfd_execution_stops SET observed_at=observed_at-interval '1 second' WHERE sim_job_id=${executionId}::uuid`,
+    sql`UPDATE progressive_cfd_execution_stops SET acknowledged_at=observed_at-interval '1 second' WHERE sim_job_id=${executionId}::uuid`,
+  ]) {
+    await expect(db.transaction(transaction => transaction.execute(mutation))).rejects.toMatchObject({
+      code: "P0001", message: "progressive artifacts and sealed scope are immutable",
     });
   }
-  await rollbackCase("failed report association", async (connection) => {
-    await connection.execute(sql`UPDATE progressive_remote_reports SET content_signature=${"0".repeat(64)}
-      WHERE sim_job_id=${executionId}::uuid AND sequence=${failedSequence}`);
+  await rollbackCase("immutable request differs", async (connection) => {
+    await connection.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,expected_execution_pool}', '"foreign-late-stop-pool"'::jsonb)
+      WHERE id=${executionId}::uuid`);
     const refused = await inspect();
-    expect(refused.statusCode, refused.body).toBe(409);
-    expect(refused.json()).toEqual({ error: "Late-stop hub report differs from its signed original" });
+    expect.soft(refused.statusCode, refused.body).toBe(409);
+    expect.soft(refused.json()).toEqual({ error: "Late-stop storage stop proof or immutable dispatch differs" });
   });
+  await expect(db.transaction(transaction => transaction.execute(sql`
+    UPDATE progressive_remote_reports SET content_signature=${"0".repeat(64)}
+    WHERE sim_job_id=${executionId}::uuid AND sequence=${failedSequence}
+  `))).rejects.toMatchObject({
+    code: "P0001", message: "Progressive remote report content and custody are immutable",
+  });
+  const unchangedInspection = await inspect();
+  expect(unchangedInspection.statusCode, unchangedInspection.body).toBe(200);
+  expect(unchangedInspection.json()).toEqual(inspection);
   await rollbackCase("missing failed source", async (connection) => {
     await connection.execute(sql`DELETE FROM progressive_remote_reports
       WHERE sim_job_id=${executionId}::uuid AND sequence=${failedSequence}`);
