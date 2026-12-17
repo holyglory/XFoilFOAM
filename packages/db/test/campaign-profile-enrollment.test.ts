@@ -5759,6 +5759,12 @@ describe("progressive CPU admission", () => {
         const before = await db.execute(
           sql`SELECT * FROM progressive_remote_reports WHERE sim_job_id=${job.id}::uuid`,
         );
+        const budgets = () => db.execute(sql`SELECT unit.id,unit.attempts,unit.active_seconds,
+          unit.active_budget_seconds,unit.policy_version,attempt.token,attempt.active_seconds AS attempt_active_seconds
+          FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+          WHERE attempt.sim_job_id=${job.id}::uuid ORDER BY unit.id,attempt.token`);
+        const retainedBudgets = await budgets();
+        expect(retainedBudgets).toHaveLength(leases.length);
         const adopted = await adoptProgressiveNumerics2(
           db,
           scope.campaignId,
@@ -5771,8 +5777,19 @@ describe("progressive CPU admission", () => {
         });
         expect(await settleProgressiveRemoteJob(db, job.id)).toMatchObject({
           kind: "settled",
-          counts: { cancelled: leases.length, complete: 0 },
+          counts: { complete: 0, retry: 0, gaps: leases.length, cancelled: 0, waiting: 0 },
         });
+        const settled = await db.execute(sql`SELECT unit.state,unit.lease_token,unit.lease_owner,unit.lease_until,
+          attempt.outcome,attempt.finished_at FROM progressive_cfd_units unit
+          JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+          WHERE attempt.sim_job_id=${job.id}::uuid`);
+        expect(settled).toHaveLength(leases.length);
+        for (const unit of settled)
+          expect(unit).toEqual({
+            state: "gap", lease_token: null, lease_owner: null, lease_until: null,
+            outcome: "cancelled", finished_at: expect.any(Date),
+          });
+        expect(await budgets()).toEqual(retainedBudgets);
         expect(
           await db.execute(
             sql`SELECT * FROM progressive_remote_reports WHERE sim_job_id=${job.id}::uuid`,
@@ -5784,7 +5801,7 @@ describe("progressive CPU admission", () => {
           FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id=${promiseId}::uuid WHERE job.id=${job.id}::uuid`);
         expect(retired).toEqual({
           status: "cancelled",
-          ingested: null,
+          ingested: expect.any(Date),
           promise_status: "cancelled",
           fabricated: 0,
         });
@@ -6850,7 +6867,7 @@ describe("progressive CPU admission", () => {
   it("uses spare hub CPUs at the exact remote polar cap while preserving remote preference and admission guards", async () => {
     await ready(async ({ campaignId, generationId, poolId }) => {
       const restore = new Error("restore remote-cap local-admission fixture");
-      await expect(db.transaction(async raw => {
+      const fixtureRolledBack = await db.transaction(async raw => {
         const connection = raw as unknown as DB;
         await connection.execute(sql`SET LOCAL jit=off`);
         await connection.execute(sql`UPDATE sync_api_settings SET enabled=true,remote_solver_enabled=false WHERE id=1`);
@@ -6909,7 +6926,7 @@ describe("progressive CPU admission", () => {
         // Check the SQL result-cell gate independently of the outer admission
         // preference. A full worker still owns every exact promised cell.
         const restoreClaim = new Error("restore exact promised-cell gate probe");
-        await expect(connection.transaction(async rawClaim => {
+        const claimRolledBack = await connection.transaction(async rawClaim => {
           const target = rawClaim as unknown as DB;
           const [cell] = await target.execute(sql`SELECT * FROM results WHERE sim_job_id=${remoteJobId}::uuid LIMIT 1`);
           const [claimant] = await target.insert(simJobs).values({
@@ -6928,7 +6945,11 @@ describe("progressive CPU admission", () => {
           expect(await claimAoas(target, String(cell.airfoil_id), String(cell.bc_id),
             String(cell.simulation_preset_revision_id), [Number(cell.aoa_deg)], claimant.id)).toEqual([Number(cell.aoa_deg)]);
           throw restoreClaim;
-        })).rejects.toBe(restoreClaim);
+        }).catch((error: unknown) => {
+          if (error !== restoreClaim) throw error;
+          return true;
+        });
+        expect(claimRolledBack).toBe(true);
         const options = { meshRecoveryVersion: 1, solverBudgetVersion: 2, localTimeStepVersion: 1,
           uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, owner: "hub-at-remote-polar-cap" };
         const engine = new EngineClient("http://unused.invalid");
@@ -6940,7 +6961,7 @@ describe("progressive CPU admission", () => {
         async function probe(change: (target: DB) => Promise<unknown>, expected: "idle" | "attempted") {
           const rollback = new Error("restore one remote-cap admission probe");
           submit.mockClear();
-          await expect(connection.transaction(async rawProbe => {
+          const probeRolledBack = await connection.transaction(async rawProbe => {
             const target = rawProbe as unknown as DB;
             await change(target);
             const result = await admitProgressiveCfdBatch(target, engine, options);
@@ -6984,7 +7005,11 @@ describe("progressive CPU admission", () => {
             expect(await target.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id IN
               (SELECT id FROM sim_jobs WHERE campaign_id=${campaignId}::uuid)`)).toEqual([]);
             throw rollback;
-          })).rejects.toBe(rollback);
+          }).catch((error: unknown) => {
+            if (error !== rollback) throw error;
+            return true;
+          });
+          expect(probeRolledBack).toBe(true);
           expect(await units()).toEqual(originalUnits);
           expect(await remoteState()).toEqual(originalRemote);
           expect(await progressiveRemoteActivePromiseCount(connection, solverId)).toBe(128);
@@ -7028,7 +7053,11 @@ describe("progressive CPU admission", () => {
         await probe(target => target.execute(sql`UPDATE sync_api_settings SET enabled=false WHERE id=1`), "attempted");
         for (const change of [
           sql`UPDATE sweeper_state SET enabled=false WHERE id=1`,
-          sql`UPDATE sweeper_state SET admission_fence_active=true WHERE id=1`,
+          sql`UPDATE sweeper_state SET enabled=false,max_concurrent_jobs=0,cpu_slots=0,admission_fence_active=true,
+            last_admission_fence_at=clock_timestamp(),last_admission_fence_reason='remote-cap admission guard fixture',
+            last_admission_fence_trigger_key=${`${PREFIX}-remote-cap-admission`},
+            last_admission_fence_details=jsonb_build_object('previousEnabled',enabled,
+              'previousMaxConcurrentJobs',max_concurrent_jobs,'previousCpuSlots',cpu_slots) WHERE id=1`,
           sql`UPDATE sweeper_state SET disk_admission_blocked=true WHERE id=1`,
           sql`UPDATE sync_api_settings SET remote_solver_enabled=true WHERE id=1`,
           sql`UPDATE sim_campaigns SET status='paused' WHERE id=${campaignId}::uuid`,
@@ -7038,7 +7067,11 @@ describe("progressive CPU admission", () => {
             WHERE work.id=unit.work_id AND work.generation_id=${generationId}::uuid AND unit.state='pending'`,
         ]) await probe(target => target.execute(change), "idle");
         throw restore;
-      })).rejects.toBe(restore);
+      }).catch((error: unknown) => {
+        if (error !== restore) throw error;
+        return true;
+      });
+      expect(fixtureRolledBack).toBe(true);
     }, [32.18327, 500]);
   }, 120_000);
 
@@ -7191,7 +7224,35 @@ describe("progressive CPU admission", () => {
   it.each([undefined, null, 13, 15])(
     "admits local density steady work without URANS capability %s",
     async (uransRecoveryVersion) => {
-      await ready(async () => {
+      await ready(async ({ generationId }) => {
+        // Current high-Mach work is physical-time rhoPimpleFoam. Reconstruct
+        // unstarted historical pseudo-time units without changing that policy
+        // or rewriting an immutable recipe on an existing unit.
+        const historical = await db.execute(sql`SELECT unit.id,unit.recipe
+          FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+          WHERE work.generation_id=${generationId}::uuid AND work.stage=2
+            AND unit.state='pending' AND unit.attempts=0`);
+        expect(historical.length).toBeGreaterThan(0);
+        for (const unit of historical) {
+          const recipe = unit.recipe as Record<string, unknown>;
+          const legacy = { ...recipe,
+            recipe_id: "isolated-historical-local-density",
+            timeCoordinate: "local_pseudo_time_iterations",
+            selection: { ...(recipe.selection as object), solver: "rhoCentralFoam" },
+            solver: { ...(recipe.solver as object), momentumScheme: "upwind",
+              nIterations: 5000, localTimeStepSmoothing: 0.2 },
+          };
+          const inserted = await db.execute(sql`WITH unstarted AS (
+            DELETE FROM progressive_cfd_units candidate WHERE candidate.id=${unit.id}::uuid
+              AND candidate.state='pending' AND candidate.attempts=0
+              AND NOT EXISTS(SELECT 1 FROM progressive_cfd_attempts attempt WHERE attempt.unit_id=candidate.id)
+            RETURNING work_id,aoa_deg,ordinal,purpose,reason,active_budget_seconds,active_seconds,policy_version
+          ) INSERT INTO progressive_cfd_units
+            (work_id,aoa_deg,ordinal,purpose,recipe,reason,active_budget_seconds,active_seconds,policy_version)
+            SELECT work_id,aoa_deg,ordinal,purpose,${JSON.stringify(legacy)}::jsonb,
+              reason,active_budget_seconds,active_seconds,policy_version FROM unstarted RETURNING id`);
+          expect(inserted).toHaveLength(1);
+        }
         const engine = new EngineClient("http://unused.invalid");
         const submit = vi.spyOn(engine, "submitPolar").mockImplementation(
           async (request) =>
@@ -7466,28 +7527,155 @@ describe("progressive submission recovery", () => {
     const baseline = (await claim([1]))!;
     await storeNeuralFoilPrediction(db, baseline, predictionFixture(baseline));
     await initializeProgressiveCfdWork(db);
-    expect(await claimCfd()).toBeNull();
-    expect(
-      await recoverProgressiveSubmissions(db, scope.engine, scope.options),
-    ).toMatchObject({ neverStarted: 1, errors: [] });
-    expect(
-      await solverQueuePressure(db, { jobIds: scope.options.jobIds }),
-    ).toBe(0);
-    const next = await claimCfd();
-    expect(next?.generationId).toBe(replacement?.generationId);
-    const [finished] = await db
-      .select()
-      .from(simJobs)
-      .where(eq(simJobs.id, scope.composed.jobId));
-    expect(finished).toMatchObject({
-      status: "cancelled",
-      ingestedAt: expect.any(Date),
-    });
-    expect(
-      await db.execute(
-        sql`SELECT id FROM result_attempts WHERE sim_job_id = ${scope.composed.jobId}`,
-      ),
-    ).toHaveLength(0);
+    const cells = (connection: DB) => connection.select().from(results)
+      .where(eq(results.simJobId, scope.composed.jobId)).orderBy(results.id);
+    const attempts = (connection: DB) => connection.execute(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(attempt) AS attempt
+      FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+      WHERE attempt.sim_job_id=${scope.composed.jobId}::uuid ORDER BY attempt.token`);
+    const units = (connection: DB) => connection.execute(sql`SELECT unit.* FROM progressive_cfd_units unit
+      JOIN progressive_work work ON work.id=unit.work_id
+      WHERE work.generation_id=${replacement!.generationId}::uuid AND work.stage=2 ORDER BY unit.id`);
+    const jobs = (connection: DB) => connection.select({ id: simJobs.id }).from(simJobs)
+      .where(eq(simJobs.campaignId, scope.campaignId)).orderBy(simJobs.id);
+    const replacementAttempts = (connection: DB) => connection.execute(sql`SELECT attempt.token
+      FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+      JOIN progressive_work work ON work.id=unit.work_id
+      WHERE work.generation_id=${replacement!.generationId}::uuid ORDER BY attempt.token`);
+    const ownedCells = await cells(db);
+    const originalAttempts = await attempts(db);
+    const pendingUnits = await units(db);
+    const originalJobs = await jobs(db);
+    const expectedOverlappingUnits = ownedCells.length;
+    expect(ownedCells).toHaveLength(scope.leases.length);
+    expect(expectedOverlappingUnits).toBeGreaterThan(0);
+    expect(originalAttempts).toHaveLength(scope.leases.length);
+    for (const row of originalAttempts)
+      expect(row.attempt).toMatchObject({ outcome: "running", sim_job_id: scope.composed.jobId });
+    expect(pendingUnits).toHaveLength(expectedOverlappingUnits);
+    for (const unit of pendingUnits)
+      expect(unit).toMatchObject({ state: "pending", attempts: 0,
+        lease_token: null, lease_owner: null, lease_until: null });
+    expect(originalJobs).toEqual([{ id: scope.composed.jobId }]);
+    expect(await replacementAttempts(db)).toEqual([]);
+    expect(await db.execute(sql`SELECT sim_job_id FROM progressive_cfd_execution_stops
+      WHERE sim_job_id=${scope.composed.jobId}::uuid`)).toEqual([]);
+    const [state] = await db.select().from(sweeperState).where(eq(sweeperState.id, 1));
+    const [pool] = await db.select().from(solverExecutionPools)
+      .where(eq(solverExecutionPools.routingKey, scope.composed.request.expected_execution_pool!));
+    expect(pool.solverImplementationId).toBe(scope.execution.revision.solverImplementationId);
+    const engine = new EngineClient("http://unused.invalid");
+    const submit = vi.spyOn(engine, "submitPolar").mockImplementation(async (request) => ({
+      job_id: request.execution_id!, state: "pending", completed_cases: 0,
+      total_cases: request.aoa.angles!.length,
+    }) as never);
+    const admission = { meshRecoveryVersion: 1, solverBudgetVersion: 2, localTimeStepVersion: 1,
+      uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, owner: "replacement-ownership-fixture" };
+    try {
+      await db.update(sweeperState).set({ enabled: true, cpuSlots: 2, maxConcurrentJobs: 2 })
+        .where(eq(sweeperState.id, 1));
+      await db.update(solverExecutionPools).set({ enabled: true }).where(eq(solverExecutionPools.id, pool.id));
+      // Raw claims may pass a cancelled generation. Prove these replacement
+      // leases still resolve to the exact result cells owned by the old job.
+      const restoreClaim = new Error("restore replacement overlap probe");
+      const claimRolledBack = await db.transaction(async raw => {
+        const connection = raw as unknown as DB;
+        await connection.execute(sql`SET LOCAL jit=off`);
+        const leases = await claimProgressiveCfdBatch(connection, {
+          owner: admission.owner, leaseSeconds: 120, requireSweeperEnabled: true,
+          solverBudgetVersion: 2, localTimeStepVersion: 1, allowPhysicalTime: true,
+        });
+        expect(leases).toHaveLength(expectedOverlappingUnits);
+        for (const lease of leases) {
+          expect(lease.generationId).toBe(replacement!.generationId);
+          expect(lease.targetId).toBe(scope.leases[0].targetId);
+          expect(lease.revisionId).toBe(scope.leases[0].revisionId);
+          const execution = await materializeProgressiveCfdExecution(connection, lease);
+          expect(execution.revision.id).toBe(scope.execution.revision.id);
+          expect(ownedCells.find(cell => cell.aoaDeg === lease.alpha)).toMatchObject({
+            airfoilId: lease.physical.airfoilId,
+            bcId: execution.snapshot.preset.legacyBoundaryConditionId,
+            simulationPresetRevisionId: execution.revision.id,
+            simJobId: scope.composed.jobId,
+          });
+        }
+        expect(leases.map(lease => lease.alpha).sort((a, b) => a - b)).toEqual(
+          ownedCells.map(cell => cell.aoaDeg).sort((a, b) => a - b),
+        );
+        throw restoreClaim;
+      }).catch((error: unknown) => {
+        if (error !== restoreClaim) throw error;
+        return true;
+      });
+      expect(claimRolledBack).toBe(true);
+      expect(await units(db)).toEqual(pendingUnits);
+      expect(await replacementAttempts(db)).toEqual([]);
+      const restoreAdmission = new Error("restore replacement ownership deferral probe");
+      const admissionRolledBack = await db.transaction(async raw => {
+        const connection = raw as unknown as DB;
+        expect(await admitProgressiveCfdBatch(connection, engine, admission)).toEqual({
+          kind: "deferred", units: expectedOverlappingUnits,
+        });
+        expect(submit).not.toHaveBeenCalled();
+        expect(await jobs(connection)).toEqual(originalJobs);
+        expect(await replacementAttempts(connection)).toEqual([]);
+        expect(await connection.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id IN
+          (SELECT id FROM sim_jobs WHERE campaign_id=${scope.campaignId}::uuid)`)).toEqual([]);
+        expect(await units(connection)).toEqual(pendingUnits.map(unit => ({
+          ...unit, retry_after: expect.any(Date),
+          error: "Another execution owns these result cells; preparation deferred",
+        })));
+        expect(await cells(connection)).toEqual(ownedCells);
+        expect(await attempts(connection)).toEqual(originalAttempts);
+        expect(await solverQueuePressure(connection, { jobIds: scope.options.jobIds })).toBe(1);
+        throw restoreAdmission;
+      }).catch((error: unknown) => {
+        if (error !== restoreAdmission) throw error;
+        return true;
+      });
+      expect(admissionRolledBack).toBe(true);
+      // The deferral timer must not hide a failure to release physical ownership.
+      expect(await units(db)).toEqual(pendingUnits);
+      expect(await cells(db)).toEqual(ownedCells);
+      expect(await attempts(db)).toEqual(originalAttempts);
+      expect(await replacementAttempts(db)).toEqual([]);
+      expect(await jobs(db)).toEqual(originalJobs);
+      expect(await solverQueuePressure(db, { jobIds: scope.options.jobIds })).toBe(1);
+      expect(
+        await recoverProgressiveSubmissions(db, scope.engine, scope.options),
+      ).toMatchObject({ neverStarted: 1, errors: [] });
+      expect(
+        await solverQueuePressure(db, { jobIds: scope.options.jobIds }),
+      ).toBe(0);
+      const [stopped] = await db.execute(sql`SELECT engine_job_id,proof FROM progressive_cfd_execution_stops
+        WHERE sim_job_id=${scope.composed.jobId}::uuid`);
+      expect(stopped).toEqual({ engine_job_id: scope.engineJobId, proof: scope.proof });
+      const [finished] = await db.select().from(simJobs).where(eq(simJobs.id, scope.composed.jobId));
+      expect(finished).toMatchObject({
+        status: "cancelled", ingestedAt: expect.any(Date),
+      });
+      expect(
+        await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${scope.composed.jobId}::uuid`),
+      ).toHaveLength(0);
+      const next = await admitProgressiveCfdBatch(db, engine, admission);
+      expect(next).toMatchObject({ kind: "attempted", stage: 2, outcome: { kind: "submitted" } });
+      expect(submit).toHaveBeenCalledTimes(1);
+      const [replacementJob] = await db.select().from(simJobs)
+        .where(eq(simJobs.id, submit.mock.calls[0][0].execution_id!));
+      expect(next).toMatchObject({ jobId: replacementJob.id });
+      expect(replacementJob).toMatchObject({
+        status: "submitted", engineJobId: replacementJob.id,
+        simulationPresetRevisionId: scope.execution.revision.id,
+        requestPayload: { progressive: { generationId: replacement!.generationId } },
+      });
+      expect(await db.select({ id: results.id }).from(results)
+        .where(eq(results.simJobId, replacementJob.id)).orderBy(results.id)).toEqual(
+        ownedCells.map(cell => ({ id: cell.id })),
+      );
+    } finally {
+      await db.update(solverExecutionPools).set({ enabled: pool.enabled }).where(eq(solverExecutionPools.id, pool.id));
+      await db.update(sweeperState).set({ enabled: state.enabled, cpuSlots: state.cpuSlots,
+        maxConcurrentJobs: state.maxConcurrentJobs }).where(eq(sweeperState.id, 1));
+    }
   });
 
   it("preserves ambiguous ownership across restart, then retries only after an exact no-start proof", async () => {
