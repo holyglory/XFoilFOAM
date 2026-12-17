@@ -456,7 +456,8 @@ afterAll(async () => {
   if (airfoilId) await db.delete(airfoils).where(eq(airfoils.id, airfoilId));
   if (categoryId)
     await db.delete(categories).where(eq(categories.id, categoryId));
-  await app.close();
+  // The admission-lease setup can fail before this file constructs its server.
+  await app?.close();
   await closeDatabasePools();
 });
 

@@ -95,6 +95,7 @@ async function runProgressiveBaselineWork(
   let maintenanceDue = true;
   let contentionDelay = 2_000;
   let afterMaterialCampaign: string | undefined;
+  let diagnosticRetryAfter = 0;
   const notify = () => {
     pending = true;
     wake?.();
@@ -108,14 +109,24 @@ async function runProgressiveBaselineWork(
     if (signal.aborted) return;
     let pageDelay = PROGRESSIVE_MAINTENANCE_INTERVAL_MS;
     try {
-      const [page,reviews] = await Promise.all([
+      // Both operations must finish before the next page or shutdown. A
+      // failed review must not discard an independently committed spent page.
+      const [pageResult, reviewResult] = await Promise.allSettled([
         settleSpentProgressiveMaterialGaps(db, afterMaterialCampaign),
-        processDiagnosticRetryReviews(db),
+        Date.now() >= diagnosticRetryAfter ? processDiagnosticRetryReviews(db) : Promise.resolve(null),
       ]);
-      if (reviews.inspected) {
-        report({ component:"progressive-diagnostic-retry-reviews",...reviews });
-        pageDelay = 1_000;
+      if (reviewResult.status === "rejected") {
+        diagnosticRetryAfter = Date.now() + 30_000;
+        report({ component: "progressive-diagnostic-retry-reviews", error: String(reviewResult.reason) });
+      } else if (reviewResult.value) {
+        diagnosticRetryAfter = 0;
+        if (reviewResult.value.inspected) {
+          report({ component: "progressive-diagnostic-retry-reviews", ...reviewResult.value });
+          pageDelay = 1_000;
+        }
       }
+      if (pageResult.status === "rejected") throw pageResult.reason;
+      const page = pageResult.value;
       afterMaterialCampaign = page.continueAfter;
       if (page.settled) {
         report({ component: "progressive-spent-material-gaps", settled: page.settled });
@@ -129,6 +140,11 @@ async function runProgressiveBaselineWork(
       } else {
         if (page.continueAfter) pageDelay = 1_000;
         contentionDelay = 2_000;
+      }
+      // Only shorten an idle scan for a review retry. Productive pages and
+      // admission contention retain their existing continuation delays.
+      if (diagnosticRetryAfter && !page.settled && !page.busy && !page.continueAfter) {
+        pageDelay = Math.min(pageDelay, Math.max(0, diagnosticRetryAfter - Date.now()));
       }
     } catch (error) {
       report({ component: "progressive-spent-material-gaps", error: String(error) });
