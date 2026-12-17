@@ -838,11 +838,20 @@ export async function withGlobalAdmissionPermit<Value>(
         };
       }
       const [jobCapacity] = (await tx.execute(sql`
-        SELECT COALESCE(admission_cpu_slots, 1)::integer AS admission_cpu_slots
+        SELECT COALESCE(admission_cpu_slots, 1)::integer AS admission_cpu_slots,
+               COALESCE(
+                 request_payload ->> 'remoteSolver' = 'true'
+                 OR request_payload ? 'syncPromiseId'
+                 OR request_payload ? 'remoteProgressiveExecution',
+                 false
+               ) AS remote_solver_claim
         FROM sim_jobs
         WHERE id = ${jobId}
         LIMIT 1
-      `)) as unknown as Array<{ admission_cpu_slots: number }>;
+      `)) as unknown as Array<{
+        admission_cpu_slots: number;
+        remote_solver_claim: boolean;
+      }>;
       let requestedSlots = Math.max(
         1,
         Number(jobCapacity?.admission_cpu_slots ?? 1),
@@ -1003,8 +1012,20 @@ export async function withGlobalAdmissionPermit<Value>(
           error: `global admission safety stop (${fence.trigger?.reason ?? "latched critical solver outcome"})`,
         };
       }
-      if (options.engine) {
-        const disk = await refreshSubmissionDiskAdmission(tx, options.engine, jobId, effectiveAdmissionLane === "remote");
+      // The new submit-boundary storage proof belongs to remote-solver work.
+      // Local lanes on a remote deployment still need their fleet proof, and
+      // an explicit local lane must not hide durable remote ownership.
+      const needsDiskProof =
+        configuredDeploymentRole() === "remote-solver" ||
+        effectiveAdmissionLane === "remote" ||
+        jobCapacity?.remote_solver_claim === true;
+      if (options.engine && needsDiskProof) {
+        const disk = await refreshSubmissionDiskAdmission(
+          tx,
+          options.engine,
+          jobId,
+          effectiveAdmissionLane === "remote",
+        );
         if (!disk.allowed)
           return { kind: "denied" as const, error: disk.reason ?? "Storage admission stopped" };
       }

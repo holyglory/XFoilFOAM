@@ -8664,10 +8664,10 @@ describe("guarded remote whole-job disk submission", () => {
   const GIB = 1024 ** 3;
   const disk = { total_bytes: 330 * GIB, free_bytes: 33 * GIB, used_pct: 90 };
   const ownedJobs: string[] = [];
-  let nextLegacyAngle = 0;
+  let nextCandidateAngle = 0;
 
   beforeEach(async () => {
-    nextLegacyAngle = 0;
+    nextCandidateAngle = 0;
     vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
     for (const [name, value] of Object.entries({
       SWEEPER_DISK_MAX_USED_PCT: "95", SWEEPER_DISK_MIN_FREE_GIB: "20",
@@ -8692,9 +8692,18 @@ describe("guarded remote whole-job disk submission", () => {
   });
 
   async function candidate(label: string, worker = true) {
-    const firstAngle = worker ? 0 : nextLegacyAngle++;
+    // Active claims are unique by airfoil, revision and angle, not promise ID.
+    // Allocate disjoint pairs for both submission paths within each scenario.
+    const firstAngle = nextCandidateAngle;
+    nextCandidateAngle += 7;
     const aoas = [firstAngle, firstAngle + 6];
     const promise = await seedMirroredPromise(`disk-${label}`, aoas);
+    const { points } = await readPromise(promise.id);
+    expect(promise.status).toBe("active");
+    expect(points).toEqual(aoas.map(aoaDeg => expect.objectContaining({
+      promiseId: promise.id, airfoilId, simulationPresetRevisionId: revisionId,
+      aoaDeg, status: "active",
+    })));
     const id = randomUUID();
     const units = aoas.map(alpha => ({ alpha, unitId: randomUUID(), token: randomUUID(), activeBudgetSeconds: 30 }));
     const envelope = sealProgressiveRemoteExecution({
