@@ -818,6 +818,15 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     // when this isolated fixture has no CFD receipts.
     for (const name of ["attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections", "progressive_cfd_evidence"])
       await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
+    await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
+    for (const name of ["progressive_worker_evidence_delivery_claims","solver_evidence_blobs","solver_evidence_archives",
+      "solver_evidence_artifact_members","solver_evidence_orphan_quarantines","solver_evidence_incomplete_quarantines",
+      "force_history","solver_history_archives","result_history_archives","result_history_subtree_refs",
+      "result_media_recovery_receipts","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
+      "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+      "progressive_cfd_recovery_plans","progressive_cfd_units","progressive_work","progressive_generations",
+      "calculation_epochs","sim_campaigns"])
+      await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
     // Use the real native decoders, including packed proofs. Only this test's
     // isolated tables stand in for storage; no shared fixture rows are changed.
     await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
@@ -825,7 +834,7 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         attempt_evidence_expand_receipt(e.verification,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS verification
       FROM attempt_evidence_storage_events e JOIN attempt_evidence_archives ar ON ar.id=e.archive_id AND ar.result_attempt_id=e.result_attempt_id`);
     await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_projections AS
-      SELECT p.result_attempt_id,p.archive_id,
+      SELECT p.result_attempt_id,p.archive_id,p.created_at,
         attempt_evidence_expand_projection(p.projection,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS projection
       FROM attempt_evidence_history_projections p JOIN attempt_evidence_archives ar ON ar.id=p.archive_id AND ar.result_attempt_id=p.result_attempt_id`);
     await insertWorkerSettings(db);
@@ -892,7 +901,7 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       return {archive,event};
     };
     const early = await compact(objects[0]!.attempt, false, false);
-    let removed = false, removes = 0, restores = 0, wrongGeneration = false, changedRestore = false;
+    let removed = false, removes = 0, restores = 0, wrongGeneration = false, changedRestore = false, postCloseApplied = 0;
     let duringRestore: (() => Promise<void>) | undefined;
     const nativeOwner = { jobs:["1","2"] as [string,string], job:["1","3"] as [string,string], lock:["1","4"] as [string,string] };
     const backend: ClosedProgressiveBackend = {
@@ -915,6 +924,21 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         await duringRestore?.();
         return {manifestSha256:manifest.manifestSha256,memberSetSha256:sha(manifest.directory),memberCount:1,
           sample:{path:"openfoam/log.solver",sha256:sha(changedRestore ? "changed solver" : "solver"),byteSize:6}};
+      },
+      async reclaimClosedPostCloseRankScratch(job, manifests, expected, readbacks) {
+        expect(manifests).toHaveLength(4);
+        expect(manifests.every(manifest => manifest.regime === "urans" && manifest.keepMedia !== undefined)).toBe(true);
+        const rankPrefix = "cases/foil/transient_a0/processor0/";
+        const rankPaths = [rankPrefix + "0.01/U"];
+        if (expected !== undefined) {
+          expect(readbacks).toHaveLength(4);
+          postCloseApplied++;
+        } else expect(readbacks ?? []).toEqual([]);
+        return {version:2,purpose:"closed-hz-post-close-rank-scratch-v1",job_id:job,
+          state:expected !== undefined ? "reclaimed" : "planned",status:expected !== undefined ? "reclaimed" : "planned",
+          replayed:postCloseApplied > 0,plan:sha("post-close " + id),ordinaryPlanSha256:sha(id),files:1,bytes:32,
+          plannedAllocatedBytes:4096,remainingFiles:postCloseApplied > 0 ? 0 : 1,
+          rankScratchPaths:[rankPrefix],workingPaths:rankPaths,workingPathsSha256:sha(JSON.stringify(rankPaths))};
       },
     };
     const fetcher = vi.spyOn(globalThis,"fetch").mockImplementation(async input => {
@@ -1069,6 +1093,23 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       expect(verified.checkedAt).toBe(saved.checkedAt);
       const read = await registerClosedWorkingFileRead(db,backend,id,saved.planSha256,AbortSignal.timeout(30000));
       expect(read.sources).toHaveLength(4);
+      await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
+      const postOptions = {now:clock,ageMs:1,timeoutMs:3000,postCloseRanks:true,ordinaryPlan:verified.planSha256};
+      const beforePostClose = (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report;
+      const postPreview = await closedProgressiveJob(db,backend,id,{...postOptions,inspect:true});
+      expect(postPreview).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:verified.planSha256,settled:false,
+        plan:{plan:sha("post-close " + id),ordinaryPlanSha256:verified.planSha256,remainingFiles:1}});
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(beforePostClose);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+        '{closedProgressiveFiles,automaticVerification,owner}','{"jobs":["tampered","owner"],"job":["tampered","job"],"lock":["tampered","lock"]}'::jsonb) WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,{...postOptions,inspect:true})).rejects.toThrow(/Native volume|intact exact|pinned proof/);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(beforePostClose)}::jsonb WHERE id=${id}`);
+      const postPinned = {...postOptions,expectedPlan:postPreview.plan.plan!,expectedScientificSha256:verified.scientificSha256,
+        expectedMediaSha256:verified.mediaSha256};
+      const postDone = await closedProgressiveJob(db,backend,id,postPinned);
+      expect(postDone).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:verified.planSha256,settled:true,
+        plan:{plan:postPreview.plan.plan,remainingFiles:0}});
+      expect(postCloseApplied).toBe(1);
       expect(await savedReceipt()).toEqual(verified);
       expect(removes).toBe(1);
       expect(await evidenceRows()).toEqual(unchangedEvidence);
@@ -1313,11 +1354,63 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           "solver_evidence_artifact_members","solver_evidence_orphan_quarantines","solver_evidence_incomplete_quarantines",
           "force_history","solver_history_archives","result_history_archives","attempt_evidence_archives",
           "attempt_evidence_storage_events","attempt_evidence_history_projections","result_history_subtree_refs",
+          "progressive_cfd_evidence",
           "result_media_recovery_receipts","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
           "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
           "progressive_cfd_recovery_plans","progressive_cfd_units","progressive_work","progressive_generations",
           "calculation_epochs","sim_campaigns"])
           await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)}) ON COMMIT DROP`);
+        await db.execute(sql`ALTER TABLE result_attempts ADD evidence_archive_id uuid,ADD evidence_storage_event_id uuid`);
+        await db.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD sequence bigint`);
+        await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
+          SELECT e.id,e.result_attempt_id,e.archive_id,e.action,e.completed,e.app_readback_at,e.created_at,
+            attempt_evidence_expand_receipt(e.verification,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS verification
+          FROM attempt_evidence_storage_events e JOIN attempt_evidence_archives ar ON ar.id=e.archive_id AND ar.result_attempt_id=e.result_attempt_id`);
+        await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_projections AS
+          SELECT p.result_attempt_id,p.archive_id,p.created_at,
+            attempt_evidence_expand_projection(p.projection,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS projection
+          FROM attempt_evidence_history_projections p JOIN attempt_evidence_archives ar ON ar.id=p.archive_id AND ar.result_attempt_id=p.result_attempt_id`);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt||'{"storageOnly":true}'::jsonb WHERE sim_job_id=${id}`);
+        const compactSignedPoint = async () => {
+          const archive = randomUUID(), event = randomUUID();
+          await db.execute(sql`INSERT INTO attempt_evidence_archives(id,result_attempt_id,result_id,sim_job_id,source_instance,
+            source_sha256,source_byte_size,history_series,history_byte_size,envelope_sha256,envelope_byte_size,
+            stored_sha256,stored_byte_size,bucket,object_key,generation,crc32c,verified_at)
+            SELECT ${archive}::uuid,a.id,a.result_id,a.sim_job_id,cfg.instance_id::text,
+              encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex'),octet_length(a.evidence_payload::text),
+              attempt_evidence_series_inventory(a.evidence_payload),1,${sha(archive)},512,${sha(event)},64,
+              'attempt-bucket',${"attempt/" + archive},'18446744073709551614','AAAAAA==',clock_timestamp()
+            FROM result_attempts a CROSS JOIN sync_api_settings cfg WHERE a.id=${signed!.attempt}::uuid AND cfg.id=1`);
+          await db.execute(sql`INSERT INTO attempt_evidence_history_projections(result_attempt_id,archive_id,projection,created_at)
+            SELECT a.id,ar.id,attempt_evidence_make_projection(a.evidence_payload,a.id,ar.id),clock_timestamp()
+            FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.result_attempt_id=a.id WHERE ar.id=${archive}::uuid`);
+          await db.execute(sql`INSERT INTO attempt_evidence_storage_events(id,result_attempt_id,archive_id,action,verification,
+            transaction_id,source_stored_bytes,completed,created_at,app_readback_at)
+            SELECT ${event}::uuid,a.id,ar.id,'shorten',jsonb_build_object(
+              'direct',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'bucket',ar.bucket,'objectKey',ar.object_key,
+                'generation',ar.generation,'storedSha256',ar.stored_sha256,'storedByteSize',ar.stored_byte_size,
+                'crc32c',ar.crc32c,'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
+              'app',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'forceArchive',true,'source','worker-volume',
+                'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
+              'dependencies',jsonb_build_object('contractVersion',1,'attemptId',a.id,'archiveId',ar.id,'sourceSha256',ar.source_sha256,
+                'verifier','server-consumers/hz-settled-receipt-v3','classificationEquivalent',true,'equalityEquivalent',true,
+                'scientificEquivalent',true,'readDependenciesSatisfied',true,'applicationSha256',${sha("application")}::text,
+                'jobDecisionsSha256',${sha("decisions")}::text,'workerScope',jsonb_build_object('contract','settled-receipt-v3',
+                  'job',a.sim_job_id,'attempt',a.id,'result',a.result_id,'archive',ar.id,'instance',ar.source_instance,
+                  'solver',cfg.remote_solver_registered_id,'promise',j.request_payload->>'syncPromiseId',
+                  'assignment',j.request_payload#>>'{remoteProgressiveExecution,contentSignature}',
+                  'point',h.point_content_signature,'hubAttempt',h.receipt->>'resultAttemptId','hubResult',h.receipt->>'resultId',
+                  'storageOnly',h.receipt->'storageOnly','sequence',1,'report',${sha("report")}::text,'stopSequence',1,'stopReport',${sha("report")}::text,
+                  'selectionSha256',${sha("selection")}::text))),
+              pg_current_xact_id()::text,pg_column_size(a.evidence_payload),true,clock_timestamp()+interval '1 second',clock_timestamp()+interval '2 seconds'
+            FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.id=${archive}::uuid AND ar.result_attempt_id=a.id
+            JOIN sim_jobs j ON j.id=a.sim_job_id JOIN sync_api_settings cfg ON cfg.id=1
+            JOIN progressive_worker_hub_receipts h ON h.sim_job_id=j.id AND h.result_attempt_id=a.id`);
+          await db.execute(sql`UPDATE result_attempts SET evidence_payload=attempt_evidence_compact(evidence_payload),
+            evidence_archive_id=${archive}::uuid,evidence_storage_event_id=${event}::uuid WHERE id=${signed!.attempt}::uuid`);
+          return {archive,event};
+        };
+        const signedCompaction = await compactSignedPoint();
         const scientificRows = () => db.execute(sql`SELECT
           (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r) AS results,
           (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a) AS attempts,
@@ -1339,6 +1432,11 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           expect(applied).toBe(1);
           expect((await db.execute(sql`SELECT strip_report ? 'closedTerminalRankScratch' AS present FROM sim_jobs WHERE id=${id}`))[0]!.present).toBe(false);
         };
+        const [compactionSnapshot] = await db.execute(sql`SELECT verification FROM attempt_evidence_storage_events WHERE id=${signedCompaction.event}::uuid`);
+        await db.execute(sql`UPDATE attempt_evidence_storage_events SET verification=jsonb_set(
+          verification,'{direct,sourceSha256}',to_jsonb(${sha("tampered signed source")}::text)) WHERE id=${signedCompaction.event}::uuid`);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true}),/scientific point evidence|pinned proof/);
+        await db.execute(sql`UPDATE attempt_evidence_storage_events SET verification=${JSON.stringify(compactionSnapshot!.verification)}::jsonb WHERE id=${signedCompaction.event}::uuid`);
         // An opt-in cannot manufacture or widen the earlier ordinary custody.
         for (const change of [
           sql`strip_report-'closedProgressiveSiblingFiles'`,
