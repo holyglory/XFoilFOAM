@@ -1026,7 +1026,7 @@ it("keeps missing or mismatched replay owners and unproven ingest leases permane
       ["wrong result revision", sql`UPDATE results SET simulation_preset_revision_id=gen_random_uuid()`],
       ["changed engine request", sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,chord_lengths}','[2]'::jsonb)
         WHERE id=${input.executionId}::uuid`],
-      ["changed authorization", sql`UPDATE progressive_worker_submission_intents SET authorization='{}'::jsonb`],
+      ["changed authorization", sql`UPDATE progressive_worker_submission_intents SET "authorization"='{}'::jsonb`],
       ["changed assignment", sql`UPDATE progressive_worker_submission_intents SET assignment_signature=repeat('d',64)`],
       ["disabled solver", sql`UPDATE sync_api_settings SET remote_solver_enabled=false`],
       ["missing credential", sql`UPDATE sync_api_settings SET remote_solver_auth_token=''`],
