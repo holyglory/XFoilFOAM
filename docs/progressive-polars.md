@@ -291,6 +291,41 @@ Verified scan progress survives HTTP failure; overlapping reconciliation shares
 one in-flight owner. All terminal report, delivery, custody and hub receipt checks
 still apply before release. Intake retries normally after reconciliation.
 
+The named terminal-mirror CLI also accepts the separate operator flag
+`--failed-continuation-receipts` with one promise UUID and `--preview` or `--apply`.
+It cannot run in background passes or combine with failed-render or diagnostic
+modes. This lane covers only a stopped, failed, one-angle full-URANS continuation
+at -5 degrees for `c0p1_u90`, `c0p05_u90`, `c0p5_u90` or `c0p5_u30`. The exact
+child case ends in `_am5`; its sole retained finite attempt reports the exact
+missing child `transient` path, infrastructure failure, RANS fidelity, no
+convergence or unsteadiness, and zero solver-active seconds. Histories, physical
+artifacts, media, accepted points and unknown point shapes exclude this lane.
+The 43,200-second continuation override and the separately sealed remaining
+case allocation must match their respective original request fields.
+
+Both worker and hub independently authenticate the live registered owner, sealed
+assignment, sole terminal report, physical stop and existing version-1 retained
+attempt receipt at the same sequence. They compare the complete original point
+and its stored projection, source identities and receipt bytes. A cold hub report
+must pass the existing original-member signature and generation verification;
+the worker original and attempt remain available in full. Existing read limits
+remain in force. Resolving the predecessor's identity proves neither checkpoint
+usability nor physical startup work, and does not require the predecessor and
+child to share a worker.
+
+The authenticated assignment query `failedContinuationReceipts=1` returns
+`terminalReceipt.failedContinuationSetSignature` only after that proof. Its
+`failed-continuation-receipts` hash domain binds the assignment, continuation
+source descriptor, report, stop and full existing receipt; it cannot substitute
+a render or diagnostic signature.
+The worker compares this independently computed hash and rechecks ownership,
+leases, sibling work, competing valid/accepted candidates and artifact absence
+before the existing mirror closure. Under the confirmed boundaries in
+[`security-assumptions.md`](../security-assumptions.md), this changes scheduling
+metadata only: it never
+creates an archive or point, marks ingestion complete, frees storage, changes
+scientific classification, grants a retry or changes a budget.
+
 A separate authenticated start check verifies the current epoch, campaign stage,
 exact case leases, request, worker identity, admission state and existing transfer
 permissions. Its first authorization has a fixed deadline, bounded by the case and

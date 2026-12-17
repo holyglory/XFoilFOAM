@@ -12,6 +12,12 @@ import {
   type ProgressiveRemoteExecutionEnvelope,
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
+import {
+  failedContinuationCustodyUnchanged,
+  isProgressiveFailedContinuationSource,
+  progressiveFailedContinuationCase,
+  type FailedReceiptKind,
+} from "@aerodb/db/progressive-render-receipts";
 import { eq, sql, type SQL } from "drizzle-orm";
 import type {
   DiagnosticTerminalReport,
@@ -47,6 +53,7 @@ type RenderPin = {
   receiptVersion: string;
 };
 export type TerminalRenderReceipts = {
+  kind: FailedReceiptKind;
   execution: string;
   assignmentSignature: string;
   signature: string;
@@ -103,13 +110,12 @@ const reportAssociations = sql`(SELECT coalesce(jsonb_agg(to_jsonb(bounded_link)
 
 // A retained database history is evidence, not a physical field archive. On
 // this worker the complete original must still be inline; never shorten it.
-const rejectedRender = sql`a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
+const rejectedAttempt = sql`a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
   AND a.regime='rans' AND a.unsteady IS FALSE AND a.source='queued'
   AND a.cl IS NOT NULL AND a.cd IS NOT NULL AND a.cm IS NOT NULL
   AND a.cl::text NOT IN ('NaN','Infinity','-Infinity')
   AND a.cd::text NOT IN ('NaN','Infinity','-Infinity')
   AND a.cm::text NOT IN ('NaN','Infinity','-Infinity')
-  AND a.error=${renderError} AND a.evidence_payload->>'error'=${renderError}
   AND a.evidence_payload->>'failure_disposition'='infrastructure'
   AND a.evidence_archive_id IS NULL AND a.evidence_storage_event_id IS NULL
   AND NOT EXISTS(SELECT FROM solver_evidence_artifacts art WHERE art.result_attempt_id=a.id)
@@ -121,6 +127,17 @@ const rejectedRender = sql`a.status='failed' AND a.valid_for_polar IS FALSE AND 
     AND c.state IN ('accepted','needs_urans'))
   AND NOT EXISTS(SELECT FROM result_interpretations interpretation
     WHERE interpretation.result_attempt_id=a.id AND interpretation.state='accepted')`;
+const rejectedRender = sql`${rejectedAttempt}
+  AND a.error=${renderError} AND a.evidence_payload->>'error'=${renderError}`;
+const rejectedContinuation = sql`${rejectedAttempt} AND a.stalled IS TRUE AND a.method_key='openfoam.urans'
+  AND a.aoa_deg=-5 AND a.evidence_payload->>'fidelity'='rans'
+  AND a.evidence_payload->>'method_key'='openfoam.urans'
+  AND a.evidence_payload->'solver_active_seconds'='0'::jsonb
+  AND a.error=${"FileNotFoundError: [Errno 2] No such file or directory: '/data/airfoilfoam/jobs/"}
+    ||a.engine_job_id||'/cases/'||a.engine_case_slug||${"/transient'"}
+  AND a.evidence_payload->>'error'=a.error`;
+const rejectedFor = (kind: FailedReceiptKind) =>
+  kind === "failed-continuation-receipts" ? rejectedContinuation : rejectedRender;
 
 function normalizedReceipt(value: unknown): Receipt | null {
   const keys = ["version", "kind", "executionId", "sequence", "pointContentSignature",
@@ -165,11 +182,14 @@ export async function terminalRenderReceiptBounds(
   execution: string,
   envelope: ProgressiveRemoteExecutionEnvelope,
   terminal: DiagnosticTerminalReport,
+  kind: FailedReceiptKind = "rejected-render-receipts",
 ) {
+  const continuation = kind === "failed-continuation-receipts";
   if (envelope.scope.executionId !== execution || !Number.isSafeInteger(terminal.sequence) ||
     terminal.sequence < 1 || terminal.sequence > maxHeaders || !envelope.scope.units.length ||
     envelope.scope.units.length > maxPositions ||
-    new Set(envelope.scope.units.map(unit => unit.alpha)).size !== envelope.scope.units.length) return false;
+    new Set(envelope.scope.units.map(unit => unit.alpha)).size !== envelope.scope.units.length ||
+    continuation && progressiveFailedContinuationCase(envelope) === undefined) return false;
   const [counts] = await db.execute(sql`SELECT
     (SELECT count(*) FROM (SELECT 1 FROM progressive_worker_hub_receipts
       WHERE sim_job_id=${execution}::uuid LIMIT ${maxPositions + 1}) h) AS receipts,
@@ -178,7 +198,8 @@ export async function terminalRenderReceiptBounds(
     (SELECT count(*) FROM (SELECT 1 FROM progressive_worker_reports
       WHERE sim_job_id=${execution}::uuid LIMIT ${maxHeaders + 1}) r) AS reports`);
   return Boolean(counts && Number(counts.receipts) > 0 && Number(counts.receipts) <= maxPositions &&
-    Number(counts.attempts) === Number(counts.receipts) && Number(counts.reports) === terminal.sequence);
+    (!continuation || Number(counts.receipts) === 1) && Number(counts.attempts) === Number(counts.receipts) &&
+    Number(counts.reports) === (continuation ? 1 : terminal.sequence));
 }
 
 /** Additional scheduling proof only. No archive, acceptance or cleanup receipt
@@ -191,11 +212,14 @@ export async function readTerminalRenderReceipts(
   promiseId: string,
   diagnostics: TerminalDiagnostics,
   preparedOriginals: ReadonlyMap<number, OriginalReport> = new Map(),
+  kind: FailedReceiptKind = "rejected-render-receipts",
 ): Promise<TerminalRenderReceipts | null> {
+  const continuation = kind === "failed-continuation-receipts";
   if (envelope.promiseId !== promiseId || envelope.scope.executionId !== execution ||
     !Number.isSafeInteger(terminal.sequence) || terminal.sequence < 1 || terminal.sequence > maxHeaders ||
     !envelope.scope.units.length || envelope.scope.units.length > maxPositions ||
-    new Set(envelope.scope.units.map(unit => unit.alpha)).size !== envelope.scope.units.length)
+    new Set(envelope.scope.units.map(unit => unit.alpha)).size !== envelope.scope.units.length ||
+    continuation && (progressiveFailedContinuationCase(envelope) === undefined || diagnostics.pins.length !== 0 || diagnostics.signature !== null))
     return null;
   // Metadata is bounded separately from original scientific bodies. Empty
   // pre-source reports are authenticated in full here without reading a cold
@@ -209,7 +233,7 @@ export async function readTerminalRenderReceipts(
     FROM progressive_worker_reports r LEFT JOIN progressive_worker_evidence_receipts e
       ON (e.sim_job_id,e.sequence)=(r.sim_job_id,r.sequence)
     WHERE r.sim_job_id=${execution}::uuid ORDER BY r.sequence LIMIT ${maxHeaders + 1}`);
-  if (headers.length !== terminal.sequence) return null;
+  if (headers.length !== (continuation ? 1 : terminal.sequence)) return null;
   const firstIndexedSource = headers.findIndex(header => Array.isArray(header.associations) && header.associations.length > 0);
   if (firstIndexedSource < 0 || headers.length - firstIndexedSource > maxOriginals) return null;
   const rows = await db.select({ attempt: resultAttempts,
@@ -217,10 +241,10 @@ export async function readTerminalRenderReceipts(
   }).from(resultAttempts)
     .where(eq(resultAttempts.simJobId, execution)).limit(maxPositions + 1);
   const receipts = await db.execute(sql`SELECT h.sequence,h.point_content_signature,h.result_attempt_id,h.receipt,
-      ${receiptVersion} AS receipt_version,${attemptVersion} AS version,${rejectedRender} AS rejected
+      ${receiptVersion} AS receipt_version,${attemptVersion} AS version,${rejectedFor(kind)} AS rejected
     FROM progressive_worker_hub_receipts h JOIN result_attempts a ON a.id=h.result_attempt_id
     WHERE h.sim_job_id=${execution}::uuid ORDER BY h.point_content_signature COLLATE "C" LIMIT ${maxPositions + 1}`);
-  if (!rows.length || rows.length > maxPositions || receipts.length !== rows.length) return null;
+  if (!rows.length || rows.length > maxPositions || receipts.length !== rows.length || continuation && rows.length !== 1) return null;
   const attempts = new Map(rows.map(row => [row.attempt.id, row.attempt]));
   const versions = new Map(rows.map(row => [row.attempt.id, row.version]));
   const payloadHashes = new Map(rows.map(row => [row.attempt.id, analysisContentHash(row.attempt.evidencePayload)]));
@@ -236,6 +260,7 @@ export async function readTerminalRenderReceipts(
     if (attemptIds.has(String(row.result_attempt_id)) || versions.get(String(row.result_attempt_id)) !== row.version) return null;
     attemptIds.add(String(row.result_attempt_id));
     if (record(row.receipt) && row.receipt.kind === "retained-progressive-diagnostic") {
+      if (continuation) return null;
       if (!diagnostics.pins.some(pin => pin.point === row.point_content_signature &&
         pin.attempt === row.result_attempt_id && pin.sequence === Number(row.sequence) &&
         analysisContentHash(pin.receipt) === analysisContentHash(row.receipt))) return null;
@@ -247,6 +272,7 @@ export async function readTerminalRenderReceipts(
       receipt.executionId !== execution || receipt.pointContentSignature !== row.point_content_signature ||
       receipt.remoteResultId !== attempt.resultId || receipt.remoteResultAttemptId !== attempt.id ||
       Number(row.sequence) < receipt.sequence || Number(row.sequence) > terminal.sequence ||
+      continuation && (Number(row.sequence) !== terminal.sequence || receipt.sequence !== terminal.sequence) ||
       raw.has(receipt.pointContentSignature)) return null;
     for (const key of ["resultId", "resultAttemptId", "remoteResultId", "remoteResultAttemptId"] as const) {
       const identity = `${key}:${receipt[key]}`;
@@ -264,7 +290,7 @@ export async function readTerminalRenderReceipts(
   let originals = 0;
   const validated: ProgressiveRemoteReport[] = [];
   for (const [index, header] of headers.entries()) {
-    const sequence = index + 1;
+    const sequence = continuation ? terminal.sequence : index + 1;
     if (Number(header.sequence) !== sequence || header.assignment_signature !== envelope.contentSignature ||
       header.archive_bundle_id != null || header.acknowledged_at == null ||
       !Array.isArray(header.associations) || header.associations.length > maxPositions ||
@@ -308,10 +334,11 @@ export async function readTerminalRenderReceipts(
       known.add(point);
       byAngle.set(source.point.aoa_deg, point);
       if (raw.has(point)) {
-        if (!isRenderSource(source)) return null;
+        if (!continuation && !isRenderSource(source)) return null;
         try {
           const projection = progressiveRemotePointProjection({ ...source, envelope, report });
           if (projection.regime !== "rans" || projection.status !== "failed" || projection.converged !== false) return null;
+          if (continuation && !isProgressiveFailedContinuationSource({ ...source, envelope, report }, projection)) return null;
           assertProgressivePointMatchesAttempt(attempt, projection, payloadHashes.get(attempt.id));
         } catch { return null; }
       } else if (!diagnostics.pins.some(pin => pin.point === point && pin.attempt === attempt.id &&
@@ -353,14 +380,15 @@ export async function readTerminalRenderReceipts(
   }
   for (const pin of pins) {
     for (const sequence of [raw.get(pin.point)!.sequence, pin.sequence]) {
-      if (!reports[sequence - 1]?.associations.some(link => link.point === pin.point && link.attempt === pin.attempt)) return null;
+      if (!reports.find(report => report.sequence === sequence)?.associations.some(link => link.point === pin.point && link.attempt === pin.attempt)) return null;
     }
   }
   const normalized = [...raw.values()].sort((a, b) => a.pointContentSignature < b.pointContentSignature ? -1 : 1);
-  return { execution, assignmentSignature: envelope.contentSignature, pins, reports, bodies,
-    signature: analysisContentHash({ version: 1, kind: "rejected-render-receipts", executionId: execution,
+  return { kind, execution, assignmentSignature: envelope.contentSignature, pins, reports, bodies,
+    signature: analysisContentHash({ version: 1, kind, executionId: execution,
       promiseId, solverId: envelope.solverId, assignmentSignature: envelope.contentSignature, sequence: terminal.sequence,
-      reportSignature: terminal.signature, stopProofSignature: terminal.stopSignature, receipts: normalized }) };
+      reportSignature: terminal.signature, stopProofSignature: terminal.stopSignature,
+      ...(continuation ? { continuation: envelope.scope.continuation } : {}), receipts: normalized }) };
 }
 
 /** Correlated with h in the unchanged missing-archive obligation. */
@@ -373,7 +401,7 @@ export function provenTerminalRenderReceipt(verified: TerminalRenderReceipts | n
       AND h.result_attempt_id=proof.attempt AND h.sequence=proof.sequence AND h.receipt=proof.receipt
       AND ${receiptVersion}=proof."receiptVersion" AND ${attemptVersion}=proof.version
       AND a.result_id=proof.result AND a.sim_job_id=h.sim_job_id AND a.engine_job_id=h.sim_job_id::text
-      AND ${rejectedRender})`;
+      AND ${rejectedFor(verified.kind)})`;
 }
 
 /** Only row identities and bounded metadata are rechecked under worker locks.
@@ -411,5 +439,7 @@ export function terminalRenderReceiptsUnchanged(verified: TerminalRenderReceipts
     AND NOT EXISTS(SELECT FROM result_media_repairs repair JOIN result_attempts a ON a.id=repair.result_attempt_id WHERE a.sim_job_id=${execution}::uuid)
     AND NOT EXISTS(SELECT FROM force_history force JOIN result_attempts a ON a.id=force.result_attempt_id WHERE a.sim_job_id=${execution}::uuid)
     AND NOT EXISTS(SELECT FROM force_history force JOIN results result ON result.id=force.result_id
-      WHERE result.sim_job_id=${execution}::uuid OR result.engine_job_id=${execution})`;
+      WHERE result.sim_job_id=${execution}::uuid OR result.engine_job_id=${execution})
+    AND ${verified.kind === "failed-continuation-receipts" ? sql`${failedContinuationCustodyUnchanged(execution)}
+      AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims claim WHERE claim.sim_job_id=${execution}::uuid)` : sql`true`}`;
 }

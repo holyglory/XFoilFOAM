@@ -55,6 +55,134 @@ interface FailedRenderHead {
   diagnosticReceiptSetSignature?: string;
 }
 
+export type FailedReceiptKind = "rejected-render-receipts" | "failed-continuation-receipts";
+
+/** Identity of the reviewed one-angle startup failure, not checkpoint usability
+ * or proof that the requested transient ran. The predecessor may be remote. */
+export function progressiveFailedContinuationCase(envelope: ProgressiveRemoteExecutionEnvelope): string | undefined {
+  const { request, scope } = envelope;
+  const continuation = scope.continuation;
+  const unit = scope.units[0];
+  const source = request.continue_from;
+  const cases = [
+    [0.1, 90, "c0p1_u90"], [0.05, 90, "c0p05_u90"],
+    [0.5, 90, "c0p5_u90"], [0.5, 30, "c0p5_u30"],
+  ] as const;
+  const base = cases.find(([chord, speed]) => request.chord_lengths?.length === 1 &&
+    request.chord_lengths[0] === chord && request.speeds?.length === 1 && request.speeds[0] === speed)?.[2];
+  if (!base || !continuation || !source || !exactKeys(source as unknown as Row, ["engine_job_id", "case_slug"]) ||
+    scope.stage !== 3 || scope.units.length !== 1 || unit.alpha !== -5 || continuation.extensionId !== unit.unitId ||
+    continuation.engineJobId === scope.executionId || source.engine_job_id !== continuation.engineJobId ||
+    source.case_slug !== base || continuation.engineCaseSlug !== base ||
+    continuation.extensionSeconds !== 43200 || request.budget_override_s !== 43200 ||
+    request.corrective_tail_periods != null || request.solver?.force_transient !== true ||
+    request.solver.urans_fidelity !== "full" || !("angles" in request.aoa) ||
+    request.aoa.angles?.length !== 1 || request.aoa.angles[0] !== -5) return undefined;
+  return `${base}_am5`;
+}
+
+/** Shared by the two independent custody verifiers. No scientific status is
+ * inferred from resolving the continuation's signed context. */
+export function isProgressiveFailedContinuationSource(
+  source: Parameters<typeof progressiveRemotePointProjection>[0],
+  projection: ReturnType<typeof progressiveRemotePointProjection>,
+) {
+  const { point, envelope, report, polar } = source;
+  const slug = progressiveFailedContinuationCase(envelope);
+  const required = ["aoa_deg", "case_slug", "cl", "cd", "cm", "cl_cd", "n_cells", "error", "fidelity", "unsteady",
+    "converged", "method_key", "first_order_fallback", "images", "video", "mean_images", "engine", "solver_budget",
+    "quality_warnings", "evidence_artifacts", "failure_disposition", "solver_active_seconds"];
+  // PolarPoint serialization retains these unused fields as null. A populated
+  // value would describe another evidence shape and still excludes this lane.
+  const absent = ["cl_std", "cd_std", "cm_std", "final_residual", "iterations", "y_plus_avg", "y_plus_max", "strouhal",
+    "force_history", "steady_history", "frame_track", "urans_cycle_certificate", "aperiodic_mean_certificate",
+    "no_shedding_certificate", "rans_hold_certificate", "continuation_transient_subdir"];
+  const raw = point as unknown as Row;
+  const guard = point.solver_budget;
+  const progress = report.status.solver_budget_progress;
+  return slug !== undefined && required.every(key => Object.hasOwn(point, key)) &&
+    Object.keys(point).every(key => required.includes(key) || absent.includes(key) || key === "mesh_recovery_version") &&
+    absent.every(key => raw[key] == null) && (!Object.hasOwn(point, "mesh_recovery_version") || raw.mesh_recovery_version === 3) &&
+    point.aoa_deg === -5 && point.case_slug === slug &&
+    point.error === `FileNotFoundError: [Errno 2] No such file or directory: '/data/airfoilfoam/jobs/${envelope.scope.executionId}/cases/${slug}/transient'` &&
+    point.failure_disposition === "infrastructure" && point.method_key === "openfoam.urans" && point.fidelity === "rans" &&
+    point.converged === false && point.unsteady === false && point.first_order_fallback === false && point.solver_active_seconds === 0 &&
+    [point.cl, point.cd, point.cm, point.cl_cd].every(value => typeof value === "number" && Number.isFinite(value)) &&
+    Number.isSafeInteger(point.n_cells) && Number(point.n_cells) > 0 && object(point.engine) &&
+    Array.isArray(point.quality_warnings) && point.quality_warnings.every(value => typeof value === "string") &&
+    Array.isArray(point.evidence_artifacts) && point.evidence_artifacts.length === 0 &&
+    [point.images, point.video, point.mean_images].every(value => object(value) && Object.keys(value).length === 0) &&
+    guard != null && exactKeys(guard, ["version", "scope", "limit_seconds", "exhausted"]) &&
+    guard.version === 1 && guard.scope === "physical_case_v1" && guard.exhausted === false &&
+    guard.limit_seconds === envelope.scope.units[0].activeBudgetSeconds &&
+    projection.status === "failed" && projection.source === "queued" && projection.stalled === true &&
+    projection.regime === "rans" && projection.fidelity === "rans" && projection.forceHistory === undefined &&
+    projection.steadyHistory === null && projection.frameTrack === null &&
+    report.status.state === "failed" && report.status.total_cases === 1 && report.status.completed_cases === 1 &&
+    report.status.active_solver == null && !report.status.active_pids?.length &&
+    (report.status.cpu_tokens_held == null || report.status.cpu_tokens_held === 0) &&
+    (report.status.cpu_tokens_waiting == null || report.status.cpu_tokens_waiting === 0) &&
+    report.status.solver_budget_error == null &&
+    (progress == null || progress.cases.length === 1 && progress.cases.every(item => item.chord === polar.chord &&
+      item.speed === polar.speed && item.aoa_deg === -5 && item.solver_active_seconds === 0 &&
+      item.limit_seconds === guard.limit_seconds && item.solver_running === false)) &&
+    report.result?.state === "failed" && report.result.mesh_recovery_version === 3 && report.result.polars.length === 1;
+}
+
+/** Additional absence checks for this startup-only class, reused at the hub
+ * and under the worker's existing final owner locks. They grant no cleanup.
+ * Polar validity belongs to result_attempts; results own canonical pointers. */
+export function failedContinuationCustodyUnchanged(executionId: string) {
+  return sql`NOT EXISTS(SELECT FROM sim_jobs job WHERE job.id=${executionId}::uuid
+      AND (job.ingest_lease_token IS NOT NULL OR job.ingest_lease_expires_at IS NOT NULL))
+    AND NOT EXISTS(SELECT FROM result_attempts attempt WHERE attempt.engine_job_id=${executionId}
+      AND attempt.sim_job_id IS DISTINCT FROM ${executionId}::uuid)
+    AND NOT EXISTS(SELECT FROM progressive_cfd_runtime_progress progress JOIN progressive_cfd_attempts attempt
+      ON attempt.token=progress.attempt_token WHERE attempt.sim_job_id=${executionId}::uuid
+        AND (progress.active_seconds<>0 OR progress.solver_running OR progress.engine_job_id<>${executionId}))
+    AND NOT EXISTS(SELECT FROM progressive_cfd_evidence evidence JOIN progressive_cfd_attempts attempt
+      ON attempt.token=evidence.attempt_token WHERE attempt.sim_job_id=${executionId}::uuid
+        AND (evidence.solver_active_seconds<>0 OR evidence.budget_guard_exhausted))
+    AND NOT EXISTS(SELECT FROM progressive_cfd_attempts owned JOIN progressive_cfd_units unit ON unit.id=owned.unit_id
+      JOIN progressive_work work ON work.id=unit.work_id JOIN progressive_work other_work
+        ON other_work.target_id=work.target_id AND other_work.generation_id=work.generation_id
+      JOIN progressive_cfd_units other_unit ON other_unit.work_id=other_work.id AND other_unit.aoa_deg=unit.aoa_deg
+      WHERE owned.sim_job_id=${executionId}::uuid AND (other_unit.lease_token IS NOT NULL
+        OR other_unit.lease_owner IS NOT NULL OR other_unit.lease_until IS NOT NULL
+        OR EXISTS(SELECT FROM progressive_cfd_attempts other WHERE other.unit_id=other_unit.id AND other.outcome='running')))
+    AND NOT EXISTS(SELECT FROM result_attempts owned JOIN results cell ON cell.id=owned.result_id
+      WHERE (owned.sim_job_id=${executionId}::uuid OR owned.engine_job_id=${executionId})
+        AND (cell.current_result_attempt_id IS NOT NULL OR cell.current_result_interpretation_id IS NOT NULL
+          OR cell.current_canonical_selection_id IS NOT NULL OR cell.status NOT IN ('pending','failed')))
+    AND NOT EXISTS(SELECT FROM results cell WHERE (cell.sim_job_id=${executionId}::uuid OR cell.engine_job_id=${executionId})
+      AND (cell.current_result_attempt_id IS NOT NULL OR cell.current_result_interpretation_id IS NOT NULL
+        OR cell.current_canonical_selection_id IS NOT NULL OR cell.status NOT IN ('pending','failed')))
+    AND NOT EXISTS(SELECT FROM result_attempts owned JOIN result_attempts other ON other.id<>owned.id
+      AND (other.result_id=owned.result_id OR (other.airfoil_id=owned.airfoil_id AND other.bc_id=owned.bc_id
+        AND other.simulation_preset_revision_id=owned.simulation_preset_revision_id AND other.aoa_deg=owned.aoa_deg))
+      WHERE owned.sim_job_id=${executionId}::uuid AND (other.valid_for_polar OR other.status='done'
+        OR EXISTS(SELECT FROM result_classifications c WHERE (c.result_attempt_id=other.id OR
+          c.result_id=other.result_id AND c.result_attempt_id IS NULL) AND c.state IN ('accepted','needs_urans'))
+        OR EXISTS(SELECT FROM result_interpretations i WHERE i.result_attempt_id=other.id AND i.state='accepted')))
+    AND NOT EXISTS(SELECT FROM solver_evidence_artifacts artifact WHERE artifact.sim_job_id=${executionId}::uuid
+      OR artifact.engine_job_id=${executionId} OR artifact.result_attempt_id IN
+        (SELECT id FROM result_attempts WHERE sim_job_id=${executionId}::uuid)
+      OR artifact.result_id IN (SELECT result_id FROM result_attempts WHERE sim_job_id=${executionId}::uuid))
+    AND NOT EXISTS(SELECT FROM sync_brokered_evidence_uploads upload WHERE upload.engine_job_id=${executionId})
+    AND NOT EXISTS(SELECT FROM result_attempts owned JOIN force_history history
+      ON history.result_attempt_id=owned.id OR history.result_id=owned.result_id WHERE owned.sim_job_id=${executionId}::uuid)
+    AND NOT EXISTS(SELECT FROM result_attempts owned JOIN result_media media
+      ON media.result_attempt_id=owned.id OR media.result_id=owned.result_id WHERE owned.sim_job_id=${executionId}::uuid)
+    AND NOT EXISTS(SELECT FROM result_attempts owned JOIN result_media_repairs repair
+      ON repair.result_attempt_id=owned.id OR repair.result_id=owned.result_id WHERE owned.sim_job_id=${executionId}::uuid)
+    AND NOT EXISTS(SELECT FROM sim_jobs job JOIN sim_jobs sibling ON sibling.id<>job.id
+      AND (sibling.parent_job_id=job.id OR sibling.engine_job_id=job.id::text
+        OR sibling.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=job.id::text
+        OR (sibling.request_payload#>'{engineRequest,continue_from}'=job.request_payload#>'{engineRequest,continue_from}'
+          AND sibling.request_payload#>'{engineRequest,aoa}'=job.request_payload#>'{engineRequest,aoa}'))
+      WHERE job.id=${executionId}::uuid)`;
+}
+
 class FailedRenderProofRefused extends Error {}
 function requireProof(value: unknown, message: string): asserts value {
   if (!value) throw new FailedRenderProofRefused(message);
@@ -68,14 +196,15 @@ function exactKeys(value: Row, keys: string[]) {
 
 /** Small MVCC snapshots only. No original report/attempt or object-store reads
  * occur while this transaction is open, and no scheduling/data rows are changed. */
-async function readProofState(db: DB, head: FailedRenderHead) {
+async function readProofState(db: DB, head: FailedRenderHead, kind: FailedReceiptKind) {
   const { envelope } = head;
   const executionId = envelope.scope.executionId;
   return db.transaction(async transaction => {
     const tx = transaction as unknown as DB;
     await tx.execute(sql`SET LOCAL statement_timeout = '3000ms'`);
     const [owner] = await tx.execute(sql`SELECT dispatch.envelope,dispatch.content_signature,
-      job.request_payload,job.status,job.engine_job_id,job.airfoil_id,job.simulation_preset_revision_id,
+      job.request_payload,job.status,job.engine_state,job."ingestedAt" AS ingested_at,
+      job.engine_job_id,job.airfoil_id,job.simulation_preset_revision_id,
       revision.snapshot,stop.proof,stop.proof_signature,stop.epoch_id,
       concat_ws(':',job.tableoid,job.xmin,job.ctid) AS job_version,
       (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at<=clock_timestamp()) AS no_ingest_writer,
@@ -111,13 +240,15 @@ async function readProofState(db: DB, head: FailedRenderHead) {
     requireProof(headers.length > 0 && headers.length <= MAX_HEADERS,
       "Rejected render report headers exceed their bounded proof");
     const units = await tx.execute(sql`SELECT attempt.token,attempt.unit_id,attempt.outcome,attempt.finished_at,
-      attempt.execution_recipe_id,unit.aoa_deg,work.generation_id,work.target_id,work.stage
+      attempt.execution_recipe_id,attempt.active_seconds,unit.aoa_deg,
+      unit.lease_token,unit.lease_owner,unit.lease_until,work.generation_id,work.target_id,work.stage
       FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
       JOIN progressive_work work ON work.id=unit.work_id
       WHERE attempt.sim_job_id=${executionId}::uuid ORDER BY attempt.token LIMIT ${MAX_POSITIONS + 1}`);
     const raw = await tx.execute(sql`SELECT receipt.*,attempt.result_id,attempt.sim_job_id AS attempt_job_id,
       attempt.engine_job_id,attempt.engine_case_slug,attempt.aoa_deg,attempt.status,attempt.regime,
-      attempt.valid_for_polar,attempt.converged,attempt.airfoil_id,attempt.simulation_preset_revision_id,
+      attempt.valid_for_polar,attempt.converged,attempt.source,attempt.unsteady,attempt.stalled,attempt.method_key,
+      attempt.airfoil_id,attempt.simulation_preset_revision_id,
       attempt.evidence_archive_id,attempt.evidence_storage_event_id,
       concat_ws(':',attempt.tableoid,attempt.xmin,attempt.ctid) AS attempt_version,
       evidence.attempt_token,evidence.evidence_signature,
@@ -157,11 +288,22 @@ async function readProofState(db: DB, head: FailedRenderHead) {
             AND r.content_signature=m.content_signature)) AS unindexed_report`);
     requireProof(excluded && Object.values(excluded).every(value => value === false),
       "Physical evidence, unfinished transfer or unindexed history excludes rejected render custody");
+    if (kind === "failed-continuation-receipts") {
+      const [unchanged] = await tx.execute(sql`SELECT ${failedContinuationCustodyUnchanged(executionId)} AS value`);
+      requireProof(owner.status === "failed" && owner.engine_state === "failed" && owner.ingested_at != null &&
+        headers.length === 1 && raw.length === 1 && diagnostics.length === 0 && unchanged?.value === true &&
+        raw[0].evidence_archive_id == null && raw[0].evidence_storage_event_id == null &&
+        Number(raw[0].sequence) === head.sequence && raw[0].source === "queued" && raw[0].unsteady === false &&
+        raw[0].stalled === true && raw[0].method_key === "openfoam.urans" &&
+        units.length === 1 && Number(units[0].active_seconds) === 0 &&
+        units[0].lease_token == null && units[0].lease_owner == null && units[0].lease_until == null,
+      "Failed continuation custody has another owner, receipt, physical activity or stored artifact");
+    }
     return { owner, headers: [...headers], units: [...units], raw: [...raw], diagnostics: [...diagnostics] };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
-function verifyState(state: Awaited<ReturnType<typeof readProofState>>, head: FailedRenderHead) {
+function verifyState(state: Awaited<ReturnType<typeof readProofState>>, head: FailedRenderHead, kind: FailedReceiptKind) {
   const { envelope } = head;
   const executionId = envelope.scope.executionId;
   const { owner, headers, units } = state;
@@ -194,7 +336,8 @@ function verifyState(state: Awaited<ReturnType<typeof readProofState>>, head: Fa
   for (const [index, header] of headers.entries()) {
     const sequence = Number(header.sequence);
     const sources = header.sources as ReturnType<typeof progressiveRemoteReportInventory>["sources"];
-    requireProof(Number.isSafeInteger(sequence) && sequence === index + 1 && sequence <= head.sequence &&
+    requireProof(Number.isSafeInteger(sequence) && sequence === (kind === "failed-continuation-receipts" ? head.sequence : index + 1) &&
+      sequence <= head.sequence &&
       SHA.test(String(header.content_signature)) && header.report_content_signature === header.content_signature &&
       Array.isArray(sources) && sources.length <= MAX_POSITIONS && sources.length === Number(header.source_count) &&
       analysisContentHash({ kind: "progressive-remote-report-inventory-v1", executionId, sequence,
@@ -219,9 +362,10 @@ function isRejectedRender(source: Source, projection: ReturnType<typeof progress
 /** Additional joint-custody proof only: this never issues a receipt, changes
  * acceptance, settles a hub job, or authorizes archival/cleanup. Default reads
  * never call it. Full originals are authenticated outside all SQL locks. */
-export async function readProgressiveFailedRenderSetSignature(
+async function readProgressiveFailedReceiptSetSignature(
   db: DB,
   head: FailedRenderHead,
+  kind: FailedReceiptKind,
 ): Promise<string | undefined> {
   // A caller-owned transaction may already hold worker locks.
   if (is(db, PgTransaction)) return undefined;
@@ -230,10 +374,14 @@ export async function readProgressiveFailedRenderSetSignature(
       new Set(head.envelope.scope.units.map(unit => unit.alpha)).size === head.envelope.scope.units.length &&
       Number.isSafeInteger(head.sequence) && head.sequence > 0 && SHA.test(head.reportSignature) && SHA.test(head.stopProofSignature),
     "Rejected render custody exceeds its exact position/head bounds");
+    if (kind === "failed-continuation-receipts")
+      requireProof(progressiveFailedContinuationCase(head.envelope) !== undefined && head.sequence <= MAX_HEADERS &&
+        head.diagnosticReceiptSetSignature === undefined,
+      "Failed continuation requires its single exact startup-only assignment and no diagnostic receipts");
     const signal = AbortSignal.timeout(30_000);
     return await withProgressiveReportReadSignal(signal, async () => {
-      const state = await readProofState(db, head);
-      verifyState(state, head);
+      const state = await readProofState(db, head, kind);
+      verifyState(state, head, kind);
       const { envelope } = head;
       const executionId = envelope.scope.executionId;
       const firstSource = state.headers.findIndex(header => Number(header.source_count) > 0);
@@ -252,6 +400,8 @@ export async function readProgressiveFailedRenderSetSignature(
         const sequence = Number(header.sequence);
         const original = await readProgressiveReport(db, { sourceKind: "remote", executionId,
           sequence, contentSignature: String(header.content_signature) });
+        requireProof(kind !== "failed-continuation-receipts" || header.archive_bundle_id == null || verifiedProgressiveReportMember(original),
+          "Failed continuation cold report lacks its verified original member");
         const validated = await validateStoredProgressiveReport(original, envelope);
         const report = validated.report;
         if (previousReport) validateProgressiveRemoteReportOrder(report, previousReport);
@@ -289,8 +439,10 @@ export async function readProgressiveFailedRenderSetSignature(
           const projection = progressiveRemotePointProjection(signedSource);
           assertProgressiveRemotePhysicalCase(signedSource, state.owner.snapshot as Parameters<typeof assertProgressiveRemotePhysicalCase>[1]);
           const failureKind = progressiveReportedDiagnosticFailureKind(source.point);
-          const render = isRejectedRender(source, projection);
-          requireProof(render || failureKind !== null,
+          const render = kind === "failed-continuation-receipts"
+            ? isProgressiveFailedContinuationSource(signedSource, projection)
+            : isRejectedRender(source, projection);
+          requireProof(render || kind === "rejected-render-receipts" && failureKind !== null,
             "A declared archive or another physical RAW class excludes rejected render custody");
           const contextSignature = analysisContentHash({ payload: projection.evidencePayload,
             resultEngine: report.result?.engine ?? null, statusEngine: report.status.engine ?? null });
@@ -388,8 +540,8 @@ export async function readProgressiveFailedRenderSetSignature(
         requireProof(!member || await recheckRemoteReportMember(db, member),
           "Rejected render original report generation changed during proof");
       }
-      const rechecked = await readProofState(db, head);
-      verifyState(rechecked, head);
+      const rechecked = await readProofState(db, head, kind);
+      verifyState(rechecked, head, kind);
       // SQL adapters may return Date values. Serialize them explicitly so a
       // changed receipt/finish timestamp cannot collapse to an empty object.
       requireProof(analysisContentHash(JSON.parse(JSON.stringify(rechecked))) ===
@@ -397,12 +549,21 @@ export async function readProgressiveFailedRenderSetSignature(
         "Rejected render owner, head, receipts or raw storage changed during proof");
       receipts.sort((left, right) => left.pointContentSignature < right.pointContentSignature ? -1 :
         left.pointContentSignature > right.pointContentSignature ? 1 : 0);
-      return analysisContentHash({ version: 1, kind: "rejected-render-receipts", executionId,
+      return analysisContentHash({ version: 1, kind, executionId,
         promiseId: envelope.promiseId, solverId: envelope.solverId, assignmentSignature: envelope.contentSignature,
-        sequence: head.sequence, reportSignature: head.reportSignature, stopProofSignature: head.stopProofSignature, receipts });
+        sequence: head.sequence, reportSignature: head.reportSignature, stopProofSignature: head.stopProofSignature,
+        ...(kind === "failed-continuation-receipts" ? { continuation: envelope.scope.continuation } : {}), receipts });
     });
   } catch (error) {
     if (error instanceof FailedRenderProofRefused) return undefined;
     throw error;
   }
+}
+
+export function readProgressiveFailedRenderSetSignature(db: DB, head: FailedRenderHead) {
+  return readProgressiveFailedReceiptSetSignature(db, head, "rejected-render-receipts");
+}
+
+export function readProgressiveFailedContinuationSetSignature(db: DB, head: FailedRenderHead) {
+  return readProgressiveFailedReceiptSetSignature(db, head, "failed-continuation-receipts");
 }
