@@ -15,6 +15,10 @@ import { deliverNextProgressiveWorkerArchive } from "../../../apps/sweeper/src/r
 import { reclaimProgressiveArchives } from "../../../apps/sweeper/src/progressive-archive-reclaim";
 import { recheckDeferredProgressiveArchive } from "../../../apps/sweeper/src/progressive-archive-readback-retry";
 import * as registeredArchive from "@aerodb/core/registered-archive-read";
+import {
+  CHECKPOINT_RETENTION_CAPABILITY,
+  CHECKPOINT_RETENTION_HEADER,
+} from "../src/progressive-checkpoint-authority";
 import * as workerArchiveOwner from "../src/registered-worker-archive-owner";
 import {
   installProgressiveReportArchiveReader,
@@ -548,10 +552,16 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       fetcher.mockImplementation(async (input, init) => {
         const url = String(input);
         expect(init?.redirect).toBe("error");
-        if (url.endsWith(`/progressive-executions/${executionId}/historical-raw-archives/retention-owner`)) {
+        const retentionOwnerUrl = `${reclaimSettings.upstreamBaseUrl}/progressive-executions/${executionId}/historical-raw-archives/retention-owner`;
+        const checkpointRetentionOwnerUrl = `${retentionOwnerUrl}?checkpoint=${CHECKPOINT_RETENTION_CAPABILITY}`;
+        if (url === retentionOwnerUrl || url === checkpointRetentionOwnerUrl) {
           expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(reclaimSettings.remoteSolverAuthToken);
           return Response.json({version:1,executionId,solverId:assignment.solverId,promiseId:assignment.promiseId,
-            assignmentSignature:assignment.contentSignature,historicalRaw:historical});
+            assignmentSignature:assignment.contentSignature,historicalRaw:historical}, {
+            headers: url === checkpointRetentionOwnerUrl
+              ? {[CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY}
+              : undefined,
+          });
         }
         if (url.endsWith(`/evidence-uploads/${uploadId}/download`)) {
           if (registerDuringRead) historical=true;

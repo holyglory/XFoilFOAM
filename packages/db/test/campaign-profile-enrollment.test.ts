@@ -9968,15 +9968,26 @@ describe("progressive execution stop and settlement", () => {
       build_id: `native-nul-${sequence}`,
       application_source_sha256: analysisContentHash({ fixture: PREFIX, sequence }),
     };
+    const nul = String.fromCharCode(0);
+    const literalEscape = `${String.fromCharCode(92)}u0000`;
+    const partialDiagnostic = `InfrastructureError: partial native ${nul} failure`;
+    const partialWarning = `native warning ${nul} repeated ${nul} ${literalEscape}`;
     const first = {
       aoa_deg: -2, solver_active_seconds: 5, cl: null, cd: null, cm: null,
       converged: false, unsteady: false, first_order_fallback: false,
       fidelity: "rans" as const, images: {}, evidence_artifacts: [],
       failure_disposition: "infrastructure" as const,
-      error: "InfrastructureError: earlier stored failure",
+      error: partialDiagnostic,
+      quality_warnings: ["plain warning", "literal \\u0000", "another warning", partialWarning],
     };
     const diagnostic = "InfrastructureError: MPI failed; literal \\u0000; λ\n\u0000";
-    const second = { ...first, aoa_deg: 2, solver_active_seconds: 7, error: diagnostic };
+    const second = {
+      ...first,
+      aoa_deg: 2,
+      solver_active_seconds: 7,
+      error: diagnostic,
+      quality_warnings: [],
+    };
     const polar = {
       speed: fixture.execution.snapshot.flowState.speedMps,
       chord: fixture.execution.snapshot.referenceGeometry.referenceLengthM,
@@ -9999,6 +10010,43 @@ describe("progressive execution stop and settlement", () => {
     await reconcileProgressiveCfdJob(db, engine, await load());
     const [prior] = await db.select().from(resultAttempts).where(eq(resultAttempts.simJobId, fixture.composed.jobId));
     expect(prior).toMatchObject({ aoaDeg: -2, status: "failed", validForPolar: false });
+    expect(prior.error).toBe(partialDiagnostic.replaceAll(nul, literalEscape));
+    expect(prior.qualityWarnings).toEqual([
+      "plain warning",
+      "literal \\u0000",
+      "another warning",
+      partialWarning.replaceAll(nul, literalEscape),
+    ]);
+    const priorPayload = prior.evidencePayload as Record<string, unknown>;
+    const priorForensic = priorPayload.native_failure_diagnostic as {
+      version: number;
+      sourcePayloadSha256: string;
+      sourceQualityWarnings: Array<{
+        index: number;
+        source: { base64: string; byteSize: number; sha256: string };
+      }>;
+    };
+    expect(priorForensic.version).toBe(2);
+    expect(priorForensic.sourceQualityWarnings.map((entry) => entry.index)).toEqual([3]);
+    const reconstructedPriorWarnings = prior.qualityWarnings!.map((warning, index) => {
+      const source = priorForensic.sourceQualityWarnings.find((entry) => entry.index === index);
+      return source
+        ? Buffer.from(source.source.base64, "base64").toString("utf8")
+        : warning;
+    });
+    expect(reconstructedPriorWarnings).toEqual(first.quality_warnings);
+    const priorWarningBytes = Buffer.from(priorForensic.sourceQualityWarnings[0]!.source.base64, "base64");
+    expect(priorWarningBytes.toString("utf8")).toBe(partialWarning);
+    expect(priorForensic.sourceQualityWarnings[0]!.source.byteSize).toBe(priorWarningBytes.length);
+    expect(priorForensic.sourceQualityWarnings[0]!.source.sha256).toBe(
+      createHash("sha256").update(priorWarningBytes).digest("hex"),
+    );
+    const { native_failure_diagnostic: _priorMarker, ...priorStoredPoint } = priorPayload;
+    expect(analysisContentHash({
+      ...priorStoredPoint,
+      error: partialDiagnostic,
+      quality_warnings: first.quality_warnings,
+    })).toBe(priorForensic.sourcePayloadSha256);
     const priorBytes = JSON.stringify(prior);
     const final: JobResult = { ...result, state: "failed", polars: [{ ...polar,
       points: [first, second], attempts: [first, second],
@@ -10019,8 +10067,10 @@ describe("progressive execution stop and settlement", () => {
       error: diagnostic.replaceAll("\u0000", "\\u0000") });
     const payload = encoded.evidencePayload as Record<string, unknown>;
     const forensic = payload.native_failure_diagnostic as {
+      version: number;
       sourcePayloadSha256: string; sourceError: { base64: string; byteSize: number; sha256: string };
     };
+    expect(forensic.version).toBe(1);
     const bytes = Buffer.from(forensic.sourceError.base64, "base64");
     expect(bytes.equals(Buffer.from(diagnostic, "utf8"))).toBe(true);
     expect(forensic.sourceError.byteSize).toBe(bytes.length);
