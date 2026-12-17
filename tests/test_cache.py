@@ -1382,6 +1382,14 @@ def test_parking_solver_admission_all_attested_retires_only_the_fresh_prefix(par
             plan["zipProofs"][item["key"]],
         )
     c.scope.update(meshKeys=[second["key"]], tasks=1)
+    # A spare can join the prefix during verification if usage grows. Never
+    # let even an unneeded member of this page be active during that check.
+    with pytest.raises(ValueError, match="attested mesh is active"):
+        c.admission_action("park")
+    assert not (c.run / "retiring.json").exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.op.exact(c.root / c.op.NAMESPACE / second["key"], second, hashes=True)
+    c.scope.update(meshKeys=[], tasks=0)
     assert c.admission_action("park")["parkedEntries"] == 1
     assert not c.entry.exists()
     c.op.exact(c.root / c.op.NAMESPACE / second["key"], second, hashes=True)
@@ -1623,12 +1631,12 @@ def test_parking_solver_admission_corruption_crash_and_regenerated_generation(pa
     assert receipt["restoredEntries"] == 0 and [r["key"] for r in receipt["conflicts"]] == [c.key]
     assert (c.entry / "polyMesh/points").read_bytes() == b"new independently regenerated mesh"
     assert archive.read_bytes() == original_zip
-    c.op.verified_zip(archive, c.item)
+    c.op.verified_admission_zip(c.run, c.op.load_prepared(c.run), c.item)
     c.assert_preserved()
 
 
 @pytest.mark.parametrize("solver_admission", [False, True], ids=["rewrite", "solver-admission"])
-def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_path, monkeypatch, naca0012_selig_text, solver_admission):
+def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_path, monkeypatch, naca0012_selig_text, solver_admission, request):
     import importlib.util
     import signal
     import socket
@@ -1648,6 +1656,12 @@ def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_p
     monkeypatch.setenv("HZ_PARKING_TEST_DIR", str(broker))
     monkeypatch.syspath_prepend(str(fixture))
     import hz_cache_celery_app as service
+    # Python caches the module across both parameters, including its initial
+    # filesystem broker. Bind this client to the same fresh queue as the child.
+    client_app = service.make_app()
+    request.addfinalizer(client_app.close)
+    monkeypatch.setattr(service, "app", client_app)
+    assert client_app.conf.broker_transport_options["data_folder_in"] == str(broker / "queue")
     worker_env = {**os.environ, "PYTHONPATH": str(fixture) + os.pathsep + str(Path(__file__).parents[1] / "src")}
     node = "celery@" + socket.gethostname()
     proc = subprocess.Popen([sys.executable, "-m", "celery", "-A", "hz_cache_celery_app:app", "worker", "-n", node,
