@@ -1,9 +1,10 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 import type { ProgressiveReportArchiveEntry } from "./progressive-report-archive";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { LegacyOriginSigner } from "./legacy-report-signature";
-import type { DB } from "./client";
+import type { DB, Sql } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import { registeredWorkerArchiveOwner } from "./registered-worker-archive-owner";
 import {
@@ -125,7 +126,10 @@ export function workerReportArchiveTimeout(error: unknown) {
 }
 
 export interface ProgressiveReportArchiveReader {
-  read(identity: ProgressiveReportArchiveIdentity, connection: DB): Promise<string>;
+  read(identity: ProgressiveReportArchiveIdentity, connection: DB,
+    delivery?: { deadlineAtMs: number }): Promise<string>;
+  /** Supervised adapters must reap cancellation before the delivery slot frees. */
+  join?(signal: AbortSignal): Promise<void>;
   visitRemoteJsonl?(
     root: ProgressiveReportArchiveReadIdentity,
     owner: { executionId: string; solverId: string; promiseId: string; assignmentSignature: string },
@@ -168,6 +172,13 @@ const MAX_WORKER_PENDING = 16;
 const MAX_WORKER_PENDING_BYTES = 128 * 1024 ** 2;
 const MAX_WORKER_PREPARED = 4;
 const MAX_WORKER_PREPARED_BYTES = 64 * 1024 ** 2;
+export type WorkerReportReadPhase =
+  | "worker_report_catalog" | "worker_report_owner"
+  | "worker_report_restore" | "worker_report_verify"
+  | "worker_report_sql"
+  | "worker_report_prepared" | "worker_report_pending"
+  | "worker_report_freeze" | "worker_report_clone";
+type WorkerReportReadObserver = <T>(phase: WorkerReportReadPhase, action: () => Promise<T>) => Promise<T>;
 interface WorkerDeliveryReads {
   root: DB;
   connections: Map<DB, number>;
@@ -175,22 +186,164 @@ interface WorkerDeliveryReads {
   bytes: number;
   closed: boolean;
   controllers: Set<AbortController>;
+  joins: Set<Promise<void>>;
+  readConnections: Map<DB, DB>;
+  signal: AbortSignal;
+  observe?: WorkerReportReadObserver;
+}
+interface WorkerSourceRead {
+  controller: AbortController;
+  deadlineAtMs: number;
+  timeout: () => Error;
 }
 const workerDeliveryReads = new AsyncLocalStorage<WorkerDeliveryReads>();
+const workerReadConnections = new WeakMap<DB, DB>();
 
-/** Prepared values live for exactly one point delivery, never its next retry. */
-export function withWorkerReportDeliveryReads<T>(db: DB, action: () => Promise<T>): Promise<T> {
+type WorkerReadRows = Awaited<ReturnType<DB["execute"]>>;
+interface WorkerReadQuery extends PromiseLike<WorkerReadRows> {
+  execute(): WorkerReadQuery;
+  resolve(rows: WorkerReadRows): void;
+  reject(error: unknown): void;
+  // postgres-js 3.4's public cancel() discards the cancellation socket promise.
+  // Retain that same driver's canceller so BOTH the SQL and CancelRequest join.
+  canceller: ((query: WorkerReadQuery) => Promise<unknown>) | null;
+}
+
+async function cancellableWorkerReadSql(db: DB, query: SQL, signal: AbortSignal,
+  protectedTransaction = false): Promise<WorkerReadRows> {
+  signal.throwIfAborted();
+  db = workerReadConnections.get(db) ?? db;
+  if (!protectedTransaction && db instanceof PgTransaction) {
+    // PostgreSQL cancellation aborts the current transaction. Confine it to a
+    // savepoint so a caller-owned transaction can still record failure/retry.
+    return db.transaction(tx => cancellableWorkerReadSql(tx as unknown as DB, query, signal, true));
+  }
+  const pending = db.execute(query);
+  const client = (db as unknown as { session?: { client?: Pick<Sql, "unsafe"> } }).session?.client;
+  // Execute-only adapters retain their supplied database and join their work.
+  // Native Drizzle queries expose the compiled, parameterized statement.
+  if (!client || !("getQuery" in pending) || typeof pending.getQuery !== "function") {
+    const rows = await pending;
+    signal.throwIfAborted();
+    return rows;
+  }
+  const compiled = pending.getQuery();
+  const reading = client.unsafe(compiled.sql, compiled.params as never[]) as unknown as WorkerReadQuery;
+  let finished = false;
+  const resolve = reading.resolve, reject = reading.reject;
+  reading.resolve = rows => { finished = true; resolve(rows); };
+  reading.reject = error => { finished = true; reject(error); };
+  const result = Promise.resolve(reading.execute());
+  let cancellation: Promise<unknown> | undefined;
+  const abort = () => {
+    // A reply may already have settled the driver before its await resumes.
+    // Cancelling that handle would leave a deferred CancelRequest unfulfilled.
+    if (finished) return;
+    const cancel = reading.canceller;
+    if (!cancel) return;
+    reading.canceller = null;
+    cancellation = Promise.resolve(cancel(reading));
+    // Observe rejection immediately; the promise is still joined below.
+    void cancellation.catch(() => undefined);
+  };
+  try {
+    // Let postgres-js enqueue its lazy query before cancelling a queued read.
+    await Promise.resolve();
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    const rows = await result;
+    signal.throwIfAborted();
+    return rows;
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    if (cancellation) await Promise.allSettled([cancellation]);
+  }
+}
+
+/** Cancel this statement, including pool admission, through its actual driver.
+ * Keep the supplied pool/transaction and its existing server timeout settings.
+ * Joining includes the query response and the driver's cancellation socket. */
+export async function executeWorkerReportReadSql(db: DB, query: SQL, options: {
+  signal: AbortSignal;
+  deadlineAtMs: number;
+}): Promise<WorkerReadRows> {
+  const { signal, deadlineAtMs } = options;
+  signal.throwIfAborted();
+  if (Date.now() >= deadlineAtMs) throw new Error("Worker report SQL read deadline exceeded");
+  return cancellableWorkerReadSql(db, query, AbortSignal.any([
+    signal, AbortSignal.timeout(Math.max(1, deadlineAtMs - Date.now())),
+  ]));
+}
+
+/** Use for source preparation/rechecks and their atomic receipt, never failure
+ * persistence. Preserve the caller's pool/transaction and ordinary statement
+ * limits behind a scoped cancellable view. */
+export function workerReportDeliveryReadDatabase(db: DB): DB {
+  const scope = workerDeliveryReads.getStore();
+  if (!scope || scope.closed || !scope.connections.has(db)) return db;
+  if (workerReadConnections.has(db)) return db;
+  const existing = scope.readConnections.get(db);
+  if (existing) return existing;
+  const connection = Object.create(db) as DB;
+  connection.execute = ((query: SQL) => {
+    if (scope.closed) return Promise.reject(new Error("Worker delivery preparation ended"));
+    // A member's shorter deadline must also stop SQL issued by its adapter.
+    // Retain delivery cancellation for reads outside a particular member.
+    const memberSignal = reportReadSignal.getStore();
+    const signal = memberSignal ? AbortSignal.any([scope.signal, memberSignal]) : scope.signal;
+    const reading = cancellableWorkerReadSql(db, query, signal);
+    const joined = reading.then(() => undefined, () => undefined);
+    scope.joins.add(joined);
+    void joined.then(() => scope.joins.delete(joined));
+    return reading;
+  }) as unknown as DB["execute"];
+  workerReadConnections.set(connection, db);
+  scope.readConnections.set(db, connection);
+  scope.connections.set(connection, 1);
+  return connection;
+}
+
+export function workerReportDeliverySignal(): AbortSignal | undefined {
+  return workerDeliveryReads.getStore()?.signal;
+}
+
+function observeWorkerReportRead<T>(phase: WorkerReportReadPhase, action: () => T | Promise<T>): Promise<T> {
+  const observe = workerDeliveryReads.getStore()?.observe;
+  return observe ? observe(phase, async () => action()) : Promise.resolve().then(action);
+}
+
+/** Prepared values live for exactly one delivery, never its next retry. */
+export async function withWorkerReportDeliveryReads<T>(db: DB, action: () => Promise<T>, options: {
+  signal?: AbortSignal;
+  observe?: WorkerReportReadObserver;
+} = {}): Promise<T> {
+  options.signal?.throwIfAborted();
+  const lifecycle = new AbortController();
   const scope: WorkerDeliveryReads = {
     root: db, connections: new Map([[db, 1]]), prepared: new Map(), bytes: 0, closed: false, controllers: new Set(),
+    joins: new Set(), readConnections: new Map(), signal: lifecycle.signal, observe: options.observe,
   };
   return workerDeliveryReads.run(scope, async () => {
-    try { return await action(); }
+    const abort = () => {
+      lifecycle.abort(options.signal?.reason);
+      for (const controller of scope.controllers) controller.abort(options.signal?.reason);
+    };
+    options.signal?.addEventListener("abort", abort, { once: true });
+    try { options.signal?.throwIfAborted(); return await action(); }
     finally {
       scope.closed = true;
+      lifecycle.abort(new Error("Worker delivery preparation ended"));
       for (const controller of scope.controllers) controller.abort(new Error("Worker delivery preparation ended"));
+      // Join source SQL and supervised readers before releasing preparation.
+      while (scope.joins.size) await Promise.allSettled([...scope.joins]);
+      options.signal?.removeEventListener("abort", abort);
       scope.controllers.clear();
       scope.prepared.clear();
       scope.connections.clear();
+      scope.readConnections.clear();
       scope.bytes = 0;
     }
   });
@@ -205,7 +358,12 @@ export async function withWorkerReportDeliveryConnection<T>(parent: DB, child: D
   finally {
     const count = scope.connections.get(child) ?? 0;
     if (count > 1) scope.connections.set(child, count - 1);
-    else scope.connections.delete(child);
+    else {
+      scope.connections.delete(child);
+      const wrapper = scope.readConnections.get(child);
+      if (wrapper) scope.connections.delete(wrapper);
+      scope.readConnections.delete(child);
+    }
   }
 }
 
@@ -375,6 +533,40 @@ export function readProgressiveReport(
   const maximum = options.maxArchiveReportBytes ?? MAX_REPORT_BYTES;
   if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > MAX_REPORT_BYTES)
     throw new Error("Progressive report archive cap must stay within the full-report reader bound");
+  const delivery = workerDeliveryReads.getStore();
+  if (reference.sourceKind === "worker" && delivery?.closed)
+    return Promise.reject(new Error("Worker delivery preparation ended"));
+  if (reference.sourceKind === "worker" && delivery?.connections.has(db) && !delivery.closed) {
+    const controller = new AbortController();
+    const source: WorkerSourceRead = {
+      controller, deadlineAtMs: Date.now() + (installed?.timeoutMs ?? DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS),
+      timeout: () => new Error("Worker report source read timed out"),
+    };
+    delivery.controllers.add(controller);
+    const outer = reportReadSignal.getStore();
+    const abort = () => controller.abort(outer?.reason);
+    outer?.addEventListener("abort", abort, { once: true });
+    if (outer?.aborted) abort();
+    if (delivery.signal?.aborted) controller.abort(delivery.signal.reason);
+    const timer = setTimeout(() => controller.abort(source.timeout()),
+      Math.max(1, source.deadlineAtMs - Date.now()));
+    const read = materializeProgressiveReport(db, reference, preparedOwner, undefined, maximum, source)
+      .then(report => {
+        if (Date.now() >= source.deadlineAtMs) controller.abort(source.timeout());
+        controller.signal.throwIfAborted();
+        return report;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        outer?.removeEventListener("abort", abort);
+        controller.abort();
+        delivery.controllers.delete(controller);
+      });
+    const joined = read.then(() => undefined, () => undefined);
+    delivery.joins.add(joined);
+    void joined.then(() => delivery.joins.delete(joined));
+    return read;
+  }
   return abortableReportRead(reportReadSignal.getStore(),() => materializeProgressiveReport(db, reference, preparedOwner, undefined, maximum));
 }
 
@@ -403,14 +595,15 @@ async function materializeProgressiveReport(
   preparedOwner?: ReportOwner,
   capture?: (member: ArchivedReportText) => void,
   maxArchiveReportBytes = MAX_REPORT_BYTES,
+  source?: WorkerSourceRead,
 ): Promise<ProgressiveRemoteReport> {
-  const outerSignal = reportReadSignal.getStore();
+  const outerSignal = source?.controller.signal ?? reportReadSignal.getStore();
   outerSignal?.throwIfAborted();
   if (!["remote", "worker"].includes(reference.sourceKind) || !UUID.test(reference.executionId) ||
     !Number.isSafeInteger(reference.sequence) || reference.sequence < 1 || !SHA256.test(reference.contentSignature))
     throw new Error("Progressive full report requires an exact execution, sequence and signature");
   const table = sql.identifier(reference.sourceKind === "remote" ? "progressive_remote_reports" : "progressive_worker_reports");
-  const [stored] = await db.execute(sql`
+  const catalog = sql`
     SELECT CASE WHEN to_jsonb(report.*)->>'archived_at' IS NOT NULL
       OR to_jsonb(report.*)->>'archive_bundle_id' IS NOT NULL THEN report.report
       ELSE public.resolve_progressive_report(to_jsonb(report.*)) END AS report,
@@ -439,7 +632,10 @@ async function materializeProgressiveReport(
       AND member.sequence BETWEEN bundle.first_sequence AND bundle.last_sequence
     WHERE report.sim_job_id=${reference.executionId}::uuid AND report.sequence=${reference.sequence}
       AND report.content_signature=${reference.contentSignature} LIMIT 1
-  `);
+  `;
+  const [stored] = await observeWorkerReportRead("worker_report_catalog", () => source
+    ? executeWorkerReportReadSql(db, catalog, { signal: source.controller.signal, deadlineAtMs: source.deadlineAtMs })
+    : db.execute(catalog));
   outerSignal?.throwIfAborted();
   if (!stored) throw new Error("Exact progressive full report was not found");
   if (stored.archived_at == null && stored.archive_bundle_id == null)
@@ -534,7 +730,30 @@ async function materializeProgressiveReport(
   if (reference.sourceKind === "worker" && !capture && delivery && !delivery.closed && delivery.connections.has(db)) {
     const controller = new AbortController();
     delivery.controllers.add(controller);
+    const abortSource = () => controller.abort(outerSignal?.reason);
+    outerSignal?.addEventListener("abort", abortSource, { once: true });
+    if (outerSignal?.aborted) abortSource();
+    if (delivery.signal?.aborted) controller.abort(delivery.signal.reason);
     const identity = Object.freeze({ ...storedIdentity, signal: controller.signal });
+    // This is the existing full read clock, including owner SQL and cleanup.
+    // The isolated adapter receives its absolute end, never a fresh timeout.
+    const deadlineAtMs = source?.deadlineAtMs ?? Date.now() + active.timeoutMs;
+    if (source) source.timeout = () => archiveReadTimeout(identity, String(stored.archive_bundle_id));
+    const sqlReads = new Set<Promise<WorkerReadRows>>();
+    const readDb = { execute: (query: SQL) => {
+      const reading = executeWorkerReportReadSql(db, query, { signal: controller.signal, deadlineAtMs });
+      sqlReads.add(reading);
+      void reading.then(() => sqlReads.delete(reading), () => sqlReads.delete(reading));
+      return reading;
+    } } as unknown as DB;
+    const checkDeadline = () => {
+      controller.signal.throwIfAborted();
+      if (Date.now() >= deadlineAtMs) {
+        const error = archiveReadTimeout(identity, String(stored.archive_bundle_id));
+        controller.abort(error);
+        throw error;
+      }
+    };
     let ownKey: string | undefined;
     let preparedKey: string | undefined;
     let ownMap: Map<string, Promise<ProgressiveRemoteReport>> | undefined;
@@ -545,16 +764,20 @@ async function materializeProgressiveReport(
     const cancelled = new Promise<never>((_, reject) => {
       abort = () => reject(controller.signal.reason);
       controller.signal.addEventListener("abort", abort, { once: true });
+      if (controller.signal.aborted) abort();
     });
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         const error = archiveReadTimeout(identity, String(stored.archive_bundle_id));
         reject(error);
         controller.abort(error);
-      }, active.timeoutMs);
+      }, Math.max(1, deadlineAtMs - Date.now()));
     });
     const work = async () => {
-      const proof = await workerDeliveryOwner(db, storedIdentity, String(stored.archive_bundle_id), controller.signal);
+      checkDeadline();
+      const proof = await observeWorkerReportRead("worker_report_owner", () =>
+        workerDeliveryOwner(readDb, storedIdentity, String(stored.archive_bundle_id), controller.signal));
+      checkDeadline();
       const owner = proof.owner;
       if ((preparedOwner && analysisContentHash(preparedOwner) !== analysisContentHash(owner)) ||
         (header && ((header.solverId !== undefined && header.solverId !== owner.solverId) ||
@@ -571,13 +794,14 @@ async function materializeProgressiveReport(
       }
       let report = prepared?.report;
       sharedValue = Boolean(report);
+      if (report) await observeWorkerReportRead("worker_report_prepared", () => undefined);
       if (!report) {
         let pending = active.workerPending.get(delivery.root);
         if (!pending) active.workerPending.set(delivery.root, pending = new Map());
         const existing = pending.get(key);
         if (existing) {
           sharedValue = true;
-          report = await existing;
+          report = await observeWorkerReportRead("worker_report_pending", () => existing);
         }
         else {
           if (active.workerPendingCount < MAX_WORKER_PENDING &&
@@ -589,36 +813,61 @@ async function materializeProgressiveReport(
             pending.set(key, bounded);
             sharedValue = true;
           }
-          const body = await active.reader.read(identity, db);
-          controller.signal.throwIfAborted();
-          report = verifyRestored(body, identity, owner, sharedValue);
+          const body = await observeWorkerReportRead("worker_report_restore", () => {
+            checkDeadline();
+            const reading = reportReadSignal.run(identity.signal, () =>
+              active.reader.read(identity, workerReportDeliveryReadDatabase(db), { deadlineAtMs }));
+            if (active.reader.join) {
+              const joined = active.reader.join(identity.signal);
+              delivery.joins.add(joined);
+              void joined.then(() => delivery.joins.delete(joined), () => delivery.joins.delete(joined));
+            }
+            return reading;
+          });
+          checkDeadline();
+          report = await observeWorkerReportRead("worker_report_verify", () =>
+            verifyRestored(body, identity, owner, sharedValue));
         }
       }
-      controller.signal.throwIfAborted();
-      const after = await workerDeliveryOwner(db, storedIdentity, String(stored.archive_bundle_id), controller.signal);
+      checkDeadline();
+      const after = await observeWorkerReportRead("worker_report_owner", () =>
+        workerDeliveryOwner(readDb, storedIdentity, String(stored.archive_bundle_id), controller.signal));
       if (after.key !== proof.key) throw new Error("Archived worker delivery owner changed during preparation");
-      controller.signal.throwIfAborted();
+      checkDeadline();
       if (!delivery.closed && !delivery.prepared.has(key) && delivery.prepared.size < MAX_WORKER_PREPARED &&
           delivery.bytes + reportByteSize <= MAX_WORKER_PREPARED_BYTES) {
-        freezeProgressiveReport(report);
+        await observeWorkerReportRead("worker_report_freeze", () => freezeProgressiveReport(report!));
+        checkDeadline();
         sharedValue = true;
         delivery.prepared.set(key, { installed: active, report, bytes: reportByteSize });
         delivery.bytes += reportByteSize;
       }
       return report;
     };
-    bounded = Promise.race([Promise.resolve().then(work), deadline, cancelled]).finally(() => {
+    const working = Promise.resolve().then(work);
+    bounded = Promise.race([working, deadline, cancelled]).finally(async () => {
       clearTimeout(timer);
       controller.signal.removeEventListener("abort", abort);
       controller.abort();
-      delivery.controllers.delete(controller);
-      if (ownKey && ownMap?.get(ownKey) === bounded) {
-        ownMap.delete(ownKey);
-        active.workerPendingCount--;
-        active.workerPendingBytes -= reportByteSize;
+      try {
+        // The losing branch may still own catalog/owner SQL or a restoration.
+        // Cancel it, then join it before its pending/prepared slot can disappear.
+        const joined = active.reader.join?.(controller.signal);
+        void joined?.catch(() => undefined);
+        await Promise.allSettled([...sqlReads]);
+        await joined;
+      } finally {
+        outerSignal?.removeEventListener("abort", abortSource);
+        delivery.controllers.delete(controller);
+        if (ownKey && ownMap?.get(ownKey) === bounded) {
+          ownMap.delete(ownKey);
+          active.workerPendingCount--;
+          active.workerPendingBytes -= reportByteSize;
+        }
       }
     });
-    return bounded.then(report => sharedValue ? structuredClone(report) : report, error => {
+    return bounded.then(report => sharedValue
+      ? observeWorkerReportRead("worker_report_clone", () => structuredClone(report)) : report, error => {
       const prepared = preparedKey ? delivery.prepared.get(preparedKey) : undefined;
       if (preparedKey && prepared?.installed === active) {
         delivery.prepared.delete(preparedKey);
@@ -698,6 +947,7 @@ export async function resolveStoredProgressiveReport(
   preparedOwner?: ReportOwner,
 ): Promise<ProgressiveRemoteReport> {
   reportReadSignal.getStore()?.throwIfAborted();
+  if (sourceKind === "worker") workerDeliveryReads.getStore()?.signal.throwIfAborted();
   const value = stored.report as (Partial<ProgressiveRemoteReport> & { archivedReport?: unknown }) | null;
   // New headers carry an explicit marker, including null-result snapshots.
   // Retain detection for older headers that stripped null fields and polars.

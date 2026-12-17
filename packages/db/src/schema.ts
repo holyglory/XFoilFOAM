@@ -2017,6 +2017,57 @@ export const resultMediaSelectedRecoveryGrants = pgTable("result_media_selected_
   attemptsCheck: check("result_media_selected_recovery_grants_attempts_check",sql`${t.attemptCount} BETWEEN 0 AND 1`),
 }));
 
+/** Append-only operational proof that an already-rendered rejected attempt's
+ * downstream callback is inapplicable. This grants no extra media attempt or
+ * scientific acceptance. Migration 0258 checks exact repair/execution owners
+ * at insertion and rejects UPDATE, DELETE, and TRUNCATE. The repair queue may
+ * later advance to another attempt without changing this historical proof. */
+export const rejectedMediaCallbackReceipts = pgTable(
+  "rejected_media_callback_receipts",
+  {
+    repairId: uuid("repair_id").primaryKey(),
+    resultId: uuid("result_id").notNull(),
+    resultAttemptId: uuid("result_attempt_id").notNull(),
+    unitId: uuid("unit_id").notNull(),
+    jobId: uuid("job_id").notNull(),
+    proofHash: text("proof_hash").notNull(),
+    proof: jsonb("proof").$type<Record<string, unknown>>().notNull(),
+    settledAt: timestamp("settled_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    repairFk: foreignKey({
+      columns: [t.repairId],
+      foreignColumns: [resultMediaRepairs.id],
+      name: "rejected_media_callback_receipts_repair_fk",
+    }),
+    resultFk: foreignKey({
+      columns: [t.resultId],
+      foreignColumns: [results.id],
+      name: "rejected_media_callback_receipts_result_fk",
+    }),
+    attemptOwnerFk: foreignKey({
+      columns: [t.resultAttemptId, t.resultId],
+      foreignColumns: [resultAttempts.id, resultAttempts.resultId],
+      name: "rejected_media_callback_receipts_attempt_owner_fk",
+    }),
+    unitFk: foreignKey({
+      columns: [t.unitId],
+      foreignColumns: [progressiveCfdUnits.id],
+      name: "rejected_media_callback_receipts_unit_fk",
+    }),
+    jobFk: foreignKey({
+      columns: [t.jobId],
+      foreignColumns: [simJobs.id],
+      name: "rejected_media_callback_receipts_job_fk",
+    }),
+    proofHashUq: unique("rejected_media_callback_receipts_proof_hash_uq").on(t.proofHash),
+    proofHashCheck: check("rejected_media_callback_receipts_proof_hash_check",
+      sql`${t.proofHash} ~ '^[0-9a-f]{64}$'`),
+    proofCheck: check("rejected_media_callback_receipts_proof_check",
+      sql`jsonb_typeof(${t.proof}) = 'object'`),
+  }),
+);
+
 // ---------------------------------------------------------------------------
 // 8. Solver evidence artifacts and custom field render cache.
 // ---------------------------------------------------------------------------
@@ -9775,5 +9826,122 @@ export const progressivePolarModelEvidence = pgTable(
         progressiveCfdEvidence.resultAttemptId,
       ],
     }).onDelete("cascade"),
+  }),
+);
+
+/** Private immutable original-PNG attachment inventory. Every column is
+ * immutable result provenance or output custody, never a CFD input, public
+ * media row, accepted-point marker, or scheduling/repair authority. */
+export const retainedAttemptContours = pgTable(
+  "retained_attempt_contours",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    version: smallint("version").notNull().default(1),
+    campaignId: uuid("campaign_id").notNull().references(() => simCampaigns.id),
+    resultId: uuid("result_id").notNull().references(() => results.id),
+    resultAttemptId: uuid("result_attempt_id").notNull(),
+    simJobId: uuid("sim_job_id").notNull().references(() => simJobs.id),
+    executionToken: uuid("execution_token").notNull().references(() => progressiveCfdAttempts.token),
+    solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id),
+    promiseId: uuid("promise_id").notNull().references(() => syncSweepPromises.id),
+    sourceInstanceId: text("source_instance_id").notNull(),
+    remoteResultId: uuid("remote_result_id").notNull(),
+    remoteResultAttemptId: uuid("remote_result_attempt_id").notNull(),
+    sequence: bigint("sequence", { mode: "number" }).notNull(),
+    pointContentSignature: text("point_content_signature").notNull(),
+    reportContentSignature: text("report_content_signature").notNull(),
+    manifestArtifactId: uuid("manifest_artifact_id").notNull(),
+    archiveId: uuid("archive_id").notNull(),
+    brokeredUploadId: uuid("brokered_upload_id").notNull().references(() => syncBrokeredEvidenceUploads.id),
+    scopeSignature: text("scope_signature").notNull(),
+    inventorySignature: text("inventory_signature").notNull(),
+    importSignature: text("import_signature").notNull(),
+    registrationSignature: text("registration_signature").notNull(),
+    input: jsonb("input").$type<import("./retained-attempt-contours").RetainedAttemptContourImportInput>().notNull(),
+    ownership: jsonb("ownership").$type<Record<string, unknown>>().notNull(),
+    objects: jsonb("objects").$type<import("./retained-attempt-contours").VerifiedRetainedAttemptContourObject[]>().notNull(),
+    registeredAt: timestamp("registered_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  (table) => ({
+    versionCheck: check("retained_contours_version_check", sql`${table.version}=1`),
+    attemptUq: unique("retained_contours_attempt_uq").on(table.resultAttemptId),
+    importUq: unique("retained_contours_import_uq").on(table.importSignature),
+    remoteUq: unique("retained_contours_remote_uq").on(table.sourceInstanceId, table.remoteResultAttemptId),
+    attemptOwnerFk: foreignKey({ name: "retained_contours_attempt_owner_fk",
+      columns: [table.resultAttemptId, table.resultId], foreignColumns: [resultAttempts.id, resultAttempts.resultId] }),
+    receiptFk: foreignKey({ name: "retained_contours_receipt_fk",
+      columns: [table.simJobId, table.pointContentSignature],
+      foreignColumns: [progressiveRemoteEvidenceReceipts.simJobId, progressiveRemoteEvidenceReceipts.pointContentSignature] }),
+    sourceFk: foreignKey({ name: "retained_contours_source_fk",
+      columns: [table.simJobId, table.sequence, table.pointContentSignature],
+      foreignColumns: [progressiveRemoteReportSources.simJobId, progressiveRemoteReportSources.sequence, progressiveRemoteReportSources.pointContentSignature] }),
+    manifestFk: foreignKey({ name: "retained_contours_manifest_fk",
+      columns: [table.manifestArtifactId, table.resultAttemptId, table.resultId],
+      foreignColumns: [solverEvidenceArtifacts.id, solverEvidenceArtifacts.resultAttemptId, solverEvidenceArtifacts.resultId] }),
+    archiveFk: foreignKey({ name: "retained_contours_archive_fk", columns: [table.archiveId, table.resultAttemptId],
+      foreignColumns: [solverEvidenceArchives.id, solverEvidenceArchives.resultAttemptId] }),
+    signaturesCheck: check("retained_contours_signatures_check", sql`
+      ${table.pointContentSignature} ~ '^[0-9a-f]{64}$' AND ${table.reportContentSignature} ~ '^[0-9a-f]{64}$'
+      AND ${table.scopeSignature} ~ '^[0-9a-f]{64}$' AND ${table.inventorySignature} ~ '^[0-9a-f]{64}$'
+      AND ${table.importSignature} ~ '^[0-9a-f]{64}$' AND ${table.registrationSignature} ~ '^[0-9a-f]{64}$'`),
+    sourceCheck: check("retained_contours_source_check", sql`${table.sourceInstanceId} ~ '^[A-Za-z0-9._:-]{1,200}$'
+      AND ${table.sequence} BETWEEN 1 AND 9007199254740991`),
+    shapeCheck: check("retained_contours_shape_check", sql`jsonb_typeof(${table.ownership})='object'
+      AND octet_length(${table.input}::text)<=131072
+      AND retained_attempt_contour_inventory_valid(${table.input},${table.objects})`),
+  }),
+);
+
+/** Private immutable original-media metadata attested by the already registered
+ * worker. These fields are result provenance, not physical/numerical settings,
+ * raw evidence, accepted CFD, public media, or scheduling authority. */
+export const retainedContourSources = pgTable(
+  "retained_contour_sources",
+  {
+    resultAttemptId: uuid("result_attempt_id").primaryKey(),
+    version: smallint("version").notNull().default(1),
+    campaignId: uuid("campaign_id").notNull().references(() => simCampaigns.id),
+    resultId: uuid("result_id").notNull().references(() => results.id),
+    simJobId: uuid("sim_job_id").notNull().references(() => simJobs.id),
+    executionToken: uuid("execution_token").notNull().references(() => progressiveCfdAttempts.token),
+    solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id),
+    promiseId: uuid("promise_id").notNull().references(() => syncSweepPromises.id),
+    sourceInstanceId: text("source_instance_id").notNull(),
+    remoteResultId: uuid("remote_result_id").notNull(),
+    remoteResultAttemptId: uuid("remote_result_attempt_id").notNull(),
+    sequence: bigint("sequence", { mode: "number" }).notNull(),
+    pointContentSignature: text("point_content_signature").notNull(),
+    reportContentSignature: text("report_content_signature").notNull(),
+    manifestArtifactId: uuid("manifest_artifact_id").notNull(),
+    archiveId: uuid("archive_id").notNull(),
+    brokeredUploadId: uuid("brokered_upload_id").notNull().references(() => syncBrokeredEvidenceUploads.id),
+    sourceSha256: text("source_sha256").notNull(),
+    input: jsonb("input").$type<import("./retained-attempt-contours").RetainedAttemptContourImportInput>().notNull(),
+    ownership: jsonb("ownership").$type<Record<string, unknown>>().notNull(),
+    registeredAt: timestamp("registered_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  (table) => ({
+    versionCheck: check("retained_contour_sources_version_check", sql`${table.version}=1`),
+    shaUq: unique("retained_contour_sources_sha_uq").on(table.sourceSha256),
+    remoteUq: unique("retained_contour_sources_remote_uq").on(table.sourceInstanceId, table.remoteResultAttemptId),
+    attemptOwnerFk: foreignKey({ name: "retained_contour_sources_attempt_owner_fk",
+      columns: [table.resultAttemptId, table.resultId], foreignColumns: [resultAttempts.id, resultAttempts.resultId] }),
+    receiptFk: foreignKey({ name: "retained_contour_sources_receipt_fk",
+      columns: [table.simJobId, table.pointContentSignature],
+      foreignColumns: [progressiveRemoteEvidenceReceipts.simJobId, progressiveRemoteEvidenceReceipts.pointContentSignature] }),
+    pointFk: foreignKey({ name: "retained_contour_sources_point_fk",
+      columns: [table.simJobId, table.sequence, table.pointContentSignature],
+      foreignColumns: [progressiveRemoteReportSources.simJobId, progressiveRemoteReportSources.sequence, progressiveRemoteReportSources.pointContentSignature] }),
+    manifestFk: foreignKey({ name: "retained_contour_sources_manifest_fk",
+      columns: [table.manifestArtifactId, table.resultAttemptId, table.resultId],
+      foreignColumns: [solverEvidenceArtifacts.id, solverEvidenceArtifacts.resultAttemptId, solverEvidenceArtifacts.resultId] }),
+    archiveFk: foreignKey({ name: "retained_contour_sources_archive_fk", columns: [table.archiveId, table.resultAttemptId],
+      foreignColumns: [solverEvidenceArchives.id, solverEvidenceArchives.resultAttemptId] }),
+    signaturesCheck: check("retained_contour_sources_signatures_check", sql`${table.sourceSha256} ~ '^[0-9a-f]{64}$'
+      AND ${table.pointContentSignature} ~ '^[0-9a-f]{64}$' AND ${table.reportContentSignature} ~ '^[0-9a-f]{64}$'`),
+    instanceCheck: check("retained_contour_sources_instance_check", sql`${table.sourceInstanceId} ~ '^[A-Za-z0-9._:-]{1,200}$'
+      AND ${table.sequence} BETWEEN 1 AND 9007199254740991`),
+    shapeCheck: check("retained_contour_sources_shape_check", sql`jsonb_typeof(${table.ownership})='object'
+      AND retained_contour_source_input_valid(${table.input})`),
   }),
 );

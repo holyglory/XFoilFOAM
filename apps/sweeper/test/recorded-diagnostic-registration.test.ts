@@ -10,7 +10,7 @@ import * as schema from "@aerodb/db/schema";
 import { ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS } from "@aerodb/engine-client";
 import type { RecordedDiagnosticRegistrationOptions } from "../src/recorded-diagnostic-registration";
 import {
-  diagnosticGeneration, diagnosticSha, register, withRecordedRegistrationFixture,
+  diagnosticGeneration, diagnosticSha, register, withMh44RecordedRegistrationFixture, withRecordedRegistrationFixture,
   type RecordedRegistrationFixture,
 } from "./recorded-diagnostic-registration-fixture";
 
@@ -47,7 +47,11 @@ async function scientificState(f: RecordedRegistrationFixture) {
     'campaign',(SELECT to_jsonb(c) FROM sim_campaigns c WHERE c.id=${f.scope.campaignId}::uuid),
     'execution',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.sim_job_id=${f.jobId}::uuid),
     'receipts',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.attempt_token) FROM progressive_cfd_evidence e WHERE e.result_attempt_id=${f.attemptId}::uuid),
-    'stops',(SELECT to_jsonb(s) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id=${f.jobId}::uuid)
+    'stops',(SELECT to_jsonb(s) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id=${f.jobId}::uuid),
+    'remoteReceipts',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.point_content_signature) FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=${f.jobId}::uuid),
+    'remoteReports',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_remote_reports r WHERE r.sim_job_id=${f.jobId}::uuid),
+    'remoteSources',(SELECT jsonb_agg(to_jsonb(s) ORDER BY s.point_content_signature) FROM progressive_remote_report_sources s WHERE s.sim_job_id=${f.jobId}::uuid),
+    'dispatch',(SELECT to_jsonb(d) FROM progressive_remote_dispatches d WHERE d.sim_job_id=${f.jobId}::uuid)
   ) AS value`);
   return row.value;
 }
@@ -109,11 +113,213 @@ function queuedOwnerDrift(f: RecordedRegistrationFixture, row: string): SQL {
   throw new Error(`Unknown queued owner drift: ${row}`);
 }
 
+async function replaceMh44StopWithWrongJob(f: RecordedRegistrationFixture) {
+  const wrongJobId = randomUUID();
+  const [stop] = await f.db.execute(sql`SELECT * FROM progressive_cfd_execution_stops WHERE sim_job_id=${f.jobId}::uuid`);
+  const proof = { ...(stop.proof as Record<string, unknown>), job_id: wrongJobId };
+  await f.db.execute(sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${f.jobId}::uuid`);
+  await f.db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at,acknowledged_at)
+    VALUES(${stop.sim_job_id}::uuid,${stop.engine_job_id},${stop.epoch_id}::uuid,${JSON.stringify(proof)}::jsonb,
+      ${analysisContentHash(proof)},${new Date(String(stop.observed_at)).toISOString()}::timestamptz,
+      ${new Date(String(stop.acknowledged_at)).toISOString()}::timestamptz)`);
+}
+
+async function replaceMh44Receipt(f: RecordedRegistrationFixture, patch: SQL) {
+  await f.db.execute(sql`WITH original AS (DELETE FROM progressive_remote_evidence_receipts
+      WHERE result_attempt_id=${f.attemptId}::uuid RETURNING to_jsonb(progressive_remote_evidence_receipts) AS value)
+    INSERT INTO progressive_remote_evidence_receipts
+    SELECT (jsonb_populate_record(NULL::progressive_remote_evidence_receipts, original.value || ${patch})).* FROM original`);
+}
+
 describe("recorded diagnostic registration against PostgreSQL", () => {
+  it("registers the two rejected MH44 cells from one completed seven-angle remote execution without changing acceptance or ownership", async () => {
+    await withMh44RecordedRegistrationFixture(client.db, async f => {
+      const science = await scientificState(f), media = await mediaState(f), secondaryMedia = await mediaState(f.secondary);
+      const [job] = await f.db.execute(sql`SELECT status,engine_state,"ingestedAt" IS NOT NULL AS ingested
+        FROM sim_jobs WHERE id=${f.jobId}::uuid`);
+      expect(job).toMatchObject({ status: "done", engine_state: "completed", ingested: true });
+      const [attempts] = await f.db.execute(sql`SELECT count(*)::int AS count,
+        bool_and(status='failed' OR status='done') AS terminal,
+        bool_and(cl > '-Infinity'::float8 AND cl < 'Infinity'::float8 AND cd > '-Infinity'::float8 AND cd < 'Infinity'::float8
+          AND cm > '-Infinity'::float8 AND cm < 'Infinity'::float8) AS finite
+        FROM result_attempts WHERE sim_job_id=${f.jobId}::uuid`);
+      expect(attempts).toMatchObject({ count: 7, terminal: true, finite: true });
+      const cells = await f.db.execute(sql`SELECT r.id AS result_id,r.status,r.source,r.sim_job_id,r.engine_job_id,
+          r.cl AS result_cl,r.cd AS result_cd,r.cm AS result_cm,r.current_result_attempt_id,
+          r.current_result_interpretation_id,r.current_canonical_selection_id,a.id AS attempt_id,a.status AS attempt_status,
+          a.source AS attempt_source,a.valid_for_polar,a.unsteady,a.sim_job_id AS attempt_sim_job_id,
+          a.engine_job_id AS attempt_engine_job_id,a.cl AS attempt_cl,a.cd AS attempt_cd,a.cm AS attempt_cm
+        FROM results r JOIN result_attempts a ON a.result_id=r.id
+        WHERE a.id IN (${f.attemptId}::uuid,${f.secondary.attemptId}::uuid) ORDER BY a.aoa_deg`);
+      expect(cells).toHaveLength(2);
+      expect(cells).toEqual(expect.arrayContaining([
+        expect.objectContaining({ result_id: f.resultId, status: "pending", source: "queued", sim_job_id: null, engine_job_id: null,
+          result_cl: null, result_cd: null, result_cm: null, current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null, attempt_id: f.attemptId,
+          attempt_status: "failed", attempt_source: "queued", valid_for_polar: false, unsteady: true,
+          attempt_sim_job_id: f.jobId, attempt_engine_job_id: f.jobId, attempt_cl: -0.4, attempt_cd: 0.02, attempt_cm: -0.03 }),
+        expect.objectContaining({ result_id: f.secondary.resultId, status: "pending", source: "queued", sim_job_id: null, engine_job_id: null,
+          result_cl: null, result_cd: null, result_cm: null, current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null, attempt_id: f.secondary.attemptId,
+          attempt_status: "failed", attempt_source: "queued", valid_for_polar: false, unsteady: true,
+          attempt_sim_job_id: f.jobId, attempt_engine_job_id: f.jobId, attempt_cl: -0.51, attempt_cd: 0.031, attempt_cm: -0.08 }),
+      ]));
+      const quality = await f.db.execute(sql`SELECT result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,
+          classifier_version,state,region,confidence,reasons,superseded_by_result_id
+        FROM result_classifications WHERE result_id IN (${f.resultId}::uuid,${f.secondary.resultId}::uuid)
+          OR result_attempt_id IN (${f.attemptId}::uuid,${f.secondary.attemptId}::uuid) ORDER BY result_id NULLS FIRST,result_attempt_id NULLS FIRST`);
+      expect(quality).toEqual(expect.arrayContaining([
+        expect.objectContaining({ result_id: null, result_attempt_id: f.attemptId, aoa_deg: -4, regime: "urans",
+          classifier_version: "fidelity-ladder-v9", state: "rejected", superseded_by_result_id: null, reasons: ["failed-solver"] }),
+        expect.objectContaining({ result_id: f.resultId, result_attempt_id: null, aoa_deg: -4, regime: null,
+          classifier_version: "fidelity-ladder-v9", state: "rejected", superseded_by_result_id: null,
+          reasons: ["not-solved", "missing-coefficients", "not-converged"] }),
+        expect.objectContaining({ result_id: null, result_attempt_id: f.secondary.attemptId, aoa_deg: -5, regime: "urans",
+          classifier_version: "fidelity-ladder-v9", state: "rejected", superseded_by_result_id: null, reasons: ["failed-solver"] }),
+        expect.objectContaining({ result_id: f.secondary.resultId, result_attempt_id: null, aoa_deg: -5, regime: null,
+          classifier_version: "fidelity-ladder-v9", state: "rejected", superseded_by_result_id: null,
+          reasons: ["not-solved", "missing-coefficients", "not-converged"] }),
+      ]));
+      const [receiptState] = await f.db.execute(sql`SELECT count(*)::int AS count,
+          bool_and(NOT storage_only) AS all_nonstorage,
+          bool_and(result_attempt_id IN (${f.attemptId}::uuid,${f.secondary.attemptId}::uuid)) AS exact_attempts,
+          bool_and(remote_result_id NOT IN (${f.resultId}::uuid,${f.secondary.resultId}::uuid)) AS remote_result_aliases,
+          bool_and(remote_result_attempt_id NOT IN (${f.attemptId}::uuid,${f.secondary.attemptId}::uuid)) AS remote_attempt_aliases,
+          bool_and(source.aoa_deg IN (-5,-4) AND source.case_slug IS NOT NULL
+            AND report.content_signature ~ '^[a-f0-9]{64}$' AND report.report->>'executionId'=${f.jobId}) AS signed_report_sources
+        FROM progressive_remote_evidence_receipts receipt
+        JOIN progressive_remote_reports report ON report.sim_job_id=receipt.sim_job_id AND report.sequence=receipt.sequence
+        JOIN progressive_remote_report_sources source ON source.sim_job_id=receipt.sim_job_id AND source.sequence=receipt.sequence
+          AND source.point_content_signature=receipt.point_content_signature
+        WHERE receipt.sim_job_id=${f.jobId}::uuid`);
+      expect(receiptState).toMatchObject({ count: 2, all_nonstorage: true, exact_attempts: true, remote_result_aliases: true,
+        remote_attempt_aliases: true, signed_report_sources: true });
+      const [owners] = await f.db.execute(sql`SELECT count(*)::int AS count,
+          bool_and(execution.outcome='failed' AND execution.active_seconds>0 AND execution.finished_at IS NOT NULL) AS failed_owners,
+          bool_and(unit.state='gap' AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL) AS unleased,
+          bool_and(work.stage=3) AS precise
+        FROM progressive_cfd_attempts execution JOIN progressive_cfd_units unit ON unit.id=execution.unit_id
+          JOIN progressive_work work ON work.id=unit.work_id
+        WHERE execution.sim_job_id=${f.jobId}::uuid AND unit.aoa_deg IN (-5,-4)`);
+      expect(owners).toMatchObject({ count: 2, failed_owners: true, unleased: true, precise: true });
+      expect(await f.db.execute(sql`SELECT count(*)::int AS count FROM result_media_repairs
+        WHERE result_id IN (${f.resultId}::uuid,${f.secondary.resultId}::uuid)`)).toEqual([{ count: 0 }]);
+      expect(f.input.proof.expectedSourceTimes).toHaveLength(27);
+      expect(f.secondary.input.proof.expectedSourceTimes).toHaveLength(25);
+
+      const rejectedBefore = await f.db.execute(sql`SELECT a.id,a.valid_for_polar,r.current_result_attempt_id,
+          EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id AND c.state='accepted') AS accepted_attempt,
+          EXISTS(SELECT FROM result_classifications c WHERE c.result_id=r.id AND c.state='accepted') AS accepted_result
+        FROM result_attempts a JOIN results r ON r.id=a.result_id
+        WHERE a.id IN (${f.attemptId}::uuid,${f.secondary.attemptId}::uuid) ORDER BY a.id`);
+      expect(rejectedBefore).toEqual(expect.arrayContaining([
+        expect.objectContaining({ valid_for_polar: false, current_result_attempt_id: null, accepted_attempt: false, accepted_result: false }),
+      ]));
+      expect(f.selectedResultId).not.toBe(f.resultId);
+      expect(f.selectedResultId).not.toBe(f.secondary.resultId);
+
+      const preview = await register(f), secondaryPreview = await register(f.secondary);
+      for (const [candidate, plan, count, duration] of [[f, preview, 27, 27 / 5], [f.secondary, secondaryPreview, 25, 25 / 5]] as const) {
+        expect(plan).toMatchObject({ mode: "dry-run", idempotent: false, plan: { resultId: candidate.resultId, attemptId: candidate.attemptId,
+          frameCount: count, renderProfileKey: `diagnostic:v1:${candidate.attemptId}:${plan.plan.checkedMediaSha256}` } });
+        expect(plan.plan.files).toHaveLength(16);
+        expect(new Set(plan.plan.files.map(file => file.field))).toEqual(new Set([
+          "velocity_magnitude", "velocity_x", "velocity_y", "pressure", "pressure_coefficient", "vorticity",
+          "turbulent_kinetic_energy", "turbulent_viscosity",
+        ]));
+        expect(plan.plan.files.filter(file => file.kind === "image")).toHaveLength(8);
+        expect(plan.plan.files.filter(file => file.kind === "video")).toHaveLength(8);
+        expect(plan.plan.files.filter(file => file.kind === "video").every(file => file.frameCount === count && file.durationS === duration)).toBe(true);
+        expect(candidate.putFile).not.toHaveBeenCalled();
+      }
+      expect(f.verify).toHaveBeenCalledTimes(1); expect(f.secondary.verify).toHaveBeenCalledTimes(1);
+      expect(f.verify).toHaveBeenCalledWith(expect.objectContaining({ remote: f.remote }), { timeoutMs: ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS });
+      expect(f.secondary.verify).toHaveBeenCalledWith(expect.objectContaining({ remote: f.secondary.remote }), { timeoutMs: ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS });
+      expect(await scientificState(f)).toEqual(science); expect(await mediaState(f)).toEqual(media); expect(await mediaState(f.secondary)).toEqual(secondaryMedia);
+
+      const registered = await register(f, { mode: "apply", expectedSignature: preview.plan.signature });
+      const secondaryRegistered = await register(f.secondary, { mode: "apply", expectedSignature: secondaryPreview.plan.signature });
+      expect(registered.idempotent).toBe(false); expect(secondaryRegistered.idempotent).toBe(false);
+      expect(registered.media).toHaveLength(16); expect(secondaryRegistered.media).toHaveLength(16);
+      expect(f.putFile).toHaveBeenCalledTimes(32); expect(f.reads).toHaveLength(32);
+      expect(await mediaState(f)).not.toEqual(media); expect(await mediaState(f.secondary)).not.toEqual(secondaryMedia);
+      expect(await scientificState(f)).toEqual(science);
+      const rejectedAfter = await f.db.execute(sql`SELECT a.id,a.valid_for_polar,r.current_result_attempt_id,
+          EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id AND c.state='accepted') AS accepted_attempt,
+          EXISTS(SELECT FROM result_classifications c WHERE c.result_id=r.id AND c.state='accepted') AS accepted_result
+        FROM result_attempts a JOIN results r ON r.id=a.result_id
+        WHERE a.id IN (${f.attemptId}::uuid,${f.secondary.attemptId}::uuid) ORDER BY a.id`);
+      expect(rejectedAfter).toEqual(rejectedBefore);
+    });
+  });
+
+  it.each([
+    ["accepted result verdict", async (f: RecordedRegistrationFixture & { secondary: RecordedRegistrationFixture }) =>
+      f.db.execute(sql`UPDATE result_classifications SET state='accepted'
+        WHERE result_id=${f.resultId}::uuid AND result_attempt_id IS NULL`)],
+    ["other-version result verdict", async (f: RecordedRegistrationFixture & { secondary: RecordedRegistrationFixture }) =>
+      f.db.execute(sql`UPDATE result_classifications SET classifier_version='fidelity-ladder-v8'
+        WHERE result_id=${f.resultId}::uuid AND result_attempt_id IS NULL`)],
+    ["changed attempt classification ownership", async (f: RecordedRegistrationFixture & { secondary: RecordedRegistrationFixture }) => {
+      await f.db.execute(sql`DELETE FROM result_classifications WHERE result_id=${f.resultId}::uuid AND result_attempt_id IS NULL`);
+      await f.db.execute(sql`UPDATE result_classifications SET result_id=${f.resultId}::uuid
+        WHERE result_attempt_id=${f.attemptId}::uuid`);
+    }],
+    ["ambiguous result verdict", async (f: RecordedRegistrationFixture & { secondary: RecordedRegistrationFixture }) =>
+      f.db.execute(sql`UPDATE result_classifications SET reasons=ARRAY['not-solved','missing-coefficients','not-converged','ambiguous']::text[]
+        WHERE result_id=${f.resultId}::uuid AND result_attempt_id IS NULL`)],
+    ["current result pointer", async (f: RecordedRegistrationFixture & { secondary: RecordedRegistrationFixture }) =>
+      f.db.execute(sql`UPDATE results SET current_result_attempt_id=${f.attemptId}::uuid WHERE id=${f.resultId}::uuid`)],
+    ["wrong execution-stop job proof", async (f: RecordedRegistrationFixture & { secondary: RecordedRegistrationFixture }) =>
+      replaceMh44StopWithWrongJob(f)],
+  ] as const)("refuses MH44 registration after %s without changing evidence or media", async (_label, mutate) => {
+    await withMh44RecordedRegistrationFixture(client.db, async f => {
+      await mutate(f);
+      await assertRefusedWithoutWrites(f, {}, /Recorded diagnostic registration refused:/);
+      expect(f.verify).not.toHaveBeenCalled(); expect(f.putFile).not.toHaveBeenCalled();
+      const [rejected] = await f.db.execute(sql`SELECT a.valid_for_polar,r.current_result_attempt_id,
+          EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id AND c.state='accepted') AS accepted_attempt,
+          EXISTS(SELECT FROM result_classifications c WHERE c.result_id=r.id AND c.state='accepted') AS accepted_result
+        FROM result_attempts a JOIN results r ON r.id=a.result_id WHERE a.id=${f.attemptId}::uuid`);
+      expect(rejected.valid_for_polar).toBe(false);
+      if (_label !== "current result pointer") expect(rejected.current_result_attempt_id).toBeNull();
+      expect(rejected.accepted_attempt).toBe(false); expect(rejected.accepted_result).toBe(_label === "accepted result verdict");
+    });
+  });
+
+  it.each(["attempt rejection", "result placeholder", "signed progressive receipt"])("rechecks the MH44 %s after uploads before committing media", async drift => {
+    await withMh44RecordedRegistrationFixture(client.db, async f => {
+      const preview = await register(f), before = await mediaState(f), upload = f.putFile.getMockImplementation()!;
+      let changed = false, science: unknown;
+      f.putFile.mockImplementation(async input => {
+        const object = await upload(input);
+        if (!changed) {
+          changed = true;
+          if (drift === "attempt rejection") await f.db.execute(sql`UPDATE result_classifications
+            SET reasons=ARRAY['changed-after-preview']::text[] WHERE result_attempt_id=${f.attemptId}::uuid`);
+          else if (drift === "result placeholder") await f.db.execute(sql`UPDATE result_classifications
+            SET reasons=ARRAY['changed-after-preview']::text[] WHERE result_id=${f.resultId}::uuid AND result_attempt_id IS NULL`);
+          else await replaceMh44Receipt(f, sql`jsonb_build_object('remote_result_id',${randomUUID()}::text)`);
+          science = await scientificState(f);
+        }
+        return object;
+      });
+      const refusal = drift === "result placeholder"
+        ? "Recorded diagnostic registration refused: partial completed URANS requires an unselected result without a conflicting verdict"
+        : "Recorded diagnostic registration refused: owner, selection, setup, provenance or original evidence changed since preview";
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(refusal);
+      expect(changed).toBe(true); expect(f.putFile).toHaveBeenCalledTimes(preview.plan.files.length);
+      expect(f.reads).toHaveLength(preview.plan.files.length);
+      expect(await mediaState(f)).toEqual(before); expect(await scientificState(f)).toEqual(science);
+    });
+  });
+
   it("previews an exact public failed attempt without uploads, scientific writes, or rendering", async () => {
     await withRecordedRegistrationFixture(client.db, async f => {
       const science = await scientificState(f), media = await mediaState(f);
       expect(f.selectedJobId).not.toBe(f.jobId);
+      // Keep the private AG09/native proof's unclassified attempt path
+      // distinct from the MH44 partial queued classification path below.
+      expect(await f.db.execute(sql`SELECT count(*)::int AS count FROM result_classifications
+        WHERE result_attempt_id=${f.attemptId}::uuid`)).toEqual([{ count: 0 }]);
       expect(science).toMatchObject({
         results: [{ id: f.resultId, current_result_attempt_id: f.selectedAttemptId, sim_job_id: f.selectedJobId, engine_job_id: f.selectedJobId }],
         attempts: expect.arrayContaining([
@@ -430,7 +636,8 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         }
         return object;
       });
-      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(/changed since preview|no classification\/repair/);
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature }))
+        .rejects.toThrow(/changed since preview|compatible classification and no repair is required/);
       expect(changed).toBe(true); expect(f.putFile).toHaveBeenCalledTimes(preview.plan.files.length);
       expect(await mediaState(f)).toEqual(before); expect(await scientificState(f)).toEqual(science);
       if (drift === "repair claim") expect(await f.db.select().from(schema.resultMediaRepairs).where(eq(schema.resultMediaRepairs.resultId, f.resultId)))

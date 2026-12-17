@@ -117,6 +117,11 @@ export interface ClosedProgressiveBackend {
 type KeptImage = {
   currentImage?: MediaFile & { id: string; attemptId: string; legend: Record<string, unknown> | null };
   regime?: "urans";
+  // Omitted only for the original instantaneous-PNG contract. Keeping that
+  // spelling preserves already-issued native plans and media receipts.
+  kind?: "image" | "video";
+  role?: "instantaneous" | "mean";
+  mimeType?: "image/png" | "video/mp4";
   id: string;
   resultId: string;
   attemptId: string;
@@ -131,6 +136,22 @@ type KeptImage = {
   legend: Record<string, unknown> | null;
 };
 type MediaFile = { path: string; sha256: string; byteSize: number };
+
+function keptMediaType(row: KeptImage) {
+  if (row.kind === undefined && row.role === undefined && row.mimeType === undefined)
+    return { kind: "image", role: "instantaneous", mimeType: "image/png" } as const;
+  if (row.kind === "image" && (row.role === "instantaneous" || row.role === "mean") && row.mimeType === "image/png")
+    return { kind: row.kind, role: row.role, mimeType: row.mimeType };
+  if (row.kind === "video" && row.role === "instantaneous" && row.mimeType === "video/mp4")
+    return { kind: row.kind, role: row.role, mimeType: row.mimeType };
+  throw Error("Unknown or incomplete retained media kind, role or MIME type");
+}
+
+function keptMediaName(row: KeptImage) {
+  const media = keptMediaType(row);
+  if (!/^[a-z][a-z0-9_]*$/.test(row.field)) throw Error("Invalid retained media field");
+  return row.field + (media.kind === "video" ? ".mp4" : media.role === "mean" ? "_mean.png" : ".png");
+}
 
 function unaccountedMedia(media: readonly KeptImage[]) {
   return media.length
@@ -177,9 +198,11 @@ async function registeredImages(
       'legend',CASE WHEN ss.id IS NOT NULL THEN jsonb_build_object('mode','track','vmin',coalesce(shown.scale_vmin,ss.vmin),
         'vmax',coalesce(shown.scale_vmax,ss.vmax),'policy',coalesce(shown.scale_policy,ss.scale_policy),
         'version',coalesce(shown.color_scale_version,ss.version),'status',ss.status) END) END AS current_image,
-    a.regime AS source_regime,
+    a.regime AS source_regime,m.kind AS source_kind,m.role AS source_role,m.mime_type AS source_mime,
     (a.sim_job_id=${jobId}::uuid AND a.engine_job_id=${jobId} AND a.result_id=m.result_id AND a.regime IN ('rans','urans') AND (r.current_result_attempt_id=a.id OR shown.id IS NOT NULL)
-     AND m.storage_key LIKE ${prefix + "%"} AND m.kind='image' AND m.role='instantaneous' AND m.mime_type='image/png'
+     AND m.storage_key LIKE ${prefix + "%"}
+     AND ((m.kind='image' AND m.role IN ('instantaneous','mean') AND m.mime_type='image/png')
+       OR (m.kind='video' AND m.role='instantaneous' AND m.mime_type='video/mp4'))
      AND m.sha256~'^[a-f0-9]{64}$' AND m.byte_size>0 AND m.evidence_sha256~'^[a-f0-9]{64}$' AND m.field IS NOT NULL AND f.slug IS NOT NULL
      AND NOT EXISTS(SELECT 1 FROM result_media_storage_bindings b WHERE b.result_media_id=m.id)
      AND NOT EXISTS(SELECT 1 FROM result_media_storage_uploads u WHERE u.result_media_id=m.id)) AS ok
@@ -187,18 +210,22 @@ async function registeredImages(
     LEFT JOIN result_attempts picked ON ${checkPriorOwner}::boolean AND a.regime='urans' AND picked.id=r.current_result_attempt_id
       AND picked.result_id=m.result_id AND picked.airfoil_id=a.airfoil_id AND picked.sim_job_id<>a.sim_job_id
       AND picked.engine_job_id=picked.sim_job_id::text
-    LEFT JOIN result_media shown ON shown.result_attempt_id=picked.id AND shown.result_id=picked.result_id AND shown.field=m.field
+    LEFT JOIN result_media shown ON m.kind='image' AND m.role='instantaneous' AND m.mime_type='image/png'
+      AND shown.result_attempt_id=picked.id AND shown.result_id=picked.result_id AND shown.field=m.field
       AND shown.kind='image' AND shown.role='instantaneous' AND shown.mime_type='image/png' AND shown.byte_size BETWEEN 1 AND 134217728
       AND shown.sha256~'^[a-f0-9]{64}$' AND shown.storage_key LIKE 'jobs/'||picked.engine_job_id||'/%'
     LEFT JOIN field_color_scales ss ON ss.id=shown.color_scale_id
     LEFT JOIN airfoils f ON f.id=a.airfoil_id LEFT JOIN field_color_scales s ON s.id=m.color_scale_id WHERE ${selected} ORDER BY m.id LIMIT 257`);
-  if (rows.length > 256) throw Error("The named job exceeds 256 registered instantaneous PNGs");
+  if (rows.length > 256) throw Error("The named job exceeds 256 registered media files");
   if (rows.some((r) => r.ok !== true) || new Set(rows.map((r) => r.id)).size !== rows.length)
     throw Error(
-      "Keep-set requires a bounded inventory of exact current-job instantaneous PNG rows",
+      "Keep-set requires a bounded inventory of exact current-job PNG/MP4 media rows",
     );
-  return rows.map(({ ok, source_regime, current_image, ...r }) => ({
+  return rows.map(({ ok, source_regime, source_kind, source_role, source_mime, current_image, ...r }) => ({
     ...r, ...(current_image ? { currentImage: current_image } : {}), ...(source_regime === "urans" ? { regime: "urans" } : {}),
+    ...(source_kind === "image" && source_role === "instantaneous" ? {} : {
+      kind: source_kind, role: source_role, mimeType: source_mime,
+    }),
   } as unknown as KeptImage));
 }
 
@@ -264,7 +291,12 @@ async function readStoredFile(
     throw Error("File route returned different bytes");
 }
 
-type DisplayedImages = Record<string, { kind?: string; url?: string; imageUrl?: string; scale?: unknown }>;
+type DisplayedImages = Record<string, {
+  kind?: string; url?: string; imageUrl?: string; meanUrl?: string; videoUrl?: string; scale?: unknown;
+  id?: string; resultId?: string; resultAttemptId?: string; mimeType?: string; sha256?: string;
+  byteSize?: number; evidenceSha256?: string; imageId?: string; meanId?: string; videoId?: string;
+  imageMimeType?: string; meanMimeType?: string; videoMimeType?: string;
+}>;
 
 async function readImageDetail(api: string, m: KeptImage, signal: AbortSignal, priorAttempt = false) {
   const url = new URL(`/api/airfoils/${encodeURIComponent(m.slug)}/sim`, api);
@@ -300,6 +332,31 @@ function checkDisplayedImage(shown: DisplayedImages, field: string, id: string, 
     throw Error("Displayed media link or color legend changed");
 }
 
+function checkDisplayedPlayback(shown: DisplayedImages, rows: KeptImage[]) {
+  const first = rows[0]!;
+  const entry = shown[first.field];
+  const image = rows.find(row => keptMediaType(row).kind === "image" && keptMediaType(row).role === "instantaneous");
+  const mean = rows.find(row => keptMediaType(row).role === "mean");
+  const video = rows.find(row => keptMediaType(row).kind === "video");
+  const primary = video ?? image ?? mean!;
+  if (!entry || entry.kind !== keptMediaType(primary).kind || entry.id !== primary.id ||
+      entry.url !== `/api/result-media/${primary.id}` || entry.resultId !== primary.resultId ||
+      entry.resultAttemptId !== primary.attemptId || entry.mimeType !== keptMediaType(primary).mimeType ||
+      entry.sha256 !== primary.sha256 || entry.byteSize !== primary.byteSize || entry.evidenceSha256 !== primary.evidenceSha256 ||
+      rows.some(row => canonicalAnalysisJson(entry.scale ?? null) !== canonicalAnalysisJson(row.legend)))
+    throw Error("Displayed media link or color legend changed");
+  for (const [url, id, mime, row] of [
+    ["imageUrl", "imageId", "imageMimeType", image],
+    ["meanUrl", "meanId", "meanMimeType", mean],
+    ["videoUrl", "videoId", "videoMimeType", video],
+  ] as const) {
+    if (row ? entry[url] !== `/api/result-media/${row.id}` || entry[id] !== row.id ||
+        entry[mime] !== keptMediaType(row).mimeType :
+        entry[url] !== undefined || entry[id] !== undefined || entry[mime] !== undefined)
+      throw Error("Displayed media link or color legend changed");
+  }
+}
+
 async function readKeptMedia(
   id: string,
   media: KeptImage[],
@@ -316,27 +373,33 @@ async function readKeptMedia(
         plan.workingPaths.length !== plan.files)
   )
     throw Error(
-      "Native peer omitted the protected image or working-file inventory",
+      "Native peer omitted the protected media or working-file inventory",
     );
-  const expectedPaths = new Set<string>();
-  const uransFields = new Set<string>();
+  const expectedPaths = new Map<string, string>();
+  const nativeMedia = new Map<string, string>();
+  const registered = new Set<string>();
   for (const row of media) {
+    const type = keptMediaType(row);
     const suffix = "/evidence/scaled_media/";
     const prefixLength = row.path.lastIndexOf(suffix);
-    const nativeSuffix = "/images/" + row.field + ".png";
+    const name = keptMediaName(row);
+    const nativeSuffix = "/images/" + name;
     const base = prefixLength >= 0 ? row.path.slice(0, prefixLength) :
-      row.regime === "urans" && row.path.endsWith(nativeSuffix) ? row.path.slice(0, -nativeSuffix.length) : null;
-    if (!base) throw Error("Registered image is outside its signed point media directories");
+      row.path.endsWith(nativeSuffix) ? row.path.slice(0, -nativeSuffix.length) : null;
+    if (!base || !row.path.endsWith("/" + name)) throw Error("Registered media is outside its signed point media directories");
     const native = base + nativeSuffix;
     if (expectedPaths.has(row.path) || expectedPaths.has(native)) throw Error("Overlapping registered point images");
-    expectedPaths.add(native);
-    expectedPaths.add(row.path);
-    if (row.regime === "urans") uransFields.add(base + nativeSuffix);
+    const identity = JSON.stringify([row.attemptId, row.field, type.kind, type.role]);
+    if (registered.has(identity)) throw Error("Ambiguous registered point media role");
+    registered.add(identity);
+    expectedPaths.set(native, type.mimeType);
+    expectedPaths.set(row.path, type.mimeType);
+    nativeMedia.set(native, type.mimeType);
   }
   for (const file of plan.mediaFiles) {
-    const previous = /^(cases\/[^/]+\/[^/]+)\/evidence\/scaled_media\/default_v1_zoom2\/v[0-9]+\/([^/]+\.png)$/.exec(file.path);
-    if (previous && uransFields.has(previous[1] + "/images/" + previous[2]))
-      expectedPaths.add(file.path);
+    const previous = /^(cases\/.+)\/evidence\/scaled_media\/default_v1_zoom2\/v[0-9]+\/([^/]+)$/.exec(file.path);
+    const mime = previous ? nativeMedia.get(previous[1] + "/images/" + previous[2]) : undefined;
+    if (mime) expectedPaths.set(file.path, mime);
   }
   if (
     plan.mediaFiles.length !== expectedPaths.size ||
@@ -351,20 +414,26 @@ async function readKeptMedia(
   const api = "http://node-api:4000";
   const engine = new URL(process.env.ENGINE_URL ?? "http://api:8000");
   const files = new Map<string, MediaFile>();
+  let totalBytes = 0;
   for (const f of plan.mediaFiles) {
     if (
       files.has(f.path) ||
       !f.path.startsWith("cases/") ||
-      f.path.split("/").some((s) => !s || s === "." || s === "..") ||
+      f.path.split("/").some((s) => !s || s === "." || s === ".." || s.includes("\\")) ||
       !/^[a-f0-9]{64}$/.test(f.sha256) ||
       !Number.isSafeInteger(f.byteSize) ||
       f.byteSize <= 0
     )
-      throw Error("Invalid protected native image identity");
+      throw Error("Invalid protected native media identity");
+    totalBytes += f.byteSize;
+    if (totalBytes > 128 * 1024 ** 2) throw Error("Retained media inventory exceeds the bounded byte budget");
     files.set(f.path, f);
+  }
+  for (const f of plan.mediaFiles) {
     const path = f.path.split("/").map(encodeURIComponent).join("/");
-    await readStoredFile(new URL(`/jobs/${id}/files/${path}`, engine), f, signal);
-    await readStoredFile(new URL(`/api/media/jobs/${id}/${path}`, api), f, signal);
+    const mime = expectedPaths.get(f.path)!;
+    await readStoredFile(new URL(`/jobs/${id}/files/${path}`, engine), f, signal, mime);
+    await readStoredFile(new URL(`/api/media/jobs/${id}/${path}`, api), f, signal, mime);
   }
   const results = new Map<string, DisplayedImages>();
   const priorDetails = new Map<string, DisplayedImages | null>();
@@ -386,7 +455,7 @@ async function readKeptMedia(
         );
     }
     const stable = `/api/result-media/${m.id}`;
-    await readStoredFile(new URL(stable, api), file, signal);
+    await readStoredFile(new URL(stable, api), file, signal, keptMediaType(m).mimeType);
     let displayed = results.get(m.resultId);
     if (!displayed) {
       const current = await readImageDetail(api, m, signal);
@@ -395,7 +464,11 @@ async function readKeptMedia(
       results.set(m.resultId, current);
     }
     const selected = m.currentImage ?? m;
-    checkDisplayedImage(displayed, m.field, selected.id, selected.legend);
+    const siblings = media.filter(row => row.attemptId === m.attemptId && row.field === m.field);
+    if (siblings.some(row => row.kind !== undefined)) {
+      if (siblings.some(row => row.currentImage)) throw Error("Playback media is not the exact current attempt");
+      checkDisplayedPlayback(displayed, siblings);
+    } else checkDisplayedImage(displayed, m.field, selected.id, selected.legend);
     if (m.currentImage) {
       await readStoredFile(new URL(`/api/result-media/${m.currentImage.id}`, api), m.currentImage, signal);
       // Pin the old attempt's actual visibility even when the public campaign
@@ -691,6 +764,9 @@ function pointImages(
   manifestSha: string,
 ) {
   const kept = media.filter((m) => m.attemptId === attempt);
+  const nativeDirectory = directory.endsWith("/evidence")
+    ? directory.slice(0, -"/evidence".length) + "/images/"
+    : null;
   if (
     media.length &&
     ((!kept.length && regime !== "urans") ||
@@ -699,14 +775,8 @@ function pointImages(
           m.resultId !== result ||
           m.evidenceSha256 !== manifestSha ||
           !(
-            m.path.startsWith(directory + "/scaled_media/") ||
-            (regime === "urans" &&
-              directory.endsWith("/evidence") &&
-              m.path ===
-                directory.slice(0, -"/evidence".length) +
-                  "/images/" +
-                  m.field +
-                  ".png")
+            (m.path.startsWith(directory + "/scaled_media/") && m.path.endsWith("/" + keptMediaName(m))) ||
+            (nativeDirectory !== null && m.path === nativeDirectory + keptMediaName(m))
           ),
       ))
   )

@@ -118,6 +118,7 @@ import {
 import type { RansRetryScope } from "./retry-plan";
 import {
   escapeNativeFailureDiagnostic,
+  escapeNativeFailureDiagnosticWarnings,
   nativeFailureEvidencePayload,
 } from "./native-failure-diagnostic";
 
@@ -1449,6 +1450,9 @@ async function insertResultAttempt(opts: {
   for (const extra of opts.extraQualityWarnings ?? []) {
     if (!warnings.includes(extra)) warnings.push(extra);
   }
+  const storedWarnings = opts.nativeFailureDiagnostic
+    ? escapeNativeFailureDiagnosticWarnings(warnings) ?? []
+    : warnings;
   const originalEvidencePayload = solverPointEvidencePayload(p, {
     fidelity,
     frameTrack: derived?.frameTrack,
@@ -1502,7 +1506,7 @@ async function insertResultAttempt(opts: {
       // stays absence). The oscillating-steady mean-stable marker is appended
       // here too (ladder contract 2), plus any caller-supplied markers
       // (replace guard).
-      qualityWarnings: warnings.length ? warnings : null,
+      qualityWarnings: storedWarnings.length ? storedWarnings : null,
       evidencePayload,
       solvedAt: new Date(),
     })
@@ -6524,8 +6528,11 @@ export async function ingestResult(opts: {
       : failed || (p.converged === false && !hasStableSteadyMean(p))
         ? (opts.failedPointErrorFallback ?? null)
         : null;
+    const pointQualityWarnings = qualityWarningsForPoint(p);
     const nativeFailureDiagnostic = failed &&
-      (p.error?.includes("\u0000") || pointError?.includes("\u0000"));
+      (p.error?.includes("\u0000") ||
+        pointError?.includes("\u0000") ||
+        pointQualityWarnings?.some((warning) => warning.includes("\u0000")));
     if (nativeFailureDiagnostic) await requireNativeDiagnosticOwner();
     const pointContext = `job ${engineJobId}, case ${p.case_slug ?? "?"}, aoa ${p.aoa_deg}`;
     const derived = {

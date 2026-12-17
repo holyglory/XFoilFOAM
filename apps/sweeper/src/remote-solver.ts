@@ -1,4 +1,6 @@
 import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
+import { withWorkerReportDeliveryReads } from "@aerodb/db/progressive-report-reader";
+import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attempt-evidence-consumer-reader";
 import { installProgressiveRetentionReader } from "@aerodb/db/progressive-remote-retention";
 import { runRemoteTransferSteps } from "./remote-transfer-steps";
@@ -6,7 +8,6 @@ import { reconcileTerminalProgressiveMirror } from "./progressive-terminal-mirro
 import { retainedCompletedWorkerResult } from "./progressive-terminal-result";
 import { activeReconcileConcurrency, runWithConcurrency } from "./reconcile";
 import { promiseRenewalRetries, remotePromiseRenewalConcurrency, renewIndependentPromises } from "./remote-promise-renewal";
-import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import {
   airfoils,
   boundaryConditions,
@@ -102,6 +103,7 @@ import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { ownReadable } from "./owned-readable";
 
 import {
@@ -3478,31 +3480,32 @@ export async function uploadBrokeredEvidenceFile(
         lastQueryOutcome = `http-${query.status}`;
         rejectUploadRedirect(query);
       } catch (queryError) {
+        transferSignal?.throwIfAborted();
         if (
           queryError instanceof TerminalEvidenceUploadError ||
           rejectedRedirect(queryError)
         )
           throw queryError;
         lastQueryOutcome = transportFailure(queryError);
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(4_000, 250 * 2 ** transientFailures)),
-        );
+        await delay(Math.min(4_000, 250 * 2 ** transientFailures), undefined, { signal: transferSignal })
+          .catch(error => { transferSignal?.throwIfAborted(); throw error; });
         continue;
       }
+      transferSignal?.throwIfAborted();
       if (query.status === 308) {
         offset = resumableOffset(query);
         continue;
       }
       const payload = await query.json().catch(() => null);
+      transferSignal?.throwIfAborted();
       if (query.ok) {
         const generation = completedUploadGeneration(query, payload);
         if (generation) return generation;
       }
       if (query.status === 404 || query.status === 410)
         throw new Error("GCS resumable evidence upload capability expired");
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.min(4_000, 250 * 2 ** transientFailures)),
-      );
+      await delay(Math.min(4_000, 250 * 2 ** transientFailures), undefined, { signal: transferSignal })
+        .catch(error => { transferSignal?.throwIfAborted(); throw error; });
     }
   }
   throw new Error("GCS resumable upload ended without a generation");
@@ -4981,14 +4984,28 @@ export async function processRestartableRemotePrecalcCheckpoint(
   return false;
 }
 
-export async function deliverNextProgressiveWorkerArchive(
+export function deliverNextProgressiveWorkerArchive(
   db: DB,
   engine: EngineClient,
+  options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
+  return withWorkerReportDeliveryReads(db, () => deliverProgressiveWorkerArchive(db, engine, options.signal), {
+    ...options,
+    observe: measureRemoteReconciliationStep,
+  });
+}
+
+async function deliverProgressiveWorkerArchive(
+  db: DB,
+  engine: EngineClient,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
   const claim = await claimProgressiveWorkerArchive(db);
   if (!claim) return false;
   let transferLease: RemotePromiseTransferLease | null = null;
   try {
+    signal?.throwIfAborted();
     const [settings] = await db
       .select()
       .from(syncApiSettings)
@@ -5100,6 +5117,7 @@ export async function deliverNextProgressiveWorkerArchive(
       },
     ];
     await preflightMultipartUploads(uploads);
+    signal?.throwIfAborted();
     transferLease = await startRemotePromiseTransferLease(
       db,
       engine,
@@ -5109,19 +5127,21 @@ export async function deliverNextProgressiveWorkerArchive(
       { renewUpstreamPromise: false },
     );
     const lease = transferLease;
-    const admitted = archiveAdmissionRetry(lease);
+    const transferSignal = signal ? AbortSignal.any([lease.signal, signal]) : lease.signal;
+    const admitted = archiveAdmissionRetry({ signal: transferSignal, throwIfFailed: () => lease.throwIfFailed() });
     const request = async (step: "issue" | "verify" | "custody", path: string, payload: unknown, timeout: number) => {
-      const signal = AbortSignal.any([lease.signal, AbortSignal.timeout(timeout)]);
+      const requestSignal = AbortSignal.any([transferSignal, AbortSignal.timeout(timeout)]);
       const body = JSON.stringify(payload);
       return admitted(async () => {
         const response = await fetch(`${syncBase(settings)}${path}`, {
           method: "POST",
           headers: headers(settings),
           body,
-          signal,
+          signal: requestSignal,
         });
         await checkArchiveAdmission(response, step);
         const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+        requestSignal.throwIfAborted();
         if (!response.ok || !data) {
           throw new Error(`Progressive archive broker ${step} failed (${response.status})`);
         }
@@ -5152,9 +5172,10 @@ export async function deliverNextProgressiveWorkerArchive(
         bundle.storageKey,
         bundle.byteSize,
         async () => {
+          transferSignal.throwIfAborted();
           transferLease!.throwIfFailed();
         },
-        transferLease.signal,
+        transferSignal,
       );
       broker = await request(
         "verify",
@@ -5237,6 +5258,7 @@ export async function deliverNextProgressiveWorkerArchive(
       const requestBody = ownReadable(Readable.from(
         multipartPolarBody(boundary, manifestJson, uploads, async () => {
           uploadAbort.progress();
+          transferSignal.throwIfAborted();
           lease.throwIfFailed();
         }),
       ));
@@ -5244,7 +5266,7 @@ export async function deliverNextProgressiveWorkerArchive(
         const response = await fetch(`${syncBase(settings)}/polars`, {
           method: "POST",
           duplex: "half",
-          signal: AbortSignal.any([lease.signal, uploadAbort.signal]),
+          signal: AbortSignal.any([transferSignal, uploadAbort.signal]),
           headers: {
             ...headers(settings),
             "content-type": `multipart/form-data; boundary=${boundary}`,
@@ -5258,6 +5280,7 @@ export async function deliverNextProgressiveWorkerArchive(
         const data = (await response.json().catch(() => null)) as {
           progressiveArchiveReceipts?: unknown[];
         } | null;
+        transferSignal.throwIfAborted();
         if (!response.ok)
           throw new Error(
             `Progressive archive import failed (${response.status})`,
@@ -5290,12 +5313,12 @@ export async function deliverNextProgressiveWorkerArchive(
         "Progressive archive import did not return exact custody",
       );
     transferLease.throwIfFailed();
+    transferSignal.throwIfAborted();
     await recordProgressiveWorkerArchiveCustody(db, custodyReceipt, {
       source,
       brokeredUploadId: broker.id,
       remote,
-    });
-    await settleProgressiveWorkerArchiveClaim(db, claim);
+    }, { signal: transferSignal, claim });
     return true;
   } catch (error) {
     await settleProgressiveWorkerArchiveClaim(db, claim, error);

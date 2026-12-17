@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
+import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import type { EngineClient } from "../../engine-client/src";
 import type { DB } from "../src/client";
 import { solverEvidenceArtifacts } from "../src/schema";
@@ -16,11 +17,52 @@ import { reclaimProgressiveArchives } from "../../../apps/sweeper/src/progressiv
 import { recheckDeferredProgressiveArchive } from "../../../apps/sweeper/src/progressive-archive-readback-retry";
 import * as registeredArchive from "@aerodb/core/registered-archive-read";
 import {
+  CHECKPOINT_RETENTION_CAPABILITY,
+  CHECKPOINT_RETENTION_HEADER,
+} from "../src/progressive-checkpoint-authority";
+import * as workerArchiveOwner from "../src/registered-worker-archive-owner";
+import {
+  installProgressiveReportArchiveReader,
+  workerReportDeliveryReadDatabase,
+  type ProgressiveReportArchiveIdentity,
+} from "../src/progressive-report-reader";
+import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
+import * as archiveDelivery from "../../../apps/sweeper/src/progressive-worker-archive-delivery";
+import {
   claimProgressiveWorkerArchive,
   nextProgressiveArchiveWakeAt,
   renewProgressiveWorkerArchiveClaim,
   settleProgressiveWorkerArchiveClaim,
 } from "../../../apps/sweeper/src/progressive-worker-archive-delivery";
+
+function sanitizedRequestPath(input: unknown): string {
+  const raw =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : String(input);
+  try {
+    return new URL(raw).pathname;
+  } catch {
+    return "<invalid-url>";
+  }
+}
+
+function fetchMockDiagnostic(
+  input: unknown,
+  assertion: string,
+  error: unknown,
+  secrets: readonly string[] = [],
+): Error {
+  let detail = error instanceof Error ? error.message : String(error);
+  for (const secret of secrets)
+    if (secret) detail = detail.replaceAll(secret, "[redacted]");
+  return new Error(
+    `progressive-worker-archive-delivery-fixture ${assertion} failed at ${sanitizedRequestPath(input)}: ${detail}`,
+    { cause: new Error(detail) },
+  );
+}
 
 export async function verifyProgressiveWorkerArchiveDelivery(
   db: DB,
@@ -54,6 +96,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
   }
   const rollback = new Error("Rollback isolated archive transport fixture");
   const fetcher = vi.spyOn(globalThis, "fetch");
+  const owner = vi.spyOn(workerArchiveOwner, "registeredWorkerArchiveOwner");
   try {
     await db.transaction(async (transaction) => {
       const connection = transaction as unknown as DB;
@@ -61,11 +104,44 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         sql`UPDATE sync_api_settings SET remote_solver_enabled = false, remote_solver_transfer_paused = false WHERE id = 1`,
       );
       const [source] = await connection.execute(sql`
-        SELECT retained.result_attempt_id, retained.receipt, retained.point_content_signature,
-          settings.remote_solver_auth_token, settings.remote_solver_registered_id
+        SELECT retained.sequence, retained.result_attempt_id, retained.receipt, retained.point_content_signature,
+          settings.remote_solver_auth_token, settings.remote_solver_registered_id, settings.upstream_base_url
         FROM progressive_worker_hub_receipts retained JOIN sync_api_settings settings ON settings.id = 1
         WHERE retained.sim_job_id = ${executionId}::uuid LIMIT 1
       `);
+      await connection.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
+        SELECT * FROM public.progressive_worker_reports WHERE sim_job_id=${executionId}::uuid`);
+      const archived = await archiveReportFixture(connection, "worker", executionId, Number(source.sequence));
+      const readerScopes: Array<"wrapped-delivery" | "ordinary-reclaim"> = [];
+      const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, readerDb: DB,
+        delivery?: { deadlineAtMs: number }) => {
+        // The helper must preserve the same transaction in both scopes. Delivery
+        // receives its cancellable prototype wrapper, while ordinary reclaim
+        // deliberately receives the original transaction outside that scope.
+        expect(
+          readerDb === workerReportDeliveryReadDatabase(connection),
+          "archive report reader must retain the transaction identity in its current scope",
+        ).toBe(true);
+        if (readerDb === connection) {
+          readerScopes.push("ordinary-reclaim");
+          if (delivery !== undefined)
+            expect(delivery.deadlineAtMs, "ordinary reclaim reader deadline").toBeGreaterThan(Date.now());
+        } else {
+          readerScopes.push("wrapped-delivery");
+          expect(
+            Object.getPrototypeOf(readerDb) === connection,
+            "wrapped archive report reader must retain the transaction identity",
+          ).toBe(true);
+          expect(delivery?.deadlineAtMs, "wrapped delivery reader deadline").toBeGreaterThan(Date.now());
+        }
+        expect(identity).toMatchObject({
+          sourceKind: "worker", executionId, sequence: Number(source.sequence),
+          signature: archived.contentSignature, generation: "7",
+          reportSha256: archived.proof.sha256, reportByteSize: archived.proof.byteSize,
+        });
+        return archived.text;
+      });
+      installProgressiveReportArchiveReader({ read });
       await connection.execute(
         sql`UPDATE sync_api_settings SET remote_solver_transfer_paused = true WHERE id = 1`,
       );
@@ -154,6 +230,8 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         WHERE sim_job_id = ${executionId}::uuid`);
       const replacement = await claimProgressiveWorkerArchive(connection);
       expect(replacement?.token).not.toBe(claim!.token);
+      const replacementState = await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`);
       await expect(
         renewProgressiveWorkerArchiveClaim(connection, claim!),
       ).rejects.toThrow("lost its source claim");
@@ -162,6 +240,9 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         claim!,
         new Error("old failure"),
       );
+      expect(await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`))
+        .toEqual(replacementState);
       await renewProgressiveWorkerArchiveClaim(connection, replacement!);
       await settleProgressiveWorkerArchiveClaim(
         connection,
@@ -224,12 +305,20 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         crc32c: "ImIEBA==",
       };
       const capability = `https://storage.googleapis.com/upload/storage/v1/b/${remote.bucket}/o?uploadType=resumable&upload_id=isolated&ifGenerationMatch=0&name=${encodeURIComponent(remote.objectKey)}`;
+      const archiveHubBaseUrl = canonicalRemoteHubBaseUrl(
+        String(source.upstream_base_url),
+      );
+      const archiveBrokerUrl = `${archiveHubBaseUrl}/evidence-uploads`;
+      const archiveVerifyUrl = `${archiveBrokerUrl}/${uploadId}/verify`;
+      const archiveCustodyUrl = `${archiveBrokerUrl}/${uploadId}/custody`;
+      const archivePolarsUrl = `${archiveHubBaseUrl}/polars`;
       let brokerRequest: Record<string, unknown>;
       let brokerVerified = false;
       let rejectReceipt = true;
       let custodyStatus = 409;
       let custodyRequests = 0;
       let uploads = 0;
+      let beforeArchiveReceipt: (() => Promise<void>) | undefined;
       const canonical = {
         resultId: (source.receipt as { resultId: string }).resultId,
         resultAttemptId: (source.receipt as { resultAttemptId: string })
@@ -247,111 +336,129 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       };
       fetcher.mockImplementation(async (input, init) => {
         const url = String(input);
-        expect(init?.signal).toBeDefined();
-        if (url.endsWith("/evidence-uploads")) {
-          brokerRequest = JSON.parse(String(init?.body));
-          brokerRequests.push(brokerRequest);
-          expect(brokerRequest).toMatchObject({
-            engineJobId: executionId,
-            remoteResultAttemptId: source.result_attempt_id,
-            storedSha256: bundleHash,
-            storedByteSize: bundleBytes.byteLength,
-          });
-          return Response.json(
-            brokerVerified
-              ? { id: uploadId, state: "verified", remote }
-              : {
-                  id: uploadId,
-                  state: "issued",
-                  bucket: remote.bucket,
-                  objectKey: remote.objectKey,
-                  uploadUrl: capability,
-                },
+        try {
+          expect(init?.signal, "archive delivery request must carry a signal").toBeDefined();
+          if (url === archiveBrokerUrl) {
+            brokerRequest = JSON.parse(String(init?.body));
+            brokerRequests.push(brokerRequest);
+            expect(brokerRequest).toMatchObject({
+              engineJobId: executionId,
+              remoteResultAttemptId: source.result_attempt_id,
+              storedSha256: bundleHash,
+              storedByteSize: bundleBytes.byteLength,
+            });
+            return Response.json(
+              brokerVerified
+                ? { id: uploadId, state: "verified", remote }
+                : {
+                    id: uploadId,
+                    state: "issued",
+                    bucket: remote.bucket,
+                    objectKey: remote.objectKey,
+                    uploadUrl: capability,
+                  },
+            );
+          }
+          if (url === capability) {
+            uploads++;
+            expect(init?.method).toBe("PUT");
+            expect(
+              new Headers(init?.headers).has("x-xfoilfoam-solver-token"),
+            ).toBe(false);
+            expect(await consume(init?.body)).toEqual(bundleBytes);
+            return Response.json({ generation: remote.generation });
+          }
+          if (url === archiveVerifyUrl) {
+            expect(JSON.parse(String(init?.body))).toEqual({
+              generation: remote.generation,
+            });
+            brokerVerified = true;
+            return Response.json({ id: uploadId, state: "verified", remote });
+          }
+          if (url === archiveCustodyUrl) {
+            expect(init?.method).toBe("POST");
+            expect(JSON.parse(String(init?.body))).toEqual({});
+            expect(rejectReceipt).toBe(true);
+            custodyRequests++;
+            if (custodyStatus === 200) return Response.json({});
+            return Response.json(
+              { error: "exact bound progressive custody is unavailable" },
+              { status: 409 },
+            );
+          }
+          expect(url === archivePolarsUrl, "archive delivery manifest endpoint").toBe(true);
+          const bytes = await consume(init?.body);
+          expect(bytes.byteLength).toBe(
+            Number(new Headers(init?.headers).get("content-length")),
           );
-        }
-        if (url === capability) {
-          uploads++;
-          expect(init?.method).toBe("PUT");
+          const sections = bytes.toString().split("\r\n\r\n");
+          const payload = JSON.parse(sections[1].split("\r\n--")[0]);
+          expect(bytes.includes(progressiveArchiveManifestBytes)).toBe(true);
+          expect(payload.results).toHaveLength(1);
+          expect(payload.results[0]).not.toHaveProperty("cl");
+          expect(payload.results[0]).not.toHaveProperty("converged");
+          expect(payload.results[0].progressiveArchiveOnly).toBe(true);
           expect(
-            new Headers(init?.headers).has("x-xfoilfoam-solver-token"),
-          ).toBe(false);
-          expect(await consume(init?.body)).toEqual(bundleBytes);
-          return Response.json({ generation: remote.generation });
-        }
-        if (url.endsWith(`/evidence-uploads/${uploadId}/verify`)) {
-          expect(JSON.parse(String(init?.body))).toEqual({
-            generation: remote.generation,
+            payload.results[0].evidenceArtifacts[1].remoteEvidenceUploadId,
+          ).toBe(uploadId);
+          const receipt: ProgressiveEvidenceCustodyReceipt = {
+            schemaVersion: 1,
+            kind: "hub-progressive-evidence-custody",
+            source: {
+              solverId: String(source.remote_solver_registered_id),
+              promiseId: payload.promiseId,
+              engineJobId: executionId,
+              aoaDeg: payload.results[0].aoaDeg,
+              engineCaseSlug: payload.results[0].engineCaseSlug,
+              remoteResultId: payload.results[0].remoteResultId,
+              remoteResultAttemptId: payload.results[0].remoteResultAttemptId,
+              progressiveEvidence: payload.results[0].progressiveEvidence,
+            },
+            brokeredUploadId: uploadId,
+            remote: {
+              ...remote,
+              storedSha256: String(brokerRequest.storedSha256),
+              storedByteSize: Number(brokerRequest.storedByteSize),
+              tarSha256: String(brokerRequest.tarSha256),
+              tarByteSize: Number(brokerRequest.tarByteSize),
+              manifestSha256: String(brokerRequest.manifestSha256),
+              manifestByteSize: Number(brokerRequest.manifestByteSize),
+              zstdLevel: Number(brokerRequest.zstdLevel),
+              bundledFileCount: Number(brokerRequest.bundledFileCount),
+            },
+            canonical,
+            boundAt,
+          };
+          await beforeArchiveReceipt?.();
+          return Response.json({
+            fulfilledAoas: [],
+            progressiveArchiveReceipts: rejectReceipt
+              ? []
+              : [
+                  signProgressiveEvidenceCustodyReceipt(
+                    receipt,
+                    String(source.remote_solver_auth_token),
+                  ),
+                ],
           });
-          brokerVerified = true;
-          return Response.json({ id: uploadId, state: "verified", remote });
+        } catch (error) {
+          throw fetchMockDiagnostic(input, "archive delivery fetch mock", error, [
+            String(source.remote_solver_auth_token),
+            capability,
+          ]);
         }
-        if (new URL(url).pathname === `/api/sync/v1/evidence-uploads/${uploadId}/custody`) {
-          expect(init?.method).toBe("POST");
-          expect(JSON.parse(String(init?.body))).toEqual({});
-          expect(rejectReceipt).toBe(true);
-          custodyRequests++;
-          if (custodyStatus === 200) return Response.json({});
-          return Response.json(
-            { error: "exact bound progressive custody is unavailable" },
-            { status: 409 },
-          );
-        }
-        expect(url.endsWith("/polars")).toBe(true);
-        const bytes = await consume(init?.body);
-        expect(bytes.byteLength).toBe(
-          Number(new Headers(init?.headers).get("content-length")),
-        );
-        const sections = bytes.toString().split("\r\n\r\n");
-        const payload = JSON.parse(sections[1].split("\r\n--")[0]);
-        expect(bytes.includes(progressiveArchiveManifestBytes)).toBe(true);
-        expect(payload.results).toHaveLength(1);
-        expect(payload.results[0]).not.toHaveProperty("cl");
-        expect(payload.results[0]).not.toHaveProperty("converged");
-        expect(payload.results[0].progressiveArchiveOnly).toBe(true);
-        expect(
-          payload.results[0].evidenceArtifacts[1].remoteEvidenceUploadId,
-        ).toBe(uploadId);
-        const receipt: ProgressiveEvidenceCustodyReceipt = {
-          schemaVersion: 1,
-          kind: "hub-progressive-evidence-custody",
-          source: {
-            solverId: String(source.remote_solver_registered_id),
-            promiseId: payload.promiseId,
-            engineJobId: executionId,
-            aoaDeg: payload.results[0].aoaDeg,
-            engineCaseSlug: payload.results[0].engineCaseSlug,
-            remoteResultId: payload.results[0].remoteResultId,
-            remoteResultAttemptId: payload.results[0].remoteResultAttemptId,
-            progressiveEvidence: payload.results[0].progressiveEvidence,
-          },
-          brokeredUploadId: uploadId,
-          remote: {
-            ...remote,
-            storedSha256: String(brokerRequest.storedSha256),
-            storedByteSize: Number(brokerRequest.storedByteSize),
-            tarSha256: String(brokerRequest.tarSha256),
-            tarByteSize: Number(brokerRequest.tarByteSize),
-            manifestSha256: String(brokerRequest.manifestSha256),
-            manifestByteSize: Number(brokerRequest.manifestByteSize),
-            zstdLevel: Number(brokerRequest.zstdLevel),
-            bundledFileCount: Number(brokerRequest.bundledFileCount),
-          },
-          canonical,
-          boundAt,
-        };
-        return Response.json({
-          fulfilledAoas: [],
-          progressiveArchiveReceipts: rejectReceipt
-            ? []
-            : [
-                signProgressiveEvidenceCustodyReceipt(
-                  receipt,
-                  String(source.remote_solver_auth_token),
-                ),
-              ],
-        });
       });
       const engine = {} as EngineClient;
+      const cancelled = new AbortController();
+      cancelled.abort(new DOMException("fixture archive delivery cancelled", "AbortError"));
+      const beforeCancellation = await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid`);
+      await expect(deliverNextProgressiveWorkerArchive(connection, engine, { signal: cancelled.signal }))
+        .rejects.toBe(cancelled.signal.reason);
+      expect(await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid`)).toEqual(beforeCancellation);
+      expect(read).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
       // Both a refused request and a successful response without a receipt
       // must retain the original bundle until the next due delivery.
       for (const [status, attempts, error] of [
@@ -359,7 +466,11 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         [200, 3, "Progressive archive import did not return exact custody"],
       ] as const) {
         custodyStatus = status;
+        const restores = read.mock.calls.length;
+        const validations = owner.mock.calls.length;
         expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        expect(read).toHaveBeenCalledTimes(restores + 1);
+        expect(owner.mock.calls.length - validations).toBeGreaterThanOrEqual(4);
         const [failed] = await connection.execute(sql`SELECT attempt_count, claim_token,
           retry_after > clock_timestamp() AS delayed, last_error
           FROM progressive_worker_archive_deliveries WHERE sim_job_id = ${executionId}::uuid`);
@@ -377,20 +488,98 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         const calls = fetcher.mock.calls.length;
         expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
         expect(fetcher).toHaveBeenCalledTimes(calls);
+        expect(read).toHaveBeenCalledTimes(restores + 1);
         await makeDue();
       }
       rejectReceipt = false;
+      // Interrupt after the real DELETE has succeeded. Custody and settlement
+      // must both roll back, leaving the same verified upload retryable.
+      const interruption = new Error("fixture archive settlement interrupted before commit");
+      const settle = settleProgressiveWorkerArchiveClaim;
+      const settlement = vi.spyOn(archiveDelivery, "settleProgressiveWorkerArchiveClaim")
+        .mockImplementationOnce(async (database, owned, error) => {
+          expect(error).toBeUndefined();
+          await settle(database, owned);
+          expect(await database.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+            WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(1);
+          expect(await database.execute(sql`SELECT 1 FROM progressive_worker_archive_deliveries
+            WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(0);
+          throw interruption;
+        });
+      try {
+        expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        expect(settlement).toHaveBeenCalledTimes(2);
+        expect(
+          settlement.mock.calls[0][0] !== connection,
+          "archive settlement must first use its independent transaction",
+        ).toBe(true);
+        expect(
+          settlement.mock.calls[1][0] === connection,
+          "archive settlement retry must use the caller transaction",
+        ).toBe(true);
+        expect(settlement.mock.calls[1][2]).toBe(interruption);
+        expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(0);
+        const [retry] = await connection.execute(sql`SELECT claim_token,attempt_count,last_error,
+          retry_after > clock_timestamp() AS delayed FROM progressive_worker_archive_deliveries
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`);
+        expect(retry).toMatchObject({
+          claim_token: null, attempt_count: 4, delayed: true, last_error: interruption.message,
+        });
+        expect(uploads).toBe(1);
+        expect(await readFile(join(root, bundleKey))).toEqual(bundleBytes);
+      } finally {
+        settlement.mockRestore();
+      }
+      await makeDue();
+      // Another lane acquires the expired token before the first sender saves
+      // custody. Neither success nor its error cleanup may touch the new owner.
+      let replacementClaim: Awaited<ReturnType<typeof claimProgressiveWorkerArchive>> = null;
+      let newerOwner: unknown;
+      const deliveryState = sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`;
+      beforeArchiveReceipt = async () => {
+        const [previousOwner] = await connection.execute(deliveryState);
+        await connection.execute(sql`UPDATE progressive_worker_archive_deliveries
+          SET claim_expires_at=clock_timestamp()-interval '1 second'
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}
+            AND claim_token=${previousOwner.claim_token}::uuid`);
+        replacementClaim = await claimProgressiveWorkerArchive(connection);
+        expect(replacementClaim).toMatchObject({
+          executionId, resultAttemptId: source.result_attempt_id, pointContentSignature: source.point_content_signature,
+        });
+        expect(replacementClaim!.token).not.toBe(previousOwner.claim_token);
+        newerOwner = await connection.execute(deliveryState);
+      };
+      try {
+        expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        expect(await connection.execute(deliveryState)).toEqual(newerOwner);
+        expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(0);
+        expect(await readFile(join(root, bundleKey))).toEqual(bundleBytes);
+      } finally {
+        beforeArchiveReceipt = undefined;
+      }
+      await settleProgressiveWorkerArchiveClaim(connection, replacementClaim!, new Error("fixture replacement retry"));
+      await makeDue();
+      const restores = read.mock.calls.length;
+      const validations = owner.mock.calls.length;
       expect(
         await deliverNextProgressiveWorkerArchive(connection, engine),
       ).toBe(true);
-      expect(brokerRequests).toHaveLength(3);
-      expect(brokerRequests[0]).toEqual(brokerRequests[1]);
-      expect(brokerRequests[0]).toEqual(brokerRequests[2]);
+      expect(read).toHaveBeenCalledTimes(restores + 1);
+      expect(owner.mock.calls.length - validations).toBeGreaterThanOrEqual(4);
+      expect(brokerRequests).toHaveLength(5);
+      for (const request of brokerRequests) expect(request).toEqual(brokerRequests[0]);
       expect(custodyRequests).toBe(2);
       expect(uploads).toBe(1);
       expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
         WHERE sim_job_id = ${executionId}::uuid AND point_content_signature = ${source.point_content_signature}`)).toHaveLength(1);
       expect(await claimProgressiveWorkerArchive(connection)).toBeNull();
+      const settledCalls = fetcher.mock.calls.length;
+      expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(settledCalls);
+      expect(read).toHaveBeenCalledTimes(restores + 1);
       expect(
         await connection.execute(
           sql`SELECT 1 FROM progressive_worker_archive_deliveries WHERE sim_job_id = ${executionId}::uuid`,
@@ -406,6 +595,10 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         fulfilled: 0,
         valid: false,
       });
+      const wrappedSendReadCount = readerScopes.length;
+      expect(readerScopes.length, "wrapped archive send must read its report").toBeGreaterThan(0);
+      expect(readerScopes.slice(0, wrappedSendReadCount).every((scope) => scope === "wrapped-delivery"),
+        "archive send report reads must stay inside the delivery scope").toBe(true);
       const [settings] = await connection.execute(
         sql`SELECT upstream_base_url FROM sync_api_settings WHERE id=1`,
       );
@@ -414,6 +607,18 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         remoteSolverAuthToken: String(source.remote_solver_auth_token),
         remoteSolverRegisteredId: String(source.remote_solver_registered_id),
       };
+      const reclaimHubBaseUrl = canonicalRemoteHubBaseUrl(
+        reclaimSettings.upstreamBaseUrl,
+      );
+      const reclaimDownloadUrl = new URL(
+        `/api/sync/v1/evidence-uploads/${uploadId}/download`,
+        reclaimHubBaseUrl,
+      ).toString();
+      const engineControlPlaneToken =
+        "isolated-progressive-reclaim-control";
+      const engineReclaimUrl = `${(
+        process.env.ENGINE_URL ?? "http://localhost:8000"
+      ).replace(/\/+$/, "")}/internal/evidence-uploads/reclaim`;
       let corruptReadback = true;
       let stealClaim = false;
       let pauseOwnedClaim = false;
@@ -423,58 +628,122 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       const [assigned] = await connection.execute(sql`SELECT request_payload->'remoteProgressiveExecution' AS envelope
         FROM sim_jobs WHERE id=${executionId}::uuid`);
       const assignment = assigned.envelope as {contentSignature: string; solverId: string; promiseId: string};
+      const [ownership] = await connection.execute(sql`
+        SELECT settings.upstream_base_url AS settings_base,
+          promise.source_base_url AS promise_base,
+          job.request_payload->>'upstreamBaseUrl' AS job_base,
+          promise.registered_solver_id::text AS promise_solver,
+          job.request_payload#>>'{remoteProgressiveExecution,solverId}' AS envelope_solver,
+          job.request_payload#>>'{remoteProgressiveExecution,promiseId}' AS envelope_promise,
+          job.request_payload->>'syncPromiseId' AS job_promise,
+          promise.id::text AS promise_id
+        FROM sim_jobs job
+        JOIN sync_sweep_promises promise ON promise.id::text=job.request_payload->>'syncPromiseId'
+        JOIN sync_api_settings settings ON settings.id=1
+        WHERE job.id=${executionId}::uuid
+      `);
+      expect(
+        {
+          settingsBase: ownership?.settings_base,
+          promiseBase: ownership?.promise_base,
+          jobBase: ownership?.job_base,
+          promiseSolver: ownership?.promise_solver,
+          envelopeSolver: ownership?.envelope_solver,
+          envelopePromise: ownership?.envelope_promise,
+          jobPromise: ownership?.job_promise,
+          promiseId: ownership?.promise_id,
+        },
+        "progressive archive registered DB fallback identity",
+      ).toEqual({
+        settingsBase: reclaimSettings.upstreamBaseUrl,
+        promiseBase: reclaimSettings.upstreamBaseUrl,
+        jobBase: reclaimSettings.upstreamBaseUrl,
+        promiseSolver: reclaimSettings.remoteSolverRegisteredId,
+        envelopeSolver: assignment.solverId,
+        envelopePromise: assignment.promiseId,
+        jobPromise: assignment.promiseId,
+          promiseId: assignment.promiseId,
+      });
       const previousControlToken = process.env.ENGINE_CONTROL_PLANE_TOKEN;
       process.env.ENGINE_CONTROL_PLANE_TOKEN =
         "isolated-progressive-reclaim-control";
       fetcher.mockImplementation(async (input, init) => {
         const url = String(input);
-        expect(init?.redirect).toBe("error");
-        if (url.endsWith(`/progressive-executions/${executionId}/historical-raw-archives/retention-owner`)) {
-          expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(reclaimSettings.remoteSolverAuthToken);
-          return Response.json({version:1,executionId,solverId:assignment.solverId,promiseId:assignment.promiseId,
-            assignmentSignature:assignment.contentSignature,historicalRaw:historical});
-        }
-        if (url.endsWith(`/evidence-uploads/${uploadId}/download`)) {
-          if (registerDuringRead) historical=true;
-          if (pauseOwnedClaim) {
-            await connection.execute(
-              sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true WHERE id=1`,
-            );
+        try {
+          expect(init?.redirect, "registered archive request redirect policy").toBe("error");
+          const retentionOwnerUrl = `${reclaimHubBaseUrl}/progressive-executions/${executionId}/historical-raw-archives/retention-owner`;
+          const checkpointRetentionOwnerUrl = `${retentionOwnerUrl}?checkpoint=${CHECKPOINT_RETENTION_CAPABILITY}`;
+          if (url === retentionOwnerUrl || url === checkpointRetentionOwnerUrl) {
+            const headers = new Headers(init?.headers);
+            expect(
+              headers.get("x-xfoilfoam-solver-token") === reclaimSettings.remoteSolverAuthToken,
+              "registered retention-owner authentication header",
+            ).toBe(true);
+            expect(headers.get("accept"), "registered retention-owner accept header").toBe("application/json");
+            expect(headers.get("accept-encoding"), "registered retention-owner encoding header").toBe("identity");
+            return Response.json({version:1,executionId,solverId:assignment.solverId,promiseId:assignment.promiseId,
+              assignmentSignature:assignment.contentSignature,historicalRaw:historical}, {
+              headers: url === checkpointRetentionOwnerUrl
+                ? {[CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY}
+                : undefined,
+            });
           }
-          if (stealClaim) {
-            await connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET claim_token=${randomUUID()}::uuid,
-              claim_expires_at=clock_timestamp()+interval '30 minutes' WHERE sim_job_id=${executionId}::uuid`);
+          if (url === reclaimDownloadUrl) {
+            if (registerDuringRead) historical=true;
+            if (pauseOwnedClaim) {
+              await connection.execute(
+                sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true WHERE id=1`,
+              );
+            }
+            if (stealClaim) {
+              await connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET claim_token=${randomUUID()}::uuid,
+                claim_expires_at=clock_timestamp()+interval '30 minutes' WHERE sim_job_id=${executionId}::uuid`);
+            }
+            const headers = new Headers(init?.headers);
+            expect(
+              headers.get("x-xfoilfoam-solver-token") === reclaimSettings.remoteSolverAuthToken,
+              "registered archive download authentication header",
+            ).toBe(true);
+            expect(headers.get("accept"), "registered archive download accept header").toBe("application/zstd");
+            expect(headers.get("accept-encoding"), "registered archive download encoding header").toBe("identity");
+            return new Response(bundleBytes, {
+              headers: {
+                "content-type": "application/zstd",
+                "content-length": String(bundleBytes.length),
+                "x-content-sha256": bundleHash,
+                "x-gcs-generation": corruptReadback ? "wrong" : remote.generation,
+              },
+            });
           }
+          expect(url === engineReclaimUrl, "engine evidence reclaim endpoint").toBe(true);
+          expect(init?.method, "engine evidence reclaim method").toBe("POST");
           expect(
-            new Headers(init?.headers).get("x-xfoilfoam-solver-token"),
-          ).toBe(reclaimSettings.remoteSolverAuthToken);
-          return new Response(bundleBytes, {
-            headers: {
-              "content-type": "application/zstd",
-              "content-length": String(bundleBytes.length),
-              "x-content-sha256": bundleHash,
-              "x-gcs-generation": corruptReadback ? "wrong" : remote.generation,
+            new Headers(init?.headers).get("authorization") === `Bearer ${engineControlPlaneToken}`,
+            "engine evidence reclaim authorization header",
+          ).toBe(true);
+          const payload = JSON.parse(String(init?.body));
+          expect(payload).toMatchObject({
+            jobId: executionId,
+            evidenceBase: "isolated-case",
+            receipt: {
+              kind: "hub-progressive-evidence-custody",
+              source: { engineJobId: executionId },
             },
           });
+          expect(payload.receipt).not.toHaveProperty("promisePointState");
+          engineReclaims += 1;
+          return Response.json({
+            state: "complete",
+            bytes_freed: 1234,
+            evidence_base: "isolated-case",
+            verification: "hub-signed-progressive-custody+local-archive+intent",
+          });
+        } catch (error) {
+          throw fetchMockDiagnostic(input, "archive reclaim fetch mock", error, [
+            reclaimSettings.remoteSolverAuthToken,
+            engineControlPlaneToken,
+          ]);
         }
-        expect(url.endsWith("/internal/evidence-uploads/reclaim")).toBe(true);
-        const payload = JSON.parse(String(init?.body));
-        expect(payload).toMatchObject({
-          jobId: executionId,
-          evidenceBase: "isolated-case",
-          receipt: {
-            kind: "hub-progressive-evidence-custody",
-            source: { engineJobId: executionId },
-          },
-        });
-        expect(payload.receipt).not.toHaveProperty("promisePointState");
-        engineReclaims += 1;
-        return Response.json({
-          state: "complete",
-          bytes_freed: 1234,
-          evidence_base: "isolated-case",
-          verification: "hub-signed-progressive-custody+local-archive+intent",
-        });
       });
       try {
         await connection.execute(
@@ -493,6 +762,10 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         const [protectedOriginal] = await connection.execute(sql`SELECT completed_at,last_error FROM progressive_worker_archive_reclaims
           WHERE sim_job_id=${executionId}::uuid`);
         expect(protectedOriginal).toMatchObject({completed_at:null,last_error:"Historical raw gateway owns this execution"});
+        expect(readerScopes.slice(wrappedSendReadCount),
+          "ordinary reclaim must read outside the delivery scope").toContain("ordinary-reclaim");
+        expect(readerScopes.slice(wrappedSendReadCount).every((scope) => scope === "ordinary-reclaim"),
+          "ordinary reclaim report reads must stay unwrapped").toBe(true);
         expect(engineReclaims).toBe(0);
         const due = () => connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET retry_after=clock_timestamp()-interval '1 second'
           WHERE sim_job_id=${executionId}::uuid`);
@@ -593,12 +866,17 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         const [reference] = await connection.execute(
           sql`SELECT remote_download_url,availability,metadata FROM remote_asset_references WHERE local_storage_key=${bundleKey}`,
         );
-        expect(reference).toMatchObject({
-          remote_download_url: expect.stringContaining(
-            `/evidence-uploads/${uploadId}/download`,
-          ),
+        expect(reference, "stored remote archive reference identity").toMatchObject({
+          remote_download_url: reclaimDownloadUrl,
           availability: "remote_only",
-          metadata: { generation: remote.generation },
+          metadata: {
+            source: "remote-solver-hub",
+            authMode: "remote_solver_token",
+            hubBaseUrl: reclaimHubBaseUrl,
+            registeredSolverId: reclaimSettings.remoteSolverRegisteredId,
+            brokeredUploadId: uploadId,
+            generation: remote.generation,
+          },
         });
         expect(await readFile(join(root, bundleKey))).toEqual(bundleBytes);
       } finally {
@@ -611,6 +889,8 @@ export async function verifyProgressiveWorkerArchiveDelivery(
   } catch (error) {
     if (error !== rollback) throw error;
   } finally {
+    installProgressiveReportArchiveReader(null);
+    owner.mockRestore();
     fetcher.mockRestore();
   }
 }

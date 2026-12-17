@@ -30,7 +30,13 @@ import {
   coverPreparedHistoricalWorkerStagingCopies,
   makeDefaultHistoricalStagingDatabase,
   coverIsolatedHistoricalWorkerStagingCopies,
+  localQuery,
 } from "../../../apps/sweeper/src/progressive-worker-cold-staging-copies";
+import {
+  runHistoricalStagingProcess,
+  type WorkerReportReadProcessRequest,
+} from "../../../apps/sweeper/src/progressive-worker-cold-staging-supervisor";
+import { makeWorkerDeliveryArchiveReader } from "../../../apps/sweeper/src/progressive-worker-report-read";
 import {
   verifyLegacyReportCustodyPage,
   applyLegacyReportCustodyPage,
@@ -38,7 +44,9 @@ import {
 } from "../src/legacy-report-custody";
 import {
   installProgressiveReportArchiveReader,
+  DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
   readProgressiveReport,
+  type ProgressiveReportArchiveIdentity,
 } from "../src/progressive-report-reader";
 import { progressiveEvidenceWakeSql } from "../../../apps/sweeper/src/progressive-evidence-wake";
 import { progressiveStagingSelectionSql } from "../../../apps/sweeper/src/progressive-staging-selection";
@@ -717,6 +725,228 @@ function killColdChildAfterPageRead() {
     },
   };
 }
+
+function restoreGate<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+// Observe only this fixed restore entry. Holding the real close notification
+// lets the test distinguish receiving a result from finishing process cleanup.
+function observeRestoreChild(holdClose = false, replaceMessage?: (value: unknown) => unknown) {
+  const emit = ChildProcess.prototype.emit;
+  const closed = restoreGate();
+  let child: ChildProcess | undefined, closeArgs: unknown[] | undefined;
+  const transport = vi.spyOn(ChildProcess.prototype, "emit").mockImplementation(function (this: ChildProcess, event, ...args) {
+    if (!child && this.spawnargs?.some(arg => arg.endsWith("/progressive-worker-report-read-process.ts"))) child = this;
+    if (this === child && event === "close") {
+      closed.resolve();
+      if (holdClose) { closeArgs = args; return true; }
+    }
+    if (this === child && event === "message" && replaceMessage) args[0] = replaceMessage(args[0]);
+    return Reflect.apply(emit, this, [event, ...args]);
+  });
+  const release = () => {
+    holdClose = false;
+    if (child && closeArgs) {
+      const args = closeArgs;
+      closeArgs = undefined;
+      Reflect.apply(emit, child, ["close", ...args]);
+    }
+  };
+  return {
+    closed: closed.promise,
+    get child() { return child; },
+    inject(value: unknown) {
+      if (!child) throw new Error("Restore child has not started");
+      Reflect.apply(emit, child, ["message", value]);
+    },
+    release,
+    restore() { release(); transport.mockRestore(); },
+  };
+}
+
+async function supervisedReadFixture(f: Fixture) {
+  await prepareBackground(f);
+  await apply(f, await pageFor(f, [3473, f.sourceSequence]));
+  const [stored] = await f.db.execute(sql`SELECT content_signature FROM progressive_worker_reports
+    WHERE sim_job_id=${f.executionId}::uuid AND sequence=3473`);
+  let identity: ProgressiveReportArchiveIdentity | undefined, text: string | undefined;
+  installProgressiveReportArchiveReader({ read: async pin => {
+    identity = pin;
+    return text = await readStoredWorkerArchiveText(f.db, pin);
+  } });
+  await readProgressiveReport(f.db, { sourceKind: "worker", executionId: f.executionId,
+    sequence: 3473, contentSignature: String(stored.content_signature) });
+  if (!identity || text === undefined) throw new Error("Expected a real archived report restore");
+  const { signal: _signal, ...pin } = identity;
+  const request: WorkerReportReadProcessRequest = { kind: "start", operation: "report-read",
+    job: f.executionId, sequence: 3473, expires: Date.now() + DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS, identity: pin };
+  const execute = async (query: Parameters<typeof localQuery>[0]) => [...await f.db.execute(localQuery(query))];
+  const result = (message: Record<string, unknown>) => {
+    if (typeof message.text !== "string") throw new Error("Invalid isolated worker report text");
+    return message.text;
+  };
+  return { request, text, execute, result };
+}
+
+it.each([false, true])("reaps a real report restore before returning its exact archived bytes (cancel during reaping=%s)", async cancel => {
+  await fixture(async f => {
+    const read = await supervisedReadFixture(f), before = await retainedArchiveState(f);
+    const stop = new AbortController(), process = observeRestoreChild(true);
+    const result = vi.fn(read.result);
+    let settled = false;
+    const outcome = runHistoricalStagingProcess(read.request, { signal: stop.signal, execute: read.execute, result })
+      .then(value => ({ value }), error => ({ error })).finally(() => { settled = true; });
+    try {
+      await process.closed;
+      expect(result).toHaveBeenCalledOnce();
+      expect(settled, "A result message is provisional until close").toBe(false);
+      if (cancel) stop.abort();
+      process.release();
+      if (cancel) expect(await outcome).toMatchObject({ error: { reason: "aborted" } });
+      else expect(await outcome).toEqual({ value: read.text });
+      expect(process.child?.pid).toBeGreaterThan(0);
+      expect(process.child?.pid).not.toBe(globalThis.process.pid);
+      expect(process.child?.connected).toBe(false);
+      expect(await retainedArchiveState(f)).toEqual(before);
+      expect(await coveredRows(f)).toEqual([]);
+      expect(await f.db.execute(progressiveStagingSelectionSql(false))).toHaveLength(1);
+    } finally { stop.abort(); process.restore(); await outcome; }
+  }, false, [0], { minimalReports: true });
+}, 120000);
+
+it.each(["cancel", "deadline", "busy SQL", "premature result"] as const)(
+  "joins outstanding caller SQL after a supervised report restore encounters %s and permits an exact retry", async kind => {
+    await fixture(async f => {
+      const read = await supervisedReadFixture(f), before = await retainedArchiveState(f);
+      const entered = restoreGate(), drain = restoreGate(), stop = new AbortController();
+      const process = observeRestoreChild(), result = vi.fn(read.result);
+      const execute = vi.fn(async (query: Parameters<typeof localQuery>[0]) => {
+        const rows = await read.execute(query);
+        entered.resolve();
+        await drain.promise;
+        return rows;
+      });
+      let settled = false, restoreClock: (() => void) | undefined;
+      const outcome = runHistoricalStagingProcess(read.request, { signal: stop.signal, execute, result })
+        .then(value => ({ value }), error => ({ error })).finally(() => { settled = true; });
+      try {
+        await Promise.race([entered.promise, outcome.then(() => { throw new Error("Restore ended before its SQL probe"); })]);
+        if (kind === "cancel") stop.abort();
+        else if (kind === "deadline") {
+          const clock = vi.spyOn(Date, "now").mockReturnValue(read.request.expires);
+          restoreClock = () => clock.mockRestore();
+          process.inject({ kind: "page-read" });
+        } else if (kind === "busy SQL") process.inject({ kind: "sql", id: 2, query: { text: "SELECT 1", params: [] } });
+        else process.inject({ kind: "done", text: read.text });
+        await process.closed;
+        expect(settled, "A dead child must not abandon its caller-owned SQL").toBe(false);
+        expect(result).not.toHaveBeenCalled();
+        expect(execute).toHaveBeenCalledOnce();
+        drain.resolve();
+        expect(await outcome).toMatchObject({ error: { reason: kind === "cancel" ? "aborted" : kind === "deadline" ? "deadline" : "protocol" } });
+        restoreClock?.();
+        expect(await retainedArchiveState(f)).toEqual(before);
+        expect(await coveredRows(f)).toEqual([]);
+        expect(await f.db.execute(progressiveStagingSelectionSql(false))).toHaveLength(1);
+        expect(await runHistoricalStagingProcess({ ...read.request, expires: Date.now() + DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS },
+          { execute: read.execute, result: read.result })).toBe(read.text);
+        expect(await retainedArchiveState(f)).toEqual(before);
+      } finally {
+        restoreClock?.(); stop.abort(); drain.resolve(); process.restore(); await outcome;
+      }
+    }, false, [0], { minimalReports: true });
+  }, 120000,
+);
+
+function invalidRestoreRequest(): WorkerReportReadProcessRequest {
+  const job = randomUUID();
+  return { kind: "start", operation: "report-read", job, sequence: 3, expires: Date.now() + DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
+    identity: { sourceKind: "worker", memberKind: "report", executionId: job, sequence: 3,
+      signature: "a".repeat(64), reportSha256: "b".repeat(64), reportByteSize: 1,
+      bucket: "isolated-read", objectKey: "isolated-read", generation: "7", mimeType: "application/gzip",
+      compression: "gzip", archiveFormat: "jsonl", storedSha256: "c".repeat(64), storedByteSize: 1, crc32c: "AAAAAA==" } };
+}
+
+it.each(["execution", "sequence", "source", "member"] as const)("refuses a real restore child's mismatched %s identity before SQL", async change => {
+  const request = invalidRestoreRequest();
+  if (change === "execution") request.identity.executionId = randomUUID();
+  if (change === "sequence") request.identity.sequence++;
+  if (change === "source") request.identity.sourceKind = "remote";
+  if (change === "member") Object.assign(request.identity, { memberKind: "conflict" });
+  const process = observeRestoreChild(), execute = vi.fn(async () => []), result = vi.fn();
+  try {
+    await expect(runHistoricalStagingProcess(request, { execute, result })).rejects.toMatchObject({ reason: "operation" });
+    await process.closed;
+    expect(execute).not.toHaveBeenCalled();
+    expect(result).not.toHaveBeenCalled();
+    expect(process.child?.connected).toBe(false);
+  } finally { process.restore(); }
+});
+
+it.each([
+  { name: "null", message: null },
+  { name: "array", message: [] },
+  { name: "unknown kind", message: { kind: "unexpected" } },
+  { name: "out-of-order SQL", message: { kind: "sql", id: 2, query: { text: "SELECT 1", params: [] } } },
+  { name: "fractional SQL id", message: { kind: "sql", id: 1.5, query: { text: "SELECT 1", params: [] } } },
+  { name: "invalid SQL parameters", message: { kind: "sql", id: 1, query: { text: "SELECT 1", params: {} } } },
+  { name: "non-text result", message: { kind: "done", text: 42 } },
+])(
+  "rejects malformed restore IPC without executing SQL or accepting text: $name", async ({ message }) => {
+    const request = invalidRestoreRequest();
+    request.identity.sequence++; // The real child refuses before accessing storage.
+    const process = observeRestoreChild(false, () => message), execute = vi.fn(async () => []);
+    try {
+      await expect(runHistoricalStagingProcess(request, { execute, result(value) {
+        if (typeof value.text !== "string") throw new Error("Invalid isolated worker report text");
+        return value.text;
+      } })).rejects.toMatchObject({ reason: "protocol" });
+      await process.closed;
+      expect(execute).not.toHaveBeenCalled();
+      expect(process.child?.connected).toBe(false);
+    } finally { process.restore(); }
+  },
+);
+
+it("does not start caller SQL when cancellation arrives before the queued restore RPC executes", async () => {
+  const request = invalidRestoreRequest(), stop = new AbortController();
+  request.identity.sequence++;
+  const process = observeRestoreChild(false, () => {
+    // Queue cancellation before the supervisor queues the SQL microtask.
+    queueMicrotask(() => stop.abort());
+    return { kind: "sql", id: 1, query: { text: "SELECT 1", params: [] } };
+  });
+  const execute = vi.fn(async () => []), result = vi.fn();
+  try {
+    await expect(runHistoricalStagingProcess(request, { signal: stop.signal, execute, result }))
+      .rejects.toMatchObject({ reason: "aborted" });
+    await process.closed;
+    expect(execute).not.toHaveBeenCalled();
+    expect(result).not.toHaveBeenCalled();
+    expect(process.child?.connected).toBe(false);
+  } finally { stop.abort(); process.restore(); }
+});
+
+it("isolates a native delivery read and reaps its child when the archive pin is invalid", async () => {
+  const { identity, expires } = invalidRestoreRequest();
+  identity.archiveFormat = "shared-result-v1";
+  const execute = vi.fn(async () => { throw new Error("An invalid native archive must not query storage"); });
+  const db = { execute } as unknown as DB, stop = new AbortController();
+  const reader = makeWorkerDeliveryArchiveReader(db), process = observeRestoreChild();
+  const outcome = reader.read({ ...identity, signal: stop.signal }, db, { deadlineAtMs: expires });
+  try {
+    await expect(outcome).rejects.toMatchObject({ message: "Worker report restoration process failed" });
+    await reader.join!(stop.signal);
+    await process.closed;
+    expect(process.child?.pid).toBeGreaterThan(0);
+    expect(process.child?.pid).not.toBe(globalThis.process.pid);
+    expect(process.child?.connected).toBe(false);
+    expect(execute).not.toHaveBeenCalled();
+  } finally { stop.abort(); process.restore(); await Promise.allSettled([outcome]); }
+});
 
 it.each(["statement", "lock"] as const)(
   "cancels a slow cold %s recheck, releases its transaction locks and restores caller/pool limits",

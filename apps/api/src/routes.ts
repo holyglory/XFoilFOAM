@@ -76,6 +76,7 @@ import { selectVisibleEvidenceArtifacts } from "./evidence-artifacts";
 import { env } from "./env";
 import { makeEngineClient } from "./engine-client";
 import { MediaUpstreamError, mediaStore, resultMediaUrl } from "./media-store";
+import { proxyProcessorWorkingFile } from "./processor-working-file-proxy";
 import { createAirfoil, createAirfoilsBulk } from "./services/airfoils";
 import { assembleDetail } from "./services/detail";
 import { categoriesTree, listAirfoilPage, listAirfoils } from "./services/catalog";
@@ -2171,6 +2172,9 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
 
   // ---- legacy/local artifacts and remote references ----
   app.get("/api/media/*", async (req, reply) => {
+    // Ordinary public fetches never enter the authenticated proof protocol.
+    if (Object.keys(req.headers).some(name => name.startsWith("x-processor-working-file-")))
+      return proxyProcessorWorkingFile(req, reply);
     const key = (req.params as Record<string, string>)["*"];
     try {
       const { stream, mime, size } = await mediaStore.stream(key);

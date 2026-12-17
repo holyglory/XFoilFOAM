@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import type { DB } from "@aerodb/db";
@@ -24,6 +24,7 @@ export const MAX_PROCESSOR_FRAME_BYTES = BigInt(24 + 64 * 1024 + 128 * 1024 + MA
 const sourceRoot = fileURLToPath(new URL("../../../src/", import.meta.url));
 const installedPython = "/opt/airfoilfoam-retention/bin/python";
 const nativeMain = "import sys; from pathlib import Path; sys.path.insert(0,sys.argv.pop(1)); volume=Path(sys.argv.pop(1)); from airfoilfoam.processor_file_probe import main; main(data_root=volume)";
+const recoveryMain = "import sys; from pathlib import Path; sys.path.insert(0,sys.argv.pop(1)); volume=Path(sys.argv.pop(1)); from airfoilfoam.processor_file_recovery import main; main(data_root=volume)";
 
 export type ProcessorProbePins = {
   source: {
@@ -38,6 +39,44 @@ export type ProcessorProbeResult = {
   manifestSha256: string; archiveSha256: string; memberSetSha256: string;
   authorizesRegistration: false; authorizesCleanup: false;
 };
+export type ProcessorRecoveryResult = {
+  version: 1; verified: true; applied: boolean; casePath: string; scopeSha256: string; receiptSha256: string;
+  fileCount: number; byteSize: number; missingCount: number; missingBytes: number;
+  restoredCount: number; restoredBytes: number; latestTime: string; rankCount: number; authorizesCleanup: false;
+};
+type RecoveryDispatch = {
+  apply: boolean; authorize: (proof: ProcessorProbeResult) => Promise<void>;
+};
+
+function verifiedProbeReply(result: unknown, pins: ProcessorProbePins): ProcessorProbeResult {
+  const digests = ["requestSha256", "sourceSha256", "scopeSha256", "receiptSha256", "manifestSha256", "archiveSha256", "memberSetSha256"];
+  if (!exactKeys(result, ["version", "preview", "verified", ...digests, "authorizesRegistration", "authorizesCleanup"]) ||
+      result.version !== 1 || result.preview !== true || result.verified !== true ||
+      result.authorizesRegistration !== false || result.authorizesCleanup !== false ||
+      !digests.every(key => typeof result[key] === "string" && SHA.test(result[key] as string)) ||
+      result.scopeSha256 !== pins.scopeSha256 || result.receiptSha256 !== pins.receiptSha256 ||
+      result.requestSha256 !== createHash("sha256").update(JSON.stringify(pins)).digest("hex"))
+    throw Error("Native processor probe returned mismatched metadata");
+  return result as unknown as ProcessorProbeResult;
+}
+
+function verifiedRecoveryReply(result: unknown, pins: ProcessorProbePins, apply: boolean): ProcessorRecoveryResult {
+  const counts = ["fileCount", "byteSize", "missingCount", "missingBytes", "restoredCount", "restoredBytes", "rankCount"];
+  if (!exactKeys(result, ["version", "verified", "applied", "casePath", "scopeSha256", "receiptSha256", ...counts,
+      "latestTime", "authorizesCleanup"]) || result.version !== 1 || result.verified !== true || result.applied !== apply ||
+      result.authorizesCleanup !== false || result.casePath !== pins.source.casePath ||
+      result.scopeSha256 !== pins.scopeSha256 || result.receiptSha256 !== pins.receiptSha256 ||
+      !counts.every(key => typeof result[key] === "number" && Number.isSafeInteger(result[key]) && (result[key] as number) >= 0))
+    throw Error("Native processor recovery returned mismatched metadata");
+  const value = result as unknown as ProcessorRecoveryResult;
+  if (value.fileCount < 1 || value.fileCount > 50_000 || value.byteSize > 12 * 1024 ** 3 ||
+      value.rankCount < 1 || value.rankCount > value.fileCount || value.missingCount > value.fileCount ||
+      value.missingBytes > value.byteSize || value.restoredCount !== (apply ? value.missingCount : 0) ||
+      value.restoredBytes !== (apply ? value.missingBytes : 0) || typeof value.latestTime !== "string" ||
+      value.latestTime.length > 64 || !/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(value.latestTime))
+    throw Error("Native processor recovery returned invalid inventory counts");
+  return value;
+}
 
 function exactKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) &&
@@ -128,17 +167,31 @@ export class NativeProcessorProbe {
 
   /** The frame is opaque here: Python alone parses JSON, integers and archive bytes. */
   async verify(pins: ProcessorProbePins, response: Response, signal: AbortSignal): Promise<ProcessorProbeResult> {
+    return await this.consume(pins, response, signal) as ProcessorProbeResult;
+  }
+
+  /** The native peer retains both locks and its authenticated scratch lease
+   * while the caller performs a short database-only authorization recheck. */
+  async restore(pins: ProcessorProbePins, response: Response, signal: AbortSignal,
+    apply: boolean, authorize: RecoveryDispatch["authorize"]): Promise<ProcessorRecoveryResult> {
+    if (typeof apply !== "boolean") throw Error("Processor recovery requires an explicit mode");
+    return await this.consume(pins, response, signal, { apply, authorize }) as ProcessorRecoveryResult;
+  }
+
+  private async consume(pins: ProcessorProbePins, response: Response, signal: AbortSignal,
+    recovery?: RecoveryDispatch): Promise<ProcessorProbeResult | ProcessorRecoveryResult> {
     const expected = processorProbeContentLength(response);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(PROCESSOR_PROBE_DEADLINE_MS)]);
     deadline.throwIfAborted();
     if (response.body!.locked) throw Error("Processor probe response is already being consumed");
     const abort = new AbortController();
     const combined = AbortSignal.any([deadline, abort.signal]);
-    const child = spawn(this.python, ["-IB", "-c", nativeMain, sourceRoot, this.volume, "--preview", JSON.stringify(pins)], {
-      stdio: ["pipe", "pipe", "ignore"],
+    const mode = recovery ? (recovery.apply ? "--restore-apply" : "--restore-dry-run") : "--preview";
+    const child = spawn(this.python, ["-IB", "-c", recovery ? recoveryMain : nativeMain, sourceRoot, this.volume, mode, JSON.stringify(pins)], {
+      stdio: recovery ? ["pipe", "pipe", "ignore", "pipe"] : ["pipe", "pipe", "ignore"],
       env: { PATH: process.env.PATH, AIRFOILFOAM_DEPLOYMENT_ROLE: "remote-solver" },
     });
-    let closed = false, spawnFailed = false, sentComplete = false, stopping = false;
+    let closed = false, spawnFailed = false, sentComplete = false, stopping = false, authorized = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const exited = new Promise<number | null>(done => {
       child.once("error", () => { spawnFailed = true; abort.abort(); });
@@ -152,6 +205,9 @@ export class NativeProcessorProbe {
       killTimer.unref();
     };
     combined.addEventListener("abort", stop, { once: true });
+    const control = recovery ? child.stdio[3] as Writable | null : null;
+    const controlError = () => { abort.abort(); stop(); };
+    control?.on("error", controlError);
     const reader = response.body!.getReader();
     const cancelBody = () => { void reader.cancel().catch(() => {}); };
     combined.addEventListener("abort", cancelBody, { once: true });
@@ -177,10 +233,32 @@ export class NativeProcessorProbe {
     const receive = async () => {
       const chunks: Buffer[] = [];
       let size = 0;
-      for await (const chunk of child.stdout) {
+      let pending: Buffer = Buffer.alloc(0);
+      for await (const chunk of child.stdout!) {
         size += chunk.length;
         if (size > 4096) throw Error("Processor probe metadata exceeded its byte bound");
-        chunks.push(Buffer.from(chunk));
+        if (!recovery) { chunks.push(Buffer.from(chunk)); continue; }
+        pending = Buffer.concat([pending, Buffer.from(chunk)]);
+        if (!authorized) {
+          const end = pending.indexOf(10);
+          if (end < 0) continue;
+          const ready: unknown = JSON.parse(pending.subarray(0, end).toString("utf8"));
+          if (!sentComplete || !control || !exactKeys(ready, ["ready"]))
+            throw Error("Native processor recovery did not retain a complete frame");
+          const proof = verifiedProbeReply(ready.ready, pins);
+          combined.throwIfAborted();
+          await recovery.authorize(proof);
+          combined.throwIfAborted();
+          authorized = true;
+          // A separate pipe is essential: the authenticated frame parser must
+          // consume EOF on stdin before the database can authorize any write.
+          await new Promise<void>((done, fail) => control.end(mode + "\n", (error?: Error | null) => error ? fail(error) : done()));
+          pending = pending.subarray(end + 1);
+        }
+      }
+      if (recovery) {
+        if (!authorized) throw Error("Native processor recovery was not authorized");
+        return pending.toString("utf8");
       }
       return Buffer.concat(chunks).toString("utf8");
     };
@@ -189,7 +267,7 @@ export class NativeProcessorProbe {
     };
     try {
       const [sent, received, exit] = await Promise.allSettled([
-        guarded(pipeline(Readable.from(input()), child.stdin, { signal: combined }).then(() => { sentComplete = true; })),
+        guarded(pipeline(Readable.from(input()), child.stdin!, { signal: combined }).then(() => { sentComplete = true; })),
         guarded(receive()),
         exited.then(code => { if (code !== 0 || spawnFailed || !sentComplete) { abort.abort(); stop(); } return code; }),
       ]);
@@ -199,21 +277,14 @@ export class NativeProcessorProbe {
       let reply: unknown;
       try { reply = JSON.parse(received.value); } catch { throw Error("Native processor probe returned invalid metadata"); }
       if (!exactKeys(reply, ["result"])) throw Error("Native processor probe refused verification");
-      const result = reply.result;
-      const digests = ["requestSha256", "sourceSha256", "scopeSha256", "receiptSha256", "manifestSha256", "archiveSha256", "memberSetSha256"];
-      if (!exactKeys(result, ["version", "preview", "verified", ...digests, "authorizesRegistration", "authorizesCleanup"]) ||
-          result.version !== 1 || result.preview !== true || result.verified !== true ||
-          result.authorizesRegistration !== false || result.authorizesCleanup !== false ||
-          !digests.every(key => typeof result[key] === "string" && SHA.test(result[key] as string)) ||
-          result.scopeSha256 !== pins.scopeSha256 || result.receiptSha256 !== pins.receiptSha256 ||
-          result.requestSha256 !== createHash("sha256").update(JSON.stringify(pins)).digest("hex"))
-        throw Error("Native processor probe returned mismatched metadata");
       deadline.throwIfAborted();
-      return result as unknown as ProcessorProbeResult;
+      return recovery ? verifiedRecoveryReply(reply.result, pins, recovery.apply) : verifiedProbeReply(reply.result, pins);
     } finally {
       abort.abort();
       stop();
       await exited; // A cancelled or failed one-shot peer must be reaped.
+      control?.destroy();
+      control?.removeListener("error", controlError);
       combined.removeEventListener("abort", stop);
       combined.removeEventListener("abort", cancelBody);
     }
