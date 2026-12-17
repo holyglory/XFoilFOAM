@@ -1354,10 +1354,11 @@ def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path)
         _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
 
 
-@pytest.mark.parametrize("mode", ["no-media", "rans-images", "urans-images", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-foreign-method", "urans-foreign-solver"])
-def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["no-media", "rans-images", "urans-images", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-preserve-standalone", "urans-foreign-method", "urans-foreign-solver"])
+def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, monkeypatch, mode, closed_standalone_package):
     keep_media = mode != "no-media"
     urans = mode.startswith("urans-")
+    standalone = mode == "urans-preserve-standalone"
     from datetime import datetime, timezone
     import runpy
     peer = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-engine.py"))
@@ -1466,18 +1467,78 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
              "jobInode": peer["inode"](root), "lockInode": peer["inode"](lockpath)}
     readbacks = [dict(brokeredUploadId=p["brokeredUploadId"], generation=p["generation"], storedSha256=sha(b"gzip"),
                       storedByteSize=4, verifiedAt=datetime.now(timezone.utc).isoformat()) for p in proofs]
-    preserve_directory = "cases/foil/transient_a2" if mode in {"urans-preserve-next", "urans-preserve-linked"} else None
+    preserve_directory = "cases/foil/transient_a2" if mode in {"urans-preserve-next", "urans-preserve-linked", "urans-preserve-standalone"} else None
     child_id = "adf10a20-1b23-463c-8027-000000000041"
     linked_owner = child_id + "/foil_a12" if mode == "urans-preserve-linked" else None
-    def request(proof_list=proofs, plan=None, objects=readbacks, mode=None, token="fixture-control", peer_scope=None,
-                preserve=preserve_directory, continuation=linked_owner):
+    control_token = "isolated-sweeper-native-control-0123456789" if standalone else "fixture-control"
+    if standalone:
+        # Container/mount discovery is a host boundary; native HMAC, custody,
+        # locking, deletion, durable receipts and replay remain real here.
+        import airfoilfoam.config as config
+        settings = settings.model_copy(update={"control_plane_token": "api-only-private-fixture-control-0123456789"})
+        operator, package, _, _ = closed_standalone_package
+        identity = {key: scope[key] for key in ("jobsInode", "jobInode", "lockInode")}
+        runtime = package["standaloneRuntime"]
+        witness_hashes = runtime["witnessHashes"]
+        sweeper_probe = {**identity, "dataDir": "/data/airfoilfoam", "pythonPackages": "d" * 64,
+                         "moduleHashes": runtime["moduleHashes"], "python": runtime["python"]}
+        witnesses = {name: {**identity, "dataDir": "/data/airfoilfoam", "pythonPackages": "c" * 64,
+                            "witnessRevision": _CLOSED_JOB_WITNESS_REVISION, "engineHashes": witness_hashes,
+                            "absentModules": ["force_coefficient_files"]} for name in ("worker", "gateway")}
+        binding = {"sources": runtime, "sourceRevision": package["revision"], "deployedRevision": "b" * 40,
+                   "containers": {name: {"id": name} for name in ("worker", "api", "sweeper", "node-api")},
+                   "deployLockInode": [1, 2], "probes": {**witnesses, "sweeper": sweeper_probe}}
+        scope.update(standaloneSibling=True, standaloneRuntime=binding, sourceHelper=operator["validate_sources"](package),
+                     standaloneRuntimeSha256=peer["fingerprint"](binding))
+        scope["helper"] = peer["fingerprint"]({"sourceHelper": scope["sourceHelper"], "standaloneSibling": True,
+                                                "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]})
+
+        def installed_sweeper(selected, selected_job):
+            assert selected == runtime and selected_job == job
+            return sweeper_probe
+
+        monkeypatch.setitem(peer["standalone_binding"].__globals__, "standalone_probe", installed_sweeper)
+        monkeypatch.setattr(config, "get_settings", lambda: settings)
+        monkeypatch.setenv("ENGINE_CONTROL_PLANE_TOKEN", " \t" + control_token + "\n")
+
+    def request(proof_list=proofs, plan=None, objects=readbacks, mode=None, token=control_token, peer_scope=None,
+                preserve=preserve_directory, continuation=linked_owner, source=native, packet_override=None):
         mode = mode or ("reclaim" if plan else "proof")
         linked = continuation if preserve is not None else None
         ctx = {**scope, "mode": mode, "plan": plan, "preserveSolver": preserve, "linkedContinuation": linked, **(peer_scope or {})}
         body = json.dumps({"keepMedia":keep_media,"preserveSolver":preserve,"linkedContinuation":linked,"id": job, "step": 2 if plan else 1, "helper": scope["helper"], "mode": mode,
                            "expectedPlan": plan, "manifests": proof_list, "readbacks": objects if plan else []})
         packet = {"body": body, "mac": peer["signature"](token, "request", ctx["nonce"], body)}
-        answer = peer["run_engine"](ctx, packet, native, settings)
+        packet.update(packet_override or {})
+        if standalone:
+            import sys
+            from contextlib import redirect_stdout
+            from types import SimpleNamespace
+
+            boot = {"scope": ctx, "packet": packet, "native": source, "nativeSha": sha(source.encode()),
+                    "standaloneRuntime": runtime}
+            output = io.StringIO()
+            alarms = []
+
+            def alarm(seconds):
+                assert seconds == 0 or 0 < seconds <= 14 * 60
+                alarms.append(seconds)
+                return 0
+
+            with monkeypatch.context() as invocation, redirect_stdout(output):
+                invocation.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(boot).encode())))
+                invocation.setattr(peer["signal"], "signal", lambda *_: None)
+                invocation.setattr(peer["signal"], "alarm", alarm)
+                peer["main"]()
+            assert len(alarms) == 2 and alarms[0] > 0 and alarms[1] == 0
+            rendered = output.getvalue()
+            assert control_token not in rendered and token not in rendered
+            assert settings.control_plane_token not in rendered
+            answer = json.loads(rendered)
+            if "refused" in answer:
+                raise JobRetentionRefused(answer["refused"])
+        else:
+            answer = peer["run_engine"](ctx, packet, source, settings)
         assert answer["mac"] == peer["signature"](token, "response", ctx["nonce"], answer["body"])
         return json.loads(answer["body"])["result"]
 
@@ -1531,7 +1592,26 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
             os.link(faces, foreign)
             assert "does not account for every other hardlink" in refused()
             foreign.unlink()
-        assert "unarchived case state" in refused(preserve=None)
+        if standalone:
+            with pytest.raises(ValueError, match="named sibling preservation scope"):
+                request(preserve=None)
+            for change in ({"helper": "0" * 64}, {"standaloneRuntimeSha256": "0" * 64},
+                           {"standaloneSibling": False}):
+                with pytest.raises(ValueError, match="binding differs|profiles cannot be mixed"):
+                    request(peer_scope=change)
+            for token_value in ("", "short-private-fixture-token"):
+                with monkeypatch.context() as missing_token:
+                    missing_token.setenv("ENGINE_CONTROL_PLANE_TOKEN", token_value)
+                    with pytest.raises(ValueError, match="authentication is not configured") as refused_token:
+                        request()
+                    assert not token_value or token_value not in str(refused_token.value)
+            with pytest.raises(ValueError, match="native source differs from the signed candidate"):
+                request(source=native + "\nraise AssertionError('a source overlay must never execute')\n")
+            for packet_change in ({"body": "private-substituted-request-body"}, {"mac": "0" * 64}):
+                with pytest.raises(ValueError, match="authentication refused"):
+                    request(packet_override=packet_change)
+        else:
+            assert "unarchived case state" in refused(preserve=None)
         assert "next sibling" in refused(preserve="cases/foil/transient_a3")
         with pytest.raises(ValueError, match="scope differs"):
             request(peer_scope={"preserveSolver": None})
@@ -1546,6 +1626,32 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
             assert not any(path.startswith("cases/foil/transient_a2/") for path in plan["workingPaths"])
 
         assert plan["preservedSolver"]["sharedMeshInventories"][0]["name"] == mesh.relative_to(root).as_posix()
+        # A signed sibling operation still needs exhaustive custody and fresh,
+        # generation-pinned readbacks before it may touch any working copy.
+        before_refusals = _retention_snapshot(root)
+        refused(proof_list=proofs[:1])
+        refused(proof_list=[proofs[0], {**proofs[1], "catalogSha256": "0" * 64}])
+        refused(plan=plan["plan"], objects=readbacks[:1])
+        for field, value in (("generation", "7"), ("storedSha256", "0" * 64),
+                             ("storedByteSize", 5), ("verifiedAt", "2000-01-01T00:00:00+00:00")):
+            refused(plan=plan["plan"], objects=[{**readbacks[0], field: value}, readbacks[1]])
+        with pytest.raises(ValueError, match="authentication refused"):
+            request(token="different-control-plane")
+        # Preserve the old inode so the fixture can resume the original proof.
+        saved_lock = lockpath.with_name("saved-execution-lock")
+        lockpath.rename(saved_lock)
+        _write(lockpath, b"")
+        try:
+            with pytest.raises(ValueError, match="execution locks differ"):
+                request(plan=plan["plan"])
+        finally:
+            lockpath.unlink()
+            saved_lock.rename(lockpath)
+        with lockpath.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert "worker holds" in refused()
+            refused(plan=plan["plan"])
+        assert _retention_snapshot(root) == before_refusals
         faces.write_bytes(b"changed shared mesh")
         refused(plan=plan["plan"])
         faces.write_bytes(b"original shared mesh")
@@ -1573,16 +1679,40 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         assert coefficient.read_bytes() == original_bytes and unique.is_file() and force.is_file()
         assert (root / "closed_progressive_sibling_files.intent.json").is_file()
         assert not (root / "closed_progressive_sibling_files.complete.json").exists()
+        intent_path = root / "closed_progressive_sibling_files.intent.json"
+        original_intent = intent_path.read_bytes()
+        altered_intent = json.loads(original_intent)
+        altered_intent["files"][0][1] = "0" * 64
+        _write_json(intent_path, altered_intent)
+        after_interruption = _retention_snapshot(root)
+        assert "reclaim intent changed" in refused(plan=plan["plan"])
+        assert _retention_snapshot(root) == after_interruption
+        intent_path.write_bytes(original_intent)
         done = request(plan=plan["plan"])
         assert done["preservedSolver"] == plan["preservedSolver"] and done["allocation"]["fileAllocatedBytes"] > 0
         assert request()["replayed"] and not any(p.exists() for p in duplicates)
         assert coefficient.read_bytes() == original_bytes and unique.read_bytes() == b"unreported flow field"
+        complete_path = root / "closed_progressive_sibling_files.complete.json"
+        original_complete = complete_path.read_bytes()
+        _write_json(complete_path, {**json.loads(original_complete), "plan": "0" * 64})
+        before_replay = _retention_snapshot(root)
+        assert "completed receipt changed" in refused()
+        assert "completed receipt changed" in refused(plan=plan["plan"])
+        assert _retention_snapshot(root) == before_replay
+        complete_path.write_bytes(original_complete)
+        assert request(plan=plan["plan"])["replayed"]
+        assert all(path.read_bytes() == data for path, data in {**protected, **retained}.items())
         if linked_owner:
             assert clone.read_bytes()==unique.read_bytes() and clone.samefile(unique) and unique.stat().st_nlink==2
             assert all(p.samefile(faces) and p.read_bytes()==b"original shared mesh" for p in mesh_clones)
             assert faces.stat().st_nlink==3
 
         assert not (root / "closed_progressive_duplicate_files.complete.json").exists()
+        if standalone:
+            assert request(mode="verify")["replayed"]
+            assert all(p.read_bytes() == data for p, data in {**protected, **retained}.items())
+            assert coefficient.read_bytes() == original_bytes and unique.read_bytes() == b"unreported flow field"
+            return
         assert "unarchived case state" in refused(preserve=None)
         # A later real source for this third point must still enter the ordinary full-job workflow.
         folder = case / "a2/evidence"
@@ -1777,6 +1907,773 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
 _CLOSED_JOB_ENGINE_MODULES = (
     "retention", "evidence_store", "evidence_runtime", "config", "jobs", "tasks", "force_coefficient_files",
 )
+_CLOSED_JOB_WITNESS_REVISION = "0539952782d6f631a5e19961ae31bac03ca5d017"
+_CLOSED_JOB_STANDALONE_MODULES = (
+    "processor_file_restore", "working_file_restore", "config", "force_coefficient_files",
+    "automatic_retention", "closed_progressive_retention", "working_file_recovery", "evidence_runtime",
+    "retention", "processor_file_probe", "evidence_store", "processor_file_inventory",
+    "processor_file_recovery", "__init__",
+)
+
+
+@pytest.fixture
+def closed_standalone_package(monkeypatch):
+    import runpy
+
+    repo = Path(__file__).resolve().parents[1]
+    operator = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-maintenance.py"))
+    revision = "f" * 40
+    reads = []
+
+    def git_source(argv):
+        # Sealed exports need no Git metadata or subprocess to exercise the CLI.
+        assert argv[:3] == ["git", "-C", str(repo)]
+        if argv[3:] == ["rev-parse", "HEAD"]:
+            return revision.encode()
+        assert len(argv) == 5 and argv[3] == "show"
+        ref, path = argv[4].split(":", 1)
+        assert ref in (revision, operator["RUNTIME_BASE"], _CLOSED_JOB_WITNESS_REVISION)
+        reads.append((ref, path))
+        data = (repo / path).read_bytes()
+        return data if ref == revision else b"legacy source\n" + data
+
+    monkeypatch.setitem(operator["source_package"].__globals__, "command", git_source)
+    return operator, operator["source_package"](repo, standalone_sibling=True), reads, revision
+
+
+def test_closed_standalone_package_pins_two_complete_independent_source_profiles(closed_standalone_package):
+    operator, package, reads, revision = closed_standalone_package
+    repo = Path(__file__).resolve().parents[1]
+    runtime = package["standaloneRuntime"]
+    assert operator["WITNESS_REVISION"] == runtime["witnessRevision"] == _CLOSED_JOB_WITNESS_REVISION
+    assert tuple(operator["WITNESS_MODULES"]) == _CLOSED_JOB_ENGINE_MODULES[:-1]
+    assert set(operator["STANDALONE_MODULES"]) == set(_CLOSED_JOB_STANDALONE_MODULES)
+    assert runtime["python"] == "/opt/airfoilfoam-retention/bin/python"
+    assert runtime["moduleHashes"] == {
+        name: hashlib.sha256((repo / f"src/airfoilfoam/{name}.py").read_bytes()).hexdigest()
+        for name in _CLOSED_JOB_STANDALONE_MODULES
+    }
+    assert runtime["witnessHashes"] == {
+        name: hashlib.sha256(b"legacy source\n" + (repo / f"src/airfoilfoam/{name}.py").read_bytes()).hexdigest()
+        for name in _CLOSED_JOB_ENGINE_MODULES[:-1]
+    }
+    assert "force_coefficient_files" not in runtime["witnessHashes"]
+    assert {path for ref, path in reads if ref == _CLOSED_JOB_WITNESS_REVISION} == {
+        f"src/airfoilfoam/{name}.py" for name in _CLOSED_JOB_ENGINE_MODULES[:-1]
+    }
+    assert set(runtime["buildHashes"]) == {"docker/Dockerfile.node", "docker/requirements.lock"}
+    for path, digest in runtime["buildHashes"].items():
+        assert digest == hashlib.sha256((repo / path).read_bytes()).hexdigest()
+        assert (revision, path) in reads
+    fingerprint = operator["validate_sources"](package)
+    assert fingerprint != operator["validate_sources"]({k: v for k, v in package.items() if k != "standaloneRuntime"})
+    for group in ("witnessHashes", "moduleHashes", "buildHashes", "dependencyVersions"):
+        for name in runtime[group]:
+            changed = {**runtime, group: {**runtime[group], name: "0" * 64 if group != "dependencyVersions" else "999.0"}}
+            assert operator["validate_sources"]({**package, "standaloneRuntime": changed}) != fingerprint
+            partial = {**runtime, group: {k: v for k, v in runtime[group].items() if k != name}}
+            with pytest.raises(ValueError, match="incomplete standalone runtime identity"):
+                operator["validate_sources"]({**package, "standaloneRuntime": partial})
+    for changed in (
+        {**runtime, "witnessRevision": "0" * 40},
+        {**runtime, "python": "/usr/bin/python3"},
+        {**runtime, "witnessHashes": {**runtime["witnessHashes"], "force_coefficient_files": "a" * 64}},
+        {**runtime, "moduleHashes": {**runtime["moduleHashes"], "tasks": "b" * 64}},
+    ):
+        with pytest.raises(ValueError, match="incomplete standalone runtime identity"):
+            operator["validate_sources"]({**package, "standaloneRuntime": changed})
+
+
+@pytest.fixture
+def closed_standalone_installed_runtime(closed_standalone_package, tmp_path, monkeypatch):
+    import importlib.metadata
+    import importlib.util
+    import runpy
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    _, package, _, _ = closed_standalone_package
+    repo = Path(__file__).resolve().parents[1]
+    peer = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-engine.py"))
+    probe = peer["standalone_probe"]
+    runtime = package["standaloneRuntime"]
+    source_root = tmp_path / "app/src/airfoilfoam"
+    files = {name: _write(source_root / (name + ".py"), (repo / f"src/airfoilfoam/{name}.py").read_bytes())
+             for name in _CLOSED_JOB_STANDALONE_MODULES}
+    job = "00000000-0000-4000-8000-000000000057"
+    job_dir = tmp_path / "volume/jobs" / job
+    lock = _write(job_dir / ".execute.lock", b"")
+    _write(job_dir / "cases/foil/transient_a2/1/U", b"unique unreported field")
+    python = _write(tmp_path / "retention/bin/python", b"isolated interpreter identity")
+
+    class Volume:
+        def __str__(self):
+            return "/data/airfoilfoam"
+
+        def __truediv__(self, value):
+            return tmp_path / "volume" / value
+
+    settings = SimpleNamespace(data_dir=Volume(), job_dir=lambda _: job_dir)
+    origins, loaded = {}, {}
+    for name in _CLOSED_JOB_STANDALONE_MODULES:
+        fullname = "airfoilfoam" if name == "__init__" else "airfoilfoam." + name
+        module = ModuleType(fullname)
+        module.__file__ = str(files[name])
+        if name == "__init__":
+            module.__path__ = [str(source_root)]
+        if name == "config":
+            module.get_settings = lambda: settings
+        origins[fullname] = str(files[name])
+        loaded[name] = module
+        monkeypatch.setitem(sys.modules, fullname, module)
+    distributions = {name: SimpleNamespace(version=version, record="wheel RECORD " + name)
+                     for name, version in runtime["dependencyVersions"].items()}
+
+    def distribution(name):
+        dist = distributions[name]
+        return SimpleNamespace(version=dist.version, read_text=lambda filename: dist.record if filename == "RECORD" else None)
+
+    def runtime_path(value):
+        if value == "/app/src/airfoilfoam":
+            return source_root
+        if value == "/opt/airfoilfoam-retention/bin/python":
+            return python
+        return Path(value)
+
+    monkeypatch.setitem(probe.__globals__, "Path", runtime_path)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: SimpleNamespace(origin=origins.get(name)))
+    monkeypatch.setattr(importlib.metadata, "distribution", distribution)
+    monkeypatch.setattr(sys, "executable", "/opt/airfoilfoam-retention/bin/python")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver")
+    monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_BUCKET", "")
+    monkeypatch.setenv("ENGINE_CONTROL_PLANE_TOKEN", " \tprivate-fixture-sweeper-token-0123456789\n")
+    return SimpleNamespace(peer=peer, runtime=runtime, job=job, root=job_dir, lock=lock, files=files,
+                           origins=origins, loaded=loaded, distributions=distributions, settings=settings, python=python)
+
+
+@pytest.mark.parametrize("name,fault", [
+    (None, None),
+    *((name, fault) for name in _CLOSED_JOB_STANDALONE_MODULES for fault in ("changed", "missing")),
+    ("force_coefficient_files", "origin"),
+    ("closed_progressive_retention", "loaded"),
+    (None, "extra"),
+    (None, "interpreter"),
+    (None, "dependency-version"),
+    (None, "missing-record"),
+    (None, "wrong-role"),
+    (None, "bucket"),
+    (None, "data-dir"),
+    (None, "lock-symlink"),
+])
+def test_closed_standalone_installed_probe_refuses_partial_changed_or_mixed_runtime(
+    closed_standalone_installed_runtime, monkeypatch, capsys, name, fault
+):
+    import sys
+
+    fixture = closed_standalone_installed_runtime
+    probe = fixture.peer["standalone_probe"]
+    before = _retention_snapshot(fixture.root)
+    if fault == "changed":
+        fixture.files[name].write_bytes(b"old or substituted module")
+    elif fault == "missing":
+        fixture.files[name].unlink()
+    elif fault == "origin":
+        fixture.origins["airfoilfoam." + name] = "/immutable-worker/airfoilfoam/force_coefficient_files.py"
+    elif fault == "loaded":
+        fixture.loaded[name].__file__ = "/immutable-worker/airfoilfoam/closed_progressive_retention.py"
+    elif fault == "extra":
+        _write(fixture.files["config"].with_name("tasks.py"), b"foreign worker runtime")
+    elif fault == "interpreter":
+        monkeypatch.setattr(sys, "executable", "/usr/bin/python3")
+    elif fault in ("dependency-version", "missing-record"):
+        dist = fixture.distributions["pydantic"]
+        if fault == "dependency-version":
+            dist.version = "0.0.0"
+        else:
+            dist.record = None
+    elif fault == "wrong-role":
+        monkeypatch.setenv("AIRFOILFOAM_DEPLOYMENT_ROLE", "worker")
+    elif fault == "bucket":
+        monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_BUCKET", "unrelated-bucket")
+    elif fault == "data-dir":
+        fixture.settings.data_dir = fixture.root.parent.parent
+    elif fault == "lock-symlink":
+        fixture.lock.rename(fixture.lock.with_name("saved-lock"))
+        fixture.lock.symlink_to("saved-lock")
+        before = _retention_snapshot(fixture.root)
+    if fault:
+        with pytest.raises(ValueError, match="standalone"):
+            probe(fixture.runtime, fixture.job)
+    else:
+        result = probe(fixture.runtime, fixture.job)
+        assert result["python"] == "/opt/airfoilfoam-retention/bin/python"
+        assert result["dataDir"] == "/data/airfoilfoam" and result["moduleHashes"] == fixture.runtime["moduleHashes"]
+        assert result["lockInode"] == fixture.peer["inode"](fixture.lock)
+        assert len(result["pythonPackages"]) == 64
+    assert _retention_snapshot(fixture.root) == before
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+
+
+@pytest.mark.parametrize("change", ["wheel-record", "python-binary"])
+def test_closed_standalone_helper_rechecks_installed_dependency_fingerprint(
+    closed_standalone_installed_runtime, change
+):
+    fixture = closed_standalone_installed_runtime
+    peer, runtime = fixture.peer, fixture.runtime
+    observed = peer["standalone_probe"](runtime, fixture.job)
+    identity = {key: observed[key] for key in ("jobsInode", "jobInode", "lockInode")}
+    witness = {**identity, "dataDir": "/data/airfoilfoam", "witnessRevision": _CLOSED_JOB_WITNESS_REVISION,
+               "engineHashes": runtime["witnessHashes"], "absentModules": ["force_coefficient_files"]}
+    binding = {"sources": runtime, "sourceRevision": "a" * 40, "deployedRevision": "b" * 40,
+               "containers": {name: {} for name in ("worker", "api", "sweeper", "node-api")},
+               "deployLockInode": [1, 2], "probes": {"worker": dict(witness), "gateway": dict(witness), "sweeper": observed}}
+    scope = {"id": fixture.job, **identity, "standaloneSibling": True, "mode": "proof", "plan": None,
+             "keepMedia": True, "preserveSolver": "cases/foil/transient_a2", "standaloneRuntime": binding, "sourceHelper": "c" * 64,
+             "standaloneRuntimeSha256": peer["fingerprint"](binding)}
+    scope["helper"] = peer["fingerprint"]({"sourceHelper": scope["sourceHelper"], "standaloneSibling": True,
+                                            "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]})
+    assert peer["standalone_binding"](scope) == binding
+    if change == "wheel-record":
+        fixture.distributions["zstandard"].record += " substituted installed wheel"
+    else:
+        fixture.python.write_bytes(b"substituted interpreter bytes")
+    before = _retention_snapshot(fixture.root)
+    with pytest.raises(ValueError, match="runtime changed since its pinned probe"):
+        peer["standalone_binding"](scope)
+    assert _retention_snapshot(fixture.root) == before
+
+
+@pytest.mark.parametrize("fault", ["extra-probe-payload", "mixed-bootstrap", "mixed-engine-hashes", "oversized"])
+def test_closed_standalone_protocol_refusals_are_isolated_and_never_echo_secrets(tmp_path, fault):
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    source = (repo / "scripts/deploy/hz-closed-job-engine.py").read_text()
+    private = "private-protocol-fixture-token-0123456789"
+    if fault == "extra-probe-payload":
+        boot = {"probeOnly": True, "id": "00000000-0000-4000-8000-000000000057", "standaloneRuntime": {},
+                "packet": {"body": "signed-private-payload", "mac": private}}
+    else:
+        boot = {"scope": {"standaloneSibling": True}, "packet": {"body": "signed-private-payload", "mac": private}}
+        if fault == "mixed-engine-hashes":
+            boot.update(standaloneRuntime={}, engineHashes={})
+    raw = b"x" * (2 * 1024**2 + 1) if fault == "oversized" else json.dumps(boot).encode()
+    result = subprocess.run([sys.executable, "-IB", "-c", source], input=raw, capture_output=True,
+                            cwd=tmp_path, env={"ENGINE_CONTROL_PLANE_TOKEN": private}, timeout=15)
+    assert result.returncode == 1 and not result.stdout
+    assert b"Maintenance engine refused:" in result.stderr
+    assert private.encode() not in result.stderr and b"signed-private-payload" not in result.stderr
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("standalone_target,standalone_package", [(False, True), (True, False)])
+def test_closed_host_refuses_mixed_gateway_and_standalone_profiles(
+    closed_standalone_package, standalone_target, standalone_package
+):
+    operator, package, _, _ = closed_standalone_package
+    target = {"mode": "proof", "id": "00000000-0000-4000-8000-000000000057", "plan": None,
+              "keepMedia": True, "preserveSolver": "cases/foil/transient_a2"}
+    if standalone_target:
+        target["standaloneSibling"] = True
+    if not standalone_package:
+        package = {k: v for k, v in package.items() if k != "standaloneRuntime"}
+    with pytest.raises(ValueError, match="runtime profiles cannot be mixed"):
+        operator["host_job"]({**package, "target": target})
+
+
+@pytest.mark.parametrize("service,fault", [
+    (None, None),
+    *((service, fault) for service in ("worker", "api", "sweeper")
+      for fault in ("jobsInode", "jobInode", "lockInode", "refused")),
+])
+def test_closed_standalone_probes_three_mounts_without_executing_legacy_sources(
+    closed_standalone_package, monkeypatch, service, fault
+):
+    operator, package, _, _ = closed_standalone_package
+    probes = operator["standalone_probes"]
+    runtime = package["standaloneRuntime"]
+    pinned = {name: name + "-container" for name in ("worker", "api", "sweeper")}
+    job = "00000000-0000-4000-8000-000000000057"
+    identity = {"jobsInode": [11, 12], "jobInode": [11, 13], "lockInode": [11, 14]}
+    calls = []
+
+    def command(argv, data=None, timeout=30):
+        calls.append(argv)
+        selected = next(name for name, container in pinned.items() if container in argv)
+        request = json.loads(data)
+        assert argv[:3] == ["docker", "exec", "-i"]
+        assert not any(arg.startswith("-e") for arg in argv[3:-1])
+        if selected == "sweeper":
+            assert argv[4:] == ["/opt/airfoilfoam-retention/bin/python", "-IB", "-c", package["sources"]["engine"]]
+            assert request == {"probeOnly": True, "id": job, "standaloneRuntime": runtime}
+        else:
+            assert argv[4:] == ["python", "-IB", "-c", operator["WORKER_PROBE"]]
+            assert request == {"id": job, "engineHashes": runtime["witnessHashes"],
+                               "witnessRevision": _CLOSED_JOB_WITNESS_REVISION}
+            assert "native" not in request and "packet" not in request
+        result = {**identity, "pythonPackages": hashlib.sha256(selected.encode()).hexdigest()}
+        if selected == service:
+            result[fault] = "fixture refuses changed runtime" if fault == "refused" else [99, 99]
+        return operator["encoded"](result)
+
+    monkeypatch.setitem(probes.__globals__, "command", command)
+    if fault:
+        with pytest.raises(ValueError, match="execution paths differ|fixture refuses changed runtime"):
+            probes(package, pinned, job)
+    else:
+        observed = probes(package, pinned, job)
+        assert set(observed) == {"worker", "gateway", "sweeper"}
+        assert all(all(row[key] == value for key, value in identity.items()) for row in observed.values())
+        assert len({row["pythonPackages"] for row in observed.values()}) == 3
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("module_name,fault", [
+    (None, None),
+    *((name, fault) for name in _CLOSED_JOB_ENGINE_MODULES[:-1] for fault in ("missing", "no-origin", "changed")),
+    ("force_coefficient_files", "unexpected"),
+    (None, "wrong-revision"),
+    (None, "partial"),
+])
+def test_closed_legacy_witness_probe_requires_exact_old_sources_and_no_parser(tmp_path, monkeypatch, module_name, fault):
+    import importlib.util
+    import runpy
+    import sys
+    from types import SimpleNamespace
+    import airfoilfoam.config as config
+
+    operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))
+    files = {name: _write(tmp_path / (name + ".py"), b"raise AssertionError('legacy source must never execute')\n" + name.encode())
+             for name in _CLOSED_JOB_ENGINE_MODULES[:-1]}
+    hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
+    if fault == "changed":
+        files[module_name].write_bytes(b"a different installed generation")
+    if fault == "partial":
+        hashes.pop("tasks")
+    calls = []
+    settings_calls = []
+
+    def find_spec(fullname):
+        name = fullname.removeprefix("airfoilfoam.")
+        calls.append(name)
+        if name == "force_coefficient_files":
+            return SimpleNamespace(origin="unexpected-parser") if fault == "unexpected" else None
+        assert name in files
+        if name == module_name and fault == "missing":
+            return None
+        return SimpleNamespace(origin=None if name == module_name and fault == "no-origin" else str(files[name]))
+
+    class WitnessesVerified(Exception):
+        pass
+
+    def settings():
+        settings_calls.append(True)
+        # Do not inspect real mounts, credentials or installed wheel records.
+        raise WitnessesVerified
+
+    request = {"id": "00000000-0000-4000-8000-000000000057", "engineHashes": hashes,
+               "witnessRevision": "0" * 40 if fault == "wrong-revision" else _CLOSED_JOB_WITNESS_REVISION}
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(config, "get_settings", settings)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(operator["encoded"](request).decode()))
+    if fault is None:
+        with pytest.raises(WitnessesVerified):
+            exec(operator["WORKER_PROBE"], {})
+        assert calls == ["force_coefficient_files", *sorted(_CLOSED_JOB_ENGINE_MODULES[:-1])]
+        assert settings_calls == [True]
+    else:
+        with pytest.raises(SystemExit) as refused:
+            exec(operator["WORKER_PROBE"], {})
+        assert "legacy witness" in str(refused.value) or "worker retention" in str(refused.value)
+        assert settings_calls == []
+
+
+@pytest.mark.parametrize("mode", ["proof", "verify"])
+def test_closed_standalone_sibling_cli_requires_an_explicit_named_scope(monkeypatch, capsys, mode):
+    import runpy
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    operator = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-maintenance.py"))
+    main = operator["main"]
+    job = "00000000-0000-4000-8000-000000000057"
+    preserved = "cases/foil/transient_a2"
+    dispatched = []
+
+    def remote(package, target):
+        dispatched.append(target)
+        return {"status": "refused", "job": job, "reason": "isolated CLI boundary"}
+
+    def source_package(selected_repo, standalone_sibling=False):
+        assert selected_repo == repo and standalone_sibling is True
+        return {}
+
+    monkeypatch.setitem(main.__globals__, "source_package", source_package)
+    monkeypatch.setitem(main.__globals__, "run_remote", remote)
+    argv = ["hz-closed-job-maintenance.py", mode, job]
+    if mode == "verify":
+        argv.append("a" * 64)
+    monkeypatch.setattr(sys, "argv", [*argv, "--standalone-sibling", "--keep-media", "--preserve-solver", preserved])
+    assert main() == 1
+    assert len(dispatched) == 1
+    target = dispatched[0]
+    assert target["id"] == job and target["mode"] == mode
+    assert target["standaloneSibling"] is True and target["keepMedia"] is True
+    assert target["preserveSolver"] == preserved
+    output = capsys.readouterr()
+    assert json.loads(output.out)["reason"] == "isolated CLI boundary"
+    assert not output.err
+
+
+@pytest.mark.parametrize("options", [
+    [],
+    ["--keep-media"],
+    ["--preserve-solver", "cases/foil/transient_a2"],
+    ["--keep-media", "--preserve-solver", "cases/foil/transient_a2", "--historical-raw"],
+])
+def test_closed_standalone_sibling_cli_refuses_incomplete_or_historical_scope(monkeypatch, options):
+    import runpy
+    import sys
+
+    operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))
+    main = operator["main"]
+    monkeypatch.setitem(main.__globals__, "source_package", lambda *a, **k: {})
+
+    def unexpected_remote(*_):
+        pytest.fail("an invalid standalone scope reached the remote operator")
+
+    monkeypatch.setitem(main.__globals__, "run_remote", unexpected_remote)
+    monkeypatch.setattr(sys, "argv", ["hz-closed-job-maintenance.py", "proof",
+                                    "00000000-0000-4000-8000-000000000057", "--standalone-sibling", *options])
+    with pytest.raises(ValueError):
+        main()
+
+
+@pytest.mark.parametrize("mode", ["batch", "run-inventory"])
+def test_closed_standalone_sibling_cli_is_unavailable_to_inventory_modes(monkeypatch, capsys, mode):
+    import runpy
+    import sys
+
+    operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))
+    main = operator["main"]
+    monkeypatch.setitem(main.__globals__, "source_package", lambda *a, **k: pytest.fail("inventory scope was admitted"))
+    args = ["hz-closed-job-maintenance.py", mode, "inventory.jsonl", "--standalone-sibling"]
+    if mode == "run-inventory":
+        args += ["--sha256", "a" * 64, "--state", "state", "--runtime-proof", "proof.json"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as refused:
+        main()
+    assert refused.value.code == 2
+    assert "--standalone-sibling" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field", [None, "standaloneSibling", "standaloneRuntime", "standaloneRuntimeSha256"])
+def test_closed_inventory_cannot_reuse_a_standalone_package_or_receipt(closed_standalone_package, tmp_path, field):
+    operator, package, _, _ = closed_standalone_package
+    proof = {} if field is None else {field: True if field == "standaloneSibling" else {}}
+    if field is not None:
+        package = {key: value for key, value in package.items() if key != "standaloneRuntime"}
+    with pytest.raises(ValueError, match="standalone sibling proofs cannot authorize an inventory"):
+        operator["run_inventory"](package, tmp_path / "absent.jsonl", "a" * 64, tmp_path / "state", False, proof)
+    assert not list(tmp_path.iterdir())
+
+
+def _closed_standalone_proof(operator, package):
+    identity = {"jobsInode": [1, 2], "jobInode": [1, 3], "lockInode": [1, 4]}
+    runtime = package["standaloneRuntime"]
+    witnesses = {name: {**identity, "dataDir": "/data/airfoilfoam", "witnessRevision": _CLOSED_JOB_WITNESS_REVISION,
+                        "engineHashes": runtime["witnessHashes"], "absentModules": ["force_coefficient_files"],
+                        "pythonPackages": str(index) * 64} for index, name in enumerate(("worker", "gateway"), 1)}
+    probes = {**witnesses, "sweeper": {**identity, "dataDir": "/data/airfoilfoam", "moduleHashes": runtime["moduleHashes"],
+                                       "python": runtime["python"], "pythonPackages": "3" * 64}}
+    binding = {"sources": runtime, "sourceRevision": package["revision"], "deployedRevision": "b" * 40,
+               "containers": {name: {"id": name, "image": name + "-image", "startedAt": "fixture-start"}
+                              for name in ("worker", "api", "sweeper", "node-api")},
+               "deployLockInode": [1, 5], "probes": probes}
+    digest = operator["digest"](operator["encoded"](binding))
+    helper = operator["digest"](operator["encoded"]({"sourceHelper": operator["validate_sources"](package),
+                                                    "standaloneSibling": True, "standaloneRuntimeSha256": digest}))
+    preserved = {"directory": "cases/foil/transient_a2"}
+    return {"job": "00000000-0000-4000-8000-000000000057", "status": "proved", "databaseReadOnly": True,
+            "settled": False, "standaloneSibling": True, "standaloneRuntime": binding, "standaloneRuntimeSha256": digest,
+            "nativePackages": {name: probe["pythonPackages"] for name, probe in probes.items()},
+            "dependenciesSha256": "d" * 64, "nodePackagesSha256": "e" * 64, "helperSha256": helper,
+            "preserveSolver": preserved["directory"], "scientificSha256": "f" * 64, "mediaSha256": "c" * 64,
+            "plan": {"plan": "a" * 64, "files": 1, "bytes": 17, "preservedSolver": preserved},
+            "readbacks": [{"brokeredUploadId": "fixture-upload", "generation": "18446744073709551614",
+                           "storedSha256": "b" * 64, "storedByteSize": 17}],
+            "points": [{"resultId": "stable-fixture-evidence-id"}], "containers": binding["containers"],
+            "deployLockInode": binding["deployLockInode"], **identity}
+
+
+@pytest.fixture
+def closed_standalone_host(closed_standalone_package, tmp_path, monkeypatch):
+    import runpy
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    operator, package, _, _ = closed_standalone_package
+    host = operator["host_job"]
+    peer = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-engine.py"))
+    original = _closed_standalone_proof(operator, package)
+    topology = original["containers"]
+    lock = _write(tmp_path / "deploy.lock", b"")
+    marker = _write_json(tmp_path / "deployment-source.json", {"sourceRevision": "b" * 40})
+    state = SimpleNamespace(probe_reads=0, drift_after_native=None, native_calls=[])
+    token = "private-host-routing-fixture-token-0123456789"
+
+    def command(argv, data=None, timeout=30):
+        assert token not in repr(argv) and (data is None or token.encode() not in data)
+        if "sha256sum" in argv:
+            assert argv[4] == topology["node-api"]["id"]
+            return "".join(f"{sha}  {path}\n" for path, sha in package["mediaReaderHashes"].items()).encode()
+        assert argv[:3] == ["docker", "exec", "-i"]
+        request = json.loads(data)
+        service = next(name for name, row in topology.items() if row["id"] == argv[3])
+        if service in ("worker", "api"):
+            assert argv[4:] == ["python", "-IB", "-c", operator["WORKER_PROBE"]]
+            assert set(request) == {"id", "engineHashes", "witnessRevision"}
+            assert request["witnessRevision"] == _CLOSED_JOB_WITNESS_REVISION
+            assert set(request["engineHashes"]) == set(_CLOSED_JOB_ENGINE_MODULES[:-1])
+            return operator["encoded"](original["standaloneRuntime"]["probes"]["worker" if service == "worker" else "gateway"])
+        assert service == "sweeper"
+        assert argv[4:] == ["/opt/airfoilfoam-retention/bin/python", "-IB", "-c", package["sources"]["engine"]]
+        if request.get("probeOnly"):
+            state.probe_reads += 1
+            observed = deepcopy(original["standaloneRuntime"]["probes"]["sweeper"])
+            if state.drift_after_native is not None and len(state.native_calls) >= state.drift_after_native:
+                observed["pythonPackages"] = "0" * 64
+            return operator["encoded"](observed)
+        state.native_calls.append(request)
+        assert 0 < timeout <= 15 * 60 + 30
+        scope, packet = request["scope"], request["packet"]
+        assert scope["standaloneSibling"] is True and request["standaloneRuntime"] == package["standaloneRuntime"]
+        assert "engineHashes" not in request
+        assert packet["mac"] == peer["signature"](token, "request", scope["nonce"], packet["body"])
+        step = json.loads(packet["body"])["step"]
+        body = json.dumps({"id": scope["id"], "step": step, "result": original["plan"]})
+        return operator["encoded"]({"body": body, "mac": peer["signature"](token, "response", scope["nonce"], body)})
+
+    class Process:
+        def __init__(self, argv, **kwargs):
+            assert topology["sweeper"]["id"] in argv and "node" in argv
+            self.writes, self.step, self.returncode = [], 0, None
+            self.stdin = SimpleNamespace(write=lambda raw: self.writes.append(json.loads(raw)), flush=lambda: None, close=lambda: None)
+            self.stdout = SimpleNamespace(readline=self.read)
+
+        def read(self, limit):
+            scope = self.writes[0]["scope"]
+            if self.step:
+                answer = self.writes[-1]
+                assert answer["mac"] == peer["signature"](token, "response", scope["nonce"], answer["body"])
+            if self.step < (2 if scope["mode"] == "reclaim" else 1):
+                self.step += 1
+                body = json.dumps({"id": scope["id"], "helper": scope["helper"], "mode": scope["mode"],
+                                   "step": self.step, "expectedPlan": scope["plan"] if self.step == 2 else None})
+                value = {"type": "engine", "step": self.step,
+                         "packet": {"body": body, "mac": peer["signature"](token, "request", scope["nonce"], body)}}
+            else:
+                value = {key: deepcopy(original[key]) for key in ("plan", "readbacks", "points", "scientificSha256",
+                         "mediaSha256", "preserveSolver", "dependenciesSha256", "nodePackagesSha256")}
+                value.update(status={"proof": "proved", "verify": "verified", "reclaim": "settled"}[scope["mode"]],
+                             databaseReadOnly=scope["mode"] != "reclaim", settled=scope["mode"] == "reclaim")
+                if scope["mode"] == "verify":
+                    value["plan"]["replayed"] = True
+                value = {"type": "result", "value": value}
+            return operator["encoded"](value) + b"\n"
+
+        def wait(self, timeout):
+            self.returncode = 0
+            return 0
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    def path(value):
+        assert value == "/opt/airfoils-pro/app/.deployment-source.json"
+        return marker
+
+    monkeypatch.setitem(host.__globals__, "DEPLOY_LOCK", str(lock))
+    monkeypatch.setitem(host.__globals__, "Path", path)
+    monkeypatch.setitem(host.__globals__, "containers", lambda include: deepcopy(topology))
+    monkeypatch.setitem(host.__globals__, "command", command)
+    monkeypatch.setattr(operator["subprocess"], "Popen", Process)
+
+    def target(mode, proof=None):
+        result = {"id": original["job"], "mode": mode, "plan": None if mode == "proof" else original["plan"]["plan"],
+                  "standaloneSibling": True, "keepMedia": True, "preserveSolver": original["preserveSolver"]}
+        if proof is not None:
+            result.update(standaloneRuntime=proof["standaloneRuntime"], standaloneRuntimeSha256=proof["standaloneRuntimeSha256"],
+                          nativePackages=proof["nativePackages"], dependencies=proof["dependenciesSha256"],
+                          nodePackages=proof["nodePackagesSha256"], media=proof["mediaSha256"], science=proof["scientificSha256"],
+                          proof={"helper": proof["helperSha256"], "containers": proof["containers"],
+                                 **{key: proof[key] for key in ("lockInode", "jobInode", "jobsInode", "deployLockInode")}})
+        return result
+
+    state.package, state.host, state.target = package, host, target
+    return state
+
+
+@pytest.mark.parametrize("mode", ["proof", "reclaim", "verify"])
+def test_closed_standalone_host_routes_only_to_sweeper_and_reprobes_each_boundary(closed_standalone_host, mode):
+    state = closed_standalone_host
+    proof = state.host({**state.package, "target": state.target("proof")})
+    state.native_calls.clear()
+    state.probe_reads = 0
+    result = state.host({**state.package, "target": state.target(mode, proof)})
+    assert result["status"] == {"proof": "proved", "reclaim": "settled", "verify": "verified"}[mode]
+    assert result["standaloneRuntime"] == proof["standaloneRuntime"]
+    assert result["standaloneRuntimeSha256"] == proof["standaloneRuntimeSha256"]
+    assert result["helperSha256"] == proof["helperSha256"]
+    assert len(state.native_calls) == (2 if mode == "reclaim" else 1)
+    assert state.probe_reads >= (4 if mode == "reclaim" else 3)
+
+
+@pytest.mark.parametrize("fault", ["before-apply", "before-receipt", "proof-lock", "proof-helper", "python-dependencies"])
+def test_closed_standalone_host_refuses_changed_runtime_or_substituted_proof(closed_standalone_host, fault):
+    state = closed_standalone_host
+    proof = state.host({**state.package, "target": state.target("proof")})
+    target = state.target("reclaim", proof)
+    state.native_calls.clear()
+    state.probe_reads = 0
+    if fault == "before-apply":
+        state.drift_after_native = 1
+    elif fault == "before-receipt":
+        state.drift_after_native = 2
+    elif fault == "proof-lock":
+        target["proof"]["lockInode"] = [99, 99]
+    elif fault == "proof-helper":
+        target["proof"]["helper"] = "0" * 64
+    else:
+        target["nativePackages"] = {**target["nativePackages"], "sweeper": "0" * 64}
+    with pytest.raises(ValueError, match="runtime|lock changed|dependency fingerprint changed"):
+        state.host({**state.package, "target": target})
+    assert len(state.native_calls) == {"before-apply": 1, "before-receipt": 2}.get(fault, 0)
+
+
+@pytest.mark.parametrize("fault", [None, "mode", "witnessHashes", "moduleHashes", "buildHashes", "dependencyVersions",
+                                   "binding-digest", "native-packages", "node-packages", "default-mode"])
+def test_closed_standalone_reclaim_cli_pins_receipt_and_refuses_substitution(
+    closed_standalone_package, tmp_path, monkeypatch, capsys, fault
+):
+    from copy import deepcopy
+    import sys
+
+    operator, package, _, _ = closed_standalone_package
+    main = operator["main"]
+    proof = deepcopy(_closed_standalone_proof(operator, package))
+    if fault == "mode":
+        proof.pop("standaloneSibling")
+    elif fault in ("witnessHashes", "moduleHashes", "buildHashes", "dependencyVersions"):
+        values = proof["standaloneRuntime"]["sources"][fault]
+        values[next(iter(values))] = "999.0" if fault == "dependencyVersions" else "0" * 64
+        proof["standaloneRuntimeSha256"] = operator["digest"](operator["encoded"](proof["standaloneRuntime"]))
+    elif fault == "binding-digest":
+        proof["standaloneRuntimeSha256"] = "0" * 64
+    elif fault == "native-packages":
+        proof["nativePackages"].pop("sweeper")
+    elif fault == "node-packages":
+        proof["nodePackagesSha256"] = "invalid"
+    receipt = _write_json(tmp_path / "proof.json", proof)
+    calls = []
+
+    def remote(selected_package, target):
+        assert fault is None, "a substituted proof reached the remote operator"
+        assert selected_package == package
+        assert target["standaloneSibling"] is True
+        assert target["standaloneRuntime"] == proof["standaloneRuntime"]
+        assert target["standaloneRuntimeSha256"] == proof["standaloneRuntimeSha256"]
+        assert target["nativePackages"] == proof["nativePackages"]
+        assert target["dependencies"] == proof["dependenciesSha256"] and target["nodePackages"] == proof["nodePackagesSha256"]
+        assert target["proof"]["helper"] == proof["helperSha256"]
+        assert target["proof"]["lockInode"] == proof["lockInode"]
+        calls.append(target)
+        return {"status": "refused", "job": proof["job"], "reason": "isolated remote boundary"}
+
+    def source_package(selected_repo, standalone_sibling=False):
+        assert selected_repo == Path(__file__).resolve().parents[1]
+        assert standalone_sibling == (fault != "default-mode")
+        return package
+
+    monkeypatch.setitem(main.__globals__, "source_package", source_package)
+    monkeypatch.setitem(main.__globals__, "run_remote", remote)
+    args = ["hz-closed-job-maintenance.py", "reclaim", proof["job"], proof["plan"]["plan"], "--keep-media",
+            "--preserve-solver", proof["preserveSolver"], "--proof-receipt", str(receipt)]
+    if fault != "default-mode":
+        args.append("--standalone-sibling")
+    monkeypatch.setattr(sys, "argv", args)
+    if fault:
+        with pytest.raises(ValueError):
+            main()
+        assert not calls
+    else:
+        assert main() == 1 and len(calls) == 1
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("status,fault", [
+    *(("settled", fault) for fault in (None, "mode", "runtime", "nativePackages", "dependenciesSha256", "nodePackagesSha256",
+                                       "mediaSha256", "points", "readbacks", "preservedSolver")),
+    *(("already-settled", fault) for fault in (None, "mode", "runtime", "nativePackages", "dependenciesSha256", "nodePackagesSha256",
+                                               "mediaSha256", "preservedSolver")),
+])
+def test_closed_standalone_confirmation_preserves_all_original_proof_bindings(closed_standalone_package, status, fault):
+    from copy import deepcopy
+
+    operator, package, _, _ = closed_standalone_package
+    proof = _closed_standalone_proof(operator, package)
+    target = {"id": proof["job"], "mode": "reclaim", "plan": proof["plan"]["plan"], "keepMedia": True,
+              "preserveSolver": proof["preserveSolver"], "standaloneSibling": True,
+              "standaloneRuntime": proof["standaloneRuntime"], "standaloneRuntimeSha256": proof["standaloneRuntimeSha256"],
+              "nativePackages": proof["nativePackages"], "dependencies": proof["dependenciesSha256"],
+              "nodePackages": proof["nodePackagesSha256"]}
+    effect = {**proof, "status": "settled", "settled": True, "databaseReadOnly": False}
+    if status == "already-settled":
+        effect = {key: value for key, value in effect.items() if key not in
+                  ("scientificSha256", "mediaSha256", "plan", "readbacks", "points", "settled")}
+        effect.update(status=status, record={"planSha256": proof["plan"]["plan"], "scientificSha256": proof["scientificSha256"],
+                                            "mediaSha256": proof["mediaSha256"], "preservedSolver": proof["plan"]["preservedSolver"]})
+    after = deepcopy({**proof, "status": "verified", "plan": {**proof["plan"], "replayed": True}})
+    if fault == "mode":
+        after.pop("standaloneSibling")
+    elif fault == "runtime":
+        after["standaloneRuntime"]["probes"]["sweeper"]["lockInode"] = [99, 99]
+        after["standaloneRuntimeSha256"] = operator["digest"](operator["encoded"](after["standaloneRuntime"]))
+    elif fault == "nativePackages":
+        after["nativePackages"]["sweeper"] = "0" * 64
+    elif fault in ("dependenciesSha256", "nodePackagesSha256", "mediaSha256"):
+        after[fault] = "0" * 64
+    elif fault == "points":
+        after["points"][0]["resultId"] = "another-evidence-generation"
+    elif fault == "readbacks":
+        after["readbacks"][0]["generation"] = "1"
+    elif fault == "preservedSolver":
+        after["plan"]["preservedSolver"]["directory"] = "cases/foil/transient_a3"
+
+    def verify(check):
+        for key in ("standaloneSibling", "standaloneRuntime", "standaloneRuntimeSha256", "nativePackages", "dependencies", "nodePackages"):
+            assert check[key] == target[key]
+        assert check["mode"] == "verify" and check["science"] == proof["scientificSha256"]
+        assert check["media"] == proof["mediaSha256"] and check["preserveSolver"] == proof["preserveSolver"]
+        return after
+
+    if fault:
+        with pytest.raises(ValueError):
+            operator["confirm_reclaim"](package, target, effect, verify)
+    else:
+        assert operator["confirm_reclaim"](package, target, effect, verify) == after
 
 
 def test_closed_maintenance_pins_every_engine_module_to_the_current_candidate(monkeypatch):

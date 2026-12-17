@@ -36,6 +36,16 @@ HISTORICAL_NODE_READERS = ("apps/api/src/historical-worker-restore.ts", "apps/ap
 HISTORICAL_GATEWAY_MODULES = {"api.main": "src/airfoilfoam/api/main.py",
                               "historical_raw_restore": "src/airfoilfoam/historical_raw_restore.py"}
 ENGINE_MODULES = ("retention", "evidence_store", "evidence_runtime", "config", "jobs", "tasks", "force_coefficient_files")
+WITNESS_REVISION = "0539952782d6f631a5e19961ae31bac03ca5d017"
+WITNESS_MODULES = ("retention", "evidence_store", "evidence_runtime", "config", "jobs", "tasks")
+STANDALONE_MODULES = ("processor_file_restore", "working_file_restore", "config", "force_coefficient_files",
+                      "automatic_retention", "closed_progressive_retention", "working_file_recovery", "evidence_runtime",
+                      "retention", "processor_file_probe", "evidence_store", "processor_file_inventory",
+                      "processor_file_recovery", "__init__")
+STANDALONE_PYTHON = "/opt/airfoilfoam-retention/bin/python"
+STANDALONE_BUILDS = ("docker/Dockerfile.node", "docker/requirements.lock")
+STANDALONE_DEPENDENCIES = ("annotated-types", "google-crc32c", "pydantic", "pydantic-core", "pydantic-settings",
+                           "python-dotenv", "typing-extensions", "typing-inspection", "zstandard")
 NODE_FILES = ("apps/sweeper/src/progressive-archive-reclaim.ts", "apps/sweeper/src/config.ts",
               "packages/core/src/remote-hub-url.ts", "packages/db/src/progressive-evidence-custody.ts",
               "packages/db/src/client.ts", "apps/sweeper/src/retention.ts", "pnpm-lock.yaml", "package.json",
@@ -59,6 +69,9 @@ WORKER_PROBE = """import hashlib,importlib.util,importlib.metadata,json,os,stat,
 from pathlib import Path
 from airfoilfoam.config import get_settings
 req=json.load(sys.stdin)
+if "witnessRevision" in req:
+ if req["witnessRevision"]!="0539952782d6f631a5e19961ae31bac03ca5d017" or set(req["engineHashes"])!={"retention","evidence_store","evidence_runtime","config","jobs","tasks"}:raise SystemExit("legacy witness identity differs")
+ if importlib.util.find_spec("airfoilfoam.force_coefficient_files") is not None:raise SystemExit("legacy witness has a force coefficient parser")
 for name,sha in req["engineHashes"].items():
  spec=importlib.util.find_spec("airfoilfoam."+name)
  if spec is None or not spec.origin:raise SystemExit("worker retention module missing: "+name)
@@ -74,6 +87,8 @@ for name in ("zstandard","google-crc32c","pydantic","pydantic-settings"):
  packages[name]=[d.version,hashlib.sha256(record.encode()).hexdigest()]
 binary=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
 out={"pythonPackages":hashlib.sha256(json.dumps([sys.version,binary,packages],sort_keys=True).encode()).hexdigest()}
+if "witnessRevision" in req:
+ out.update(witnessRevision=req["witnessRevision"],engineHashes=req["engineHashes"],absentModules=["force_coefficient_files"],dataDir=str(s.data_dir))
 for key,p,kind in [("jobsInode",job.parent,stat.S_ISDIR),("jobInode",job,stat.S_ISDIR),("lockInode",job/".execute.lock",stat.S_ISREG)]:
  try:st=p.lstat()
  except FileNotFoundError:
@@ -137,9 +152,48 @@ def validate_sources(package):
             set(package["historicalGatewayHashes"]) == set(HISTORICAL_GATEWAY_MODULES) and
             all(SHA.fullmatch(h) for h in (*package["historicalNodeHashes"].values(),
                                            *package["historicalGatewayHashes"].values())), "incomplete historical reader identity")
-    return digest(encoded({"helpers": hashes, "engine": package["engineHashes"], "node": package["nodeHashes"],
+    identity = {"helpers": hashes, "engine": package["engineHashes"], "node": package["nodeHashes"],
                            "mediaReaders": package["mediaReaderHashes"], "historicalNode": package["historicalNodeHashes"],
-                           "historicalGateway": package["historicalGatewayHashes"]}))
+                           "historicalGateway": package["historicalGatewayHashes"]}
+    if "standaloneRuntime" in package:
+        runtime = package["standaloneRuntime"]
+        require(isinstance(runtime, dict) and set(runtime) == {"witnessRevision", "witnessHashes", "moduleHashes",
+                "buildHashes", "dependencyVersions", "python"} and runtime["witnessRevision"] == WITNESS_REVISION and
+                runtime["python"] == STANDALONE_PYTHON and set(runtime["witnessHashes"]) == set(WITNESS_MODULES) and
+                set(runtime["moduleHashes"]) == set(STANDALONE_MODULES) and set(runtime["buildHashes"]) == set(STANDALONE_BUILDS) and
+                set(runtime["dependencyVersions"]) == set(STANDALONE_DEPENDENCIES) and
+                all(isinstance(v, str) and v for v in runtime["dependencyVersions"].values()) and
+                all(isinstance(h, str) and SHA.fullmatch(h) for group in ("witnessHashes", "moduleHashes", "buildHashes")
+                    for h in runtime[group].values()), "incomplete standalone runtime identity")
+        identity["standaloneRuntime"] = runtime
+    return digest(encoded(identity))
+
+
+def standalone_selection(target):
+    if "standaloneSibling" not in target:
+        return False
+    name = target.get("preserveSolver")
+    require(target["standaloneSibling"] is True and target.get("mode") in ("proof", "reclaim", "verify") and
+            target.get("keepMedia") is True and not target.get("historicalRaw") and
+            isinstance(name, str) and re.fullmatch(r"cases/[A-Za-z0-9_.-]+/transient_a[0-9]+", name) and
+            not any(part in (".", "..") for part in name.split("/")),
+            "standalone sibling requires one named keep-media preserved-solver operation")
+    return True
+
+
+def standalone_probes(package, pinned, job):
+    runtime = package["standaloneRuntime"]
+    probes = {}
+    for service, key in (("worker", "worker"), ("api", "gateway")):
+        probes[key] = json.loads(command(["docker", "exec", "-i", pinned[service], "python", "-IB", "-c", WORKER_PROBE],
+            encoded({"id": job, "engineHashes": runtime["witnessHashes"], "witnessRevision": runtime["witnessRevision"]})))
+    probes["sweeper"] = json.loads(command(["docker", "exec", "-i", pinned["sweeper"], STANDALONE_PYTHON, "-IB", "-c",
+        package["sources"]["engine"]], encoded({"probeOnly": True, "id": job, "standaloneRuntime": runtime})))
+    for probe in probes.values():
+        require("refused" not in probe, str(probe.get("refused", "standalone runtime refused")))
+        require(all(probe[k] == probes["worker"][k] for k in ("jobsInode", "jobInode", "lockInode")),
+                "worker, gateway and standalone sweeper execution paths differ")
+    return probes
 
 
 def send_frame(pipe, value):
@@ -152,7 +206,18 @@ def send_frame(pipe, value):
 def host_job(package):
     target = package["target"]
     scope = selection(target["mode"], target["id"], target["plan"])
+    standalone = standalone_selection(target)
+    require(standalone == ("standaloneRuntime" in package), "standalone and gateway runtime profiles cannot be mixed")
     scope.update(helper=validate_sources(package), nonce=secrets.token_hex(32), expectedScience=target.get("science"),dependencies=target.get("dependencies"),nodePackages=target.get("nodePackages"))
+    if standalone:
+        scope["standaloneSibling"] = True
+        for key in ("dependencies", "nodePackages"):
+            require(key not in target or isinstance(target[key], str) and SHA.fullmatch(target[key]),
+                    "invalid pinned standalone dependency fingerprint")
+        require("nativePackages" not in target or isinstance(target["nativePackages"], dict) and
+                set(target["nativePackages"]) == {"worker", "gateway", "sweeper"} and
+                all(isinstance(v, str) and SHA.fullmatch(v) for v in target["nativePackages"].values()),
+                "invalid pinned standalone Python fingerprints")
     require(scope["expectedScience"] is None or SHA.fullmatch(scope["expectedScience"]), "invalid scientific source digest")
     if target.get("preserveSolver") is not None:
         name = target["preserveSolver"]
@@ -212,28 +277,50 @@ def host_job(package):
         if target.get("images") and target["images"]!=images:
             return {"status":"runtime-changed","observedImages":images,"job":scope["id"]}
         pinned = {s: v["id"] for s, v in topology.items()}
-        observed = json.loads(command(["docker", "exec", "-i", pinned["worker"], "python", "-IB", "-c", WORKER_PROBE],
+        if standalone:
+            probes = standalone_probes(package, pinned, scope["id"])
+            observed = {k: probes["worker"][k] for k in ("jobsInode", "jobInode", "lockInode")}
+            native_packages = {key: probe["pythonPackages"] for key, probe in probes.items()}
+        else:
+            observed = json.loads(command(["docker", "exec", "-i", pinned["worker"], "python", "-IB", "-c", WORKER_PROBE],
                                       encoded({"id": scope["id"], "engineHashes": package["engineHashes"]})))
-        if "refused" in observed:
-            return {"status": "refused", "job": scope["id"], "reason": observed["refused"]}
-        gateway_hashes = dict(package["engineHashes"])
-        if historical:
-            gateway_hashes.update(package["historicalGatewayHashes"])
-        api_observed=json.loads(command(["docker","exec","-i",pinned["api"],"python","-IB","-c",WORKER_PROBE],
+            if "refused" in observed:
+                return {"status": "refused", "job": scope["id"], "reason": observed["refused"]}
+            gateway_hashes = dict(package["engineHashes"])
+            if historical:
+                gateway_hashes.update(package["historicalGatewayHashes"])
+            api_observed=json.loads(command(["docker","exec","-i",pinned["api"],"python","-IB","-c",WORKER_PROBE],
                                  encoded({"id":scope["id"],"engineHashes":gateway_hashes})))
-        if "refused" in api_observed:
-            return {"status":"refused","job":scope["id"],"reason":api_observed["refused"]}
-        require(all(observed[k]==api_observed[k] for k in ("jobsInode","jobInode","lockInode")),"worker and gateway execution paths differ")
-        native_packages={"worker":observed.pop("pythonPackages"),"gateway":api_observed["pythonPackages"]}
+            if "refused" in api_observed:
+                return {"status":"refused","job":scope["id"],"reason":api_observed["refused"]}
+            require(all(observed[k]==api_observed[k] for k in ("jobsInode","jobInode","lockInode")),"worker and gateway execution paths differ")
+            native_packages={"worker":observed.pop("pythonPackages"),"gateway":api_observed["pythonPackages"]}
         require(not target.get("nativePackages") or target["nativePackages"]==native_packages,"installed Python dependency fingerprint changed")
         scope.update(observed)
+        marker = json.loads(Path("/opt/airfoils-pro/app/.deployment-source.json").read_bytes())
+        require(re.fullmatch("[0-9a-f]{40}", marker["sourceRevision"]), "invalid deployed revision")
+        if standalone:
+            binding = {"sources": package["standaloneRuntime"], "sourceRevision": package["revision"],
+                       "deployedRevision": marker["sourceRevision"], "containers": topology,
+                       "deployLockInode": deploy_identity, "probes": probes}
+            scope["standaloneRuntime"] = binding
+            scope["standaloneRuntimeSha256"] = digest(encoded(binding))
+            scope["sourceHelper"] = scope["helper"]
+            scope["helper"] = digest(encoded({"sourceHelper": scope["sourceHelper"],
+                                              "standaloneSibling": True,
+                                              "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]}))
+            require("standaloneRuntime" not in target or target["standaloneRuntime"] == binding,
+                    "standalone runtime changed since the pinned proof")
+            require("standaloneRuntimeSha256" not in target or target["standaloneRuntimeSha256"] == scope["standaloneRuntimeSha256"],
+                    "standalone runtime fingerprint changed since the pinned proof")
+            require(scope["mode"] != "reclaim" or all(k in target for k in
+                    ("proof", "standaloneRuntime", "standaloneRuntimeSha256", "nativePackages", "dependencies", "nodePackages")),
+                    "standalone removal requires its complete pinned proof")
         if "proof" in target:
             earlier=target["proof"]
             require(earlier["helper"]==scope["helper"] and earlier["containers"]==topology and earlier["deployLockInode"]==deploy_identity and
                     all(earlier[k]==scope[k] for k in ("lockInode","jobInode","jobsInode")),
                     "runtime or lock changed since the pinned proof; re-prove this job")
-        marker = json.loads(Path("/opt/airfoils-pro/app/.deployment-source.json").read_bytes())
-        require(re.fullmatch("[0-9a-f]{40}", marker["sourceRevision"]), "invalid deployed revision")
         node_argv = ["docker", "exec", "-i", "-w", "/app", "-e", "TSX_DISABLE_CACHE=1", "-e", "NODE_DISABLE_COMPILE_CACHE=1",
                      pinned["sweeper"], "node", "--import", "tsx", "--input-type=module", "-e", package["sources"]["node"]]
         # stdout contains signed engine frames. Only the final safe receipt is returned over SSH.
@@ -252,9 +339,18 @@ def host_job(package):
                     require(msg["type"] == "engine" and msg["step"] == count and
                             (count == 1 or count == 2 and scope["mode"] == "reclaim"), "unexpected native call")
                     require(containers(include_node) == topology, "runtime changed during maintenance")
+                    if standalone:
+                        require(standalone_probes(package, pinned, scope["id"]) == probes,
+                                "standalone runtime or lock changed during maintenance")
                     boot = {"scope": scope, "packet": msg["packet"], "native": package["sources"]["native"],
-                            "nativeSha": package["hashes"]["native"], "engineHashes": package["engineHashes"]}
-                    answer = command(["docker", "exec", "-i", pinned["api"], "python", "-IB", "-c", package["sources"]["engine"]],
+                            "nativeSha": package["hashes"]["native"]}
+                    if standalone:
+                        boot["standaloneRuntime"] = package["standaloneRuntime"]
+                    else:
+                        boot["engineHashes"] = package["engineHashes"]
+                    native_container = pinned["sweeper"] if standalone else pinned["api"]
+                    native_python = STANDALONE_PYTHON if standalone else "python"
+                    answer = command(["docker", "exec", "-i", native_container, native_python, "-IB", "-c", package["sources"]["engine"]],
                                      encoded(boot), timeout=15*60+30)
                     require(len(answer) <= FRAME, "oversized engine response")
                     send_frame(proc.stdin, json.loads(answer))
@@ -277,6 +373,9 @@ def host_job(package):
                             receipt["plan"]["plan"] == scope["plan"] and count == (2 if receipt["plan"]["files"] else 1),
                             "apply peer returned an invalid receipt")
                 require(code == 0 and containers(include_node) == topology, "runtime changed or receipt lost; repeat the same pinned plan")
+                if standalone:
+                    require(standalone_probes(package, pinned, scope["id"]) == probes,
+                            "standalone runtime changed before the final receipt")
             finally:
                 if proc.poll() is None:
                     proc.stdin.close()
@@ -284,9 +383,11 @@ def host_job(package):
                         proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         proc.terminate()
+        runtime_receipt = {"standaloneSibling": True, "standaloneRuntime": scope["standaloneRuntime"],
+                           "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]} if standalone else {}
         return {"job": scope["id"], "helperRevision": package["revision"], "helperSha256": scope["helper"],
                 "deployedRevision": marker["sourceRevision"], "deployLockInode":deploy_identity,"nativePackages":native_packages, "containers": topology, "jobsInode": scope["jobsInode"],
-                "jobInode": scope["jobInode"], "lockInode": scope["lockInode"], **msg["value"]}
+                "jobInode": scope["jobInode"], "lockInode": scope["lockInode"], **msg["value"], **runtime_receipt}
 
 
 def host_main(package):
@@ -300,7 +401,8 @@ def host_main(package):
         signal.alarm(0)
 
 
-def source_package(repo):
+def source_package(repo, standalone_sibling=False):
+    require(type(standalone_sibling) is bool, "invalid standalone runtime selection")
     def git(*args):
         return command(["git", "-C", str(repo), *args])
     revision = git("rev-parse", "HEAD").decode().strip()
@@ -308,12 +410,21 @@ def source_package(repo):
         return git("show", ref + ":" + path)
     sources = {k: source(revision, path).decode() for k, path in FILES.items()}
     require(Path(__file__).read_bytes() == sources["host"].encode(), "run the operator from its committed checkout")
-    return {"revision": revision, "sources": sources, "hashes": {k: digest(v.encode()) for k,v in sources.items()},
+    package = {"revision": revision, "sources": sources, "hashes": {k: digest(v.encode()) for k,v in sources.items()},
             "mediaReaderHashes": {p: digest(source(revision, p)) for p in MEDIA_READERS},
             "historicalNodeHashes": {p: digest(source(revision, p)) for p in HISTORICAL_NODE_READERS},
             "historicalGatewayHashes": {n: digest(source(revision, p)) for n,p in HISTORICAL_GATEWAY_MODULES.items()},
             "nodeHashes": {p: sorted({digest(source(ref, p)) for ref in (RUNTIME_BASE, revision)}) for p in NODE_FILES},
             "engineHashes": {n: digest(source(revision, f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
+    if standalone_sibling:
+        builds = {p: source(revision, p) for p in STANDALONE_BUILDS}
+        versions = dict(re.findall(r"(?m)^([a-z0-9-]+)==([^\s;\\]+)", builds["docker/requirements.lock"].decode()))
+        package["standaloneRuntime"] = {"witnessRevision": WITNESS_REVISION,
+            "witnessHashes": {n: digest(source(WITNESS_REVISION, f"src/airfoilfoam/{n}.py")) for n in WITNESS_MODULES},
+            "moduleHashes": {n: digest(source(revision, f"src/airfoilfoam/{n}.py")) for n in STANDALONE_MODULES},
+            "buildHashes": {p: digest(data) for p, data in builds.items()},
+            "dependencyVersions": {n: versions[n] for n in STANDALONE_DEPENDENCIES}, "python": STANDALONE_PYTHON}
+    return package
 
 
 def run_remote(package, target):
@@ -369,6 +480,19 @@ def confirm_reclaim(package, target, effect, qualified=None):
     science = effect.get("scientificSha256") or prior.get("scientificSha256")
     require(isinstance(science, str) and SHA.fullmatch(science), "completed job lacks its pre-removal scientific signature")
     check = {**selection("verify", target["id"], target["plan"]), "science": science}
+    standalone = standalone_selection(target)
+    require((effect.get("standaloneSibling") is True) == standalone, "result belongs to another native runtime mode")
+    if standalone:
+        binding = effect["standaloneRuntime"]
+        binding_sha = effect["standaloneRuntimeSha256"]
+        require(digest(encoded(binding)) == binding_sha and target.get("standaloneRuntime") == binding and
+                target.get("standaloneRuntimeSha256") == binding_sha, "completed standalone runtime differs from its pinned proof")
+        require(target.get("nativePackages") == effect.get("nativePackages") and
+                target.get("dependencies") == effect.get("dependenciesSha256") and
+                target.get("nodePackages") == effect.get("nodePackagesSha256"), "completed standalone dependencies changed")
+        check.update(standaloneSibling=True, standaloneRuntime=binding, standaloneRuntimeSha256=binding_sha,
+                     dependencies=effect["dependenciesSha256"], nodePackages=effect["nodePackagesSha256"],
+                     nativePackages=effect["nativePackages"])
     if target.get("historicalRaw"):
         require(effect.get("historicalRaw") is True, "result belongs to another custody mode")
         check["historicalRaw"] = True
@@ -387,6 +511,12 @@ def confirm_reclaim(package, target, effect, qualified=None):
     require(after["status"]=="verified" and after["databaseReadOnly"] is True and after["plan"].get("replayed") is True and
             after["scientificSha256"]==science and after["readbacks"] and after["points"],
             "post-operation point, native receipt or GCS verification refused: "+str(after.get("reason","missing proof"))[:300])
+    require((after.get("standaloneSibling") is True) == standalone, "confirmation belongs to another native runtime mode")
+    if standalone:
+        require(after.get("standaloneRuntime") == binding and after.get("standaloneRuntimeSha256") == binding_sha and
+                after.get("nativePackages") == effect.get("nativePackages") and
+                after.get("dependenciesSha256") == effect.get("dependenciesSha256") and
+                after.get("nodePackagesSha256") == effect.get("nodePackagesSha256"), "standalone confirmation runtime changed")
     if target.get("keepMedia"):
         require(after.get("mediaSha256")==kept, "media bytes, served links or legend changed after removal")
     if target.get("preserveSolver"):
@@ -421,6 +551,9 @@ def totals_add(status, receipt):
 
 
 def run_inventory(package, inventory, expected_sha, state, apply, runtime_proof):
+    require("standaloneRuntime" not in package and not any(k in runtime_proof for k in
+            ("standaloneSibling", "standaloneRuntime", "standaloneRuntimeSha256")),
+            "standalone sibling proofs cannot authorize an inventory")
     require(apply and state.is_absolute(), "inventory reclaim requires --apply and an absolute private state directory")
     data=inventory.read_bytes()
     require(digest(data)==expected_sha, "private inventory digest differs")
@@ -527,6 +660,7 @@ def main():
         sub.add_argument("--linked-continuation",help="retain all hardlink aliases in one exact terminal continuation UUID/case")
         sub.add_argument("--preserve-solver", help="pin and retain one unreported next URANS solver while releasing only verified copies in signed siblings")
         sub.add_argument("--keep-media", action="store_true", help="retain all proven instantaneous PNGs and verify stable, legacy and engine reads")
+        sub.add_argument("--standalone-sibling", action="store_true", help="use the independently pinned installed sweeper runtime for this named keep-media preserved-solver operation")
         sub.add_argument("plan", nargs="?" if name == "proof" else None)
         if name=="reclaim":
             sub.add_argument("--proof-receipt", type=Path, help="pin an earlier current read-only canary proof")
@@ -543,7 +677,12 @@ def main():
     full.add_argument("--runtime-proof",type=Path,required=True,help="private completed-canary verification receipt")
     full.add_argument("--apply",action="store_true")
     args = parser.parse_args()
-    package = source_package(Path(__file__).resolve().parents[2])
+    standalone = getattr(args, "standalone_sibling", False)
+    if standalone:
+        standalone_selection({"standaloneSibling": True, "mode": args.mode, "keepMedia": args.keep_media,
+                              "preserveSolver": args.preserve_solver, "historicalRaw": args.historical_raw})
+    repo = Path(__file__).resolve().parents[2]
+    package = source_package(repo, standalone_sibling=True) if standalone else source_package(repo)
     if args.mode=="run-inventory":
         return run_inventory(package,args.inventory,args.sha256,args.state,args.apply,read_json(args.runtime_proof))
     offset = 0
@@ -557,6 +696,8 @@ def main():
                  for r in map(json.loads, rows[offset:offset + args.limit])]
     else:
         item=selection(args.mode, args.job, args.plan)
+        if standalone:
+            item["standaloneSibling"] = True
         if args.preserve_solver is not None:
             require(args.keep_media and not args.historical_raw, "signed sibling release requires the complete local media inventory")
             item["preserveSolver"] = args.preserve_solver
@@ -576,6 +717,16 @@ def main():
                     proof["job"]==args.job and proof["plan"]["plan"]==args.plan and proof["plan"]["bytes"]>0 and
                     proof["readbacks"] and SHA.fullmatch(proof["scientificSha256"]), "invalid pinned pre-removal proof")
             require(proof.get("preserveSolver") == args.preserve_solver, "proof belongs to another sibling custody scope")
+            require((proof.get("standaloneSibling") is True) == standalone, "proof belongs to another native runtime mode")
+            if standalone:
+                require(digest(encoded(proof["standaloneRuntime"])) == proof["standaloneRuntimeSha256"] and
+                        proof["standaloneRuntime"]["sources"] == package["standaloneRuntime"] and
+                        set(proof["nativePackages"]) == {"worker", "gateway", "sweeper"} and
+                        all(SHA.fullmatch(v) for v in proof["nativePackages"].values()) and
+                        all(SHA.fullmatch(proof[k]) for k in ("dependenciesSha256", "nodePackagesSha256")),
+                        "invalid pinned standalone runtime proof")
+                item.update(standaloneRuntime=proof["standaloneRuntime"], standaloneRuntimeSha256=proof["standaloneRuntimeSha256"],
+                            nativePackages=proof["nativePackages"], dependencies=proof["dependenciesSha256"], nodePackages=proof["nodePackagesSha256"])
             require(proof.get("linkedContinuation")==args.linked_continuation, "proof belongs to a different linked continuation")
             if args.linked_continuation:
                 linked=proof["plan"]["preservedSolver"].get("linkedContinuation") or {}
