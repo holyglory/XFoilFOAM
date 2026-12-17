@@ -16,7 +16,8 @@ import {
 
 // media-repair.test.ts has the closest real-DB owner/archive journeys, but its
 // renderer-driven repair contract and file ownership exclude this new explicit
-// registration path. Reuse its rollback progressive-publication fixture here.
+// registration path. Reuse its rollback fixture for solved-origin rows, and
+// construct the failed queued owner before sealing its evidence/stop receipts.
 // The proof parser, catalog readers, SQL fences, claims and binding writes are
 // all real. Only external archive verification and GCS transport are mocked.
 // Match the adjacent live-DB repair suite's fixture budget under shared load.
@@ -85,14 +86,26 @@ async function claimedRepair(f: RecordedRegistrationFixture) {
   return claim!;
 }
 
+// Fault injection replaces only this rollback fixture's receipt through native
+// DELETE/INSERT. UPDATE is forbidden by production and is tested separately.
+// Keep every other column so the context fence sees a realistic new receipt.
+function replaceQueuedReceipt(f: RecordedRegistrationFixture, receipt: "evidence" | "stop", patch: SQL): SQL {
+  const table = sql.identifier(receipt === "evidence" ? "progressive_cfd_evidence" : "progressive_cfd_execution_stops");
+  const owner = receipt === "evidence" ? sql`receipt.result_attempt_id=${f.attemptId}::uuid` : sql`receipt.sim_job_id=${f.jobId}::uuid`;
+  return sql`WITH original AS (DELETE FROM ${table} receipt WHERE ${owner} RETURNING to_jsonb(receipt) AS value)
+    INSERT INTO ${table} SELECT (jsonb_populate_record(NULL::${table},original.value || ${patch})).* FROM original`;
+}
+
 function queuedOwnerDrift(f: RecordedRegistrationFixture, row: string): SQL {
-  if (row === "evidence") return sql`UPDATE progressive_cfd_evidence SET solver_active_seconds=solver_active_seconds+1 WHERE result_attempt_id=${f.attemptId}::uuid`;
+  if (row === "evidence") return replaceQueuedReceipt(f, "evidence", sql`jsonb_build_object('created_at',
+    (original.value->>'created_at')::timestamptz+interval '1 second')`);
   if (row === "execution") return sql`UPDATE progressive_cfd_attempts SET active_seconds=active_seconds+1 WHERE token=${f.scope.units[0].token}::uuid`;
   if (row === "unit") return sql`UPDATE progressive_cfd_units SET error='changed queued-origin diagnostic context' WHERE id=${f.scope.units[0].id}::uuid`;
   if (row === "work") return sql`UPDATE progressive_work SET state='complete' WHERE id=${f.scope.units[0].workId}::uuid`;
   if (row === "generation") return sql`UPDATE progressive_generations SET scope_signature=${diagnosticSha("changed scope")} WHERE id=${f.scope.generationId}::uuid`;
   if (row === "campaign") return sql`UPDATE sim_campaigns SET name='changed queued-origin diagnostic context' WHERE id=${f.scope.campaignId}::uuid`;
-  if (row === "stop") return sql`UPDATE progressive_cfd_execution_stops SET observed_at=observed_at+interval '1 second' WHERE sim_job_id=${f.jobId}::uuid`;
+  if (row === "stop") return replaceQueuedReceipt(f, "stop", sql`jsonb_build_object('acknowledged_at',
+    (original.value->>'acknowledged_at')::timestamptz+interval '1 second')`);
   throw new Error(`Unknown queued owner drift: ${row}`);
 }
 
@@ -164,12 +177,19 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
             cl: -0.4, cd: 0.02, cm: -0.03, valid_for_polar: false, sim_job_id: f.jobId, engine_job_id: f.jobId })]),
           jobs: expect.arrayContaining([expect.objectContaining({ id: f.jobId, status: "failed", engine_state: "failed", ingestedAt: expect.any(String) })]),
           execution: [expect.objectContaining({ token: f.scope.units[0].token, sim_job_id: f.jobId, outcome: "failed", active_seconds: 12548.5, finished_at: expect.any(String) })],
-          units: [expect.objectContaining({ id: f.scope.units[0].id, aoa_deg: -4, state: "gap", lease_token: null, lease_owner: null, lease_until: null })],
+          units: [expect.objectContaining({ id: f.scope.units[0].id, aoa_deg: -4, state: "gap", active_seconds: 12548.5,
+            active_budget_seconds: 32400, attempts: 1, lease_token: null, lease_owner: null, lease_until: null })],
           work: expect.objectContaining({ stage: 3 }),
           receipts: [expect.objectContaining({ result_attempt_id: f.attemptId, attempt_token: f.scope.units[0].token,
-            evidence_signature: analysisContentHash(attempt.evidencePayload) })],
+            evidence_signature: analysisContentHash(attempt.evidencePayload), solver_active_seconds: 12548.5, budget_guard_exhausted: false })],
           stops: expect.objectContaining({ sim_job_id: f.jobId, engine_job_id: f.jobId }),
         });
+        const [stop] = await f.db.execute(sql`SELECT proof,proof_signature,observed_at=(proof->>'observed_at')::timestamptz AS proof_time_matches
+          FROM progressive_cfd_execution_stops WHERE sim_job_id=${f.jobId}::uuid`);
+        expect(stop.proof).toMatchObject({ version: 1, job_id: f.jobId, execution_stopped: true, producer_stopped: true,
+          namespace_verified: true, remaining: [], error: null, fence: "terminal_result", ownership_basis: "recorded_execution_namespace" });
+        expect(stop.proof_signature).toBe(analysisContentHash(stop.proof));
+        expect(stop.proof_time_matches).toBe(true);
       }
       expect(preview.plan.frameCount).toBe(2); expect(f.input.proof.expectedSourceTimes).toEqual(["1.2500", "2.5"]);
       expect(f.putFile).not.toHaveBeenCalled(); expect(await scientificState(f)).toEqual(science);
@@ -290,7 +310,7 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         ["uningested job", sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${f.jobId}::uuid`],
         ["foreign engine", sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${f.jobId}::uuid`],
         ["undelivered evidence", sql`DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${f.attemptId}::uuid`],
-        ["changed evidence signature", sql`UPDATE progressive_cfd_evidence SET evidence_signature=${diagnosticSha("foreign evidence")} WHERE result_attempt_id=${f.attemptId}::uuid`],
+        ["changed evidence signature", replaceQueuedReceipt(f, "evidence", sql`jsonb_build_object('evidence_signature',${diagnosticSha("foreign evidence")}::text)`)],
         ["live owner", sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE token=${f.scope.units[0].token}::uuid`],
         ["completed owner", sql`UPDATE progressive_cfd_attempts SET outcome='complete' WHERE token=${f.scope.units[0].token}::uuid`],
         ["unfinished owner", sql`UPDATE progressive_cfd_attempts SET finished_at=NULL WHERE token=${f.scope.units[0].token}::uuid`],
@@ -299,13 +319,12 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         ["pending unit", sql`UPDATE progressive_cfd_units SET state='pending' WHERE id=${f.scope.units[0].id}::uuid`],
         ["leased unit", sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${f.scope.units[0].token}::uuid,
           lease_owner='live owner',lease_until=clock_timestamp()+interval '1 hour' WHERE id=${f.scope.units[0].id}::uuid`],
-        ["foreign alpha", sql`UPDATE progressive_cfd_units SET aoa_deg=-3 WHERE id=${f.scope.units[0].id}::uuid`],
         ["non-precise work", sql`UPDATE progressive_work SET stage=2 WHERE id=${f.scope.units[0].workId}::uuid`],
         ["missing stop", sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${f.jobId}::uuid`],
-        ["foreign stop", sql`UPDATE progressive_cfd_execution_stops SET engine_job_id=${randomUUID()} WHERE sim_job_id=${f.jobId}::uuid`],
-        ["changed stop signature", sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${diagnosticSha("foreign stop")} WHERE sim_job_id=${f.jobId}::uuid`],
-        ["unstopped producer", sql`UPDATE progressive_cfd_execution_stops SET proof=jsonb_set(proof,'{producer_stopped}','false') WHERE sim_job_id=${f.jobId}::uuid`],
-        ["foreign stop proof", sql`UPDATE progressive_cfd_execution_stops SET proof=jsonb_set(proof,'{job_id}',to_jsonb(${randomUUID()}::text)) WHERE sim_job_id=${f.jobId}::uuid`],
+        ["foreign stop", replaceQueuedReceipt(f, "stop", sql`jsonb_build_object('engine_job_id',${randomUUID()}::text)`)],
+        ["changed stop signature", replaceQueuedReceipt(f, "stop", sql`jsonb_build_object('proof_signature',${diagnosticSha("foreign stop")}::text)`)],
+        ["unstopped producer", replaceQueuedReceipt(f, "stop", sql`jsonb_build_object('proof',jsonb_set(original.value->'proof','{producer_stopped}','false'))`)],
+        ["foreign stop proof", replaceQueuedReceipt(f, "stop", sql`jsonb_build_object('proof',jsonb_set(original.value->'proof','{job_id}',to_jsonb(${randomUUID()}::text)))`)],
         ["foreign assignment", sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,executionId}',to_jsonb(${randomUUID()}::text)) WHERE id=${f.jobId}::uuid`],
         ["unassigned owner token", sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,tokens}','[]') WHERE id=${f.jobId}::uuid`],
         ["private benchmark", sql`UPDATE progressive_generations SET benchmark_only=true WHERE id=${f.scope.generationId}::uuid`],
@@ -331,6 +350,33 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         }
       }
       // Refusing one changed candidate must not poison the genuine candidate.
+      expect((await register(f)).plan.frameCount).toBe(2);
+    }, { queuedOrigin: true });
+  });
+
+  it("refuses an owner whose immutable unit was created for a different alpha", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      await assertRefusedWithoutWrites(f, {}, /one exact finished failed progressive owner/);
+      expect(f.verify).not.toHaveBeenCalled();
+    }, { queuedOrigin: true, queuedUnitAoaDeg: -3 });
+  });
+
+  it("keeps native queued evidence, stop and unit scope immutability enforced", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const science = await scientificState(f), media = await mediaState(f);
+      for (const [mutation, message] of [
+        [sql`UPDATE progressive_cfd_evidence SET solver_active_seconds=solver_active_seconds+1 WHERE result_attempt_id=${f.attemptId}::uuid`,
+          "progressive artifacts and sealed scope are immutable"],
+        [sql`UPDATE progressive_cfd_execution_stops SET observed_at=observed_at+interval '1 second' WHERE sim_job_id=${f.jobId}::uuid`,
+          "progressive artifacts and sealed scope are immutable"],
+        [sql`UPDATE progressive_cfd_units SET aoa_deg=-3 WHERE id=${f.scope.units[0].id}::uuid`,
+          "CFD unit scope and numerical recipe are immutable"],
+      ] as const) {
+        await expect(f.db.transaction(rawTx => (rawTx as unknown as typeof f.db).execute(mutation))).rejects.toThrow(message);
+        expect(await scientificState(f)).toEqual(science);
+        expect(await mediaState(f)).toEqual(media);
+      }
+      expect(f.putFile).not.toHaveBeenCalled(); expect(f.verify).not.toHaveBeenCalled();
       expect((await register(f)).plan.frameCount).toBe(2);
     }, { queuedOrigin: true });
   });

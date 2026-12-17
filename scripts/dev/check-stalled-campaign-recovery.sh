@@ -160,7 +160,8 @@ case "$campaign_profile" in
       --testTimeout 120000 --hookTimeout 120000 || campaign_status=$?
     ;;
   *)
-    # The registered round uses the run's disposable PostgreSQL container.
+    # Registered dispatch and rejected-render diagnostics create independent
+    # hub/worker databases using the run's disposable PostgreSQL container.
     # Other profiles each use an isolated case clone of the same version.
     : "${DATABASE_URL:?Isolated case PostgreSQL required}"
     : "${PGHOST:?Coordinator PostgreSQL host required}"
@@ -168,8 +169,10 @@ case "$campaign_profile" in
     : "${PGUSER:?Coordinator PostgreSQL user required}"
     : "${PGPASSWORD:?Coordinator PostgreSQL password required}"
     : "${PGDATABASE:?Coordinator PostgreSQL database required}"
-    "$campaign_python" - <<'PY'
+    "$campaign_python" - "$campaign_profile" <<'PY'
 import os
+import re
+import sys
 from urllib.parse import unquote, urlsplit
 
 connection = urlsplit(os.environ["DATABASE_URL"])
@@ -180,16 +183,22 @@ if (connection.scheme not in {"postgres", "postgresql"}
         or unquote(connection.password or "") != os.environ["PGPASSWORD"]
         or unquote(connection.path.removeprefix("/")) != os.environ["PGDATABASE"]):
     raise SystemExit("DATABASE_URL must name the Coordinator case PostgreSQL fixture")
+
+if sys.argv[1] in {"campaign", "diagnostics"}:
+    expected_check = "registered-campaign" if sys.argv[1] == "campaign" else "backend-integration"
+    port = os.environ["PGPORT"]
+    if (not re.fullmatch(r"t[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}", os.environ.get("DEVCOORDINATOR_RUN_ID", ""))
+            or os.environ.get("DEVCOORDINATOR_CHECK_NAME") != expected_check
+            or os.environ.get("NODE_ENV") != "test"
+            or os.environ["PGHOST"] != "127.0.0.1" or os.environ["PGUSER"] != "aerodb"
+            or os.environ["PGDATABASE"] != "aerodb" or not os.environ["PGPASSWORD"]
+            or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535
+            or port in {"5432", "5544"}):
+        raise SystemExit("Registered hub/worker copies require the Coordinator run PostgreSQL fixture")
 PY
     export PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB=1
     if [[ "$campaign_profile" == campaign ]]; then
-      # The real dispatch test clones an enrollment DB into separate hub
-      # and worker databases. Only the run fixture owns its disposable server.
-      [[ "$PGHOST" == 127.0.0.1 && "$PGDATABASE" == aerodb && "$PGPORT" =~ ^[0-9]+$ \
-         && "$PGPORT" != 5432 && "$PGPORT" != 5544 ]] || {
-        echo 'Registered dispatch requires the Coordinator run PostgreSQL fixture' >&2
-        exit 2
-      }
+      # The dispatch suite migrates and seeds its own enrollment DB.
       unset CAMPAIGN_ENROLLMENT_CASE_DB
     else
       /usr/bin/corepack pnpm --filter @aerodb/db migrate

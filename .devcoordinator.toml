@@ -5177,6 +5177,8 @@ name = "media-recovery"
 timeout_seconds = 1200
 tier = "development"
 requires = ["seed"]
+# Keep lease contention out of suite hooks; still run after diagnostic failures.
+after = ["recorded-diagnostics", "saved-points"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]
 
 [[test.stored-media-recovery.check]]
@@ -5200,6 +5202,8 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]
 name="saved-points"
 tier="development"
 requires=["seed"]
+# Both API files take the exclusive lease, so shared diagnostics must finish first.
+after=["recorded-diagnostics"]
 timeout_seconds=900
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","--no-file-parallelism","test/solver-work.test.ts","test/catalog.test.ts","-t","simulation media evidence|solverWorkStateForPoint|GET /api/airfoils/:slug/solver-work"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
@@ -5970,6 +5974,11 @@ name="force-history-api"
 tier="development"
 timeout_seconds=1200
 requires=["seed"]
+# Both API files take the exclusive global-admission lease. Finish every
+# shared-lease check first so a queued exclusive lock cannot block later shared
+# hooks, including transition/replay. Explicit edges also survive a blocked replay.
+# Wait for completion, not success, so independent failure diagnostics still run.
+after=["archive-database","worker-replay","solver-history-storage","attempt-history-transition","attempt-history-replay"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/exact-generation-public.test.ts","test/sync-remote-validation.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
@@ -6581,7 +6590,9 @@ cases=[
 {id="stage-selection",args=["stage-selection"],postgres="campaign-selection"},
 {id="settlement",args=["settlement"],postgres="campaign-selection"},
 {id="unused-checkpoint",args=["unused-checkpoint"],postgres="campaign-selection"},
-{id="diagnostics",args=["diagnostics"],postgres="worker-authority"},
+# The authenticated rejected-render fixture creates independent hub/worker DBs.
+# Inherit the disposable run fixture; template case roles cannot CREATE DATABASE.
+{id="diagnostics",args=["diagnostics"]},
 {id="authority",args=["authority"],postgres="worker-authority"},
 {id="registered-retention",args=["registered-retention"],postgres="worker-authority"},
 {id="restart-retention",args=["restart-retention"],postgres="worker-authority"},
