@@ -42,7 +42,7 @@ import { buildProgressiveFitRequest } from "../../../apps/sweeper/src/progressiv
 import { requeueExpiredProgressiveDeliveries } from "../../../apps/sweeper/src/progressive-expired-evidence-retry";
 import { deliverNextProgressiveWorkerEvidence } from "../../../apps/sweeper/src/progressive-worker-evidence-delivery";
 import { resolveEngineRuntimeBuild } from "../../../apps/api/src/engine-provenance";
-import { retainedAttemptContourSourceFixture, verifyRetainedAttemptContourInventory } from "./retained-attempt-contours-fixture";
+import { retainedAttemptContourSourceFixture, retainedContourFixtureError, verifyRetainedAttemptContourInventory } from "./retained-attempt-contours-fixture";
 import type { RetainedAttemptContourReceipt } from "../src/retained-attempt-contours";
 
 // Roll back fixture writes without replacing the original API/guard/assertion
@@ -1875,7 +1875,11 @@ export async function verifyStoppedFailedProgressiveDelivery(
 }
 
 export async function verifyRetainedAttemptContourDelivery(db: DB, envelope: ProgressiveRemoteExecutionEnvelope) {
-  await verifyLegacyClosedProgressiveStorage(db, envelope, ["retained-contours", "retained-original-contours", "retained-scaled-contours"]);
+  try {
+    await verifyLegacyClosedProgressiveStorage(db, envelope, ["retained-contours", "retained-original-contours", "retained-scaled-contours"]);
+  } catch (error) {
+    throw retainedContourFixtureError("closed-assignment contour delivery", error);
+  }
 }
 
 async function verifyLegacyClosedProgressiveStorage(

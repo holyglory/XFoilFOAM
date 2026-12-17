@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { expect, vi } from "vitest";
-import type { retainedAttemptContourSourceFixture } from "../../../packages/db/test/retained-attempt-contours-fixture";
+import { retainedContourFixtureError, type retainedAttemptContourSourceFixture } from "../../../packages/db/test/retained-attempt-contours-fixture";
 import { verifyRetainedAttemptAdminContours } from "../../api/test/retained-attempt-admin-contours-fixture";
 import { retainedAttemptContourCli } from "../src/retained-attempt-contour-cli";
 import { retainedAttemptContourExportCli } from "../src/retained-attempt-contour-export-cli";
@@ -61,6 +61,7 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
   let exported: RetainedAttemptContourExportInventory | undefined;
   let sourceReceipt: Awaited<ReturnType<SourceRequest>> | undefined;
   let requests = 0;
+  let stage = "worker source mirror setup";
   try {
     await db.transaction(async transaction => {
       const connection = transaction as unknown as DB;
@@ -68,6 +69,7 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
       await mode(connection, true);
       // A dry run may not contact either upstream or cloud storage.
       useFetch(async () => { throw new Error("Source preview attempted an HTTP request"); });
+      stage = "worker source export preview";
       const dry = await invoke("dry-run") as RetainedAttemptContourExportDryRun;
       exported = JSON.parse(await readFile(inventoryFile, "utf8")) as RetainedAttemptContourExportInventory;
       expect(Object.keys(exported).sort()).toEqual(["input", "version"]);
@@ -88,6 +90,7 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
       await writeFile(path, changed);
       await expect(invoke("apply", dry.signature)).rejects.toThrow();
       await writeFile(path, original);
+      stage = "worker source export ownership guards";
       for (const mutation of [
         sql`UPDATE result_media SET evidence_sha256=${"0".repeat(64)} WHERE id=${source.images[0].remoteMediaId}::uuid`,
         sql`UPDATE result_media SET color_scale_version=1 WHERE id=${source.images[0].remoteMediaId}::uuid`,
@@ -122,11 +125,13 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
           // The real API sees the authoritative hub view and existing worker
           // authentication. It independently checks the exact receipt/archive.
           await mode(connection, false);
+          stage = "worker authenticated source registration";
           sourceReceipt = await sourceRequest(body, new Headers(init?.headers));
           expect(await readRetainedContourSource(connection, body.input)).toEqual(sourceReceipt);
           return Response.json(sourceReceipt);
         } finally { await mode(connection, true); }
       });
+      stage = "worker source export apply";
       const applied = await invoke("apply", dry.signature) as RetainedAttemptContourExportApplied;
       expect(applied).toMatchObject({ version: 1, kind: "retained-attempt-contour-export-applied",
         sourceSha256: sourceReceipt!.sourceSha256, requestSha256: dry.requestSha256, imageCount: 8 });
@@ -134,7 +139,7 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
       expect(await readFile(inventoryFile, "utf8")).toBe(JSON.stringify(exported) + "\n");
       throw rollback;
     });
-  } catch (error) { if (error !== rollback) throw error; }
+  } catch (error) { if (error !== rollback) throw retainedContourFixtureError(stage, error); }
   finally { process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub"; useDatabase(db); useFetch(cloudRequest); }
   expect(exported).toBeDefined();
   expect(sourceReceipt).toBeDefined();
@@ -166,6 +171,7 @@ export async function verifyRetainedAttemptContourOperator(
     { version: 1, input: structuredClone(input), sourceProof: { kind: "registered-worker-source", sourceSha256: "0".repeat(64) } } : legacy;
   const priorRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE, priorBucket = process.env.AIRFOILFOAM_EVIDENCE_BUCKET;
   const rollback = new Error("Restore real contour operator/API journey");
+  let stage = "operator source setup";
   try {
     await mkdir(sourceRoot, { mode: 0o700 });
     for (const [path, bytes] of [[source.originalPath, source.manifestBytes],
@@ -231,16 +237,19 @@ export async function verifyRetainedAttemptContourOperator(
         const firstPath = join(sourceRoot, source.images[0].originalPath);
         try {
           expect(await registry()).toEqual([]);
+          stage = "operator scientific-state snapshot";
           const originalState = await scientificState();
           if (source.originalPaths) {
             expect(sourceRequest).toBeDefined();
             await refused(() => invoke("dry-run"));
             expect(cloud.uploads).toBe(0);
+            stage = "worker source export and hub registration";
             inventory = await verifySourceExport(connection, input, source, sourceRequest!, scratch, sourceRoot,
               next => { borrowedConnection = next; }, next => transport.mockImplementation(next), cloud.request);
             await saveInventory(inventory);
             expect(await scientificState()).toEqual(originalState);
           }
+          stage = "operator import preview and source guards";
           const dry = await invoke("dry-run") as RetainedContourDryRunReceipt;
           expect(dry).toMatchObject({ version: 1, kind: "retained-attempt-contour-dry-run",
             signature: expect.stringMatching(/^[a-f0-9]{64}$/), originalMediaProofSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -344,6 +353,7 @@ export async function verifyRetainedAttemptContourOperator(
           cloud.state.afterUpload = undefined;
           await writeFile(firstPath, original);
 
+          stage = "operator import apply and replay";
           const applied = await invoke("apply", ["--signature", dry.signature]) as RetainedContourApplyReceipt;
           expect(applied).toMatchObject({ version: 1, kind: "retained-attempt-contour-applied", inserted: true,
             dryRunSignature: dry.signature, registration: { resultId: input.scope.resultId, resultAttemptId: input.scope.resultAttemptId,
@@ -368,6 +378,7 @@ export async function verifyRetainedAttemptContourOperator(
           expect(await registry()).toEqual(registered);
           expect(cloud.uploads).toBe(8);
           expect(await scientificState()).toEqual(originalState);
+          stage = "operator pinned readback and receipt guards";
           await writeFile(receiptFile, JSON.stringify(applied), { mode: 0o600 });
           await rename(sourceRoot, sourceRoot + ".unavailable");
           try {
@@ -412,22 +423,26 @@ export async function verifyRetainedAttemptContourOperator(
             finally { borrowedConnection = connection; }
             await writeFile(receiptFile, JSON.stringify(applied));
           }
+          stage = "admin private contour API journey";
           await verifyRetainedAttemptAdminContours(connection, input, source, cloud);
           expect(await registry()).toEqual(registered);
           expect(await scientificState()).toEqual(originalState);
           expect(new Set(cloud.pinned)).toEqual(new Set([CONTOUR_FIXTURE_GENERATION]));
+          expect(end).toHaveBeenCalled();
           throw rollback;
         } finally {
           transport.mockRestore();
           client.mockRestore();
-          expect(end).toHaveBeenCalled();
         }
       });
     } catch (error) {
       if (error !== rollback) throw error;
     }
+    stage = "operator rollback preservation";
     expect(await db.execute(sql`SELECT id FROM retained_attempt_contours WHERE result_attempt_id=${input.scope.resultAttemptId}::uuid`)).toHaveLength(0);
-    expect(await db.execute(sql`SELECT id FROM retained_contour_sources WHERE result_attempt_id=${input.scope.resultAttemptId}::uuid`)).toHaveLength(0);
+    expect(await db.execute(sql`SELECT result_attempt_id FROM retained_contour_sources WHERE result_attempt_id=${input.scope.resultAttemptId}::uuid`)).toHaveLength(0);
+  } catch (error) {
+    throw retainedContourFixtureError(stage, error);
   } finally {
     if (priorRole === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = priorRole;

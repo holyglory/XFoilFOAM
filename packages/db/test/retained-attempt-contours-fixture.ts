@@ -108,7 +108,13 @@ export function retainedAttemptContourSourceFixture(input: {
   };
 }
 
-async function rollback(db: DB, run: (connection: DB) => Promise<void>) {
+/** Fixed fixture stages only: never copy SQL, parameters or source credentials
+ * into a diagnostic hint. Preserve the actual failure as the error cause. */
+export function retainedContourFixtureError(stage: string, cause: unknown) {
+  return new Error(`Retained contour fixture failed at ${stage}`, { cause });
+}
+
+async function rollback(db: DB, stage: string, run: (connection: DB) => Promise<void>) {
   const sentinel = new Error("Restore retained contour integration fixture");
   try {
     await db.transaction(async transaction => {
@@ -117,7 +123,7 @@ async function rollback(db: DB, run: (connection: DB) => Promise<void>) {
     });
   } catch (error) {
     if (error === sentinel) return;
-    throw error;
+    throw retainedContourFixtureError(stage, error);
   }
   throw new Error("Retained contour fixture did not roll back");
 }
@@ -170,8 +176,26 @@ async function protectedState(db: DB, input: RetainedAttemptContourImportInput) 
 async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImportInput) {
   const s = input.scope;
   const rows = async (connection: DB) => [...await connection.execute(sql`SELECT to_jsonb(source) AS row
-    FROM retained_contour_sources source WHERE result_attempt_id=${s.resultAttemptId}::uuid ORDER BY id`)];
-  await rollback(db, async connection => {
+    FROM retained_contour_sources source WHERE result_attempt_id=${s.resultAttemptId}::uuid ORDER BY source.result_attempt_id`)];
+  // A real missing-column error must survive two savepoint rollbacks, with
+  // fixed stage hints and the original PostgreSQL failure still attached.
+  let originalFailure: unknown;
+  const reportedFailure = await rollback(db, "nested rollback diagnostics", connection =>
+    rollback(connection, "missing-column diagnostics", async nested => {
+      try {
+        await nested.execute(sql`SELECT retained_contour_fixture_missing_column`);
+      } catch (error) {
+        originalFailure = error;
+        throw error;
+      }
+    })).catch((error: unknown) => error);
+  expect(reportedFailure).toMatchObject({
+    message: "Retained contour fixture failed at nested rollback diagnostics",
+    cause: { message: "Retained contour fixture failed at missing-column diagnostics", cause: expect.any(Error) },
+  });
+  expect(((reportedFailure as Error).cause as Error).cause).toBe(originalFailure);
+  expect(originalFailure).toMatchObject({ code: "42703" });
+  await rollback(db, "DB registered-source journey", async connection => {
     const before = await protectedState(connection, input);
     expect(await rows(connection)).toEqual([]);
     await expect(readRetainedContourSource(connection, input)).rejects.toThrow();
@@ -209,7 +233,7 @@ async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImpor
     expect(await readRetainedContourSource(connection, reordered)).toEqual(registered);
     await expect(readRetainedContourSource(racing, input)).rejects.toThrow();
     expect(await rows(connection)).toEqual(stored);
-    await rollback(connection, async aliasConnection => {
+    await rollback(connection, "DB registered-source report alias", async aliasConnection => {
       const [original] = await aliasConnection.execute(sql`SELECT public.resolve_progressive_report(to_jsonb(report)) AS report
         FROM progressive_remote_reports report WHERE sim_job_id=${s.delivery.engineJobId}::uuid AND sequence=${s.receipt.sequence}`);
       const report = structuredClone(original.report) as ProgressiveRemoteReport;
@@ -245,7 +269,7 @@ async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImpor
     const drift: Array<[string, SQL]> = [
       ["currently revoked solver", sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${s.delivery.solverId}::uuid`],
     ];
-    for (const [label, mutation] of drift) await rollback(connection, async changed => {
+    for (const [label, mutation] of drift) await rollback(connection, `DB registered-source drift: ${label}`, async changed => {
       await changed.execute(mutation);
       const snapshot = await protectedState(changed, input);
       await expect(readRetainedContourSource(changed, input), label).rejects.toThrow();
@@ -270,7 +294,7 @@ async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImpor
           'remote_result_attempt_id',${randomUUID()}))) AS foreign_owner
       FROM sync_brokered_evidence_uploads upload WHERE id=${s.custody.brokeredUploadId}::uuid`);
     expect(chronology).toEqual({ older: true, simultaneous: false, later: false, unbound: false, foreign_owner: false });
-    await rollback(connection, async changed => {
+    await rollback(connection, "DB revoked upload chronology", async changed => {
       await changed.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${s.delivery.solverId}::uuid`);
       const [revoked] = await changed.execute(sql`SELECT retained_contour_bound_upload_valid(jsonb_populate_record(
         NULL::sync_brokered_evidence_uploads,to_jsonb(upload)||jsonb_build_object('revoked_at',upload.verified_at-interval '1 second'))) AS permitted
@@ -311,6 +335,7 @@ export async function verifyRetainedAttemptContourInventory(
   const count = async (connection = db) => [...await connection.execute(sql`
     SELECT id,import_signature,registration_signature,registered_at,input,objects
     FROM retained_attempt_contours WHERE result_attempt_id=${s.resultAttemptId}::uuid ORDER BY id`)];
+  let stage = "DB immutable source prerequisites";
   try {
     const original = JSON.parse(source.manifestBytes.toString("utf8"));
     if (source.originalPaths) {
@@ -373,12 +398,15 @@ export async function verifyRetainedAttemptContourInventory(
     }, [...sourcePins.values()]);
     const before = await protectedState(db, input);
     const untouchedInput = structuredClone(input);
+    stage = "DB registered-source journey";
     await verifyRegisteredSource(db, input);
     // This was an orphaned fixture: exercise the real CLI against this exact
     // closed-receipt DB setup before the first permanent contour registration.
     const { verifyRetainedAttemptContourOperator } = await import("../../../apps/sweeper/test/retained-attempt-contour-import-fixture");
+    stage = "operator CLI and API journey";
     await verifyRetainedAttemptContourOperator(db, input, source, sourceRequest);
     expect(await protectedState(db, input)).toEqual(before);
+    stage = "DB import preview and input guards";
     const plan = await prepareRetainedAttemptContourScope(db, input);
     expect(plan).toMatchObject({ version: 1, signature: expect.stringMatching(/^[a-f0-9]{64}$/),
       scopeSignature: expect.stringMatching(/^[a-f0-9]{64}$/), inventorySignature: expect.stringMatching(/^[a-f0-9]{64}$/) });
@@ -437,6 +465,7 @@ export async function verifyRetainedAttemptContourInventory(
       expect(await count(), label).toEqual([]);
     }
 
+    stage = "DB import ownership guards";
     const scopeDrifts: Array<[string, SQL]> = [
       ["cancelled campaign", sql`UPDATE sim_campaigns SET status='cancelled' WHERE id=${s.campaignId}::uuid`],
       ["archived campaign", sql`UPDATE sim_campaigns SET status='archived' WHERE id=${s.campaignId}::uuid`],
@@ -452,7 +481,7 @@ export async function verifyRetainedAttemptContourInventory(
         ingest_lease_expires_at=clock_timestamp()+interval '1 hour' WHERE id=${s.delivery.engineJobId}::uuid`],
     ];
     for (const [label, mutation] of scopeDrifts) {
-      await rollback(db, async connection => {
+      await rollback(db, `DB import ownership drift: ${label}`, async connection => {
         await connection.execute(mutation);
         const drifted = await protectedState(connection, input);
         await expect(registerRetainedAttemptContours(connection, input, plan.signature, freshObjects()), label).rejects.toThrow();
@@ -461,7 +490,7 @@ export async function verifyRetainedAttemptContourInventory(
       });
     }
     // Pausing automatic transfers does not prohibit this explicit operator action.
-    await rollback(db, async connection => {
+    await rollback(db, "DB paused automatic transfers", async connection => {
       await connection.execute(sql`UPDATE sync_api_settings SET enabled=false,remote_solver_transfer_paused=true WHERE id=1`);
       expect(await prepareRetainedAttemptContourScope(connection, input)).toEqual(plan);
     });
@@ -474,7 +503,7 @@ export async function verifyRetainedAttemptContourInventory(
 
     // A genuinely signed later report may repeat the same point. It cannot
     // alias the original immutable receipt sequence or its archive identity.
-    await rollback(db, async connection => {
+    await rollback(db, "DB import signed-report alias", async connection => {
       const [stored] = await connection.execute(sql`SELECT public.resolve_progressive_report(to_jsonb(r)) AS report
         FROM progressive_remote_reports r WHERE sim_job_id=${s.delivery.engineJobId}::uuid AND sequence=${s.receipt.sequence}`);
       const alias = structuredClone(stored.report) as ProgressiveRemoteReport;
@@ -489,6 +518,7 @@ export async function verifyRetainedAttemptContourInventory(
       expect(await count(connection)).toEqual([]);
     });
 
+    stage = "DB verified-object and registration race guards";
     const objectChanges: Array<[string, (object: VerifiedRetainedAttemptContourObject) => void]> = [
       ["wrong source media", object => { object.remoteMediaId = randomUUID(); }],
       ["different byte hash", object => { object.sha256 = "0".repeat(64); }],
@@ -545,6 +575,7 @@ export async function verifyRetainedAttemptContourInventory(
     ]);
     expect(samePlan).toEqual(plan);
     expect(competingPlan.signature).not.toBe(plan.signature);
+    stage = "DB immutable registration and replay";
     const applied = await registerRetainedAttemptContours(db, input, plan.signature, freshObjects());
     expect(applied).toMatchObject({ ...plan, inserted: true, inventoryId: expect.any(String) });
     const persisted = await count();
@@ -580,6 +611,7 @@ export async function verifyRetainedAttemptContourInventory(
       expect(await count()).toEqual(persisted);
     }
 
+    stage = "DB private contour readback and evidence preservation";
     const key = { resultId: s.resultId, resultAttemptId: s.resultAttemptId };
     const read = await readRetainedAttemptContours(db, key);
     expect(read).toMatchObject({ inventoryId: applied.inventoryId, signature: plan.signature,
@@ -603,6 +635,8 @@ export async function verifyRetainedAttemptContourInventory(
     await db.transaction(transaction => assertAttemptSourcePins(transaction as unknown as DB,
       [...preparedSources.values()].map(prepared => prepared.pin)));
     expect(input).toEqual(untouchedInput);
+  } catch (error) {
+    throw retainedContourFixtureError(stage, error);
   } finally {
     if (previousRole === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = previousRole;
