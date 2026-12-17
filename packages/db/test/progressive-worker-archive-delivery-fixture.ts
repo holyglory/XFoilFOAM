@@ -18,6 +18,7 @@ import * as registeredArchive from "@aerodb/core/registered-archive-read";
 import * as workerArchiveOwner from "../src/registered-worker-archive-owner";
 import {
   installProgressiveReportArchiveReader,
+  workerReportDeliveryReadDatabase,
   type ProgressiveReportArchiveIdentity,
 } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
@@ -79,7 +80,9 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       const archived = await archiveReportFixture(connection, "worker", executionId, Number(source.sequence));
       const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, readerDb: DB,
         delivery?: { deadlineAtMs: number }) => {
-        expect(readerDb).toBe(connection);
+        // Delivery readers receive the cancellable wrapper over this transaction.
+        expect(readerDb === workerReportDeliveryReadDatabase(connection)).toBe(true);
+        expect(Object.getPrototypeOf(readerDb) === connection).toBe(true);
         expect(identity).toMatchObject({
           sourceKind: "worker", executionId, sequence: Number(source.sequence),
           signature: archived.contentSignature, generation: "7",
