@@ -326,6 +326,25 @@ metadata only: it never
 creates an archive or point, marks ingestion complete, frees storage, changes
 scientific classification, grants a retry or changes a budget.
 
+The same two operator flags can also prove a version-1 retained attempt delivered
+under its original lease when the attempt is a genuinely failed queued RANS
+calculation. The hub alone authenticates its progressive evidence and attempt
+rows, measured paid seconds, full original application digest and receipt time
+against the attempt lease deadline at PostgreSQL timestamp precision. The
+remote-solver worker independently authenticates its full local attempt against
+the original signed report and assignment; hub receipt IDs remain distinct from
+the worker IDs in the receipt's remote fields. Both sides bind the same point,
+signed assignment token, full application digest, original solver-active seconds
+and exact ISO receipt time before comparing receipt-set signatures. Neither
+side permits a current, selected or accepted result. The worker rechecks the
+unchanged owner, receipt, attempt and result-cell row versions, including both
+`xmin` and `ctid`, before closure. A physical stop acknowledgement and receipt
+admission are separate events; an ordinary receipt must meet its attempt lease,
+without being reclassified as storage-only. Storage-only receipts keep their
+existing stricter custody proof; this lane does not create, archive,
+select, classify, retry or clean up anything. Header and body bounds remain in
+force, so an over-limit rejected-render history stays rejected.
+
 A separate authenticated start check verifies the current epoch, campaign stage,
 exact case leases, request, worker identity, admission state and existing transfer
 permissions. Its first authorization has a fixed deadline, bounded by the case and

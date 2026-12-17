@@ -2,6 +2,8 @@ import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { DB } from "./client";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
+import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
+import { archivedAttemptApplicationSha256Sql } from "./attempt-receipt-source";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import {
   verifyProgressiveRemoteExecution,
@@ -46,6 +48,25 @@ const RENDER_ERROR =
 type Row = Record<string, unknown>;
 type Source = ReturnType<typeof progressiveReportedPointSources>[number];
 type PointReceipt = ReturnType<typeof storedProgressivePointReceipt>;
+
+/** Additional authenticated state carried only by the ordinary failed-attempt
+ * proof. Storage-only signatures retain their established hash shape. */
+export interface ProgressiveFailedReceiptProof {
+  pointContentSignature: string;
+  attemptToken: string;
+  evidenceSignature: string;
+  solverActiveSeconds: number;
+  receivedAt: string;
+}
+
+export function progressiveFailedReceiptHashExtras(
+  proofs: readonly ProgressiveFailedReceiptProof[],
+) {
+  const ordinaryProofs = [...proofs].sort((left, right) =>
+    left.pointContentSignature < right.pointContentSignature ? -1 :
+      left.pointContentSignature > right.pointContentSignature ? 1 : 0);
+  return ordinaryProofs.length ? { ordinaryProofs } : {};
+}
 
 interface FailedRenderHead {
   envelope: ProgressiveRemoteExecutionEnvelope;
@@ -194,6 +215,33 @@ function exactKeys(value: Row, keys: string[]) {
   return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+/** Ordinary failed receipts arrived under the original attempt lease. This is
+ * independent of the closed-scope storage-only admission and never authorizes
+ * a new receipt, archive, retry, or cleanup. */
+function isOrdinaryFailedReceipt(row: Row, executionId: string, original: Row | undefined) {
+  if (!original || original.attempt_version !== row.attempt_version ||
+    original.archived_application_sha256 !== row.archived_application_sha256) return false;
+  const activeSeconds = row.cfd_active_seconds;
+  const evidenceActiveSeconds = row.evidence_solver_active_seconds;
+  return row.storage_only === false && row.attempt_job_id === executionId &&
+    row.engine_job_id === executionId && row.result_id != null &&
+    row.status === "failed" && row.valid_for_polar === false && row.source === "queued" &&
+    row.regime === "rans" && row.converged === false && row.unsteady === false &&
+    row.evidence_attempt_token != null && row.evidence_attempt_token === row.cfd_token &&
+    row.cfd_job_id === executionId && row.cfd_outcome === "failed" && row.cfd_finished_at != null &&
+    typeof activeSeconds === "number" && Number.isFinite(activeSeconds) && activeSeconds >= 0 &&
+    typeof evidenceActiveSeconds === "number" && Number.isFinite(evidenceActiveSeconds) &&
+    activeSeconds === evidenceActiveSeconds && row.evidence_budget_guard_exhausted === false &&
+    row.received_within_attempt_lease === true &&
+    typeof row.evidence_version === "string" && row.evidence_version.length > 0 &&
+    matchesOriginalAttemptDigest(original, row.evidence_signature) &&
+    row.cell_id === row.result_id && row.cell_airfoil_id === row.airfoil_id &&
+    row.cell_revision_id === row.simulation_preset_revision_id && row.cell_aoa_deg === row.aoa_deg &&
+    typeof row.cell_version === "string" && row.cell_version.length > 0 &&
+    ["pending", "failed"].includes(String(row.result_status)) && row.selected === false &&
+    row.accepted === false;
+}
+
 /** Small MVCC snapshots only. No original report/attempt or object-store reads
  * occur while this transaction is open, and no scheduling/data rows are changed. */
 async function readProofState(db: DB, head: FailedRenderHead, kind: FailedReceiptKind) {
@@ -207,6 +255,10 @@ async function readProofState(db: DB, head: FailedRenderHead, kind: FailedReceip
       job.engine_job_id,job.airfoil_id,job.simulation_preset_revision_id,
       revision.snapshot,stop.proof,stop.proof_signature,stop.epoch_id,
       concat_ws(':',job.tableoid,job.xmin,job.ctid) AS job_version,
+      concat_ws(':',dispatch.tableoid,dispatch.xmin,dispatch.ctid) AS dispatch_version,
+      concat_ws(':',solver.tableoid,solver.xmin,solver.ctid) AS solver_version,
+      concat_ws(':',promise.tableoid,promise.xmin,promise.ctid) AS promise_version,
+      concat_ws(':',stop.tableoid,stop.xmin,stop.ctid) AS stop_version,
       (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at<=clock_timestamp()) AS no_ingest_writer,
       (SELECT encode(sha256(string_agg(sha256(convert_to(d.receipt::text,'UTF8')),''::bytea
         ORDER BY d.point_content_signature COLLATE "C")),'hex')
@@ -250,14 +302,34 @@ async function readProofState(db: DB, head: FailedRenderHead, kind: FailedReceip
       attempt.valid_for_polar,attempt.converged,attempt.source,attempt.unsteady,attempt.stalled,attempt.method_key,
       attempt.airfoil_id,attempt.simulation_preset_revision_id,
       attempt.evidence_archive_id,attempt.evidence_storage_event_id,
+      ${archivedAttemptApplicationSha256Sql(sql`attempt`)} AS archived_application_sha256,
       concat_ws(':',attempt.tableoid,attempt.xmin,attempt.ctid) AS attempt_version,
-      evidence.attempt_token,evidence.evidence_signature,
+      concat_ws(':',receipt.tableoid,receipt.xmin,receipt.ctid) AS receipt_version,
+      result.id AS cell_id,result.airfoil_id AS cell_airfoil_id,
+      result.simulation_preset_revision_id AS cell_revision_id,result.aoa_deg AS cell_aoa_deg,
+      result.xmin::text||'/'||result.ctid::text AS cell_version,
+      result.status AS result_status,result.current_result_attempt_id,result.current_result_interpretation_id,
+      result.current_canonical_selection_id,
+      (result.current_result_attempt_id IS NOT NULL OR result.current_result_interpretation_id IS NOT NULL OR
+        result.current_canonical_selection_id IS NOT NULL OR EXISTS(SELECT FROM result_canonical_selections selection
+          WHERE selection.result_id=attempt.result_id OR selection.result_attempt_id=attempt.id)) AS selected,
+      evidence.attempt_token AS evidence_attempt_token,evidence.evidence_signature,
+      evidence.solver_active_seconds AS evidence_solver_active_seconds,
+      evidence.budget_guard_exhausted AS evidence_budget_guard_exhausted,
+      concat_ws(':',evidence.tableoid,evidence.xmin,evidence.ctid) AS evidence_version,
+      cfd.token AS cfd_token,cfd.sim_job_id AS cfd_job_id,cfd.active_seconds AS cfd_active_seconds,
+      cfd.outcome AS cfd_outcome,cfd.finished_at AS cfd_finished_at,cfd.lease_until AS cfd_lease_until,
+      concat_ws(':',cfd.tableoid,cfd.xmin,cfd.ctid) AS cfd_version,
+      -- Keep the original microseconds; JavaScript Date would truncate them.
+      (receipt.received_at<=cfd.lease_until) AS received_within_attempt_lease,
       (EXISTS(SELECT FROM result_classifications c WHERE c.state IN ('accepted','needs_urans') AND
         (c.result_attempt_id=attempt.id OR c.result_id=attempt.result_id AND c.result_attempt_id IS NULL))
         OR EXISTS(SELECT FROM result_interpretations i WHERE i.result_attempt_id=attempt.id AND i.state='accepted')) AS accepted
       FROM progressive_remote_evidence_receipts receipt
       LEFT JOIN result_attempts attempt ON attempt.id=receipt.result_attempt_id
+      LEFT JOIN results result ON result.id=attempt.result_id
       LEFT JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=attempt.id
+      LEFT JOIN progressive_cfd_attempts cfd ON cfd.token=evidence.attempt_token
       WHERE receipt.sim_job_id=${executionId}::uuid
       ORDER BY receipt.point_content_signature COLLATE "C" LIMIT ${MAX_POSITIONS + 1}`);
     const diagnostics = await tx.execute(sql`SELECT sequence,point_content_signature,receipt
@@ -387,6 +459,18 @@ async function readProgressiveFailedReceiptSetSignature(
       const firstSource = state.headers.findIndex(header => Number(header.source_count) > 0);
       requireProof(firstSource >= 0 && state.headers.length - firstSource <= MAX_BODIES,
         "Rejected render source history exceeds its original-report budget");
+      const ordinaryAttempts = state.raw.filter(row => row.storage_only === false).map(row => String(row.result_attempt_id));
+      // Full warm payloads are read without a transaction or worker locks.
+      // Cold sources keep the authenticated original application digest.
+      const originals = ordinaryAttempts.length ? await db.execute(sql`SELECT attempt.id,
+          ${attemptDigestColumns(sql`attempt`)},
+          concat_ws(':',attempt.tableoid,attempt.xmin,attempt.ctid) AS attempt_version
+        FROM result_attempts attempt WHERE attempt.id IN (${sql.join(ordinaryAttempts.map(id => sql`${id}::uuid`), sql`, `)})
+          AND attempt.sim_job_id=${executionId}::uuid AND attempt.engine_job_id=${executionId}
+        LIMIT ${MAX_POSITIONS + 1}`) : [];
+      requireProof(originals.length === ordinaryAttempts.length,
+        "Ordinary failed receipt original attempt is missing or changed");
+      const ordinaryOriginals = new Map(originals.map(row => [String(row.id), row]));
       // Earlier sealed empty inventories prove absence without reading their
       // full originals. Every report from the first source through stop is read.
       const reports = new Map<number, { report: ProgressiveRemoteReport; sources: Source[]; signature: string }>();
@@ -461,20 +545,35 @@ async function readProgressiveFailedReceiptSetSignature(
         "Rejected render receipts do not cover the complete stopped source set");
       const covered = new Set<string>();
       const receipts: PointReceipt[] = [];
+      const ordinaryProofs: ProgressiveFailedReceiptProof[] = [];
       const deliveries: Array<{ delivery: ProgressiveRemoteEvidenceDelivery; cold: boolean }> = [];
       for (const row of state.raw) {
         const signature = String(row.point_content_signature);
         const source = sources.get(signature);
         const anchor = reports.get(Number(row.sequence));
         requireProof(source && anchor, "Rejected render RAW receipt has no original report source");
+        const receipt = storedProgressivePointReceipt(row, executionId, signature);
+        const ordinary = row.storage_only === false;
+        const signedSource = { ...source.source, report: source.report, envelope };
+        const applicationSignature = ordinary
+          ? analysisContentHash(progressiveRemotePointProjection(signedSource).evidencePayload)
+          : undefined;
+        const activeSeconds = source.source.point.solver_active_seconds;
+        const expectedUnit = envelope.scope.units.find(unit => unit.alpha === source.source.point.aoa_deg);
+        requireProof(!ordinary || expectedUnit?.token === row.evidence_attempt_token &&
+          isOrdinaryFailedReceipt(row, executionId, ordinaryOriginals.get(String(row.result_attempt_id))) &&
+          typeof activeSeconds === "number" && Number.isFinite(activeSeconds) && activeSeconds >= 0 &&
+          activeSeconds === row.evidence_solver_active_seconds &&
+          row.evidence_signature === applicationSignature,
+          "Ordinary failed receipt has no exact leased progressive attempt evidence");
         requireProof(source.render && anchor.sources.some(entry => entry.contentSignature === signature) &&
           !covered.has(signature) && row.attempt_job_id === executionId && row.engine_job_id === executionId &&
           row.airfoil_id === state.owner.airfoil_id && row.simulation_preset_revision_id === state.owner.simulation_preset_revision_id &&
           row.status === "failed" && row.regime === "rans" && row.valid_for_polar === false && row.converged === false &&
-          row.accepted === false && row.storage_only === true &&
+          row.accepted === false && (row.storage_only === true || ordinary) &&
+          row.result_id === receipt.resultId &&
           Number(row.aoa_deg) === source.source.point.aoa_deg && row.engine_case_slug === (source.source.point.case_slug ?? null),
         "Rejected render RAW receipt is not its exact unaccepted report/attempt");
-        const receipt = storedProgressivePointReceipt(row, executionId, signature);
         requireProof(exactKeys(receipt, ["version", "kind", "executionId", "sequence", "pointContentSignature", "resultId",
           "resultAttemptId", "remoteResultId", "remoteResultAttemptId", "storageOnly", "receivedAt"]) &&
           !receipts.some(previous => previous.resultAttemptId === receipt.resultAttemptId ||
@@ -482,6 +581,13 @@ async function readProgressiveFailedReceiptSetSignature(
         "Rejected render receipts have duplicate identities or extra fields");
         covered.add(signature);
         receipts.push(receipt);
+        if (ordinary) ordinaryProofs.push({
+          pointContentSignature: signature,
+          attemptToken: expectedUnit!.token,
+          evidenceSignature: applicationSignature!,
+          solverActiveSeconds: activeSeconds!,
+          receivedAt: receipt.receivedAt,
+        });
         deliveries.push({ cold: row.evidence_archive_id != null, delivery: {
           solverId: envelope.solverId, promiseId: envelope.promiseId, engineJobId: executionId,
           aoaDeg: source.source.point.aoa_deg, engineCaseSlug: source.source.point.case_slug ?? null,
@@ -552,7 +658,8 @@ async function readProgressiveFailedReceiptSetSignature(
       return analysisContentHash({ version: 1, kind, executionId,
         promiseId: envelope.promiseId, solverId: envelope.solverId, assignmentSignature: envelope.contentSignature,
         sequence: head.sequence, reportSignature: head.reportSignature, stopProofSignature: head.stopProofSignature,
-        ...(kind === "failed-continuation-receipts" ? { continuation: envelope.scope.continuation } : {}), receipts });
+        ...(kind === "failed-continuation-receipts" ? { continuation: envelope.scope.continuation } : {}),
+        receipts, ...progressiveFailedReceiptHashExtras(ordinaryProofs) });
     });
   } catch (error) {
     if (error instanceof FailedRenderProofRefused) return undefined;

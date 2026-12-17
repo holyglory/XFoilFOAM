@@ -15,7 +15,9 @@ import {
 import {
   failedContinuationCustodyUnchanged,
   isProgressiveFailedContinuationSource,
+  progressiveFailedReceiptHashExtras,
   progressiveFailedContinuationCase,
+  type ProgressiveFailedReceiptProof,
   type FailedReceiptKind,
 } from "@aerodb/db/progressive-render-receipts";
 import { eq, sql, type SQL } from "drizzle-orm";
@@ -35,6 +37,13 @@ const maxHeaders = 128;
 const maxOriginals = 64;
 type Receipt = ReturnType<typeof storedProgressivePointReceipt>;
 type OriginalReport = { original: unknown; version: string; body: string | null };
+type LocalFailedReceiptProof = ProgressiveFailedReceiptProof & { cellVersion: string };
+type OrdinaryReceiptOwner = {
+  jobVersion: string;
+  promiseVersion: string;
+  solverVersion: string;
+  envelope: ProgressiveRemoteExecutionEnvelope;
+};
 type Association = { attempt: string; point: string; version: string };
 type ReportPin = {
   sequence: number;
@@ -51,6 +60,7 @@ type RenderPin = {
   receipt: Row;
   version: string;
   receiptVersion: string;
+  proof?: LocalFailedReceiptProof;
 };
 export type TerminalRenderReceipts = {
   kind: FailedReceiptKind;
@@ -59,6 +69,7 @@ export type TerminalRenderReceipts = {
   signature: string;
   pins: RenderPin[];
   reports: ReportPin[];
+  ordinaryOwner?: OrdinaryReceiptOwner;
   /** Exact PostgreSQL JSON text, reused by the existing report/staging proof. */
   bodies: Map<number, string>;
 };
@@ -144,12 +155,15 @@ function normalizedReceipt(value: unknown): Receipt | null {
     "resultId", "resultAttemptId", "remoteResultId", "remoteResultAttemptId", "storageOnly", "receivedAt"];
   if (!record(value) || Object.keys(value).length !== keys.length ||
     !keys.every(key => Object.hasOwn(value, key)) || value.version !== 1 ||
-    value.kind !== "retained-progressive-attempt" || value.storageOnly !== true ||
+    value.kind !== "retained-progressive-attempt" ||
+    (value.storageOnly !== true && value.storageOnly !== false) ||
     !Number.isSafeInteger(value.sequence) || Number(value.sequence) < 1 ||
     ![value.executionId, value.resultId, value.resultAttemptId, value.remoteResultId, value.remoteResultAttemptId]
       .every(id => typeof id === "string" && uuid.test(id)) ||
     typeof value.pointContentSignature !== "string" || !/^[a-f0-9]{64}$/.test(value.pointContentSignature) ||
     typeof value.receivedAt !== "string" || !Number.isFinite(Date.parse(value.receivedAt)))
+    return null;
+  if (value.storageOnly === false && new Date(value.receivedAt).toISOString() !== value.receivedAt)
     return null;
   return storedProgressivePointReceipt({
     sequence: value.sequence,
@@ -174,6 +188,44 @@ function isRenderSource(source: ReturnType<typeof progressiveReportedPointSource
     (point.evidence_artifacts === undefined || (Array.isArray(point.evidence_artifacts) && !point.evidence_artifacts.length)) &&
     [point.images, point.mean_images, point.video].every(media =>
       media == null || (record(media) && !Object.keys(media).length));
+}
+
+function localOrdinaryReceiptProof(
+  row: Row,
+  receipt: Receipt,
+  attempt: typeof resultAttempts.$inferSelect,
+  expectedToken: string | undefined,
+  execution: string,
+  payloadHash: string | undefined,
+): LocalFailedReceiptProof | null {
+  // Progressive paid-time/lease rows belong to the hub. This side binds the
+  // complete local payload to the signed source; the joint hash checks the hub.
+  const activeSeconds = record(attempt.evidencePayload) ? attempt.evidencePayload.solver_active_seconds : null;
+  if (
+    receipt.storageOnly !== false ||
+    attempt.resultId !== receipt.remoteResultId || attempt.id !== receipt.remoteResultAttemptId ||
+    attempt.simJobId !== execution ||
+    attempt.engineJobId !== execution || attempt.status !== "failed" ||
+    attempt.validForPolar !== false || attempt.source !== "queued" || attempt.regime !== "rans" ||
+    attempt.converged !== false || attempt.unsteady !== false ||
+    attempt.evidenceArchiveId !== null || attempt.evidenceStorageEventId !== null ||
+    expectedToken === undefined || payloadHash === undefined ||
+    typeof activeSeconds !== "number" || !Number.isFinite(activeSeconds) || activeSeconds < 0 ||
+    row.cell_id !== attempt.resultId || row.cell_airfoil_id !== attempt.airfoilId ||
+    row.cell_revision_id !== attempt.simulationPresetRevisionId || row.cell_aoa_deg == null ||
+    Number(row.cell_aoa_deg) !== Number(attempt.aoaDeg) ||
+    typeof row.cell_version !== "string" || row.cell_version.length === 0 ||
+    !["pending", "failed"].includes(String(row.result_status)) ||
+    row.selected !== false || row.accepted !== false
+  ) return null;
+  return {
+    pointContentSignature: receipt.pointContentSignature,
+    attemptToken: expectedToken,
+    evidenceSignature: payloadHash,
+    solverActiveSeconds: activeSeconds,
+    receivedAt: receipt.receivedAt,
+    cellVersion: row.cell_version,
+  };
 }
 
 /** Bound the existing diagnostic reader before entering this operator lane. */
@@ -241,9 +293,23 @@ export async function readTerminalRenderReceipts(
   }).from(resultAttempts)
     .where(eq(resultAttempts.simJobId, execution)).limit(maxPositions + 1);
   const receipts = await db.execute(sql`SELECT h.sequence,h.point_content_signature,h.result_attempt_id,h.receipt,
-      ${receiptVersion} AS receipt_version,${attemptVersion} AS version,${rejectedFor(kind)} AS rejected
-    FROM progressive_worker_hub_receipts h JOIN result_attempts a ON a.id=h.result_attempt_id
-    WHERE h.sim_job_id=${execution}::uuid ORDER BY h.point_content_signature COLLATE "C" LIMIT ${maxPositions + 1}`);
+      ${receiptVersion} AS receipt_version,${attemptVersion} AS version,${rejectedFor(kind)} AS rejected,
+      cell.id AS cell_id,cell.airfoil_id AS cell_airfoil_id,
+      cell.simulation_preset_revision_id AS cell_revision_id,cell.aoa_deg AS cell_aoa_deg,
+      cell.xmin::text||'/'||cell.ctid::text AS cell_version,
+      cell.status AS result_status,
+      (cell.current_result_attempt_id IS NOT NULL OR cell.current_result_interpretation_id IS NOT NULL OR
+        cell.current_canonical_selection_id IS NOT NULL OR EXISTS(SELECT FROM result_canonical_selections selection
+          WHERE selection.result_id=a.result_id OR selection.result_attempt_id=a.id)) AS selected,
+      (EXISTS(SELECT FROM result_classifications classification WHERE classification.state IN ('accepted','needs_urans') AND
+        (classification.result_attempt_id=a.id OR classification.result_id=a.result_id AND classification.result_attempt_id IS NULL))
+        OR EXISTS(SELECT FROM result_interpretations interpretation
+          WHERE interpretation.result_attempt_id=a.id AND interpretation.state='accepted')) AS accepted
+    FROM progressive_worker_hub_receipts h
+    JOIN result_attempts a ON a.id=h.result_attempt_id
+    LEFT JOIN results cell ON cell.id=a.result_id
+    WHERE h.sim_job_id=${execution}::uuid
+    ORDER BY h.point_content_signature COLLATE "C" LIMIT ${maxPositions + 1}`);
   if (!rows.length || rows.length > maxPositions || receipts.length !== rows.length || continuation && rows.length !== 1) return null;
   const attempts = new Map(rows.map(row => [row.attempt.id, row.attempt]));
   const versions = new Map(rows.map(row => [row.attempt.id, row.version]));
@@ -256,6 +322,7 @@ export async function readTerminalRenderReceipts(
   const bodies = new Map<number, string>();
   const receiptIdentities = new Set<string>();
   const attemptIds = new Set<string>();
+  const ordinaryProofs: ProgressiveFailedReceiptProof[] = [];
   for (const row of receipts) {
     if (attemptIds.has(String(row.result_attempt_id)) || versions.get(String(row.result_attempt_id)) !== row.version) return null;
     attemptIds.add(String(row.result_attempt_id));
@@ -274,6 +341,21 @@ export async function readTerminalRenderReceipts(
       Number(row.sequence) < receipt.sequence || Number(row.sequence) > terminal.sequence ||
       continuation && (Number(row.sequence) !== terminal.sequence || receipt.sequence !== terminal.sequence) ||
       raw.has(receipt.pointContentSignature)) return null;
+    let ordinaryProof: LocalFailedReceiptProof | undefined;
+    if (receipt.storageOnly === false) {
+      const expectedToken = envelope.scope.units.find(unit =>
+        unit.alpha === Number(attempt.aoaDeg))?.token;
+      const proof = localOrdinaryReceiptProof(row, receipt, attempt, expectedToken, execution, payloadHashes.get(attempt.id));
+      if (!proof) return null;
+      ordinaryProof = proof;
+      ordinaryProofs.push({
+        pointContentSignature: proof.pointContentSignature,
+        attemptToken: proof.attemptToken,
+        evidenceSignature: proof.evidenceSignature,
+        solverActiveSeconds: proof.solverActiveSeconds,
+        receivedAt: proof.receivedAt,
+      });
+    }
     for (const key of ["resultId", "resultAttemptId", "remoteResultId", "remoteResultAttemptId"] as const) {
       const identity = `${key}:${receipt[key]}`;
       if (receiptIdentities.has(identity)) return null;
@@ -282,9 +364,27 @@ export async function readTerminalRenderReceipts(
     raw.set(receipt.pointContentSignature, receipt);
     pins.push({ point: receipt.pointContentSignature, attempt: attempt.id, result: receipt.remoteResultId,
       sequence: Number(row.sequence), receipt: row.receipt as Row, version: String(row.version),
-      receiptVersion: String(row.receipt_version) });
+      receiptVersion: String(row.receipt_version), ...(ordinaryProof ? { proof: ordinaryProof } : {}) });
   }
   if (!raw.size) return null;
+  let ordinaryOwner: OrdinaryReceiptOwner | undefined;
+  if (ordinaryProofs.length) {
+    const [owner] = await db.execute(sql`SELECT job.xmin::text||'/'||job.ctid::text AS job_version,
+        promise.xmin::text||'/'||promise.ctid::text AS promise_version,
+        solver.xmin::text||'/'||solver.ctid::text AS solver_version
+      FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id=${promiseId}::uuid
+      JOIN registered_remote_solvers solver ON solver.id=promise.registered_solver_id
+      WHERE job.id=${execution}::uuid AND job.engine_job_id=${execution}
+        AND solver.id=${envelope.solverId}::uuid AND solver.revoked_at IS NULL AND promise.status='active'
+        AND promise.request_payload->>'progressiveExecutionId'=${execution}
+        AND job.request_payload->>'syncPromiseId'=promise.id::text
+        AND job.request_payload->'remoteProgressiveExecution'=${JSON.stringify(envelope)}::jsonb
+        AND job.request_payload->'engineRequest'=${JSON.stringify(envelope.request)}::jsonb`);
+    if (!owner || typeof owner.job_version !== "string" || typeof owner.promise_version !== "string" ||
+      typeof owner.solver_version !== "string") return null;
+    ordinaryOwner = { jobVersion: owner.job_version, promiseVersion: owner.promise_version,
+      solverVersion: owner.solver_version, envelope };
+  }
   let firstSource: ProgressiveRemoteReport | null = null;
   let previous: ProgressiveRemoteReport | null = null;
   let originals = 0;
@@ -385,23 +485,70 @@ export async function readTerminalRenderReceipts(
   }
   const normalized = [...raw.values()].sort((a, b) => a.pointContentSignature < b.pointContentSignature ? -1 : 1);
   return { kind, execution, assignmentSignature: envelope.contentSignature, pins, reports, bodies,
+    ...(ordinaryOwner ? { ordinaryOwner } : {}),
     signature: analysisContentHash({ version: 1, kind, executionId: execution,
       promiseId, solverId: envelope.solverId, assignmentSignature: envelope.contentSignature, sequence: terminal.sequence,
       reportSignature: terminal.signature, stopProofSignature: terminal.stopSignature,
-      ...(continuation ? { continuation: envelope.scope.continuation } : {}), receipts: normalized }) };
+      ...(continuation ? { continuation: envelope.scope.continuation } : {}), receipts: normalized,
+      ...progressiveFailedReceiptHashExtras(ordinaryProofs) }) };
 }
 
-/** Correlated with h in the unchanged missing-archive obligation. */
+function ordinaryReceiptOwnerUnchanged(owner: OrdinaryReceiptOwner | undefined) {
+  if (!owner) return sql`false`;
+  const { envelope } = owner;
+  return sql`EXISTS(SELECT FROM sim_jobs job
+    JOIN sync_sweep_promises promise ON promise.id=${envelope.promiseId}::uuid
+    JOIN registered_remote_solvers solver ON solver.id=promise.registered_solver_id
+    WHERE job.id=${envelope.scope.executionId}::uuid AND job.engine_job_id=${envelope.scope.executionId}
+      AND job.xmin::text||'/'||job.ctid::text=${owner.jobVersion}
+      AND promise.xmin::text||'/'||promise.ctid::text=${owner.promiseVersion}
+      AND solver.xmin::text||'/'||solver.ctid::text=${owner.solverVersion}
+      AND solver.id=${envelope.solverId}::uuid AND solver.revoked_at IS NULL AND promise.status='active'
+      AND promise.request_payload->>'progressiveExecutionId'=${envelope.scope.executionId}
+      AND job.request_payload->>'syncPromiseId'=promise.id::text
+      AND job.request_payload->'remoteProgressiveExecution'=${JSON.stringify(envelope)}::jsonb
+      AND job.request_payload->'engineRequest'=${JSON.stringify(envelope.request)}::jsonb)`;
+}
+
+/** Correlated with h in the unchanged missing-archive obligation. Application
+ * digests are checked above; xmin AND ctid preserve that exact payload here. */
 export function provenTerminalRenderReceipt(verified: TerminalRenderReceipts | null) {
   if (!verified) return sql`false`;
   return sql`EXISTS(SELECT FROM jsonb_to_recordset(${JSON.stringify(verified.pins)}::jsonb)
-      proof(point text,attempt uuid,result uuid,sequence bigint,receipt jsonb,version text,"receiptVersion" text)
+      proof(point text,attempt uuid,result uuid,sequence bigint,receipt jsonb,version text,"receiptVersion" text,proof jsonb)
     JOIN result_attempts a ON a.id=proof.attempt
     WHERE h.sim_job_id=${verified.execution}::uuid AND h.point_content_signature=proof.point
       AND h.result_attempt_id=proof.attempt AND h.sequence=proof.sequence AND h.receipt=proof.receipt
       AND ${receiptVersion}=proof."receiptVersion" AND ${attemptVersion}=proof.version
       AND a.result_id=proof.result AND a.sim_job_id=h.sim_job_id AND a.engine_job_id=h.sim_job_id::text
-      AND ${rejectedFor(verified.kind)})`;
+      AND ${rejectedFor(verified.kind)}
+      AND (
+        (proof.proof IS NULL AND h.receipt->'storageOnly'='true'::jsonb)
+        OR (proof.proof IS NOT NULL AND h.receipt->'storageOnly'='false'::jsonb
+          AND ${ordinaryReceiptOwnerUnchanged(verified.ordinaryOwner)} AND EXISTS(
+          SELECT FROM results cell JOIN sim_jobs job ON job.id=a.sim_job_id
+          CROSS JOIN LATERAL jsonb_to_recordset(${JSON.stringify(verified.ordinaryOwner?.envelope.scope.units ?? [])}::jsonb)
+            unit(token uuid,alpha double precision)
+          WHERE cell.id=a.result_id
+            AND cell.xmin::text||'/'||cell.ctid::text=proof.proof->>'cellVersion'
+            AND cell.airfoil_id=a.airfoil_id AND cell.simulation_preset_revision_id=a.simulation_preset_revision_id
+            AND cell.aoa_deg=a.aoa_deg
+            AND unit.token=(proof.proof->>'attemptToken')::uuid AND unit.alpha=a.aoa_deg
+            AND a.evidence_payload->'solver_active_seconds'=proof.proof->'solverActiveSeconds'
+            AND h.receipt->>'receivedAt'=proof.proof->>'receivedAt'
+            AND h.receipt->>'remoteResultId'=a.result_id::text AND h.receipt->>'remoteResultAttemptId'=a.id::text
+            AND cell.status IN ('pending','failed')
+            AND cell.current_result_attempt_id IS NULL AND cell.current_result_interpretation_id IS NULL
+            AND cell.current_canonical_selection_id IS NULL
+            AND NOT EXISTS(SELECT FROM result_canonical_selections selection
+              WHERE selection.result_id=a.result_id OR selection.result_attempt_id=a.id)
+            AND NOT EXISTS(SELECT FROM result_classifications classification
+              WHERE (classification.result_attempt_id=a.id OR
+                classification.result_id=a.result_id AND classification.result_attempt_id IS NULL)
+                AND classification.state IN ('accepted','needs_urans'))
+            AND NOT EXISTS(SELECT FROM result_interpretations interpretation
+              WHERE interpretation.result_attempt_id=a.id AND interpretation.state='accepted')
+        )))`;
 }
 
 /** Only row identities and bounded metadata are rechecked under worker locks.
