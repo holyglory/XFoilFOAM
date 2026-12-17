@@ -6716,3 +6716,13 @@ build=true
 port=false
 route=false
 timeout_seconds=4800
+
+# Opt-in read-only proof of operator-provided media; no native run or services.
+[test.recorded-replay]
+timeout_seconds=180
+[[test.recorded-replay.check]]
+name="pinned-ag09-proof"
+tier="development"
+timeout_seconds=180
+env={TSX_DISABLE_CACHE="1"}
+command=["/usr/bin/corepack","pnpm","exec","node","--import","tsx","scripts/dev/verify-recorded-replay.ts"]
