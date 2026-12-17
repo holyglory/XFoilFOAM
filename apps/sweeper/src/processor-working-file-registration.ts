@@ -48,7 +48,7 @@ async function compareAndSwap(db: DB, pins: ProcessorProbePins, entry: Processor
     const tx = raw as unknown as DB;
     signal.throwIfAborted();
     await tx.execute(sql`SELECT set_config('statement_timeout','4500ms',true),set_config('lock_timeout','500ms',true),
-      set_config('idle_in_transaction_session_timeout','5000ms',true)`);
+      set_config('idle_in_transaction_session_timeout','5000ms',true),set_config('jit','off',true)`);
     // Keep the worker, upstream and job identities fixed only for these DB reads/writes.
     const locked = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings cfg ON cfg.id=1
       JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
