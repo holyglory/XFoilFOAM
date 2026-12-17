@@ -26,8 +26,10 @@ page=(--solver-admission --ssh --run-dir "$RUN"
       --margin-bytes 8589934592 --parking-reserve-bytes 51539607552
       --max-bytes 64424509440 --max-entries 32000 --min-age-days 30)
 (umask 077; set -o noclobber; python3 "$P" attest "${page[@]}" > "$ATTESTATION")
-python3 "$P" plan "${page[@]}" --attestation "$ATTESTATION"
+python3 "$P" plan --all-attested "${page[@]}" --attestation "$ATTESTATION"
 ```
+
+Use the same selection for the read-only plan and for preparation. With `--all-attested` both check every mesh on the bounded page so a growing job can use spare coverage. Omit the option from both commands to check only the current shortfall and margin. The final move always checks fresh disk usage and takes only the required prefix.
 
 `attest` emits one JSON document on stdout for the operator to save privately. It opens the existing eviction lock read-only and refuses a busy, replaced or missing lock. It considers only complete SHA-256-named meshes in `engines/openfoam_opencfd_2606_numerics-2/mesh`; job directories, locks, temporary entries and the seed store are never candidates. Active/reachable keys and external open readers are excluded. Symlinks, hard links, special files, undeclared members, missing members and checksum or count mismatches fail closed. Every manifest-declared payload is read to EOF and checked against its actual byte size and SHA-256, including every `meshEvidence` sidecar. A fresh reader and deployment check follows the source read.
 

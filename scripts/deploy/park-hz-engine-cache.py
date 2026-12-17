@@ -1311,7 +1311,7 @@ def private_attestation(path):
 
 def solver_admission_main(args, root, run):
     require(not args.guard, "Solver admission uses its own fresh disk guard, not a PostgreSQL rewrite guard")
-    require(not args.all_attested or args.action == "prepare", "--all-attested is only a solver-admission prepare option")
+    require(not args.all_attested or args.action in ("plan", "prepare"), "--all-attested requires solver-admission plan or prepare")
     refresh = lambda: admission_guard(root, run.parent)
     if args.action == "attest":
         require(not args.attestation, "The independent attest action emits JSON; save it privately before plan or prepare")
@@ -1395,7 +1395,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["attest", "plan", "prepare", "park", "restore", "recover-readers"], nargs="?", default="plan")
     parser.add_argument("--solver-admission", action="store_true", help="bounded HZ disk admission recovery, independent of report rewrites")
-    parser.add_argument("--all-attested", action="store_true", help="prepare the entire bounded attested safety page; park still selects only the current gap")
+    parser.add_argument("--all-attested", action="store_true", help="plan or prepare the entire bounded attested safety page; park still selects only the current gap")
     parser.add_argument("--ssh", action="store_true", help="stream the checked source to HZ with the existing SSH identity")
     parser.add_argument("--attestation", type=Path, help="qualified per-entry HZ source-attestation JSON")
     parser.add_argument("--guard", type=Path, help="JSON output from the qualified HZ rewrite dry run")
@@ -1411,7 +1411,7 @@ def main():
     require(args.solver_admission or args.action != "attest", "The independent attest action requires --solver-admission")
     if args.solver_admission:
         require(not args.guard, "Solver admission uses its own fresh disk guard, not a PostgreSQL rewrite guard")
-        require(not args.all_attested or args.action == "prepare", "--all-attested is only a solver-admission prepare option")
+        require(not args.all_attested or args.action in ("plan", "prepare"), "--all-attested requires solver-admission plan or prepare")
         if args.action in ("attest", "plan", "prepare"):
             admission_limits(args.margin_bytes, args.parking_reserve_bytes, args.max_bytes, args.max_entries, args.min_age_days)
     if args.ssh:

@@ -1363,6 +1363,8 @@ def test_parking_solver_admission_all_attested_retires_only_the_fresh_prefix(par
     c.set_space(total // 20 - c.item["allocated"] // 4, total)
     assert c.admission_attest()["entryCount"] == 2
     assert c.admission_action("plan")["entries"] == 1
+    assert c.admission_action("plan", "--all-attested")["entries"] == 2
+    assert not c.run.exists()
     assert c.admission_action("prepare", "--all-attested")["verifiedEntries"] == 2
     assert {p.stem for p in c.run.glob("*.zip")} == {c.key, second["key"]}
     plan = c.op.load_prepared(c.run)
