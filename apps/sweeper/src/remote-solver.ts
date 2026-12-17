@@ -5318,8 +5318,7 @@ async function deliverProgressiveWorkerArchive(
       source,
       brokeredUploadId: broker.id,
       remote,
-    }, { signal: transferSignal });
-    await settleProgressiveWorkerArchiveClaim(db, claim);
+    }, { signal: transferSignal, claim });
     return true;
   } catch (error) {
     await settleProgressiveWorkerArchiveClaim(db, claim, error);
