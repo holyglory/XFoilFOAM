@@ -969,10 +969,14 @@ export async function verifyCancelledAcceptedPublication(db: DB, envelope: Progr
           const [canonical] = await connection.execute(sql`SELECT id FROM results
             WHERE sim_job_id=${executionId}::uuid AND aoa_deg=${delivery.aoaDeg}`);
           expect(canonical).toBeDefined();
+          const projection = progressiveRemotePointProjection({ ...source, envelope, report });
           await verifyConvergedUransLateStopStorage({
             db: connection, app, token, delivery, canonicalResultId: String(canonical.id), setConnection,
             payload: { promiseId: envelope.promiseId, sourceInstanceId: String(solver.instance_id), fieldColorScales: [],
-              results: [{ ...delivery, fieldExtents: [], evidenceArtifacts: [], media: [] }] },
+              results: [{ ...delivery, status: projection.status, source: projection.source,
+                stalled: projection.stalled, unsteady: projection.unsteady, converged: projection.converged,
+                firstOrderFallback: projection.firstOrderFallback,
+                fieldExtents: [], evidenceArtifacts: [], media: [] }] },
           });
         }
         const response = await app.inject({ method: "POST", url: "/api/sync/v1/polars", headers: { "x-xfoilfoam-solver-token": token },
