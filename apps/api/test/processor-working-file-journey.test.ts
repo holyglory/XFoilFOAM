@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { lstat, mkdtemp, mkdir, readFile, readlink, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,6 +150,63 @@ type Ordinary = { remote: Remote; memberSetSha256: string; memberCount: number;
 type Ready = { port: number; pins: ProcessorProbePins; manifestSha256: string; archiveSha256: string; memberSetSha256: string };
 type NativeRead = { status: number; body: string; sha256: string | null; generation: string | null;
   plan: string | null; contentRange: string | null };
+type ProcessorChallenge = { job: string; relative: string; nonce: string; expiresMs: string;
+  requestSha256: string; authoritySha256: string; header: string };
+type ProcessorHttpRead = { member: NativeRead; proof: string | null; contentLength: string | null;
+  contentType: string | null; cacheControl: string | null; encoding: string | null;
+  transferEncoding: string | null; location: string | null };
+const processorPreflightHeader = "x-processor-working-file-preflight";
+const processorProofHeader = "x-processor-working-file-proof";
+const processorMac = (fields: string[]) => createHmac("sha256", processorControlToken)
+  .update(fields.join("\n"), "utf8").digest("hex");
+
+function processorChallenge(entry: ProcessorRegistrationValue, job: string, relative: string,
+  overrides: Partial<Pick<ProcessorChallenge, "expiresMs" | "requestSha256" | "authoritySha256">> = {}): ProcessorChallenge {
+  // Every call, including refused calls, gets a fresh 32-byte challenge. The
+  // registration's request digest binds all eleven pins, not just its scope.
+  const nonce = randomBytes(32).toString("hex");
+  const expiresMs = overrides.expiresMs ?? String(Date.now() + 60_000);
+  const requestSha256 = overrides.requestSha256 ?? entry.proof.requestSha256;
+  const authoritySha256 = overrides.authoritySha256 ?? entry.authoritySha256;
+  const mac = processorMac(["closed-hz-processor-read-v1", job, relative, nonce, expiresMs,
+    requestSha256, authoritySha256]);
+  return { job, relative, nonce, expiresMs, requestSha256, authoritySha256,
+    header: ["v1", nonce, expiresMs, requestSha256, authoritySha256, mac].join(".") };
+}
+
+async function processorHttpRead(origin: string, path: string, headers: Record<string, string | string[]>,
+  method = "GET"): Promise<ProcessorHttpRead> {
+  // Preserve the literal request target and duplicate headers. fetch normalizes
+  // dot segments and would make those rejection cases test a different URL.
+  const rawHeaders = ["host", new URL(origin).host, ...Object.entries(headers).flatMap(([name, value]) =>
+    (Array.isArray(value) ? value : [value]).flatMap(item => [name, item]))];
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(origin, { path, method, headers: rawHeaders, signal: AbortSignal.timeout(45_000) }, response => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      response.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > 1024 ** 2) request.destroy(Error("Processor fixture response exceeds its byte bound"));
+        else chunks.push(chunk);
+      });
+      const header = (name: string) => {
+        const value = response.headers[name];
+        return value === undefined ? null : Array.isArray(value) ? value.join(", ") : value;
+      };
+      response.on("error", () => reject(Error("Processor fixture response did not complete")));
+      response.on("end", () => resolve({
+        member: { status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString("base64"),
+          sha256: header("x-content-sha256"), generation: header("x-gcs-generation"),
+          plan: header("x-working-file-plan"), contentRange: header("content-range") },
+        proof: header(processorProofHeader), contentLength: header("content-length"),
+        contentType: header("content-type"), cacheControl: header("cache-control"),
+        encoding: header("content-encoding"), transferEncoding: header("transfer-encoding"), location: header("location"),
+      }));
+    });
+    request.on("error", () => reject(Error("Processor fixture HTTP request failed")));
+    request.end();
+  });
+}
 
 type JourneyStep = "probe" | "worker-route" | "hub-route" | "hub-snapshot" | "hub-dispatch"
   | "hub-reports" | "hub-progress" | "hub-promise-open" | "hub-point" | "hub-upload"
@@ -332,8 +390,15 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
     const ordinary = JSON.parse((await nativeCommand("ordinary")).stdout) as Ordinary;
     const ordinaryBytes = await readFile(join(work, "ordinary.tar.zst"));
     const { registerSyncRoutes } = await import("../src/sync-routes");
+    const { registerRoutes } = await import("../src/routes");
+    const { mediaStore, VolumeMediaStore } = await import("../src/media-store");
+    // Both gateways see the same disposable native volume. Delegate to the
+    // real local-first adapter so a forced HTTP read must bypass that shortcut.
+    const fixtureMedia = new VolumeMediaStore(volume);
+    const ordinaryMediaReads = vi.spyOn(mediaStore, "stream").mockImplementation(key => fixtureMedia.stream(key));
     await service.run("hub", () => registerSyncRoutes(hub));
     await service.run("remote-solver", () => registerSyncRoutes(worker));
+    await service.run("remote-solver", () => registerRoutes(worker));
     const hubOrigin = await hub.listen({ host: "127.0.0.1", port: 0 });
     const workerOrigin = await worker.listen({ host: "127.0.0.1", port: 0 });
     await service.run("remote-solver", () => withArchiveFixture(client, "worker", async fixture => {
@@ -727,10 +792,102 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
       let afterCliFrame: (() => Promise<void>) | undefined;
       let readFault: "corrupt" | "busy" | undefined;
       let afterReadFrame: (() => Promise<void>) | undefined;
+      let forcedResponseFault: "replay" | "missing-proof" | "proof" | "proof-format" | "duplicate-proof"
+        | "content" | "truncated" | "extra" | "digest" | "generation" | "plan" | "length" | "encoding" | "content-type"
+        | "transfer-encoding" | "cache" | "redirect" | "redirected" | "response-url" | "mixed-mode" | "oversize" | "partial"
+        | "job" | "path" | "nonce" | "expires" | "request" | "authority" | undefined;
+      let expectedForcedHeader: string | undefined;
+      let forcedEngineForwards = 0;
+      let afterForcedResponse: (() => void) | undefined;
+      let previousForcedResponse: { bytes: Buffer; headers: Headers; status: number; url: string; redirected: boolean } | undefined;
+      const forcedEnginePrefix = env.engineUrl + "/jobs/" + f.job + "/files/";
       const cliRequests: string[] = [];
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
         const url = String(input);
         assertNoCliTransaction();
+        const forwardedHeaders = new Headers(init?.headers);
+        const forwardedChallenge = forwardedHeaders.get(processorPreflightHeader);
+        if (url.startsWith(forcedEnginePrefix) && forwardedChallenge !== null && expectedForcedHeader !== undefined) {
+          forcedEngineForwards++;
+          // Keep proof/auth material out of failed assertion output.
+          expect(forwardedChallenge === expectedForcedHeader).toBe(true);
+          expect(forwardedHeaders.get("authorization") === "Bearer " + processorControlToken).toBe(true);
+          expect(forwardedHeaders.get("accept-encoding")).toBe("identity");
+          expect(init?.method ?? "GET").toBe("GET");
+          expect(init?.redirect).toBe("error");
+          if (forcedResponseFault === "replay") {
+            if (!previousForcedResponse) throw Error("Processor replay requires an earlier genuine HTTP response");
+            const replay = new Response(previousForcedResponse.bytes, {
+              status: previousForcedResponse.status, headers: previousForcedResponse.headers,
+            });
+            Object.defineProperties(replay, {
+              url: { value: previousForcedResponse.url }, redirected: { value: previousForcedResponse.redirected },
+            });
+            return replay;
+          }
+          const response = await networkFetch(input, init);
+          if (response.status !== 200) return response;
+          let bytes = Buffer.from(await response.arrayBuffer());
+          const headers = new Headers(response.headers);
+          previousForcedResponse = { bytes: Buffer.from(bytes), headers: new Headers(headers), status: response.status,
+            url: response.url, redirected: response.redirected };
+          let status = response.status;
+          let responseUrl = response.url, redirected = response.redirected;
+          switch (forcedResponseFault) {
+            case "missing-proof": headers.delete(processorProofHeader); break;
+            case "proof": headers.set(processorProofHeader, "0".repeat(64)); break;
+            case "proof-format": headers.set(processorProofHeader, "A" + (headers.get(processorProofHeader) ?? "").slice(1)); break;
+            case "duplicate-proof": headers.append(processorProofHeader, headers.get(processorProofHeader) ?? ""); break;
+            case "content": bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1; break;
+            case "truncated": bytes = bytes.subarray(0, -1); break;
+            case "extra": bytes = Buffer.concat([bytes, Buffer.from([255])]); break;
+            case "digest": headers.set("x-content-sha256", "0".repeat(64)); break;
+            case "generation": headers.set("x-gcs-generation", "18446744073709551613"); break;
+            case "plan": headers.set("x-working-file-plan", "0".repeat(64)); break;
+            case "length": headers.set("content-length", String(bytes.length + 1)); break;
+            case "encoding": headers.set("content-encoding", "gzip"); break;
+            case "content-type": headers.set("content-type", "text/plain"); break;
+            case "transfer-encoding": headers.set("transfer-encoding", "chunked"); break;
+            case "cache": headers.set("cache-control", "public, max-age=60"); break;
+            case "redirect": status = 302; headers.set("location", forcedEnginePrefix + "unrelated"); break;
+            case "redirected": redirected = true; break;
+            case "response-url": responseUrl += "?alias=1"; break;
+            case "mixed-mode": headers.set("x-historical-raw-source", "registered-hub"); break;
+            case "oversize": {
+              // No large allocation: even an authenticated claimed length must
+              // remain within the existing native 12-GiB case/member bound.
+              const parts = forwardedChallenge.split(".");
+              const size = String(12 * 1024 ** 3 + 1);
+              headers.set("content-length", size);
+              headers.set(processorProofHeader, processorMac(["closed-hz-processor-bytes-v1", f.job,
+                url.slice(forcedEnginePrefix.length), ...parts.slice(1, 5), headers.get("x-content-sha256")!,
+                size, headers.get("x-gcs-generation")!, headers.get("x-working-file-plan")!]));
+              break;
+            }
+            case "partial": status = 206; headers.set("content-range", "bytes 0-1/" + bytes.length); break;
+            case "job": case "path": case "nonce": case "expires": case "request": case "authority": {
+              const parts = forwardedChallenge.split(".");
+              const fields = ["closed-hz-processor-bytes-v1", f.job, url.slice(forcedEnginePrefix.length),
+                parts[1]!, parts[2]!, parts[3]!, parts[4]!, headers.get("x-content-sha256")!,
+                String(bytes.length), headers.get("x-gcs-generation")!, headers.get("x-working-file-plan")!];
+              const index = { job: 1, path: 2, nonce: 3, expires: 4, request: 5, authority: 6 }[forcedResponseFault];
+              fields[index] = forcedResponseFault === "job" ? randomUUID()
+                : forcedResponseFault === "path" ? source.casePath + "/processor1/0.125/p"
+                : forcedResponseFault === "expires" ? String(Number(parts[2]) - 1)
+                : sha(fields[index]!);
+              headers.set(processorProofHeader, processorMac(fields));
+              break;
+            }
+          }
+          afterForcedResponse?.();
+          const tampered = new Response(bytes, { status, headers });
+          // Preserve fetch's transport identity so proof/body cases cannot
+          // pass merely because a constructed Response has an empty URL.
+          Object.defineProperties(tampered, {
+            url: { value: responseUrl }, redirected: { value: redirected },
+          });
+          return tampered;
+        }
         if (url === PROCESSOR_PROBE_URL) {
           expect(new Headers(init?.headers).get("authorization") === "Bearer " + processorControlToken).toBe(true);
           expect(init?.redirect).toBe("error");
@@ -1402,6 +1559,252 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
         assertMember(await observeRead(() => nativeRead("forced", presentMember)), presentMember);
         assertReadRequests();
         expect(memberBytes(presentMember).equals(originalBytes)).toBe(false);
+
+        const gateways = [
+          { name: "engine", origin: firstEngineUrl, prefix: "/jobs/" + f.job + "/files/" },
+          { name: "node", origin: workerOrigin, prefix: "/api/media/jobs/" + f.job + "/" },
+        ] as const;
+        type Gateway = typeof gateways[number];
+        const usedChallenges = new Set<string>();
+        const flipDigest = (value: string) => (value[0] === "0" ? "1" : "0") + value.slice(1);
+        async function signedHttpRead(gateway: Gateway, relative = presentMember, options: {
+          path?: string; method?: string; headers?: Record<string, string | string[]>;
+          header?: (value: string) => string;
+          pins?: Partial<Pick<ProcessorChallenge, "expiresMs" | "requestSha256" | "authoritySha256">>;
+        } = {}) {
+          const challenge = processorChallenge(entry, f.job, relative, options.pins);
+          expect(usedChallenges.has(challenge.nonce)).toBe(false);
+          usedChallenges.add(challenge.nonce);
+          const header = options.header?.(challenge.header) ?? challenge.header;
+          expectedForcedHeader = header;
+          try {
+            const read = await processorHttpRead(gateway.origin, options.path ?? gateway.prefix + relative, {
+              authorization: "Bearer " + processorControlToken, "accept-encoding": "identity",
+              [processorPreflightHeader]: header, ...options.headers,
+            }, options.method);
+            return { challenge, read };
+          } finally { expectedForcedHeader = undefined; }
+        }
+        function assertForcedHttpRead(result: Awaited<ReturnType<typeof signedHttpRead>>, relative: string) {
+          const { challenge, read } = result;
+          assertMember(read.member, relative);
+          expect(read.contentLength).toBe(String(memberBytes(relative).length));
+          expect(read.contentType).toBe("application/octet-stream");
+          expect(read.cacheControl?.replace(/\s/g, "")).toBe("private,no-store");
+          expect([null, "identity"]).toContain(read.encoding);
+          expect(read.transferEncoding).toBeNull();
+          expect(read.location).toBeNull();
+          expect(/^[0-9a-f]{64}$/.test(read.proof ?? "")).toBe(true);
+          const expectedProof = processorMac(["closed-hz-processor-bytes-v1", f.job, relative, challenge.nonce,
+            challenge.expiresMs, entry.proof.requestSha256, entry.authoritySha256,
+            sha(memberBytes(relative)), String(memberBytes(relative).length), request.generation, source.planSha256]);
+          expect(read.proof === expectedProof).toBe(true);
+          // Freshness is checked after the entire body, as well as at signing.
+          expect(Number(challenge.expiresMs) > Date.now()).toBe(true);
+        }
+        function assertHttpReadRefused(read: ProcessorHttpRead, status: number | "client") {
+          if (status === "client") {
+            expect(read.member.status).toBeGreaterThanOrEqual(400);
+            expect(read.member.status).toBeLessThan(500);
+          } else expect(read.member.status).toBe(status);
+          expect(read.proof === null).toBe(true);
+          expect([read.member.sha256, read.member.generation, read.member.plan, read.member.contentRange])
+            .toEqual([null, null, null, null]);
+          expect(read.location).toBeNull();
+          const bytes = Buffer.from(read.member.body, "base64");
+          expect(bytes.equals(originalBytes) || bytes.equals(memberBytes(presentMember)) ||
+            bytes.equals(memberBytes(absentMember))).toBe(false);
+          expect([processorControlToken, processorFixtureToken, fixtureDatabaseEnv.PGPASSWORD,
+            fixtureDatabaseEnv.DATABASE_URL].every(secret => !bytes.toString().includes(secret))).toBe(true);
+        }
+        async function assertColdHttpRead(gateway: Gateway, relative: string) {
+          const transfers = processorReads, provider = await providerReads();
+          const localReads = ordinaryMediaReads.mock.calls.length, forwards = forcedEngineForwards;
+          await observeRead(async () => {
+            const result = await signedHttpRead(gateway, relative);
+            assertForcedHttpRead(result, relative);
+            return result.read.member;
+          });
+          assertReadRequests();
+          expect(processorReads).toBe(transfers + 1);
+          // The real source downloads proof, scope, complete manifest and archive
+          // afresh. A local file or a prior transfer cannot satisfy this check.
+          expect(await providerReads()).toBe(provider + 4);
+          expect(ordinaryMediaReads.mock.calls.length).toBe(localReads);
+          expect(forcedEngineForwards).toBe(forwards + (gateway.name === "node" ? 1 : 0));
+        }
+        async function assertOrdinaryPresent(gateway: Gateway, expectedBytes: Buffer) {
+          const transfers = processorReads;
+          const read = await processorHttpRead(gateway.origin, gateway.prefix + presentMember, {});
+          expect(read.member.status).toBe(200);
+          expect(Buffer.from(read.member.body, "base64")).toEqual(expectedBytes);
+          expect(read.proof === null).toBe(true);
+          expect(processorReads).toBe(transfers);
+        }
+
+        // Both actual HTTP gateways must force cloud authentication while the
+        // deliberately different local original is still present.
+        for (const gateway of gateways) {
+          await assertOrdinaryPresent(gateway, originalBytes);
+          await assertColdHttpRead(gateway, presentMember);
+          await assertColdHttpRead(gateway, absentMember);
+          await assertOrdinaryPresent(gateway, originalBytes);
+        }
+        await assertOriginals(readOriginals);
+
+        // Preserve the original inode outside the job during this isolated
+        // missing-file phase, then restore it before comparing all originals.
+        const heldHttpOriginal = join(work, "held-http-processor-original");
+        await rename(originalPath, heldHttpOriginal);
+        try {
+          for (const gateway of gateways) {
+            await assertColdHttpRead(gateway, presentMember);
+            await expect(readFile(originalPath)).rejects.toMatchObject({ code: "ENOENT" });
+            const transfers = processorReads, provider = await providerReads();
+            assertHttpReadRefused((await signedHttpRead(gateway, presentMember, {
+              pins: { expiresMs: String(Date.now() - 1) },
+            })).read, "client");
+            assertHttpReadRefused((await signedHttpRead(gateway, presentMember, {
+              header: value => value.split(".").slice(0, -1).concat("0".repeat(64)).join("."),
+            })).read, 401);
+            expect(processorReads).toBe(transfers);
+            expect(await providerReads()).toBe(provider);
+            readFault = "corrupt";
+            try { assertHttpReadRefused((await signedHttpRead(gateway)).read, 409); }
+            finally { readFault = undefined; }
+            const ordinaryMissing = await processorHttpRead(gateway.origin, gateway.prefix + presentMember, {});
+            expect(ordinaryMissing.member.status).toBe(200);
+            expect(Buffer.from(ordinaryMissing.member.body, "base64")).toEqual(memberBytes(presentMember));
+            expect(ordinaryMissing.proof === null).toBe(true);
+            await expect(readFile(originalPath)).rejects.toMatchObject({ code: "ENOENT" });
+          }
+        } finally { await rename(heldHttpOriginal, originalPath); }
+        await assertOriginals(readOriginals);
+
+        for (const gateway of gateways) {
+          const rejectedBefore = { transfers: processorReads, provider: await providerReads(),
+            local: ordinaryMediaReads.mock.calls.length, forwards: forcedEngineForwards };
+          // Neither an upstream solver credential nor a user cookie is the
+          // existing private control-plane Bearer required by this mode.
+          const unauthorizedHeaders: Record<string, string | string[]>[] = [
+            { authorization: [] },
+            { authorization: "Bearer " + processorFixtureToken },
+            { authorization: [], "x-xfoilfoam-solver-token": processorFixtureToken },
+            { authorization: [], cookie: "admin_session=isolated-user-session" },
+          ];
+          for (const headers of unauthorizedHeaders)
+            assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { headers })).read, 401);
+          for (const header of [
+            (value: string) => value.replace(/^v1\./, "v2."),
+            (value: string) => value + ".extra",
+            (value: string) => value.split(".").slice(0, -1).concat("0".repeat(64)).join("."),
+            (value: string) => value.split(".").map((part, index) => index === 1 ? "A" + part.slice(1) : part).join("."),
+            (value: string) => value.split(".").map((part, index) => index === 3 ? "A" + part.slice(1) : part).join("."),
+            (value: string) => value.split(".").map((part, index) => index === 4 ? "A" + part.slice(1) : part).join("."),
+            (value: string) => value.split(".").map((part, index) => index === 5 ? "A" + part.slice(1) : part).join("."),
+            (value: string) => value.split(".").map((part, index) => index === 1 ? part.slice(1) : part).join("."),
+            (value: string) => value.split(".").map((part, index) => index === 2 ? "0" + part : part).join("."),
+            (value: string) => {
+              const parts = value.split(".");
+              const withTrailingNewline = createHmac("sha256", processorControlToken).update(
+                ["closed-hz-processor-read-v1", f.job, presentMember, ...parts.slice(1, 5)].join("\n") + "\n", "utf8").digest("hex");
+              return parts.slice(0, -1).concat(withTrailingNewline).join(".");
+            },
+          ]) assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { header })).read, "client");
+          for (const expiresMs of [String(Date.now() - 1), String(Date.now() + 240_000),
+            "999999999999", "01797499552000", "1.797499552e12"]) {
+            assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { pins: { expiresMs } })).read, "client");
+          }
+          const mixedHeaders: Record<string, string | string[]>[] = [
+            { range: "bytes=0-1" }, { "if-range": '"fixture"' },
+            { "x-historical-raw-preflight": "fixture" }, { [processorProofHeader]: "0".repeat(64) },
+            { "x-content-sha256": sha(originalBytes) }, { "x-gcs-generation": request.generation },
+            { "x-working-file-plan": source.planSha256 }, { "x-other-proof": "fixture" },
+            { authorization: ["Bearer " + processorControlToken, "Bearer " + processorControlToken] },
+            { "x-fixture-duplicate": ["one", "two"] },
+          ];
+          for (const headers of mixedHeaders)
+            assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { headers })).read, "client");
+          assertHttpReadRefused((await signedHttpRead(gateway, presentMember, {
+            headers: { [processorPreflightHeader]: ["v1.invalid", "v1.invalid"] },
+          })).read, "client");
+          for (const path of [
+            gateway.prefix + presentMember + "?forced=1",
+            gateway.prefix + presentMember + "?expected_generation=" + request.generation,
+            gateway.prefix.replace(f.job, f.job.toUpperCase()) + presentMember,
+            gateway.prefix + presentMember.replace("processor0", "processor%30"),
+            gateway.prefix + presentMember.replace("/U", "/%55"),
+            gateway.prefix + presentMember.replace("/0.125/", "/0.125/./"),
+            gateway.prefix + presentMember.replace("/0.125/", "/0.125/../0.125/"),
+            gateway.prefix + presentMember.replace("/0.125/", "//0.125/"),
+            gateway.prefix + presentMember.replace("processor0", "processor00"),
+            gateway.prefix + presentMember.replace("/0.125/", "/latest/"),
+          ]) assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { path })).read, "client");
+          assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { method: "HEAD" })).read, "client");
+          assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { method: "POST" })).read, "client");
+          expect(processorReads).toBe(rejectedBefore.transfers);
+          expect(await providerReads()).toBe(rejectedBefore.provider);
+          expect(ordinaryMediaReads.mock.calls.length).toBe(rejectedBefore.local);
+          expect(forcedEngineForwards).toBe(rejectedBefore.forwards);
+
+          // Correctly signed challenges with a different registration still
+          // cannot borrow either the local original or the genuine sibling.
+          for (const pins of [
+            { requestSha256: flipDigest(entry.proof.requestSha256) },
+            { requestSha256: request.scopeSha256 },
+            { requestSha256: sibling.proof.requestSha256 },
+            { authoritySha256: flipDigest(entry.authoritySha256) },
+          ]) assertHttpReadRefused((await signedHttpRead(gateway, presentMember, { pins })).read, 409);
+          expect(processorReads).toBe(rejectedBefore.transfers);
+          expect(await providerReads()).toBe(rejectedBefore.provider);
+        }
+
+        // Corrupt real cloud transfers must fail even with a readable local
+        // original; ordinary reads keep their existing local-file behavior.
+        readFault = "corrupt";
+        try {
+          for (const gateway of gateways) {
+            assertHttpReadRefused((await signedHttpRead(gateway)).read, 409);
+            await assertOrdinaryPresent(gateway, originalBytes);
+          }
+        } finally { readFault = undefined; }
+        readFault = "busy";
+        try {
+          for (const gateway of gateways) assertHttpReadRefused((await signedHttpRead(gateway)).read, 503);
+        } finally { readFault = undefined; }
+
+        // Only tamper after the real engine authenticated a complete restore.
+        // The Node gateway must reject bytes and facts before exposing either,
+        // including a correctly MACed proof bound to a different request.
+        const nodeGateway = gateways[1];
+        await assertColdHttpRead(nodeGateway, presentMember);
+        for (const fault of ["replay", "missing-proof", "proof", "proof-format", "duplicate-proof",
+          "content", "truncated", "extra", "digest", "generation", "plan", "length", "encoding", "content-type",
+          "transfer-encoding", "cache", "redirect", "redirected", "response-url", "mixed-mode", "oversize",
+          "partial", "job", "path", "nonce", "expires",
+          "request", "authority"] as const) {
+          const localReads = ordinaryMediaReads.mock.calls.length;
+          forcedResponseFault = fault;
+          try { assertHttpReadRefused((await signedHttpRead(nodeGateway)).read, 502); }
+          finally { forcedResponseFault = undefined; }
+          expect(ordinaryMediaReads.mock.calls.length).toBe(localReads);
+        }
+        const actualNow = Date.now.bind(Date);
+        let responseExpiredAt: number | undefined;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => responseExpiredAt ?? actualNow());
+        afterForcedResponse = () => {
+          if (!expectedForcedHeader) throw Error("Processor response lost its request challenge");
+          responseExpiredAt = Number(expectedForcedHeader.split(".")[2]) + 1;
+        };
+        try { assertHttpReadRefused((await signedHttpRead(nodeGateway)).read, 409); }
+        finally { afterForcedResponse = undefined; clock.mockRestore(); }
+        for (const gateway of gateways) {
+          await assertColdHttpRead(gateway, presentMember);
+          await assertOrdinaryPresent(gateway, originalBytes);
+        }
+        expect(await f.snapshot()).toEqual(beforeReads);
+        await assertOriginals(readOriginals);
+
         env.engineUrl = "http://127.0.0.1:" + siblingReady.port;
         try {
           const siblingMember = siblingSource.casePath + "/processor1/0.125/p";
@@ -1452,6 +1855,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
           const missingState = await f.snapshot();
           expect((await registeredRead()).status).toBe(404);
           expect((await nativeHttpRead(absentMember)).status).toBe(404);
+          for (const gateway of gateways) assertHttpReadRefused((await signedHttpRead(gateway)).read, 409);
           expect(await f.snapshot()).toEqual(missingState);
         } finally { await setRegistrations(siblings.registrations); }
         await setRegistrations({ ...siblings.registrations,
@@ -1460,6 +1864,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
           const invalidState = await f.snapshot();
           expect((await registeredRead()).status).toBe(409);
           expect((await nativeHttpRead(absentMember)).status).toBe(409);
+          for (const gateway of gateways) assertHttpReadRefused((await signedHttpRead(gateway)).read, 409);
           expect(await f.snapshot()).toEqual(invalidState);
         } finally { await setRegistrations(siblings.registrations); }
 
@@ -1497,6 +1902,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
           const busy = await registeredRead();
           expect(busy.status).toBe(503);
           expect(busy.headers.get("retry-after")).toBe("1");
+          for (const gateway of gateways) assertHttpReadRefused((await signedHttpRead(gateway)).read, 503);
         } finally {
           clearTimeout(admissionTimer);
           afterReadFrame = undefined;
@@ -1518,6 +1924,27 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
           expect(actorState).toBeDefined();
           expect(await f.snapshot()).toEqual(actorState);
         } finally { afterReadFrame = undefined; await setRegistrations(siblings.registrations); }
+
+        // Repeat the before/after registration check through the signed HTTP
+        // mode while a local original exists. Keep the competing writer's
+        // exact state, and restore only this fixture's deliberate mutation.
+        for (const gateway of gateways) {
+          actorState = undefined;
+          afterReadFrame = async () => {
+            await setRegistrations({ ...siblings.registrations, [source.casePath]: conflictingEntry });
+            actorState = await f.snapshot();
+          };
+          try {
+            await observeRead(async () => {
+              const { read } = await signedHttpRead(gateway);
+              assertHttpReadRefused(read, 409);
+              return read.member;
+            });
+            assertReadRequests();
+            expect(actorState).toBeDefined();
+            expect(await f.snapshot()).toEqual(actorState);
+          } finally { afterReadFrame = undefined; await setRegistrations(siblings.registrations); }
+        }
 
         // An ownership change during a real read invalidates the source before
         // any complete response can be accepted. Preserve the actor's PG state.
