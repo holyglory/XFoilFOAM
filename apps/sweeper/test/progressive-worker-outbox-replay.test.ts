@@ -21,12 +21,14 @@ import {
 } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { crc32c } from "@aerodb/core/result-history-storage";
+import { Storage } from "@google-cloud/storage";
+import { HistoryOperationError } from "@aerodb/core/point-history-protocol";
 import { reportTextIdentity } from "@aerodb/db/progressive-report-archive";
 import { readStoredAttemptEvidenceText } from "../../api/src/attempt-evidence-reader";
 import { storeWorkerReportVolume } from "../src/worker-report-volume";
@@ -46,11 +48,18 @@ import { requeueExpiredProgressiveDeliveries } from "../src/progressive-expired-
 import { reconcileProgressiveRemoteWorker } from "../src/progressive-remote-reconciliation";
 import { observeProgressiveRemoteJob } from "../src/progressive-remote-observation";
 import { publishProgressiveWorkerReport } from "../src/progressive-remote-publication";
+import { claimJobForIngest, releaseIngestLeaseToRunning } from "../src/ingest-lease";
+import { hzAttemptRpcFailure } from "../src/hz-attempt-transfer-fence";
 import { deliverNextProgressiveWorkerEvidence } from "../src/progressive-worker-evidence-delivery";
 import {
+  ProgressiveWorkerOutboxReplayRefused,
   replayProgressiveWorkerOutbox,
   type ProgressiveWorkerOutboxReplayInput,
 } from "../src/progressive-worker-outbox-replay";
+import {
+  progressiveWorkerOutboxReplayCliError,
+  replayProgressiveWorkerOutboxFromCli,
+} from "../src/progressive-worker-outbox-replay-bootstrap";
 
 const client = createClient({ max: 1 });
 afterAll(() => client.sql.end());
@@ -639,6 +648,122 @@ it("dry-runs by default, then requeues exactly one selected source without alter
   });
 });
 
+it("bootstraps CLI replay with the actual worker archive reader and keeps cloud, ownership and byte checks intact", async () => {
+  const root = await mkdtemp(join(tmpdir(), "worker-replay-bootstrap-"));
+  vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", root);
+  // A bucket may be present on a worker; it must not select the hub/GCS reader.
+  vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "worker-replay-bootstrap-test");
+  const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected archive network read"));
+  const cloud = vi.spyOn(Storage.prototype, "bucket").mockImplementation(() => {
+    throw new Error("Worker replay must not read GCS directly");
+  });
+  try {
+    await withFixture(async ({ connection, input }) => {
+      input.points = input.points.slice(0, 1);
+      input.expectedCount = 1;
+      const point = input.points[0];
+      const rollback = new Error("rollback immutable CLI archive fixture");
+      try {
+        await connection.transaction(async (transaction) => {
+          const db = transaction as unknown as DB;
+          const [original] = await db.execute(sql`SELECT report::text AS text,content_signature
+            FROM progressive_worker_reports WHERE sim_job_id=${input.executionId}::uuid AND sequence=${point.sequence}`);
+          const text = String(original.text);
+          const proof = reportTextIdentity(text);
+          const head = { sourceKind: "worker", kind: "report", executionId: input.executionId,
+            sequence: point.sequence, contentSignature: original.content_signature,
+            reportSha256: proof.sha256, reportByteSize: proof.byteSize };
+          const bytes = gzipSync(JSON.stringify(head).slice(0, -1) + ',"report":' + text + "}\n");
+          const sha = createHash("sha256").update(bytes).digest("hex");
+          const bundleId = randomUUID();
+          const bucket = "worker-replay-bootstrap-test";
+          const key = `progressive-reports/v1/worker/${input.executionId}/${sha}.jsonl.gz`;
+          await db.execute(sql`INSERT INTO public.progressive_report_archive_bundles
+            (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,
+              member_count,first_sequence,last_sequence,verified_at)
+            VALUES (${bundleId}::uuid,'worker',${input.executionId}::uuid,${bucket},${key},'17',${sha},${bytes.length},
+              ${crc32c(bytes)},1,${point.sequence},${point.sequence},clock_timestamp())`);
+          await db.execute(sql`INSERT INTO public.progressive_report_archive_members
+            (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
+            VALUES (${bundleId}::uuid,'worker',${input.executionId}::uuid,${point.sequence},'report',
+              ${original.content_signature},${proof.sha256},${proof.byteSize})`);
+          await db.execute(sql`ALTER TABLE progressive_worker_reports
+            ADD COLUMN archive_bundle_id uuid, ADD COLUMN archived_at timestamptz`);
+          await db.execute(sql`UPDATE progressive_worker_reports SET report=public.progressive_report_compact_header(report),
+            archive_bundle_id=${bundleId}::uuid,archived_at=clock_timestamp()
+            WHERE sim_job_id=${input.executionId}::uuid AND sequence=${point.sequence}`);
+          await storeWorkerReportVolume(Readable.from([bytes]), { storedSha256: sha, storedByteSize: bytes.length });
+          const path = join(root, sha.slice(0, 2), sha + ".jsonl.gz");
+          const before = await snapshot(db);
+
+          installProgressiveReportArchiveReader(null);
+          const missingReader = await replayProgressiveWorkerOutbox(db, input).catch((error: unknown) => error);
+          expect(missingReader).toBeInstanceOf(Error);
+          expect(missingReader).toHaveProperty("message", "Archived progressive full report reader is not installed");
+          expect(progressiveWorkerOutboxReplayCliError(missingReader)).toMatch(/^worker_archive_reader_unavailable:/);
+          expect(await snapshot(db)).toEqual(before);
+
+          const preview = await replayProgressiveWorkerOutboxFromCli(db, input);
+          expect(preview).toMatchObject({ mode: "dry-run", selectedCount: 1, requeuedCount: 0 });
+          expect(preview.points[0].outcome).toBe("would_requeue");
+          expect(await snapshot(db)).toEqual(before);
+          expect(network).not.toHaveBeenCalled();
+          expect(cloud).not.toHaveBeenCalled();
+
+          // A valid object cannot authorize a different dispatch/upstream.
+          const [owner] = await db.execute(sql`SELECT source_base_url FROM sync_sweep_promises`);
+          await db.execute(sql`UPDATE sync_sweep_promises SET source_base_url='https://foreign-replay.invalid/api/sync/v1'`);
+          const foreign = await snapshot(db);
+          await expect(replayProgressiveWorkerOutboxFromCli(db, input, { apply: true }))
+            .rejects.toThrow("matching authenticated upstream");
+          expect(await snapshot(db)).toEqual(foreign);
+          expect(network).not.toHaveBeenCalled();
+          await db.execute(sql`UPDATE sync_sweep_promises SET source_base_url=${String(owner.source_base_url)}`);
+
+          // Keep the corrupt local bytes visible and refuse; do not mask them
+          // with an upstream fallback, even when the catalog is unchanged.
+          const corrupt = Buffer.from(bytes);
+          corrupt[corrupt.length - 1] ^= 1;
+          await writeFile(path, corrupt);
+          await expect(replayProgressiveWorkerOutboxFromCli(db, input, { apply: true })).rejects.toThrow();
+          expect(await readFile(path)).toEqual(corrupt);
+          expect(await snapshot(db)).toEqual(before);
+          expect(network).not.toHaveBeenCalled();
+
+          await rm(path);
+          network.mockImplementationOnce(async (url, options) => {
+            const query = new URLSearchParams({ byteSize: String(bytes.length), generation: "17", crc32c: crc32c(bytes) });
+            expect(String(url)).toBe(`${owner.source_base_url}/progressive-executions/${input.executionId}/report-archives/${sha}?${query}`);
+            expect(options).toMatchObject({ redirect: "error", headers: { "x-xfoilfoam-solver-token": "fixture-credential" } });
+            expect(options?.signal).toBeInstanceOf(AbortSignal);
+            return new Response(bytes, { headers: {
+              "content-type": "application/gzip", "content-length": String(bytes.length),
+              "x-content-sha256": sha, "x-content-crc32c": crc32c(bytes), "x-gcs-generation": "17",
+              "x-report-archive-bucket": bucket, "x-report-archive-object-key": key,
+            } });
+          });
+          const applied = await replayProgressiveWorkerOutboxFromCli(db, {
+            ...input, expectedCount: undefined, manifestSignature: preview.manifestSignature,
+          }, { apply: true });
+          expect(applied.requeuedCount).toBe(1);
+          expect(applied.points[0].outcome).toBe("requeued");
+          expect(await snapshot(db, TABLES.filter((table) => table !== "progressive_worker_delivery_failures")))
+            .toEqual(Object.fromEntries(Object.entries(before).filter(([table]) => table !== "progressive_worker_delivery_failures")));
+          expect(network).toHaveBeenCalledTimes(1);
+          expect(cloud).not.toHaveBeenCalled();
+          throw rollback;
+        });
+      } catch (error) {
+        if (error !== rollback) throw error;
+      }
+    }, { includeHistory: true, pendingCount: 1 });
+  } finally {
+    network.mockRestore();
+    cloud.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120000);
+
 it.each(["exact custody", "missing member", "different member bytes"] as const)(
   "replays a large archived closed-scope source only with exact custody (%s)",
   async (kind) => {
@@ -966,6 +1091,94 @@ it.each(["stopped", "active", "different-archive", "generic-error"] as const)(
     }, { pendingCount: 1 });
   }, 120000,
 );
+
+it("retries only an authorized live ingest owner and replays after its lease expires or releases", async () => {
+  await withFixture(async ({ connection, input }) => {
+    await connection.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${input.executionId}::uuid`);
+    const lease = await claimJobForIngest(connection, input.executionId);
+    expect(lease).not.toBeNull();
+    const before = await snapshot(connection);
+    for (const apply of [false, true]) {
+      const error = await replayProgressiveWorkerOutbox(connection, input, { apply }).then(
+        () => null, (error: unknown) => error,
+      );
+      expect(error).toBeInstanceOf(HistoryOperationError);
+      expect(error).toMatchObject({
+        operation: "attempt_replay_ingest_active", category: "database_busy", retryable: true,
+      });
+      expect(hzAttemptRpcFailure("attempt_replay", error)).toEqual({
+        operation: "attempt_replay_ingest_active", category: "transport", retryable: true,
+      });
+      expect(await snapshot(connection)).toEqual(before);
+    }
+    await connection.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=clock_timestamp()-interval '1 second'
+      WHERE id=${input.executionId}::uuid`);
+    const expired = await snapshot(connection);
+    expect((await replayProgressiveWorkerOutbox(connection, input)).points[0].outcome).toBe("would_requeue");
+    expect(await snapshot(connection)).toEqual(expired);
+    expect(await releaseIngestLeaseToRunning(connection, lease!)).toBe(true);
+    const released = await snapshot(connection);
+    expect((await replayProgressiveWorkerOutbox(connection, input)).points[0].outcome).toBe("would_requeue");
+    expect(await snapshot(connection)).toEqual(released);
+  }, { pendingCount: 1 });
+});
+
+it("keeps missing or mismatched replay owners and unproven ingest leases permanent during ingestion", async () => {
+  await withFixture(async ({ connection, input }) => {
+    await connection.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${input.executionId}::uuid`);
+    expect(await claimJobForIngest(connection, input.executionId)).not.toBeNull();
+    const mutations = [
+      ["missing submission owner", sql`DELETE FROM progressive_worker_submission_intents`],
+      ["wrong job engine", sql`UPDATE sim_jobs SET engine_job_id='foreign-engine' WHERE id=${input.executionId}::uuid`],
+      ["wrong attempt execution", sql`UPDATE result_attempts SET sim_job_id=gen_random_uuid()`],
+      ["wrong attempt engine", sql`UPDATE result_attempts SET engine_job_id='foreign-engine'`],
+      ["wrong selected point", sql`UPDATE progressive_worker_evidence_attempts SET point_content_signature=repeat('d',64)`],
+      ["unacknowledged source", sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`],
+      ["changed staging receipt", sql`UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('d',64)`],
+      ["report conflict", sql`INSERT INTO progressive_worker_report_conflicts SELECT sim_job_id,sequence FROM progressive_worker_reports`],
+      ["wrong promise owner", sql`UPDATE sync_sweep_promises SET registered_solver_id=gen_random_uuid()`],
+      ["revoked solver", sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp()`],
+      ["wrong solver instance", sql`UPDATE registered_remote_solvers SET instance_id='foreign-instance'`],
+      ["wrong upstream", sql`UPDATE sync_api_settings SET upstream_base_url='https://foreign.invalid/api/sync/v1'`],
+      ["invalid boundary", sql`UPDATE sim_jobs SET bc_ids='["not-a-uuid"]'::jsonb WHERE id=${input.executionId}::uuid`],
+      ["multiple boundaries", sql`UPDATE sim_jobs SET bc_ids=bc_ids||bc_ids WHERE id=${input.executionId}::uuid`],
+      ["changed boundary owner", sql`UPDATE sim_jobs SET bc_ids=jsonb_build_array(gen_random_uuid()) WHERE id=${input.executionId}::uuid`],
+      ["wrong attempt boundary", sql`UPDATE result_attempts SET bc_id=gen_random_uuid()`],
+      ["wrong result boundary", sql`UPDATE results SET bc_id=gen_random_uuid()`],
+      ["wrong result revision", sql`UPDATE results SET simulation_preset_revision_id=gen_random_uuid()`],
+      ["changed engine request", sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,chord_lengths}','[2]'::jsonb)
+        WHERE id=${input.executionId}::uuid`],
+      ["changed authorization", sql`UPDATE progressive_worker_submission_intents SET "authorization"='{}'::jsonb`],
+      ["changed assignment", sql`UPDATE progressive_worker_submission_intents SET assignment_signature=repeat('d',64)`],
+      ["disabled solver", sql`UPDATE sync_api_settings SET remote_solver_enabled=false`],
+      ["missing credential", sql`UPDATE sync_api_settings SET remote_solver_auth_token=''`],
+      ["unknown transfer state", sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=NULL`],
+      ["unknown lease expiry", sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL WHERE id=${input.executionId}::uuid`],
+      ["token outside ingestion", sql`UPDATE sim_jobs SET status='done' WHERE id=${input.executionId}::uuid`],
+    ] as const;
+    for (const [label, mutation] of mutations) {
+      const rollback = new Error(label);
+      try {
+        await connection.transaction(async tx => {
+          const scoped = tx as unknown as DB;
+          await scoped.execute(mutation);
+          const before = await snapshot(scoped);
+          for (const apply of [false, true]) {
+            const error = await replayProgressiveWorkerOutbox(scoped, input, { apply }).then(
+              () => null, (error: unknown) => error,
+            );
+            expect(error, label).toBeInstanceOf(Error);
+            expect(hzAttemptRpcFailure("attempt_replay", error), label).toEqual({
+              operation: "attempt_replay", category: "integrity", retryable: false,
+            });
+            expect(await snapshot(scoped), label).toEqual(before);
+          }
+          throw rollback;
+        });
+      } catch (error) { if (error !== rollback) throw error; }
+    }
+  }, { pendingCount: 1 });
+});
 
 it.each([
   [
@@ -2328,9 +2541,16 @@ it("refuses selection/count/manifest drift and the hub role before any mutation"
       await expect(
         replayProgressiveWorkerOutbox(connection, candidate, { apply: true }),
       ).rejects.toThrow();
+    for (const candidate of invalid)
+      await expect(
+        replayProgressiveWorkerOutboxFromCli(connection, candidate, { apply: true }),
+      ).rejects.toThrow();
     vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
     await expect(
       replayProgressiveWorkerOutbox(connection, input, { apply: true }),
+    ).rejects.toThrow("remote-solver");
+    await expect(
+      replayProgressiveWorkerOutboxFromCli(connection, input, { apply: true }),
     ).rejects.toThrow("remote-solver");
     expect(await snapshot(connection)).toEqual(before);
   });
@@ -2404,12 +2624,34 @@ it("runs CLI help and refuses ambiguous flags before connecting to a database", 
   ]);
   expect(help.stdout).toContain("Default: dry-run");
   expect(help.stdout).toContain("1..64");
+  expect(help.stdout).toContain("it does not send evidence to the hub");
+  expect(help.stdout).toContain("Archived report reads may use the registered hub");
   await expect(
     execute(process.execPath, ["--import", "tsx", cli, "--apply", "--dry-run"]),
   ).rejects.toMatchObject({
     code: 1,
     stderr: expect.stringContaining("Usage:"),
   });
+  const missingReader = Object.assign(new Error(
+    "Archived progressive full report reader is not installed",
+    { cause: new Error("private operator data") },
+  ), { archive: "private operator data" });
+  expect(progressiveWorkerOutboxReplayCliError(missingReader)).toBe(
+    "worker_archive_reader_unavailable: Worker archive reader is not installed; check the worker replay CLI bootstrap. No selection was applied.",
+  );
+  expect(progressiveWorkerOutboxReplayCliError(
+    new ProgressiveWorkerOutboxReplayRefused("Replay has no exact current worker owner"),
+  )).toBe("Replay has no exact current worker owner");
+  for (const error of [
+    new Error("Archived progressive full report reader is not installed: private operator data"),
+    new Error("private operator data"),
+    { message: "Archived progressive full report reader is not installed", detail: "private operator data" },
+  ]) {
+    const message = progressiveWorkerOutboxReplayCliError(error);
+    expect(message).toBe("Worker outbox replay failed; no partial selection is applied. Check the manifest and local database.");
+    expect(message).not.toContain("private operator data");
+    expect(message).not.toContain("worker_archive_reader_unavailable");
+  }
 }, 30000);
 
 it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tiny undelivered", "canonical result", "canonical frames"])(

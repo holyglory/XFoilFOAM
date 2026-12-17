@@ -1,13 +1,13 @@
 import { createClient } from "@aerodb/db";
 import { readFile } from "node:fs/promises";
+import { parseProgressiveWorkerOutboxReplayInput } from "./progressive-worker-outbox-replay";
 import {
-  parseProgressiveWorkerOutboxReplayInput,
-  ProgressiveWorkerOutboxReplayRefused,
-  replayProgressiveWorkerOutbox,
-} from "./progressive-worker-outbox-replay";
+  progressiveWorkerOutboxReplayCliError,
+  replayProgressiveWorkerOutboxFromCli,
+} from "./progressive-worker-outbox-replay-bootstrap";
 
 const usage =
-  "Usage: tsx src/progressive-worker-outbox-replay-cli.ts --manifest <json-file> [--apply|--dry-run]\nManifest: { executionId, points: [{ pointContentSignature, resultAttemptId, sequence }], expectedCount or manifestSignature }. Select 1..64 exact points. Default: dry-run. Apply only requeues delivery; it does not contact the hub.";
+  "Usage: tsx src/progressive-worker-outbox-replay-cli.ts --manifest <json-file> [--apply|--dry-run]\nManifest: { executionId, points: [{ pointContentSignature, resultAttemptId, sequence }], expectedCount or manifestSignature }. Select 1..64 exact points. Default: dry-run. Apply only requeues delivery; it does not send evidence to the hub. Archived report reads may use the registered hub.";
 
 async function main() {
   const args = process.argv.slice(2);
@@ -42,7 +42,7 @@ async function main() {
   try {
     console.log(
       JSON.stringify(
-        await replayProgressiveWorkerOutbox(client.db, input, {
+        await replayProgressiveWorkerOutboxFromCli(client.db, input, {
           apply: mode === "--apply",
         }),
         null,
@@ -56,10 +56,9 @@ async function main() {
 
 main().catch((error: unknown) => {
   console.error(
-    error instanceof ProgressiveWorkerOutboxReplayRefused ||
-      (error instanceof Error && error.message === usage)
+    error instanceof Error && error.message === usage
       ? error.message
-      : "Worker outbox replay failed; no partial selection is applied. Check the manifest and local database.",
+      : progressiveWorkerOutboxReplayCliError(error),
   );
   process.exitCode = 1;
 });
