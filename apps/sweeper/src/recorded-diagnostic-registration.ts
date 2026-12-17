@@ -1,5 +1,7 @@
 import { acquireResultEvidenceLock, analysisContentHash, exactValidSolverManifestSql, publicSimAttemptVisibleSql, resultMedia } from "@aerodb/db";
 import type { DB } from "@aerodb/db/client";
+import { attemptDigestColumns, matchesOriginalAttemptDigest } from "@aerodb/db/attempt-evidence-digest";
+import { validateProgressiveExecutionStopProof } from "@aerodb/db/progressive-cfd-settlement";
 import { progressiveBenchmarkAttemptSql } from "@aerodb/db/progressive-recipe-policy";
 import { pinExactGcsGeneration } from "@aerodb/core/gcs-exact-generation";
 import { ALL_IMAGE_FIELDS, ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS, type EngineClient, type RemoteEvidencePointerPayload } from "@aerodb/engine-client";
@@ -67,6 +69,7 @@ export interface RecordedDiagnosticRegistrationPlan {
 }
 
 interface Context {
+  attemptSource: string;
   archiveId: string;
   manifestSha256: string;
   manifestByteSize: number;
@@ -105,6 +108,53 @@ function validateOptions(opts: RecordedDiagnosticRegistrationOptions): void {
     refused("require the exact increasing positive recorded times within the existing frame limit");
 }
 
+/** A failed ingestion retains its queued origin. That label alone grants no
+ * authority: authenticate the exact finished progressive owner and stop proof,
+ * and retain every locked owner row in the preview/apply structural digest. */
+async function loadQueuedOwner(tx: DB, opts: RecordedDiagnosticRegistrationOptions): Promise<Record<string, unknown>> {
+  const owners = await tx.execute(sql`
+    SELECT ${attemptDigestColumns(sql`a`, true)}, evidence.evidence_signature,
+      stopped.proof,stopped.proof_signature,j.engine_job_id,
+      jsonb_build_object('evidence',to_jsonb(evidence),'execution',to_jsonb(execution),
+        'unit',to_jsonb(unit),'work',to_jsonb(work),'generation',to_jsonb(generation),
+        'epoch',to_jsonb(epoch),'campaign',to_jsonb(campaign),'stop',to_jsonb(stopped)) AS identity
+    FROM result_attempts a
+    JOIN sim_jobs j ON j.id=a.sim_job_id AND j.engine_job_id=a.engine_job_id
+    JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=a.id
+    JOIN progressive_cfd_attempts execution ON execution.token=evidence.attempt_token AND execution.sim_job_id=j.id
+    JOIN progressive_cfd_units unit ON unit.id=execution.unit_id AND unit.aoa_deg=a.aoa_deg
+    JOIN progressive_work work ON work.id=unit.work_id AND work.stage=3
+    JOIN progressive_generations generation ON generation.id=work.generation_id
+    JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+    JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id AND campaign.id=j.campaign_id
+    JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=j.id AND stopped.engine_job_id=j.engine_job_id
+      AND stopped.epoch_id=epoch.id
+    WHERE a.id=${opts.attemptId}::uuid AND a.result_id=${opts.resultId}::uuid AND a.source='queued'
+      AND execution.outcome='failed' AND execution.finished_at IS NOT NULL
+      AND execution.active_seconds>0 AND execution.active_seconds<'Infinity'::float8
+      AND unit.state='gap' AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
+      AND j.request_payload#>>'{progressive,executionId}'=j.id::text
+      AND j.request_payload#>>'{progressive,epochId}'=epoch.id::text
+      AND j.request_payload#>>'{progressive,generationId}'=generation.id::text
+      AND j.request_payload#>>'{progressive,targetId}'=work.target_id
+      AND j.request_payload#>>'{progressive,stage}'='3'
+      AND j.request_payload#>>'{progressive,recipeId}'=execution.execution_recipe_id
+      AND j.request_payload#>'{progressive,tokens}' @> jsonb_build_array(execution.token::text)
+    FOR SHARE OF a,j,evidence,execution,unit,work,generation,epoch,campaign,stopped
+  `);
+  if (owners.length !== 1) refused("queued origin requires one exact finished failed progressive owner and execution stop");
+  const owner = owners[0];
+  if (!matchesOriginalAttemptDigest(owner, owner.evidence_signature))
+    refused("queued origin progressive evidence signature differs from the original attempt");
+  const proof = owner.proof as Parameters<typeof validateProgressiveExecutionStopProof>[0];
+  try { validateProgressiveExecutionStopProof(proof); }
+  catch { refused("queued origin requires a verified execution-stop proof"); }
+  if (proof.job_id !== owner.engine_job_id || proof.ownership_basis === "never_started_cancellation_fence" ||
+      analysisContentHash(proof) !== owner.proof_signature)
+    refused("queued origin execution-stop identity or signature changed");
+  return owner.identity as Record<string, unknown>;
+}
+
 /** Database only. Never fetch, read files, render, or upload while holding these
  * short locks. Absence of a quality row is required, never repaired here. */
 async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions): Promise<Context> {
@@ -112,7 +162,7 @@ async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions):
   await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
   await acquireResultEvidenceLock(tx, opts.resultId);
   const rows = await tx.execute(sql`
-    SELECT archive.id AS "archiveId", manifest.sha256 AS "manifestSha256", manifest.byte_size::float8 AS "manifestByteSize",
+    SELECT a.source AS "attemptSource", archive.id AS "archiveId", manifest.sha256 AS "manifestSha256", manifest.byte_size::float8 AS "manifestByteSize",
       b.bundled_file_count AS "bundledFileCount",
       encode(sha256(convert_to(to_jsonb(revision)::text,'UTF8')),'hex') AS "setupSha256",
       encode(sha256(convert_to(jsonb_build_array(a.id,r.id,a.engine_job_id,a.engine_case_slug,a.method_key,
@@ -171,7 +221,13 @@ async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions):
       AND manifest.solver_implementation_id IS NOT DISTINCT FROM a.solver_implementation_id
       AND manifest.solver_runtime_build_id IS NOT DISTINCT FROM a.solver_runtime_build_id
     WHERE r.id=${opts.resultId}::uuid AND r.current_result_attempt_id IS DISTINCT FROM a.id
-      AND a.status='failed' AND a.source='solved' AND NOT a.valid_for_polar AND a.unsteady
+      AND a.status='failed' AND NOT a.valid_for_polar AND a.unsteady
+      AND (a.source='solved' OR (a.source='queued' AND r.status='pending' AND r.current_result_attempt_id IS NULL
+        AND a.cl>'-Infinity'::float8 AND a.cl<'Infinity'::float8
+        AND a.cd>'-Infinity'::float8 AND a.cd<'Infinity'::float8
+        AND a.cm>'-Infinity'::float8 AND a.cm<'Infinity'::float8
+        AND j.status='failed' AND j.engine_state='failed' AND j."ingestedAt" IS NOT NULL
+        AND j.engine_job_id=a.engine_job_id))
       AND a.regime='urans' AND a.method_key='openfoam.urans'
       AND btrim(a.engine_job_id)<>'' AND btrim(a.engine_case_slug)<>''
       AND ${exactValidSolverManifestSql(sql`r.id`, sql`a.id`)}
@@ -191,6 +247,8 @@ async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions):
   `) as unknown as Array<Omit<Context, "remote" | "members">>;
   if (rows.length !== 1) refused("one already-public, unselected, failed URANS attempt with an exact bound original archive and no classification/repair is required");
   const context = rows[0];
+  if (context.attemptSource === "queued")
+    context.identity = { ...context.identity, queuedOwner: await loadQueuedOwner(tx, opts) };
   if (context.setupSha256 !== opts.expectedSetupSha256 || context.provenanceSignature !== opts.proof.expectedProvenanceSignature ||
       context.manifestSha256 !== opts.proof.expectedSourceManifestSha256 || !Number.isSafeInteger(context.manifestByteSize) ||
       context.manifestByteSize < 1 || context.manifestByteSize > MAX_MANIFEST_BYTES)

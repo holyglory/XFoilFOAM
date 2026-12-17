@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { CRC32C } from "@google-cloud/storage";
-import { acquireResultEvidenceLock, claimNextResultMediaRepair } from "@aerodb/db";
+import { acquireResultEvidenceLock, analysisContentHash, claimNextResultMediaRepair } from "@aerodb/db";
 import { createClient } from "@aerodb/db/client";
 import * as schema from "@aerodb/db/schema";
 import { ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS } from "@aerodb/engine-client";
@@ -41,8 +41,12 @@ async function scientificState(f: RecordedRegistrationFixture) {
     'jobs',(SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id) FROM sim_jobs j WHERE j.airfoil_id=${f.airfoilId}::uuid),
     'revision',(SELECT to_jsonb(r) FROM simulation_preset_revisions r WHERE r.id=${f.revisionId}::uuid),
     'units',(SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM progressive_cfd_units u WHERE u.work_id=${f.scope.units[0].workId}::uuid),
+    'work',(SELECT to_jsonb(w) FROM progressive_work w WHERE w.id=${f.scope.units[0].workId}::uuid),
+    'generation',(SELECT to_jsonb(g) FROM progressive_generations g WHERE g.id=${f.scope.generationId}::uuid),
+    'campaign',(SELECT to_jsonb(c) FROM sim_campaigns c WHERE c.id=${f.scope.campaignId}::uuid),
     'execution',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.token) FROM progressive_cfd_attempts a WHERE a.sim_job_id=${f.jobId}::uuid),
-    'receipts',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.attempt_token) FROM progressive_cfd_evidence e WHERE e.result_attempt_id=${f.attemptId}::uuid)
+    'receipts',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.attempt_token) FROM progressive_cfd_evidence e WHERE e.result_attempt_id=${f.attemptId}::uuid),
+    'stops',(SELECT to_jsonb(s) FROM progressive_cfd_execution_stops s WHERE s.sim_job_id=${f.jobId}::uuid)
   ) AS value`);
   return row.value;
 }
@@ -79,6 +83,17 @@ async function claimedRepair(f: RecordedRegistrationFixture) {
   expect(claim).toMatchObject({ resultId: f.resultId, resultAttemptId: f.attemptId, state: "running", attemptCount: 1, maxAttempts: 3 });
   expect(claim?.claimToken).toMatch(/^[0-9a-f-]{36}$/);
   return claim!;
+}
+
+function queuedOwnerDrift(f: RecordedRegistrationFixture, row: string): SQL {
+  if (row === "evidence") return sql`UPDATE progressive_cfd_evidence SET solver_active_seconds=solver_active_seconds+1 WHERE result_attempt_id=${f.attemptId}::uuid`;
+  if (row === "execution") return sql`UPDATE progressive_cfd_attempts SET active_seconds=active_seconds+1 WHERE token=${f.scope.units[0].token}::uuid`;
+  if (row === "unit") return sql`UPDATE progressive_cfd_units SET error='changed queued-origin diagnostic context' WHERE id=${f.scope.units[0].id}::uuid`;
+  if (row === "work") return sql`UPDATE progressive_work SET state='complete' WHERE id=${f.scope.units[0].workId}::uuid`;
+  if (row === "generation") return sql`UPDATE progressive_generations SET scope_signature=${diagnosticSha("changed scope")} WHERE id=${f.scope.generationId}::uuid`;
+  if (row === "campaign") return sql`UPDATE sim_campaigns SET name='changed queued-origin diagnostic context' WHERE id=${f.scope.campaignId}::uuid`;
+  if (row === "stop") return sql`UPDATE progressive_cfd_execution_stops SET observed_at=observed_at+interval '1 second' WHERE sim_job_id=${f.jobId}::uuid`;
+  throw new Error(`Unknown queued owner drift: ${row}`);
 }
 
 describe("recorded diagnostic registration against PostgreSQL", () => {
@@ -126,17 +141,38 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
     });
   });
 
-  it("atomically stores exact still/video bindings and replays both modes without duplication or acceptance changes", async () => {
+  it.each([false, true])("atomically stores exact still/video bindings and replays both modes without duplication or acceptance changes (queued origin=%s)", async queuedOrigin => {
     await withRecordedRegistrationFixture(client.db, async f => {
       // Another render profile on the failed attempt and media on the selected
       // accepted attempt must survive, even when the field names overlap.
       const untouched = await f.db.insert(schema.resultMedia).values([
         { resultId: f.resultId, resultAttemptId: f.attemptId, field: "pressure", kind: "image", role: "instantaneous",
           storageKey: `${f.attemptId}/other-profile.png`, mimeType: "image/png", renderProfileKey: "another:profile" },
-        { resultId: f.resultId, resultAttemptId: f.selectedAttemptId, field: "pressure", kind: "image", role: "instantaneous",
+        { resultId: f.selectedResultId, resultAttemptId: f.selectedAttemptId, field: "pressure", kind: "image", role: "instantaneous",
           storageKey: `${f.selectedAttemptId}/selected.png`, mimeType: "image/png", renderProfileKey: "default:v1:zoom2" },
       ]).returning();
       const science = await scientificState(f), preview = await register(f);
+      if (queuedOrigin) {
+        const [attempt] = await f.db.select().from(schema.resultAttempts).where(eq(schema.resultAttempts.id, f.attemptId));
+        expect(science).toMatchObject({
+          results: expect.arrayContaining([
+            expect.objectContaining({ id: f.resultId, status: "pending", source: "queued", cl: null, cd: null, cm: null,
+              current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null }),
+            expect.objectContaining({ id: f.selectedResultId, status: "done", current_result_attempt_id: f.selectedAttemptId }),
+          ]),
+          attempts: expect.arrayContaining([expect.objectContaining({ id: f.attemptId, status: "failed", source: "queued",
+            cl: -0.4, cd: 0.02, cm: -0.03, valid_for_polar: false, sim_job_id: f.jobId, engine_job_id: f.jobId })]),
+          jobs: expect.arrayContaining([expect.objectContaining({ id: f.jobId, status: "failed", engine_state: "failed", ingestedAt: expect.any(String) })]),
+          execution: [expect.objectContaining({ token: f.scope.units[0].token, sim_job_id: f.jobId, outcome: "failed", active_seconds: 12548.5, finished_at: expect.any(String) })],
+          units: [expect.objectContaining({ id: f.scope.units[0].id, aoa_deg: -4, state: "gap", lease_token: null, lease_owner: null, lease_until: null })],
+          work: expect.objectContaining({ stage: 3 }),
+          receipts: [expect.objectContaining({ result_attempt_id: f.attemptId, attempt_token: f.scope.units[0].token,
+            evidence_signature: analysisContentHash(attempt.evidencePayload) })],
+          stops: expect.objectContaining({ sim_job_id: f.jobId, engine_job_id: f.jobId }),
+        });
+      }
+      expect(preview.plan.frameCount).toBe(2); expect(f.input.proof.expectedSourceTimes).toEqual(["1.2500", "2.5"]);
+      expect(f.putFile).not.toHaveBeenCalled(); expect(await scientificState(f)).toEqual(science);
       const registered = await register(f, { mode: "apply", expectedSignature: preview.plan.signature });
       expect(registered.idempotent).toBe(false); expect(registered.media).toHaveLength(4);
       expect(f.putFile).toHaveBeenCalledTimes(4); expect(f.reads).toHaveLength(4);
@@ -165,7 +201,7 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
       expect(await scientificState(f)).toEqual(science);
       expect(await f.db.select().from(schema.resultMedia).where(sql`${schema.resultMedia.id} IN (${sql.join(untouched.map(row => sql`${row.id}::uuid`), sql`,`)})`).orderBy(schema.resultMedia.id))
         .toEqual([...untouched].sort((a, b) => a.id.localeCompare(b.id)));
-    });
+    }, { queuedOrigin });
   });
 
   it("registers one genuine saved state as stills without inventing video, velocity or turbulence", async () => {
@@ -236,6 +272,83 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
     await withRecordedRegistrationFixture(client.db, f => assertRefusedWithoutWrites(f), options);
   });
 
+  it("refuses queued labels without every exact terminal progressive proof, without changing history or visibility", async () => {
+    await withRecordedRegistrationFixture(client.db, async f => {
+      const mutations: Array<[string, SQL]> = [
+        ["outstanding cell", sql`UPDATE results SET status='queued' WHERE id=${f.resultId}::uuid`],
+        ["live cell", sql`UPDATE results SET status='running' WHERE id=${f.resultId}::uuid`],
+        ["completed cell", sql`UPDATE results SET status='done' WHERE id=${f.resultId}::uuid`],
+        ["selected attempt", sql`UPDATE results SET current_result_attempt_id=${f.attemptId}::uuid WHERE id=${f.resultId}::uuid`],
+        ["outstanding attempt", sql`UPDATE result_attempts SET status='queued' WHERE id=${f.attemptId}::uuid`],
+        ["live attempt", sql`UPDATE result_attempts SET status='running' WHERE id=${f.attemptId}::uuid`],
+        ["eligible attempt", sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${f.attemptId}::uuid`],
+        ["live job", sql`UPDATE sim_jobs SET status='running' WHERE id=${f.jobId}::uuid`],
+        ["completed job", sql`UPDATE sim_jobs SET status='done' WHERE id=${f.jobId}::uuid`],
+        ["live engine", sql`UPDATE sim_jobs SET engine_state='running' WHERE id=${f.jobId}::uuid`],
+        ["completed engine", sql`UPDATE sim_jobs SET engine_state='completed' WHERE id=${f.jobId}::uuid`],
+        ["unknown engine", sql`UPDATE sim_jobs SET engine_state=NULL WHERE id=${f.jobId}::uuid`],
+        ["uningested job", sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${f.jobId}::uuid`],
+        ["foreign engine", sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${f.jobId}::uuid`],
+        ["undelivered evidence", sql`DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${f.attemptId}::uuid`],
+        ["changed evidence signature", sql`UPDATE progressive_cfd_evidence SET evidence_signature=${diagnosticSha("foreign evidence")} WHERE result_attempt_id=${f.attemptId}::uuid`],
+        ["live owner", sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE token=${f.scope.units[0].token}::uuid`],
+        ["completed owner", sql`UPDATE progressive_cfd_attempts SET outcome='complete' WHERE token=${f.scope.units[0].token}::uuid`],
+        ["unfinished owner", sql`UPDATE progressive_cfd_attempts SET finished_at=NULL WHERE token=${f.scope.units[0].token}::uuid`],
+        ["unstarted owner", sql`UPDATE progressive_cfd_attempts SET active_seconds=0 WHERE token=${f.scope.units[0].token}::uuid`],
+        ["unlinked owner", sql`UPDATE progressive_cfd_attempts SET sim_job_id=NULL WHERE token=${f.scope.units[0].token}::uuid`],
+        ["pending unit", sql`UPDATE progressive_cfd_units SET state='pending' WHERE id=${f.scope.units[0].id}::uuid`],
+        ["leased unit", sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${f.scope.units[0].token}::uuid,
+          lease_owner='live owner',lease_until=clock_timestamp()+interval '1 hour' WHERE id=${f.scope.units[0].id}::uuid`],
+        ["foreign alpha", sql`UPDATE progressive_cfd_units SET aoa_deg=-3 WHERE id=${f.scope.units[0].id}::uuid`],
+        ["non-precise work", sql`UPDATE progressive_work SET stage=2 WHERE id=${f.scope.units[0].workId}::uuid`],
+        ["missing stop", sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${f.jobId}::uuid`],
+        ["foreign stop", sql`UPDATE progressive_cfd_execution_stops SET engine_job_id=${randomUUID()} WHERE sim_job_id=${f.jobId}::uuid`],
+        ["changed stop signature", sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${diagnosticSha("foreign stop")} WHERE sim_job_id=${f.jobId}::uuid`],
+        ["unstopped producer", sql`UPDATE progressive_cfd_execution_stops SET proof=jsonb_set(proof,'{producer_stopped}','false') WHERE sim_job_id=${f.jobId}::uuid`],
+        ["foreign stop proof", sql`UPDATE progressive_cfd_execution_stops SET proof=jsonb_set(proof,'{job_id}',to_jsonb(${randomUUID()}::text)) WHERE sim_job_id=${f.jobId}::uuid`],
+        ["foreign assignment", sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,executionId}',to_jsonb(${randomUUID()}::text)) WHERE id=${f.jobId}::uuid`],
+        ["unassigned owner token", sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,tokens}','[]') WHERE id=${f.jobId}::uuid`],
+        ["private benchmark", sql`UPDATE progressive_generations SET benchmark_only=true WHERE id=${f.scope.generationId}::uuid`],
+        ["rejected evidence", sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,region,confidence,reasons)
+          VALUES(${f.attemptId}::uuid,${f.airfoilId}::uuid,${f.revisionId}::uuid,-4,'urans','queued-registration-refusal','rejected','unknown',1,ARRAY['failed-solver'])`],
+        ...["cl", "cd", "cm"].flatMap(field => [null, "NaN", "Infinity", "-Infinity"].map(value =>
+          [`${field}=${value}`, sql`UPDATE result_attempts SET ${sql.identifier(field)}=${value}::float8 WHERE id=${f.attemptId}::uuid`] as [string, SQL])),
+      ];
+      // Reuse the same genuine setup, changing one fact in a savepoint each
+      // time. Every refusal must preserve its complete scientific/media state.
+      for (const [label, mutation] of mutations) {
+        const rollback = new Error(`restore queued-origin refusal: ${label}`);
+        try {
+          await f.db.transaction(async rawTx => {
+            const db = rawTx as unknown as typeof f.db;
+            await db.execute(mutation);
+            await assertRefusedWithoutWrites({ ...f, db, input: { ...f.input, db } });
+            expect(f.verify, label).not.toHaveBeenCalled();
+            throw rollback;
+          });
+        } catch (error) {
+          if (error !== rollback) throw new Error(`Queued-origin refusal failed: ${label}`, { cause: error });
+        }
+      }
+      // Refusing one changed candidate must not poison the genuine candidate.
+      expect((await register(f)).plan.frameCount).toBe(2);
+    }, { queuedOrigin: true });
+  });
+
+  it.each(["evidence", "execution", "unit", "work", "generation", "campaign", "stop"])(
+    "requires a new queued-origin preview after the %s row changes while remaining eligible", async row => {
+      await withRecordedRegistrationFixture(client.db, async f => {
+        const preview = await register(f);
+        await f.db.execute(queuedOwnerDrift(f, row));
+        const fresh = await register(f);
+        expect(fresh.plan.contextSha256).not.toBe(preview.plan.contextSha256);
+        expect(fresh.plan.signature).not.toBe(preview.plan.signature);
+        await assertRefusedWithoutWrites(f, { mode: "apply", expectedSignature: preview.plan.signature }, /dry-run signature changed/);
+        expect(f.putFile).not.toHaveBeenCalled();
+      }, { queuedOrigin: true });
+    },
+  );
+
   it("requires a fresh exact preview signature before the first immutable upload", async () => {
     await withRecordedRegistrationFixture(client.db, async f => {
       await assertRefusedWithoutWrites(f, { mode: "apply" });
@@ -256,7 +369,7 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
     });
   });
 
-  it.each(["selection", "repair claim"])("fences a %s that changes after upload without committing partial media", async drift => {
+  it.each(["selection", "repair claim", "evidence", "execution", "unit", "work", "generation", "campaign", "stop"])("fences a %s that changes after upload without committing partial media", async drift => {
     await withRecordedRegistrationFixture(client.db, async f => {
       const preview = await register(f), before = await mediaState(f), upload = f.putFile.getMockImplementation()!;
       let changed = false, science: unknown;
@@ -265,7 +378,8 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         if (!changed) {
           changed = true;
           if (drift === "selection") await f.db.update(schema.results).set({ currentResultAttemptId: null }).where(eq(schema.results.id, f.resultId));
-          else await claimedRepair(f);
+          else if (drift === "repair claim") await claimedRepair(f);
+          else await f.db.execute(queuedOwnerDrift(f, drift));
           science = await scientificState(f);
         }
         return object;
@@ -275,7 +389,7 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
       expect(await mediaState(f)).toEqual(before); expect(await scientificState(f)).toEqual(science);
       if (drift === "repair claim") expect(await f.db.select().from(schema.resultMediaRepairs).where(eq(schema.resultMediaRepairs.resultId, f.resultId)))
         .toMatchObject([{ state: "running", attemptCount: 1, maxAttempts: 3 }]);
-    });
+    }, { queuedOrigin: !["selection", "repair claim"].includes(drift) });
   });
 
   it("rolls back earlier media, blob, binding and upload writes when a later real PG content conflict refuses binding", async () => {

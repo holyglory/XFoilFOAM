@@ -131,6 +131,7 @@ async function setup(db: DB, prefix: string) {
 }
 
 type FixtureOptions = {
+  queuedOrigin?: boolean;
   rawFields?: string[];
   renderedFields?: string[];
   singleState?: boolean;
@@ -157,18 +158,24 @@ async function createFixture(db: DB, directory: string, options: FixtureOptions)
     simulationPresetRevisionId: revision.id, referenceChordM: revision.referenceLengthM,
     status: "done", engineJobId: selectedJobId, finishedAt: new Date(), ingestedAt: new Date(),
     requestPayload: { setupSnapshot: revision.snapshot } });
-  const [result] = await db.insert(schema.results).values({ airfoilId: foil.id, bcId, simulationPresetRevisionId: revision.id,
-    aoaDeg: -4, status: "done", source: "solved", regime: "urans", unsteady: true, converged: true,
+  const [selectedResult] = await db.insert(schema.results).values({ airfoilId: foil.id, bcId, simulationPresetRevisionId: revision.id,
+    aoaDeg: options.queuedOrigin ? 4 : -4, status: "done", source: "solved", regime: "urans", unsteady: true, converged: true,
     cl: -0.4, cd: 0.02, cm: -0.03, clCd: -20, methodKey: "openfoam.urans", solverImplementationId: revision.solverImplementationId,
     engineJobId: selectedJobId, engineCaseSlug: "accepted-fixture", simJobId: selectedJobId }).returning();
   // A separately classified exact attempt is an acceptance/pointer sentinel.
   // Registering diagnostic pictures must preserve this row and its verdict.
-  const selectedAttemptId = await createAcceptedPrecalcAttemptFixture(db, result.id);
-  await db.update(schema.results).set({ currentResultAttemptId: selectedAttemptId }).where(eq(schema.results.id, result.id));
+  const selectedAttemptId = await createAcceptedPrecalcAttemptFixture(db, selectedResult.id);
+  await db.update(schema.results).set({ currentResultAttemptId: selectedAttemptId }).where(eq(schema.results.id, selectedResult.id));
+  // Match a failed ingestion's empty pending cell without borrowing the
+  // accepted sentinel's selection or pretending its queued origin is work.
+  const [result] = options.queuedOrigin ? await db.insert(schema.results).values({ airfoilId: foil.id, bcId,
+    simulationPresetRevisionId: revision.id, aoaDeg: -4, status: "pending", source: "queued",
+    simJobId: jobId, engineJobId: jobId }).returning() : [selectedResult];
   const [attempt] = await db.insert(schema.resultAttempts).values({ id: attemptId, resultId: result.id, airfoilId: foil.id, bcId,
     simulationPresetRevisionId: revision.id, aoaDeg: -4, simJobId: jobId, engineJobId: jobId, engineCaseSlug: "interrupted-fixture",
     methodKey: "openfoam.urans", solverImplementationId: revision.solverImplementationId,
-    status: "failed", source: "solved", regime: "urans", unsteady: true, validForPolar: false, converged: false,
+    status: "failed", source: options.queuedOrigin ? "queued" : "solved", regime: "urans", unsteady: true, validForPolar: false, converged: false,
+    ...(options.queuedOrigin ? { cl: -0.4, cd: 0.02, cm: -0.03 } : {}),
     error: "isolated integration fixture: interrupted URANS", evidencePayload: { fidelity: "urans_full", fixture: prefix } }).returning();
   await db.insert(schema.forceHistory).values({ resultId: result.id, resultAttemptId: attemptId,
     t: [0, 1.25, 2.5], cl: [-0.3, -0.5, -0.4], cd: [0.02, 0.03, 0.02], cm: [-0.02, -0.04, -0.03] });
@@ -221,7 +228,7 @@ async function createFixture(db: DB, directory: string, options: FixtureOptions)
       : [{ archiveId: archive.id, artifactId: member.id, memberPath: entries[index].path }])]);
   await db.execute(sql`UPDATE sync_brokered_evidence_uploads SET state='bound',bound_at=clock_timestamp(),canonical_result_id=${result.id}::uuid,
     canonical_result_attempt_id=${attemptId}::uuid,canonical_artifact_id=${bundle.id}::uuid WHERE id=${uploadId}::uuid`);
-  return { db, directory, resultId: result.id, attemptId, selectedAttemptId, jobId, selectedJobId,
+  return { db, directory, resultId: result.id, attemptId, selectedAttemptId, selectedResultId: selectedResult.id, jobId, selectedJobId,
     referenceChordM: revision.referenceLengthM, speedMps, airfoilId: foil.id, revisionId: revision.id,
     archiveId: archive.id, blobId: blob.id, bundleId: bundle.id, manifestId: manifest.id, uploadId, times, rawFields, manifestBytes, remote };
 }
@@ -326,6 +333,12 @@ export async function withRecordedRegistrationFixture(db: DB, verify: (fixture: 
       await withRepairedPreciseMediaFixture(tx, [f.attemptId], async (connection, scope) => {
         await connection.execute(sql`UPDATE sim_jobs SET request_payload=request_payload || jsonb_build_object('setupSnapshot',revision.snapshot)
           FROM simulation_preset_revisions revision WHERE sim_jobs.id=${f.jobId}::uuid AND revision.id=sim_jobs.simulation_preset_revision_id`);
+        if (options.queuedOrigin) {
+          await connection.execute(sql`UPDATE sim_jobs SET status='failed',engine_state='failed' WHERE id=${f.jobId}::uuid`);
+          await connection.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=12548.5 WHERE token=${scope.units[0].token}::uuid`);
+          await connection.execute(sql`UPDATE progressive_cfd_evidence SET solver_active_seconds=12548.5 WHERE result_attempt_id=${f.attemptId}::uuid`);
+          await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=12548.5 WHERE id=${scope.units[0].id}::uuid`);
+        }
         const fixture = { ...f, db: connection }, media = await attachMedia(fixture, options.renderedFields);
         await verify({ ...fixture, ...media, ...await transport(fixture), scope });
       });
