@@ -304,7 +304,7 @@ async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImpor
         to_jsonb(upload)||jsonb_build_object('state','verified','bound_at',NULL))) AS unbound,
       retained_contour_bound_upload_valid(jsonb_populate_record(NULL::sync_brokered_evidence_uploads,
         to_jsonb(upload)||jsonb_build_object('revoked_at',upload.verified_at-interval '1 second',
-          'remote_result_attempt_id',${randomUUID()}))) AS foreign_owner
+          'remote_result_attempt_id',${randomUUID()}::uuid))) AS foreign_owner
       FROM sync_brokered_evidence_uploads upload WHERE id=${s.custody.brokeredUploadId}::uuid`);
     expect(chronology).toEqual({ older: true, simultaneous: false, later: false, unbound: false, foreign_owner: false });
     await rollback(connection, "DB revoked upload chronology", async changed => {
