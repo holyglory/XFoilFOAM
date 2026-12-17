@@ -69,7 +69,7 @@ export function verifiedProgressiveReportMember(report: ProgressiveRemoteReport)
   return archivedMembers.get(report);
 }
 
-export async function recheckRemoteReportMember(db: DB, proof: VerifiedArchiveMember) {
+export async function recheckRemoteReportMember(db: DB, proof: VerifiedArchiveMember, lock = false) {
   const i = proof.identity;
   const [row] = await db.execute(sql`SELECT 1 FROM progressive_remote_reports r
     JOIN public.progressive_report_archive_bundles b ON b.id=r.archive_bundle_id
@@ -82,7 +82,8 @@ export async function recheckRemoteReportMember(db: DB, proof: VerifiedArchiveMe
       AND b.stored_sha256=${i.storedSha256} AND b.stored_byte_size=${i.storedByteSize}
       AND b.mime_type=${i.mimeType} AND b.archive_format=${i.archiveFormat} AND b.compression=${i.compression}
       AND b.member_count=${i.memberCount} AND b.first_sequence=${i.firstSequence} AND b.last_sequence=${i.lastSequence}
-      AND m.report_sha256=${i.reportSha256} AND m.report_byte_size=${i.reportByteSize}`);
+      AND m.report_sha256=${i.reportSha256} AND m.report_byte_size=${i.reportByteSize}
+      ${lock ? sql`FOR SHARE OF r,b,m` : sql``}`);
   return Boolean(row);
 }
 
@@ -363,13 +364,18 @@ export function withWorkerReportPageReads<T>(read: () => Promise<T>): Promise<T>
   return workerPage.run(new WorkerResultReadPage(), read);
 }
 
-/** Exactly one immutable sequence. Never substitutes a latest report or a compact header. */
+/** Exactly one immutable sequence. Never substitutes a latest report or a compact header.
+ * A tighter archive-member cap is checked against the selected catalog before storage I/O. */
 export function readProgressiveReport(
   db: DB,
   reference: ProgressiveReportReference,
   preparedOwner?: ReportOwner,
+  options: { maxArchiveReportBytes?: number } = {},
 ): Promise<ProgressiveRemoteReport> {
-  return abortableReportRead(reportReadSignal.getStore(),() => materializeProgressiveReport(db, reference, preparedOwner));
+  const maximum = options.maxArchiveReportBytes ?? MAX_REPORT_BYTES;
+  if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > MAX_REPORT_BYTES)
+    throw new Error("Progressive report archive cap must stay within the full-report reader bound");
+  return abortableReportRead(reportReadSignal.getStore(),() => materializeProgressiveReport(db, reference, preparedOwner, undefined, maximum));
 }
 
 interface ArchivedReportText {
@@ -396,6 +402,7 @@ async function materializeProgressiveReport(
   reference: ProgressiveReportReference,
   preparedOwner?: ReportOwner,
   capture?: (member: ArchivedReportText) => void,
+  maxArchiveReportBytes = MAX_REPORT_BYTES,
 ): Promise<ProgressiveRemoteReport> {
   const outerSignal = reportReadSignal.getStore();
   outerSignal?.throwIfAborted();
@@ -441,7 +448,7 @@ async function materializeProgressiveReport(
   const storedByteSize = Number(stored.stored_byte_size);
   if (!stored.archived_at || !stored.archive_bundle_id || !stored.verified_at ||
     !SHA256.test(String(stored.report_sha256)) || !Number.isSafeInteger(reportByteSize) ||
-    reportByteSize < 1 || reportByteSize > MAX_REPORT_BYTES ||
+    reportByteSize < 1 || reportByteSize > maxArchiveReportBytes ||
     typeof stored.bucket !== "string" || !stored.bucket || typeof stored.object_key !== "string" || !stored.object_key ||
     !/^[1-9][0-9]{0,19}$/.test(String(stored.generation)) || stored.mime_type !== "application/gzip" ||
     stored.compression !== "gzip" ||

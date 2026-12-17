@@ -11,6 +11,8 @@ import {
 // Preview: --preview selection.json (UnusedCheckpointSelection).
 // Apply: --apply recovery.json ({ manifest: reviewedPreview.manifest,
 // checkpoint: SavedCheckpointConfirmation }). Never constructs usability proof.
+// Cross-host recovery authenticates archived signed reports through the configured
+// hub reader before its recovery transaction; a compact header is not zero-work proof.
 // Run only with an operator-selected DB. Closed-proof apply invokes the fixed
 // deployed staging verifier; it never runs CFD, restores the original archive,
 // claims a job or changes scheduling settings. Affordability is separately
@@ -26,7 +28,8 @@ if (apply && (!input || Object.keys(input).sort().join(",") !== "checkpoint,mani
   throw new Error("Apply requires exactly the reviewed manifest and separate operator checkpoint confirmation");
 const selection = apply ? (input.manifest as UnusedCheckpointManifest)?.selection : input as UnusedCheckpointSelection;
 let verifyLegacyCheckpoint: import("./progressive-legacy-checkpoint-rearm").LegacyCheckpointLiveVerifier | undefined;
-if (selection?.recoveryKind === LEGACY_CHECKPOINT_REARM || selection?.recoveryKind === PRECISE_SAME_OWNER_CHECKPOINT_REARM) {
+if (selection?.recoveryKind === undefined || selection?.recoveryKind === LEGACY_CHECKPOINT_REARM ||
+    selection?.recoveryKind === PRECISE_SAME_OWNER_CHECKPOINT_REARM) {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "hub" || !process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim())
     throw new Error("Checkpoint recovery requires the configured hub and canonical report archive reader");
   const { ProgressiveReportArchiveStore } = await import("../../../apps/sweeper/src/progressive-report-archive-store");
@@ -37,7 +40,8 @@ if (selection?.recoveryKind === LEGACY_CHECKPOINT_REARM || selection?.recoveryKi
     if(identity.bucket!==bucket)throw new Error("Checkpoint report belongs to another archive bucket");
     return store.read(identity);
   }});
-  if (apply) ({ verifyLegacyCheckpointLive: verifyLegacyCheckpoint } = await import("./progressive-legacy-checkpoint-live"));
+  if (apply && selection?.recoveryKind !== undefined)
+    ({ verifyLegacyCheckpointLive: verifyLegacyCheckpoint } = await import("./progressive-legacy-checkpoint-live"));
 }
 const { db, sql } = createClient({ max: 1,
   ...(!apply ? { connection: { default_transaction_read_only: "on" } } : {}) });

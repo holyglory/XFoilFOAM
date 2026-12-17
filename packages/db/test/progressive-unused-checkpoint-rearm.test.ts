@@ -1,10 +1,12 @@
 import { randomUUID, createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { verifyLegacyCheckpointRecovery, legacyScenarios, readCheckpointRearmSettings } from "./progressive-legacy-checkpoint-rearm-fixture";
-import { sql, type SQL } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { is, sql, type SQL } from "drizzle-orm";
+import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { OPENCFD_2606_ENGINE } from "../../engine-client/src/engine-identity";
 import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash } from "../src/analysis-target";
@@ -25,7 +27,7 @@ import { sealProgressiveRemoteExecution } from "../src/progressive-remote-execut
 import { crc32c } from "../../core/src/result-history-storage";
 import { projectSignedProgressivePoint } from "../src/progressive-remote-point-projection";
 import { readProgressiveReportArchiveText } from "../src/progressive-report-archive";
-import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
+import { installProgressiveReportArchiveReader, type ProgressiveReportArchiveIdentity } from "../src/progressive-report-reader";
 import { PRECISE_SAME_OWNER_CHECKPOINT_REARM, LEGACY_CHECKPOINT_REARM,
   type CanonicalCheckpointDeployment, type LegacyCheckpointLiveRequest } from "../src/progressive-legacy-checkpoint-rearm";
 import {
@@ -61,7 +63,7 @@ const tables = [
   "simulation_preset_revisions",
   "progressive_remote_evidence_receipts",
   "solver_evidence_incomplete_quarantines", "solver_evidence_orphan_quarantines",
-  "progressive_worker_report_conflicts", "progressive_report_archive_members",
+  "progressive_worker_report_conflicts", "progressive_report_archive_members", "progressive_report_archive_bundles",
   "progressive_unused_material_claims",
   "progressive_worker_submission_intents", "sync_sweep_promise_points", "sync_remote_promise_cancellations", "progressive_cancelled_runtime_charges",
 ] as const;
@@ -492,6 +494,359 @@ describe("explicit unused cross-host checkpoint recovery", () => {
       .rejects.toThrow(/latest stopped/);
     await expect(rearmUnusedProgressiveCheckpoint(client.db, { ...chosen, failedAttemptToken: later }))
       .rejects.toThrow(/latest stopped|another continuation/);
+  });
+});
+
+describe("archived unused cross-host checkpoint recovery", () => {
+  type Row = Record<string, any>;
+  const transactionDepth = new AsyncLocalStorage<number>();
+  let readContexts: Array<{ depth: number; callerTransaction: boolean }> = [];
+  beforeEach(() => { readContexts = []; });
+  afterEach(() => {
+    installProgressiveReportArchiveReader(null);
+    expect(readContexts.every(c => c.depth === 0 && !c.callerTransaction),
+      "Every cold object read must finish outside a recovery/caller transaction").toBe(true);
+  });
+
+  // The production reader deliberately qualifies its immutable archive catalog
+  // with public. Route only those two relations to this suite's existing
+  // isolated schema. Queries, parameters, real connections and transaction
+  // identity remain intact; no public archive history is written or unsealed.
+  function isolatedCatalogDb(connection: DB, beforeTransaction?: () => Promise<void>): DB {
+    return new Proxy(connection, {
+      get(db, key, receiver) {
+        if (key === "execute") return (query: Parameters<DB["execute"]>[0]) => {
+          const compiled = new PgDialect().sqlToQuery(typeof query === "string" ? sql.raw(query) : query.getSQL());
+          const rewritten = compiled.sql.replace(/\bpublic\.(progressive_report_archive_bundles|progressive_report_archive_members)\b/g,
+            `"${schema}".$1`);
+          if (rewritten === compiled.sql) return db.execute(query);
+          const chunks: SQL[] = [];
+          let cursor = 0;
+          for (const match of rewritten.matchAll(/\$(\d+)/g)) {
+            const position = match.index!;
+            chunks.push(sql.raw(rewritten.slice(cursor, position)), sql`${compiled.params[Number(match[1]) - 1]}`);
+            cursor = position + match[0].length;
+          }
+          chunks.push(sql.raw(rewritten.slice(cursor)));
+          return db.execute(sql.join(chunks, sql.raw("")));
+        };
+        if (key === "transaction") return (run: Parameters<DB["transaction"]>[0], config?: Parameters<DB["transaction"]>[1]) => {
+          const enter = async () => {
+            await beforeTransaction?.();
+            return db.transaction(raw => transactionDepth.run((transactionDepth.getStore() ?? 0) + 1,
+              () => run(isolatedCatalogDb(raw as unknown as DB) as Parameters<typeof run>[0])), config);
+          };
+          return enter();
+        };
+        return Reflect.get(db, key, receiver);
+      },
+    });
+  }
+
+  async function archiveReport(db: DB, report: Row, archived = true) {
+    const signature = analysisContentHash(report);
+    await db.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,report,content_signature)
+      VALUES(${report.executionId}::uuid,${report.sequence},${JSON.stringify(report)}::jsonb,${signature})
+      ON CONFLICT(sim_job_id,sequence) DO UPDATE SET report=EXCLUDED.report,content_signature=EXCLUDED.content_signature,
+        archive_bundle_id=NULL,archived_at=NULL,result_payload_hash=NULL`);
+    if (!archived) return null;
+    const [original] = await db.execute<Row>(sql`SELECT report::text AS body FROM progressive_remote_reports
+      WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+    const text = String(original.body), proof = reportTextIdentity(text), bundleId = randomUUID();
+    const key = `isolated-cross-host/${bundleId}.jsonl.gz`;
+    const metadata = { kind: "report", sourceKind: "remote", executionId: report.executionId,
+      sequence: report.sequence, contentSignature: signature, reportSha256: proof.sha256, reportByteSize: proof.byteSize };
+    const bytes = gzipSync(JSON.stringify(metadata).slice(0, -1) + ',"report":' + text + "}\n");
+    await insert("progressive_report_archive_bundles", { id: bundleId, source_kind: "remote", sim_job_id: report.executionId,
+      bucket: "isolated-cross-host", object_key: key, generation: "12345678901234567", mime_type: "application/gzip",
+      archive_format: "jsonl", compression: "gzip", stored_sha256: createHash("sha256").update(bytes).digest("hex"),
+      stored_byte_size: bytes.length, crc32c: crc32c(bytes), member_count: 1,
+      first_sequence: report.sequence, last_sequence: report.sequence, verified_at: new Date().toISOString() }, db);
+    await insert("progressive_report_archive_members", { bundle_id: bundleId, source_kind: "remote",
+      sim_job_id: report.executionId, sequence: report.sequence, member_kind: "report", content_signature: signature,
+      report_sha256: proof.sha256, report_byte_size: proof.byteSize }, db);
+    await db.execute(sql`UPDATE progressive_remote_reports SET report=public.progressive_report_compact_header(report),
+      archive_bundle_id=${bundleId}::uuid,archived_at=clock_timestamp(),result_payload_hash=NULL
+      WHERE sim_job_id=${report.executionId}::uuid AND sequence=${report.sequence}`);
+    return { text, bytes, key, bundleId, proof };
+  }
+
+  async function compactSource(db: DB) {
+    const archiveId = randomUUID(), eventId = randomUUID();
+    const [original] = await db.execute<Row>(sql`SELECT evidence_payload::text AS body FROM result_attempts WHERE id=${id.raw}::uuid`);
+    const proof = reportTextIdentity(original.body);
+    await insert("attempt_evidence_archives", { id: archiveId, result_attempt_id: id.raw, sim_job_id: id.sourceJob,
+      source_sha256: proof.sha256, source_byte_size: proof.byteSize }, db);
+    await insert("attempt_evidence_storage_events", { id: eventId, result_attempt_id: id.raw, archive_id: archiveId,
+      completed: true, action: "shorten", verification: { dependencies: {
+        verifier: "server-consumers/receipt-bearing-urans-v1", sourceSha256: proof.sha256, applicationSha256: evidenceSignature,
+      } } }, db);
+    await insert("attempt_evidence_history_projections", { result_attempt_id: id.raw, archive_id: archiveId,
+      projection: { sourceSha256: proof.sha256, sourceByteSize: proof.byteSize } }, db);
+    await db.execute(sql`UPDATE result_attempts SET evidence_archive_id=${archiveId}::uuid,evidence_storage_event_id=${eventId}::uuid,
+      evidence_payload=${JSON.stringify({ fidelity: "urans_full", continuation_transient_subdir: "transient_a5" })}::jsonb
+      WHERE id=${id.raw}::uuid`);
+  }
+
+  async function archivedFixture(alpha = 0) {
+    const db = isolatedCatalogDb(client.db);
+    // Reproduce GOE184's eight-angle hub-source / one-angle wrong-host shape.
+    // These are isolated test cells and UUIDs, not imported production evidence.
+    const angles = [-5, -4, -3, -2, -1, 0, 5, 7];
+    const sourceRequest = request(id.sourceJob, 43200);
+    sourceRequest.aoa = { angles };
+    sourceRequest.resources!.case_solver_allocations = angles.map(aoa_deg => ({ chord: 1, speed: 90, aoa_deg, limit_seconds: 43200 }));
+    const sourceScope = scope(id.sourceJob, id.source, 43200);
+    sourceScope.units = angles.map(aoa => ({ unitId: aoa === alpha ? id.unit : randomUUID(),
+      alpha: aoa, token: aoa === alpha ? id.source : randomUUID(), activeBudgetSeconds: 43200 }));
+    sourceScope.tokens = sourceScope.units.map(unit => unit.token);
+    await db.execute(sql`UPDATE sim_jobs SET total_cases=8,completed_cases=8,
+      request_payload=${JSON.stringify({ engineRequest: sourceRequest, progressive: sourceScope })}::jsonb WHERE id=${id.sourceJob}::uuid`);
+    await db.execute(sql`UPDATE progressive_cfd_units SET aoa_deg=${alpha} WHERE id=${id.unit}::uuid`);
+    await db.execute(sql`UPDATE result_attempts SET aoa_deg=${alpha} WHERE id=${id.raw}::uuid`);
+    const childRequest = request(id.failedJob, 43198, true), childScope = scope(id.failedJob, id.failed, 43198, true);
+    childRequest.aoa = { angles: [alpha] };
+    childRequest.resources!.case_solver_allocations![0].aoa_deg = alpha;
+    childScope.units[0].alpha = alpha;
+    const envelope = sealProgressiveRemoteExecution({ solverId: id.solver, promiseId: id.promise, request: childRequest, scope: childScope });
+    await db.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify({ engineRequest: childRequest, progressive: childScope })}::jsonb
+      WHERE id=${id.failedJob}::uuid`);
+    await db.execute(sql`UPDATE progressive_remote_dispatches SET envelope=${JSON.stringify(envelope)}::jsonb,
+      content_signature=${envelope.contentSignature} WHERE sim_job_id=${id.failedJob}::uuid`);
+    const report: Row = { version: 1, solverId: id.solver, promiseId: id.promise, executionId: id.failedJob,
+      assignmentSignature: envelope.contentSignature, sequence: 1,
+      status: { job_id: id.failedJob, state: "failed", total_cases: 1, completed_cases: 0,
+        continuation_failure_kind: "permanent", message: error,
+        solver_budget_progress: { version: 1, job_id: id.failedJob, observed_at: "2026-01-07T00:00:00Z",
+          cases: [{ chord: 1, speed: 90, aoa_deg: alpha, solver_active_seconds: 0, limit_seconds: 43198, solver_running: false }] } },
+      result: { job_id: id.failedJob, state: "failed", polars: [] }, stopProof: stop(id.failedJob) };
+    const archived = (await archiveReport(db, report))!;
+    const objects = new Map([[archived.key, archived.bytes]]);
+    await compactSource(db);
+    const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, readerDb: DB) => {
+      readContexts.push({ depth: transactionDepth.getStore() ?? 0, callerTransaction: is(readerDb, PgTransaction) });
+      const bytes = objects.get(identity.objectKey);
+      if (!bytes) throw new Error("Isolated archived original is unavailable");
+      return readProgressiveReportArchiveText(Readable.from([bytes]), identity);
+    });
+    installProgressiveReportArchiveReader({ read });
+    const save = async (value: Row, cold = true) => {
+      const stored = await archiveReport(db, value, cold);
+      if (stored) objects.set(stored.key, stored.bytes);
+      return stored;
+    };
+    return { db, report, archived, read, objects, save, checkpoint: { ...confirmation, checkedAt: new Date().toISOString() } };
+  }
+
+  async function coldEvidenceSnapshot() {
+    return [await snapshot(), await Promise.all(["progressive_report_archive_bundles", "progressive_report_archive_members",
+      "attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections",
+      "progressive_cfd_runtime_progress", "sync_sweep_promises", "registered_remote_solvers", "results", "result_classifications"]
+      .map(table => client.db.execute(sql`SELECT to_jsonb(fixture_row) AS row FROM ${sql.identifier(table)} fixture_row ORDER BY to_jsonb(fixture_row)::text`)))];
+  }
+  async function coldRecoverySnapshot() {
+    return [await coldEvidenceSnapshot(), await Promise.all(["progressive_cfd_units", "progressive_work", "progressive_cfd_budget_extensions"]
+      .map(table => client.db.execute(sql`SELECT to_jsonb(fixture_row) AS row FROM ${sql.identifier(table)} fixture_row ORDER BY to_jsonb(fixture_row)::text`)))];
+  }
+
+  it.each([-5, 0, 5])("authenticates the cold zero-work child for only the selected %s-degree hub cell, without changing history or allowance", async alpha => {
+    const f = await archivedFixture(alpha);
+    const [{ report, archive_bundle_id, result_payload_hash, bytes }] = await f.db.execute<Row>(sql`
+      SELECT report,archive_bundle_id,result_payload_hash,octet_length(report::text) AS bytes FROM progressive_remote_reports`);
+    expect(archive_bundle_id).toBe(f.archived.bundleId);
+    expect(result_payload_hash).toBeNull();
+    expect(bytes).toBeLessThan(4096);
+    expect(report.status.solver_budget_progress).toBeUndefined();
+    expect(analysisContentHash(report)).not.toBe(analysisContentHash(f.report));
+    expect(await f.db.execute(sql`SELECT evidence_payload FROM result_attempts WHERE id=${id.raw}::uuid`))
+      .toEqual([{ evidence_payload: { fidelity: "urans_full", continuation_transient_subdir: "transient_a5" } }]);
+    // Independent connections can take the real admission and row locks during
+    // every cloud read. The reader also records actual transaction identity.
+    installProgressiveReportArchiveReader({ read: async (identity, readerDb) => {
+      await client.db.transaction(async tx => {
+        const [lock] = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtextextended('progressive-cfd-admission',0)) AS held`);
+        expect(lock.held).toBe(true);
+        await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${id.campaign}::uuid FOR UPDATE NOWAIT`);
+        await tx.execute(sql`SELECT id FROM progressive_cfd_units WHERE id=${id.unit}::uuid FOR UPDATE NOWAIT`);
+        await tx.execute(sql`SELECT id FROM result_attempts WHERE id=${id.raw}::uuid FOR UPDATE NOWAIT`);
+        await tx.execute(sql`SELECT sequence FROM progressive_remote_reports WHERE sim_job_id=${id.failedJob}::uuid FOR UPDATE NOWAIT`);
+      });
+      return f.read(identity, readerDb);
+    } });
+    const before = await coldRecoverySnapshot(), evidenceBefore = await coldEvidenceSnapshot();
+    const readOnlyClient = createClient({ max: 1, connection: { search_path: `${schema},pg_catalog`, default_transaction_read_only: "on" } });
+    const preview = await (async () => {
+      try { return await rearmUnusedProgressiveCheckpoint(isolatedCatalogDb(readOnlyClient.db), chosen); }
+      finally { await readOnlyClient.sql.end(); }
+    })();
+    expect(preview).toMatchObject({ outcome: "eligible", checkpointUsabilityVerified: false,
+      sourceSolverId: null, remainingActiveSeconds: 43198 });
+    expect(await coldRecoverySnapshot()).toEqual(before);
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen, { apply: true, manifest: preview.manifest }))
+      .rejects.toThrow(/separately verified/);
+    expect(await coldRecoverySnapshot()).toEqual(before);
+    const apply = () => rearmUnusedProgressiveCheckpoint(f.db, chosen,
+      { apply: true, manifest: preview.manifest, checkpoint: f.checkpoint });
+    expect((await apply()).outcome).toBe("rearmed");
+    expect((await apply()).outcome).toBe("already_rearmed");
+    expect(await coldEvidenceSnapshot()).toEqual(evidenceBefore);
+    expect(await f.db.execute(sql`SELECT state,attempts,active_seconds,active_budget_seconds,recipe FROM progressive_cfd_units`))
+      .toEqual([{ state: "pending", attempts: 3, active_seconds: 43202, active_budget_seconds: 43200, recipe }]);
+    expect(await f.db.execute(sql`SELECT state,claim_attempt_token,claimed_at,consumed_at,extension_seconds,
+      source_attempt_token,source_result_attempt_id,source_evidence_signature FROM progressive_cfd_budget_extensions`))
+      .toEqual([{ state: "pending", claim_attempt_token: null, claimed_at: null, consumed_at: null, extension_seconds: 43200,
+        source_attempt_token: id.source, source_result_attempt_id: id.raw, source_evidence_signature: evidenceSignature }]);
+    const [owners] = await f.db.execute(sql`SELECT ${progressiveCheckpointOwnerSql()} AS native,
+      ${progressiveCheckpointOwnerSql(id.solver)} AS wrong_host,
+      ${progressiveCheckpointRetentionHoldSql(sql`${id.sourceJob}`, sql`${id.sourceJob}`)} AS retained
+      FROM progressive_cfd_units unit WHERE unit.id=${id.unit}::uuid`);
+    expect(owners).toEqual({ native: true, wrong_host: false, retained: true });
+    expect(f.read).toHaveBeenCalled();
+    for (const [identity] of f.read.mock.calls) expect(identity).toMatchObject({ sourceKind: "remote", memberKind: "report",
+      executionId: id.failedJob, sequence: 1, generation: "12345678901234567",
+      reportSha256: f.archived.proof.sha256, reportByteSize: f.archived.proof.byteSize });
+  });
+
+  it("refuses cold preparation in a caller transaction before any storage access", async () => {
+    const f = await archivedFixture(), before = await coldRecoverySnapshot();
+    await expect(f.db.transaction(tx => rearmUnusedProgressiveCheckpoint(tx as unknown as DB, chosen)))
+      .rejects.toThrow(/outside.*caller transaction|caller transaction.*archive/i);
+    expect(f.read).not.toHaveBeenCalled();
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it("requires the installed authenticated reader for both preview and apply, even when the compact header says zero work", async () => {
+    const f = await archivedFixture();
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    installProgressiveReportArchiveReader(null);
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow(/reader.*installed/);
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen, { apply: true, manifest, checkpoint: f.checkpoint }))
+      .rejects.toThrow(/reader.*installed/);
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it.each(["missing object", "truncated gzip", "changed member bytes", "compact header", "wrong execution"] as const)(
+    "refuses an unavailable or unauthenticated cold original (%s)", async fault => {
+    const f = await archivedFixture();
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    installProgressiveReportArchiveReader({ read: async (identity, readerDb) => {
+      readContexts.push({ depth: transactionDepth.getStore() ?? 0, callerTransaction: is(readerDb, PgTransaction) });
+      if (fault === "missing object") throw new Error("Isolated archived original is unavailable");
+      if (fault === "changed member bytes") return f.archived.text + " ";
+      if (fault === "compact header") {
+        const [header] = await f.db.execute<Row>(sql`SELECT report::text AS body FROM progressive_remote_reports`);
+        return header.body as string;
+      }
+      return readProgressiveReportArchiveText(Readable.from([fault === "truncated gzip"
+        ? f.archived.bytes.subarray(0, f.archived.bytes.length - 1) : f.archived.bytes]),
+      fault === "wrong execution" ? { ...identity, executionId: randomUUID() } : identity);
+    } });
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen, { apply: true, manifest, checkpoint: f.checkpoint })).rejects.toThrow();
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it.each(["solverId", "promiseId", "assignmentSignature"] as const)("refuses a correctly hashed cold report with a different %s", async field => {
+    const f = await archivedFixture();
+    await f.save({ ...f.report, [field]: field === "assignmentSignature" ? "f".repeat(64) : randomUUID() });
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow();
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it.each(["active seconds", "running solver", "completed case", "missing sequence"] as const)(
+    "keeps the complete signed history guard after compaction (%s)", async fault => {
+    const f = await archivedFixture();
+    const earlier = { ...f.report, result: null, stopProof: null, status: { ...f.report.status, state: "running",
+      completed_cases: fault === "completed case" ? 1 : 0,
+      solver_budget_progress: { ...f.report.status.solver_budget_progress, cases: [{ ...f.report.status.solver_budget_progress.cases[0],
+        solver_active_seconds: fault === "active seconds" ? 1 : 0, solver_running: fault === "running solver" }] } } };
+    await f.save(earlier);
+    await f.save({ ...f.report, sequence: fault === "missing sequence" ? 3 : 2 });
+    const [header] = await f.db.execute<Row>(sql`SELECT report FROM progressive_remote_reports WHERE sequence=1`);
+    expect(header.report.status.solver_budget_progress).toBeUndefined();
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow(/history contains work|missing sequences/);
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it.each(["full original bytes", "report count"] as const)("keeps the existing finite %s limit before object I/O", async bound => {
+    const f = await archivedFixture();
+    if (bound === "full original bytes") {
+      // The short warm representation cannot substitute for the original's
+      // declared size when deciding whether it is safe to authenticate.
+      await f.db.execute(sql`UPDATE progressive_report_archive_members SET report_byte_size=1048577`);
+    } else {
+      for (let sequence = 1; sequence < 65; sequence++) await f.save({ ...f.report, sequence,
+        status: { ...f.report.status, state: "running" }, result: null, stopProof: null }, false);
+      await f.save({ ...f.report, sequence: 65 });
+    }
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow();
+    expect(f.read).not.toHaveBeenCalled();
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it("times out a slow original transport that ignores cancellation without changing the allocation", async () => {
+    const f = await archivedFixture();
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    const read = vi.fn((_identity: ProgressiveReportArchiveIdentity, readerDb: DB) => {
+      readContexts.push({ depth: transactionDepth.getStore() ?? 0, callerTransaction: is(readerDb, PgTransaction) });
+      return new Promise<string>(() => {});
+    });
+    installProgressiveReportArchiveReader({ read }, { timeoutMs: 25 });
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen, { apply: true, manifest, checkpoint: f.checkpoint })).rejects.toThrow();
+    expect(read).toHaveBeenCalledOnce();
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  type ColdFixture = Awaited<ReturnType<typeof archivedFixture>>;
+  const coldDrifts: Array<[string, (f: ColdFixture) => Promise<unknown>]> = [
+    ["report representation", f => f.db.execute(sql`UPDATE progressive_remote_reports
+      SET report=jsonb_set(report,'{status,total_cases}','2'::jsonb) WHERE sim_job_id=${id.failedJob}::uuid`)],
+    ["archive pointer", f => f.db.execute(sql`UPDATE progressive_remote_reports SET archive_bundle_id=${randomUUID()}::uuid`)],
+    ["archive timestamp", f => f.db.execute(sql`UPDATE progressive_remote_reports SET archived_at=archived_at+interval '1 second'`)],
+    ["archive generation", f => f.db.execute(sql`UPDATE progressive_report_archive_bundles SET generation='9'`)],
+    ["member digest", f => f.db.execute(sql`UPDATE progressive_report_archive_members SET report_sha256=${"f".repeat(64)}`)],
+    ["result representation pointer", f => f.db.execute(sql`UPDATE progressive_remote_reports SET result_payload_hash=${"f".repeat(64)}`)],
+    ["source archive pointer", f => f.db.execute(sql`UPDATE result_attempts SET evidence_archive_id=${randomUUID()}::uuid WHERE id=${id.raw}::uuid`)],
+    ["source event pointer", f => f.db.execute(sql`UPDATE result_attempts SET evidence_storage_event_id=${randomUUID()}::uuid WHERE id=${id.raw}::uuid`)],
+    ["source scalar representation", f => f.db.execute(sql`UPDATE result_attempts SET evidence_payload=evidence_payload||'{"changed":true}'::jsonb
+      WHERE id=${id.raw}::uuid`)],
+    ["settled owner", f => f.db.execute(sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${id.promise}::uuid`)],
+    ["later signed zero-work report", f => f.save({ ...f.report, sequence: 2 }, false)],
+  ];
+  it.each(coldDrifts)("rechecks %s in the current transaction after authenticating the original", async (_name, mutate) => {
+    const f = await archivedFixture();
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    const priorReads = f.read.mock.calls.length;
+    let injected = false, before: Awaited<ReturnType<typeof coldRecoverySnapshot>> | undefined;
+    const drifting = isolatedCatalogDb(client.db, async () => {
+      if (injected || f.read.mock.calls.length <= priorReads) return;
+      injected = true;
+      await mutate(f);
+      before = await coldRecoverySnapshot();
+    });
+    await expect(rearmUnusedProgressiveCheckpoint(drifting, chosen,
+      { apply: true, manifest, checkpoint: f.checkpoint })).rejects.toThrow();
+    expect(injected, "Drift must occur after cold preparation and immediately before the write transaction").toBe(true);
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it("serializes two cold applies into one rearm and one exact replay with no extra claim or budget", async () => {
+    const f = await archivedFixture();
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    const settled = await Promise.allSettled([1, 2].map(() => rearmUnusedProgressiveCheckpoint(f.db, chosen,
+      { apply: true, manifest, checkpoint: f.checkpoint })));
+    expect(settled.every(r => r.status === "fulfilled")).toBe(true);
+    const results = settled.map(r => { if (r.status === "rejected") throw r.reason; return r.value; });
+    expect(results.map(r => r.outcome).sort()).toEqual(["already_rearmed", "rearmed"]);
+    expect(await f.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_attempts`)).toEqual([{ count: 3 }]);
+    expect(await f.db.execute(sql`SELECT count(*)::int AS count,min(extension_seconds)::int AS seconds
+      FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 1, seconds: 43200 }]);
   });
 });
 
