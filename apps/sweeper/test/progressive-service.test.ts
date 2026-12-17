@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   unbound: vi.fn(),
   inactive: vi.fn(),
   terminal: vi.fn(),
+  expiredDeliveries: vi.fn(),
   spent: vi.fn(),
   diagnosticReviews: vi.fn(),
   classifyRetained: vi.fn(),
@@ -42,6 +43,9 @@ vi.mock("@aerodb/db/progressive-diagnostic-retry-reviews", () => ({
 vi.mock("../src/progressive-baselines", () => ({
   runProgressiveBaselineBatch: mocks.baseline,
 }));
+vi.mock("../src/progressive-expired-evidence-retry", () => ({
+  requeueExpiredProgressiveDeliveries: mocks.expiredDeliveries,
+}));
 vi.mock("../src/progressive-fitting", () => ({
   PROGRESSIVE_FIT_POLICY_ID: "test-policy",
   runProgressiveFitBatch: mocks.fit,
@@ -63,6 +67,7 @@ function notifications() {
 }
 
 beforeEach(() => {
+  mocks.expiredDeliveries.mockResolvedValue(0);
   mocks.diagnosticReviews.mockResolvedValue({ inspected: 0, inserted: 0, deferred: 0, stale: 0 });
 });
 
@@ -95,8 +100,10 @@ it("runs stage maintenance again without a solver notification and cleans its wa
     waiting: 0,
     campaignsCompleted: 0,
   });
+  const dialect = new PgDialect();
   const db = {
-    execute: vi.fn().mockResolvedValue([{ enabled: true, remote: false }]),
+    execute: vi.fn(async (query: SQL) =>
+      dialect.sqlToQuery(query).sql.includes("FROM sweeper_state") ? [{ enabled: true, remote: false }] : []),
   } as unknown as DB;
   const channel = notifications();
   const owner = new AbortController();
@@ -117,6 +124,8 @@ it("runs stage maintenance again without a solver notification and cleans its wa
   expect(mocks.initialize).toHaveBeenCalledTimes(2);
   expect(mocks.stages).toHaveBeenCalledTimes(2);
   expect(mocks.diagnosticReviews).toHaveBeenCalledTimes(2);
+  expect(mocks.classifyRetained).not.toHaveBeenCalled();
+  expect(mocks.expiredDeliveries).not.toHaveBeenCalled();
   expect(reports.filter(receipt => "error" in receipt)).toEqual([]);
 
   owner.abort();
@@ -157,7 +166,9 @@ it("keeps retained evidence classification on the maintenance cadence", async ()
       const text = dialect.sqlToQuery(query).sql;
       if (text.includes("FROM sweeper_state")) return [{ enabled: true, remote: true }];
       if (text.includes("SELECT DISTINCT receipt.sim_job_id")) return [{ id: "11111111-1111-4111-8111-111111111111" }];
-      return [{ id: "job-1", airfoil_id: "airfoil-1", simulation_preset_revision_id: "preset-1" }];
+      if (text.includes("FROM sim_jobs job"))
+        return [{ id: "job-1", airfoil_id: "airfoil-1", simulation_preset_revision_id: "preset-1" }];
+      return [];
     }),
   } as unknown as DB;
   const reports: Record<string, unknown>[] = [];
@@ -183,6 +194,8 @@ it("keeps retained evidence classification on the maintenance cadence", async ()
     classified: 1,
   });
   expect(mocks.diagnosticReviews).toHaveBeenCalledWith(db);
+  expect(mocks.expiredDeliveries).toHaveBeenCalledOnce();
+  expect(mocks.expiredDeliveries).toHaveBeenCalledWith(db);
   expect(reports.filter(receipt => "error" in receipt)).toEqual([]);
 
   owner.abort();
