@@ -342,6 +342,9 @@ R14_CASES = [
     *[("campaign", f"r14-withdrawal-mirror-{selected}", "test/campaign-profile-enrollment.test.ts",
        f"withdraws ambiguous RANS force generations on a standalone unqualified HZ mirror with exact CAS (selected={selected})")
       for selected in ("true", "false")],
+    *[("campaign", f"r14-retired-scale-callback-{input_version}", "test/campaign-profile-enrollment.test.ts",
+       f"settles a rejected retired-scale callback before a fresh V2 withdrawal and ordinary RANS retry ({input_version} inputs)")
+      for input_version in ("current", "pre-5b0fb88d")],
     *[("authority", f"r14-interpretation-{variant}", "test/result-interpretations-rans-hold.test.ts",
        f"rejects conflicting final RANS force generations with a {variant} hold certificate")
       for variant in ("present", "missing", "omitted")],
