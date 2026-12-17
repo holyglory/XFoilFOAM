@@ -15,11 +15,13 @@ import select
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
 import uuid
 import zipfile
+import zlib
 
 WORKER = "hz-solver2-worker-1"
 VOLUME = Path("/var/lib/docker/volumes/hz-solver2_results/_data")
@@ -28,6 +30,8 @@ SHA = re.compile(r"[0-9a-f]{64}")
 CHUNK = 1024 * 1024
 GIB = 1024**3
 ADMISSION = "hz-solver-admission"
+ADMISSION_MEMBERS = 32000 * 32  # Includes manifests and every evidence sidecar; never truncate an entry.
+ADMISSION_VERIFY_RESERVE = 64 * CHUNK
 
 
 def require(ok, reason):
@@ -244,8 +248,8 @@ def select_entries(root, dest, guard, margin, reserve, max_bytes, max_entries, m
 def admission_limits(margin, reserve, max_bytes, max_entries, min_age):
     require(type(margin) is int and 0 < margin <= 12 * GIB, "Supply an explicit solver-admission margin of at most 12 GiB (8 GiB recommended)")
     require(type(reserve) is int and reserve >= 48 * GIB, "Preserve at least 48 GiB on the HZ root filesystem")
-    require(type(max_bytes) is int and 0 < max_bytes <= 24 * GIB, "Solver-admission pages are limited to 24 GiB allocated")
-    require(type(max_entries) is int and 0 < max_entries <= 12000, "Solver-admission pages are limited to 12000 entries")
+    require(type(max_bytes) is int and 0 < max_bytes <= 60 * GIB, "Solver-admission pages are limited to 60 GiB allocated and original bytes")
+    require(type(max_entries) is int and 0 < max_entries <= 32000, "Solver-admission pages are limited to 32000 entries")
     require(math.isfinite(min_age) and min_age >= 30, "Solver-admission meshes must be unused for at least 30 days")
     return {"margin": margin, "reserve": reserve, "maxBytes": max_bytes, "maxEntries": max_entries, "minAgeDays": min_age}
 
@@ -346,17 +350,124 @@ def admission_proof(item):
             "memberCount": len(members), "sourceBytes": sum(m[1] for m in members), "membersSha256": proof}
 
 
-def admission_ceiling(entries):
+def admission_compression():
+    return {"method": "ZIP_DEFLATED", "level": 1, "wbits": -15,
+            "zlibVersion": zlib.ZLIB_VERSION, "zlibRuntimeVersion": zlib.ZLIB_RUNTIME_VERSION}
+
+
+def admission_zip_layout(item, members):
+    """Exact seekable ZipFile/force_zip64 headers, with fixed ZipInfo defaults."""
+    require(set(members) == set(item["files"]), "Incomplete compressed member proof")
+    rows, offset = [], 0
+    for name, f in sorted(item["files"].items()):
+        p = members[name]
+        require(set(p) == {"compressedBytes", "compressedSha256", "crc32"}
+                and type(p["compressedBytes"]) is int and p["compressedBytes"] > 0
+                and SHA.fullmatch(p["compressedSha256"]) and type(p["crc32"]) is int
+                and 0 <= p["crc32"] <= 0xffffffff, "Invalid compressed member proof")
+        size, compressed = f["id"][4], p["compressedBytes"]
+        # A proof may include expansion, but cannot claim an unbounded DEFLATE stream.
+        require(type(size) is int and 0 <= size <= 60 * GIB
+                and compressed <= size + (size // 16383 + 1) * 16 + 128,
+                "Compressed member exceeds its expansion bound")
+        try:
+            encoded, flags = name.encode("ascii"), 0
+        except UnicodeEncodeError:
+            encoded, flags = name.encode("utf-8"), 0x800
+        require(0 < len(encoded) <= 65535, "ZIP member name exceeds its header bound")
+        local = struct.pack("<4s5H3I2H", b"PK\x03\x04", 45, flags, zipfile.ZIP_DEFLATED, 0, 33,
+                            p["crc32"], 0xffffffff, 0xffffffff, len(encoded), 20)
+        local += encoded + struct.pack("<HHQQ", 1, 16, size, compressed)
+        values = []
+        if size > zipfile.ZIP64_LIMIT or compressed > zipfile.ZIP64_LIMIT:
+            values.extend((size, compressed))
+            size32 = compressed32 = 0xffffffff
+        else:
+            size32, compressed32 = size, compressed
+        offset32 = offset
+        if offset > zipfile.ZIP64_LIMIT:
+            values.append(offset)
+            offset32 = 0xffffffff
+        extra = struct.pack("<HH" + "Q" * len(values), 1, 8 * len(values), *values) if values else b""
+        central = struct.pack("<4s6H3I5H2I", b"PK\x01\x02", (3 << 8) | 45, 45, flags,
+                              zipfile.ZIP_DEFLATED, 0, 33, p["crc32"], compressed32, size32,
+                              len(encoded), len(extra), 0, 0, 0, 0o600 << 16, offset32) + encoded + extra
+        rows.append((name, offset, local, compressed, central))
+        offset += len(local) + compressed
+    central_offset, central_size, count = offset, sum(len(r[4]) for r in rows), len(rows)
+    trailer = b""
+    if count > 65535 or central_offset > zipfile.ZIP64_LIMIT or central_size > zipfile.ZIP64_LIMIT:
+        trailer = struct.pack("<4sQ2H2I4Q", b"PK\x06\x06", 44, 45, 45, 0, 0,
+                              count, count, central_size, central_offset)
+        trailer += struct.pack("<4sIQI", b"PK\x06\x07", 0, central_offset + central_size, 1)
+    trailer += struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, min(count, 65535), min(count, 65535),
+                           min(central_size, 0xffffffff), min(central_offset, 0xffffffff), 0)
+    return rows, central_offset, trailer
+
+
+def admission_archive_proof(item, members):
+    rows, central_offset, trailer = admission_zip_layout(item, members)
+    headers = hashlib.sha256()
+    for row in rows:
+        headers.update(row[2])
+    for row in rows:
+        headers.update(row[4])
+    headers.update(trailer)
+    return {"members": members, "zipBytes": central_offset + sum(len(r[4]) for r in rows) + len(trailer),
+            "headersSha256": headers.hexdigest()}
+
+
+def prove_admission_compression(entry, item):
+    """Read every original byte; count/hash the exact raw DEFLATE stream without writing it."""
+    exact(entry, item)
+    members = {}
+    for name, f in sorted(item["files"].items()):
+        compressor = zlib.compressobj(1, zlib.DEFLATED, -15)
+        raw_sha, compressed_sha = hashlib.sha256(), hashlib.sha256()
+        size, compressed_size, crc = 0, 0, 0
+        fd = os.open(entry / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as src:
+            require(identity(os.fstat(src.fileno())) == f["id"], "Original member changed before compression proof")
+            while block := src.read(CHUNK):
+                size += len(block)
+                require(size <= f["id"][4], "Original member exceeds compression proof bound")
+                raw_sha.update(block)
+                crc = zlib.crc32(block, crc)
+                compressed = compressor.compress(block)
+                compressed_sha.update(compressed)
+                compressed_size += len(compressed)
+            compressed = compressor.flush()
+            compressed_sha.update(compressed)
+            compressed_size += len(compressed)
+            require(identity(os.fstat(src.fileno())) == f["id"] and size == f["id"][4]
+                    and raw_sha.hexdigest() == f["sha"], "Original member checksum changed during compression proof")
+        members[name] = {"compressedBytes": compressed_size, "compressedSha256": compressed_sha.hexdigest(), "crc32": crc}
+    exact(entry, item)
+    return admission_archive_proof(item, members)
+
+
+def admission_control_reserve(entries, zip_proofs):
+    # Plan, atomic JSON replacement, prepared seals and retirement/restore journals coexist.
+    metadata = len(json.dumps([entries, zip_proofs], sort_keys=True, separators=(",", ":")).encode())
+    return 4 * (metadata + len(entries) * 512) + ADMISSION_VERIFY_RESERVE
+
+
+def admission_ceiling(entries, zip_proofs):
     if not entries:
         return 0
-    stored = sum(sum(f["id"][4] + 2 * len(n.encode()) + 256 for n, f in i["files"].items()) + 8192 for i in entries)
-    return stored + len(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()) + 65536
+    require(set(zip_proofs) == {i["key"] for i in entries}, "Incomplete compressed ZIP page")
+    require(sum(len(i["files"]) for i in entries) <= ADMISSION_MEMBERS, "Solver-admission page exceeds the member bound")
+    for item in entries:
+        proof = zip_proofs[item["key"]]
+        require(proof == admission_archive_proof(item, proof["members"]), "ZIP size or full header proof differs")
+    return sum(zip_proofs[i["key"]]["zipBytes"] + 8192 for i in entries) + admission_control_reserve(entries, zip_proofs)
 
 
 def attest_solver_admission(root, dest, guard, margin, reserve, max_bytes, max_entries, min_age, refresh_guard):
     limits = admission_limits(margin, reserve, max_bytes, max_entries, min_age)
     admission_target(guard, margin)
     entries, allocated, source_bytes = [], 0, 0
+    zip_proofs, member_count = {}, 0
     if guard["disk"]["shortfallBytes"]:
         require(free(dest) >= reserve, "HZ root filesystem reserve reached")
         cutoff = time.time_ns() - int(min_age * 86400 * 1e9)
@@ -382,16 +493,23 @@ def attest_solver_admission(root, dest, guard, margin, reserve, max_bytes, max_e
             member_bytes = sum(f["id"][4] for f in item["files"].values())
             if allocated + item["allocated"] > max_bytes or source_bytes + member_bytes > max_bytes:
                 break
-            exact(entry, item, hashes=True)
-            exact(entry, item)
+            require(member_count + len(item["files"]) <= ADMISSION_MEMBERS,
+                    "Solver-admission page exceeds the member bound; select a smaller explicit page")
+            zip_proofs[item["key"]] = prove_admission_compression(entry, item)
             entries.append(item)
             allocated += item["allocated"]
             source_bytes += member_bytes
+            member_count += len(item["files"])
+            if len(entries) % 128 == 0:
+                print(json.dumps({"attestedEntries": len(entries), "sourceBytesRead": source_bytes,
+                                  "compressedZipBytes": sum(p["zipBytes"] for p in zip_proofs.values())}),
+                      file=sys.stderr, flush=True)
     fresh = refresh_guard()
     same_admission_binding(guard, fresh)
     # No safety copies or space release are justified once ordinary admission is clear.
     if not fresh["disk"]["shortfallBytes"]:
         entries, allocated = [], 0
+        zip_proofs = {}
     keys = {i["key"] for i in entries}
     require(not keys.intersection(fresh["reader"]["meshKeys"]) and not (keys and open_cache_readers(keys)),
             "A mesh became active or acquired a reader during attestation")
@@ -399,27 +517,31 @@ def attest_solver_admission(root, dest, guard, margin, reserve, max_bytes, max_e
         exact(root / NAMESPACE / item["key"], item)
     target = admission_target(fresh, margin)
     require(allocated >= max(0, target - fresh["disk"]["free_bytes"]), "Cold attested meshes cannot cover the solver-admission gap and margin")
-    ceiling = admission_ceiling(entries) + (len(json.dumps(fresh, sort_keys=True).encode()) if entries else 0)
+    ceiling = admission_ceiling(entries, zip_proofs) + (4 * len(json.dumps(fresh, sort_keys=True).encode()) if entries else 0)
     require(not entries or free(dest) >= reserve + ceiling, "Insufficient independent parking space")
     proofs = [admission_proof(item) for item in entries]
     completed = sum(p["sourceBytes"] for p in proofs)
     return {"version": 1, "kind": ADMISSION + "-attestation", "guard": fresh, "limits": limits, "issues": [],
             "entries": proofs, "entryCount": len(proofs), "memberCount": sum(p["memberCount"] for p in proofs),
             "sourceCompletedBytes": completed, "allSourceMemberBytesRead": completed,
-            "allocatedBytes": allocated, "payloadBytes": sum(i["payload"] for i in entries)}
+            "allocatedBytes": allocated, "payloadBytes": sum(i["payload"] for i in entries),
+            "compression": admission_compression(), "zipProofs": zip_proofs,
+            "compressedZipBytes": sum(p["zipBytes"] for p in zip_proofs.values()), "parkingCeiling": ceiling}
 
 
 def select_solver_admission(root, dest, guard, margin, reserve, max_bytes, max_entries, min_age, attestation, copy_all=False):
     limits = admission_limits(margin, reserve, max_bytes, max_entries, min_age)
     same_admission_binding(attestation["guard"], guard)
     require(attestation["version"] == 1 and attestation["kind"] == ADMISSION + "-attestation"
-            and attestation["issues"] == [] and attestation["limits"] == limits, "Invalid solver-admission source attestation or bounds")
+            and attestation["issues"] == [] and attestation["limits"] == limits
+            and attestation["compression"] == admission_compression(), "Invalid solver-admission source attestation, compression or bounds")
     require(all(type(attestation[k]) is int and attestation[k] >= 0 for k in (
         "entryCount", "memberCount", "sourceCompletedBytes", "allSourceMemberBytesRead", "allocatedBytes", "payloadBytes")),
         "Invalid attested byte or member count")
     proofs = attestation["entries"]
     require(attestation["entryCount"] == len(proofs) <= max_entries, "Invalid attested entry count")
     originals = [p["inventory"] for p in proofs]
+    zip_proofs = attestation["zipProofs"]
     require(all(SHA.fullmatch(i["key"]) and p == admission_proof(i) for p, i in zip(proofs, originals))
             and len({i["key"] for i in originals}) == len(originals), "Attested mesh proof is not bound to its manifest")
     require(attestation["sourceCompletedBytes"] == attestation["allSourceMemberBytesRead"] == sum(p["sourceBytes"] for p in proofs)
@@ -427,6 +549,11 @@ def select_solver_admission(root, dest, guard, margin, reserve, max_bytes, max_e
             and attestation["memberCount"] == sum(p["memberCount"] for p in proofs)
             and attestation["allocatedBytes"] == sum(i["allocated"] for i in originals) <= max_bytes
             and attestation["payloadBytes"] == sum(i["payload"] for i in originals), "Incomplete attested member counts or bytes")
+    require(set(zip_proofs) == {i["key"] for i in originals}
+            and attestation["compressedZipBytes"] == sum(p["zipBytes"] for p in zip_proofs.values())
+            and attestation["parkingCeiling"] == admission_ceiling(originals, zip_proofs)
+                + (4 * len(json.dumps(attestation["guard"], sort_keys=True).encode()) if originals else 0),
+            "Incomplete attested compressed bytes or full ZIP headers")
     target = admission_target(guard, margin)
     needed = max(0, target - guard["disk"]["free_bytes"])
     entries, allocated = [], 0
@@ -443,19 +570,21 @@ def select_solver_admission(root, dest, guard, margin, reserve, max_bytes, max_e
                 continue
             require(item["lru"] <= cutoff, "Attested mesh is too recent")
             entry = root / NAMESPACE / item["key"]
-            exact(entry, item, hashes=True)
-            exact(entry, item)
+            require(prove_admission_compression(entry, item) == zip_proofs[item["key"]],
+                    "Attested compressed sizes or bytes differ from the original")
             entries.append(item)
             allocated += item["allocated"]
             if not copy_all and allocated >= needed:
                 break
     require(allocated >= needed, "Fresh solver-admission gap exceeds the attested cold page")
-    ceiling = admission_ceiling(entries) + (len(json.dumps(guard, sort_keys=True).encode()) if entries else 0)
+    zip_proofs = {i["key"]: zip_proofs[i["key"]] for i in entries}
+    ceiling = admission_ceiling(entries, zip_proofs) + (4 * len(json.dumps(guard, sort_keys=True).encode()) if entries else 0)
     require(not entries or free(dest) >= reserve + ceiling, "Insufficient independent parking space")
     return {"version": 1, "mode": ADMISSION, "run": uuid.uuid4().hex, "root": str(root), "rootId": identity(root.stat())[:2],
             "destDevice": dest.stat().st_dev, "required": target, "margin": margin, "reserve": reserve,
             "initialFree": guard["disk"]["free_bytes"], "expectedReturn": allocated, "parkingCeiling": ceiling, "entries": entries,
-            "admissionGuard": guard, "limits": limits, "activeTaskCount": guard["reader"]["tasks"],
+            "admissionGuard": guard, "limits": limits, "compression": admission_compression(), "zipProofs": zip_proofs,
+            "activeTaskCount": guard["reader"]["tasks"],
             "protectedMeshKeys": len(protected), "externalOpenMeshes": sorted(readers), "metadataRecheckSeconds": time.monotonic() - started}
 
 
@@ -463,6 +592,11 @@ def recheck_admission_plan(plan, guard, originals=True):
     require(plan.get("mode") == ADMISSION and "dbIdentity" not in plan, "Wrong solver-admission parking plan")
     same_admission_binding(plan["admissionGuard"], guard)
     limits = plan["limits"]
+    require(plan["compression"] == admission_compression()
+            and set(plan["zipProofs"]) == {i["key"] for i in plan["entries"]}
+            and plan["parkingCeiling"] == admission_ceiling(plan["entries"], plan["zipProofs"])
+                + (4 * len(json.dumps(plan["admissionGuard"], sort_keys=True).encode()) if plan["entries"] else 0),
+            "Saved compressed page or full ZIP header proof differs")
     cutoff = time.time_ns() - int(limits["minAgeDays"] * 86400 * 1e9)
     require(limits == admission_limits(plan["margin"], plan["reserve"], limits["maxBytes"], limits["maxEntries"], limits["minAgeDays"])
             and len(plan["entries"]) <= limits["maxEntries"]
@@ -474,7 +608,8 @@ def recheck_admission_plan(plan, guard, originals=True):
     root = Path(plan["root"])
     dest = Path(guard["binding"]["storage"]["parking"]["path"])
     require(admission_storage(root, dest) == guard["binding"]["storage"], "Solver-admission storage changed")
-    require(not plan["entries"] or free(dest) >= plan["reserve"], "HZ root filesystem reserve reached")
+    require(not plan["entries"] or free(dest) >= plan["reserve"] + admission_control_reserve(plan["entries"], plan["zipProofs"]),
+            "HZ root filesystem reserve or verification headroom reached")
     if originals:
         keys = {i["key"] for i in plan["entries"]}
         require(not keys.intersection(guard["reader"]["meshKeys"]) and not (keys and open_cache_readers(keys)),
@@ -505,7 +640,29 @@ def exact(entry, expected, hashes=False):
                 require(stream(src, limit=f["id"][4]) == (f["sha"], f["id"][4]), "Original member checksum changed")
 
 
-def verified_zip(path, item, restore_to=None, floor=0):
+def verified_admission_headers(path, item, proof):
+    require(proof == admission_archive_proof(item, proof["members"]), "Compressed ZIP proof differs")
+    rows, central_offset, trailer = admission_zip_layout(item, proof["members"])
+    require(path.stat().st_size == proof["zipBytes"], "Compressed ZIP size or trailing bytes differ")
+    with path.open("rb") as src:
+        for name, offset, local, compressed_size, _ in rows:
+            require(src.tell() == offset and src.read(len(local)) == local, "Compressed ZIP local header differs")
+            h, remaining = hashlib.sha256(), compressed_size
+            while remaining:
+                block = src.read(min(CHUNK, remaining))
+                require(block, "Truncated compressed ZIP member")
+                h.update(block)
+                remaining -= len(block)
+            require(h.hexdigest() == proof["members"][name]["compressedSha256"], "Compressed ZIP member bytes differ")
+        require(src.tell() == central_offset, "Compressed ZIP central directory offset differs")
+        for row in rows:
+            require(src.read(len(row[4])) == row[4], "Compressed ZIP central header differs")
+        require(src.read(len(trailer)) == trailer and src.read(1) == b"", "Compressed ZIP end records differ")
+
+
+def verified_zip(path, item, restore_to=None, floor=0, zip_proof=None):
+    if zip_proof is not None:
+        verified_admission_headers(path, item, zip_proof)
     with zipfile.ZipFile(path, "r") as z:
         require(len(z.infolist()) == len(item["files"]) and set(z.namelist()) == set(item["files"]), "Parked member inventory differs")
         if restore_to is not None:
@@ -515,7 +672,10 @@ def verified_zip(path, item, restore_to=None, floor=0):
         for n, f in item["files"].items():
             size = f["id"][4]
             zi = z.getinfo(n)
-            require(zi.compress_type == zipfile.ZIP_STORED and zi.file_size == size, "Wrong parking format or length")
+            method = zipfile.ZIP_DEFLATED if zip_proof is not None else zipfile.ZIP_STORED
+            require(zi.compress_type == method and zi.file_size == size, "Wrong parking format or length")
+            if zip_proof is not None:
+                require(zi.compress_size == zip_proof["members"][n]["compressedBytes"], "Compressed expansion length differs")
             if restore_to is not None:
                 require(free(restore_to) >= floor + size + 8192, "Insufficient restoration headroom")
             with z.open(zi) as src, ((restore_to / n).open("xb") if restore_to else contextlib.nullcontext()) as out:
@@ -533,8 +693,31 @@ def verified_zip(path, item, restore_to=None, floor=0):
                 fsync_dir(restore_to / n)
 
 
+class AdmissionZipWriter:
+    """Guard actual compressed writes, including flushes and headers, rather than raw sizes."""
+    def __init__(self, out, directory, floor):
+        self.out, self.directory, self.floor = out, directory, floor
+
+    def write(self, data):
+        require(free(self.directory) >= self.floor + len(data) + 8192, "Parking reserve reached during compressed write")
+        written = self.out.write(data)
+        require(written == len(data), "Incomplete compressed ZIP write")
+        return written
+
+    def tell(self):
+        return self.out.tell()
+
+    def seek(self, offset, whence=0):
+        return self.out.seek(offset, whence)
+
+    def flush(self):
+        self.out.flush()
+
+
 def prepare(run, plan, recheck=None):
     root = Path(plan["root"])
+    solver_admission = plan.get("mode") == ADMISSION
+    copy_floor = plan["reserve"] + (admission_control_reserve(plan["entries"], plan["zipProofs"]) if solver_admission else 0)
     require(run.parent.stat().st_dev == plan["destDevice"] and root.stat().st_dev != plan["destDevice"], "Parking mount changed")
     if recheck:
         recheck("start")
@@ -560,15 +743,18 @@ def prepare(run, plan, recheck=None):
         if recheck:
             recheck("entry")
         key = item["key"]
+        zip_proof = plan["zipProofs"][key] if solver_admission else None
         final = run / (key + ".zip")
         if final.exists() or final.is_symlink():
             st = final.lstat()
             require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_dev == plan["destDevice"],
                     "Parking ZIP is not an independent regular file")
-            if plan.get("mode") == ADMISSION:
+            if solver_admission:
                 exact(root / NAMESPACE / key, item, hashes=True)
                 exact(root / NAMESPACE / key, item)
-            verified_zip(final, item)
+            if previous and solver_admission:
+                require(st.st_size == previous["zips"][key][1], "Sealed parking ZIP bytes changed")
+            verified_zip(final, item, zip_proof=zip_proof)
             reused += 1
             with final.open("rb") as src:
                 seals[key] = list(stream(src))
@@ -584,16 +770,22 @@ def prepare(run, plan, recheck=None):
             require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid(), "Unexpected incomplete ZIP")
             temp.unlink()
         with temp.open("xb") as dest:
-            with zipfile.ZipFile(dest, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-                for n, f in item["files"].items():
+            method = zipfile.ZIP_DEFLATED if solver_admission else zipfile.ZIP_STORED
+            options = {"compresslevel": 1} if solver_admission else {}
+            archive_out = AdmissionZipWriter(dest, run, copy_floor) if solver_admission else dest
+            with zipfile.ZipFile(archive_out, "w", method, allowZip64=True, **options) as z:
+                members = sorted(item["files"].items()) if solver_admission else item["files"].items()
+                for n, f in members:
                     size = f["id"][4]
-                    require(free(run) >= plan["reserve"] + size + 8192, "Parking reserve reached")
+                    needed = zip_proof["zipBytes"] - dest.tell() if solver_admission else size
+                    require(free(run) >= copy_floor + needed + 8192, "Parking reserve reached")
                     with (src / n).open("rb") as original, z.open(n, "w", force_zip64=True) as out:
-                        require(stream(original, out, size, (run, plan["reserve"])) == (f["sha"], size), "Source checksum differs")
+                        space = None if solver_admission else (run, copy_floor)
+                        require(stream(original, out, size, space) == (f["sha"], size), "Source checksum differs")
             dest.flush()
             os.fsync(dest.fileno())
         exact(src, item)
-        verified_zip(temp, item)
+        verified_zip(temp, item, zip_proof=zip_proof)
         with temp.open("rb") as src:
             seals[key] = list(stream(src))
         os.replace(temp, final)
@@ -603,7 +795,7 @@ def prepare(run, plan, recheck=None):
                               "parkingAvailable": free(run)}), file=sys.stderr, flush=True)
     for item in plan["entries"]:
         fast_identity(root / NAMESPACE / item["key"], item)
-    require(free(run) >= plan["reserve"], "Parking filesystem reserve reached")
+    require(free(run) >= copy_floor, "Parking filesystem reserve reached")
     if recheck:
         recheck("seal")
     if previous:
@@ -693,9 +885,10 @@ def verified_admission_zip(run, plan, item, seal=None):
             "Solver-admission ZIP is not an independent regular file")
     before = identity(s)
     seal = read(run / "prepared.json")["zips"][item["key"]] if seal is None else seal
+    require(s.st_size == seal[1] == plan["zipProofs"][item["key"]]["zipBytes"], "Verified parking ZIP changed")
     with path.open("rb") as src:
-        require(list(stream(src)) == seal, "Verified parking ZIP changed")
-    verified_zip(path, item)
+        require(list(stream(src, limit=seal[1])) == seal, "Verified parking ZIP changed")
+    verified_zip(path, item, zip_proof=plan["zipProofs"][item["key"]])
     require(identity(path.lstat()) == before, "Solver-admission ZIP changed during independent readback")
 
 
@@ -718,7 +911,10 @@ def park(run, fence, latest=None, get_protected=None, refresh_guard=None):
     elif solver_admission:
         if not latest["disk"]["shortfallBytes"]:
             return admission_noop(latest)
-        keys = admission_prefix(plan["entries"], latest, plan["margin"])
+        # Authenticate the entire sealed safety page before sizing a prefix.
+        # Concurrent growth during these full reads can then use verified spares.
+        recheck_admission_plan(plan, latest)
+        keys = [item["key"] for item in plan["entries"]]
     else:
         required = max(0, target - free(root))
         keys, blocks = [], 0
@@ -758,6 +954,7 @@ def park(run, fence, latest=None, get_protected=None, refresh_guard=None):
         if solver_admission and (hold / item["key"]).exists():
             require(identity((hold / item["key"]).stat())[:2] == item["root"][:2], "Wrong retired original mesh")
             same_restored(hold / item["key"], item)
+    verified_candidates = None
     if solver_admission:
         fresh = refresh_guard()
         recheck_admission_plan(plan, fresh, originals=False)
@@ -766,18 +963,31 @@ def park(run, fence, latest=None, get_protected=None, refresh_guard=None):
             require(not journal.exists(), "Admission is clear; restore the interrupted parking run instead of releasing more bytes")
             return admission_noop(fresh)
         if not journal.exists():
-            # Hashing can take time. A smaller gap uses only the fresh prefix; growth
-            # beyond the originals just verified refuses this attempt before any rename.
-            keys = admission_prefix(items, fresh, plan["margin"])
+            # Every original and ZIP in this page has passed full byte readback.
+            # Size from the final measurement, never from the preflight's old gap.
+            protected = set(fresh["reader"]["meshKeys"])
+            verified_candidates = [i for i in items if i["key"] not in protected]
+            keys = admission_prefix(verified_candidates, fresh, plan["margin"])
             selected = set(keys)
             items = [i for i in items if i["key"] in selected]
         else:
             require(not set(keys).intersection(fresh["reader"]["meshKeys"]), "A retiring mesh became active")
     before = free(root)
     if items and not switched.exists():
-        with fence({r["key"] for r in items}) as guard:
+        # Fence all verified eligible spares too, so disk growth during reader
+        # fencing can use them without doing any full reads inside the fence.
+        fence_keys = {r["key"] for r in (verified_candidates if verified_candidates is not None else items)}
+        with fence(fence_keys) as guard:
             if solver_admission:
-                require(admission_disk(root)["shortfallBytes"] > 0, "Solver admission cleared before cutover; no meshes retired")
+                disk = admission_disk(root)
+                require(disk["shortfallBytes"] > 0, "Solver admission cleared before cutover; no meshes retired")
+                target = disk["requiredFreeBytes"] + plan["margin"]
+                if verified_candidates is not None:
+                    keys = admission_prefix(verified_candidates, dict(fresh, disk=disk), plan["margin"])
+                    selected = set(keys)
+                    items = [i for i in verified_candidates if i["key"] in selected]
+                require(disk["free_bytes"] + sum(i["allocated"] for i in items) >= target,
+                        "Fresh solver-admission gap exceeds the fenced verified prefix; retry without retiring originals")
             for item in items:
                 guard()
                 entry = mesh / item["key"]
@@ -855,7 +1065,8 @@ def restore(run, floor, fence):
             if stage.exists():
                 shutil.rmtree(stage)  # private incomplete reconstruction; verified ZIP remains
             require(free(root) >= floor + item["allocated"], "Restoration would cross data-volume reserve")
-            verified_zip(run / (key + ".zip"), item, stage, floor)
+            zip_proof = plan["zipProofs"][key] if plan.get("mode") == ADMISSION else None
+            verified_zip(run / (key + ".zip"), item, stage, floor, zip_proof=zip_proof)
             # Reopen the disk files. Their names are about to become visible to ordinary cache readers.
             same_restored(stage, item)
         missing.append((stage, dest))
@@ -1126,6 +1337,9 @@ def solver_admission_main(args, root, run):
                 proofs = {p["inventory"]["key"]: p for p in attested["entries"]}
                 require(len(proofs) == len(attested["entries"]) and all(proofs.get(i["key"]) == admission_proof(i) for i in plan["entries"]),
                         "Saved page is not part of the independent attestation")
+                require(plan["compression"] == attested["compression"] == admission_compression()
+                        and all(plan["zipProofs"].get(i["key"]) == attested["zipProofs"].get(i["key"])
+                                for i in plan["entries"]), "Saved compressed page differs from the independent attestation")
                 recheck_admission_plan(plan, guard)
                 admission_prefix(plan["entries"], guard, plan["margin"])
             else:
@@ -1136,7 +1350,7 @@ def solver_admission_main(args, root, run):
             recheck_admission_plan(plan, fresh, originals=False)
             if not fresh["disk"]["shortfallBytes"]:
                 # Do not create a run directory or copy a safety page when the guard has cleared.
-                empty = dict(plan, entries=[], expectedReturn=0, parkingCeiling=0, admissionGuard=fresh,
+                empty = dict(plan, entries=[], zipProofs={}, expectedReturn=0, parkingCeiling=0, admissionGuard=fresh,
                              required=admission_target(fresh, plan["margin"]), initialFree=fresh["disk"]["free_bytes"])
                 print(json.dumps({**summarize(empty), **admission_noop(fresh), "verifiedEntries": 0}))
                 return

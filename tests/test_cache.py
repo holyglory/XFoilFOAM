@@ -37,6 +37,13 @@ from airfoilfoam.pipeline import (
 
 FLUID = FluidProperties(density=1.225, kinematic_viscosity=1.5e-5)
 
+# The explicit solver-admission page is bounded independently of ordinary HZ
+# parking.  32,000 entries also bounds the per-member ZIP-header/proof work
+# (the current mesh shape has seven payload members plus its manifest) before
+# any retirement.
+SOLVER_ADMISSION_MAX_BYTES = 60 * 1024**3
+SOLVER_ADMISSION_MAX_ENTRIES = 32_000
+
 
 def _airfoil(text: str, name: str = "naca0012"):
     return load_airfoil(name, text, None, AirfoilFormat.auto)
@@ -133,6 +140,62 @@ def _minimal_cache_manifest(entry: Path, *, kind: str, size: int, namespace: str
             }
         )
     )
+
+
+def _raw_deflate_level1(data: bytes) -> bytes:
+    import zlib
+
+    compressor = zlib.compressobj(level=1, method=zlib.DEFLATED, wbits=-15)
+    return compressor.compress(data) + compressor.flush()
+
+
+def _expected_solver_admission_proof(entry: Path, item: dict) -> dict:
+    """Build the independent level-1 raw-deflate and ZIP-header expectation."""
+    import hashlib
+    import struct
+    import zipfile
+    import zlib
+
+    members = {}
+    rows = []
+    offset = 0
+    headers = hashlib.sha256()
+    for name in sorted(item["files"]):
+        raw = (entry / name).read_bytes()
+        compressed = _raw_deflate_level1(raw)
+        crc32 = zlib.crc32(raw) & 0xFFFFFFFF
+        members[name] = {
+            "compressedBytes": len(compressed),
+            "compressedSha256": hashlib.sha256(compressed).hexdigest(),
+            "crc32": crc32,
+        }
+        encoded = name.encode("ascii")
+        local = struct.pack(
+            "<4s5H3I2H",
+            b"PK\x03\x04", 45, 0, zipfile.ZIP_DEFLATED, 0, 33,
+            crc32, 0xFFFFFFFF, 0xFFFFFFFF, len(encoded), 20,
+        ) + encoded + struct.pack("<HHQQ", 1, 16, len(raw), len(compressed))
+        central = struct.pack(
+            "<4s6H3I5H2I",
+            b"PK\x01\x02", (3 << 8) | 45, 45, 0, zipfile.ZIP_DEFLATED, 0, 33,
+            crc32, len(compressed), len(raw), len(encoded), 0, 0, 0, 0,
+            0o600 << 16, offset,
+        ) + encoded
+        headers.update(local)
+        rows.append((local, compressed, central))
+        offset += len(local) + len(compressed)
+    central_size = sum(len(row[2]) for row in rows)
+    trailer = struct.pack(
+        "<4s4H2IH", b"PK\x05\x06", 0, 0, len(rows), len(rows), central_size, offset, 0,
+    )
+    for row in rows:
+        headers.update(row[2])
+    headers.update(trailer)
+    return {
+        "members": members,
+        "zipBytes": offset + central_size + len(trailer),
+        "headersSha256": headers.hexdigest(),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -784,13 +847,13 @@ def parking_case(tmp_path, monkeypatch):
                 monkeypatch.setattr(op, "open_cache_readers", lambda keys: readers(keys, [Path("/proc/self")]))
                 monkeypatch.setattr(op, "live_fence", lambda run, keys, admission=None: _isolated_parking_fence(keys))
                 self.attestation_file = tmp_path / "admission-attestation.json"
-                self.admission_options = ["--margin-bytes", "65536", "--max-bytes", str(24 * 1024**3),
-                                          "--max-entries", "12000", "--min-age-days", "30",
+                self.admission_options = ["--margin-bytes", "65536", "--max-bytes", str(SOLVER_ADMISSION_MAX_BYTES),
+                                          "--max-entries", str(SOLVER_ADMISSION_MAX_ENTRIES), "--min-age-days", "30",
                                           "--parking-reserve-bytes", str(48 * 1024**3)]
 
             def admission_attest(self):
                 attestation = self.admission_cli("attest", *self.admission_options)
-                with self.attestation_file.open("x", opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+                with open(self.attestation_file, "x", opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
                     json.dump(attestation, out)
                 return attestation
 
@@ -820,6 +883,89 @@ def parking_case(tmp_path, monkeypatch):
 def _isolated_parking_fence(keys):
     from contextlib import nullcontext
     return nullcontext(lambda: None)
+
+
+def _assert_solver_admission_zip(archive_path: Path, entry: Path, item: dict, proof: dict) -> int:
+    """Authenticate final deflate bytes and every preflight-proven ZIP header."""
+    import hashlib
+    import struct
+    import zipfile
+    import zlib
+
+    assert proof == _expected_solver_admission_proof(entry, item)
+    compressed_bytes = 0
+    rows = []
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        infos = {info.filename: info for info in archive.infolist()}
+        assert set(infos) == set(item["files"])
+        assert [info.filename for info in archive.infolist()] == sorted(item["files"])
+        assert archive.testzip() is None
+        for name in sorted(item["files"]):
+            expected = item["files"][name]
+            raw = (entry / name).read_bytes()
+            compressed = _raw_deflate_level1(raw)
+            info = infos[name]
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+            assert info.file_size == len(raw) == expected["id"][4]
+            assert info.compress_size == len(compressed)
+            assert info.CRC == zlib.crc32(raw) & 0xFFFFFFFF
+            assert hashlib.sha256(raw).hexdigest() == expected["sha"]
+            assert info.header_offset >= 0
+            assert proof["members"][name] == {
+                "compressedBytes": len(compressed),
+                "compressedSha256": hashlib.sha256(compressed).hexdigest(),
+                "crc32": zlib.crc32(raw) & 0xFFFFFFFF,
+            }
+            with archive.open(info, "r") as source:
+                assert source.read() == raw
+            compressed_bytes += info.compress_size
+            rows.append((name, info, raw, compressed))
+
+    # Reconstruct the exact headers independently of ZipFile's decompressor.
+    # The operator's proof covers local headers, central headers, and end
+    # records, while the member digest above covers every retained deflate byte.
+    headers = hashlib.sha256()
+    offset = 0
+    with archive_path.open("rb") as archive:
+        central_headers = []
+        for name, info, raw, compressed in rows:
+            encoded = name.encode("ascii")
+            member = proof["members"][name]
+            local = struct.pack(
+                "<4s5H3I2H",
+                b"PK\x03\x04", 45, 0, zipfile.ZIP_DEFLATED, 0, 33,
+                member["crc32"], 0xFFFFFFFF, 0xFFFFFFFF, len(encoded), 20,
+            ) + encoded + struct.pack("<HHQQ", 1, 16, len(raw), len(compressed))
+            assert info.header_offset == offset
+            assert archive.read(len(local)) == local
+            headers.update(local)
+            assert archive.read(len(compressed)) == compressed
+            central_headers.append(
+                struct.pack(
+                    "<4s6H3I5H2I",
+                    b"PK\x01\x02", (3 << 8) | 45, 45, 0, zipfile.ZIP_DEFLATED, 0, 33,
+                    member["crc32"], len(compressed), len(raw), len(encoded), 0, 0, 0, 0,
+                    0o600 << 16, offset,
+                ) + encoded
+            )
+            offset += len(local) + len(compressed)
+        central_offset = offset
+        assert archive.tell() == central_offset
+        for central in central_headers:
+            assert archive.read(len(central)) == central
+            headers.update(central)
+        trailer = struct.pack(
+            "<4s4H2IH", b"PK\x05\x06", 0, 0, len(rows), len(rows),
+            sum(map(len, central_headers)), central_offset, 0,
+        )
+        assert archive.read(len(trailer)) == trailer
+        headers.update(trailer)
+        assert archive.read(1) == b""
+
+    assert proof["zipBytes"] == archive_path.stat().st_size == offset + sum(map(len, central_headers)) + len(trailer)
+    assert proof["headersSha256"] == headers.hexdigest()
+
+    return compressed_bytes
 
 
 def test_parking_roundtrip_budget_and_scientific_sidecars(parking_case, tmp_path):
@@ -972,6 +1118,9 @@ def test_parking_solver_admission_cli_roundtrip(parking_case, tmp_path):
     attestation = c.admission_attest()
     assert not c.run.exists(), "Read-only attestation must allow a not-yet-created run directory"
     assert attestation["issues"] == []
+    assert attestation["limits"]["maxBytes"] == SOLVER_ADMISSION_MAX_BYTES
+    assert attestation["limits"]["maxEntries"] == SOLVER_ADMISSION_MAX_ENTRIES
+    assert attestation["limits"]["minAgeDays"] == 30
     binding = attestation["guard"]["binding"]
     assert binding["worker"] == c.owner
     for name, path in {"volume": c.root.parent, "cache": c.root, "namespace": c.root / c.op.NAMESPACE}.items():
@@ -981,11 +1130,21 @@ def test_parking_solver_admission_cli_roundtrip(parking_case, tmp_path):
     assert attestation["payloadBytes"] == c.item["payload"]
     assert attestation["entryCount"] == len(attestation["entries"]) == 1
     assert attestation["memberCount"] == len(c.item["files"])
+    assert attestation["compression"]["method"] == "ZIP_DEFLATED"
+    assert attestation["compression"]["level"] == 1
+    assert attestation["compression"]["wbits"] == -15
     attested = attestation["entries"][0]
     assert attested["entry"] == str(c.op.NAMESPACE / c.key)
     assert attested["manifestSha256"] == hashlib.sha256((c.entry / "manifest.json").read_bytes()).hexdigest()
     assert attested["inventory"] == c.item
     assert attested["memberCount"] == len(c.item["files"])
+    assert set(attestation["zipProofs"]) == {c.key}
+    admission_proof = attestation["zipProofs"][c.key]
+    assert set(admission_proof) == {"members", "zipBytes", "headersSha256"}
+    assert set(admission_proof["members"]) == set(c.item["files"])
+    assert admission_proof == _expected_solver_admission_proof(c.entry, c.item)
+    assert attestation["compressedZipBytes"] == admission_proof["zipBytes"]
+    assert attestation["parkingCeiling"] > admission_proof["zipBytes"]
     c.op.exact(c.entry, c.item, hashes=True)
     c.assert_preserved()
 
@@ -1000,8 +1159,16 @@ def test_parking_solver_admission_cli_roundtrip(parking_case, tmp_path):
     assert "solver-admission" in json.dumps(plan)
     assert plan["entries"] == [c.item]
     assert plan["attestation"] == hashlib.sha256(c.attestation_file.read_bytes()).hexdigest()
+    assert plan["compression"] == attestation["compression"]
+    assert plan["zipProofs"][c.key] == admission_proof
     assert c.run.stat().st_dev != c.root.stat().st_dev
-    c.op.verified_zip(c.run / (c.key + ".zip"), c.item)
+    archive = c.run / (c.key + ".zip")
+    compressed_bytes = _assert_solver_admission_zip(archive, c.entry, c.item, admission_proof)
+    assert compressed_bytes < c.item["payload"]
+    receipt = c.op.read(c.run / "prepared.json")
+    assert admission_proof["zipBytes"] == receipt["zipBytes"] == archive.stat().st_size
+    assert receipt["zipBytes"] >= compressed_bytes
+    assert plan["parkingCeiling"] >= receipt["zipBytes"]
     original_receipt = (c.run / "prepared.json").read_bytes()
     assert c.admission_action("prepare")["reusedSealedCopy"]
     assert (c.run / "prepared.json").read_bytes() == original_receipt
@@ -1046,8 +1213,8 @@ def test_parking_solver_admission_strict_95_percent_and_no_warm_copy(parking_cas
 
 @pytest.mark.parametrize("option,value", [
     ("--margin-bytes", 12 * 1024**3 + 1),
-    ("--max-bytes", 24 * 1024**3 + 1),
-    ("--max-entries", 12001),
+    ("--max-bytes", SOLVER_ADMISSION_MAX_BYTES + 1),
+    ("--max-entries", SOLVER_ADMISSION_MAX_ENTRIES + 1),
     ("--min-age-days", 29.999),
     ("--parking-reserve-bytes", 48 * 1024**3 - 1),
 ])
@@ -1159,6 +1326,35 @@ def test_parking_solver_admission_excludes_active_and_young_meshes(parking_case)
     c.op.same_restored(c.root / c.op.NAMESPACE / eligible["key"], eligible)
 
 
+def test_parking_solver_admission_refuses_when_no_mesh_is_eligible(parking_case):
+    c = parking_case
+    c.setup_admission()
+    active = c.add_mesh("b" * 64, mtime_ns=c.item["lru"] + 1)
+    c.scope.update(meshKeys=[c.key, active["key"]], tasks=1)
+    c.block_admission()
+    with pytest.raises(ValueError):
+        c.admission_attest()
+    assert not c.run.exists() and not c.attestation_file.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.op.exact(c.root / c.op.NAMESPACE / active["key"], active, hashes=True)
+    c.assert_preserved()
+
+
+def test_parking_solver_admission_refuses_a_partial_cold_page(parking_case):
+    c = parking_case
+    c.setup_admission()
+    active = c.add_mesh("b" * 64, mtime_ns=c.item["lru"] + 1)
+    c.scope.update(meshKeys=[active["key"]], tasks=1)
+    total = 64 * 1024**2
+    c.set_space(total // 20 - c.item["allocated"] - 65536, total)
+    with pytest.raises(ValueError):
+        c.admission_attest()
+    assert not c.run.exists() and not c.attestation_file.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.op.exact(c.root / c.op.NAMESPACE / active["key"], active, hashes=True)
+    c.assert_preserved()
+
+
 def test_parking_solver_admission_all_attested_retires_only_the_fresh_prefix(parking_case):
     c = parking_case
     c.setup_admission()
@@ -1169,6 +1365,23 @@ def test_parking_solver_admission_all_attested_retires_only_the_fresh_prefix(par
     assert c.admission_action("plan")["entries"] == 1
     assert c.admission_action("prepare", "--all-attested")["verifiedEntries"] == 2
     assert {p.stem for p in c.run.glob("*.zip")} == {c.key, second["key"]}
+    plan = c.op.load_prepared(c.run)
+    spare_archive = c.run / (second["key"] + ".zip")
+    spare_bytes = spare_archive.read_bytes()
+    spare_archive.write_bytes(spare_bytes + b"unproved trailing bytes")
+    with pytest.raises(ValueError):
+        c.admission_action("park")
+    assert c.entry.exists() and (c.root / c.op.NAMESPACE / second["key"]).exists()
+    assert not (c.run / "retiring.json").exists()
+    spare_archive.write_bytes(spare_bytes)
+    for item in (c.item, second):
+        _assert_solver_admission_zip(
+            c.run / (item["key"] + ".zip"),
+            c.root / c.op.NAMESPACE / item["key"],
+            item,
+            plan["zipProofs"][item["key"]],
+        )
+    c.scope.update(meshKeys=[second["key"]], tasks=1)
     assert c.admission_action("park")["parkedEntries"] == 1
     assert not c.entry.exists()
     c.op.exact(c.root / c.op.NAMESPACE / second["key"], second, hashes=True)
@@ -1215,7 +1428,26 @@ def test_parking_solver_admission_preserves_48_gib_parking_floor(parking_case, a
     assert not (c.run / "retiring.json").exists()
 
 
-@pytest.mark.parametrize("change", ["entry-count", "member-count", "bytes-read", "manifest-sha", "issues", "legacy-kind"])
+def test_parking_solver_admission_refuses_a_compressed_page_over_the_parking_ceiling(parking_case):
+    c = parking_case
+    c.setup_admission()
+    c.block_admission()
+    c.admission_attest()
+    planned = c.admission_action("plan")
+    assert planned["entries"] == 1 and planned["parkingCeiling"] > 0
+    c.set_parking_space(48 * 1024**3 + planned["parkingCeiling"] - 1)
+    with pytest.raises(ValueError):
+        c.admission_action("prepare", "--all-attested")
+    assert not c.run.exists()
+    c.op.exact(c.entry, c.item, hashes=True)
+    c.assert_preserved()
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["entry-count", "member-count", "bytes-read", "manifest-sha", "issues", "legacy-kind",
+     "compression", "compressed-bytes", "headers-sha"],
+)
 def test_parking_solver_admission_refuses_incomplete_or_unbound_attestation(parking_case, change):
     c = parking_case
     c.setup_admission()
@@ -1232,8 +1464,15 @@ def test_parking_solver_admission_refuses_incomplete_or_unbound_attestation(park
         attestation["entries"][0]["manifestSha256"] = "0" * 64
     elif change == "issues":
         attestation["issues"] = ["incomplete source"]
-    else:
+    elif change == "legacy-kind":
         attestation["kind"] = "report-rewrite-source-attestation"
+    elif change == "compression":
+        attestation["compression"]["level"] = 9
+    elif change == "compressed-bytes":
+        member = next(iter(attestation["zipProofs"][c.key]["members"].values()))
+        member["compressedBytes"] += 1
+    else:
+        attestation["zipProofs"][c.key]["headersSha256"] = "0" * 64
     c.attestation_file.write_text(json.dumps(attestation))
     with pytest.raises(ValueError):
         c.admission_action("prepare")
