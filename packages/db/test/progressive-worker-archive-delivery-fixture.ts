@@ -112,23 +112,33 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       await connection.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
         SELECT * FROM public.progressive_worker_reports WHERE sim_job_id=${executionId}::uuid`);
       const archived = await archiveReportFixture(connection, "worker", executionId, Number(source.sequence));
+      const readerScopes: Array<"wrapped-delivery" | "ordinary-reclaim"> = [];
       const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, readerDb: DB,
         delivery?: { deadlineAtMs: number }) => {
-        // Delivery readers receive the cancellable wrapper over this transaction.
+        // The helper must preserve the same transaction in both scopes. Delivery
+        // receives its cancellable prototype wrapper, while ordinary reclaim
+        // deliberately receives the original transaction outside that scope.
         expect(
           readerDb === workerReportDeliveryReadDatabase(connection),
-          "archive report reader must use the cancellable transaction wrapper",
+          "archive report reader must retain the transaction identity in its current scope",
         ).toBe(true);
-        expect(
-          Object.getPrototypeOf(readerDb) === connection,
-          "archive report reader wrapper must retain the transaction identity",
-        ).toBe(true);
+        if (readerDb === connection) {
+          readerScopes.push("ordinary-reclaim");
+          if (delivery !== undefined)
+            expect(delivery.deadlineAtMs, "ordinary reclaim reader deadline").toBeGreaterThan(Date.now());
+        } else {
+          readerScopes.push("wrapped-delivery");
+          expect(
+            Object.getPrototypeOf(readerDb) === connection,
+            "wrapped archive report reader must retain the transaction identity",
+          ).toBe(true);
+          expect(delivery?.deadlineAtMs, "wrapped delivery reader deadline").toBeGreaterThan(Date.now());
+        }
         expect(identity).toMatchObject({
           sourceKind: "worker", executionId, sequence: Number(source.sequence),
           signature: archived.contentSignature, generation: "7",
           reportSha256: archived.proof.sha256, reportByteSize: archived.proof.byteSize,
         });
-        expect(delivery?.deadlineAtMs).toBeGreaterThan(Date.now());
         return archived.text;
       });
       installProgressiveReportArchiveReader({ read });
@@ -585,6 +595,10 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         fulfilled: 0,
         valid: false,
       });
+      const wrappedSendReadCount = readerScopes.length;
+      expect(readerScopes.length, "wrapped archive send must read its report").toBeGreaterThan(0);
+      expect(readerScopes.slice(0, wrappedSendReadCount).every((scope) => scope === "wrapped-delivery"),
+        "archive send report reads must stay inside the delivery scope").toBe(true);
       const [settings] = await connection.execute(
         sql`SELECT upstream_base_url FROM sync_api_settings WHERE id=1`,
       );
@@ -748,6 +762,10 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         const [protectedOriginal] = await connection.execute(sql`SELECT completed_at,last_error FROM progressive_worker_archive_reclaims
           WHERE sim_job_id=${executionId}::uuid`);
         expect(protectedOriginal).toMatchObject({completed_at:null,last_error:"Historical raw gateway owns this execution"});
+        expect(readerScopes.slice(wrappedSendReadCount),
+          "ordinary reclaim must read outside the delivery scope").toContain("ordinary-reclaim");
+        expect(readerScopes.slice(wrappedSendReadCount).every((scope) => scope === "ordinary-reclaim"),
+          "ordinary reclaim report reads must stay unwrapped").toBe(true);
         expect(engineReclaims).toBe(0);
         const due = () => connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET retry_after=clock_timestamp()-interval '1 second'
           WHERE sim_job_id=${executionId}::uuid`);
