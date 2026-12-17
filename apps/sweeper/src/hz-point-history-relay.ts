@@ -158,9 +158,8 @@ export class HistorySshEndpoint {
         if (
           category === "transport" &&
           response.error.retryable === true &&
-          /^(worker_(hello|status|scan|prepare|apply)|attempt_(bound|page|pending|prepare|stage|replay|commit|confirm|restore|science|catalog)|original_(bound|inventory|prepare|register))_(lock_timeout|serialization|deadlock)$/.test(
-            operation,
-          )
+          ((operation === "attempt_replay_ingest_active" && request.operation === "replay") ||
+            /^(worker_(hello|status|scan|prepare|apply)|attempt_(bound|page|pending|prepare|stage|replay|commit|confirm|restore|science|catalog)|original_(bound|inventory|prepare|register))_(lock_timeout|serialization|deadlock)$/.test(operation))
         )
           throw new HistoryOperationError(operation, "database_busy", true);
         throw new HistoryOperationError(

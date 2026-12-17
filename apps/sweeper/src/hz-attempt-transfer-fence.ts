@@ -74,6 +74,15 @@ export function hzAttemptRpcFailure(operation: string, error: unknown) {
       category: "transport",
       retryable: true,
     };
+  // Keep the existing transport wire category for older readers. The exact
+  // operation lets current readers recover the proven ingest-busy category.
+  if (
+    operation === "attempt_replay" &&
+    error instanceof HistoryOperationError &&
+    error.operation === "attempt_replay_ingest_active" &&
+    error.category === "database_busy" && error.retryable
+  )
+    return { operation: error.operation, category: "transport", retryable: true };
   if (
     error instanceof HistoryOperationError &&
     error.category === "transfer_paused"
