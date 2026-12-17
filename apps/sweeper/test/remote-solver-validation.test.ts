@@ -7197,12 +7197,12 @@ describe("remote solver push validation regressions", () => {
           if (step === "receipt") {
             const response = await transport(input, init);
             const json = response.json.bind(response);
-            response.json = async () => {
+            vi.spyOn(response, "json").mockImplementation(async () => {
               const body = await json();
               opened();
               await lateResponse;
               return body; // A transport may return valid custody after abort.
-            };
+            });
             return response;
           }
           if (step === "upload" || step === "manifest") {
