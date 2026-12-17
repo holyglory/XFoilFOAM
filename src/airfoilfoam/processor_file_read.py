@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import errno
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -32,6 +33,51 @@ _SOURCE_ORDER = ("instanceId", "solverId", "engineJobId", "planSha256", "readbac
 _PIN_ORDER = ("scopeSha256", "receiptSha256", "generation", "proofGeneration")
 _DIGESTS = {"requestSha256", "sourceSha256", "scopeSha256", "receiptSha256",
             "manifestSha256", "archiveSha256", "memberSetSha256"}
+PREFLIGHT_HEADER = b"x-processor-working-file-preflight"
+_PREFLIGHT = re.compile(
+    r"v1\.([0-9a-f]{64})\.([1-9][0-9]{12})\.([0-9a-f]{64})\.([0-9a-f]{64})\.([0-9a-f]{64})")
+
+
+def _preflight_parts(job, rel, value, token):
+    """Authenticate the exact challenge before touching original or cloud files."""
+    match = _PREFLIGHT.fullmatch(value) if type(value) is str else None
+    if not token or match is None:
+        raise HTTPException(401, "Valid processor working-file preflight required")
+    parts = match.groups()
+    expires = int(parts[1])
+    now = time.time_ns() // 1_000_000
+    if not 0 < expires - now <= 180_000:
+        raise HTTPException(401, "Processor working-file preflight expired or invalid")
+    message = "\n".join(("closed-hz-processor-read-v1", job, rel, *parts[:4]))
+    expected = hmac.new(token.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(parts[4], expected):
+        raise HTTPException(401, "Valid processor working-file preflight required")
+    return parts[:4]
+
+
+def validate_preflight_request(scope, job, rel, token):
+    """Admit only one literal GET mode; the route checks its existing bearer first."""
+    try:
+        headers = {}
+        for name, value in scope["headers"]:
+            name = name.lower()
+            custody.require(name not in headers, "duplicate processor read header")
+            headers[name] = value
+            if name != PREFLIGHT_HEADER:
+                custody.require(b"preflight" not in name and b"proof" not in name
+                                and not name.startswith((b"x-processor-working-file-", b"x-historical-raw-"))
+                                and name not in {b"range", b"if-range", b"content-range", b"x-content-sha256",
+                                                 b"x-gcs-generation", b"x-working-file-plan"},
+                                "mixed processor read mode")
+        custody.require(scope["method"] == "GET" and not scope.get("query_string")
+                        and probe.UUID.fullmatch(job) and rel.isascii() and _case_path(rel) is not None
+                        and scope.get("raw_path") == f"/jobs/{job}/files/{rel}".encode("ascii"),
+                        "noncanonical processor read request")
+        value = headers[PREFLIGHT_HEADER].decode("ascii")
+        _preflight_parts(job, rel, value, token)
+        return value
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "Invalid processor working-file preflight request") from None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -167,22 +213,28 @@ def _path_snapshot(root, parts):
         return tuple(result)
 
 
-def original_processor_file(root: Path, rel: str, target: Path, settings):
+def original_processor_file(root: Path, rel: str, target: Path, settings, *, preflight=None):
     """Force an exact registered remote read, even when the local member exists."""
     try:
+        token = settings.control_plane_token
+        challenge = _preflight_parts(root.name, rel, preflight, token) if preflight is not None else None
         case = _case_path(rel)
         if case is None:
+            if challenge is not None:
+                raise HTTPException(404, "Registered processor working-file member unavailable")
             return None
-        custody.require(probe.UUID.fullmatch(root.name) and root / rel == target, "processor job or path differs")
+        custody.require(probe.UUID.fullmatch(root.name) and root / rel == target
+                        and (challenge is None or rel.isascii()), "processor job or path differs")
         data_root = Path(settings.data_dir)
         probe._absolute(data_root)
         probe._absolute(root)
         custody.require(root == data_root / "jobs" / root.name, "processor job is outside solver data")
-        snapshot = _path_snapshot(root, rel.split("/"))
-        token = settings.control_plane_token
         if not token:
             return None
+        snapshot = _path_snapshot(root, rel.split("/"))
         deadline = time.monotonic() + probe.DEADLINE_SECONDS
+        if challenge is not None:
+            deadline = min(deadline, time.monotonic() + (int(challenge[1]) - time.time_ns() // 1_000_000) / 1000)
         with ExitStack() as lease:
             if not _COLD_READ.acquire(blocking=False):
                 raise HTTPException(503, "Processor working-file restore is busy", headers={"Retry-After": "2"})
@@ -192,9 +244,16 @@ def original_processor_file(root: Path, rel: str, target: Path, settings):
             except HTTPError as exc:
                 if exc.code == 404:
                     exc.close()
+                    if challenge is not None:
+                        raise HTTPException(409, "Registered processor working-file source unavailable") from None
                     return None
                 raise
             pins = before["pins"]
+            if challenge is not None:
+                custody.require(before["proof"]["requestSha256"] == challenge[2]
+                                and before["authoritySha256"] == challenge[3],
+                                "processor preflight registration differs")
+                _preflight_parts(root.name, rel, preflight, token)
             with _post("/source", pins, token, deadline, 120) as response:
                 stream = _FrameStream(response, deadline)
                 restored = lease.enter_context(probe.restored_processor_frame(stream, pins, data_root=data_root))
@@ -205,6 +264,8 @@ def original_processor_file(root: Path, rel: str, target: Path, settings):
                             "processor registration or control-plane binding changed")
             rows = [row for row in restored.manifest["files"] if row["path"] == rel]
             if not rows:
+                if challenge is not None:
+                    raise HTTPException(404, "Registered processor working-file member unavailable")
                 return None
             custody.require(len(rows) == 1, "ambiguous registered processor member")
             row = rows[0]
@@ -219,6 +280,11 @@ def original_processor_file(root: Path, rel: str, target: Path, settings):
 
             def check():
                 try:
+                    if challenge is not None:
+                        _preflight_parts(root.name, rel, preflight, token)
+                        _check_deadline(deadline)
+                        custody.require(settings.control_plane_token == token,
+                                        "processor control-plane binding changed")
                     custody.require(_path_snapshot(root, rel.split("/")) == snapshot
                                     and _path_snapshot(restored.directory, rel.split("/")) == restored_snapshot
                                     and custody._identity(os.fstat(descriptor)) == custody._identity(info),
@@ -228,11 +294,23 @@ def original_processor_file(root: Path, rel: str, target: Path, settings):
 
             check()
             _check_deadline(deadline)
+            headers = {"x-content-sha256": row["sha256"], "x-gcs-generation": pins["generation"],
+                       "x-working-file-plan": pins["source"]["planSha256"]}
+            if challenge is not None:
+                facts = (row["sha256"], str(info.st_size), pins["generation"], pins["source"]["planSha256"])
+                message = "\n".join(("closed-hz-processor-bytes-v1", root.name, rel,
+                                     challenge[0], challenge[1], restored.proof["requestSha256"],
+                                     after["authoritySha256"], *facts))
+                headers.update({"x-processor-working-file-proof": hmac.new(
+                    token.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest(),
+                    "cache-control": "private,no-store", "content-length": str(info.st_size)})
             result = _leased_response_class()(Path(f"/proc/self/fd/{descriptor}"), lease=lease, check=check, stat_result=info,
                                     teardown_detail="Processor working-file scratch teardown refused",
-                                    media_type=mimetypes.guess_type(target.name)[0] or "application/octet-stream",
-                                    headers={"x-content-sha256": row["sha256"], "x-gcs-generation": pins["generation"],
-                                             "x-working-file-plan": pins["source"]["planSha256"]})
+                                    media_type="application/octet-stream" if challenge is not None else (
+                                        mimetypes.guess_type(target.name)[0] or "application/octet-stream"),
+                                    headers=headers)
+            if challenge is not None and "accept-ranges" in result.headers:
+                del result.headers["accept-ranges"]
             result.lease = lease.pop_all()
             return result
     except HTTPError as exc:

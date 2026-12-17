@@ -5,6 +5,7 @@ import {
   solverDirectLifecycleSql,
   solverLocalExecutionSql,
   solverCpuReservationSql,
+  solverCpuReservedJobIdsSql,
 } from "@aerodb/db";
 import {
   EngineError,
@@ -12,6 +13,8 @@ import {
   type EngineMaintenanceDiskResponse,
 } from "@aerodb/engine-client";
 import { statfs } from "node:fs/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { performance } from "node:perf_hooks";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 
 import { cancelJobAndReleaseClaims, type SimJobRow } from "./reconcile";
@@ -20,8 +23,10 @@ import {
   diskCaseReserve,
   exactDiskCaseReserve,
   queuedDiskExposure,
+  queuedJobReserve,
   unknownDiskJobReserve,
 } from "./queued-disk-exposure";
+import { configuredDeploymentRole } from "./config";
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -80,6 +85,54 @@ export interface DiskAdmissionDecision {
   usedPct: number | null;
   freeBytes: number | null;
   requiredFreeBytes: number | null;
+  /** Consider one remote candidate; this is never permission to submit it. */
+  candidateFallbackEligible?: boolean;
+}
+
+/** Stable identities and ownership are mandatory for the narrower remote gate. */
+export interface CandidateDiskJob extends LocalDiskJob {
+  id: string;
+  status: string;
+  engineState: string | null;
+  engineJobId: string | null;
+  reserved: boolean;
+}
+
+export interface CandidateDiskScope {
+  activeJobs: readonly CandidateDiskJob[];
+  queuedJobs: readonly CandidateDiskJob[];
+  /** False when either bounded read could have omitted an exposure. */
+  complete: boolean;
+}
+
+export const DISK_ADMISSION_WAIT_MS = 5_000;
+export const DISK_ADMISSION_READ_WAIT_MS = 20_000;
+
+interface RemoteDiskAdmissionPass {
+  fallback: boolean;
+  attempted: boolean;
+}
+const remoteDiskAdmissionPass = new AsyncLocalStorage<RemoteDiskAdmissionPass>();
+
+/** Propagates one pass's budget through progressive, legacy and recovery calls. */
+export function withRemoteDiskAdmissionPass<Value>(fallback: boolean, operation: () => Promise<Value>): Promise<Value> {
+  return remoteDiskAdmissionPass.run({ fallback, attempted: false }, operation);
+}
+
+export function remoteDiskCandidateAttempted(): boolean {
+  return remoteDiskAdmissionPass.getStore()?.attempted ?? false;
+}
+
+function resolvedDiskConfig(config: DiskAdmissionConfig): DiskAdmissionConfig {
+  return {
+    ...config,
+    ransCaseReserveBytes:
+      config.ransCaseReserveBytes ?? DEFAULT_DISK_RANS_CASE_RESERVE_BYTES,
+    precalcCaseReserveBytes:
+      config.precalcCaseReserveBytes ?? DEFAULT_DISK_PRECALC_CASE_RESERVE_BYTES,
+    fullCaseReserveBytes:
+      config.fullCaseReserveBytes ?? DEFAULT_DISK_FULL_CASE_RESERVE_BYTES,
+  };
 }
 
 export function diskPressureEmergencyFromEnv(): number {
@@ -274,6 +327,152 @@ export function queuedDiskJobScope() {
   );
 }
 
+function activeDiskJobScope() {
+  return and(
+    solverLocalExecutionSql(),
+    or(
+      sql`${simJobs.id} IN (${solverCpuReservedJobIdsSql()})`,
+      inArray(simJobs.status, ["submitted", "running", "ingesting"]),
+      // Stop proof releases CPU ownership, not the remaining packaging work.
+      and(
+        isNull(simJobs.ingestedAt),
+        isNull(simJobs.strippedAt),
+        sql`(${simJobs.engineJobId} IS NOT NULL OR ${simJobs.submittedAt} IS NOT NULL)`,
+      ),
+      inArray(simJobs.engineState, [
+        "submitting", "submission_cancel_pending", "submission_identity_conflict",
+        "cancelling", "cancel_pending",
+        "pending", "running",
+      ]),
+    ),
+  );
+}
+
+/** Geometry-free projection; retain every hint used by the exact shape proof. */
+function diskRequestProjection() {
+  return sql<Record<string, unknown>>`jsonb_build_object(
+    'uransFidelity', ${simJobs.requestPayload}->'uransFidelity',
+    'remoteProgressiveExecution', ${simJobs.requestPayload}->'remoteProgressiveExecution'->'scope',
+    'engineRequest', jsonb_build_object(
+      'solver', ${simJobs.requestPayload}#>'{engineRequest,solver}',
+      'aoa', ${simJobs.requestPayload}#>'{engineRequest,aoa}',
+      'chord_lengths', ${simJobs.requestPayload}#>'{engineRequest,chord_lengths}',
+      'speeds', ${simJobs.requestPayload}#>'{engineRequest,speeds}',
+      'execution_id', ${simJobs.requestPayload}#>'{engineRequest,execution_id}',
+      'continue_from', ${simJobs.requestPayload}#>'{engineRequest,continue_from}',
+      'budget_override_s', ${simJobs.requestPayload}#>'{engineRequest,budget_override_s}',
+      'corrective_tail_periods', ${simJobs.requestPayload}#>'{engineRequest,corrective_tail_periods}'))`;
+}
+
+/** Call on the permit's connection. Overflow is evidence of an incomplete read. */
+export async function loadCandidateDiskAdmissionScope(db: DB): Promise<CandidateDiskScope> {
+  // One statement snapshot prevents progress between reads from hiding a row
+  // which moved from the queue into a durable reservation. Unknown ownership
+  // remains in the queue and fails proof instead of disappearing from scope.
+  const rows = (await db.execute(sql`
+    WITH disk_scope AS MATERIALIZED (
+      SELECT ${simJobs.id} AS id, ${simJobs.status} AS status,
+        ${simJobs.engineState} AS "engineState", ${simJobs.engineJobId} AS "engineJobId",
+        ${simJobs.totalCases} AS "totalCases", ${simJobs.completedCases} AS "completedCases",
+        ${simJobs.admissionCpuSlots} AS "admissionCpuSlots",
+        ${diskRequestProjection()} AS "requestPayload",
+        (${simJobs.id} IN (${solverCpuReservedJobIdsSql()})) AS reserved,
+        coalesce(${activeDiskJobScope()}, false) AS active
+      FROM ${simJobs}
+      WHERE ${solverLocalExecutionSql()}
+        AND (${simJobs.status} = 'pending' OR coalesce(${activeDiskJobScope()}, false))
+    ), active_disk_jobs AS (
+      SELECT * FROM disk_scope WHERE active LIMIT ${MAX_FORECAST_QUEUE_JOBS + 1}
+    ), queued_disk_jobs AS (
+      SELECT * FROM disk_scope WHERE NOT active LIMIT ${MAX_FORECAST_QUEUE_JOBS + 1}
+    )
+    SELECT * FROM active_disk_jobs UNION ALL SELECT * FROM queued_disk_jobs
+  `)) as unknown as Array<CandidateDiskJob & { active: boolean }>;
+  const activeJobs = rows.filter(job => job.active);
+  const queuedJobs = rows.filter(job => !job.active);
+  return {
+    activeJobs, queuedJobs,
+    complete: activeJobs.length <= MAX_FORECAST_QUEUE_JOBS && queuedJobs.length <= MAX_FORECAST_QUEUE_JOBS,
+  };
+}
+
+function candidateScopeError(scope: CandidateDiskScope, config: DiskAdmissionConfig): string | null {
+  if (!scope.complete || scope.activeJobs.length > MAX_FORECAST_QUEUE_JOBS ||
+      scope.queuedJobs.length > MAX_FORECAST_QUEUE_JOBS)
+    return "the complete local disk scope could not be proved within the 4,096-row bound";
+  const ids = new Set<string>();
+  for (const job of [...scope.activeJobs, ...scope.queuedJobs]) {
+    if (!job.id || ids.has(job.id)) return "local disk ownership is ambiguous";
+    ids.add(job.id);
+    if (!Number.isSafeInteger(job.admissionCpuSlots) || (job.admissionCpuSlots ?? 0) < 1 ||
+        typeof job.reserved !== "boolean" || job.engineState === "submission_identity_conflict" ||
+        job.engineState === "submission_cancel_pending")
+      return "local disk ownership or planned CPU slots are unknown";
+    if (exactDiskCaseReserve(job, config) === null)
+      return "an active or queued local job has unknown disk exposure";
+    const remoteScope = objectPayload(job.requestPayload)?.remoteProgressiveExecution;
+    const executionId = objectPayload(objectPayload(job.requestPayload)?.engineRequest)?.execution_id;
+    if ((executionId != null && executionId !== job.id) ||
+        (remoteScope != null && executionId !== job.id) ||
+        (executionId != null && job.engineJobId != null && job.engineJobId !== executionId))
+      return "an assigned execution has conflicting engine ownership";
+  }
+  for (const job of scope.queuedJobs) {
+    if (job.status !== "pending" || job.engineState !== null || job.engineJobId !== null ||
+        job.reserved || queuedJobReserve(job, config) === null)
+      return "a queued local job has unknown exposure or engine ownership";
+  }
+  for (const job of scope.activeJobs) {
+    if (job.status === "pending") {
+      if (!job.reserved || job.engineJobId !== null ||
+          (job.engineState !== null && job.engineState !== "submitting"))
+        return "an in-flight local job has ambiguous engine ownership";
+    } else if (job.engineJobId === null) {
+      return "an active local job has no exact engine owner";
+    }
+  }
+  return null;
+}
+
+/** Whole-job reserve, independent of CPU concurrency; the candidate is counted once. */
+export function evaluateCandidateDiskAdmission(
+  disk: EngineMaintenanceDiskResponse,
+  scope: CandidateDiskScope,
+  candidateJobId: string,
+  config: DiskAdmissionConfig = diskAdmissionConfigFromEnv(),
+): DiskAdmissionDecision {
+  try {
+    const resolved = resolvedDiskConfig(config);
+    if (!Number.isFinite(resolved.maxUsedPct) || resolved.maxUsedPct <= 0 || resolved.maxUsedPct >= 100 ||
+        [resolved.minFreeBytes, resolved.jobReserveBytes, resolved.idleSlotReserveBytes,
+          resolved.ransCaseReserveBytes, resolved.precalcCaseReserveBytes, resolved.fullCaseReserveBytes]
+          .some(value => !Number.isSafeInteger(value) || (value ?? 0) <= 0) ||
+        !Number.isSafeInteger(disk.free_bytes) || !Number.isSafeInteger(disk.total_bytes) || disk.free_bytes > disk.total_bytes)
+      return { allowed: false, reason: "Storage admission stopped: disk bounds are invalid.",
+        usedPct: null, freeBytes: null, requiredFreeBytes: null };
+    const proofError = candidateScopeError(scope, resolved);
+    const candidate = [...scope.activeJobs, ...scope.queuedJobs].find(job => job.id === candidateJobId);
+    const bytes = candidate ? queuedJobReserve(candidate, resolved) : null;
+    if (proofError || !candidate || bytes === null || candidate.status !== "pending" ||
+        candidate.engineJobId !== null || (candidate.engineState !== null && candidate.engineState !== "submitting"))
+      return {
+        allowed: false, reason: `Storage admission stopped: ${proofError ?? "the exact pending candidate request is unavailable"}.`,
+        usedPct: null, freeBytes: null, requiredFreeBytes: null,
+      };
+    const exposure = diskAdmissionExposureForJobs(
+      scope.activeJobs.filter(job => job.id !== candidateJobId), resolved,
+    );
+    const decision = evaluateDiskAdmission(disk, { ...exposure, idleLocalReservedBytes: bytes }, resolved);
+    if (decision.requiredFreeBytes !== null && !Number.isSafeInteger(decision.requiredFreeBytes))
+      return { ...decision, allowed: false, reason: "Storage admission stopped: the whole-job requirement exceeds finite bounds." };
+    if (decision.allowed && disk.free_bytes <= decision.requiredFreeBytes!)
+      return { ...decision, allowed: false, reason: "Storage admission stopped: free bytes must strictly exceed the whole-job requirement." };
+    return decision;
+  } catch (error) {
+    return unavailableDiskDecision(error);
+  }
+}
+
 export async function loadDiskAdmissionExposure(
   db: DB,
   config: DiskAdmissionConfig = diskAdmissionConfigFromEnv(),
@@ -287,22 +486,7 @@ export async function loadDiskAdmissionExposure(
         admissionCpuSlots: simJobs.admissionCpuSlots,
       })
       .from(simJobs)
-      .where(
-        and(
-          solverLocalExecutionSql(),
-          or(
-            inArray(simJobs.status, ["submitted", "running", "ingesting"]),
-            and(
-              eq(simJobs.status, "pending"),
-              eq(simJobs.engineState, "submitting"),
-            ),
-            and(
-              eq(simJobs.status, "cancelled"),
-              inArray(simJobs.engineState, ["cancelling", "cancel_pending"]),
-            ),
-          ),
-        ),
-      ),
+      .where(activeDiskJobScope()),
     db
       .select({
         cpuSlots: sweeperState.cpuSlots,
@@ -476,6 +660,128 @@ export function evaluateDiskAdmission(
 
 let lastLoggedReason: string | null | undefined;
 let lastDiskMeasurementFallback: string | null | undefined;
+const pendingDiskMeasurements = new WeakMap<EngineClient, Promise<EngineMaintenanceDiskResponse>>();
+const pendingDiskReads = new WeakMap<DB, Promise<DiskAdmissionDecision>>();
+
+/** Loop-level reads do not own the submission lock, but still have finite waits. */
+async function boundedDiskAdmissionRead(db: DB, engine: EngineClient): Promise<DiskAdmissionDecision> {
+  if (pendingDiskReads.has(db)) throw new Error("a previous disk scope read is still in flight");
+  const deadline = performance.now() + DISK_ADMISSION_READ_WAIT_MS;
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pending = db.transaction(async rawTx => {
+    const tx = rawTx as unknown as DB;
+    if (expired || performance.now() >= deadline) throw new Error("disk scope read timed out");
+    await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+    const config = diskAdmissionConfigFromEnv();
+    const scope = configuredDeploymentRole() === "remote-solver"
+      ? await loadCandidateDiskAdmissionScope(tx) : null;
+    const exposure = await loadDiskAdmissionExposure(tx, config);
+    if (expired || performance.now() >= deadline) throw new Error("disk scope read timed out");
+    const disk = await freshMeasuredDisk(engine);
+    if (expired || performance.now() >= deadline) throw new Error("disk scope read timed out");
+    const decision = evaluateDiskAdmission(disk, exposure, config);
+    if (!decision.allowed && scope)
+      decision.candidateFallbackEligible = candidateFallbackEligible(disk, scope, config);
+    return decision;
+  });
+  pendingDiskReads.set(db, pending);
+  const release = () => {
+    if (pendingDiskReads.get(db) === pending) pendingDiskReads.delete(db);
+  };
+  void pending.then(release, release);
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error("disk scope read timed out"));
+        }, DISK_ADMISSION_READ_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** A timed-out probe still owns its slot until its underlying work settles. */
+async function freshMeasuredDisk(engine: EngineClient): Promise<EngineMaintenanceDiskResponse> {
+  if (pendingDiskMeasurements.has(engine))
+    throw new Error("a previous disk measurement is still in flight");
+  const pending = measuredDisk(engine);
+  pendingDiskMeasurements.set(engine, pending);
+  const release = () => {
+    if (pendingDiskMeasurements.get(engine) === pending) pendingDiskMeasurements.delete(engine);
+  };
+  void pending.then(release, release);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("disk measurement timed out")), DISK_ADMISSION_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function unavailableDiskDecision(error: unknown): DiskAdmissionDecision {
+  return {
+    allowed: false,
+    reason: `Storage admission stopped: disk proof unavailable (${error instanceof Error ? error.message : String(error)}).`,
+    usedPct: null, freeBytes: null, requiredFreeBytes: null,
+  };
+}
+
+function candidateFallbackEligible(
+  disk: EngineMaintenanceDiskResponse,
+  scope: CandidateDiskScope,
+  config: DiskAdmissionConfig,
+): boolean {
+  const resolved = resolvedDiskConfig(config);
+  if (candidateScopeError(scope, resolved)) return false;
+  const base = evaluateDiskAdmission(disk, {
+    ...diskAdmissionExposureForJobs(scope.activeJobs, resolved), idleLocalReservedBytes: 0,
+  }, resolved);
+  return base.allowed && disk.free_bytes > base.requiredFreeBytes!;
+}
+
+/** Must run on the global permit's locked connection, immediately before submit. */
+export async function refreshSubmissionDiskAdmission(
+  db: DB,
+  engine: EngineClient,
+  candidateJobId: string,
+  allowCandidateFallback = true,
+): Promise<DiskAdmissionDecision> {
+  try {
+    const pass = remoteDiskAdmissionPass.getStore();
+    if (pass?.fallback) {
+      if (pass.attempted) return unavailableDiskDecision("this remote pass already considered its one candidate");
+      pass.attempted = true;
+    }
+    const config = diskAdmissionConfigFromEnv();
+    const remote = allowCandidateFallback && configuredDeploymentRole() === "remote-solver";
+    const scope = remote ? await loadCandidateDiskAdmissionScope(db) : null;
+    const exposure = await loadDiskAdmissionExposure(db, config);
+    // Exposure always precedes the fresh sample. Completed growth must never be
+    // subtracted from a measurement taken before that growth reached the disk.
+    const disk = await freshMeasuredDisk(engine);
+    const fleet = evaluateDiskAdmission(disk, exposure, config);
+    if (pass?.fallback && scope)
+      return evaluateCandidateDiskAdmission(disk, scope, candidateJobId, config);
+    if (fleet.allowed || !scope) return fleet;
+    // A normal fleet batch must not silently turn into multiple fallback starts
+    // if pressure changes after its loop-level forecast.
+    if (pass && !pass.fallback) return fleet;
+    return evaluateCandidateDiskAdmission(disk, scope, candidateJobId, config);
+  } catch (error) {
+    return unavailableDiskDecision(error);
+  }
+}
 
 export function resetDiskAdmissionMemory(): void {
   lastLoggedReason = undefined;
@@ -543,12 +849,7 @@ export async function refreshDiskAdmission(
 ): Promise<DiskAdmissionDecision> {
   let decision: DiskAdmissionDecision;
   try {
-    const config = diskAdmissionConfigFromEnv();
-    decision = evaluateDiskAdmission(
-      await measuredDisk(engine),
-      await loadDiskAdmissionExposure(db, config),
-      config,
-    );
+    decision = await boundedDiskAdmissionRead(db, engine);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     decision = {

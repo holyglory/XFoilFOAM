@@ -1,6 +1,8 @@
 import { createClient } from "@aerodb/db";
 import { RetentionFiles } from "./retention-files";
 import { NativeProcessorProbe } from "./processor-working-file-probe";
+import type { ProcessorRecoveryResult } from "./processor-working-file-probe";
+import { restoreRegisteredProcessorWorkingFiles } from "./processor-working-file-recovery";
 import {
   parseProcessorRegistrationArguments, registerProcessorWorkingFiles, verifyRegisteredProcessorWorkingFiles,
   type ProcessorRegistrationResult,
@@ -15,7 +17,7 @@ async function main() {
   process.once("SIGINT", stop);
   let reader: ReturnType<typeof createClient> | undefined;
   let writer: ReturnType<typeof createClient> | undefined;
-  let result: ProcessorRegistrationResult;
+  let result: ProcessorRegistrationResult | ProcessorRecoveryResult;
   try {
     reader = createClient({ max: 1, connection: {
       default_transaction_read_only: "on", statement_timeout: "4500ms", lock_timeout: "500ms",
@@ -25,12 +27,15 @@ async function main() {
     const files = new RetentionFiles(volume, abort.signal);
     const native = new NativeProcessorProbe(volume);
     if (!files.available() || !native.available()) throw Error("Installed working-file verifier is unavailable");
-    if (mode === "register") {
+    if (mode !== "verify-registered") {
       writer = createClient({ max: 1, connection: {
         default_transaction_read_only: "off", statement_timeout: "4500ms", lock_timeout: "500ms",
         application_name: "processor-working-file-registration-cas",
       } });
-      result = await registerProcessorWorkingFiles(reader.db, writer.db, files, pins, native, abort.signal);
+      result = mode === "register"
+        ? await registerProcessorWorkingFiles(reader.db, writer.db, files, pins, native, abort.signal)
+        : await restoreRegisteredProcessorWorkingFiles(reader.db, writer.db, files, pins, native,
+          mode === "restore-apply", abort.signal);
     } else {
       result = await verifyRegisteredProcessorWorkingFiles(reader.db, files, pins, native, abort.signal);
     }

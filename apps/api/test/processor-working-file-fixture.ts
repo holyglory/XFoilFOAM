@@ -6,7 +6,7 @@ import * as databaseModule from "@aerodb/db";
 import * as databaseClientModule from "@aerodb/db/client";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { ClosedProgressiveBackend } from "../../sweeper/src/closed-progressive-retention";
-import type { ProcessorProbePins, ProcessorProbeResult } from "../../sweeper/src/processor-working-file-probe";
+import type { ProcessorProbePins, ProcessorProbeResult, ProcessorRecoveryResult } from "../../sweeper/src/processor-working-file-probe";
 import { sql } from "drizzle-orm";
 import {
   signProgressiveEvidenceCustodyReceipt, syncBrokeredEvidenceUploads,
@@ -179,7 +179,7 @@ export type ProcessorRegistrationOutput = {
  */
 export async function runProcessorRegistrationCli(options: {
   db: DB; files: ClosedProgressiveBackend; volume: string;
-  mode: "--register" | "--verify-registered"; pins: ProcessorProbePins;
+  mode: "--register" | "--verify-registered" | "--restore-dry-run" | "--restore-apply"; pins: ProcessorProbePins;
   argument?: string; signal?: AbortSignal;
   beforeWrite?: () => Promise<void>;
   onNativeSpawn?: () => void;
@@ -202,7 +202,7 @@ export async function runProcessorRegistrationCli(options: {
     const state = { child, closed: Promise.resolve(), done: false };
     state.closed = new Promise<void>(done => child.once("close", () => { state.done = true; done(); }));
     children.push(state);
-    if (args.some(arg => arg.includes("airfoilfoam.processor_file_probe"))) options.onNativeSpawn?.();
+    if (args.some(arg => /airfoilfoam\.processor_file_(?:probe|recovery)/.test(arg))) options.onNativeSpawn?.();
     return child;
   };
   const log = vi.spyOn(console, "log").mockImplementation((...values: unknown[]) => {
@@ -334,7 +334,7 @@ export async function runProcessorRegistrationCli(options: {
     expect(output.length).toBe(1);
     let receipt: unknown;
     try { receipt = JSON.parse(output[0]!); } catch { throw Error("Processor CLI omitted its single JSON receipt"); }
-    return { ok: true as const, receipt: receipt as ProcessorRegistrationOutput, clients, writes };
+    return { ok: true as const, receipt: receipt as ProcessorRegistrationOutput | ProcessorRecoveryResult, clients, writes };
   } finally {
     options.signal?.removeEventListener("abort", abort);
     vi.doUnmock("@aerodb/db");

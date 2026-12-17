@@ -1,6 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import type { ProgressiveReportArchiveIdentity } from "@aerodb/db/progressive-report-reader";
 
 export interface HistoricalStagingProcessRequest {
   kind: "start";
@@ -12,6 +13,14 @@ export interface HistoricalStagingProcessRequest {
 export interface HistoricalStagingWireQuery {
   text: string;
   params: unknown[];
+}
+export interface WorkerReportReadProcessRequest {
+  kind: "start";
+  operation: "report-read";
+  job: string;
+  sequence: number;
+  expires: number;
+  identity: Omit<ProgressiveReportArchiveIdentity, "signal">;
 }
 export type HistoricalStagingMessage = Record<string, unknown>;
 
@@ -56,21 +65,27 @@ function failure(reason: FailureReason, sqlState?: string): Error {
  * The executable, entry, loader and heap limits are installer-owned constants;
  * parent execArgv, credentials, SQL and handles never become child arguments. */
 export async function runHistoricalStagingProcess<T>(
-  request: HistoricalStagingProcessRequest,
+  request: HistoricalStagingProcessRequest | WorkerReportReadProcessRequest,
   options: {
     signal?: AbortSignal;
     onPageRead?: () => void;
     execute?: (
       query: HistoricalStagingWireQuery,
+      signal: AbortSignal,
     ) => Promise<Record<string, unknown>[]>;
     result: (message: HistoricalStagingMessage) => T;
   },
 ): Promise<T> {
   if (options.signal?.aborted) throw failure("aborted");
+  const label = request.operation === "report-read"
+    ? "[sweeper] worker report read process failed"
+    : "[sweeper] optional historical staging process failed";
   let child: ChildProcess;
   try {
     child = fork(
-      new URL("./progressive-worker-cold-staging-process.ts", import.meta.url),
+      new URL(request.operation === "report-read"
+        ? "./progressive-worker-report-read-process.ts"
+        : "./progressive-worker-cold-staging-process.ts", import.meta.url),
       [],
       {
         cwd: fileURLToPath(new URL("../", import.meta.url)),
@@ -89,7 +104,7 @@ export async function runHistoricalStagingProcess<T>(
       },
     );
   } catch {
-    console.warn("[sweeper] optional historical staging process failed", {
+    console.warn(label, {
       operation: request.operation,
       reason: "spawn",
     });
@@ -105,6 +120,7 @@ export async function runHistoricalStagingProcess<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let inFlight: Promise<void> | null = null;
+  const lifecycle = new AbortController();
   let settled = false;
   let failed: { reason?: FailureReason; code?: string } | undefined;
   try {
@@ -113,6 +129,7 @@ export async function runHistoricalStagingProcess<T>(
       const finish = (error?: Error, result?: T) => {
         if (settled) return;
         settled = true;
+        if (error) lifecycle.abort(error);
         error ? reject(error) : resolve(result as T);
       };
       const send = (message: object) => {
@@ -182,7 +199,7 @@ export async function runHistoricalStagingProcess<T>(
               // its microtask begins. Do not start new SQL after that point.
               if (settled || options.signal?.aborted) throw failure("aborted");
               if (Date.now() >= request.expires) throw failure("deadline");
-              return options.execute!(message.query as HistoricalStagingWireQuery);
+              return options.execute!(message.query as HistoricalStagingWireQuery, lifecycle.signal);
             })
             .then(
               (rows) => send({ id, rows }),
@@ -211,6 +228,7 @@ export async function runHistoricalStagingProcess<T>(
     throw error;
   } finally {
     settled = true;
+    lifecycle.abort(failure("aborted"));
     if (timer) clearTimeout(timer);
     if (onAbort) options.signal?.removeEventListener("abort", onAbort);
     // Kill before draining caller-owned SQL, then await BOTH. A timeout,
@@ -225,8 +243,9 @@ export async function runHistoricalStagingProcess<T>(
         // A result message is provisional until cleanup completes. An abort
         // during reaping must not return a newly usable preparation token.
         if (!failed && options.signal?.aborted) throw failure("aborted");
+        if (!failed && Date.now() >= request.expires) throw failure("deadline");
         if (failed && failed.reason !== "aborted")
-          console.warn("[sweeper] optional historical staging process failed", {
+          console.warn(label, {
             operation: request.operation,
             ...failed,
             exitCode: child.exitCode,

@@ -97,6 +97,8 @@ import {
   supportsDurableUransRecovery,
 } from "./engine-capabilities";
 import { recordEngineUnreachable } from "./engine-backoff";
+import { configuredDeploymentRole } from "./config";
+import { remoteDiskCandidateAttempted } from "./disk-admission";
 import {
   requireExecutionPoolForSetup,
   SolverExecutionPoolUnavailableError,
@@ -1627,6 +1629,7 @@ export async function submitRemotePromisePrecalcRecoveries(
     .limit(1);
   const replacementPoints = await dueReplacementPromisePromotionPoints(db);
   for (const point of replacementPoints) {
+    if (remoteDiskCandidateAttempted()) return false;
     await touchHeartbeat(db);
     const [continuation] = supportsDurableUransRecovery(uransRecoveryVersion)
       ? await precalcContinuationsForObligations(db, [point.obligationId])
@@ -1680,11 +1683,13 @@ export async function submitRemotePromisePrecalcRecoveries(
     }
     if (outcome.submissionInProgress) return true;
   }
+  if (remoteDiskCandidateAttempted()) return false;
   const candidates = await dueRemotePromisePrecalcRecoveryParents(
     db,
     uransRecoveryVersion,
   );
   for (const candidate of candidates) {
+    if (remoteDiskCandidateAttempted()) return false;
     await touchHeartbeat(db);
     await submitUransRetryForJob(db, engine, candidate.sourceParent, {
       meshRecoveryVersion,
@@ -2097,6 +2102,7 @@ async function submitLadderJob(
         : {}),
       resources: pinnedAdmissionResources,
       setupSnapshot: target.snapshot,
+      ...(configuredDeploymentRole() === "remote-solver" ? { engineRequest: request } : {}),
     },
   };
   if (
