@@ -2017,6 +2017,57 @@ export const resultMediaSelectedRecoveryGrants = pgTable("result_media_selected_
   attemptsCheck: check("result_media_selected_recovery_grants_attempts_check",sql`${t.attemptCount} BETWEEN 0 AND 1`),
 }));
 
+/** Append-only operational proof that an already-rendered rejected attempt's
+ * downstream callback is inapplicable. This grants no extra media attempt or
+ * scientific acceptance. Migration 0258 checks exact repair/execution owners
+ * at insertion and rejects UPDATE, DELETE, and TRUNCATE. The repair queue may
+ * later advance to another attempt without changing this historical proof. */
+export const rejectedMediaCallbackReceipts = pgTable(
+  "rejected_media_callback_receipts",
+  {
+    repairId: uuid("repair_id").primaryKey(),
+    resultId: uuid("result_id").notNull(),
+    resultAttemptId: uuid("result_attempt_id").notNull(),
+    unitId: uuid("unit_id").notNull(),
+    jobId: uuid("job_id").notNull(),
+    proofHash: text("proof_hash").notNull(),
+    proof: jsonb("proof").$type<Record<string, unknown>>().notNull(),
+    settledAt: timestamp("settled_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    repairFk: foreignKey({
+      columns: [t.repairId],
+      foreignColumns: [resultMediaRepairs.id],
+      name: "rejected_media_callback_receipts_repair_fk",
+    }),
+    resultFk: foreignKey({
+      columns: [t.resultId],
+      foreignColumns: [results.id],
+      name: "rejected_media_callback_receipts_result_fk",
+    }),
+    attemptOwnerFk: foreignKey({
+      columns: [t.resultAttemptId, t.resultId],
+      foreignColumns: [resultAttempts.id, resultAttempts.resultId],
+      name: "rejected_media_callback_receipts_attempt_owner_fk",
+    }),
+    unitFk: foreignKey({
+      columns: [t.unitId],
+      foreignColumns: [progressiveCfdUnits.id],
+      name: "rejected_media_callback_receipts_unit_fk",
+    }),
+    jobFk: foreignKey({
+      columns: [t.jobId],
+      foreignColumns: [simJobs.id],
+      name: "rejected_media_callback_receipts_job_fk",
+    }),
+    proofHashUq: unique("rejected_media_callback_receipts_proof_hash_uq").on(t.proofHash),
+    proofHashCheck: check("rejected_media_callback_receipts_proof_hash_check",
+      sql`${t.proofHash} ~ '^[0-9a-f]{64}$'`),
+    proofCheck: check("rejected_media_callback_receipts_proof_check",
+      sql`jsonb_typeof(${t.proof}) = 'object'`),
+  }),
+);
+
 // ---------------------------------------------------------------------------
 // 8. Solver evidence artifacts and custom field render cache.
 // ---------------------------------------------------------------------------

@@ -1807,6 +1807,13 @@
       "when": 1797506900000,
       "tag": "0257_recent_media_ingestion",
       "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1797507000000,
+      "tag": "0258_rejected_media_callback_receipts",
+      "breakpoints": true
     }
   ]
 }

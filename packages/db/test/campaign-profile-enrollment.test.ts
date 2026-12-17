@@ -1992,6 +1992,7 @@ async function cfdEvidenceFixture(
     regime: "rans" | "urans" = "rans",
     alpha = leases[0].alpha,
     extraPayload: Record<string, unknown> = {},
+    engineCaseSlug?: string,
   ) => {
     const [attempt] = await db
       .insert(resultAttempts)
@@ -2003,6 +2004,7 @@ async function cfdEvidenceFixture(
         simulationPresetRevisionId: execution.revision.id,
         simJobId: composed.jobId,
         engineJobId,
+        engineCaseSlug,
         aoaDeg: alpha,
         regime,
         status: "failed",
@@ -21790,7 +21792,8 @@ describe("exact ambiguous RANS maintenance", () => {
   type LegacyState = "accepted" | "needs_urans" | "rejected" | "unclassified" | "superseded_by_urans";
   type RansInputVersion = "pre-5b0fb88d" | "current";
 
-  async function legacySource(state: LegacyState = "accepted", historyModel = false, attempts: 1 | 2 = 1) {
+  async function legacySource(state: LegacyState = "accepted", historyModel = false, attempts: 1 | 2 = 1,
+    includeOriginalManifest = false) {
     let fixture = await ambiguousRansFitFixture();
     if (attempts === 2) {
       // Establish the earlier charged failure and its replacement through the
@@ -21811,7 +21814,9 @@ describe("exact ambiguous RANS maintenance", () => {
       fixture = { ...fixture, ...await cfdEvidenceFixture(undefined, 3, [], [0, 2], false,
         { campaignId: previous.campaignId, leases: [next] }, {}, 1) };
     }
-    const id = await fixture.save(60);
+    // The callback fixture's original artifacts below belong to a1. Establish
+    // that identity on insertion, before recording evidence or archive custody.
+    const id = await fixture.save(60, "rans", fixture.leases[0].alpha, {}, includeOriginalManifest ? "a1" : undefined);
     const iterations = Array.from({ length: 1500 }, (_, index) => index + 1);
     const history = { iterations, cl: iterations.map(i => 0.7 + 0.001 * Math.sin(i / 20)),
       cd: iterations.map(i => 0.025 + 0.0001 * Math.cos(i / 20)), cm: iterations.map(() => -0.03),
@@ -21819,8 +21824,10 @@ describe("exact ambiguous RANS maintenance", () => {
     const payload = { aoa_deg: 0, solver_active_seconds: 60, fidelity: "rans", unsteady: false,
       converged: true, cl: 0.7, cd: 0.025, cm: -0.03, iterations: 200,
       rans_hold_certificate: { end_iteration: 1000 }, steady_history: history,
-      evidence_artifacts: ["coefficient.dat", "coefficient_0.dat"].map(name => ({ kind: "force_coefficients",
-        path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}` })) };
+      evidence_artifacts: [...["coefficient.dat", "coefficient_0.dat"].map(name => ({ kind: "force_coefficients",
+        path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}` })),
+        ...(includeOriginalManifest ? [{ kind: "manifest", path: "a1/evidence_manifest.json",
+          sha256: progressiveArchiveManifestSha256, byte_size: progressiveArchiveManifestBytes.byteLength }] : [])] };
     await db.update(resultAttempts).set({ status: "done", source: "solved", validForPolar: true,
       converged: true, unsteady: false, error: null, cl: 0.7, cd: 0.025, cm: -0.03, iterations: 200,
       evidencePayload: payload }).where(eq(resultAttempts.id, id));
@@ -21907,8 +21914,8 @@ describe("exact ambiguous RANS maintenance", () => {
     return { resultInterpretationId: String(interpretation.id), canonicalSelectionId: String(selection.id), history };
   }
 
-  async function withdrawnRetrySource(attempts: 1 | 2 = 1) {
-    const source = await legacySource("accepted", false, attempts);
+  async function withdrawnRetrySource(attempts: 1 | 2 = 1, includeOriginalManifest = false) {
+    const source = await legacySource("accepted", false, attempts, includeOriginalManifest);
     const lease = source.fixture.leases[0];
     // Reuse the suite's generation-pinned archive fixture and registration
     // path. These isolated archive identities never refer to live storage.
@@ -21972,8 +21979,9 @@ describe("exact ambiguous RANS maintenance", () => {
   // Incident-only setup: reuse the existing archive/closed-execution setup,
   // then reproduce the OLD retirement writer's incomplete projection update.
   // No production classifier is asked to accept this ambiguous evidence.
-  async function staleSelectedRansSource(attempts: 1 | 2 = 1, inputVersion: RansInputVersion = "current") {
-    const source = await withdrawnRetrySource(attempts);
+  async function staleSelectedRansSource(attempts: 1 | 2 = 1, inputVersion: RansInputVersion = "current",
+    includeOriginalManifest = false) {
+    const source = await withdrawnRetrySource(attempts, includeOriginalManifest);
     const { POLAR_CLASSIFIER_VERSION } = await import("@aerodb/core");
     const { stableSha256, RESULT_INTERPRETATION_REDUCER_POLICY, RESULT_INTERPRETATION_REDUCER_BUILD_ID } =
       await import("../../../apps/sweeper/src/result-interpretations");
@@ -22087,6 +22095,106 @@ describe("exact ambiguous RANS maintenance", () => {
       inputLineageDrifts, selectHistorical, state };
   }
 
+  // Reproduce the incident on the exact V2 source, including its historical
+  // reducer/input proof and closed, charged execution. These are isolated
+  // presentation fixtures; no classifier is asked to accept the RANS evidence.
+  async function staleRejectedMediaCallbackSource(inputVersion: RansInputVersion = "current") {
+    const source = await staleSelectedRansSource(1, inputVersion, true);
+    const { ALL_IMAGE_FIELDS } = await import("../src/schema");
+    const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+    const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, source.id));
+    const [manifest] = await db.select().from(solverEvidenceArtifacts).where(and(
+      eq(solverEvidenceArtifacts.resultAttemptId, source.id), eq(solverEvidenceArtifacts.kind, "manifest")));
+    expect(raw.engineCaseSlug).toBe("a1");
+    expect(manifest.engineCaseSlug).toBe(raw.engineCaseSlug);
+    expect(manifest.sha256).toBe(progressiveArchiveManifestSha256);
+    const completedAt = "2026-12-14T08:30:00.000Z";
+    const media: Array<{ id: string; storageKey: string; sha256: string; byteSize: number; mimeType: string }> = [];
+    for (const [index, field] of ALL_IMAGE_FIELDS.entries()) {
+      const historicalScaleId = randomUUID(), activeScaleId = randomUUID();
+      const vmin = field === "velocity_magnitude" ? 0 : -(index + 1), vmax = index + 2;
+      const policy = field === "velocity_magnitude" ? "sequential_zero" : "diverging_zero";
+      await db.execute(sql`INSERT INTO result_field_extents(result_id,result_attempt_id,airfoil_id,
+        simulation_preset_revision_id,field,vmin,vmax,finite_count,evidence_sha256)
+        VALUES(${source.resultId}::uuid,${source.id}::uuid,${raw.airfoilId}::uuid,
+          ${raw.simulationPresetRevisionId}::uuid,${field},${vmin},${vmax},500,${manifest.sha256})`);
+      await db.execute(sql`INSERT INTO field_color_scales(id,airfoil_id,simulation_preset_revision_id,field,
+        scale_policy,vmin,vmax,evidence_signature,status,version,active)
+        VALUES(${historicalScaleId}::uuid,${raw.airfoilId}::uuid,${raw.simulationPresetRevisionId}::uuid,
+          ${field},${policy},${vmin},${vmax},${analysisContentHash({ manifest: manifest.sha256, field, version: 1 })},
+          'active',1,${index >= 6})`);
+      if (index < 6) await db.execute(sql`INSERT INTO field_color_scales(id,airfoil_id,simulation_preset_revision_id,field,
+        scale_policy,vmin,vmax,evidence_signature,status,version,active)
+        VALUES(${activeScaleId}::uuid,${raw.airfoilId}::uuid,${raw.simulationPresetRevisionId}::uuid,
+          ${field},${policy},${field === "velocity_magnitude" ? 0 : vmin - 1},${vmax + 1},${analysisContentHash({ manifest: manifest.sha256, field, version: 2 })},
+          'active',2,true)`);
+      const id = randomUUID();
+      const storageKey = `jobs/${raw.engineJobId}/scaled/${raw.engineCaseSlug}/${field}-instantaneous.png`;
+      const bytes = Buffer.from(`isolated historical RANS media:${source.id}:${field}`, "utf8");
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const full = resolve(workerMedia.directory, storageKey);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, bytes);
+      await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,kind,field,role,storage_key,
+        mime_type,color_scale_id,color_scale_version,scale_vmin,scale_vmax,scale_policy,evidence_sha256,sha256,byte_size)
+        VALUES(${id}::uuid,${source.resultId}::uuid,${source.id}::uuid,'image',${field},'instantaneous',${storageKey},
+          'image/png',${historicalScaleId}::uuid,1,${vmin},${vmax},${policy},${manifest.sha256},${sha256},${bytes.byteLength})`);
+      media.push({ id, storageKey, sha256, byteSize: bytes.byteLength, mimeType: "image/png" });
+    }
+    const repairId = randomUUID();
+    const evidenceSignature = `${raw.engineJobId}:${raw.engineCaseSlug}:${manifest.sha256}`;
+    const [persistedSignature] = await db.execute<MaintenanceRow>(sql`SELECT concat_ws(':',
+      COALESCE(engine_job_id,''),COALESCE(engine_case_slug,''),${manifest.sha256}::text) AS signature
+      FROM result_attempts WHERE id=${source.id}::uuid`);
+    expect(evidenceSignature).toBe(persistedSignature.signature);
+    await db.execute(sql`INSERT INTO result_media_repairs(id,result_id,result_attempt_id,state,evidence_signature,
+      attempt_count,max_attempts,completed_at,downstream_finalized_at)
+      VALUES(${repairId}::uuid,${source.resultId}::uuid,${source.id}::uuid,'done',${evidenceSignature},1,3,
+        ${completedAt}::timestamptz,NULL)`);
+    const target = { repairId, resultId: source.resultId, resultAttemptId: source.id,
+      unitId: source.lease.id, jobId: source.fixture.composed.jobId };
+    const verifyBytes = vi.fn(async (items: ReadonlyArray<typeof media[number]>) => {
+      expect([...items].sort((a, b) => a.id.localeCompare(b.id)))
+        .toEqual([...media].sort((a, b) => a.id.localeCompare(b.id)));
+      return Promise.all(items.map(async item => {
+        const bytes = await readFile(resolve(workerMedia.directory, item.storageKey));
+        return { id: item.id, sha256: createHash("sha256").update(bytes).digest("hex"), byteSize: bytes.byteLength };
+      }));
+    });
+    const { Readable } = await import("node:stream");
+    const mediaStore = {
+      stream: vi.fn(async (storageKey: string) => {
+        const bytes = await readFile(resolve(workerMedia.directory, storageKey));
+        return { stream: Readable.from([bytes]), size: bytes.byteLength, mime: "image/png" };
+      }),
+      streamStoredMedia: vi.fn(async () => { throw new Error("This isolated journey owns preserved local media only"); }),
+    };
+    const presentation = async (connection: DB = db) => {
+      const [state] = await connection.execute<MaintenanceRow>(sql`SELECT to_jsonb(repair) AS repair,
+        (SELECT jsonb_agg(to_jsonb(media) ORDER BY media.id) FROM result_media media
+          WHERE media.result_id=repair.result_id) AS media,
+        (SELECT jsonb_agg(to_jsonb(extent) ORDER BY extent.id) FROM result_field_extents extent
+          WHERE extent.result_id=repair.result_id) AS extents,
+        (SELECT jsonb_agg(to_jsonb(scale) ORDER BY scale.id) FROM field_color_scales scale
+          WHERE scale.airfoil_id=${raw.airfoilId}::uuid AND scale.simulation_preset_revision_id=${raw.simulationPresetRevisionId}::uuid) AS scales,
+        (SELECT jsonb_agg(to_jsonb(artifact) ORDER BY artifact.id) FROM solver_evidence_artifacts artifact
+          WHERE artifact.result_id=repair.result_id) AS artifacts,
+        (SELECT jsonb_agg(to_jsonb(archive) ORDER BY archive.id) FROM solver_evidence_archives archive
+          WHERE archive.result_id=repair.result_id) AS archives,
+        (SELECT jsonb_agg(to_jsonb(receipt) ORDER BY receipt.repair_id) FROM rejected_media_callback_receipts receipt
+          WHERE receipt.result_id=repair.result_id) AS callback_receipts,
+        (SELECT jsonb_agg(to_jsonb(receipt) ORDER BY receipt.id) FROM result_media_recovery_receipts receipt
+          WHERE receipt.result_id=repair.result_id) AS selected_media_receipts,
+        (SELECT jsonb_agg(to_jsonb(grant_row) ORDER BY grant_row.id) FROM result_media_selected_recovery_grants grant_row
+          WHERE grant_row.result_id=repair.result_id) AS selected_media_grants
+        FROM result_media_repairs repair WHERE repair.id=${repairId}::uuid`);
+      expect(state).toBeDefined();
+      return state;
+    };
+    const publicCurves = () => publicProgressivePolars(db, raw.airfoilId, source.lease.revisionId);
+    return { ...source, target, repairId, completedAt, manifest, media, verifyBytes, mediaStore, presentation, publicCurves };
+  }
+
   type WithdrawnRetrySource = Awaited<ReturnType<typeof withdrawnRetrySource>>;
 
   // Compare persisted ownership and history, including all campaign jobs, so a
@@ -22140,6 +22248,36 @@ describe("exact ambiguous RANS maintenance", () => {
       // Roll back successful probes without replacing a real SQL/assertion
       // failure with an outer sentinel-equality failure.
       if (error !== rollback) throw error;
+    }
+  }
+
+  async function withRejectedMediaCallbackSource(inputVersion: RansInputVersion,
+    check: (source: Awaited<ReturnType<typeof staleRejectedMediaCallbackSource>>) => Promise<void>) {
+    // Reuse the stopped-history suite's disposable DB-copy pattern: this
+    // operation must exercise its real read-only/serializable transactions,
+    // and an immutable receipt deliberately prevents deleting its owners.
+    // Both the original and Coordinator-assigned case DB names are supported.
+    const copy = `rejected_callback_${randomUUID().replaceAll("-", "")}`;
+    const template = targetUrl.pathname.slice(1);
+    if (!/^[a-z0-9_]+$/.test(template)) throw new Error("Unsafe callback fixture template database name");
+    let copied = false;
+    await client.sql.end();
+    try {
+      await admin.unsafe(`CREATE DATABASE "${copy}" TEMPLATE "${template}"`);
+      copied = true;
+      const url = new URL(targetUrl);
+      url.pathname = `/${copy}`;
+      const owned = createClient({ url: url.toString(), max: 4 });
+      client = owned;
+      db = owned.db;
+      try { await check(await staleRejectedMediaCallbackSource(inputVersion)); }
+      finally { await owned.sql.end(); }
+    } finally {
+      try { if (copied) await admin.unsafe(`DROP DATABASE "${copy}"`); }
+      finally {
+        client = createClient({ url: targetUrl.toString(), max: 4 });
+        db = client.db;
+      }
     }
   }
 
@@ -22407,6 +22545,383 @@ describe("exact ambiguous RANS maintenance", () => {
     expect(await db.select({ id: simCampaigns.id }).from(simCampaigns).where(inArray(simCampaigns.id, ownedCampaignIds))).toEqual([]);
     expect(await db.execute(sql`SELECT id FROM result_attempts WHERE id=${source.id}::uuid`)).toEqual([]);
     expect(await db.execute(sql`SELECT id FROM results WHERE id=${source.resultId}::uuid`)).toEqual([]);
+  }, 120_000);
+
+  it.each(["current", "pre-5b0fb88d"] as const)(
+    "settles a rejected retired-scale callback before a fresh V2 withdrawal and ordinary RANS retry (%s inputs)", async inputVersion => {
+    const { settleRejectedMediaCallback: settle } = await import("../src/rejected-media-callback");
+    const { settleRejectedMedia } = await import("../../../apps/sweeper/src/settle-rejected-media");
+    const { recoverAmbiguousRansForceGenerations: recover } = await import("../src/recover-ambiguous-rans-force-generations");
+    const { satisfiedResultMediaRepairs } = await import("../src/media-repair");
+    await withRejectedMediaCallbackSource(inputVersion, async source => {
+      const { target, verifyBytes } = source;
+      const science = await ransRetryOwnershipState(db, source), immutable = await source.immutable();
+      const presentation = await source.presentation(), publicCurves = await source.publicCurves();
+      expect(presentation.media).toHaveLength(8);
+      expect(presentation.scales.filter((scale: MaintenanceRow) => !scale.active)).toHaveLength(6);
+      expect(presentation.repair).toMatchObject({ state: "done", claim_token: null, downstream_finalized_at: null,
+        selected_recovery_receipt_id: null });
+      expect(new Date(presentation.repair.completed_at).toISOString()).toBe(source.completedAt);
+      expect(presentation.callback_receipts).toBeNull();
+      expect(presentation.selected_media_receipts).toBeNull();
+      expect(presentation.selected_media_grants).toBeNull();
+      expect(await satisfiedResultMediaRepairs(db, { resultId: source.resultId })).toEqual([]);
+      await withRansRetryRollback(db, async connection => {
+        await connection.execute(sql`UPDATE field_color_scales SET active=false WHERE id IN
+          (SELECT id FROM field_color_scales WHERE airfoil_id=${science.cell.airfoil_id}::uuid
+            AND simulation_preset_revision_id=${science.cell.simulation_preset_revision_id}::uuid)`);
+        await connection.execute(sql`UPDATE field_color_scales SET active=true WHERE id IN
+          (SELECT color_scale_id FROM result_media WHERE result_attempt_id=${source.id}::uuid)`);
+        expect(await satisfiedResultMediaRepairs(connection, { resultId: source.resultId }))
+          .toEqual([expect.objectContaining({ id: source.repairId, resultId: source.resultId, resultAttemptId: source.id })]);
+      });
+      expect(await source.presentation()).toEqual(presentation);
+      expect(await satisfiedResultMediaRepairs(db, { resultId: source.resultId })).toEqual([]);
+      // This is the original failure: complete rendering cannot bypass the
+      // unfinished callback guard in the existing stale-pair withdrawal.
+      await expect(recover(db, source.withdrawalSelection)).rejects.toThrow();
+      const preview = await settle(db, { ...target, mode: "dry-run", verifyBytes });
+      expect(preview.proofHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(preview).toMatchObject({ mode: "dry-run", outcome: "eligible", changed: false, settledAt: null });
+      expect(JSON.parse(JSON.stringify(preview))).toEqual(preview);
+      expect(verifyBytes).toHaveBeenCalledTimes(1);
+      expect(verifyBytes.mock.calls[0][0]).toHaveLength(8);
+      expect(await source.presentation()).toEqual(presentation);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(science);
+      await expect(settle(db, { ...target, mode: "apply", verifyBytes })).rejects.toThrow();
+      await expect(settle(db, { ...target, mode: "apply", expectedProofHash: "0".repeat(64), verifyBytes }))
+        .rejects.toThrow();
+      expect(await source.presentation()).toEqual(presentation);
+      const startedAt = Date.now();
+      const applied = await settleRejectedMedia({ db, mediaStore: source.mediaStore }, {
+        ...target, mode: "apply", expectedProofHash: preview.proofHash });
+      expect(applied).toMatchObject({ mode: "apply", outcome: "settled", changed: true });
+      expect(source.mediaStore.stream).toHaveBeenCalledTimes(8);
+      expect(source.mediaStore.streamStoredMedia).not.toHaveBeenCalled();
+      expect(applied.proofHash).toBe(preview.proofHash);
+      expect(JSON.parse(JSON.stringify(applied))).toEqual(applied);
+      const settled = await source.presentation();
+      expect(settled.callback_receipts).toHaveLength(1);
+      const [receipt] = settled.callback_receipts;
+      expect(receipt).toMatchObject({ repair_id: target.repairId, result_id: target.resultId,
+        result_attempt_id: target.resultAttemptId, unit_id: target.unitId, job_id: target.jobId,
+        proof_hash: preview.proofHash });
+      expect(analysisContentHash(receipt.proof)).toBe(receipt.proof_hash);
+      const pinnedProof = JSON.stringify(receipt.proof);
+      expect(pinnedProof).toContain(source.selection.attempts[0].evidenceSignature);
+      expect(pinnedProof).toContain(presentation.repair.evidence_signature);
+      expect(pinnedProof).toContain(source.manifest.sha256);
+      expect(receipt.proof.downstreamDecision).toEqual({ publication: "inapplicable_rejected_attempt",
+        acceptanceDependentCallbacks: "inapplicable_rejected_attempt", selectionAndRetry: "separate_review_required" });
+      for (const media of source.media) {
+        expect(pinnedProof).toContain(media.id);
+        expect(pinnedProof).toContain(media.sha256);
+      }
+      expect(new Date(receipt.settled_at).getTime()).toBeGreaterThanOrEqual(startedAt);
+      expect(new Date(settled.repair.downstream_finalized_at).getTime()).toBeGreaterThanOrEqual(startedAt);
+      expect(new Date(settled.repair.completed_at).toISOString()).toBe(source.completedAt);
+      const { downstream_finalized_at: _marker, updatedAt: _updated, ...settledRepair } = settled.repair;
+      const { downstream_finalized_at: _beforeMarker, updatedAt: _beforeUpdated, ...originalRepair } = presentation.repair;
+      expect(settledRepair).toEqual(originalRepair);
+      expect({ ...settled, repair: presentation.repair, callback_receipts: null }).toEqual(presentation);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(science);
+      expect(await source.immutable()).toEqual(immutable);
+      expect(await source.publicCurves()).toEqual(publicCurves);
+      expect((await source.publicCurves()).flatMap(curve => curve.explanation.contributors ?? [])
+        .some(row => row.attemptId === source.id)).toBe(false);
+      expect(await satisfiedResultMediaRepairs(db, { resultId: source.resultId })).toEqual([]);
+      const replay = await settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes });
+      expect(replay).toMatchObject({ mode: "apply", outcome: "already-settled", changed: false });
+      expect(replay.proofHash).toBe(preview.proofHash);
+      expect(await source.presentation()).toEqual(settled);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(science);
+      // Settlement has granted no retry or publication authority. Reopening
+      // still needs a newly read V2 withdrawal and both corrected engines.
+      await expect(retryWithdrawnAmbiguousRans(db, source.retrySelection)).rejects.toThrow();
+      const withdrawal = (await recover(db, source.withdrawalSelection)).manifest;
+      expect(withdrawal.kind).toBe("withdraw-stale-selected-ambiguous-rans-v2");
+      expect(withdrawal.plan[0]).toMatchObject({ historicalAcceptance: {
+        ...source.projection, inputEvidenceSignature: source.inputSignature }, gapUnitId: source.lease.id });
+      await recover(db, source.withdrawalSelection, { apply: true, manifest: withdrawal });
+      const selection = { ...source.retrySelection, withdrawal };
+      const retryPreview = await retryWithdrawnAmbiguousRans(db, selection);
+      await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retryPreview.manifest }))
+        .rejects.toThrow("BOTH hosts");
+      await retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: retryPreview.manifest,
+        engineVerification: source.verification() });
+      expect(await source.immutable()).toEqual(immutable);
+      const retry = (await claimProgressiveCfdUnit(db, { owner: "settled-rejected-media-ordinary-retry", leaseSeconds: 120,
+        localTimeStepVersion: 1, preferredWorkId: source.lease.workId }))!;
+      expect(retry).toMatchObject({ id: source.lease.id, stage: 3, alpha: 0,
+        remainingActiveSeconds: immutable[0].active_budget_seconds - immutable[0].active_seconds });
+      expect(retry.token).not.toBe(source.lease.token);
+      const next = await cfdEvidenceFixture(undefined, 3, [], [0, 2], false,
+        { campaignId: source.lease.campaignId, leases: [retry] }, {}, 1);
+      expect(next.composed.jobId).not.toBe(source.fixture.composed.jobId);
+      expect(next.composed.request.continue_from).toBeUndefined();
+      expect(next.composed.request.solver?.force_transient).toBe(false);
+      expect((await source.mutable())[0].unit).toMatchObject({ attempts: 2,
+        active_seconds: immutable[0].active_seconds, active_budget_seconds: immutable[0].active_budget_seconds });
+      const afterRetry = await source.presentation();
+      expect(afterRetry.callback_receipts).toEqual(settled.callback_receipts);
+      expect(afterRetry.media).toEqual(presentation.media);
+      expect(afterRetry.artifacts).toEqual(presentation.artifacts);
+      expect(afterRetry.archives).toEqual(presentation.archives);
+      expect((await source.state())[0].classifications.find((row: MaintenanceRow) => row.result_attempt_id === source.id))
+        .toMatchObject({ state: "rejected", reasons: [reason] });
+    });
+  }, 120_000);
+
+  it("refuses rejected callback settlement for changed identities, incomplete media and live owners without changing persisted state", async () => {
+    const { settleRejectedMediaCallback: settle } = await import("../src/rejected-media-callback");
+    await withRejectedMediaCallbackSource("pre-5b0fb88d", async source => {
+      const { target, verifyBytes } = source;
+      const preview = await settle(db, { ...target, mode: "dry-run", verifyBytes });
+      const original = await source.presentation(), ownership = await ransRetryOwnershipState(db, source);
+      const restoreRows = (table: string, rows: MaintenanceRow[], columns: string[], key = "id") => {
+        const restored = sql`jsonb_populate_recordset(NULL::${sql.identifier(table)},${JSON.stringify(rows)}::jsonb) restored`;
+        if (table === "result_media" || table === "result_field_extents") return sql`
+          INSERT INTO ${sql.identifier(table)} SELECT restored.* FROM ${restored} WHERE true
+          ON CONFLICT (${sql.identifier(key)}) DO UPDATE SET ${sql.join(columns.map(column =>
+            sql`${sql.identifier(column)}=excluded.${sql.identifier(column)}`), sql`,`)}`;
+        return sql`UPDATE ${sql.identifier(table)} target SET ${sql.join(columns.map(column =>
+          sql`${sql.identifier(column)}=restored.${sql.identifier(column)}`), sql`,`)}
+          FROM ${restored} WHERE target.${sql.identifier(key)}=restored.${sql.identifier(key)}`;
+      };
+      // These probes must be committed so the operation's independent
+      // snapshots observe them. Restore only deliberately changed fixture
+      // columns; immutable receipt/evidence-owner tables are never removed.
+      const restores: Record<string, SQL> = {
+        results: restoreRows("results", [ownership.cell],
+          ["current_result_attempt_id", "current_result_interpretation_id", "current_canonical_selection_id"]),
+        result_attempts: restoreRows("result_attempts", ownership.raw, ["evidence_payload"]),
+        result_classifications: restoreRows("result_classifications", ownership.classifications,
+          ["state", "reasons", "classifier_version"]),
+        result_media_repairs: restoreRows("result_media_repairs", [original.repair],
+          ["evidence_signature", "state", "completed_at", "downstream_finalized_at", "claim_token", "claimed_at", "claim_expires_at"]),
+        progressive_cfd_units: restoreRows("progressive_cfd_units", ownership.units,
+          ["state", "lease_token", "lease_owner", "lease_until", "attempts", "active_seconds"]),
+        progressive_work: restoreRows("progressive_work", [ownership.work], ["state", "lease_token", "lease_owner", "lease_until"]),
+        sim_jobs: restoreRows("sim_jobs", ownership.jobs,
+          ["status", "engine_state", "ingestedAt", "ingest_lease_token", "ingest_lease_expires_at"]),
+        progressive_cfd_attempts: restoreRows("progressive_cfd_attempts", ownership.attempts, ["outcome", "finished_at"], "token"),
+        result_media: restoreRows("result_media", original.media,
+          ["role", "evidence_sha256", "color_scale_id", "color_scale_version", "scale_vmax", "scale_policy", "sha256", "byte_size"]),
+        result_field_extents: restoreRows("result_field_extents", original.extents, ["evidence_sha256"]),
+      };
+      for (const key of ["repairId", "resultId", "resultAttemptId", "unitId", "jobId"] as const) {
+        const wrongTarget = { ...target, [key]: randomUUID() };
+        await expect(settle(db, { ...wrongTarget, mode: "dry-run", verifyBytes }), key).rejects.toThrow();
+        await expect(settle(db, { ...wrongTarget, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes }), key)
+          .rejects.toThrow();
+        expect(await source.presentation(), key).toEqual(original);
+        expect(await ransRetryOwnershipState(db, source), key).toEqual(ownership);
+      }
+      const mediaId = source.media[0].id;
+      const guards: Array<{ name: string; change: SQL }> = [
+        { name: "accepted evidence", change: sql`UPDATE result_classifications SET state='accepted',reasons='{}'
+          WHERE result_attempt_id=${source.id}::uuid` },
+        { name: "provisional evidence", change: sql`UPDATE result_classifications SET state='needs_urans',reasons='{}'
+          WHERE result_attempt_id=${source.id}::uuid` },
+        { name: "different rejection", change: sql`UPDATE result_classifications SET reasons=ARRAY['nonconverged']
+          WHERE result_attempt_id=${source.id}::uuid` },
+        { name: "old classifier", change: sql`UPDATE result_classifications SET classifier_version='old-unverified-classifier'
+          WHERE result_attempt_id=${source.id}::uuid` },
+        { name: "selected raw attempt", change: sql`UPDATE results SET current_result_attempt_id=${source.id}::uuid
+          WHERE id=${source.resultId}::uuid` },
+        { name: "incomplete selection pair", change: sql`UPDATE results SET current_canonical_selection_id=NULL
+          WHERE id=${source.resultId}::uuid` },
+        { name: "changed scientific evidence", change: sql`UPDATE result_attempts
+          SET evidence_payload=evidence_payload || '{"iterations":201}'::jsonb WHERE id=${source.id}::uuid` },
+        { name: "changed repair signature", change: sql`UPDATE result_media_repairs SET evidence_signature='changed-signature'
+          WHERE id=${source.repairId}::uuid` },
+        { name: "unfinished rendering", change: sql`UPDATE result_media_repairs SET state='pending',completed_at=NULL
+          WHERE id=${source.repairId}::uuid` },
+        { name: "missing original completion", change: sql`UPDATE result_media_repairs SET completed_at=NULL
+          WHERE id=${source.repairId}::uuid` },
+        { name: "unreceipted downstream marker", change: sql`UPDATE result_media_repairs SET downstream_finalized_at=clock_timestamp()
+          WHERE id=${source.repairId}::uuid` },
+        { name: "live repair claim", change: sql`UPDATE result_media_repairs SET claim_token=${randomUUID()}::uuid,
+          claimed_at=clock_timestamp(),claim_expires_at=clock_timestamp()+interval '1 minute' WHERE id=${source.repairId}::uuid` },
+        { name: "expired unreleased repair claim", change: sql`UPDATE result_media_repairs SET claim_token=${randomUUID()}::uuid,
+          claimed_at=clock_timestamp()-interval '2 minutes',claim_expires_at=clock_timestamp()-interval '1 minute'
+          WHERE id=${source.repairId}::uuid` },
+        { name: "live unit lease", change: sql`UPDATE progressive_cfd_units SET state='leased',lease_token=${source.lease.token}::uuid,
+          lease_owner='rejected-media-conflict',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${source.lease.id}::uuid` },
+        { name: "live work lease", change: sql`UPDATE progressive_work SET state='leased',lease_token=${source.lease.token}::uuid,
+          lease_owner='rejected-media-conflict',lease_until=clock_timestamp()+interval '1 minute' WHERE id=${source.lease.workId}::uuid` },
+        { name: "live execution", change: sql`UPDATE sim_jobs SET status='running',engine_state='running'
+          WHERE id=${target.jobId}::uuid` },
+        { name: "unfinished ingestion", change: sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${target.jobId}::uuid` },
+        { name: "live ingestion claim", change: sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,
+          ingest_lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=${target.jobId}::uuid` },
+        { name: "unfinished attempt", change: sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL
+          WHERE token=${source.lease.token}::uuid` },
+        { name: "exhausted attempts", change: sql`UPDATE progressive_cfd_units SET attempts=3 WHERE id=${source.lease.id}::uuid` },
+        { name: "exhausted active-time budget", change: sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds
+          WHERE id=${source.lease.id}::uuid` },
+        { name: "missing required field", change: sql`DELETE FROM result_media WHERE id=${mediaId}::uuid` },
+        { name: "wrong media role", change: sql`UPDATE result_media SET role='mean' WHERE id=${mediaId}::uuid` },
+        { name: "wrong media manifest", change: sql`UPDATE result_media SET evidence_sha256=${"f".repeat(64)}
+          WHERE id=${mediaId}::uuid` },
+        { name: "wrong historical scale version", change: sql`UPDATE result_media SET color_scale_version=color_scale_version+1
+          WHERE id=${mediaId}::uuid` },
+        { name: "wrong historical scale bounds", change: sql`UPDATE result_media SET scale_vmax=scale_vmax+1
+          WHERE id=${mediaId}::uuid` },
+        { name: "wrong historical scale policy", change: sql`UPDATE result_media SET scale_policy='different-policy'
+          WHERE id=${mediaId}::uuid` },
+        { name: "unowned historical scale", change: sql`UPDATE result_media SET color_scale_id=NULL WHERE id=${mediaId}::uuid` },
+        { name: "unproven media bytes", change: sql`UPDATE result_media SET sha256=NULL,byte_size=NULL WHERE id=${mediaId}::uuid` },
+        { name: "wrong field extent evidence", change: sql`UPDATE result_field_extents SET evidence_sha256=${"f".repeat(64)}
+          WHERE result_attempt_id=${source.id}::uuid AND field=(SELECT field FROM result_media WHERE id=${mediaId}::uuid)` },
+        { name: "missing field extent", change: sql`DELETE FROM result_field_extents WHERE result_attempt_id=${source.id}::uuid
+          AND field=(SELECT field FROM result_media WHERE id=${mediaId}::uuid)` },
+      ];
+      for (const guard of guards) {
+        const table = new PgDialect().sqlToQuery(guard.change).sql.match(/^\s*(?:UPDATE|DELETE FROM)\s+([a-z_]+)/i)?.[1];
+        expect(table && restores[table], guard.name).toBeDefined();
+        await db.execute(guard.change);
+        try {
+          const before = await source.presentation(), science = await ransRetryOwnershipState(db, source);
+          await expect(settle(db, { ...target, mode: "dry-run", verifyBytes }), guard.name).rejects.toThrow();
+          await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes }), guard.name)
+            .rejects.toThrow();
+          expect(await source.presentation(), guard.name).toEqual(before);
+          expect(await ransRetryOwnershipState(db, source), guard.name).toEqual(science);
+        } finally { await db.execute(restores[table!]); }
+        expect(await source.presentation(), guard.name).toEqual(original);
+        expect(await ransRetryOwnershipState(db, source), guard.name).toEqual(ownership);
+      }
+      // Selected-media before receipts have a different meaning. Even a
+      // detached existing grant must exclude this callback-only operation.
+      {
+        const grantId = randomUUID(), payload = { isolated: "existing selected-media allowance" };
+        await db.execute(sql`INSERT INTO result_media_recovery_receipts(id,repair_id,result_id,result_attempt_id,event,payload,signature)
+          VALUES(${grantId}::uuid,${source.repairId}::uuid,${source.resultId}::uuid,${source.id}::uuid,'before',
+            ${JSON.stringify(payload)}::jsonb,${analysisContentHash(payload)})`);
+        await db.execute(sql`INSERT INTO result_media_selected_recovery_grants(id,repair_id,result_id,result_attempt_id)
+          VALUES(${grantId}::uuid,${source.repairId}::uuid,${source.resultId}::uuid,${source.id}::uuid)`);
+        const before = await source.presentation(), science = await ransRetryOwnershipState(db, source);
+        await expect(settle(db, { ...target, mode: "dry-run", verifyBytes })).rejects.toThrow();
+        await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes })).rejects.toThrow();
+        expect(await source.presentation()).toEqual(before);
+        expect(await ransRetryOwnershipState(db, source)).toEqual(science);
+      }
+      expect(await ransRetryOwnershipState(db, source)).toEqual(ownership);
+    });
+  }, 120_000);
+
+  it("authenticates preserved callback bytes again at apply and refuses incomplete or corrupt attestations without mutation", async () => {
+    const { settleRejectedMediaCallback: settle } = await import("../src/rejected-media-callback");
+    const { readFile, rm, writeFile } = await import("node:fs/promises");
+    await withRejectedMediaCallbackSource("current", async source => {
+      const { target, verifyBytes } = source;
+      const preview = await settle(db, { ...target, mode: "dry-run", verifyBytes });
+      const before = await source.presentation(), science = await ransRetryOwnershipState(db, source);
+      const full = resolve(workerMedia.directory, source.media[0].storageKey), bytes = await readFile(full);
+      for (const corruption of ["different bytes", "truncated bytes", "missing bytes"] as const) {
+        try {
+          if (corruption === "missing bytes") await rm(full);
+          else if (corruption === "truncated bytes") await writeFile(full, bytes.subarray(1));
+          else await writeFile(full, Buffer.alloc(bytes.byteLength, 0x78));
+          await expect(settle(db, { ...target, mode: "dry-run", verifyBytes }), corruption).rejects.toThrow();
+          await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes }), corruption)
+            .rejects.toThrow();
+          expect(await source.presentation(), corruption).toEqual(before);
+          expect(await ransRetryOwnershipState(db, source), corruption).toEqual(science);
+        } finally { await writeFile(full, bytes); }
+      }
+      const faultyVerifiers = [
+        { name: "missing byte proof", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) => rows.slice(1) },
+        { name: "duplicate byte proof", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) => [rows[0], ...rows.slice(0, -1)] },
+        { name: "foreign byte proof", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) =>
+          rows.map((row, i) => i ? row : { ...row, id: randomUUID() }) },
+        { name: "wrong measured digest", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) =>
+          rows.map((row, i) => i ? row : { ...row, sha256: "f".repeat(64) }) },
+        { name: "wrong measured size", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) =>
+          rows.map((row, i) => i ? row : { ...row, byteSize: row.byteSize + 1 }) },
+      ];
+      for (const verifier of faultyVerifiers) {
+        const failedVerification = async (items: Parameters<typeof verifyBytes>[0]) => verifier.transform(await verifyBytes(items));
+        await expect(settle(db, { ...target, mode: "dry-run", verifyBytes: failedVerification }), verifier.name).rejects.toThrow();
+        await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes: failedVerification }), verifier.name)
+          .rejects.toThrow();
+        expect(await source.presentation(), verifier.name).toEqual(before);
+        expect(await ransRetryOwnershipState(db, source), verifier.name).toEqual(science);
+      }
+      const fresh = await settle(db, { ...target, mode: "dry-run", verifyBytes });
+      expect(fresh.proofHash).toBe(preview.proofHash);
+      expect(await source.presentation()).toEqual(before);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(science);
+    });
+  }, 120_000);
+
+  it("rolls back both rejected callback writes on failure and keeps the eventual receipt immutable", async () => {
+    const { settleRejectedMediaCallback: settle } = await import("../src/rejected-media-callback");
+    await withRejectedMediaCallbackSource("current", async source => {
+      const { target, verifyBytes } = source;
+      const preview = await settle(db, { ...target, mode: "dry-run", verifyBytes });
+      const before = await source.presentation(), science = await ransRetryOwnershipState(db, source);
+      const historicalScale = before.scales.find((scale: MaintenanceRow) => scale.id === before.media[0].color_scale_id);
+      let changedDuringRead: MaintenanceRow | undefined;
+      await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash,
+        verifyBytes: async items => {
+          const bytes = await verifyBytes(items);
+          await db.execute(sql`UPDATE field_color_scales SET evidence_signature=${analysisContentHash("isolated concurrent scale revision")}
+            WHERE id=${historicalScale.id}::uuid`);
+          changedDuringRead = await source.presentation();
+          return bytes;
+        } })).rejects.toThrow("complete immutable view changed");
+      expect(changedDuringRead).toBeDefined();
+      expect(await source.presentation()).toEqual(changedDuringRead);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(science);
+      expect((await source.presentation()).callback_receipts).toBeNull();
+      await db.execute(sql`UPDATE field_color_scales SET evidence_signature=${historicalScale.evidence_signature}
+        WHERE id=${historicalScale.id}::uuid`);
+      expect(await source.presentation()).toEqual(before);
+      for (const stopAfter of ["receipt", "marker", "compare-and-set"] as const) {
+        let injected = false;
+        const failure = new Error(`isolated failure after rejected callback ${stopAfter}`);
+        const failing = new Proxy(db, { get(connection, key) {
+          if (key !== "transaction") return Reflect.get(connection, key, connection);
+          return (run: (transaction: DB) => Promise<unknown>) => connection.transaction(async transaction => {
+            const execute = transaction.execute.bind(transaction);
+            const spy = vi.spyOn(transaction, "execute").mockImplementation((async (statement: SQL) => {
+              const text = new PgDialect().sqlToQuery(statement).sql.replaceAll('"', "").toLowerCase();
+              if (stopAfter === "compare-and-set" && text.includes("update result_media_repairs") && text.includes("downstream_finalized_at")) {
+                injected = true;
+                await execute(sql`UPDATE result_media_repairs SET claim_token=${randomUUID()}::uuid WHERE id=${source.repairId}::uuid`);
+              }
+              const result = await execute(statement);
+              if ((stopAfter === "receipt" && text.includes("insert into rejected_media_callback_receipts")) ||
+                (stopAfter === "marker" && text.includes("update result_media_repairs") && text.includes("downstream_finalized_at"))) {
+                injected = true;
+                throw failure;
+              }
+              return result;
+            }) as typeof transaction.execute);
+            try { return await run(transaction as unknown as DB); } finally { spy.mockRestore(); }
+          });
+        } }) as DB;
+        const apply = settle(failing, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes });
+        if (stopAfter === "compare-and-set") await expect(apply).rejects.toThrow("compare-and-set failed");
+        else await expect(apply).rejects.toThrow(failure.message);
+        expect(injected, stopAfter).toBe(true);
+        expect(await source.presentation(), stopAfter).toEqual(before);
+        expect(await ransRetryOwnershipState(db, source), stopAfter).toEqual(science);
+      }
+      await settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes });
+      const settled = await source.presentation();
+      for (const forbidden of [
+        sql`UPDATE rejected_media_callback_receipts SET proof=proof || '{"changed":true}'::jsonb WHERE repair_id=${source.repairId}::uuid`,
+        sql`UPDATE rejected_media_callback_receipts SET unit_id=${randomUUID()}::uuid WHERE repair_id=${source.repairId}::uuid`,
+        sql`DELETE FROM rejected_media_callback_receipts WHERE repair_id=${source.repairId}::uuid`,
+      ]) await withRansRetryRollback(db, async connection => {
+        await expect(connection.transaction(transaction => transaction.execute(forbidden))).rejects.toThrow("immutable");
+      });
+      expect(await source.presentation()).toEqual(settled);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(science);
+    });
   }, 120_000);
 
   it.each([[1, "current"], [2, "current"], [1, "pre-5b0fb88d"], [2, "pre-5b0fb88d"]] as const)(

@@ -57,6 +57,7 @@ export * from "./point-correction-evidence";
 export * from "./review-verdicts";
 export * from "./job-lifecycle";
 export * from "./media-repair";
+export * from "./rejected-media-callback";
 export * from "./precalc-obligations";
 export * from "./precalc-contract-remediation";
 export * from "./solver-incidents";
