@@ -123,10 +123,15 @@ async function retainStoppedArchive(
     aoaDeg: delivery.aoaDeg, engineJobId: delivery.engineJobId, engineCaseSlug: delivery.engineCaseSlug,
   });
   if (revokedRetry) {
+    const claimToken = randomUUID();
     await db.update(syncBrokeredEvidenceUploads).set({ state: "issuing", attemptCount: 1,
+      claimToken, claimExpiresAt: new Date(Date.now() + 60_000),
       sessionCancellationAcknowledgedAt: null }).where(eq(syncBrokeredEvidenceUploads.id, uploadId));
-    await db.update(syncBrokeredEvidenceUploads).set({ state: "verified", verifiedAt: identity.verifiedAt })
-      .where(eq(syncBrokeredEvidenceUploads.id, uploadId));
+    const verified = await db.update(syncBrokeredEvidenceUploads).set({ state: "verified", verifiedAt: identity.verifiedAt,
+      claimToken: null, claimExpiresAt: null })
+      .where(sql`id=${uploadId}::uuid AND state='issuing' AND claim_token=${claimToken}::uuid`)
+      .returning({ id: syncBrokeredEvidenceUploads.id });
+    expect(verified).toEqual([{ id: uploadId }]);
   }
   const owner = {
     resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
