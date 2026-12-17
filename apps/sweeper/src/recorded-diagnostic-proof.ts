@@ -365,7 +365,7 @@ function rbsp(nal: Buffer): Bits {
   return new Bits(Buffer.from(bytes));
 }
 
-type Sequence = Dimensions & { id: number; frameBits: number; pocBits: number; macroblocks: number };
+type Sequence = Dimensions & { id: number; frameBits: number; pocBits: number; macroblocks: number; chromaFormat: number };
 
 function sequence(nal: Buffer): Sequence {
   requireProof((nal[0] & 31) === 7, "missing AVC sequence parameter set");
@@ -373,12 +373,16 @@ function sequence(nal: Buffer): Sequence {
   bits.read(8); bits.read(8);
   const id = bits.ue();
   requireProof(id <= 31, "invalid AVC sequence ID");
+  let chromaFormat = 1;
   if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].includes(profile)) {
-    // libx264's renderer output is 8-bit 4:2:0, including High profile.
-    requireProof(bits.ue() === 1 && bits.ue() === 0 && bits.ue() === 0, "unsupported AVC chroma/depth");
+    // Native replay rendering also emits 8-bit High 4:4:4 Predictive.
+    chromaFormat = bits.ue();
+    requireProof(chromaFormat === 1 || (profile === 244 && chromaFormat === 3), "unsupported AVC chroma/depth");
+    if (chromaFormat === 3) requireProof(bits.read(1) === 0, "unsupported AVC separate colour planes");
+    requireProof(bits.ue() === 0 && bits.ue() === 0, "unsupported AVC chroma/depth");
     bits.read(1);
     if (bits.read(1)) {
-      for (let list = 0; list < 8; list++) {
+      for (let list = 0; list < (chromaFormat === 3 ? 12 : 8); list++) {
         if (!bits.read(1)) continue;
         let last = 8, next = 8;
         for (let entry = 0; entry < (list < 6 ? 16 : 64); entry++) {
@@ -399,10 +403,11 @@ function sequence(nal: Buffer): Sequence {
   bits.read(1);
   let left = 0, right = 0, top = 0, bottom = 0;
   if (bits.read(1)) { left = bits.ue(); right = bits.ue(); top = bits.ue(); bottom = bits.ue(); }
-  const width = columns * 16 - 2 * (left + right), height = rows * 16 - 2 * (top + bottom);
+  const cropUnit = chromaFormat === 3 ? 1 : 2;
+  const width = columns * 16 - cropUnit * (left + right), height = rows * 16 - cropUnit * (top + bottom);
   requireProof(width > 0 && height > 0 && columns * rows * 16 * 16 * 4 <= MAX_MEDIA_BYTES,
     "invalid or oversized AVC dimensions/crop");
-  return { id, frameBits, pocBits, macroblocks: columns * rows, width, height };
+  return { id, frameBits, pocBits, macroblocks: columns * rows, chromaFormat, width, height };
 }
 
 type Avc = { sequence: Sequence; ppsId: number; bottomPoc: boolean };
@@ -429,8 +434,8 @@ function avcConfiguration(bytes: Buffer, box: Box): Avc {
   bits.read(1);
   const bottomPoc = bits.read(1) === 1;
   if (at < box.end) {
-    requireProof([100, 110, 122, 144].includes(profile) && box.end - at === 4
-      && bytes[at] === 0xfd && bytes[at + 1] === 0xf8 && bytes[at + 2] === 0xf8 && bytes[at + 3] === 0,
+    requireProof([100, 110, 122, 144, 244].includes(profile) && box.end - at === 4
+      && bytes[at] === (0xfc | selected.chromaFormat) && bytes[at + 1] === 0xf8 && bytes[at + 2] === 0xf8 && bytes[at + 3] === 0,
       "unsupported AVC configuration extension");
     at += 4;
   }
