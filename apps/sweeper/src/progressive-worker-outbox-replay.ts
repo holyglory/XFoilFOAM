@@ -1,5 +1,6 @@
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core/remote-hub-url";
+import { HistoryOperationError } from "@aerodb/core/point-history-protocol";
 import type { DB } from "@aerodb/db/client";
 import {
   analysisContentHash,
@@ -228,7 +229,9 @@ export async function replayProgressiveWorkerOutbox(
         job.engine_job_id, promise.id AS promise_id, intent.assignment_signature,
         intent.authorization,
         (job.ingest_lease_token IS NOT NULL AND
-          (job.ingest_lease_expires_at IS NULL OR job.ingest_lease_expires_at > clock_timestamp())) AS ingest_claim_active
+          (job.ingest_lease_expires_at IS NULL OR job.ingest_lease_expires_at > clock_timestamp())) AS ingest_claim_active,
+        (job.status = 'ingesting' AND job.ingest_lease_token IS NOT NULL AND
+          job.ingest_lease_expires_at > clock_timestamp()) AS ingest_claim_retryable
       FROM sync_api_settings settings
       JOIN registered_remote_solvers solver ON solver.id = settings.remote_solver_registered_id
         AND solver.instance_id = settings.instance_id::text AND solver.revoked_at IS NULL
@@ -251,11 +254,10 @@ export async function replayProgressiveWorkerOutbox(
     `);
     if (
       !owner ||
-      owner.ingest_claim_active ||
       owner.engine_job_id !== input.executionId
     )
       throw new ProgressiveWorkerOutboxReplayRefused(
-        "Replay has no exact current worker owner or has an active ingest claim",
+        "Replay has no exact current worker owner",
       );
     const payload = owner.request_payload as Record<string, unknown>;
     if (
@@ -300,6 +302,38 @@ export async function replayProgressiveWorkerOutbox(
       throw new ProgressiveWorkerTransferPaused("Worker transfers are paused");
     if (owner.paused !== false)
       throw new ProgressiveWorkerOutboxReplayRefused("Worker transfer state unavailable");
+
+    // Only the unchanged, authorized execution with a live ingest lease can
+    // wait. An unknown expiry or a token outside ingestion remains a refusal.
+    if (owner.ingest_claim_active) {
+      if (owner.ingest_claim_retryable === true) {
+        const owned = await connection.execute(sql`
+          SELECT association.sequence
+          FROM progressive_worker_evidence_attempts association
+          JOIN progressive_worker_reports report ON report.sim_job_id = association.sim_job_id
+            AND report.sequence = association.sequence AND report.acknowledged_at IS NOT NULL
+          JOIN progressive_worker_evidence_receipts staged ON staged.sim_job_id = association.sim_job_id
+            AND staged.sequence = association.sequence AND staged.content_signature = report.content_signature
+          JOIN result_attempts attempt ON attempt.id = association.result_attempt_id
+            AND attempt.sim_job_id = association.sim_job_id AND attempt.engine_job_id = association.sim_job_id::text
+            AND attempt.airfoil_id = ${owner.airfoil_id}::uuid AND attempt.bc_id = ${boundaryConditionId}::uuid
+            AND attempt.simulation_preset_revision_id = ${owner.simulation_preset_revision_id}::uuid
+          JOIN results result ON result.id = attempt.result_id
+            AND result.airfoil_id = attempt.airfoil_id AND result.bc_id = attempt.bc_id
+            AND result.simulation_preset_revision_id = attempt.simulation_preset_revision_id
+          WHERE association.sim_job_id = ${input.executionId}::uuid
+            AND (association.sequence, association.result_attempt_id, association.point_content_signature) IN
+              (${sql.join(sources.map(point => sql`(${point.sequence}::bigint,${point.resultAttemptId}::uuid,${point.pointContentSignature})`), sql`,`)})
+            AND NOT EXISTS (SELECT 1 FROM progressive_worker_report_conflicts conflict
+              WHERE conflict.sim_job_id = association.sim_job_id AND conflict.sequence = association.sequence)
+          FOR SHARE OF association, report, staged, attempt, result
+        `);
+        if (owned.length !== sources.length)
+          throw new ProgressiveWorkerOutboxReplayRefused("Replay has no exact stored point owner");
+        throw new HistoryOperationError("attempt_replay_ingest_active", "database_busy", true);
+      }
+      throw new ProgressiveWorkerOutboxReplayRefused("Replay has an active ingest claim without a live ingest lease");
+    }
 
     const points: (ProgressiveWorkerOutboxReplayPoint & {
       outcome: "would_requeue" | "requeued" | "already_delivered";

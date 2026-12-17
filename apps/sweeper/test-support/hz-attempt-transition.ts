@@ -838,6 +838,61 @@ export async function verifyHzAttemptTransition(
         }
         return relay.worker(request,write);
       }};
+      let pendingEvent: string | undefined;
+      if (!shortProofJourney) {
+        const [job] = await db.execute(sql`SELECT status FROM sim_jobs WHERE id=${input.executionId}::uuid`);
+        let claimed = false;
+        const busyReplay: AttemptRelay = { ...relay, async worker(request, write) {
+          if (request.operation === "replay" && !claimed) {
+            const [attempt] = await db.execute(sql`SELECT evidence_archive_id,evidence_storage_event_id
+              FROM result_attempts WHERE id=${id}::uuid`);
+            if (attempt.evidence_archive_id !== null) {
+              pendingEvent = String(attempt.evidence_storage_event_id);
+              // Reproduce the observed row-lock timeout before the same
+              // exact replay encounters the owner's durable ingest lease.
+              const blocker = createClient({max:1});
+              try {
+                await blocker.sql.begin(async held => {
+                  await held.unsafe(`SELECT id FROM "${fixture.namespace}".sim_jobs WHERE id=$1::uuid FOR UPDATE`, [input.executionId]);
+                  const error = await relay.worker(request, write).then(() => null, (error: unknown) => error);
+                  expect(hzAttemptRpcFailure("attempt_replay", error)).toEqual({
+                    operation:"attempt_replay_lock_timeout",category:"transport",retryable:true,
+                  });
+                });
+              } finally {
+                await blocker.sql.end({timeout:1});
+              }
+              claimed = true;
+              await db.execute(sql`UPDATE sim_jobs SET status='ingesting',ingest_lease_previous_status=${job.status}::sim_job_status,
+                ingest_lease_token=${randomUUID()},ingest_lease_claimed_at=clock_timestamp(),
+                ingest_lease_expires_at=clock_timestamp()+interval '2 minutes' WHERE id=${input.executionId}::uuid`);
+            }
+          }
+          return relay.worker(request, write);
+        }};
+        try {
+          const error = await hzAttemptStorage(["migrate", ...config, "--id", id, "--include-settled-receipts"],
+            { ...io, relay: busyReplay }).then(() => null, (error: unknown) => error);
+          expect(error).toBeInstanceOf(HistoryOperationError);
+          expect(error).toMatchObject({operation:"attempt_replay_ingest_active",category:"database_busy",retryable:true});
+          expect(hzAttemptRpcFailure("attempt_replay", error)).toEqual({
+            operation:"attempt_replay_ingest_active",category:"transport",retryable:true,
+          });
+          expect(claimed).toBe(true);
+          const [pending] = await db.execute(sql`SELECT a.evidence_storage_event_id AS event,e.app_readback_at
+            FROM result_attempts a JOIN attempt_evidence_storage_events e ON e.id=a.evidence_storage_event_id
+              AND e.archive_id=a.evidence_archive_id AND e.result_attempt_id=a.id WHERE a.id=${id}::uuid`);
+          expect(pending).toEqual({event:pendingEvent,app_readback_at:null});
+          expect(await readStoredAttemptEvidenceText(db, id)).toBe(original);
+          expect(await readStoredAttemptEvidenceText(db, id, {source:"worker-report"})).toBe(original);
+        } finally {
+          await db.execute(sql`UPDATE sim_jobs SET status=${job.status}::sim_job_status,ingest_lease_previous_status=NULL,
+            ingest_lease_token=NULL,ingest_lease_claimed_at=NULL,ingest_lease_expires_at=NULL
+            WHERE id=${input.executionId}::uuid`);
+        }
+        await expect(replayProgressiveWorkerOutbox(db, input)).rejects.toBeInstanceOf(ProgressiveWorkerReplayNeedsFinalReport);
+        expect(await relay.worker({operation:"replay",attemptId:id})).toEqual({replayDisposition:"nonfinal-already-received"});
+      }
       await hzAttemptStorage(["migrate", ...config, "--id", id, "--include-settled-receipts"],
         shortProofJourney ? { ...io,relay:measuredRelay } : io);
       if (shortProofJourney) {
@@ -848,13 +903,14 @@ export async function verifyHzAttemptTransition(
         await hzAttemptStorage(["migrate", ...config, "--id", id, "--include-settled-receipts"],io);
         expect(reports.at(-1)).toMatchObject({alreadyShortened:true,netValueBytesReclaimed:0});
       }
-      const [confirmed] = await db.execute(sql`SELECT r.current_result_attempt_id,a.status,a.source,
+      const [confirmed] = await db.execute(sql`SELECT e.id AS event,r.current_result_attempt_id,a.status,a.source,
         e.app_readback_at,e.verification->'dependencies' AS deps FROM result_attempts a JOIN results r ON r.id=a.result_id
         JOIN ${shortProofJourney ? sql`attempt_evidence_read_events` : sql`attempt_evidence_storage_events`} e ON e.id=a.evidence_storage_event_id AND e.archive_id=a.evidence_archive_id WHERE a.id=${id}::uuid`);
       expect(confirmed).toMatchObject({ current_result_attempt_id: periodic ? null : id, status: periodic ? "failed" : "done", source: periodic ? "queued" : "solved",
         deps: { verifier: "server-consumers/hz-settled-receipt-v3",
           workerScope: { sequence: earlier.sequence, stopSequence: final.sequence, report: firstSha, stopReport: analysisContentHash(final) } } });
       expect(confirmed.app_readback_at).toBeTruthy();
+      if (pendingEvent) expect(confirmed.event).toBe(pendingEvent);
       const [media] = await db.execute(sql`SELECT m.state,a.evidence_payload->>'fidelity' AS fidelity
         FROM result_media_repairs m JOIN result_attempts a ON a.id=m.result_attempt_id WHERE a.id=${id}::uuid`);
       expect(media).toMatchObject({state: "blocked", fidelity: JSON.parse(original).fidelity ?? null});
