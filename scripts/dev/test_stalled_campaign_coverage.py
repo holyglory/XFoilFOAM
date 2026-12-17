@@ -1317,7 +1317,8 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
             "tests/test_compressible_execution.py", "tests/test_targeted_urans_warmstart.py", "tests/test_retention.py",
             "tests/test_frame_track.py", "-q"],
         ("progressive", "restart-retention-native"): [
-            "/home/holyglory/.local/bin/uv", "run", "--no-sync", "-m", "pytest", "tests/test_retention.py", "-q"],
+            "/home/holyglory/.local/bin/uv", "run", "--no-sync", "-m", "pytest", "tests/test_retention.py",
+            "tests/test_compressible_execution.py::test_failed_steady_cold_retry_preserves_bytes_before_starting_clean", "-q"],
     }
     direct = {(graph, check["name"]): check
               for graph, declaration in graphs.items() if isinstance(declaration, dict)
