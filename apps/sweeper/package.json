@@ -19,6 +19,8 @@
     "canary-evidence-cleanup": "tsx src/canary-evidence-cleanup-cli.ts",
     "canary-evidence-ownership": "tsx src/canary-evidence-ownership-cli.ts",
     "working-files:register-read": "node --import tsx src/closed-working-file-read-cli.ts",
+    "contours:import-original": "node --import tsx src/retained-attempt-contour-cli.ts",
+    "contours:export-original": "node --import tsx src/retained-attempt-contour-export-cli.ts",
     "short-work-window": "node --import tsx src/short-work-window-cli.ts",
     "successor:admit-once": "tsx src/successor-continuation-once-cli.ts",
     "urans-canary:admit-once": "tsx src/three-stage-urans-canary-once-cli.ts",

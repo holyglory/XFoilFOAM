@@ -1,0 +1,158 @@
+import cookie from "@fastify/cookie";
+import { Storage } from "@google-cloud/storage";
+import type { DB } from "@aerodb/db/client";
+import type { RetainedAttemptContourImportInput } from "@aerodb/db/retained-attempt-contours";
+import Fastify from "fastify";
+import { sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { expect, vi } from "vitest";
+import type { retainedAttemptContourSourceFixture } from "../../../packages/db/test/retained-attempt-contours-fixture";
+import { contourSha256, type RetainedContourCloudFixture } from "../../sweeper/test/retained-attempt-contour-io-fixture";
+import { COOKIE_NAME, signSession } from "../src/admin-auth";
+import { env } from "../src/env";
+import { registerPointHistoryRoutes } from "../src/point-history-routes";
+import { registerRoutes } from "../src/routes";
+import { registerSyncRoutes } from "../src/sync-routes";
+import { verifyRetainedContourSourceSync } from "./retained-contour-source-fixture";
+
+/** Called inside the existing real closed-receipt DB/API fixture, after the
+ * operator CLI has uploaded, fully decoded/read back and registered its bytes.
+ * The existing API fixture supplies its real transaction through src/db. Only
+ * object transport is doubled; no receipt/manifest/DB/authorization is mocked.
+ * security-assumptions.md: exact original identity, server-side API auth,
+ * immutable custody, closed promises and history without public acceptance. */
+export async function verifyRetainedAttemptAdminContours(
+  db: DB,
+  input: RetainedAttemptContourImportInput,
+  source: ReturnType<typeof retainedAttemptContourSourceFixture>,
+  cloud: RetainedContourCloudFixture,
+) {
+  const names = ["ADMIN_AUTH_REQUIRED", "ADMIN_AUTH_DISABLED", "ADMIN_SESSION_SECRET", "AIRFOILFOAM_DEPLOYMENT_ROLE"] as const;
+  const previous = new Map(names.map(name => [name, process.env[name]]));
+  const priorBucket = env.evidenceBucket;
+  const transport = vi.spyOn(Storage.prototype, "bucket").mockImplementation(cloud.sdkBucket);
+  const app = Fastify({ logger: false });
+  const s = input.scope, exact = `/api/admin/point-history/${s.resultId}`;
+  const simUrl = `${exact}/sim?resultAttemptId=${s.resultAttemptId}`;
+  const url = (attachmentId: string, resultId = s.resultId, attemptId = s.resultAttemptId) =>
+    `/api/admin/point-history/${resultId}/attempts/${attemptId}/contours/${attachmentId}`;
+  const state = async () => ({
+    result: [...await db.execute(sql`SELECT to_jsonb(r) AS row FROM results r WHERE id=${s.resultId}::uuid`)],
+    attempts: [...await db.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${s.delivery.engineJobId}::uuid ORDER BY id`)],
+    promise: [...await db.execute(sql`SELECT to_jsonb(p) AS row FROM sync_sweep_promises p WHERE id=${s.delivery.promiseId}::uuid`)],
+    media: [...await db.execute(sql`SELECT to_jsonb(m) AS row FROM result_media m WHERE result_id=${s.resultId}::uuid ORDER BY id`)],
+    receipt: [...await db.execute(sql`SELECT to_jsonb(r) AS row FROM progressive_remote_evidence_receipts r WHERE result_attempt_id=${s.resultAttemptId}::uuid`)],
+  });
+  try {
+    process.env.ADMIN_AUTH_REQUIRED = "true";
+    process.env.ADMIN_AUTH_DISABLED = "false";
+    process.env.ADMIN_SESSION_SECRET = "disposable-retained-contour-admin-session";
+    process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+    env.evidenceBucket = cloud.bucket;
+    await app.register(cookie);
+    await registerPointHistoryRoutes(app);
+    await registerRoutes(app);
+    await registerSyncRoutes(app);
+    const before = await state();
+    const headers = { cookie: `${COOKIE_NAME}=${signSession("operator@example.test")}` };
+    await verifyRetainedContourSourceSync(db, app, input, headers);
+    const first = source.images[0];
+    const reads = cloud.reads;
+    for (const unauthorized of [undefined, { cookie: `${COOKIE_NAME}=invalid` },
+      { cookie: `${COOKIE_NAME}=${signSession("operator@example.test", -1)}` },
+      { authorization: "Bearer disposable-worker-token" }, { "x-xfoilfoam-solver-token": "disposable-worker-token" }]) {
+      for (const path of [simUrl, url(first.remoteMediaId)])
+        expect((await app.inject({ url: path, headers: unauthorized })).statusCode).toBe(401);
+    }
+    expect(cloud.reads).toBe(reads);
+
+    const response = await app.inject({ url: simUrl, headers });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    const detail = response.json();
+    expect(detail).toMatchObject({ resultAttemptId: s.resultAttemptId, status: "evidence", renderTarget: null,
+      observation: { method: "URANS", converged: true } });
+    expect(detail.availableFields.slice().sort()).toEqual(source.images.map(image => image.field).sort());
+    expect(Object.keys(detail.media).sort()).toEqual(source.images.map(image => image.field).sort());
+    for (let index = 0; index < source.images.length; index++) {
+      const image = source.images[index], path = url(image.remoteMediaId);
+      expect(detail.media[image.field]).toEqual({ field: image.field, kind: "image", url: path, imageUrl: path });
+      const imageResponse = await app.inject({ url: path, headers });
+      expect(imageResponse.statusCode, imageResponse.body).toBe(200);
+      expect(imageResponse.headers).toMatchObject({ "content-type": "image/png", "cache-control": "private, no-store",
+        "x-content-type-options": "nosniff", "content-length": String(image.byteSize), "x-content-sha256": image.sha256,
+        "content-disposition": `inline; filename="${image.field}.png"` });
+      expect(imageResponse.headers.location).toBeUndefined();
+      expect(imageResponse.rawPayload).toEqual(source.bytes[index]);
+      expect(contourSha256(imageResponse.rawPayload)).toBe(image.sha256);
+      for (const privateValue of [image.originalPath, source.objects[index].objectKey]) expect(response.body).not.toContain(privateValue);
+    }
+    for (const privateValue of [cloud.bucket, s.sourceManifest.originalPath, s.delivery.remoteResultAttemptId,
+      s.custody.remote.objectKey, input.provenance.reason]) expect(response.body).not.toContain(privateValue);
+
+    const beforeInvalid = cloud.reads;
+    for (const invalid of [url(first.remoteMediaId, randomUUID()), url(first.remoteMediaId, s.resultId, randomUUID()),
+      url(first.remoteMediaId, s.resultId, s.delivery.remoteResultAttemptId), url(randomUUID())])
+      expect((await app.inject({ url: invalid, headers })).statusCode).toBe(404);
+    for (const invalid of [url(first.remoteMediaId, s.resultId, "0.00"), url("pressure"),
+      `${url(first.remoteMediaId)}?bucket=${cloud.bucket}`, `${url(first.remoteMediaId)}?generation=9007199254740993124`,
+      `${url(first.remoteMediaId)}?key=${encodeURIComponent(source.objects[0].objectKey)}`])
+      expect((await app.inject({ url: invalid, headers })).statusCode).toBe(400);
+    expect(cloud.reads).toBe(beforeInvalid);
+
+    const [airfoil] = await db.execute(sql`SELECT a.slug FROM airfoils a JOIN results r ON r.airfoil_id=a.id WHERE r.id=${s.resultId}::uuid`);
+    expect(airfoil).toBeDefined();
+    for (const publicHeaders of [undefined, headers]) {
+      const publicResult = await app.inject({ url: `/api/airfoils/${airfoil.slug}/sim?resultId=${s.resultId}&resultAttemptId=${s.resultAttemptId}`, headers: publicHeaders });
+      expect(publicResult.statusCode, publicResult.body).toBe(404);
+      const publicImage = await app.inject({ url: `/api/media/${first.remoteMediaId}`, headers: publicHeaders });
+      expect(publicImage.statusCode, publicImage.body).toBe(404);
+    }
+    expect(cloud.reads).toBe(beforeInvalid);
+
+    for (const failure of ["generation", "metadata-size", "metadata-crc", "encoding", "hash", "truncated", "trailing", "late"] as const) {
+      cloud.state.metadata = metadata => ({ ...metadata,
+        ...(failure === "generation" ? { generation: "9007199254740993124" } : {}),
+        ...(failure === "metadata-size" ? { size: String(first.byteSize + 1) } : {}),
+        ...(failure === "metadata-crc" ? { crc32c: "AAAAAA==" } : {}),
+        ...(failure === "encoding" ? { contentEncoding: "gzip" } : {}),
+      });
+      cloud.state.readBytes = bytes => {
+        if (failure === "truncated") return bytes.subarray(0, -1);
+        if (failure === "trailing") return Buffer.concat([bytes, Buffer.from([0])]);
+        if (failure === "hash") bytes[bytes.length - 1] ^= 1;
+        return bytes;
+      };
+      cloud.state.lateReadError = failure === "late";
+      const refused = await app.inject({ url: url(first.remoteMediaId), headers });
+      expect(refused.statusCode, refused.body).toBe(failure === "late" ? 503 : 502);
+      expect(refused.headers["content-type"]).toContain("application/json");
+      expect(refused.headers.location).toBeUndefined();
+      expect(refused.body).not.toContain(source.objects[0].objectKey);
+      expect(refused.body).not.toContain(cloud.bucket);
+      cloud.state.metadata = undefined;
+      cloud.state.readBytes = undefined;
+      cloud.state.lateReadError = false;
+    }
+    for (const unavailable of ["missing-bucket", "foreign-bucket", "remote-role"]) {
+      env.evidenceBucket = unavailable === "missing-bucket" ? null : unavailable === "foreign-bucket" ? "foreign-contours" : cloud.bucket;
+      process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = unavailable === "remote-role" ? "remote-solver" : "hub";
+      const priorReads = cloud.reads;
+      expect((await app.inject({ url: url(first.remoteMediaId), headers })).statusCode).toBe(503);
+      expect(cloud.reads).toBe(priorReads);
+    }
+    env.evidenceBucket = cloud.bucket;
+    process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+    expect((await app.inject({ url: url(first.remoteMediaId), headers })).rawPayload).toEqual(source.bytes[0]);
+    expect(await state()).toEqual(before);
+  } finally {
+    await app.close();
+    transport.mockRestore();
+    env.evidenceBucket = priorBucket;
+    for (const name of names) {
+      const value = previous.get(name);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}

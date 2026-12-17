@@ -17,6 +17,7 @@ export * from "./progressive-numerics-transition";
 export * from "./progressive-publication-recovery";
 export * from "./progressive-storage-evidence-recovery";
 export * from "./retained-solver-reports";
+export * from "./retained-attempt-contours";
 export * from "./progressive-public";
 export * from "./public-sim-attempt";
 export * from "./progressive-catalog";

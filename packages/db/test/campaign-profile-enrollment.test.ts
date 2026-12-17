@@ -5863,7 +5863,8 @@ describe("progressive CPU admission", () => {
     }, [32.1799]);
   }, 120_000);
 
-  it.each([false, true, "mixed stopped owners", "missing physical siblings", "missing siblings in full URANS", "RANS labels on a transient request"] as const)("retains exact stopped failed attempts without canonical publication (prior raw: %s)", async (priorRaw) => {
+  it.each([false, true, "mixed stopped owners", "missing physical siblings", "missing siblings in full URANS", "RANS labels on a transient request", "retained original contours"] as const)("retains exact stopped failed attempts without canonical publication (prior raw: %s)", async (priorRaw) => {
+    const contours = priorRaw === "retained original contours";
     const mixed = priorRaw === "mixed stopped owners";
     const fullUrans = priorRaw === "missing siblings in full URANS";
     const nonsteady = priorRaw === "RANS labels on a transient request";
@@ -5900,11 +5901,13 @@ describe("progressive CPU admission", () => {
             (promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg)
             VALUES (${promiseId}::uuid,${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,${lease.alpha})`);
         const { envelope } = await bindProgressiveRemoteDispatch(db, { simJobId: job.id, solverId, promiseId });
-        const { verifyStoppedFailedProgressiveDelivery, verifyPriorRawStoppedProgressiveSettlement, verifyCancelledAcceptedPublication } = await import("./progressive-stopped-failed-delivery-fixture");
-        if (!priorRaw) {
+        const { verifyStoppedFailedProgressiveDelivery, verifyPriorRawStoppedProgressiveSettlement, verifyCancelledAcceptedPublication, verifyRetainedAttemptContourDelivery } = await import("./progressive-stopped-failed-delivery-fixture");
+        if (contours) await verifyRetainedAttemptContourDelivery(db, envelope);
+        else if (!priorRaw) {
           const { verifyHistoricalRawArchive } = await import("../../../apps/api/test/historical-raw-archive-fixture");
           await verifyHistoricalRawArchive(db, envelope);
         }
+        if (contours) return;
         if (incomplete || mixed) await verifyCancelledAcceptedPublication(db, envelope,
           fullUrans ? "incomplete-urans" : nonsteady ? "nonsteady-rans" : incomplete ? "incomplete" : "mixed");
         else await (priorRaw ? verifyPriorRawStoppedProgressiveSettlement : verifyStoppedFailedProgressiveDelivery)(db, envelope);
@@ -5915,8 +5918,8 @@ describe("progressive CPU admission", () => {
         await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
       }
     };
-    if (priorRaw) await verify(true);
-    else await ready(() => verify(false), [32.1801]);
+    if (priorRaw && !contours) await verify(true);
+    else await ready(() => verify(false), [contours ? 32.18019 : 32.1801]);
   }, 240_000);
 
   it("recovers terminal remote material failure ingestion without publishing CFD", async () => {

@@ -1814,6 +1814,13 @@
       "when": 1797507000000,
       "tag": "0258_rejected_media_callback_receipts",
       "breakpoints": true
+    },
+    {
+      "idx": 259,
+      "version": "7",
+      "when": 1797507100000,
+      "tag": "0259_retained_attempt_contours",
+      "breakpoints": true
     }
   ]
 }
