@@ -434,6 +434,9 @@ describe("slow sweeper phase diagnostics", () => {
   const completionCases = ([
     "remote_claim", "report_apply_batch", "report_apply_exact",
     "report_terminal_settlement", "report_historical_settlement", "retained_classification_job",
+    "worker_report_catalog", "worker_report_owner", "worker_report_restore",
+    "worker_report_verify", "worker_report_sql", "worker_report_prepared",
+    "worker_report_pending", "worker_report_freeze", "worker_report_clone",
   ] as const).flatMap(phase => [false, true].map(failed => ({ phase, failed })));
   it.each(completionCases)("reports a slow settled $phase with monotonic time (failed=$failed)", async ({ phase, failed }) => {
     let elapsed = 0;
@@ -460,6 +463,17 @@ describe("slow sweeper phase diagnostics", () => {
       }),
     })]);
     const [event] = scope.events();
+    expect(Object.keys(event).sort()).toEqual([
+      "active", "completed", "component", "elapsedMaxMs", "failed", "oldestActiveMs",
+      "phase", "sample", "sampleIntervalMs", "since", "slowCompleted", "timestamp",
+    ]);
+    expect(Object.keys(event.sample).sort()).toEqual([
+      "elapsedMs", "eventLoopActiveMs", "eventLoopDelayMaxMs",
+      "eventLoopDelayWindowObservedAt", "eventLoopDelayWindowStartedAt",
+      "eventLoopIdleMs", "eventLoopUtilization", "externalBytes", "heapUsedBytes",
+      "observedAt", "processCpuSystemMs", "processCpuUserMs", "rssBytes",
+      "samplerDelayMaxMs", "startedAt",
+    ]);
     expect(Date.parse(event.timestamp)).toBe(Date.now());
     expect(Date.parse(event.sample.startedAt) - Date.parse(event.timestamp)).toBe(60_000);
     expect(JSON.stringify(scope.events())).not.toContain("private-");

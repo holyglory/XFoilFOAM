@@ -1,4 +1,7 @@
-type Step =
+import type { WorkerReportReadPhase } from "@aerodb/db/progressive-report-reader";
+import { observeSweeperPhase } from "./progressive-phase-diagnostics";
+
+type Step = WorkerReportReadPhase
   | "capabilities"
   | "assignment_intake"
   | "lease_renewal"
@@ -12,6 +15,7 @@ type Measurement = {
   succeeded: boolean;
   durationMs: number;
   checkedAt: string;
+  count?: 1;
 };
 
 export async function measureRemoteReconciliationStep<Result>(
@@ -22,8 +26,11 @@ export async function measureRemoteReconciliationStep<Result>(
 ): Promise<Result> {
   const started = performance.now();
   let succeeded = false;
+  const reportRead = step.startsWith("worker_report_");
   try {
-    const result = await operation();
+    const result = await (reportRead
+      ? observeSweeperPhase(step as WorkerReportReadPhase, operation)
+      : operation());
     succeeded = true;
     return result;
   } finally {
@@ -34,6 +41,7 @@ export async function measureRemoteReconciliationStep<Result>(
         succeeded,
         durationMs: performance.now() - started,
         checkedAt: new Date().toISOString(),
+        ...(reportRead ? { count: 1 as const } : {}),
       });
     } catch {}
   }

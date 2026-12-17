@@ -54,7 +54,7 @@ export async function runProgressiveArchiveService(
                 assertRemoteSolverNodeEvidenceContract(
                   settings?.remoteSolverEnabled ?? false,
                 );
-                return deliverNextProgressiveWorkerArchive(db, engine);
+                return deliverNextProgressiveWorkerArchive(db, engine, { signal: laneSignal });
               }),
             nextWakeAt:
               options.nextWakeAt ?? (() => nextProgressiveArchiveWakeAt(db)),

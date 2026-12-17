@@ -1,6 +1,7 @@
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
+import type { WorkerReportReadPhase } from "@aerodb/db/progressive-report-reader";
 
-type Phase =
+type Phase = WorkerReportReadPhase
   | "local_admission" | "local_claim" | "local_compose"
   | "remote_admission" | "remote_claim" | "remote_compose" | "remote_bind"
   | "hub_progress_batch" | "report_reconciliation"

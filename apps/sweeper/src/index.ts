@@ -1,7 +1,7 @@
 import { syncApiSettings } from "@aerodb/db";
 import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 import { ProgressiveReportArchiveStore } from "./progressive-report-archive-store";
-import { readStoredWorkerArchiveText } from "./report-archive-broker-client";
+import { makeWorkerDeliveryArchiveReader } from "./progressive-worker-report-read";
 
 import {
   assertRemoteSolverHubUrlContract,
@@ -43,9 +43,7 @@ const archive = makeIsolatedDatabase(2);
 const reportStorage = makeReportStorageDatabase("report-storage");
 const priorStaging = new ProgressivePriorStagingPriority();
 if (configuredDeploymentRole() === "remote-solver") {
-  installProgressiveReportArchiveReader({
-    read: (identity) => readStoredWorkerArchiveText(reportStorage.db, identity),
-  });
+  installProgressiveReportArchiveReader(makeWorkerDeliveryArchiveReader(reportStorage.db));
 } else if (process.env.AIRFOILFOAM_EVIDENCE_BUCKET) {
   installProgressiveReportArchiveReader(
     new ProgressiveReportArchiveStore(process.env.AIRFOILFOAM_EVIDENCE_BUCKET),

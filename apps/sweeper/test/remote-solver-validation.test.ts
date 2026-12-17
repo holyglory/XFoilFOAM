@@ -4,6 +4,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { Readable } from "node:stream";
 
 import {
   EngineError,
@@ -6990,9 +6991,18 @@ describe("remote solver push validation regressions", () => {
       let archiveReply: "missing" | "altered" | "valid" = "missing";
       const refusals: { path: string; seconds: number; malformed?: boolean }[] = [];
       let cloudUploads = 0;
+      let blockedEvidenceOverlaps = 0;
+      let blockedArchiveOverlaps = 0;
       const fetchMock = vi.fn(
         async (input: string | URL, init?: RequestInit): Promise<Response> => {
           if (String(input).startsWith("https://storage.googleapis.com/upload/")) cloudUploads++;
+          if (String(input).endsWith("/evidence-uploads")) {
+            const calls = fetchMock.mock.calls.length;
+            // The outer archive lane owns its exact point before transport.
+            expect(await deliverNextProgressiveWorkerArchive(db, {} as EngineClient)).toBe(false);
+            expect(fetchMock).toHaveBeenCalledTimes(calls);
+            blockedArchiveOverlaps++;
+          }
           const refusal = refusals[0];
           if (refusal && String(input).endsWith(refusal.path)) {
             refusals.shift();
@@ -7014,6 +7024,10 @@ describe("remote solver push validation regressions", () => {
             const body = (await parsedRequestBody(init)) as any;
             const point = body.results[0];
             if (!point.progressiveArchiveOnly) {
+              const calls = fetchMock.mock.calls.length;
+              expect(await deliverNextProgressiveWorkerEvidence(db)).toBe(false);
+              expect(fetchMock).toHaveBeenCalledTimes(calls);
+              blockedEvidenceOverlaps++;
               const canonical = {
                 resultId: randomUUID(),
                 resultAttemptId: randomUUID(),
@@ -7100,6 +7114,21 @@ describe("remote solver push validation regressions", () => {
       );
       vi.stubGlobal("fetch", fetchMock);
       await stage(0);
+      const cancellation = new AbortController();
+      cancellation.abort(new DOMException("fixture transfer cancelled before claiming", "AbortError"));
+      const evidenceBeforeCancellation = await db.execute(dsql`SELECT id,status,converged,valid_for_polar,evidence_payload
+        FROM result_attempts WHERE sim_job_id=${job.id}::uuid ORDER BY id`);
+      await expect(deliverNextProgressiveWorkerEvidence(db, fetch, { signal: cancellation.signal }))
+        .rejects.toBe(cancellation.signal.reason);
+      await expect(deliverNextProgressiveWorkerArchive(db, {} as EngineClient, { signal: cancellation.signal }))
+        .rejects.toBe(cancellation.signal.reason);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_evidence_delivery_claims
+        WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+      expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+      expect(await db.execute(dsql`SELECT id,status,converged,valid_for_polar,evidence_payload
+        FROM result_attempts WHERE sim_job_id=${job.id}::uuid ORDER BY id`)).toEqual(evidenceBeforeCancellation);
       await db.insert(syncRemoteResultDeliveries).values({
         promiseId,
         simJobId: job.id,
@@ -7135,6 +7164,97 @@ describe("remote solver push validation regressions", () => {
         }
         expect(refusals).toHaveLength(0);
         expect(cloudUploads).toBe(0);
+      }
+      // Exercise the real delivery, file streams, claim settlement and custody
+      // path. Mocking deliverNextProgressiveWorkerArchive in the service test
+      // cannot prove that cancellation reaches an already-active transfer.
+      const transferEvidence = await db.execute(dsql`SELECT id,status,converged,valid_for_polar,evidence_payload
+        FROM result_attempts WHERE sim_job_id=${job.id}::uuid ORDER BY id`);
+      for (const step of ["issue", "upload", "upload-status", "verify", "manifest", "custody", "receipt"] as const) {
+        await db.execute(dsql`UPDATE progressive_worker_archive_deliveries SET retry_after=clock_timestamp()-interval '1 second'
+          WHERE sim_job_id=${job.id}::uuid`);
+        archiveReply = step === "custody" ? "missing" : "valid";
+        const stop = new AbortController();
+        const reason = new DOMException(`fixture cancelled during archive ${step}`, "AbortError");
+        let opened!: () => void, finishLateResponse!: () => void;
+        const entered = new Promise<void>(resolve => { opened = resolve; });
+        const lateResponse = new Promise<void>(resolve => { finishLateResponse = resolve; });
+        let requestSignal: AbortSignal | null | undefined;
+        let requestStream: Readable | undefined;
+        let transferredBytes = 0;
+        const transport = fetchMock.getMockImplementation()!;
+        const cancelledFetch = vi.fn(async (input: string | URL, init?: RequestInit): Promise<Response> => {
+          const url = String(input);
+          if (step === "upload-status" && url.startsWith("https://storage.googleapis.com/upload/") && init?.body)
+            throw new TypeError("fixture range transport failed before status recovery");
+          const target = step === "issue" ? url.endsWith("/evidence-uploads")
+            : step === "upload" || step === "upload-status" ? url.startsWith("https://storage.googleapis.com/upload/")
+            : step === "verify" ? url.endsWith("/verify")
+            : step === "custody" ? url.endsWith("/custody")
+            : url.endsWith("/polars");
+          if (!target) return transport(input, init);
+          requestSignal = init?.signal;
+          if (step === "receipt") {
+            const response = await transport(input, init);
+            const json = response.json.bind(response);
+            vi.spyOn(response, "json").mockImplementation(async () => {
+              const body = await json();
+              opened();
+              await lateResponse;
+              return body; // A transport may return valid custody after abort.
+            });
+            return response;
+          }
+          if (step === "upload" || step === "manifest") {
+            requestStream = init?.body as unknown as Readable;
+            const first = await requestStream[Symbol.asyncIterator]().next();
+            if (!first.done) transferredBytes = Buffer.byteLength(first.value);
+          }
+          let abort!: () => void;
+          let guard: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await new Promise<Response>((_resolve, reject) => {
+              abort = () => reject(requestSignal?.reason ?? reason);
+              guard = setTimeout(() => reject(new Error("Archive transport ignored caller cancellation")), 1_500);
+              requestSignal?.addEventListener("abort", abort, { once: true });
+              opened();
+              if (requestSignal?.aborted) abort();
+            });
+          } finally {
+            clearTimeout(guard);
+            requestSignal?.removeEventListener("abort", abort);
+          }
+        });
+        vi.stubGlobal("fetch", cancelledFetch);
+        const pending = deliverNextProgressiveWorkerArchive(db, {} as EngineClient, { signal: stop.signal })
+          .then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await Promise.race([entered, pending.then(() => {
+            throw new Error(`Archive delivery ended before its ${step} transfer started`);
+          })]);
+          stop.abort(reason);
+          expect(requestSignal?.aborted, `${step} request must receive caller cancellation`).toBe(true);
+          if (step === "receipt") finishLateResponse();
+          expect(await pending).toEqual({ value: false });
+          if (requestStream) {
+            expect(transferredBytes).toBeGreaterThan(0);
+            expect(requestStream.destroyed).toBe(true);
+            expect(requestStream.closed).toBe(true);
+          }
+          const [retry] = await db.execute(dsql`SELECT claim_token,last_error FROM progressive_worker_archive_deliveries
+            WHERE sim_job_id=${job.id}::uuid`);
+          expect(retry.claim_token).toBeNull();
+          expect(retry.last_error).toContain(reason.message);
+          expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_archive_receipts
+            WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+          expect(await db.execute(dsql`SELECT id,status,converged,valid_for_polar,evidence_payload
+            FROM result_attempts WHERE sim_job_id=${job.id}::uuid ORDER BY id`)).toEqual(transferEvidence);
+        } finally {
+          stop.abort(reason);
+          finishLateResponse();
+          await pending;
+          vi.stubGlobal("fetch", fetchMock);
+        }
       }
       for (const reply of ["missing", "altered", "valid"] as const) {
         archiveReply = reply;
@@ -7175,6 +7295,8 @@ describe("remote solver push validation regressions", () => {
       expect(
         await deliverNextProgressiveWorkerArchive(db, {} as EngineClient),
       ).toBe(false);
+      expect(blockedEvidenceOverlaps).toBe(2);
+      expect(blockedArchiveOverlaps).toBeGreaterThanOrEqual(6);
       await transferRemoteSolverTick(db, {} as EngineClient);
       expect(requests(fetchMock, "/polars")).toHaveLength(7); // two reports, three tries, one refused manifest and the sibling
       expect(requests(fetchMock, `/sweeps/${promiseId}/cancel`)).toHaveLength(0);

@@ -39,9 +39,16 @@ import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { progressiveDeliverySelectionSql } from "../src/progressive-delivery-selection";
 import {
   installProgressiveReportArchiveReader,
+  readProgressiveReport,
+  withWorkerReportDeliveryConnection,
+  withWorkerReportDeliveryReads,
+  workerReportArchiveTimeout,
+  workerReportDeliveryReadDatabase,
+  workerReportDeliverySignal,
   type ProgressiveReportArchiveIdentity,
 } from "@aerodb/db/progressive-report-reader";
 import { archiveReportFixture } from "../../../packages/db/test-support/progressive-report-archive-fixture";
+import * as workerArchiveOwner from "@aerodb/db/registered-worker-archive-owner";
 import { fixtureStagingCandidateView } from "../../../packages/db/test-support/staging-candidate-view";
 import { progressiveStoppedStorageEligible } from "../src/progressive-stopped-storage";
 import { requeueExpiredProgressiveDeliveries } from "../src/progressive-expired-evidence-retry";
@@ -984,9 +991,12 @@ it("delivers a replay through the unchanged normal loop and removes only its fai
   });
 });
 
-it.each(["success", "lost-custody", "bad-bytes"] as const)(
+it.each([
+  "success", "lost-custody", "bad-bytes", "stale-signature",
+  "foreign-owner", "owner-during-restore", "changed-receipt",
+] as const)(
   "prepares one archived worker member through delivery and receipt while preserving current proofs (%s)", async kind => {
-    await withFixture(async ({ connection, input, receipt }) => {
+    await withFixture(async ({ connection, input, receipt, envelope }) => {
       input.points = input.points.slice(0, 1);
       input.expectedCount = 1;
       const rollback = new Error("rollback archived delivery preparation fixture");
@@ -999,32 +1009,169 @@ it.each(["success", "lost-custody", "bad-bytes"] as const)(
           await db.execute(sql`UPDATE sync_api_settings SET remote_solver_auth_token=${"fixture-credential-é"}`);
           const point = input.points[0]!;
           const archived = await archiveReportFixture(db, "worker", input.executionId, point.sequence);
-          const read = vi.fn(async () => kind === "bad-bytes" ? archived.text + " " : archived.text);
+          const owner = vi.spyOn(workerArchiveOwner, "registeredWorkerArchiveOwner");
+          const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, connection: DB,
+            delivery?: { deadlineAtMs: number }) => {
+            expect(connection === workerReportDeliveryReadDatabase(db)).toBe(true);
+            expect(Object.getPrototypeOf(connection) === db).toBe(true);
+            expect(identity).toMatchObject({
+              sourceKind: "worker", executionId: input.executionId, sequence: point.sequence,
+              signature: archived.contentSignature,
+              reportSha256: archived.proof.sha256, reportByteSize: archived.proof.byteSize,
+            });
+            expect(delivery?.deadlineAtMs).toBeGreaterThan(Date.now());
+            if (identity.generation !== "7") throw new Error("Pinned fixture report generation is unavailable");
+            if (kind === "owner-during-restore")
+              await db.execute(sql`UPDATE sync_api_settings SET remote_solver_auth_token='changed-fixture-owner' WHERE id=1`);
+            return kind === "bad-bytes" ? archived.text + " " : archived.text;
+          });
           installProgressiveReportArchiveReader({ read });
+          const originalReceipt = receipt(point);
+          let ownersAtPost = 0;
           const fetcher = vi.fn<typeof fetch>(async () => {
+            ownersAtPost = owner.mock.calls.length;
             // The receipt must reselect catalog custody even though the same
             // report was independently checked earlier in this operation.
             if (kind === "lost-custody")
               await db.execute(sql`UPDATE progressive_worker_reports SET archive_bundle_id=${randomUUID()}::uuid
                 WHERE sim_job_id=${input.executionId}::uuid AND sequence=${point.sequence}`);
-            return Response.json({ progressiveEvidenceReceipts: [receipt(point)] });
+            if (kind === "stale-signature")
+              await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=${"0".repeat(64)}
+                WHERE sim_job_id=${input.executionId}::uuid AND sequence=${point.sequence}`);
+            if (kind === "foreign-owner")
+              await db.execute(sql`UPDATE sync_sweep_promises SET registered_solver_id=${randomUUID()}::uuid
+                WHERE id=${envelope.promiseId}::uuid`);
+            if (kind === "changed-receipt")
+              await db.execute(sql`INSERT INTO progressive_worker_hub_receipts
+                (sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+                VALUES (${input.executionId}::uuid,${point.sequence},${point.resultAttemptId}::uuid,
+                  ${point.pointContentSignature},${JSON.stringify(originalReceipt)}::jsonb)`);
+            return Response.json({ progressiveEvidenceReceipts: [kind === "changed-receipt"
+              ? { ...originalReceipt, resultAttemptId: randomUUID() } : originalReceipt] });
           });
           try {
+            const evidenceTables = ["result_attempts", "results", "progressive_worker_evidence_receipts",
+              "progressive_worker_evidence_attempts", "progressive_worker_submission_intents", "sim_jobs"];
+            const evidence = await snapshot(db, evidenceTables);
             if (kind === "success") {
               expect(await deliverNextProgressiveWorkerEvidence(db, fetcher)).toBe(true);
               expect(await db.execute(sql`SELECT 1 FROM progressive_worker_hub_receipts
                 WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(1);
               expect(fetcher).toHaveBeenCalledOnce();
+              expect(owner.mock.calls.length).toBeGreaterThan(ownersAtPost);
+              expect(owner.mock.calls.length).toBeGreaterThanOrEqual(4);
+              const retained = await snapshot(db, ["progressive_worker_hub_receipts"]);
+              expect(await deliverNextProgressiveWorkerEvidence(db, fetcher)).toBe(false);
+              expect(await snapshot(db, ["progressive_worker_hub_receipts"])).toEqual(retained);
+              expect(fetcher).toHaveBeenCalledOnce();
             } else {
+              const expectedError = kind === "lost-custody" || kind === "stale-signature" ? "verified member custody"
+                : kind === "bad-bytes" ? "member bytes changed"
+                : kind === "foreign-owner" ? "does not own the report execution"
+                : kind === "owner-during-restore" ? "owner changed during preparation"
+                : "changed its immutable progressive attempt receipt";
               await expect(deliverNextProgressiveWorkerEvidence(db, fetcher)).rejects.toThrow(
-                kind === "lost-custody" ? "verified member custody" : "member bytes changed");
+                expectedError);
               expect(await db.execute(sql`SELECT 1 FROM progressive_worker_hub_receipts
-                WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(0);
+                WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`))
+                .toHaveLength(kind === "changed-receipt" ? 1 : 0);
+              if (kind === "changed-receipt") {
+                const [retained] = await db.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts
+                  WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`);
+                expect(retained.receipt).toEqual(originalReceipt);
+              }
               expect(await db.execute(sql`SELECT 1 FROM progressive_worker_delivery_failures
                 WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(1);
-              expect(fetcher).toHaveBeenCalledTimes(kind === "bad-bytes" ? 0 : 1);
+              expect(fetcher).toHaveBeenCalledTimes(kind === "bad-bytes" || kind === "owner-during-restore" ? 0 : 1);
             }
             expect(read).toHaveBeenCalledOnce();
+            expect(await snapshot(db, evidenceTables)).toEqual(evidence);
+            expect(await db.execute(sql`SELECT 1 FROM progressive_worker_evidence_delivery_claims
+              WHERE sim_job_id=${input.executionId}::uuid`)).toHaveLength(0);
+          } finally { installProgressiveReportArchiveReader(null); owner.mockRestore(); }
+          throw rollback;
+        });
+      } catch (error) { if (error !== rollback) throw error; }
+    }, { pendingCount: 1, includeHistory: true });
+  }, 120000,
+);
+
+it.each(["root", "child"] as const)(
+  "cancels supervised adapter SQL at its member deadline and recovers the scoped %s transaction", async scope => {
+    await withFixture(async ({ connection, input }) => {
+      const rollback = new Error("rollback adapter SQL deadline fixture");
+      try {
+        await connection.transaction(async transaction => {
+          const db = transaction as unknown as DB;
+          const point = input.points[0]!;
+          const archived = await archiveReportFixture(db, "worker", input.executionId, point.sequence);
+          const evidenceTables = ["result_attempts", "results", "progressive_worker_evidence_receipts",
+            "progressive_worker_evidence_attempts", "progressive_worker_reports", "sim_jobs"];
+          const before = await snapshot(db, evidenceTables);
+          const limits = sql`SELECT current_setting('statement_timeout') AS statement,
+            current_setting('lock_timeout') AS lock`;
+          const callerLimits = await db.execute(limits);
+          let selected = db;
+          let signal: AbortSignal | undefined;
+          let sqlJoined = false;
+          const reads = new Map<AbortSignal, Promise<unknown>>();
+          const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, connection: DB) => {
+            expect(connection === workerReportDeliveryReadDatabase(selected)).toBe(true);
+            expect(Object.getPrototypeOf(connection) === selected).toBe(true);
+            signal = identity.signal;
+            // Deliberately omit the adapter's optional explicit SQL deadline.
+            // The member context must cancel this actual PostgreSQL statement.
+            const reading = Promise.resolve(connection.execute(sql`SELECT pg_sleep(10) /* worker_member_deadline */`));
+            reads.set(identity.signal, reading);
+            await reading;
+            return archived.text;
+          });
+          const join = vi.fn(async (signal: AbortSignal) => {
+            const reading = reads.get(signal);
+            if (reading) {
+              await Promise.allSettled([reading]);
+              sqlJoined = true;
+            }
+          });
+          installProgressiveReportArchiveReader({ read, join }, { timeoutMs: 1_500 });
+          try {
+            await withWorkerReportDeliveryReads(db, async () => {
+              const check = async (target: DB) => {
+                selected = target;
+                const scoped = workerReportDeliveryReadDatabase(target);
+                const reference = { sourceKind: "worker" as const, executionId: input.executionId,
+                  sequence: point.sequence, contentSignature: archived.contentSignature };
+                const started = performance.now();
+                const failure = await readProgressiveReport(scoped, reference).then(
+                  () => { throw new Error("Slow adapter SQL escaped its member deadline"); },
+                  (error: unknown) => error,
+                );
+                expect(workerReportArchiveTimeout(failure)).toMatchObject({
+                  sourceKind: "worker", executionId: input.executionId, sequence: point.sequence,
+                });
+                expect(performance.now() - started).toBeLessThan(5_000);
+                expect(read).toHaveBeenCalledOnce();
+                expect(signal?.aborted).toBe(true);
+                expect(join).toHaveBeenCalledWith(signal);
+                expect(sqlJoined).toBe(true);
+                expect(workerReportDeliverySignal()?.aborted).toBe(false);
+                // Cancellation must roll back only its SQL savepoint, leaving
+                // the selecting transaction and its statement limits usable.
+                expect(await target.execute(limits)).toEqual(callerLimits);
+                expect(await target.execute(sql`SELECT 1 AS recovered`)).toEqual([{ recovered: 1 }]);
+                read.mockResolvedValue(archived.text);
+                await expect(readProgressiveReport(scoped, reference)).resolves.toMatchObject({
+                  executionId: input.executionId, sequence: point.sequence,
+                });
+                expect(read).toHaveBeenCalledTimes(2);
+              };
+              if (scope === "root") await check(db);
+              else await db.transaction(async child => {
+                const target = child as unknown as DB;
+                await withWorkerReportDeliveryConnection(db, target, () => check(target));
+              });
+            });
+            expect(await snapshot(db, evidenceTables)).toEqual(before);
           } finally { installProgressiveReportArchiveReader(null); }
           throw rollback;
         });
@@ -1032,6 +1179,102 @@ it.each(["success", "lost-custody", "bad-bytes"] as const)(
     }, { pendingCount: 1, includeHistory: true });
   }, 120000,
 );
+
+it("keeps a cancelled archived evidence delivery claimed until restoration cleanup joins, then retries cold", async () => {
+  await withFixture(async ({ connection, input, receipt }) => {
+    input.points = input.points.slice(0, 1);
+    input.expectedCount = 1;
+    const rollback = new Error("rollback cancelled archive delivery fixture");
+    try {
+      await connection.transaction(async transaction => {
+        const db = transaction as unknown as DB;
+        await replayProgressiveWorkerOutbox(db, input, { apply: true });
+        const point = input.points[0]!;
+        const archived = await archiveReportFixture(db, "worker", input.executionId, point.sequence);
+        const evidenceTables = ["result_attempts", "results", "progressive_worker_evidence_receipts",
+          "progressive_worker_evidence_attempts", "progressive_worker_reports", "sim_jobs"];
+        const evidence = await snapshot(db, evidenceTables);
+        const controller = new AbortController();
+        let opened!: () => void;
+        const started = new Promise<void>(resolve => { opened = resolve; });
+        let reap!: () => void;
+        const reaped = new Promise<void>(resolve => { reap = resolve; });
+        let firstSignal: AbortSignal | undefined;
+        let settled = false;
+        let active = 0;
+        let maximumActive = 0;
+        const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity) => {
+          active++;
+          maximumActive = Math.max(maximumActive, active);
+          try {
+            if (!firstSignal) {
+              firstSignal = identity.signal;
+              opened();
+              await new Promise<void>(resolve => {
+                identity.signal.addEventListener("abort", () => resolve(), { once: true });
+              });
+              // A reader may finish with bytes after cancellation. Its join
+              // must finish before those bytes or its delivery slot can escape.
+              await reaped;
+            }
+            return archived.text;
+          } finally { active--; }
+        });
+        const join = vi.fn(async (signal: AbortSignal) => {
+          if (signal === firstSignal) await reaped;
+        });
+        installProgressiveReportArchiveReader({ read, join });
+        const fetcher = vi.fn<typeof fetch>(async () => Response.json({ progressiveEvidenceReceipts: [receipt(point)] }));
+        const pending = deliverNextProgressiveWorkerEvidence(db, fetcher, { signal: controller.signal })
+          .then(value => ({ value, error: null }), (error: unknown) => ({ value: null, error }))
+          .finally(() => { settled = true; });
+        try {
+          await Promise.race([started, pending.then(result => {
+            throw result.error ?? new Error("Delivery ended before its cold restoration started");
+          })]);
+          controller.abort(new DOMException("fixture delivery cancelled", "AbortError"));
+          await expect.poll(() => firstSignal?.aborted).toBe(true);
+          expect(settled).toBe(false);
+          expect(active).toBe(1);
+          expect(join).toHaveBeenCalled();
+          expect(await db.execute(sql`SELECT 1 FROM progressive_worker_evidence_delivery_claims
+            WHERE sim_job_id=${input.executionId}::uuid AND claim_expires_at>clock_timestamp()`)).toHaveLength(1);
+          expect(await deliverNextProgressiveWorkerEvidence(db, fetcher)).toBe(false);
+          expect(read).toHaveBeenCalledOnce();
+          expect(fetcher).not.toHaveBeenCalled();
+          reap();
+          const cancelled = await pending;
+          expect(cancelled.error).toBe(controller.signal.reason);
+          expect(cancelled.value).toBeNull();
+          expect(active).toBe(0);
+          expect(await db.execute(sql`SELECT 1 FROM progressive_worker_evidence_delivery_claims
+            WHERE sim_job_id=${input.executionId}::uuid`)).toHaveLength(0);
+          expect(await db.execute(sql`SELECT 1 FROM progressive_worker_hub_receipts
+            WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(0);
+          expect(await snapshot(db, evidenceTables)).toEqual(evidence);
+          await db.execute(sql`UPDATE progressive_worker_delivery_failures SET retry_after=clock_timestamp()
+            WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`);
+          expect(await deliverNextProgressiveWorkerEvidence(db, fetcher)).toBe(true);
+          expect(read).toHaveBeenCalledTimes(2);
+          expect(fetcher).toHaveBeenCalledOnce();
+          expect(maximumActive).toBe(1);
+          expect(await snapshot(db, evidenceTables)).toEqual(evidence);
+          expect(await db.execute(sql`SELECT 1 FROM progressive_worker_hub_receipts
+            WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`)).toHaveLength(1);
+          expect(await deliverNextProgressiveWorkerEvidence(db, fetcher)).toBe(false);
+          expect(read).toHaveBeenCalledTimes(2);
+          expect(fetcher).toHaveBeenCalledOnce();
+        } finally {
+          controller.abort();
+          reap();
+          await pending;
+          installProgressiveReportArchiveReader(null);
+        }
+        throw rollback;
+      });
+    } catch (error) { if (error !== rollback) throw error; }
+  }, { pendingCount: 1, includeHistory: true });
+}, 120000);
 
 it.each(["stopped", "active", "different-archive", "generic-error"] as const)(
   "cools only repeated real timeouts on the identical stopped archived member (%s)", async kind => {

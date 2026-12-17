@@ -4,6 +4,8 @@ import {
   resolveStoredProgressiveReport,
   withWorkerReportDeliveryConnection,
   withWorkerReportDeliveryReads,
+  workerReportDeliveryReadDatabase,
+  workerReportDeliverySignal,
   workerReportArchiveTimeout,
 } from "@aerodb/db/progressive-report-reader";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
@@ -28,6 +30,7 @@ import {
 } from "./progressive-stopped-storage";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
 import { progressiveReportedDiagnosticFailureKind } from "@aerodb/db/progressive-remote-retention";
+import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 
 const REMOTE_EVIDENCE_DELIVERY_TIMEOUT_MS = Number(
   process.env.REMOTE_EVIDENCE_DELIVERY_TIMEOUT_MS ?? 120_000,
@@ -74,6 +77,7 @@ export async function recordProgressiveWorkerEvidenceReceipt(
     resultAttemptId: string;
   },
 ) {
+  db = workerReportDeliveryReadDatabase(db);
   const receipt = supplied as Record<string, unknown> | null;
   const uuid =
     /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -125,9 +129,11 @@ export async function recordProgressiveWorkerEvidenceReceipt(
     `;
   const [initial] = await db.execute(sourceQuery(true));
   if (!initial) throw new Error("Hub receipt has no acknowledged exact source association");
+  const preparationTimeout = AbortSignal.timeout(30_000);
+  const lifecycle = workerReportDeliverySignal();
   const full = initial.evidence_archive_id
     ? (await prepareAttemptSources(db, sweeperAttemptArchiveReader(), [...(await loadAttemptSourcePins(db,[expected.resultAttemptId])).values()],
-        {signal:AbortSignal.timeout(30_000)})).get(expected.resultAttemptId)
+        {signal:lifecycle ? AbortSignal.any([lifecycle, preparationTimeout]) : preparationTimeout})).get(expected.resultAttemptId)
     : undefined;
   const preparedReports = new Map<string,ProgressiveRemoteReport>();
   if (initial.archived_at)
@@ -139,8 +145,9 @@ export async function recordProgressiveWorkerEvidenceReceipt(
       preparedReports.set(String(anchor.content_signature),await resolveStoredProgressiveReport(db,"worker",anchor,expected.executionId));
   }
   await db.transaction(async (transaction) => {
-    const connection = transaction as unknown as DB;
-    return withWorkerReportDeliveryConnection(db, connection, async () => {
+    const child = transaction as unknown as DB;
+    return withWorkerReportDeliveryConnection(db, child, async () => {
+    const connection = workerReportDeliveryReadDatabase(child);
     const [source] = await connection.execute(sourceQuery(false));
     if (!source)
       throw new Error(
@@ -230,17 +237,22 @@ export async function recordProgressiveWorkerEvidenceReceipt(
 export function deliverNextProgressiveWorkerEvidence(
   db: DB,
   fetcher: typeof fetch = fetch,
-  selection: { preferActive?: boolean } = {},
+  selection: { preferActive?: boolean; signal?: AbortSignal } = {},
 ): Promise<boolean> {
-  return withWorkerReportDeliveryReads(db, () => deliverProgressiveWorkerEvidence(db, fetcher, selection));
+  return withWorkerReportDeliveryReads(db, () => deliverProgressiveWorkerEvidence(db, fetcher, selection), {
+    signal: selection.signal,
+    observe: measureRemoteReconciliationStep,
+  });
 }
 
 async function deliverProgressiveWorkerEvidence(
   db: DB,
   fetcher: typeof fetch = fetch,
-  selection: { preferActive?: boolean } = {},
+  selection: { preferActive?: boolean; signal?: AbortSignal } = {},
 ): Promise<boolean> {
+  selection.signal?.throwIfAborted();
   await requeueStoppedProgressiveStorage(db, { retryStoppedStorage: true });
+  selection.signal?.throwIfAborted();
   const claimToken = randomUUID();
   // The claim commits before any HTTP request. A server-side deadline releases
   // the shared evidence connection even if a future planner choice regresses.
@@ -258,8 +270,10 @@ async function deliverProgressiveWorkerEvidence(
   let retryStoppedStorage = false;
   let rejected: { code?: unknown; error?: unknown } | null = null;
   try {
-    const report = await resolveStoredProgressiveReport(db, "worker", { report: pending.report, content_signature: pending.report_signature }, executionId);
-    await assertProgressiveWorkerEvidenceJob(db, {
+    selection.signal?.throwIfAborted();
+    const sourceDb = workerReportDeliveryReadDatabase(db);
+    const report = await resolveStoredProgressiveReport(sourceDb, "worker", { report: pending.report, content_signature: pending.report_signature }, executionId);
+    await assertProgressiveWorkerEvidenceJob(sourceDb, {
       simJobId: executionId,
       engineJobId: executionId,
       reportSequence: sequence,
@@ -289,10 +303,10 @@ async function deliverProgressiveWorkerEvidence(
       envelope,
       report,
     });
-    const original = await readSweeperAttemptEvidence(db, { id: String(pending.result_attempt_id), resultId: String(pending.result_id),
+    const original = await readSweeperAttemptEvidence(sourceDb, { id: String(pending.result_attempt_id), resultId: String(pending.result_id),
       simJobId: executionId, evidenceArchiveId: pending.evidence_archive_id == null ? null : String(pending.evidence_archive_id),
       evidenceStorageEventId: pending.evidence_storage_event_id == null ? null : String(pending.evidence_storage_event_id),
-      evidencePayload: pending.evidence_payload });
+      evidencePayload: pending.evidence_payload }, { signal: workerReportDeliverySignal() });
     if (
       source.contentSignature !== pending.point_content_signature ||
       analysisContentHash(projection.evidencePayload) !==
@@ -320,6 +334,10 @@ async function deliverProgressiveWorkerEvidence(
         },
       ],
     });
+    const requestSignal = () => {
+      const timeout = AbortSignal.timeout(REMOTE_EVIDENCE_DELIVERY_TIMEOUT_MS);
+      return selection.signal ? AbortSignal.any([selection.signal, timeout]) : timeout;
+    };
     const post = (route: "polars" | "retained-progressive-evidence") =>
       fetchProgressiveRemote(
         fetcher,
@@ -333,7 +351,7 @@ async function deliverProgressiveWorkerEvidence(
             ),
           },
           redirect: "error",
-          signal: AbortSignal.timeout(REMOTE_EVIDENCE_DELIVERY_TIMEOUT_MS),
+          signal: requestSignal(),
           body: requestBody,
         },
       );
@@ -342,7 +360,7 @@ async function deliverProgressiveWorkerEvidence(
       `${canonicalRemoteHubBaseUrl(String(pending.upstream_base_url))}/progressive-executions/${executionId}/reports`, {
         method: "POST", headers: {
           "content-type": "application/json", "x-xfoilfoam-solver-token": String(pending.remote_solver_auth_token),
-        }, redirect: "error", signal: AbortSignal.timeout(REMOTE_EVIDENCE_DELIVERY_TIMEOUT_MS),
+        }, redirect: "error", signal: requestSignal(),
         body: JSON.stringify({ promiseId: pending.promise_id, report, diagnostic: {
           aoaDeg: source.point.aoa_deg, engineCaseSlug: source.point.case_slug ?? null,
           remoteResultId: pending.result_id, remoteResultAttemptId: pending.result_attempt_id,
@@ -441,6 +459,7 @@ async function deliverProgressiveWorkerEvidence(
       responseBody.receipt.sequence !== sequence || responseBody.receipt.contentSignature !== pending.report_signature ||
       !["retained-progressive-diagnostic", "retained-progressive-attempt"].includes(String((receipt as Record<string, unknown> | null)?.kind))))
       throw new Error("Hub did not acknowledge the exact retained diagnostic report and source");
+    selection.signal?.throwIfAborted();
     await recordProgressiveWorkerEvidenceReceipt(db, receipt, {
       executionId,
       pointContentSignature: source.contentSignature,
@@ -533,6 +552,7 @@ export async function progressiveWorkerEvidenceReference(
   resultAttemptId: string,
   sequence?: number,
 ): Promise<ProgressiveRemoteEvidenceReference> {
+  db = workerReportDeliveryReadDatabase(db);
   if (
     sequence !== undefined &&
     (!Number.isSafeInteger(sequence) || sequence < 1)

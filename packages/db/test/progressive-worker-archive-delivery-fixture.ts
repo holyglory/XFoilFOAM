@@ -15,6 +15,12 @@ import { deliverNextProgressiveWorkerArchive } from "../../../apps/sweeper/src/r
 import { reclaimProgressiveArchives } from "../../../apps/sweeper/src/progressive-archive-reclaim";
 import { recheckDeferredProgressiveArchive } from "../../../apps/sweeper/src/progressive-archive-readback-retry";
 import * as registeredArchive from "@aerodb/core/registered-archive-read";
+import * as workerArchiveOwner from "../src/registered-worker-archive-owner";
+import {
+  installProgressiveReportArchiveReader,
+  type ProgressiveReportArchiveIdentity,
+} from "../src/progressive-report-reader";
+import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import {
   claimProgressiveWorkerArchive,
   nextProgressiveArchiveWakeAt,
@@ -54,6 +60,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
   }
   const rollback = new Error("Rollback isolated archive transport fixture");
   const fetcher = vi.spyOn(globalThis, "fetch");
+  const owner = vi.spyOn(workerArchiveOwner, "registeredWorkerArchiveOwner");
   try {
     await db.transaction(async (transaction) => {
       const connection = transaction as unknown as DB;
@@ -61,11 +68,26 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         sql`UPDATE sync_api_settings SET remote_solver_enabled = false, remote_solver_transfer_paused = false WHERE id = 1`,
       );
       const [source] = await connection.execute(sql`
-        SELECT retained.result_attempt_id, retained.receipt, retained.point_content_signature,
+        SELECT retained.sequence, retained.result_attempt_id, retained.receipt, retained.point_content_signature,
           settings.remote_solver_auth_token, settings.remote_solver_registered_id
         FROM progressive_worker_hub_receipts retained JOIN sync_api_settings settings ON settings.id = 1
         WHERE retained.sim_job_id = ${executionId}::uuid LIMIT 1
       `);
+      await connection.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
+        SELECT * FROM public.progressive_worker_reports WHERE sim_job_id=${executionId}::uuid`);
+      const archived = await archiveReportFixture(connection, "worker", executionId, Number(source.sequence));
+      const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, readerDb: DB,
+        delivery?: { deadlineAtMs: number }) => {
+        expect(readerDb).toBe(connection);
+        expect(identity).toMatchObject({
+          sourceKind: "worker", executionId, sequence: Number(source.sequence),
+          signature: archived.contentSignature, generation: "7",
+          reportSha256: archived.proof.sha256, reportByteSize: archived.proof.byteSize,
+        });
+        expect(delivery?.deadlineAtMs).toBeGreaterThan(Date.now());
+        return archived.text;
+      });
+      installProgressiveReportArchiveReader({ read });
       await connection.execute(
         sql`UPDATE sync_api_settings SET remote_solver_transfer_paused = true WHERE id = 1`,
       );
@@ -154,6 +176,8 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         WHERE sim_job_id = ${executionId}::uuid`);
       const replacement = await claimProgressiveWorkerArchive(connection);
       expect(replacement?.token).not.toBe(claim!.token);
+      const replacementState = await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`);
       await expect(
         renewProgressiveWorkerArchiveClaim(connection, claim!),
       ).rejects.toThrow("lost its source claim");
@@ -162,6 +186,9 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         claim!,
         new Error("old failure"),
       );
+      expect(await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`))
+        .toEqual(replacementState);
       await renewProgressiveWorkerArchiveClaim(connection, replacement!);
       await settleProgressiveWorkerArchiveClaim(
         connection,
@@ -352,6 +379,16 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         });
       });
       const engine = {} as EngineClient;
+      const cancelled = new AbortController();
+      cancelled.abort(new DOMException("fixture archive delivery cancelled", "AbortError"));
+      const beforeCancellation = await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid`);
+      await expect(deliverNextProgressiveWorkerArchive(connection, engine, { signal: cancelled.signal }))
+        .rejects.toBe(cancelled.signal.reason);
+      expect(await connection.execute(sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid`)).toEqual(beforeCancellation);
+      expect(read).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
       // Both a refused request and a successful response without a receipt
       // must retain the original bundle until the next due delivery.
       for (const [status, attempts, error] of [
@@ -359,7 +396,11 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         [200, 3, "Progressive archive import did not return exact custody"],
       ] as const) {
         custodyStatus = status;
+        const restores = read.mock.calls.length;
+        const validations = owner.mock.calls.length;
         expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        expect(read).toHaveBeenCalledTimes(restores + 1);
+        expect(owner.mock.calls.length - validations).toBeGreaterThanOrEqual(4);
         const [failed] = await connection.execute(sql`SELECT attempt_count, claim_token,
           retry_after > clock_timestamp() AS delayed, last_error
           FROM progressive_worker_archive_deliveries WHERE sim_job_id = ${executionId}::uuid`);
@@ -377,12 +418,17 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         const calls = fetcher.mock.calls.length;
         expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
         expect(fetcher).toHaveBeenCalledTimes(calls);
+        expect(read).toHaveBeenCalledTimes(restores + 1);
         await makeDue();
       }
       rejectReceipt = false;
+      const restores = read.mock.calls.length;
+      const validations = owner.mock.calls.length;
       expect(
         await deliverNextProgressiveWorkerArchive(connection, engine),
       ).toBe(true);
+      expect(read).toHaveBeenCalledTimes(restores + 1);
+      expect(owner.mock.calls.length - validations).toBeGreaterThanOrEqual(4);
       expect(brokerRequests).toHaveLength(3);
       expect(brokerRequests[0]).toEqual(brokerRequests[1]);
       expect(brokerRequests[0]).toEqual(brokerRequests[2]);
@@ -391,6 +437,10 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
         WHERE sim_job_id = ${executionId}::uuid AND point_content_signature = ${source.point_content_signature}`)).toHaveLength(1);
       expect(await claimProgressiveWorkerArchive(connection)).toBeNull();
+      const settledCalls = fetcher.mock.calls.length;
+      expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(settledCalls);
+      expect(read).toHaveBeenCalledTimes(restores + 1);
       expect(
         await connection.execute(
           sql`SELECT 1 FROM progressive_worker_archive_deliveries WHERE sim_job_id = ${executionId}::uuid`,
@@ -611,6 +661,8 @@ export async function verifyProgressiveWorkerArchiveDelivery(
   } catch (error) {
     if (error !== rollback) throw error;
   } finally {
+    installProgressiveReportArchiveReader(null);
+    owner.mockRestore();
     fetcher.mockRestore();
   }
 }
