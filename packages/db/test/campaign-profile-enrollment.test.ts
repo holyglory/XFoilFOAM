@@ -1992,6 +1992,7 @@ async function cfdEvidenceFixture(
     regime: "rans" | "urans" = "rans",
     alpha = leases[0].alpha,
     extraPayload: Record<string, unknown> = {},
+    engineCaseSlug?: string,
   ) => {
     const [attempt] = await db
       .insert(resultAttempts)
@@ -2003,6 +2004,7 @@ async function cfdEvidenceFixture(
         simulationPresetRevisionId: execution.revision.id,
         simJobId: composed.jobId,
         engineJobId,
+        engineCaseSlug,
         aoaDeg: alpha,
         regime,
         status: "failed",
@@ -21809,7 +21811,9 @@ describe("exact ambiguous RANS maintenance", () => {
       fixture = { ...fixture, ...await cfdEvidenceFixture(undefined, 3, [], [0, 2], false,
         { campaignId: previous.campaignId, leases: [next] }, {}, 1) };
     }
-    const id = await fixture.save(60);
+    // The callback fixture's original artifacts below belong to a1. Establish
+    // that identity on insertion, before recording evidence or archive custody.
+    const id = await fixture.save(60, "rans", fixture.leases[0].alpha, {}, includeOriginalManifest ? "a1" : undefined);
     const iterations = Array.from({ length: 1500 }, (_, index) => index + 1);
     const history = { iterations, cl: iterations.map(i => 0.7 + 0.001 * Math.sin(i / 20)),
       cd: iterations.map(i => 0.025 + 0.0001 * Math.cos(i / 20)), cm: iterations.map(() => -0.03),
@@ -22098,6 +22102,8 @@ describe("exact ambiguous RANS maintenance", () => {
     const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, source.id));
     const [manifest] = await db.select().from(solverEvidenceArtifacts).where(and(
       eq(solverEvidenceArtifacts.resultAttemptId, source.id), eq(solverEvidenceArtifacts.kind, "manifest")));
+    expect(raw.engineCaseSlug).toBe("a1");
+    expect(manifest.engineCaseSlug).toBe(raw.engineCaseSlug);
     expect(manifest.sha256).toBe(progressiveArchiveManifestSha256);
     const completedAt = "2026-12-14T08:30:00.000Z";
     const media: Array<{ id: string; storageKey: string; sha256: string; byteSize: number; mimeType: string }> = [];
@@ -22134,6 +22140,10 @@ describe("exact ambiguous RANS maintenance", () => {
     }
     const repairId = randomUUID();
     const evidenceSignature = `${raw.engineJobId}:${raw.engineCaseSlug}:${manifest.sha256}`;
+    const [persistedSignature] = await db.execute<MaintenanceRow>(sql`SELECT concat_ws(':',
+      COALESCE(engine_job_id,''),COALESCE(engine_case_slug,''),${manifest.sha256}::text) AS signature
+      FROM result_attempts WHERE id=${source.id}::uuid`);
+    expect(evidenceSignature).toBe(persistedSignature.signature);
     await db.execute(sql`INSERT INTO result_media_repairs(id,result_id,result_attempt_id,state,evidence_signature,
       attempt_count,max_attempts,completed_at,downstream_finalized_at)
       VALUES(${repairId}::uuid,${source.resultId}::uuid,${source.id}::uuid,'done',${evidenceSignature},1,3,
