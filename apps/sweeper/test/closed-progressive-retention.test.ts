@@ -24,6 +24,7 @@ import { sql } from "drizzle-orm";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
 import {
   type ClosedProgressiveBackend,
+  type ClosedProgressiveReclaimResponse,
   closedProgressiveJob,
   registerClosedWorkingFileRead,
   stripClosedProgressiveJobs,
@@ -1080,6 +1081,206 @@ it("reads an automatic removal's original science across mixed before/after HZ c
   });
 }, 30000);
 
+it.each([872, 882, 919])("preserves a pinned startup without inventing a force sample (%i witness bytes)", async (witnessBytes) => {
+  await client.db.transaction(async raw => {
+    const db = raw as unknown as DB;
+    for (const definition of tableDefinitions)
+      await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+    await db.execute(sql`ALTER TABLE sync_sweep_promises ADD status text`);
+    await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
+    await insertWorkerSettings(db);
+    await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver},'cancelled')`);
+    const id = randomUUID(), signed = await fixture(db, id, 2);
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
+    await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',cl=0.43,cd=0.018,cm=-0.03,
+      evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE sim_job_id=${id}`);
+    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id)
+      SELECT result_id,sim_job_id,id FROM result_attempts WHERE sim_job_id=${id}`);
+    const evidence = () => db.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r) AS results,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m) AS media`);
+    const originalEvidence = await evidence();
+    const directory = "cases/foil/transient_a2", adjacent = "cases/foil/a2";
+    const body = JSON.stringify({pressureInitialized:true}).padEnd(witnessBytes, " ");
+    const startupWitness = {path:directory + "/pressure-initialization.json",sha256:sha(body),byteSize:witnessBytes};
+    const preservedSolver = {directory,treeSha256:sha("startup tree"),entries:6,files:3,byteSize:witnessBytes + 100,
+      allocatedBytes:12288,startupWitness,
+      ...(witnessBytes === 872 ? {} : {startupCase:{directory:adjacent,treeSha256:sha("unreported archive, sidecar and raw"),
+        entries:8,files:4,byteSize:3_400_000,allocatedBytes:3_403_776}})};
+    const planSha256 = sha("startup-only " + id);
+    let removes = 0, calls = 0, corruptRoute: "engine" | "node" | undefined, failAfterApply = false;
+    let changeDuringDownload = false, expectStartupScope = true;
+    let mutatePlan: ((plan: ClosedProgressiveReclaimResponse) => void) | undefined;
+    let mutateApply: ((plan: ClosedProgressiveReclaimResponse) => void) | undefined;
+    const fileRoutes: string[] = [];
+    const backend: ClosedProgressiveBackend = {
+      async reclaimClosedProgressiveFiles(job, manifests, expected, readbacks, _signal, nativeScope) {
+        calls++;
+        expect(job).toBe(id);
+        expect(nativeScope).toEqual(expectStartupScope ? {startupOnly:true} : undefined);
+        expect(manifests.map(m => m.directory).sort()).toEqual(["cases/foil/a0/evidence","cases/foil/a1/evidence"]);
+        expect(manifests.every(m => m.regime === "urans" && Array.isArray(m.keepMedia) && !m.historicalRaw)).toBe(true);
+        if (expected !== undefined) {
+          expect(expected).toBe(planSha256);
+          expect(readbacks?.map(r => r.brokeredUploadId)).toEqual(manifests.map(m => m.brokeredUploadId));
+          expect(readbacks?.every(r => Date.now() - Date.parse(r.verifiedAt) < 60_000)).toBe(true);
+          removes = 1;
+        }
+        const plan: ClosedProgressiveReclaimResponse = {job_id:job,startupOnly:true,state:expected ? "reclaimed" : "planned",
+          replayed:removes > 0,plan:planSha256,files:2,bytes:60,plannedAllocatedBytes:8192,
+          mediaFiles:[],workingPaths:["cases/foil/transient_a0/log.pimpleFoam","cases/foil/transient_a1/log.pimpleFoam"],
+          preservedSolver:structuredClone(preservedSolver),...(expected ? {allocation:{fileAllocatedBytes:8192}} : {})};
+        mutatePlan?.(plan);
+        if (expected !== undefined) mutateApply?.(plan);
+        return plan;
+      },
+    };
+    const fetcher = vi.spyOn(globalThis,"fetch").mockImplementation(async (url, init) => {
+      const owner = checkpointOwnerResponse(url);
+      if (owner) return owner;
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/download")) {
+        expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+        const entry = signed.find(s => path.includes(s.upload));
+        expect(entry).toBeDefined();
+        if (changeDuringDownload) corruptRoute = "node";
+        return new Response(entry!.upload,{headers:{"content-type":"application/zstd","content-length":String(entry!.upload.length),
+          "x-content-sha256":entry!.remote.storedSha256,"x-gcs-generation":entry!.remote.generation}});
+      }
+      const route = path.startsWith("/api/media/") ? "node" : "engine";
+      expect(path).toBe(route === "node" ? `/api/media/jobs/${id}/${startupWitness.path}` : `/jobs/${id}/files/${startupWitness.path}`);
+      fileRoutes.push(path);
+      const broken = corruptRoute === route || failAfterApply && removes > 0;
+      return new Response(broken ? "x".repeat(witnessBytes) : body,{headers:{"content-length":String(witnessBytes)}});
+    });
+    const options = {now:clock,ageMs:1,timeoutMs:3000,startupOnly:true,standaloneSibling:true,keepMedia:true,preserveSolver:directory};
+    const saved = async () => (await db.execute(sql`SELECT stripped_at,strip_report FROM sim_jobs WHERE id=${id}`))[0]!;
+    try {
+      // These explicit combinations must fail before any native call or unlink.
+      for (const override of [{startupOnly:false},{standaloneSibling:false},{keepMedia:false},{preserveSolver:undefined},
+        {linkedContinuation:randomUUID() + "/foil"},{historicalRaw:true},{automatic:true},{terminalRanks:true},{terminalRanks:false},
+        {registerCompletedRead:true}]) {
+        const before = calls;
+        await expect(closedProgressiveJob(db,backend,id,{...options,...override,inspect:true})).rejects.toThrow(/Startup-only/);
+        expect(calls).toBe(before);
+      }
+      const preview = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      expect(preview).toMatchObject({startupOnly:true,settled:false,plan:{startupOnly:true,preservedSolver}});
+      expect(preview.plan.preservedSolver).not.toHaveProperty("sample");
+      expect(preview.points).toHaveLength(2);
+      expect(preview.points.every(p => p.status === "failed")).toBe(true);
+      expect(preview.readbacks).toHaveLength(2);
+      expect(fileRoutes).toContain(`/jobs/${id}/files/${startupWitness.path}`);
+      expect(fileRoutes).toContain(`/api/media/jobs/${id}/${startupWitness.path}`);
+      expect((await saved()).strip_report).toBeNull();
+      const {startupOnly: _startupOnly, ...ordinary} = options;
+      expectStartupScope = false;
+      await expect(closedProgressiveJob(db,backend,id,{...ordinary,inspect:true})).rejects.toThrow(/startup-only scope/);
+      mutatePlan = p => { delete p.startupOnly; };
+      await expect(closedProgressiveJob(db,backend,id,{...ordinary,inspect:true})).rejects.toThrow(/Unreported solver/);
+      mutatePlan = undefined; expectStartupScope = true;
+      const pinned = {...options,expectedPlan:planSha256,expectedScientificSha256:preview.scientificSha256,
+        expectedMediaSha256:preview.mediaSha256};
+      const badPlans: ((plan: ClosedProgressiveReclaimResponse) => void)[] = [
+        p => { delete p.startupOnly; },
+        p => Object.assign(p.preservedSolver!,{sample:startupWitness}),
+        p => { p.preservedSolver!.startupWitness!.path = directory + "/transient_start.json"; },
+        p => { p.preservedSolver!.startupWitness!.byteSize = 0; },
+        p => { p.preservedSolver!.startupWitness!.byteSize = 65537; },
+        p => { p.preservedSolver!.startupWitness!.sha256 = "invalid"; },
+        p => { p.preservedSolver!.treeSha256 = "invalid"; },
+        p => { p.preservedSolver!.allocatedBytes = -1; },
+        p => { p.plannedAllocatedBytes = -1; },
+        p => { p.workingPaths![0] = startupWitness.path; },
+        p => Object.assign(p.preservedSolver!,{startupCase:{directory:adjacent + "x",treeSha256:sha("case"),entries:1,files:1,byteSize:1,allocatedBytes:4096}}),
+      ];
+      if (preservedSolver.startupCase) badPlans.push(
+        p => { p.workingPaths![0] = adjacent + "/evidence/engine_evidence.tar.zst"; },
+        p => { p.preservedSolver!.startupCase!.treeSha256 = "invalid"; },
+        p => { p.preservedSolver!.startupCase!.allocatedBytes = -1; },
+      );
+      for (const mutation of badPlans) {
+        mutatePlan = mutation;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow();
+        expect(removes).toBe(0);
+      }
+      mutatePlan = undefined;
+      for (const route of ["engine","node"] as const) {
+        corruptRoute = route;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different bytes/);
+        expect(removes).toBe(0);
+      }
+      corruptRoute = undefined;
+      changeDuringDownload = true;
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different bytes/);
+      expect(removes).toBe(0);
+      changeDuringDownload = false; corruptRoute = undefined;
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/active ownership/);
+      expect(removes).toBe(0);
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=clock_timestamp() WHERE sim_job_id=${id}`);
+      // A read failure after native reclaim leaves the SQL receipt open for exact replay.
+      failAfterApply = true;
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different bytes/);
+      expect(removes).toBe(1);
+      expect((await saved()).strip_report).toBeNull();
+      failAfterApply = false;
+      const badApplies: ((plan: ClosedProgressiveReclaimResponse) => void)[] = [
+        p => { delete p.startupOnly; },
+        p => { p.preservedSolver!.allocatedBytes += 4096; },
+        p => { p.plannedAllocatedBytes! += 4096; },
+        p => { p.allocation!.fileAllocatedBytes += 4096; },
+      ];
+      if (preservedSolver.startupCase) badApplies.push(p => { p.preservedSolver!.startupCase!.treeSha256 = sha("changed unreported case"); });
+      for (const mutation of badApplies) {
+        mutateApply = mutation;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow();
+        expect(removes).toBe(1);
+        expect((await saved()).strip_report).toBeNull();
+      }
+      mutateApply = undefined;
+      const settled = await closedProgressiveJob(db,backend,id,pinned);
+      expect(settled).toMatchObject({startupOnly:true,settled:true,plan:{startupOnly:true,preservedSolver}});
+      const row = await saved();
+      expect(row.stripped_at).toBeNull();
+      const receipt = (row.strip_report as Record<string, unknown>).closedProgressiveSiblingFiles;
+      expect(receipt).toMatchObject({complete:true,startupOnly:true,preservedSolver,planSha256,
+        scientificSha256:preview.scientificSha256,mediaSha256:preview.mediaSha256});
+      const verify = {...pinned,inspect:true,verifyCompleted:true};
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report #- '{closedProgressiveSiblingFiles,startupOnly}' WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(/startup-only scope/);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+        '{closedProgressiveSiblingFiles,preservedSolver,treeSha256}',${JSON.stringify(sha("changed tree"))}::jsonb) WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(/preservation proof changed/);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
+      for (const change of [
+        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,startupOnly}','false'::jsonb)`,
+        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,scientificSha256}',to_jsonb(${sha("changed science")}::text))`,
+        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,mediaSha256}',to_jsonb(${sha("changed media")}::text))`,
+        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,verifiedArchives}','3'::jsonb)`,
+        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,allocation,fileAllocatedBytes}','12288'::jsonb)`,
+      ]) {
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
+        await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(/startup|preservation proof/i);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
+      }
+      const beforeVerify = fileRoutes.length;
+      const verified = await closedProgressiveJob(db,backend,id,verify);
+      expect(verified).toMatchObject({startupOnly:true,settled:false,plan:{replayed:true,startupOnly:true,preservedSolver}});
+      expect(fileRoutes.slice(beforeVerify)).toEqual([
+        `/jobs/${id}/files/${startupWitness.path}`,`/api/media/jobs/${id}/${startupWitness.path}`,
+        `/jobs/${id}/files/${startupWitness.path}`,`/api/media/jobs/${id}/${startupWitness.path}`,
+      ]);
+      expect((await saved()).strip_report).toEqual(row.strip_report);
+      expect(await evidence()).toEqual(originalEvidence);
+      expect(removes).toBe(1);
+    } finally { fetcher.mockRestore(); }
+  });
+}, 30000);
+
 it.each([false,true])("keeps an unreported solver readable and records only its signed siblings as released (linked continuation %s)", async (linked) => {
   await client.db.transaction(async (tx) => {
     const db = tx as unknown as DB;
@@ -1292,6 +1493,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
       expect(after.registeredTerminalPromiseSha256).toBe(stalePreview.registeredTerminalPromiseSha256);
       expect(after.plan.preservedSolver).toEqual(kept);
       expect(after).not.toHaveProperty("terminalRanks");
+      expect(after).not.toHaveProperty("startupOnly");
+      expect(after.plan).not.toHaveProperty("startupOnly");
+      expect(after.plan.preservedSolver).not.toHaveProperty("startupWitness");
+      expect(after.plan.preservedSolver).not.toHaveProperty("startupCase");
       const [job] = await db.execute(sql`SELECT stripped_at,strip_report FROM sim_jobs WHERE id=${id}`);
       expect(job!.stripped_at).toBeNull();
       expect(job!.strip_report).toMatchObject({closedProgressiveSiblingFiles:{complete:true,outcome:"signed-sibling-working-files",preservedSolver:kept}});

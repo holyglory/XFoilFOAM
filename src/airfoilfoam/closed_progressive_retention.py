@@ -295,7 +295,8 @@ def _checked_point_manifest(root, rel, proof, reported, declared, data, stored_s
 _RAW_DIRS = {"openfoam", "time_directories", "VTK"}
 
 
-def _checked_job_tree(root, protected, authenticated, urans_solvers, historical_dirs=(), preserve_solver=None):
+def _checked_job_tree(root, protected, authenticated, urans_solvers, historical_dirs=(), preserve_solver=None,
+                      startup_case=None):
     """Apply the same source, media, continuation and case-ownership checks to both stock operations."""
     check_media = protected is not None
     protected = protected or {}
@@ -325,6 +326,10 @@ def _checked_job_tree(root, protected, authenticated, urans_solvers, historical_
         else:
             seen += len(names) + len(dirs)
         _require(seen <= 100_000, "job exceeds bounded filesystem inventory")
+        if startup_case is not None and relative.is_relative_to(startup_case):
+            # Keep the ordinary whole-job bound. This exact unreported point
+            # is authenticated as a retained tree, never as removal evidence.
+            continue
         if len(relative.parts) == 2 and relative.parts[0] == "cases":
             _require(relative in owned_cases, "unarchived case state")
         if folder.name == "transient" or folder.name.startswith("transient_a"):
@@ -482,7 +487,42 @@ def _preserved_mesh_inventory(root, mesh, links=None):
             "entryCount": count, "treeSha256": digest.hexdigest()}
 
 
-def _preserved_solver_tree(root, directory, linked_case=None):
+def _preserved_startup_case_tree(root, directory):
+    """Keep an adjacent unreported point, including its original package and raw bytes."""
+    tree = root / directory
+    _require(tree.is_dir() and tree.resolve(strict=True) == tree, "startup case is absent or linked")
+    digest = hashlib.sha256()
+    root_stat = tree.lstat()
+    digest.update(json.dumps([".", root_stat.st_mode, root_stat.st_dev, root_stat.st_ino]).encode() + b"\n")
+    entries = files = logical = allocated = 0
+
+    def walk_error(exc):
+        raise exc
+
+    for parent, dirs, names in os.walk(tree, followlinks=False, onerror=walk_error):
+        dirs.sort()
+        for name in sorted([*dirs, *names]):
+            path = Path(parent) / name
+            st = path.lstat()
+            entries += 1
+            _require(entries <= 100_000, "startup case exceeds the named inventory")
+            identity = [path.relative_to(tree).as_posix(), st.st_mode, st.st_dev, st.st_ino]
+            if stat.S_ISREG(st.st_mode):
+                _require(st.st_nlink == 1 and path.resolve() == path, "shared or redirected startup case source")
+                size, sha = _size_and_sha256(path)
+                _require(size == st.st_size and _same_file(path, st), "startup case changed during inventory")
+                files += 1
+                logical += size
+                allocated += st.st_blocks * 512
+                identity.extend([size, sha, st.st_mtime_ns, st.st_ctime_ns])
+            else:
+                _require(stat.S_ISDIR(st.st_mode), "linked or special file in startup case")
+            digest.update(json.dumps(identity, separators=(",", ":")).encode() + b"\n")
+    return {"directory": directory.as_posix(), "treeSha256": digest.hexdigest(), "entries": entries,
+            "files": files, "byteSize": logical, "allocatedBytes": allocated}
+
+
+def _preserved_solver_tree(root, directory, linked_case=None, *, startup_only=False):
     """Pin every original entry in one unreported solver; it has no cloud disposition."""
     tree = root / directory
     _require(tree.is_dir() and tree.resolve(strict=True) == tree, "preserved solver is absent or linked")
@@ -490,6 +530,7 @@ def _preserved_solver_tree(root, directory, linked_case=None):
     root_stat = tree.lstat()
     digest.update(json.dumps([".", root_stat.st_mode, root_stat.st_dev, root_stat.st_ino]).encode() + b"\n")
     samples = []
+    startup_witness = None
     meshes = {}
     links = _ContinuationLinks(linked_case) if linked_case is not None else None
     entries = files = logical = allocated = 0
@@ -504,7 +545,7 @@ def _preserved_solver_tree(root, directory, linked_case=None):
             path = folder / name
             rel = path.relative_to(tree)
             st = path.lstat()
-            if re.fullmatch(r"core\.[0-9]+", name):
+            if not startup_only and re.fullmatch(r"core\.[0-9]+", name):
                 _require(stat.S_ISREG(st.st_mode), "unexpected forensic path type")
                 continue
             entries += 1
@@ -524,6 +565,9 @@ def _preserved_solver_tree(root, directory, linked_case=None):
                 identity.extend([size, sha, st.st_mtime_ns, st.st_ctime_ns])
                 if rel in coefficient_paths:
                     coefficient_files[rel] = (st, size, sha)
+                if startup_only and rel.as_posix() == "pressure-initialization.json":
+                    _require(0 < size <= 65536, "startup witness is empty or oversized")
+                    startup_witness = {"path": path.relative_to(root).as_posix(), "sha256": sha, "byteSize": size}
             elif stat.S_ISLNK(st.st_mode):
                 target = path.resolve(strict=True)
                 if not target.is_relative_to(tree):
@@ -543,15 +587,24 @@ def _preserved_solver_tree(root, directory, linked_case=None):
         _st, size, sha = observation
         _require(size > 0, "current force coefficient generation is empty")
         samples.append({"path": (tree / relative).relative_to(root).as_posix(), "sha256": sha, "byteSize": size})
-    _require(samples, "unreported solver has no readable original coefficient history")
+    if startup_only:
+        _require(linked_case is None and not samples, "startup-only solver has a continuation or coefficient history")
+        _require(startup_witness is not None, "startup-only solver has no regular pressure-initialization.json witness")
+        witness = {"startupWitness": startup_witness}
+        adjacent = directory.with_name(directory.name.removeprefix("transient_"))
+        if (root / adjacent).exists() or (root / adjacent).is_symlink():
+            witness["startupCase"] = _preserved_startup_case_tree(root, adjacent)
+    else:
+        _require(samples, "unreported solver has no readable original coefficient history")
+        witness = {"sample": min(samples, key=lambda f: ("/steady_initialization/" in f["path"], f["byteSize"], f["path"]))}
     digest.update(json.dumps(meshes, sort_keys=True, separators=(",", ":")).encode())
     return {"directory": directory.as_posix(), "treeSha256": digest.hexdigest(), "entries": entries,
             "files": files, "byteSize": logical, "allocatedBytes": allocated,
             "sharedMeshInventories": list(meshes.values()), **({"linkedContinuation": links.receipt()} if links else {}),
-            "sample": min(samples, key=lambda f: ("/steady_initialization/" in f["path"], f["byteSize"], f["path"]))}
+            **witness}
 
 
-def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=None):
+def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=None, *, startup_only=False):
     expected = {str(_relative(p["directory"])): p for p in proofs}
     _require(expected and len(expected) == len(proofs), "empty or duplicate evidence identity")
     declared = {} if kept is not None else None
@@ -568,6 +621,7 @@ def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=N
                                           declared[key] if declared is not None else None) for key in expected}
     urans_solvers = {authenticated[key][1] for key in urans}
     keep_root = None
+    startup_case = None
     if preserved is not None:
         keep_root = _relative(preserved["directory"])
         case = keep_root.parent
@@ -576,11 +630,14 @@ def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=N
                  keep_root.name == f"transient_a{n}" and len(case.parts) == 2 and case.parts[0] == "cases" and
                  urans_solvers == {case / f"transient_a{i}" for i in range(n)},
                  "preserved solver is not the next sibling of the fully owned URANS points")
+        if startup_only:
+            startup_case = case / f"a{n}"
     protected = kept or {}
     protected_dirs = {p.as_posix() for name in protected for p in PurePosixPath(name).parents}
     protected_identities = {(entry["byteSize"], entry["sha256"]) for entry, _ in protected.values()}
     candidates = {}
-    for folder, relative, dirs, names in _checked_job_tree(root, kept, authenticated, urans_solvers, preserve_solver=keep_root):
+    for folder, relative, dirs, names in _checked_job_tree(root, kept, authenticated, urans_solvers,
+                                                         preserve_solver=keep_root, startup_case=startup_case):
         if folder.name != "evidence" and "evidence_manifest.json" not in names:
             continue
         key = relative.as_posix()
@@ -609,9 +666,10 @@ def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=N
                 candidates[path] = (member["sha256"], info)
     _require(found == set(expected), "expected evidence directory missing")
     if keep_root is not None:
-        _require(all(path.relative_to(root).parts[:3] != keep_root.parts for path in candidates),
+        _require(all(path.relative_to(root).parts[:3] not in (keep_root.parts, startup_case.parts if startup_case else ())
+                     for path in candidates),
                  "candidate overlaps the preserved solver")
-        preserved.update(_preserved_solver_tree(root, keep_root, linked_case))
+        preserved.update(_preserved_solver_tree(root, keep_root, linked_case, startup_only=startup_only))
     return candidates
 
 
@@ -775,9 +833,17 @@ def _allocation(root, rows, files, stored, receipt_files=None):
 def reclaim_closed_progressive_files(job_root: Path, proofs: list[dict], expected_plan: str | None = None,
                                      readbacks: list[dict] | None = None, *, lock_identity: list[int] | None = None,
                                      preserve_solver: str | None = None, linked_continuation: str | None = None,
-                                     include_working_paths: bool = False):
-    """Preview without writes. Apply rechecks the entire plan under the active solver's lock."""
+                                     include_working_paths: bool = False, startup_only: bool = False):
+    """Preview without writes; apply rechecks under the solver lock.
+
+    Explicit startup-only preservation pins initialization bytes instead of a
+    coefficient sample. It does not give the unreported point evidence custody.
+    """
+    _require(type(startup_only) is bool and (not startup_only or
+             isinstance(preserve_solver, str) and linked_continuation is None and not include_working_paths),
+             "startup-only preservation requires an explicit ordinary sibling scope")
     if not job_root.exists() and not job_root.is_symlink():
+        _require(not startup_only, "startup-only preserved job is absent")
         return {"job_id": job_root.name, "state": "absent", "bytes": 0, "files": 0, "plan": None}
     _require(job_root.is_dir() and not job_root.is_symlink(), "unsafe job directory")
     try:
@@ -813,7 +879,8 @@ def reclaim_closed_progressive_files(job_root: Path, proofs: list[dict], expecte
             preserved = {"directory": preserve_solver} if preserve_solver is not None else None
             def inventory(keep, original=None):
                 return (_historical_inventory(job_root, proofs, authenticated, keep, intent_file.exists(), samples)
-                        if historic else _inventory(job_root, proofs, authenticated, keep, original, linked_case))
+                        if historic else _inventory(job_root, proofs, authenticated, keep, original, linked_case,
+                                                    startup_only=startup_only))
             files = inventory(kept, preserved)
             kept_rows = [entry for entry, _ in (kept or {}).values()]
             current = {path.relative_to(job_root).as_posix(): [sha, st.st_size] for path, (sha, st) in files.items()}
@@ -824,11 +891,15 @@ def reclaim_closed_progressive_files(job_root: Path, proofs: list[dict], expecte
             fingerprint = [proofs, rows, kept_rows] if keep_requested else [proofs, rows]
             if preserved is not None:
                 fingerprint.append({"preservedSolver": preserved})
+            if startup_only:
+                fingerprint.append({"startupOnly": True})
             digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             total = sum(row[2] for row in rows)
             receipt = {"job_id": job_root.name, "plan": digest, "bytes": total, "files": len(rows)}
             if preserved is not None:
                 receipt["preservedSolver"] = preserved
+            if startup_only:
+                receipt["startupOnly"] = True
             extra = {"mediaFiles": kept_rows, "workingPaths": [name for name, _, _ in rows],
                      "plannedAllocatedBytes": sum(info.st_blocks * 512 for _, info in files.values())
                      if stored is None else stored["allocationBaseline"]["fileAllocatedBytes"]} if keep_requested else {}
@@ -849,7 +920,9 @@ def reclaim_closed_progressive_files(job_root: Path, proofs: list[dict], expecte
                                                 stored["allocationBaseline"]["fileAllocatedBytes"])
             if stored is not None:
                 _require(stored.get("job_id") == job_root.name and stored.get("plan") == digest and
-                         stored.get("preservedSolver") == preserved, "reclaim intent changed")
+                         stored.get("preservedSolver") == preserved and
+                         (stored.get("startupOnly") is True if startup_only else "startupOnly" not in stored),
+                         "reclaim intent changed")
                 intended = {name: [sha, size] for name, sha, size in rows}
                 _require(all(intended.get(name) == identity for name, identity in current.items()), "reclaim plan grew or changed")
                 for name in intended.keys() - current.keys():
@@ -886,13 +959,16 @@ def reclaim_closed_progressive_files(job_root: Path, proofs: list[dict], expecte
                     _require(-5 <= (now - verified_at).total_seconds() <= 1200,
                              "registered restore proof expired during filesystem preflight")
             if preserved is not None:
-                _require(_preserved_solver_tree(job_root, _relative(preserve_solver), linked_case) == preserved,
+                _require(_preserved_solver_tree(job_root, _relative(preserve_solver), linked_case,
+                                               startup_only=startup_only) == preserved,
                          "unreported solver changed before signed sibling removal")
             if stored is None:
                 stored = {"job_id": job_root.name, "plan": digest, "files": rows,
                           "allocationBaseline": _allocation(job_root, rows, files, None, receipt_files)}
                 if preserved is not None:
                     stored["preservedSolver"] = preserved
+                if startup_only:
+                    stored["startupOnly"] = True
             _atomic_create_json(intent_file, stored)
             # All folders, files and remote readbacks have passed under this job lock.
             for marker,payload in markers.items():

@@ -1328,6 +1328,7 @@ def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path)
     _write(solver / "coefficient.dat", b"classic generation")
     _write(solver / "coefficient_0.dat", b"older numbered generation")
     current = _write(solver / "coefficient_12.dat", b"current numbered generation")
+    _write(root / "cases/foil/transient_a2/pressure-initialization.json", b'{"state":"initialized"}')
 
     preserved = _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
 
@@ -1336,6 +1337,7 @@ def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path)
         "sha256": hashlib.sha256(current.read_bytes()).hexdigest(),
         "byteSize": current.stat().st_size,
     }
+    assert "startupWitness" not in preserved and "startupCase" not in preserved
     assert (solver / "coefficient.dat").is_file()
     assert (solver / "coefficient_0.dat").is_file()
 
@@ -1359,7 +1361,303 @@ def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path)
         _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
 
 
-@pytest.mark.parametrize("mode", ["no-media", "rans-images", "urans-images", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-preserve-standalone", "urans-foreign-method", "urans-foreign-solver"])
+def _assert_startup_only_sibling_retention(root, proofs, readbacks, duplicates, protected, retained, lockpath,
+                                         monkeypatch, mode):
+    """Reuse the complete native custody fixture; exercise no host, server, or solver mutation."""
+    from copy import deepcopy
+    from airfoilfoam import closed_progressive_retention as native
+    from airfoilfoam.evidence_store import create_tar_zst
+
+    case = root / "cases/foil"
+    directory = "cases/foil/transient_a2"
+    solver = root / directory
+    size = 872 if mode == "urans-preserve-startup" else 882 if mode == "urans-preserve-startup-markers" else 919
+    prefix, suffix = b'{"state":"initialized","fixturePadding":"', b'"}\n'
+    raw_witness = prefix + b"x" * (size - len(prefix) - len(suffix)) + suffix
+    witness = _write(solver / "pressure-initialization.json", raw_witness)
+    _write(solver / "0/U", b"original startup velocity field")
+    _write(solver / "0/p", b"original startup pressure field")
+    _write(solver / "system/controlDict", b"original startup dictionary")
+    mesh = _write(root / "meshes/recipe/constant/polyMesh/faces", b"original shared mesh")
+    (solver / "constant").mkdir()
+    (solver / "constant/polyMesh").symlink_to(mesh.parent, target_is_directory=True)
+    if mode != "urans-preserve-startup":
+        _write_json(solver / "transient_start.json", {"state": "interrupted-startup"})
+        _write_json(solver / "march_budget.json", {"state": "armed"})
+    startup_case = case / "a2"
+    if "case" in mode:
+        evidence = startup_case / "evidence"
+        raw = {"openfoam/pressure-initialization.json": raw_witness,
+               "time_directories/0/U": b"unreported original field"}
+        for name, payload in raw.items():
+            _write(evidence / name, payload)
+        _write_json(evidence / "evidence_manifest.json", {
+            "casePath": str(case), "postPath": str(solver), "methodKey": "openfoam.urans",
+            "files": [{"path": name, "byteSize": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+                      for name, payload in raw.items()],
+        })
+        create_tar_zst(evidence, evidence / "engine_evidence.tar.zst", level=10)
+
+    # These are failed reported attempts on a cancelled job, never accepted points.
+    result = json.loads((root / "result.json").read_bytes())
+    attempts = result["polars"][0].pop("points")
+    result.update(state="cancelled")
+    result["polars"][0]["attempts"] = [dict(p, converged=False, failure_reason="interrupted URANS") for p in attempts]
+    _write_json(root / "result.json", result)
+    _write_json(root / "status.json", {"job_id": root.name, "state": "cancelled"})
+    identity = [lockpath.stat().st_dev, lockpath.stat().st_ino]
+
+    def call(plan=None, objects=readbacks, proof_list=proofs, **updates):
+        options = {"preserve_solver": directory, "startup_only": True, "lock_identity": identity}
+        options.update(updates)
+        return native.reclaim_closed_progressive_files(root, proof_list, plan, objects if plan else [], **options)
+
+    def refused(*args, match=None, **kwargs):
+        before = _retention_snapshot(root)
+        with pytest.raises(JobRetentionRefused, match=match):
+            call(*args, **kwargs)
+        assert _retention_snapshot(root) == before
+
+    before = _retention_snapshot(root)
+    plan = call()
+    assert _retention_snapshot(root) == before
+    assert plan["startupOnly"] is True and plan["state"] == "planned" and not plan["replayed"]
+    preserved = plan["preservedSolver"]
+    assert "sample" not in preserved and "linkedContinuation" not in preserved
+    assert preserved["startupWitness"] == {"path": directory + "/pressure-initialization.json",
+                                          "sha256": hashlib.sha256(raw_witness).hexdigest(), "byteSize": size}
+    assert preserved["allocatedBytes"] == sum(p.stat().st_blocks * 512 for p in solver.rglob("*") if p.is_file())
+    assert preserved["sharedMeshInventories"][0]["name"] == mesh.parent.relative_to(root).as_posix()
+    if startup_case.exists():
+        original_case = preserved["startupCase"]
+        assert set(original_case) == {"directory", "treeSha256", "entries", "files", "byteSize", "allocatedBytes"}
+        assert original_case["directory"] == "cases/foil/a2"
+        assert original_case["entries"] == len(list(startup_case.rglob("*")))
+        files = [p for p in startup_case.rglob("*") if p.is_file()]
+        assert original_case["files"] == len(files)
+        assert original_case["byteSize"] == sum(p.stat().st_size for p in files)
+        assert original_case["allocatedBytes"] == sum(p.stat().st_blocks * 512 for p in files)
+    else:
+        assert "startupCase" not in preserved
+    assert set(plan["workingPaths"]) == {p.relative_to(root).as_posix() for p in duplicates}
+    assert plan["plannedAllocatedBytes"] == sum(p.stat().st_blocks * 512 for p in duplicates)
+    assert not any(name.startswith((directory + "/", "cases/foil/a2/")) for name in plan["workingPaths"])
+    rows = [[name, hashlib.sha256((root / name).read_bytes()).hexdigest(), (root / name).stat().st_size]
+            for name in plan["workingPaths"]]
+    fingerprint = [proofs, rows, plan["mediaFiles"], {"preservedSolver": preserved}, {"startupOnly": True}]
+    assert plan["plan"] == hashlib.sha256(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    refused(startup_only=False)
+    with pytest.raises(JobRetentionRefused):
+        native.reclaim_closed_progressive_files(root, proofs, preserve_solver=directory, lock_identity=identity)
+    assert _retention_snapshot(root) == before
+    absent = root.with_name("absent-startup-job")
+    with pytest.raises(JobRetentionRefused, match="startup-only preserved job is absent"):
+        native.reclaim_closed_progressive_files(absent, proofs, preserve_solver=directory, startup_only=True)
+    assert not absent.exists()
+    refused(startup_only=1, match="explicit ordinary sibling scope")
+    refused(preserve_solver=None, match="explicit ordinary sibling scope")
+    refused(linked_continuation="another/job", match="explicit ordinary sibling scope")
+    refused(include_working_paths=True, match="explicit ordinary sibling scope")
+    refused(preserve_solver="cases/foil/transient_a3", match="next sibling")
+    refused(proof_list=proofs[:1], match="inventory differ")
+    refused(proof_list=[{k: v for k, v in p.items() if k != "keepMedia"} for p in proofs], match="ordinary named URANS")
+    refused(proof_list=[dict(p, regime="rans") for p in proofs], match="ordinary named URANS")
+    refused(proof_list=[dict(p, historicalRaw={"original": True}) for p in proofs], match="ordinary named URANS")
+    refused(proof_list=[proofs[0], dict(proofs[1], catalogSha256="0" * 64)], match="artifact inventories differ")
+    refused(plan["plan"], objects=readbacks[:1], match="exhaustive fresh readback")
+    for field, value in (("generation", "7"), ("storedSha256", "0" * 64), ("storedByteSize", 5),
+                         ("verifiedAt", "2000-01-01T00:00:00+00:00")):
+        refused(plan["plan"], objects=[dict(readbacks[0], **{field: value}), readbacks[1]], match="readback differs")
+    refused(lock_identity=[0, 0], match="execution lock differs")
+    with lockpath.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused(plan["plan"], match="job is executing")
+    for name in ("result.json", "status.json"):
+        path = root / name
+        original = path.read_bytes()
+        state = json.loads(original)
+        _write_json(path, dict(state, state="running"))
+        refused(plan["plan"], match="job may still be executing")
+        path.write_bytes(original)
+    witness.rename(witness.with_name("other-startup.json"))
+    refused(match="pressure-initialization.json witness")
+    witness.with_name("other-startup.json").rename(witness)
+    witness.rename(witness.with_name("original-pressure.json"))
+    witness.symlink_to(witness.with_name("original-pressure.json"))
+    refused(match="symlink")
+    witness.unlink()
+    witness.with_name("original-pressure.json").rename(witness)
+    for payload in (b"", b"x" * 65537):
+        witness.write_bytes(payload)
+        refused(match="startup witness is empty or oversized")
+    witness.write_bytes(b'"' + b"x" * 65534 + b'"')
+    assert call()["preservedSolver"]["startupWitness"]["byteSize"] == 65536
+    witness.write_bytes(raw_witness)
+    coefficient = _write(solver / "postProcessing/forceCoeffs/0/coefficient.dat", b"retained original coefficient bytes")
+    refused(match="coefficient history")
+    coefficient.write_bytes(b"")
+    refused(match="current force coefficient generation is empty")
+    numbered = _write(coefficient.with_name("coefficient_1.dat"), b"original numbered generation")
+    ambiguous = _write(coefficient.with_name("coefficient_01.dat"), b"ambiguous numbered generation")
+    refused(match="ambiguous force coefficient generations")
+    ambiguous.unlink()
+    numbered.unlink()
+    coefficient.unlink()
+    coefficient.parent.rmdir()
+    coefficient.parent.parent.rmdir()
+    coefficient.parent.parent.parent.rmdir()
+    alias = solver / "external-alias"
+    os.link(witness, alias)
+    refused(match="shared or redirected preserved source")
+    alias.unlink()
+    alias.symlink_to(duplicates[0])
+    refused(match="symlink")
+    alias.unlink()
+    if startup_case.exists():
+        original_case = startup_case.with_name("retained-original")
+        startup_case.rename(original_case)
+        startup_case.symlink_to(original_case, target_is_directory=True)
+        refused(match="symlink")
+        startup_case.unlink()
+        original_case.rename(startup_case)
+        alias = startup_case / "shared"
+        os.link(startup_case / "evidence/openfoam/pressure-initialization.json", alias)
+        refused(match="shared or redirected startup case source")
+        alias.unlink()
+        alias.symlink_to(duplicates[0])
+        refused(match="linked or special")
+        alias.unlink()
+        fifo = startup_case / "fifo"
+    else:
+        fifo = solver / "fifo"
+    os.mkfifo(fifo)
+    try:
+        with pytest.raises(JobRetentionRefused, match="special file"):
+            call()
+    finally:
+        fifo.unlink()
+    if startup_case.exists():
+        walk = native.os.walk
+        with monkeypatch.context() as bounded:
+            def oversized_walk(tree, *args, **kwargs):
+                for parent, dirs, names in walk(tree, *args, **kwargs):
+                    if Path(parent) == startup_case:
+                        names = [*names, *(["outside-the-bound"] * 100_001)]
+                    yield parent, dirs, names
+            bounded.setattr(native.os, "walk", oversized_walk)
+            refused(match="job exceeds bounded filesystem inventory")
+    # A local archive belonging to a reported sibling is still forbidden.
+    foreign_archive = _write(case / "a0/evidence/engine_evidence.tar.zst", b"reported local archive must stay")
+    refused(match="local package")
+    foreign_archive.unlink()
+    for other in ("a3", "a02"):
+        unowned = _write_json(case / other / "evidence/evidence_manifest.json", {})
+        refused(match="unowned evidence directory")
+        unowned.unlink()
+        unowned.parent.rmdir()
+        unowned.parent.parent.rmdir()
+    plan = call()
+    witness.write_bytes(raw_witness.replace(b"initialized", b"interrupted", 1))
+    refused(plan["plan"], match="job changed after preflight")
+    witness.write_bytes(raw_witness)
+    if startup_case.exists():
+        local = startup_case / "evidence/engine_evidence.tar.zst"
+        original = local.read_bytes()
+        plan = call()
+        local.write_bytes(original + b"changed")
+        refused(plan["plan"], match="job changed after preflight")
+        local.write_bytes(original)
+
+    plan = call()
+    same_file = native._same_file
+    unchanged = _retention_snapshot(root)
+    force = next(p for p in duplicates if p.name == "coefficient.dat")
+    with monkeypatch.context() as before_removal:
+        def change_before_unlink(path, original, expected_links=1):
+            same = same_file(path, original, expected_links)
+            if path == force:
+                witness.write_bytes(raw_witness + b"external change before removal")
+            return same
+        before_removal.setattr(native, "_same_file", change_before_unlink)
+        with pytest.raises(JobRetentionRefused, match="unreported solver changed before signed sibling removal"):
+            call(plan["plan"])
+    assert all(p.is_file() for p in duplicates)
+    assert not (root / "closed_progressive_sibling_files.intent.json").exists()
+    witness.write_bytes(raw_witness)
+    assert _retention_snapshot(root) == unchanged
+
+    plan = call()
+    preserved = deepcopy(plan["preservedSolver"])
+    originals = _retention_snapshot(root)
+    unlink = Path.unlink
+    if mode.endswith("during-reclaim"):
+        target = startup_case / "evidence/engine_evidence.tar.zst" if startup_case.exists() else witness
+        original_target = target.read_bytes()
+        with monkeypatch.context() as changed_during:
+            def change_after_unlink(path, *args, **kwargs):
+                result = unlink(path, *args, **kwargs)
+                if path == force:
+                    target.write_bytes(original_target + b"external change during removal")
+                return result
+            changed_during.setattr(Path, "unlink", change_after_unlink)
+            with pytest.raises(JobRetentionRefused, match="retained media or working-file set changed during reclaim"):
+                call(plan["plan"])
+        assert (root / "closed_progressive_sibling_files.intent.json").is_file()
+        assert not (root / "closed_progressive_sibling_files.complete.json").exists()
+        assert target.read_bytes() == original_target + b"external change during removal"
+        assert all(p.read_bytes() == payload for p, payload in {**protected, **retained}.items())
+        return
+    with monkeypatch.context() as interrupted:
+        def lose_process(path, *args, **kwargs):
+            if path == force:
+                raise OSError("interrupted after recording startup-only sibling intent")
+            return unlink(path, *args, **kwargs)
+        interrupted.setattr(Path, "unlink", lose_process)
+        with pytest.raises(JobRetentionRefused, match="interrupted after recording"):
+            call(plan["plan"])
+    intent = root / "closed_progressive_sibling_files.intent.json"
+    complete = root / "closed_progressive_sibling_files.complete.json"
+    assert intent.is_file() and not complete.exists()
+    saved = intent.read_bytes()
+    stored = json.loads(saved)
+    assert stored["startupOnly"] is True and stored["preservedSolver"] == preserved
+    for change in (None, False):
+        changed = dict(stored)
+        if change is None:
+            changed.pop("startupOnly")
+        else:
+            changed["startupOnly"] = change
+        _write_json(intent, changed)
+        refused(plan["plan"], match="reclaim intent changed")
+    intent.write_bytes(saved)
+    done = call(plan["plan"])
+    assert done["state"] == "reclaimed" and done["startupOnly"] is True
+    assert done["preservedSolver"] == preserved
+    assert done["allocation"]["fileAllocatedBytes"] == plan["plannedAllocatedBytes"] > 0
+    assert json.loads(complete.read_bytes())["preservedSolver"] == preserved
+    assert json.loads(complete.read_bytes())["startupOnly"] is True
+    assert call()["replayed"] and call(plan["plan"])["replayed"]
+    remaining = _retention_snapshot(root)
+    removed = {p.relative_to(root).as_posix() for p in duplicates}
+    assert not any(p.exists() for p in duplicates)
+    assert set(remaining) == (set(originals) - removed) | {intent.name, complete.name}
+    assert {name: remaining[name] for name in originals if name not in removed} == {
+        name: value for name, value in originals.items() if name not in removed}
+    assert all(p.read_bytes() == payload for p, payload in {**protected, **retained}.items())
+    assert witness.read_bytes() == raw_witness
+    assert json.loads((root / "result.json").read_bytes()) == result
+    saved = complete.read_bytes()
+    changed = json.loads(saved)
+    changed.pop("startupOnly")
+    _write_json(complete, changed)
+    refused(plan["plan"], match="completed receipt changed")
+    complete.write_bytes(saved)
+    witness.write_bytes(raw_witness + b"changed after completion")
+    refused(plan["plan"], match="reclaim intent changed")
+
+
+@pytest.mark.parametrize("mode", ["no-media", "rans-images", "urans-images", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-preserve-standalone", "urans-foreign-method", "urans-foreign-solver", "urans-preserve-startup", "urans-preserve-startup-markers", "urans-preserve-startup-case", "urans-preserve-startup-during-reclaim", "urans-preserve-startup-case-during-reclaim"])
 def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, monkeypatch, mode, closed_standalone_package):
     keep_media = mode != "no-media"
     urans = mode.startswith("urans-")
@@ -1552,6 +1850,11 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
             request(*args, **kwargs)
         return str(caught.value)
 
+    if mode.startswith("urans-preserve-startup"):
+        _assert_startup_only_sibling_retention(root, proofs, readbacks, duplicates, protected, retained, lockpath,
+                                             monkeypatch, mode)
+        return
+
     if preserve_directory:
         next_solver = root / preserve_directory
         coefficient = _write(next_solver / "postProcessing/forceCoeffs/0/coefficient.dat", b"0.1 0.2 0.015 0.001\n")
@@ -1621,6 +1924,8 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         with pytest.raises(ValueError, match="scope differs"):
             request(peer_scope={"preserveSolver": None})
         plan = request()
+        assert "startupOnly" not in plan
+        assert "startupWitness" not in plan["preservedSolver"] and "startupCase" not in plan["preservedSolver"]
         assert plan["preservedSolver"]["sample"] == {"path": coefficient.relative_to(root).as_posix(),
                                                       "sha256": sha(original_bytes), "byteSize": len(original_bytes)}
         assert {p.relative_to(root).as_posix() for p in duplicates} == set(plan["workingPaths"])

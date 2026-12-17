@@ -143,6 +143,10 @@ def containers(include_media=False):
 
 
 def validate_sources(package):
+    startup_only = package.get("startupOnly") is True
+    require("startupOnly" not in package or startup_only, "invalid startup-only source selection")
+    require(not startup_only or "standaloneRuntime" in package and "terminalRanks" not in package,
+            "startup-only requires the separate standalone sibling runtime")
     terminal_ranks = package.get("terminalRanks") is True
     require("terminalRanks" not in package or terminal_ranks, "invalid terminal-rank source selection")
     require(not terminal_ranks or "standaloneRuntime" in package,
@@ -163,6 +167,8 @@ def validate_sources(package):
                            "historicalGateway": package["historicalGatewayHashes"]}
     if terminal_ranks:
         identity["terminalRanks"] = True
+    if startup_only:
+        identity["startupOnly"] = True
     if "standaloneRuntime" in package:
         runtime = package["standaloneRuntime"]
         require(isinstance(runtime, dict) and set(runtime) == {"witnessRevision", "witnessHashes", "moduleHashes",
@@ -194,9 +200,26 @@ def terminal_rank_selection(target):
         return False
     require(target["terminalRanks"] is True and standalone_selection(target) and
             isinstance(target.get("id"), str) and UUID.fullmatch(target["id"]) and
-            target.get("linkedContinuation") is None and not target.get("historicalRaw"),
+            target.get("linkedContinuation") is None and not target.get("historicalRaw") and "startupOnly" not in target,
             "terminal ranks require one named standalone keep-media preserved-solver operation without continuation links")
     return True
+
+
+def startup_selection(target):
+    if "startupOnly" not in target:
+        return False
+    require(target["startupOnly"] is True and standalone_selection(target) and
+            isinstance(target.get("id"), str) and UUID.fullmatch(target["id"]) and
+            "terminalRanks" not in target and target.get("linkedContinuation") is None and
+            not target.get("automatic"),
+            "startup-only requires one named standalone keep-media sibling operation without continuation links")
+    selection(target["mode"], target["id"], target.get("plan"))
+    return True
+
+
+def check_startup_scope(value, startup_only):
+    require(isinstance(value, dict) and (value.get("startupOnly") is True) == startup_only and
+            (startup_only or "startupOnly" not in value), "startup-only proof or receipt belongs to another scope")
 
 
 def standalone_probes(package, pinned, job):
@@ -225,12 +248,16 @@ def host_job(package):
     target = package["target"]
     scope = selection(target["mode"], target["id"], target["plan"])
     standalone = standalone_selection(target)
+    startup_only = startup_selection(target)
     terminal_ranks = terminal_rank_selection(target)
+    check_startup_scope(package, startup_only)
     require(standalone == ("standaloneRuntime" in package), "standalone and gateway runtime profiles cannot be mixed")
     require(terminal_ranks == (package.get("terminalRanks") is True), "terminal-rank source and operation differ")
     scope.update(helper=validate_sources(package), nonce=secrets.token_hex(32), expectedScience=target.get("science"),dependencies=target.get("dependencies"),nodePackages=target.get("nodePackages"))
     if terminal_ranks:
         scope.update(terminalRanks=True, terminalRanksNativeSha256=package["hashes"]["terminalRanksNative"])
+    if startup_only:
+        scope["startupOnly"] = True
     if standalone:
         scope["standaloneSibling"] = True
         for key in ("dependencies", "nodePackages"):
@@ -330,6 +357,8 @@ def host_job(package):
             scope["sourceHelper"] = scope["helper"]
             helper_binding = {"sourceHelper": scope["sourceHelper"], "standaloneSibling": True,
                               "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]}
+            if startup_only:
+                helper_binding["startupOnly"] = True
             if terminal_ranks:
                 helper_binding.update(terminalRanks=True, terminalRanksNativeSha256=scope["terminalRanksNativeSha256"])
             scope["helper"] = digest(encoded(helper_binding))
@@ -342,6 +371,7 @@ def host_job(package):
                     "standalone removal requires its complete pinned proof")
         if "proof" in target:
             earlier=target["proof"]
+            check_startup_scope(earlier, startup_only)
             require(earlier["helper"]==scope["helper"] and earlier["containers"]==topology and earlier["deployLockInode"]==deploy_identity and
                     all(earlier[k]==scope[k] for k in ("lockInode","jobInode","jobsInode")),
                     "runtime or lock changed since the pinned proof; re-prove this job")
@@ -390,6 +420,8 @@ def host_job(package):
                 if msg["type"] == "refusal":
                     return {"status": "refused", "reason": str(msg["reason"])[:400], "job": scope["id"]}
                 receipt = msg["value"]
+                check_startup_scope(receipt, startup_only)
+                check_startup_scope(receipt.get("plan", {}) if receipt.get("status") != "already-settled" else receipt["record"], startup_only)
                 require((receipt.get("terminalRanks") is True) == terminal_ranks and
                         (terminal_ranks or "terminalRanks" not in receipt), "terminal-rank receipt scope changed")
                 require(receipt.get("preserveSolver") == scope.get("preserveSolver"), "unreported solver scope changed")
@@ -433,10 +465,12 @@ def host_main(package):
         signal.alarm(0)
 
 
-def source_package(repo, standalone_sibling=False, terminal_ranks=False):
+def source_package(repo, standalone_sibling=False, terminal_ranks=False, startup_only=False):
     require(type(standalone_sibling) is bool, "invalid standalone runtime selection")
     require(type(terminal_ranks) is bool and (not terminal_ranks or standalone_sibling),
             "terminal ranks require the standalone sibling runtime")
+    require(type(startup_only) is bool and (not startup_only or standalone_sibling and not terminal_ranks),
+            "startup-only requires its separate standalone sibling runtime")
     def git(*args):
         return command(["git", "-C", str(repo), *args])
     revision = git("rev-parse", "HEAD").decode().strip()
@@ -453,6 +487,8 @@ def source_package(repo, standalone_sibling=False, terminal_ranks=False):
             "engineHashes": {n: digest(source(revision, f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
     if terminal_ranks:
         package["terminalRanks"] = True
+    if startup_only:
+        package["startupOnly"] = True
     if standalone_sibling:
         builds = {p: source(revision, p) for p in STANDALONE_BUILDS}
         versions = dict(re.findall(r"(?m)^([a-z0-9-]+)==([^\s;\\]+)", builds["docker/requirements.lock"].decode()))
@@ -518,6 +554,11 @@ def confirm_reclaim(package, target, effect, qualified=None):
     require(isinstance(science, str) and SHA.fullmatch(science), "completed job lacks its pre-removal scientific signature")
     check = {**selection("verify", target["id"], target["plan"]), "science": science}
     standalone = standalone_selection(target)
+    startup_only = startup_selection(target)
+    check_startup_scope(effect, startup_only)
+    check_startup_scope(prior if effect.get("status") == "already-settled" else effect.get("plan", {}), startup_only)
+    if startup_only:
+        check["startupOnly"] = True
     terminal_ranks = terminal_rank_selection(target)
     require((effect.get("terminalRanks") is True) == terminal_ranks and
             (terminal_ranks or "terminalRanks" not in effect), "result belongs to another terminal-rank scope")
@@ -550,6 +591,8 @@ def confirm_reclaim(package, target, effect, qualified=None):
     after = qualified(check) if qualified is not None else run_remote(package, {**check,
         "dependencies":effect.get("dependenciesSha256"), "nodePackages":effect.get("nodePackagesSha256"),
         "nativePackages":effect.get("nativePackages")})
+    check_startup_scope(after, startup_only)
+    check_startup_scope(after.get("plan", {}), startup_only)
     require(after["status"]=="verified" and after["databaseReadOnly"] is True and after["plan"].get("replayed") is True and
             after["scientificSha256"]==science and after["readbacks"] and after["points"],
             "post-operation point, native receipt or GCS verification refused: "+str(after.get("reason","missing proof"))[:300])
@@ -709,6 +752,7 @@ def main():
         sub.add_argument("--preserve-solver", help="pin and retain one unreported next URANS solver while releasing only verified copies in signed siblings")
         sub.add_argument("--keep-media", action="store_true", help="retain all proven instantaneous PNGs and verify stable, legacy and engine reads")
         sub.add_argument("--standalone-sibling", action="store_true", help="use the independently pinned installed sweeper runtime for this named keep-media preserved-solver operation")
+        sub.add_argument("--startup-only", action="store_true", help="retain the explicitly pinned unreported startup solver and adjacent case; requires --standalone-sibling --keep-media --preserve-solver EXACTREL")
         sub.add_argument("--terminal-ranks", action="store_true", help="prove or reclaim terminal rank scratch after completed sibling cleanup; requires --standalone-sibling --keep-media --preserve-solver EXACTREL")
         sub.add_argument("plan", nargs="?" if name == "proof" else None)
         if name=="reclaim":
@@ -727,10 +771,17 @@ def main():
     full.add_argument("--apply",action="store_true")
     args = parser.parse_args()
     standalone = getattr(args, "standalone_sibling", False)
+    startup_only = getattr(args, "startup_only", False)
     terminal_ranks = getattr(args, "terminal_ranks", False)
     if standalone:
         standalone_selection({"standaloneSibling": True, "mode": args.mode, "keepMedia": args.keep_media,
                               "preserveSolver": args.preserve_solver, "historicalRaw": args.historical_raw})
+    if startup_only:
+        startup_selection({"startupOnly": True, "id": args.job, "mode": args.mode, "plan": args.plan,
+                           **({"standaloneSibling": True} if standalone else {}),
+                           **({"terminalRanks": True} if terminal_ranks else {}),
+                           "keepMedia": args.keep_media, "preserveSolver": args.preserve_solver,
+                           "historicalRaw": args.historical_raw, "linkedContinuation": args.linked_continuation})
     if terminal_ranks:
         terminal_rank_selection({"terminalRanks": True, "id": args.job, "mode": args.mode,
                                  **({"standaloneSibling": True} if standalone else {}),
@@ -738,6 +789,7 @@ def main():
                                  "historicalRaw": args.historical_raw, "linkedContinuation": args.linked_continuation})
     repo = Path(__file__).resolve().parents[2]
     package = (source_package(repo, standalone_sibling=True, terminal_ranks=True) if terminal_ranks else
+               source_package(repo, standalone_sibling=True, startup_only=True) if startup_only else
                source_package(repo, standalone_sibling=True) if standalone else source_package(repo))
     if args.mode=="run-inventory":
         return run_inventory(package,args.inventory,args.sha256,args.state,args.apply,read_json(args.runtime_proof))
@@ -754,6 +806,8 @@ def main():
         item=selection(args.mode, args.job, args.plan)
         if standalone:
             item["standaloneSibling"] = True
+        if startup_only:
+            item["startupOnly"] = True
         if terminal_ranks:
             item["terminalRanks"] = True
         if args.preserve_solver is not None:
@@ -775,6 +829,8 @@ def main():
                     proof["job"]==args.job and proof["plan"]["plan"]==args.plan and proof["plan"]["bytes"]>0 and
                     proof["readbacks"] and SHA.fullmatch(proof["scientificSha256"]), "invalid pinned pre-removal proof")
             require(proof.get("preserveSolver") == args.preserve_solver, "proof belongs to another sibling custody scope")
+            check_startup_scope(proof, startup_only)
+            check_startup_scope(proof["plan"], startup_only)
             require((proof.get("standaloneSibling") is True) == standalone, "proof belongs to another native runtime mode")
             require((proof.get("terminalRanks") is True) == terminal_ranks and
                     (terminal_ranks or "terminalRanks" not in proof), "proof belongs to another terminal-rank scope")
@@ -807,6 +863,7 @@ def main():
                 item["media"] = proof["mediaSha256"]
             item["science"]=proof["scientificSha256"]
             item["proof"]={"helper":proof["helperSha256"], "containers":proof["containers"],
+                           **({"startupOnly": True} if startup_only else {}),
                            **{key:proof[key] for key in ("lockInode","jobInode","jobsInode","deployLockInode")}}
         items=[item]
     refused = False

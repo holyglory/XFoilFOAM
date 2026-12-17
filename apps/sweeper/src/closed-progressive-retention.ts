@@ -76,11 +76,18 @@ export interface ClosedProgressiveReadback {
   verifiedAt: string;
 }
 
-type PreservedSolver = { directory: string; treeSha256: string; entries: number; files: number;
-  byteSize: number; allocatedBytes: number; sample: MediaFile;
-  linkedContinuation?: {jobId: string; caseSlug: string; sharedFiles: number; otherLinks: number; pathSetSha256: string} };
+type PreservedTree = { directory: string; treeSha256: string; entries: number; files: number;
+  byteSize: number; allocatedBytes: number };
+type PreservedSolver = PreservedTree & {
+  linkedContinuation?: {jobId: string; caseSlug: string; sharedFiles: number; otherLinks: number; pathSetSha256: string};
+} & ({ sample: MediaFile; startupWitness?: never; startupCase?: never } |
+     { sample?: never; startupWitness: MediaFile; startupCase?: PreservedTree });
+
+/** Present only for the explicitly signed standalone startup preservation path. */
+export type ClosedProgressiveReclaimScope = { startupOnly: true };
 
 export interface ClosedProgressiveReclaimResponse {
+  startupOnly?: true;
   nativeOwner?: ClosedProgressiveNativeOwner;
   preservedSolver?: PreservedSolver;
   job_id: string;
@@ -103,7 +110,7 @@ export interface ClosedProgressiveReclaimResponse {
 }
 
 /** A separate native plan; it never replaces ordinary working-file custody. */
-export interface ClosedTerminalRankScratchResponse extends Omit<ClosedProgressiveReclaimResponse, "preservedSolver"> {
+export interface ClosedTerminalRankScratchResponse extends Omit<ClosedProgressiveReclaimResponse, "preservedSolver" | "startupOnly"> {
   version: 1;
   purpose: "closed-hz-terminal-rank-scratch-v1";
   status: "planned" | "reclaimed";
@@ -124,6 +131,7 @@ export interface ClosedProgressiveBackend {
     expectedPlan?: string,
     readbacks?: ClosedProgressiveReadback[],
     signal?: AbortSignal,
+    scope?: ClosedProgressiveReclaimScope,
   ): Promise<ClosedProgressiveReclaimResponse>;
   reclaimClosedTerminalRankScratch?(
     jobId: string,
@@ -456,17 +464,44 @@ async function assertClosedContinuation(db: DB, parent: string, directory: strin
   if (rows.length !== 1) throw Error("The named linked continuation is busy or does not own this exact saved case");
 }
 
-async function checkPreservedSolver(id: string, directory: string, plan: ClosedProgressiveReclaimResponse, signal: AbortSignal) {
+function checkStartupScope(value: { startupOnly?: true }, startupOnly: boolean) {
+  if (startupOnly ? value.startupOnly !== true : "startupOnly" in value)
+    throw Error("Native startup-only scope differs from the explicit operation");
+}
+
+async function checkPreservedSolver(id: string, directory: string, plan: ClosedProgressiveReclaimResponse, signal: AbortSignal,
+  startupOnly = false) {
   const kept = plan.preservedSolver;
-  const sample = kept?.sample;
+  const sample = startupOnly ? kept?.startupWitness : kept?.sample;
   if (!kept || kept.directory !== directory || !/^[a-f0-9]{64}$/.test(kept.treeSha256) ||
       ![kept.entries, kept.files, kept.byteSize, kept.allocatedBytes].every(n => Number.isSafeInteger(n) && n >= 0) ||
       !kept.files || kept.entries < kept.files || !sample || !sample.path.startsWith(directory + "/") ||
-      sample.path.split("/").some(c => !c || c === "." || c === "..") || !/\/postProcessing\/.*\/(?:coefficient|forceCoeffs)(?:_[0-9]+)?\.dat$/.test(sample.path) ||
+      sample.path.split("/").some(c => !c || c === "." || c === "..") ||
+      (startupOnly ? "sample" in kept || kept.linkedContinuation !== undefined ||
+        sample.path !== directory + "/pressure-initialization.json" || sample.byteSize > 65536 ||
+        Object.keys(sample).sort().join(",") !== "byteSize,path,sha256" :
+        "startupWitness" in kept || "startupCase" in kept ||
+        !/\/postProcessing\/.*\/(?:coefficient|forceCoeffs)(?:_[0-9]+)?\.dat$/.test(sample.path)) ||
       !Number.isSafeInteger(sample.byteSize) || sample.byteSize <= 0 || sample.byteSize > kept.byteSize ||
       !/^[a-f0-9]{64}$/.test(sample.sha256) || !Array.isArray(plan.workingPaths) ||
       plan.workingPaths.some(p => p === directory || p.startsWith(directory + "/")))
     throw Error("Unreported solver or signed sibling path inventory differs");
+  if (startupOnly) {
+    if (!Number.isSafeInteger(plan.plannedAllocatedBytes) || plan.plannedAllocatedBytes! < 0)
+      throw Error("Startup sibling plan lacks its measured allocation");
+    const adjacent = directory.replace(/\/transient_a([0-9]+)$/, "/a$1");
+    const retainedCase = kept.startupCase;
+    if ("startupCase" in kept && (!retainedCase || retainedCase.directory !== adjacent ||
+        !/^[a-f0-9]{64}$/.test(retainedCase.treeSha256) ||
+        ![retainedCase.entries, retainedCase.files, retainedCase.byteSize, retainedCase.allocatedBytes]
+          .every(n => Number.isSafeInteger(n) && n >= 0) || retainedCase.entries < retainedCase.files ||
+        Object.keys(retainedCase).sort().join(",") !== "allocatedBytes,byteSize,directory,entries,files,treeSha256"))
+      throw Error("Unreported startup case tree differs from the named solver");
+    const protectedPaths = [directory, ...(retainedCase ? [adjacent] : [])];
+    if (plan.workingPaths!.some(p => protectedPaths.some(prefix =>
+        p === prefix || p.startsWith(prefix + "/") || prefix.startsWith(p + "/"))))
+      throw Error("Unreported startup tree overlaps the signed sibling path inventory");
+  }
   const path = sample.path.split("/").map(encodeURIComponent).join("/");
   const engine = process.env.ENGINE_URL ?? "http://api:8000";
   await readStoredFile(new URL(`/jobs/${id}/files/${path}`, engine), sample, signal, "");
@@ -1177,12 +1212,14 @@ async function record(
   preserved?: PreservedSolver,
   hubStop?: RegisteredStop,
   automatic?: AutomaticVerification,
+  startupOnly?: true,
 ) {
   const field = preserved ? "closedProgressiveSiblingFiles" : historical ? "historicalRawFiles" : "closedProgressiveFiles";
   await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(coalesce(strip_report,'{}'::jsonb),ARRAY[${field}::text],
     jsonb_build_object('checkedAt',clock_timestamp(),'complete',${complete}::boolean,'retryAfter',CASE WHEN ${complete || Boolean(automatic)}::boolean THEN NULL ELSE clock_timestamp()+interval '5 minutes' END,'outcome',${outcome}::text,'bytes',${bytes}::bigint,'files',${files}::int,'planSha256',${planSha256}::text,'verifiedArchives',${verifiedArchives}::int,'scientificSha256',${scientificSha256}::text,'allocation',${JSON.stringify(allocation ?? null)}::jsonb)
     || ${mediaSha256 ? sql`jsonb_build_object('mediaSha256',${mediaSha256}::text)` : sql`'{}'::jsonb`}
     || ${preserved ? sql`jsonb_build_object('preservedSolver',${JSON.stringify(preserved)}::jsonb)` : sql`'{}'::jsonb`}
+    || ${startupOnly ? sql`jsonb_build_object('startupOnly',true)` : sql`'{}'::jsonb`}
     || ${hubStop ? sql`jsonb_build_object('registeredTerminalPromise',${JSON.stringify(hubStop)}::jsonb,'registeredTerminalPromiseSha256',${terminalPromiseSha256(hubStop)}::text)` : sql`'{}'::jsonb`}
     || ${automatic ? sql`jsonb_build_object('automaticVerification',${JSON.stringify(automatic)}::jsonb)` : sql`'{}'::jsonb`})
     WHERE id=${id}::uuid AND (${historical} OR stripped_at IS NULL) AND (strip_report->${field}::text)->>'complete' IS DISTINCT FROM 'true'
@@ -1204,6 +1241,7 @@ type ClosedProgressiveOptions = {
     keepMedia?: boolean;
     historicalRaw?: boolean;
     preserveSolver?: string;
+    startupOnly?: boolean;
     terminalRanks?: boolean;
     standaloneSibling?: boolean;
     linkedContinuation?: string;
@@ -1213,6 +1251,8 @@ type ClosedProgressiveOptions = {
 };
 
 type CompletedSiblingFiles = {
+  startupOnly?: true;
+  allocation?: ClosedProgressiveReclaimResponse["allocation"];
   complete: true; outcome: string; planSha256: string; scientificSha256: string; mediaSha256: string;
   files: number; bytes: number; verifiedArchives: number; preservedSolver: PreservedSolver;
   registeredTerminalPromise?: RegisteredStop; registeredTerminalPromiseSha256?: string;
@@ -1229,7 +1269,7 @@ function checkTerminalRankPlan(plan: ClosedTerminalRankScratchResponse, id: stri
   manifests: ClosedProgressiveManifest[], state: "planned" | "reclaimed") {
   checkReceipt({job_id:plan.job_id,state:plan.state,plan:plan.plan,files:plan.files,bytes:plan.bytes}, id, state);
   const solvers = new Set(manifests.map(m => m.directory.replace(/\/a([0-9]+)\/evidence$/, "/transient_a$1")));
-  if (plan.version !== 1 || plan.purpose !== "closed-hz-terminal-rank-scratch-v1" || plan.status !== state ||
+  if ("startupOnly" in plan || plan.version !== 1 || plan.purpose !== "closed-hz-terminal-rank-scratch-v1" || plan.status !== state ||
       plan.state !== state || !plan.files || !plan.bytes || plan.files > 100_000 ||
       canonicalAnalysisJson(plan.preservedSolver) !== canonicalAnalysisJson({directory}) ||
       !/^[a-f0-9]{64}$/.test(plan.workingPathsSha256) ||
@@ -1354,7 +1394,7 @@ async function closedTerminalRankScratch(db: DB, engine: ClosedProgressiveBacken
   const same = (a: unknown, b: unknown) => a === undefined || b === undefined ? a === b : canonicalAnalysisJson(a) === canonicalAnalysisJson(b);
   const directory = options.preserveSolver;
   if (options.terminalRanks !== true || options.standaloneSibling !== true || options.keepMedia !== true ||
-      options.historicalRaw || options.linkedContinuation !== undefined || options.automatic || options.registerCompletedRead ||
+      options.historicalRaw || options.linkedContinuation !== undefined || options.automatic || options.registerCompletedRead || "startupOnly" in options ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ||
       !directory || !/^cases\/[A-Za-z0-9_.-]+\/transient_a[0-9]+$/.test(directory) ||
       directory.split("/").some(p => p === "." || p === "..") || !engine.reclaimClosedTerminalRankScratch)
@@ -1372,7 +1412,7 @@ async function closedTerminalRankScratch(db: DB, engine: ClosedProgressiveBacken
   const saved = loaded?.sibling as CompletedSiblingFiles | undefined;
   if (loaded?.ranks != null && (typeof loaded.ranks !== "object" || Array.isArray(loaded.ranks)))
     throw Error("Invalid existing terminal-rank receipt");
-  if (!saved || saved.complete !== true || saved.outcome !== "signed-sibling-working-files" ||
+  if (!saved || "startupOnly" in saved || saved.complete !== true || saved.outcome !== "signed-sibling-working-files" ||
       !sha(saved.planSha256) || !sha(saved.scientificSha256) || !sha(saved.mediaSha256) ||
       !saved.preservedSolver || saved.preservedSolver.directory !== directory || saved.preservedSolver.linkedContinuation !== undefined ||
       ![saved.files,saved.bytes,saved.verifiedArchives].every(n => Number.isSafeInteger(n) && n > 0) ||
@@ -1520,6 +1560,12 @@ export async function closedProgressiveJob(
   id: string,
   options: ClosedProgressiveOptions,
 ) {
+  const startupOnly = options.startupOnly === true;
+  if ("startupOnly" in options && (!startupOnly || options.standaloneSibling !== true || options.keepMedia !== true ||
+      options.historicalRaw || options.linkedContinuation !== undefined || "terminalRanks" in options ||
+      options.automatic || options.registerCompletedRead || !options.preserveSolver ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)))
+    throw Error("Startup-only requires an explicit standalone named keep-media sibling scope");
   if (options.terminalRanks !== undefined) {
     if (options.terminalRanks !== true) throw Error("Invalid explicit terminal-rank scope");
     return closedTerminalRankScratch(db, engine, id, options);
@@ -1568,14 +1614,35 @@ export async function closedProgressiveJob(
       throw new Error(
         "Job has active ownership, a retention refusal, unbound media or an existing completion",
       );
-    return proofs(tx, id, media, historical, options.keepMedia, options.automatic);
+    let completedSibling: CompletedSiblingFiles | undefined;
+    if (options.preserveSolver && options.verifyCompleted) {
+      const [saved] = await tx.execute(sql`SELECT strip_report->'closedProgressiveSiblingFiles' AS receipt
+        FROM sim_jobs WHERE id=${id}::uuid`);
+      completedSibling = saved?.receipt as CompletedSiblingFiles | undefined;
+      if (!completedSibling || completedSibling.complete !== true || completedSibling.planSha256 !== options.expectedPlan)
+        throw Error("Completed sibling receipt differs from the exact replay");
+      checkStartupScope(completedSibling, startupOnly);
+      if (startupOnly && (completedSibling.outcome !== "signed-sibling-working-files" ||
+          ![completedSibling.files, completedSibling.bytes, completedSibling.verifiedArchives].every(n => Number.isSafeInteger(n) && n > 0) ||
+          !/^[a-f0-9]{64}$/.test(completedSibling.scientificSha256) || !/^[a-f0-9]{64}$/.test(completedSibling.mediaSha256) ||
+          terminalPromiseSha256(completedSibling.registeredTerminalPromise) !== stopSha256 ||
+          (completedSibling.registeredTerminalPromiseSha256 ?? null) !== stopSha256))
+        throw Error("Completed startup sibling receipt differs from the signed evidence or owner");
+    }
+    return {...await proofs(tx, id, media, historical, options.keepMedia, options.automatic), completedSibling};
   });
   const restoreSignal = options.signal ?? AbortSignal.timeout(20 * 60_000);
   const ordinaryAssignment = verifyNative ? await assertOrdinaryRegisteredCustody(db,id,restoreSignal) : undefined;
   const checkpointOptions = { legacyAssignment: !verifyNative, historical: Boolean(options.historicalRaw) };
   const manifests = source.archives.map((a) => a.manifest);
-  const plan = await engine.reclaimClosedProgressiveFiles(id, manifests, undefined, undefined, options.signal);
+  const nativeScope: ClosedProgressiveReclaimScope | undefined = startupOnly ? {startupOnly:true} : undefined;
+  const plan = await engine.reclaimClosedProgressiveFiles(id, manifests, undefined, undefined, options.signal, nativeScope);
   checkReceipt(plan, id, "planned");
+  checkStartupScope(plan, startupOnly);
+  if (source.completedSibling && (canonicalAnalysisJson(source.completedSibling.preservedSolver) !== canonicalAnalysisJson(plan.preservedSolver) ||
+      source.completedSibling.files !== plan.files || source.completedSibling.bytes !== plan.bytes ||
+      startupOnly && source.completedSibling.allocation?.fileAllocatedBytes !== plan.plannedAllocatedBytes))
+    throw Error("Completed sibling preservation proof changed during replay");
   const keptImages = manifests.some(m => m.keepMedia !== undefined);
   if (verifyNative) {
     if (!plan.plan || !plan.files || !plan.bytes) throw Error("No positive verified working file copies");
@@ -1599,7 +1666,7 @@ export async function closedProgressiveJob(
         options.preserveSolver !== `${caseDir}/transient_a${manifests.length}` ||
         manifests.some((_, i) => !owners.has(`${caseDir}/a${i}/evidence`)))
       throw Error("Named solver is not the next unreported sibling");
-    await checkPreservedSolver(id, options.preserveSolver, plan, options.signal ?? AbortSignal.timeout(120_000));
+    await checkPreservedSolver(id, options.preserveSolver, plan, options.signal ?? AbortSignal.timeout(120_000), startupOnly);
   } else if (plan.preservedSolver) {
     throw Error("Unexpected preserved solver proof");
   }
@@ -1630,6 +1697,8 @@ export async function closedProgressiveJob(
     options.expectedScientificSha256 !== scientificSha256
   )
     throw new Error("Scientific point evidence differs from the pinned proof");
+  if (startupOnly && source.completedSibling && source.completedSibling.scientificSha256 !== scientificSha256)
+    throw Error("Completed startup sibling scientific evidence changed");
   let mediaSha256: string | undefined;
   if (!historical && (keptImages || verifyNative))
     await assertWorkingPathsUnreferenced(db, id, plan.workingPaths ?? []);
@@ -1648,6 +1717,8 @@ export async function closedProgressiveJob(
       throw Error("Kept media differ from the pinned proof");
   }
   const checkpointAssignment = await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions);
+  if (startupOnly && source.completedSibling && source.completedSibling.mediaSha256 !== mediaSha256)
+    throw Error("Completed startup sibling media evidence changed");
   const readbacks: ClosedProgressiveReadback[] = [];
   if (plan.state !== "absent" && plan.files) {
     const signal = options.signal ?? AbortSignal.timeout(20 * 60_000);
@@ -1796,6 +1867,10 @@ export async function closedProgressiveJob(
   } : undefined;
   if (options.expectedRestoreSha256 && automatic?.restoreSha256 !== options.expectedRestoreSha256)
     throw Error("Post-removal archive membership or sample changed");
+  if (startupOnly && source.completedSibling && source.completedSibling.verifiedArchives !== readbacks.length)
+    throw Error("Completed startup sibling archive count changed");
+  if (startupOnly)
+    await checkPreservedSolver(id, options.preserveSolver!, plan, restoreSignal, true);
   if (options.inspect) {
     if (completedIdentity && completedScience) {
       if (await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
@@ -1840,6 +1915,7 @@ export async function closedProgressiveJob(
     if (workingRead && !completedScience && await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
       throw Error("Registered file owner changed during completed-plan verification");
     return {
+      ...(startupOnly ? {startupOnly:true as const} : {}),
       plan,
       readbacks,
       points,
@@ -1899,10 +1975,17 @@ export async function closedProgressiveJob(
         plan.plan!,
         readbacks,
         options.signal,
+        nativeScope,
       );
       checkReceipt(done, id, "reclaimed");
+      checkStartupScope(done, startupOnly);
       if (options.preserveSolver && canonicalAnalysisJson(done.preservedSolver) !== canonicalAnalysisJson(plan.preservedSolver))
         throw Error("Unreported solver changed during signed sibling release");
+      if (startupOnly)
+        await checkPreservedSolver(id, options.preserveSolver!, done, restoreSignal, true);
+      if (startupOnly && (done.plannedAllocatedBytes !== plan.plannedAllocatedBytes ||
+          done.allocation?.fileAllocatedBytes !== plan.plannedAllocatedBytes))
+        throw Error("Startup sibling allocation differs from its pinned plan");
       if (
         keptImages &&
         (canonicalAnalysisJson(done.mediaFiles) !==
@@ -1949,10 +2032,12 @@ export async function closedProgressiveJob(
       plan.preservedSolver,
       confirmedStop,
       automatic,
+      startupOnly ? true : undefined,
     );
     return true;
   });
   return {
+    ...(startupOnly ? {startupOnly:true as const} : {}),
     plan,
     readbacks,
     points,

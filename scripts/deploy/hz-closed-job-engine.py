@@ -53,6 +53,25 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
 
+def startup_selection(scope):
+    if "startupOnly" not in scope:
+        return False
+    preserved = scope.get("preserveSolver")
+    require(scope["startupOnly"] is True and scope.get("standaloneSibling") is True and
+            scope.get("keepMedia") is True and scope.get("mode") in ("proof", "reclaim", "verify") and
+            "terminalRanks" not in scope and not scope.get("historicalRaw") and
+            scope.get("linkedContinuation") is None and not scope.get("automatic") and
+            isinstance(scope.get("id"), str) and
+            re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", scope["id"]) and
+            isinstance(preserved, str) and re.fullmatch(r"cases/[A-Za-z0-9_.-]+/transient_a[0-9]+", preserved) and
+            not any(part in (".", "..") for part in preserved.split("/")),
+            "startup-only requires one named standalone keep-media sibling operation without continuation links")
+    require((scope["mode"] == "proof" and scope.get("plan") is None) or
+            isinstance(scope.get("plan"), str) and re.fullmatch("[0-9a-f]{64}", scope["plan"]),
+            "startup-only reclaim and verification require the exact startup plan")
+    return True
+
+
 def terminal_rank_selection(scope):
     terminal_ranks = scope.get("terminalRanks") is True
     require("terminalRanks" not in scope or terminal_ranks, "invalid terminal-rank selection")
@@ -61,7 +80,7 @@ def terminal_rank_selection(scope):
         preserved = scope.get("preserveSolver")
         require(scope.get("standaloneSibling") is True and scope.get("keepMedia") is True and
                 scope.get("mode") in ("proof", "reclaim", "verify") and not scope.get("historicalRaw") and
-                scope.get("linkedContinuation") is None and isinstance(scope.get("id"), str) and
+                scope.get("linkedContinuation") is None and "startupOnly" not in scope and isinstance(scope.get("id"), str) and
                 re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", scope["id"]) and
                 isinstance(preserved, str) and re.fullmatch(r"cases/[A-Za-z0-9_.-]+/transient_a[0-9]+", preserved) and
                 not any(part in (".", "..") for part in preserved.split("/")) and
@@ -145,6 +164,8 @@ def standalone_binding(scope):
     binding = scope["standaloneRuntime"]
     helper_binding = {"sourceHelper": scope["sourceHelper"], "standaloneSibling": True,
                       "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]}
+    if startup_selection(scope):
+        helper_binding["startupOnly"] = True
     if terminal_rank_selection(scope):
         helper_binding.update(terminalRanks=True, terminalRanksNativeSha256=scope["terminalRanksNativeSha256"])
     require(set(binding) == {"sources", "sourceRevision", "deployedRevision", "containers", "deployLockInode", "probes"} and
@@ -169,6 +190,7 @@ def standalone_binding(scope):
 
 def run_engine(scope, packet, source, settings, terminal_rank_source=None):
     standalone = scope.get("standaloneSibling") is True
+    startup_only = startup_selection(scope)
     terminal_ranks = terminal_rank_selection(scope)
     require(terminal_ranks == (terminal_rank_source is not None), "terminal-rank native source and operation differ")
     if terminal_ranks:
@@ -187,6 +209,8 @@ def run_engine(scope, packet, source, settings, terminal_rank_source=None):
             hmac.compare_digest(signature(token, "request", scope["nonce"], packet["body"]), packet["mac"]),
             "engine control-plane authentication refused")
     req = json.loads(packet["body"])
+    require((req.get("startupOnly") is True) == startup_only and
+            (startup_only or "startupOnly" not in req), "startup-only request was not explicitly authorized")
     require(req["id"] == scope["id"] and req["helper"] == scope["helper"] and req["mode"] == scope["mode"],
             "request does not belong to this maintenance operation")
     plan = req.get("expectedPlan")
@@ -198,6 +222,10 @@ def run_engine(scope, packet, source, settings, terminal_rank_source=None):
         require((plan is None and req["step"] == 1) or
                 (scope["mode"] == "reclaim" and plan == scope["plan"] and plan is not None and req["step"] == 2),
                 "operation differs from the authorized plan")
+    if startup_only:
+        require("terminalRanks" not in req and req.get("linkedContinuation") is None and
+                not req.get("historicalRaw") and not req.get("automatic"), "startup-only request mixes maintenance scopes")
+        signed_state = fingerprint([scope, req, packet])
     manifests = req["manifests"]
     readbacks = req.get("readbacks", []) if terminal_ranks else req["readbacks"]
     keep_media = scope.get("keepMedia") is True
@@ -278,7 +306,20 @@ def run_engine(scope, packet, source, settings, terminal_rank_source=None):
                         "terminal-rank completion receipt or retired files changed")
         else:
             result = module.reclaim_closed_progressive_files(root, manifests, plan, readbacks,
-                                                            lock_identity=scope["lockInode"], preserve_solver=preserved, linked_continuation=linked)
+                                                            lock_identity=scope["lockInode"], preserve_solver=preserved, linked_continuation=linked,
+                                                            **({"startup_only": True} if startup_only else {}))
+            require((result.get("startupOnly") is True) == startup_only and
+                    (startup_only or "startupOnly" not in result), "native startup-only plan scope differs")
+            if startup_only:
+                kept = result.get("preservedSolver") or {}
+                witness = kept.get("startupWitness")
+                require(kept.get("directory") == preserved and "sample" not in kept and
+                        "linkedContinuation" not in kept and isinstance(witness, dict) and
+                        set(witness) == {"path", "sha256", "byteSize"} and
+                        witness["path"] == preserved + "/pressure-initialization.json" and
+                        isinstance(witness["sha256"], str) and re.fullmatch("[0-9a-f]{64}", witness["sha256"]) and
+                        type(witness["byteSize"]) is int and 0 < witness["byteSize"] <= 65536,
+                        "native startup witness differs from the explicitly preserved source")
             if terminal_ranks:
                 require(result.get("replayed") is True and result.get("state") == "planned" and
                         isinstance(result.get("plan"), str) and re.fullmatch("[0-9a-f]{64}", result["plan"]) and
@@ -287,6 +328,11 @@ def run_engine(scope, packet, source, settings, terminal_rank_source=None):
         require(inode(lock) == scope["lockInode"], "execution lock was replaced")
         if standalone:
             standalone_binding(scope)
+        if startup_only:
+            startup_selection(scope)
+            require(req.get("startupOnly") is True and fingerprint([scope, req, packet]) == signed_state and
+                    hmac.compare_digest(signature(token, "request", scope["nonce"], packet["body"]), packet["mac"]),
+                    "signed startup-only controls changed during the native call")
         if terminal_ranks:
             terminal_rank_request(scope, req)
             require(fingerprint([scope, req, packet]) == signed_state and
@@ -308,6 +354,7 @@ def main():
         require(set(boot) == {"probeOnly", "id", "standaloneRuntime"}, "invalid standalone identity-only probe")
         print(json.dumps(standalone_probe(boot["standaloneRuntime"], boot["id"])))
         return
+    startup_selection(boot["scope"])
     standalone = boot["scope"].get("standaloneSibling") is True
     require(standalone == ("standaloneRuntime" in boot) and standalone != ("engineHashes" in boot),
             "standalone bootstrap profiles cannot be mixed")

@@ -104,6 +104,19 @@ async function run(next) {
   const boot = await next(),
     scope = boot.scope;
   const terminalRanks = scope.terminalRanks === true;
+  const startupOnly = scope.startupOnly === true;
+  if (
+    Object.prototype.hasOwnProperty.call(scope, "startupOnly") &&
+    (!startupOnly || scope.standaloneSibling !== true || scope.keepMedia !== true ||
+      "terminalRanks" in scope || scope.historicalRaw || scope.linkedContinuation !== undefined || scope.automatic ||
+      !["proof", "reclaim", "verify"].includes(scope.mode) ||
+      (scope.mode === "proof" ? scope.plan != null : !/^[0-9a-f]{64}$/.test(scope.plan)) ||
+      typeof scope.id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(scope.id) ||
+      typeof scope.preserveSolver !== "string" ||
+      !/^cases\/[A-Za-z0-9_.-]+\/transient_a[0-9]+$/.test(scope.preserveSolver) ||
+      scope.preserveSolver.split("/").some(p => p === "." || p === ".."))
+  )
+    throw Error("Invalid explicit standalone startup-only maintenance scope");
   if (
     (Object.prototype.hasOwnProperty.call(scope, "terminalRanks") && !terminalRanks) ||
     (terminalRanks &&
@@ -240,6 +253,9 @@ async function run(next) {
         const linkedOwner = links ? links.jobId + "/" + links.caseSlug : undefined;
         if (
           prior.receipt.planSha256 !== scope.plan ||
+          (startupOnly ? prior.receipt.startupOnly !== true : "startupOnly" in prior.receipt) ||
+          (startupOnly ? !prior.receipt.preservedSolver?.startupWitness || "sample" in prior.receipt.preservedSolver :
+            prior.receipt.preservedSolver && ("startupWitness" in prior.receipt.preservedSolver || "startupCase" in prior.receipt.preservedSolver)) ||
           (scope.preserveSolver && prior.receipt.preservedSolver?.directory !== scope.preserveSolver) ||
           linkedOwner !== scope.linkedContinuation ||
           (prior.receipt.registeredTerminalPromiseSha256 != null && oldStop !== prior.receipt.registeredTerminalPromiseSha256) ||
@@ -251,6 +267,7 @@ async function run(next) {
           throw Error("A different plan is already complete");
         return {
           status: "already-settled",
+          ...(startupOnly ? {startupOnly:true}:{}),
           ...(scope.historicalRaw ? {historicalRaw:true}:{}),
           ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
           ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
@@ -288,6 +305,7 @@ async function run(next) {
           step,
           helper: scope.helper,
           ...(scope.keepMedia ? { keepMedia: true } : {}),
+          ...(startupOnly ? {startupOnly:true}:{}),
           mode: scope.mode,
           ...(scope.historicalRaw ? {historicalRaw:true} : {}),
           ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
@@ -317,12 +335,16 @@ async function run(next) {
         const response = JSON.parse(reply.body);
         if (response.id !== id || response.step !== step)
           throw Error("Maintenance response belongs to another request");
+        if (startupOnly ? response.result.startupOnly !== true : "startupOnly" in response.result)
+          throw Error("Maintenance response belongs to another startup-only scope");
         if (scope.plan && (!response.result.files || !response.result.bytes))
           throw Error("Pinned plan has no positive exact duplicates");
         return response.result;
     }
     const backend = {
-      reclaimClosedProgressiveFiles(id, manifests, expectedPlan, readbacks = []) {
+      reclaimClosedProgressiveFiles(id, manifests, expectedPlan, readbacks = [], _signal, nativeScope) {
+        if (startupOnly ? nativeScope?.startupOnly !== true || Object.keys(nativeScope).join(",") !== "startupOnly" : nativeScope !== undefined)
+          throw Error("Unexpected maintenance startup-only transport scope");
         return nativeCall(id, manifests, expectedPlan, readbacks);
       },
       ...(terminalRanks ? {
@@ -346,6 +368,7 @@ async function run(next) {
           keepMedia: scope.keepMedia === true,
           historicalRaw: scope.historicalRaw === true,
           preserveSolver: scope.preserveSolver,
+          ...(startupOnly ? {startupOnly:true, standaloneSibling:true}:{}),
           ...(terminalRanks ? {terminalRanks:true, standaloneSibling:true}:{}),
           expectedRegisteredStopSha256: scope.expectedTerminalStop,
           linkedContinuation: scope.linkedContinuation,
@@ -366,6 +389,7 @@ async function run(next) {
       nodePackagesSha256,
       admissionRetries,
       ...result,
+      ...(startupOnly ? {startupOnly:true}:{}),
       ...(scope.historicalRaw?{historicalRaw:true}:{}),
       ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
           ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
