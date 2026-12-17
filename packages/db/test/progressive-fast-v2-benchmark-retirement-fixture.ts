@@ -15,6 +15,7 @@ import { launchFastV2Benchmark, readFastV2BenchmarkReport } from "../src/progres
 import { removeFinishedFastV2Benchmark } from "../src/progressive-fast-v2-benchmark-removal";
 import { readProgressiveFitSource } from "../src/progressive-polar-cache";
 import { progressiveBenchmarkAttemptSql } from "../src/progressive-recipe-policy";
+import { releaseResultClaimsForJob } from "../src/result-claim-lifecycle";
 import { refreshPolarClassificationsForJob } from "../src/polar-cache";
 import {
   refreshPolarCompatibilityCache,
@@ -237,9 +238,10 @@ async function terminalExecution(
       byteSize: png.byteLength,
     });
     if (unclaimedResults) {
-      // Real terminal receipts can leave both succeeded and failed attempts
-      // attached to the original pending cell without selecting either one.
-      expect(cell.status).toBe("pending");
+      // The initial read still owns the queue entry. A terminal receipt can
+      // leave an unselected attempt when that claim is later released.
+      expect(cell.status).toBe("queued");
+      expect(cell.simJobId).toBe(job.id);
       expect(cell.currentResultAttemptId).toBeNull();
     } else if (accepted) {
       // Selected experiment evidence must stay excluded even if it already
@@ -282,8 +284,7 @@ async function terminalExecution(
       lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${lease.id}::uuid`);
   }
   if (unclaimedResults) {
-    await db.update(results).set({ simJobId: null, engineJobId: null })
-      .where(sql`${results.id}=ANY(${sql.param(resultIds)}::uuid[])`);
+    expect(await releaseResultClaimsForJob(db, job.id, ["queued"])).toBe(resultIds.length);
   }
   return { jobId: job.id, revisionId: job.simulationPresetRevisionId!, leases,
     rawIds, resultIds, acceptedIds, rejectedIds, archiveIds, blobIds,
