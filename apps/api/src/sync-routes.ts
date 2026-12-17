@@ -7333,17 +7333,25 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
         .object({
           failedRenderReceipts: z.literal("1").optional(),
           lateStopStorageSequences: z.string().regex(/^[1-9][0-9]{0,15}(?:,[1-9][0-9]{0,15}){0,7}$/).optional(),
+          failedContinuationReceipts: z.literal("1").optional(),
         })
+        .strict()
+        // A read can request one custody check, or the ordinary assignment.
+        // Storage recovery must never select a terminal proof at the same time.
+        .refine(value => Object.keys(value).length <= 1)
         .safeParse(req.query);
       if (!query.success)
         return reply
           .code(400)
-          .send({ error: "invalid failed render receipt query" });
+          .send({ error: "invalid failed receipt custody query" });
       const assignment = await readProgressiveRemoteAssignment(db, {
         solverId: solver.id,
         executionId: params.data.executionId,
         ...(query.data.failedRenderReceipts === "1"
           ? { failedRenderReceipts: true }
+          : {}),
+        ...(query.data.failedContinuationReceipts === "1"
+          ? { failedContinuationReceipts: true }
           : {}),
       });
       if (!assignment)
