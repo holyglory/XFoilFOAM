@@ -1092,9 +1092,39 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
       // the helper supplies its exact session and checks actual read-only mode.
       // No successful preview is stored or supplied to this command.
       vi.stubEnv("AIRFOILFOAM_DATA_DIR", volume);
+      const registrationDb = new Proxy(f.db, { get(target, key) {
+        if (key === "transaction") return async (callback: (tx: DB) => Promise<unknown>) => target.transaction(async raw => {
+          const [prior] = await raw.execute(sql`SELECT current_setting('jit') AS jit`);
+          let changed = false;
+          const observed = new Proxy(raw, { get(inner, innerKey) {
+            if (innerKey === "execute") return async (...args: Parameters<DB["execute"]>) => {
+              const query = new PgDialect().sqlToQuery(args[0]);
+              const value = await inner.execute(...args);
+              if (query.sql.includes("set_config('jit','off',true)")) {
+                changed = true;
+                const [effective] = await inner.execute(sql`SELECT current_setting('jit') AS jit`);
+                expect(effective.jit).toBe("off");
+              }
+              return value;
+            };
+            const value = Reflect.get(inner, innerKey, inner);
+            return typeof value === "function" ? value.bind(inner) : value;
+          } });
+          try { return await callback(observed as unknown as DB); }
+          finally {
+            if (changed) {
+              await raw.execute(sql`SELECT set_config('jit',${String(prior.jit)},true)`);
+              const [restored] = await raw.execute(sql`SELECT current_setting('jit') AS jit`);
+              expect(restored.jit).toBe(String(prior.jit));
+            }
+          }
+        });
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
       async function invokeCli(mode: "--register" | "--verify-registered", pins = request,
         options: { argument?: string; beforeWrite?: () => Promise<void>; signal?: AbortSignal; onNativeSpawn?: () => void } = {}) {
-        return runProcessorRegistrationCli({ db: f.db, files: backend, volume, mode, pins, ...options,
+        return runProcessorRegistrationCli({ db: registrationDb, files: backend, volume, mode, pins, ...options,
           assertNoTransaction: check => { assertNoCliTransaction = check; } });
       }
       async function cli(mode: "--register" | "--verify-registered", pins = request,
@@ -2379,14 +2409,25 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
                 "release-fence-isolation");
               releaseFenceCount++;
               const [prior] = await target.execute(sql`SELECT current_setting('statement_timeout') AS statement,
-                current_setting('lock_timeout') AS lock,current_setting('idle_in_transaction_session_timeout') AS idle`);
+                current_setting('lock_timeout') AS lock,current_setting('idle_in_transaction_session_timeout') AS idle,
+                current_setting('jit') AS jit`);
               releaseTransactions++;
-              try { return await target.transaction(tx => callback(releaseFacade(tx as unknown as DB, false, true))); }
+              try {
+                return await target.transaction(async tx => {
+                  const value = await callback(releaseFacade(tx as unknown as DB, false, true));
+                  const [effective] = await tx.execute(sql`SELECT current_setting('jit') AS jit`);
+                  releaseGuard(effective.jit === "off", "release-fence-jit");
+                  return value;
+                });
+              }
               finally {
                 releaseTransactions--;
                 await target.execute(sql`SELECT set_config('statement_timeout',${String(prior.statement)},true),
                   set_config('lock_timeout',${String(prior.lock)},true),
-                  set_config('idle_in_transaction_session_timeout',${String(prior.idle)},true)`);
+                  set_config('idle_in_transaction_session_timeout',${String(prior.idle)},true),
+                  set_config('jit',${String(prior.jit)},true)`);
+                const [restored] = await target.execute(sql`SELECT current_setting('jit') AS jit`);
+                releaseGuard(restored.jit === String(prior.jit), "release-fence-jit-leak");
               }
             };
             const value = Reflect.get(target, key, target);

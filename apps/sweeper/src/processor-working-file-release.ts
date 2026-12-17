@@ -215,7 +215,7 @@ async function fence(db: DB, pins: ProcessorProbePins, saved: ProcessorRegistrat
     const tx = raw as unknown as DB;
     signal.throwIfAborted();
     await tx.execute(sql`SELECT set_config('statement_timeout','4500ms',true),set_config('lock_timeout','500ms',true),
-      set_config('idle_in_transaction_session_timeout','5000ms',true)`);
+      set_config('idle_in_transaction_session_timeout','5000ms',true),set_config('jit','off',true)`);
     const locked = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings cfg ON cfg.id=1
       JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
       JOIN registered_remote_solvers r ON r.id=cfg.remote_solver_registered_id
