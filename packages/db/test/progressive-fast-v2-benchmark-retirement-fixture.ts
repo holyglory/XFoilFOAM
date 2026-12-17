@@ -74,10 +74,11 @@ async function inventories(db: DB, scopes: EvidenceInventoryScope[]) {
 
 async function rolledBack(db: DB, verify: (connection: DB) => Promise<void>) {
   const rollback = new Error("Restore isolated benchmark-retirement alternative");
-  await expect(db.transaction(async (transaction) => {
+  const reason = await db.transaction(async (transaction) => {
     await verify(transaction as unknown as DB);
     throw rollback;
-  })).rejects.toBe(rollback);
+  }).catch((failure: unknown) => failure);
+  if (reason !== rollback) throw reason ?? new Error("Benchmark alternative committed unexpectedly");
 }
 
 /** Match the actual refusal, including postgres errors wrapped by Drizzle. */
@@ -504,7 +505,9 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
         SELECT ${executions[1].leases[0].id}::uuid,e.attempt_token,e.result_attempt_id,e.evidence_signature,
           ${generationIds[0]}::uuid,a.execution_recipe_id
         FROM progressive_cfd_evidence e JOIN progressive_cfd_attempts a ON a.token=e.attempt_token
-        WHERE e.result_attempt_id=${executions[0].acceptedIds[0]}::uuid`, error: /live, foreign or unresolved/ },
+        WHERE e.result_attempt_id=${executions[0].acceptedIds[0]}::uuid`,
+        // The generation FK is examined before the execution ownership check.
+        error: /Unsupported benchmark dependency: progressive_generations:progressive_cfd_evidence_reuses\.source_generation_id/ },
       { name: "pending result owned by a live foreign job", change: sql`WITH owner AS (
         UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${ordinary.jobId}::uuid RETURNING id
       ) UPDATE results SET sim_job_id=owner.id FROM owner WHERE results.id=${unclaimedResultIds[0]}::uuid`,
@@ -637,8 +640,9 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
 
 async function rolledBackSerializable(db: DB, verify: (connection: DB) => Promise<void>) {
   const rollback = new Error("Restore complete benchmark-retirement fixture, including immutable retained ownership");
-  await expect(db.transaction(async transaction => {
+  const reason = await db.transaction(async transaction => {
     await verify(transaction as unknown as DB);
     throw rollback;
-  }, { isolationLevel: "serializable" })).rejects.toBe(rollback);
+  }, { isolationLevel: "serializable" }).catch((failure: unknown) => failure);
+  if (reason !== rollback) throw reason ?? new Error("Benchmark retirement fixture committed unexpectedly");
 }
