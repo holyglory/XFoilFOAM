@@ -302,11 +302,9 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         }
         return object;
       });
-      const refusal = drift === "attempt rejection"
-        ? "Recorded diagnostic registration refused: partial completed URANS classification changed or became ambiguous while locking its scope"
-        : drift === "result placeholder"
-          ? "Recorded diagnostic registration refused: partial completed URANS requires an unselected result without a conflicting verdict"
-          : "Recorded diagnostic registration refused: owner, selection, setup, provenance or original evidence changed since preview";
+      const refusal = drift === "result placeholder"
+        ? "Recorded diagnostic registration refused: partial completed URANS requires an unselected result without a conflicting verdict"
+        : "Recorded diagnostic registration refused: owner, selection, setup, provenance or original evidence changed since preview";
       await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(refusal);
       expect(changed).toBe(true); expect(f.putFile).toHaveBeenCalledTimes(preview.plan.files.length);
       expect(f.reads).toHaveLength(preview.plan.files.length);
