@@ -114,18 +114,6 @@ export async function runProgressiveEvidenceService(
     "REMOTE_EVIDENCE_DELIVERY_LANES",
   );
   const backlogStageLanes = configuredBacklogStageLanes(stagingLanes);
-  const stage =
-    options.stage ??
-    ((preferActive: boolean) =>
-      stageNextProgressiveWorkerEvidence(db, engine, {
-        preferActive,
-        signal,
-        priorStaging: options.priorStaging,
-      }));
-  const deliver =
-    options.deliver ??
-    ((preferActive: boolean) =>
-      deliverNextProgressiveWorkerEvidence(db, fetch, { preferActive }));
   const pendingWakes = new Map<
     ProgressiveEvidenceWakeScope,
     Promise<Date | null>
@@ -148,6 +136,13 @@ export async function runProgressiveEvidenceService(
   const service = (scope: "staging" | "delivery", lane: number) => ({
     name: `progressive-evidence-${scope}-${lane}`,
     run: async (childSignal: AbortSignal) => {
+      // This signal includes sibling failure as well as caller shutdown.
+      const stage = options.stage ?? ((preferActive: boolean) =>
+        stageNextProgressiveWorkerEvidence(db, engine, {
+          preferActive, signal: childSignal, priorStaging: options.priorStaging,
+        }));
+      const deliver = options.deliver ?? ((preferActive: boolean) =>
+        deliverNextProgressiveWorkerEvidence(db, fetch, { preferActive, signal: childSignal }));
       // Pin only staging preferences; delivery retains its alternating turns.
       let preferActive =
         scope === "staging" && backlogStageLanes != null

@@ -11,6 +11,7 @@ import {
 } from "../src/progressive-worker-evidence";
 import { withStagingSelection } from "../src/progressive-staging-selection";
 import { ProgressivePriorStagingPriority } from "../src/progressive-prior-staging";
+import * as evidenceDelivery from "../src/progressive-worker-evidence-delivery";
 
 function notifications() {
   const callbacks = new Map<string, Set<() => void>>();
@@ -43,7 +44,11 @@ function gate() {
   return { pending, release };
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 it("bounds prior-report turns, rotates owners and expires hints independently per service instance", () => {
   const priority = new ProgressivePriorStagingPriority();
@@ -533,6 +538,92 @@ it("awaits every in-flight operation on shutdown and never restarts after abort"
   expect(channel.unlisten).toHaveBeenCalledTimes(8);
   expect(deliver).toHaveBeenCalledTimes(4);
 });
+
+it.each(["caller", "sibling"] as const)(
+  "cancels actual evidence deliveries on %s shutdown and waits for their cleanup without refilling lanes",
+  async (shutdown) => {
+    vi.useFakeTimers();
+    vi.stubEnv("REMOTE_EVIDENCE_STAGE_LANES", "1");
+    vi.stubEnv("REMOTE_EVIDENCE_STAGE_BACKLOG_LANES", undefined);
+    vi.stubEnv("REMOTE_EVIDENCE_DELIVERY_LANES", "2");
+    const channel = notifications();
+    const owner = new AbortController();
+    const siblingFailed = gate(), reaped = gate();
+    const failure = new Error("staging listener failed");
+    if (shutdown === "sibling") channel.listen.mockImplementationOnce(async () => {
+      await siblingFailed.pending;
+      throw failure;
+    });
+    const db = {} as DB;
+    const signals: AbortSignal[] = [];
+    const releaseReads: Array<() => void> = [];
+    let active = 0;
+    const deliver = vi.spyOn(evidenceDelivery, "deliverNextProgressiveWorkerEvidence")
+      .mockImplementation(async (_db, _fetcher, selection) => {
+        const signal = selection?.signal;
+        if (!signal) throw new Error("Evidence delivery cancellation was not supplied");
+        signals.push(signal);
+        active++;
+        try {
+          await new Promise<void>((resolve) => {
+            const release = () => {
+              signal.removeEventListener("abort", release);
+              resolve();
+            };
+            releaseReads.push(release);
+            signal.addEventListener("abort", release, { once: true });
+            if (signal.aborted) release();
+          });
+          // A cancelled read still owns its slot until child/SQL cleanup ends.
+          await reaped.pending;
+          return true;
+        } finally {
+          active--;
+        }
+      });
+    let finished = false;
+    let serviceFailure: unknown;
+    const running = runProgressiveEvidenceService(
+      db, channel.connection, {} as EngineClient, owner.signal,
+      { stage: async () => false, nextWakeAt: async () => null, reportError: vi.fn() },
+    ).then(
+      () => { finished = true; },
+      error => { finished = true; serviceFailure = error; },
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(deliver.mock.calls.map(([connection, fetcher, selection]) => [connection, fetcher, selection?.preferActive]))
+        .toEqual([[db, fetch, true], [db, fetch, false]]);
+      expect(signals.every(signal => !signal.aborted)).toBe(true);
+      if (shutdown === "caller") owner.abort();
+      else siblingFailed.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signals.every(signal => signal.aborted)).toBe(true);
+      expect(owner.signal.aborted).toBe(shutdown === "caller");
+      expect(active).toBe(2);
+      expect(finished).toBe(false);
+      channel.notify("progressive_worker_evidence_changed");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(finished).toBe(false);
+      reaped.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(finished).toBe(true);
+      await running;
+      expect(serviceFailure).toBe(shutdown === "sibling" ? failure : undefined);
+    } finally {
+      owner.abort();
+      siblingFailed.release();
+      releaseReads.forEach(release => release());
+      reaped.release();
+      await running;
+    }
+    expect(active).toBe(0);
+    expect(channel.unlisten).toHaveBeenCalledTimes(shutdown === "caller" ? 3 : 2);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
 
 it("shares only pending wake lookups per scope and retains notifications received during lookup", async () => {
   vi.useFakeTimers();

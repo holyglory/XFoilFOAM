@@ -508,7 +508,8 @@ function workerDeliveryFixture(timeoutMs = 1000) {
     worker_read_binding: "c".repeat(64), native_binding_valid: true };
   const execute = vi.fn(async () => [{ ...row }]);
   const db = { execute } as unknown as DB;
-  const read = vi.fn(async (_identity: ProgressiveReportArchiveIdentity, _db: DB) => body);
+  const read = vi.fn(async (_identity: ProgressiveReportArchiveIdentity, _db: DB,
+    _delivery?: { deadlineAtMs: number }) => body);
   const reader = { read };
   installProgressiveReportArchiveReader(reader, { timeoutMs });
   const restore = (connection = db) => readProgressiveReport(connection, reference);
@@ -680,4 +681,134 @@ it("bounds worker in-flight admission and falls back to independent verified rea
     finish.resolve();
     await Promise.all(pending);
   } finally { finish.resolve(); await Promise.allSettled(pending); owner.mockRestore(); }
+});
+
+it("passes the remaining original deadline to a supervised restore after owner checks", async () => {
+  vi.useFakeTimers();
+  const { db, restore, read, reader, body, report, owned, owner } = workerDeliveryFixture(20);
+  const checkingOwner = deferred(), ownerReady = deferred(), opened = deferred(), reaped = deferred();
+  let identity: ProgressiveReportArchiveIdentity | undefined;
+  let deadlineAtMs: number | undefined;
+  const join = vi.fn(async () => reaped.promise);
+  owner.mockImplementationOnce(async () => {
+    checkingOwner.resolve();
+    await ownerReady.promise;
+    return owned as Awaited<ReturnType<typeof workerOwnership.registeredWorkerArchiveOwner>>;
+  });
+  read.mockImplementation(async (pin, connection, delivery) => {
+    expect(connection).toBe(db);
+    identity = pin;
+    deadlineAtMs = delivery?.deadlineAtMs;
+    opened.resolve();
+    return new Promise<string>(() => {});
+  });
+  installProgressiveReportArchiveReader({ ...reader, join }, { timeoutMs: 20 });
+  const startedAt = Date.now();
+  let settled = false;
+  const outcome = withWorkerReportDeliveryReads(db, () => restore()).then(
+    value => ({ value }), error => ({ error }),
+  ).finally(() => { settled = true; });
+  try {
+    await checkingOwner.promise;
+    await vi.advanceTimersByTimeAsync(9);
+    ownerReady.resolve();
+    await opened.promise;
+    expect(deadlineAtMs).toBe(startedAt + 20);
+    await vi.advanceTimersByTimeAsync(12);
+    expect(identity?.signal.aborted).toBe(true);
+    expect(join).toHaveBeenCalledWith(identity?.signal);
+    expect(settled, "A timeout must still wait for child and SQL cleanup").toBe(false);
+    reaped.resolve();
+    const result = await outcome;
+    expect(result).toHaveProperty("error");
+    if (!("error" in result)) throw new Error("Timed-out restore returned a report");
+    expect(workerReportArchiveTimeout(result.error)).toMatchObject({ sourceKind: "worker" });
+    read.mockResolvedValue(body);
+    await expect(withWorkerReportDeliveryReads(db, () => restore())).resolves.toEqual(report);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    ownerReady.resolve(); reaped.resolve(); await outcome;
+    owner.mockRestore(); vi.useRealTimers();
+  }
+});
+
+it("cancels supervised restoration, joins its own reader and rejects a late successful body", async () => {
+  const { db, restore, read, reader, body, report, owner } = workerDeliveryFixture();
+  const opened = deferred(), late = deferred<string>(), reaped = deferred();
+  const stop = new AbortController(), cancellation = new Error("delivery cancelled");
+  let identity: ProgressiveReportArchiveIdentity | undefined;
+  const join = vi.fn(async () => reaped.promise);
+  read.mockImplementation(async pin => { identity = pin; opened.resolve(); return late.promise; });
+  installProgressiveReportArchiveReader({ ...reader, join });
+  let settled = false;
+  const outcome = withWorkerReportDeliveryReads(db, () => restore(), { signal: stop.signal }).then(
+    value => ({ value }), error => ({ error }),
+  ).finally(() => { settled = true; });
+  try {
+    await opened.promise;
+    // Installing another reader cannot transfer responsibility for the first
+    // reader's child or let that child populate a later operation's cache.
+    const nextRead = vi.fn(async () => body), nextJoin = vi.fn(async () => {});
+    installProgressiveReportArchiveReader({ read: nextRead, join: nextJoin });
+    stop.abort(cancellation);
+    late.resolve(body);
+    await new Promise<void>(done => setImmediate(done));
+    expect(identity?.signal.reason).toBe(cancellation);
+    expect(join).toHaveBeenCalledWith(identity?.signal);
+    expect(nextJoin).not.toHaveBeenCalled();
+    expect(settled).toBe(false);
+    reaped.resolve();
+    expect(await outcome).toEqual({ error: cancellation });
+    await expect(withWorkerReportDeliveryReads(db, () => restore())).resolves.toEqual(report);
+    expect(nextRead).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+  } finally {
+    stop.abort(cancellation); late.resolve(body); reaped.resolve(); await outcome; owner.mockRestore();
+  }
+});
+
+it("rejects an already-cancelled worker delivery before calling its action or reading custody", async () => {
+  const { db, restore, execute, read, owner } = workerDeliveryFixture();
+  const stop = new AbortController(), reason = new Error("cancelled before delivery");
+  const action = vi.fn(() => restore());
+  stop.abort(reason);
+  try {
+    await expect(withWorkerReportDeliveryReads(db, action, { signal: stop.signal })).rejects.toBe(reason);
+    expect(action).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(owner).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+  } finally { owner.mockRestore(); }
+});
+
+it("keeps a failed delivery scope open until its outstanding supervised read has joined", async () => {
+  const { db, restore, read, reader, body, report, owner } = workerDeliveryFixture();
+  const opened = deferred(), late = deferred<string>(), reaped = deferred();
+  const failure = new Error("delivery receipt failed");
+  let identity: ProgressiveReportArchiveIdentity | undefined;
+  let reading: Promise<unknown> | undefined;
+  const join = vi.fn(async () => reaped.promise);
+  read.mockImplementation(async pin => { identity = pin; opened.resolve(); return late.promise; });
+  installProgressiveReportArchiveReader({ ...reader, join });
+  let settled = false;
+  const outcome = withWorkerReportDeliveryReads(db, async () => {
+    reading = restore().then(value => ({ value }), error => ({ error }));
+    await opened.promise;
+    throw failure;
+  }).then(value => ({ value }), error => ({ error })).finally(() => { settled = true; });
+  try {
+    await opened.promise;
+    await new Promise<void>(done => setImmediate(done));
+    expect(identity?.signal.aborted).toBe(true);
+    expect(settled).toBe(false);
+    late.resolve(body);
+    reaped.resolve();
+    expect(await outcome).toEqual({ error: failure });
+    expect(await reading).toHaveProperty("error");
+    read.mockResolvedValue(body);
+    await expect(withWorkerReportDeliveryReads(db, () => restore())).resolves.toEqual(report);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    late.resolve(body); reaped.resolve(); await outcome; await reading; owner.mockRestore();
+  }
 });

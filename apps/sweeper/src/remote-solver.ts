@@ -1,4 +1,6 @@
 import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
+import { withWorkerReportDeliveryReads } from "@aerodb/db/progressive-report-reader";
+import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attempt-evidence-consumer-reader";
 import { installProgressiveRetentionReader } from "@aerodb/db/progressive-remote-retention";
 import { runRemoteTransferSteps } from "./remote-transfer-steps";
@@ -4970,7 +4972,18 @@ export async function processRestartableRemotePrecalcCheckpoint(
   return false;
 }
 
-export async function deliverNextProgressiveWorkerArchive(
+export function deliverNextProgressiveWorkerArchive(
+  db: DB,
+  engine: EngineClient,
+  options: { signal?: AbortSignal } = {},
+): Promise<boolean> {
+  return withWorkerReportDeliveryReads(db, () => deliverProgressiveWorkerArchive(db, engine), {
+    ...options,
+    observe: measureRemoteReconciliationStep,
+  });
+}
+
+async function deliverProgressiveWorkerArchive(
   db: DB,
   engine: EngineClient,
 ): Promise<boolean> {
