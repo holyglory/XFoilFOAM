@@ -144,19 +144,23 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
           AND cm > '-Infinity'::float8 AND cm < 'Infinity'::float8) AS finite
         FROM result_attempts WHERE sim_job_id=${f.jobId}::uuid`);
       expect(attempts).toMatchObject({ count: 7, terminal: true, finite: true });
-      const cells = await f.db.execute(sql`SELECT r.id AS result_id,r.status,r.source,r.sim_job_id,r.engine_job_id,r.current_result_attempt_id,
+      const cells = await f.db.execute(sql`SELECT r.id AS result_id,r.status,r.source,r.sim_job_id,r.engine_job_id,
+          r.cl AS result_cl,r.cd AS result_cd,r.cm AS result_cm,r.current_result_attempt_id,
           r.current_result_interpretation_id,r.current_canonical_selection_id,a.id AS attempt_id,a.status AS attempt_status,
-          a.source AS attempt_source,a.valid_for_polar,a.unsteady,a.cl,a.cd,a.cm
+          a.source AS attempt_source,a.valid_for_polar,a.unsteady,a.sim_job_id AS attempt_sim_job_id,
+          a.engine_job_id AS attempt_engine_job_id,a.cl AS attempt_cl,a.cd AS attempt_cd,a.cm AS attempt_cm
         FROM results r JOIN result_attempts a ON a.result_id=r.id
         WHERE a.id IN (${f.attemptId}::uuid,${f.secondary.attemptId}::uuid) ORDER BY a.aoa_deg`);
       expect(cells).toHaveLength(2);
       expect(cells).toEqual(expect.arrayContaining([
         expect.objectContaining({ result_id: f.resultId, status: "pending", source: "queued", sim_job_id: null, engine_job_id: null,
-          cl: null, cd: null, cm: null, current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null, attempt_id: f.attemptId,
-          attempt_status: "failed", attempt_source: "queued", valid_for_polar: false, unsteady: true }),
+          result_cl: null, result_cd: null, result_cm: null, current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null, attempt_id: f.attemptId,
+          attempt_status: "failed", attempt_source: "queued", valid_for_polar: false, unsteady: true,
+          attempt_sim_job_id: f.jobId, attempt_engine_job_id: f.jobId, attempt_cl: -0.4, attempt_cd: 0.02, attempt_cm: -0.03 }),
         expect.objectContaining({ result_id: f.secondary.resultId, status: "pending", source: "queued", sim_job_id: null, engine_job_id: null,
-          cl: null, cd: null, cm: null, current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null, attempt_id: f.secondary.attemptId,
-          attempt_status: "failed", attempt_source: "queued", valid_for_polar: false, unsteady: true }),
+          result_cl: null, result_cd: null, result_cm: null, current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null, attempt_id: f.secondary.attemptId,
+          attempt_status: "failed", attempt_source: "queued", valid_for_polar: false, unsteady: true,
+          attempt_sim_job_id: f.jobId, attempt_engine_job_id: f.jobId, attempt_cl: -0.51, attempt_cd: 0.031, attempt_cm: -0.08 }),
       ]));
       const quality = await f.db.execute(sql`SELECT result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,
           classifier_version,state,region,confidence,reasons,superseded_by_result_id
@@ -298,8 +302,12 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
         }
         return object;
       });
-      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature }))
-        .rejects.toThrow(/changed since preview|compatible classification|no classification/);
+      const refusal = drift === "attempt rejection"
+        ? "Recorded diagnostic registration refused: partial completed URANS classification changed or became ambiguous while locking its scope"
+        : drift === "result placeholder"
+          ? "Recorded diagnostic registration refused: partial completed URANS requires an unselected result without a conflicting verdict"
+          : "Recorded diagnostic registration refused: owner, selection, setup, provenance or original evidence changed since preview";
+      await expect(register(f, { mode: "apply", expectedSignature: preview.plan.signature })).rejects.toThrow(refusal);
       expect(changed).toBe(true); expect(f.putFile).toHaveBeenCalledTimes(preview.plan.files.length);
       expect(f.reads).toHaveLength(preview.plan.files.length);
       expect(await mediaState(f)).toEqual(before); expect(await scientificState(f)).toEqual(science);
