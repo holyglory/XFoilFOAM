@@ -2427,6 +2427,9 @@ describe("remote solver submit lifecycle", () => {
     const maintenanceDisk = vi.fn(async () => disk);
     const transport = stubFetch();
 
+    // The production default is 64. Exercise the configured 16-admission
+    // boundary first, then leave capacity to ask the hub for another sweep.
+    vi.stubEnv("SWEEPER_REMOTE_MAX_ADMISSIONS_PER_TICK", "16");
     try {
       const admitted = await admitRemoteSolverTick(
         db,
@@ -2471,7 +2474,18 @@ describe("remote solver submit lifecycle", () => {
       expect(jobs.map((job) => job.admissionCpuSlots), failureContext).toEqual(
         Array.from({ length: 16 }, () => 1),
       );
+      expect(new Set(jobs.map(job => job.id)).size).toBe(16);
+      vi.stubEnv("SWEEPER_REMOTE_MAX_ADMISSIONS_PER_TICK", "");
+      await admitRemoteSolverTick(
+        db,
+        { submitPolar, maintenanceDisk } as unknown as EngineClient,
+        { kind: "allow", meshRecoveryVersion: 17 },
+      );
+      expect(requests(transport.fetchMock, "/sweeps/claim"), failureContext)
+        .toHaveLength(1);
+      expect(submitPolar).toHaveBeenCalledTimes(16);
     } finally {
+      vi.unstubAllEnvs();
       await db
         .update(sweeperState)
         .set({ enabled: schedulerBefore.enabled, updatedAt: new Date() })
