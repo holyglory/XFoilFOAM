@@ -14,7 +14,7 @@ export function recoverProgressiveWorkerLateStopStorageFromCli(
   db: DB,
   input: ProgressiveWorkerLateStopRecoveryInput,
   options: Parameters<typeof recoverProgressiveWorkerLateStopStorage>[2] = {},
-) {
+): ReturnType<typeof recoverProgressiveWorkerLateStopStorage> {
   if (configuredDeploymentRole() === "remote-solver") installProgressiveReportArchiveReader({
     read: (identity, connection) => {
       if (identity.sourceKind !== "worker")
