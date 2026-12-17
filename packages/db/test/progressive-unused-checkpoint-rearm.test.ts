@@ -52,6 +52,9 @@ const tables = [
   // Registered claims read this policy even when no short-work-only window is active.
   "registered_short_work_only_windows",
   "progressive_cfd_execution_stops", "progressive_remote_reports", "result_attempts",
+  // Retry and terminal-recovery guards join diagnostic receipts to report inventories and sources.
+  "progressive_remote_diagnostic_receipts", "progressive_remote_report_inventories",
+  "progressive_remote_report_sources", "progressive_diagnostic_retry_reviews",
   "progressive_cfd_evidence", "progressive_cfd_execution_recipes", "progressive_generation_targets",
   "progressive_cfd_runtime_progress", "result_classifications", "result_review_verdicts", "results",
   "campaign_progressive_execution_policies", "progressive_generation_cohorts", "progressive_generation_cohort_targets",
@@ -181,7 +184,7 @@ async function fixture() {
 beforeAll(async () => {
   await admin.db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
   for (const table of tables) {
-    if (table === "progressive_unused_material_claims") continue;
+    if (table === "progressive_unused_material_claims" || table === "progressive_diagnostic_retry_reviews") continue;
     // Clone current column types. The allocation also carries the real pending /
     // claimed / exhausted constraints and uniqueness from the migrated DB.
     await admin.db.execute(table === "progressive_cfd_budget_extensions"
@@ -202,13 +205,20 @@ beforeAll(async () => {
     await client.db.execute(sql`ALTER TABLE ${sql.identifier(table)}
       ADD PRIMARY KEY (${sql.join(columns.map(column => sql.identifier(column)), sql`,`)})`);
   }
-  const unusedMaterialMigration = readFileSync(
-    new URL("../migrations/0245_progressive_unused_material_claim.sql", import.meta.url), "utf8",
-  );
-  for (const statement of unusedMaterialMigration.split("--> statement-breakpoint")) {
-    await client.db.execute(sql.raw(statement
-      .replaceAll("public.", `"${schema}".`)
-      .replaceAll("search_path = pg_catalog, public", `search_path = pg_catalog, "${schema}"`)));
+  for (const migrationName of [
+    "0245_progressive_unused_material_claim.sql",
+    "0255_progressive_diagnostic_retry_reviews.sql",
+  ]) {
+    const migration = readFileSync(new URL(`../migrations/${migrationName}`, import.meta.url), "utf8");
+    for (const statement of migration.split("--> statement-breakpoint")) {
+      await client.db.execute(sql.raw(statement
+        .replaceAll("public.", `"${schema}".`)
+        .replaceAll("search_path = pg_catalog, public", `search_path = pg_catalog, "${schema}"`)
+        // The canonical notifier only publishes a notification; every table
+        // and the diagnostic requeue trigger remain in the isolated schema.
+        .replaceAll("EXECUTE FUNCTION notify_progressive_work_changed()",
+          "EXECUTE FUNCTION public.notify_progressive_work_changed()")));
+    }
   }
   await client.db.execute(sql`ALTER TABLE progressive_cfd_attempts
     ALTER COLUMN outcome SET DEFAULT 'running', ALTER COLUMN active_seconds SET DEFAULT 0,
