@@ -980,6 +980,7 @@ function stubFetch(
     incompleteMultipartPolarIndex?: number;
     failCancelCount?: number;
     unfulfilledPolarIndex?: number;
+    completeStatus?: number;
     observeJobId?: string;
     claimPromises?: Array<Record<string, unknown>>;
   } = {},
@@ -1070,10 +1071,12 @@ function stubFetch(
     if (url.endsWith("/internal/evidence-uploads/reclaim"))
       return Response.json({ state: "complete", bytes_freed: 128 });
     if (url.includes("/complete"))
-      return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+      return Response.json(
+        (opts.completeStatus ?? 200) >= 400
+          ? { error: "final promise acknowledgement temporarily unavailable" }
+          : { ok: true },
+        { status: opts.completeStatus ?? 200 },
+      );
     if (url.includes("/heartbeat"))
       return new Response(
         JSON.stringify({
@@ -2412,30 +2415,59 @@ describe("remote solver submit lifecycle", () => {
     const submitPolar = vi.fn(async (_request: PolarRequest) =>
       acceptedStatus(`auto-capacity-${submitPolar.mock.calls.length}`, 25),
     );
+    // This is a CPU-refill scenario. Supply an internally consistent engine
+    // disk sample with room for all 64 slots instead of measuring the test
+    // host's temporary filesystem. The real disk gate and reserves still run.
+    const disk = {
+      total_bytes: 8 * 1024 ** 4,
+      free_bytes: 6 * 1024 ** 4,
+      used_pct: 25,
+    };
+    const maintenanceDisk = vi.fn(async () => disk);
+    const transport = stubFetch();
 
     try {
-      expect(
-        await admitRemoteSolverTick(
-          db,
-          { submitPolar } as unknown as EngineClient,
-          { kind: "allow", meshRecoveryVersion: 17 },
-        ),
-      ).toBe(true);
+      const admitted = await admitRemoteSolverTick(
+        db,
+        { submitPolar, maintenanceDisk } as unknown as EngineClient,
+        { kind: "allow", meshRecoveryVersion: 17 },
+      );
+      const [admissionStatus] = await db
+        .select({
+          status: syncApiSettings.remoteSolverLastStatus,
+          error: syncApiSettings.remoteSolverLastError,
+        })
+        .from(syncApiSettings)
+        .where(eq(syncApiSettings.id, 1));
+      const jobs = (
+        await Promise.all(promises.map((promise) => jobsForPromise(promise.id)))
+      ).flat();
+      const failureContext = JSON.stringify({
+        admissionStatus,
+        disk,
+        diskSamples: maintenanceDisk.mock.calls.length,
+        jobs: jobs.map(({ id, status, engineState, error, admissionCpuSlots }) => ({
+          id, status, engineState, error, admissionCpuSlots,
+        })),
+      });
+      expect(admitted, failureContext).toBe(true);
+      expect(maintenanceDisk, failureContext).toHaveBeenCalled();
+      expect(requests(transport.fetchMock, "/sweeps/claim"), failureContext)
+        .toHaveLength(0);
 
       expect(
         submitPolar.mock.calls.map(
           ([request]) => request.resources?.cpu_budget,
         ),
+        failureContext,
       ).toEqual(Array.from({ length: 16 }, () => 1));
       expect(
         submitPolar.mock.calls.map(
           ([request]) => request.resources?.case_concurrency,
         ),
+        failureContext,
       ).toEqual(Array.from({ length: 16 }, () => 1));
-      const jobs = (
-        await Promise.all(promises.map((promise) => jobsForPromise(promise.id)))
-      ).flat();
-      expect(jobs.map((job) => job.admissionCpuSlots)).toEqual(
+      expect(jobs.map((job) => job.admissionCpuSlots), failureContext).toEqual(
         Array.from({ length: 16 }, () => 1),
       );
     } finally {
@@ -5905,19 +5937,93 @@ describe("remote solver push validation regressions", () => {
       [1851.001],
       secondPromiseId,
     );
+    // Result transport is bounded to one result per pass. Prepare two genuinely
+    // ready promises through that real path, including exact attempt bindings
+    // and signed hub receipts, while the hub defers only its final acknowledgement.
+    const preparation = stubFetch({ completeStatus: 503 });
+    await transferRemoteSolverTick(db, {} as EngineClient);
+    await transferRemoteSolverTick(db, {} as EngineClient);
+    const [preparedStatus] = await db
+      .select({
+        status: syncApiSettings.remoteSolverLastStatus,
+        error: syncApiSettings.remoteSolverLastError,
+      })
+      .from(syncApiSettings)
+      .where(eq(syncApiSettings.id, 1));
+    const ready = await Promise.all(
+      [
+        { promiseId: firstPromiseId, jobId: firstJob.id },
+        { promiseId: secondPromiseId, jobId: secondJob.id },
+      ].map(async ({ promiseId, jobId }) => {
+        const [result] = await db
+          .select({ id: results.id, attemptId: results.currentResultAttemptId })
+          .from(results)
+          .where(eq(results.simJobId, jobId));
+        return {
+          promiseId,
+          jobId,
+          result,
+          mirror: await readPromise(promiseId),
+          deliveries: (await deliveriesForJob(jobId)).map((row) => ({
+            resultId: row.resultId,
+            resultAttemptId: row.resultAttemptId,
+            generationKey: row.generationKey,
+            state: row.state,
+            lastError: row.lastError,
+          })),
+        };
+      }),
+    );
+    const preparationContext = JSON.stringify({ preparedStatus, ready });
+    expect(requests(preparation.fetchMock, "/polars"), preparationContext)
+      .toHaveLength(2);
+    for (const state of ready) {
+      expect(state.result?.attemptId, preparationContext).toBeTruthy();
+      expect(state.mirror.promise.status, preparationContext).toBe("active");
+      expect(state.mirror.points, preparationContext).toEqual([
+        expect.objectContaining({
+          status: "fulfilled",
+          resultId: state.result.id,
+          resultAttemptId: state.result.attemptId,
+        }),
+      ]);
+      expect(
+        state.deliveries.filter((row) => row.resultId),
+        preparationContext,
+      ).toEqual([
+        expect.objectContaining({
+          resultId: state.result.id,
+          resultAttemptId: state.result.attemptId,
+          generationKey: state.result.attemptId,
+          state: "delivered",
+        }),
+      ]);
+    }
+    vi.unstubAllGlobals();
     const transport = stubFetch();
 
     await transferRemoteSolverTick(db, {} as unknown as EngineClient);
 
+    const first = await readPromise(firstPromiseId);
+    const second = await readPromise(secondPromiseId);
+    const [completionStatus] = await db
+      .select({
+        status: syncApiSettings.remoteSolverLastStatus,
+        error: syncApiSettings.remoteSolverLastError,
+      })
+      .from(syncApiSettings)
+      .where(eq(syncApiSettings.id, 1));
+    const completionContext = JSON.stringify({ completionStatus, first, second });
     expect(
-      requests(transport.fetchMock, "/sweeps/").filter((request) =>
-        request.url.endsWith("/complete"),
-      ),
+      requests(transport.fetchMock, "/complete"),
+      completionContext,
     ).toHaveLength(2);
-    expect((await readPromise(firstPromiseId)).promise.status).toBe(
+    expect(requests(transport.fetchMock, "/polars"), completionContext)
+      .toHaveLength(0);
+    expect(first.promise.status, completionContext).toBe(
       "fulfilled",
     );
-    expect((await readPromise(secondPromiseId)).promise.status).toBe(
+    expect(second.promise.status, completionContext).toBe(
       "fulfilled",
     );
     expect((await readJobPayload(firstJob.id)).remotePushedAt).toBeUndefined();
@@ -6456,6 +6562,7 @@ describe("remote solver push validation regressions", () => {
   });
 
   it("MUST-CATCH: reads the exact bound hub archive to EOF before reclaim and keeps every preflight failure retryable without deletion", async () => {
+    const startedAt = performance.now();
     type FailureCase =
       | "missing-token"
       | "unsafe-hub"
@@ -6486,22 +6593,36 @@ describe("remote solver push validation regressions", () => {
         .select()
         .from(syncRemoteHubBindingReceipts)
         .where(eq(syncRemoteHubBindingReceipts.promiseId, promiseId));
+      const [settings] = await db
+        .select()
+        .from(syncApiSettings)
+        .where(eq(syncApiSettings.id, 1));
+      const seedContext = JSON.stringify({
+        label,
+        elapsedMs: performance.now() - startedAt,
+        jobId: job.id,
+        promiseId,
+        status: settings.remoteSolverLastStatus,
+        error: settings.remoteSolverLastError,
+        deliveries: (await deliveriesForJob(job.id)).map((row) => ({
+          resultId: row.resultId,
+          resultAttemptId: row.resultAttemptId,
+          state: row.state,
+          lastError: row.lastError,
+        })),
+      });
+      expect(receipt, seedContext).toBeTruthy();
       const [reference] = await db
         .select()
         .from(remoteAssetReferences)
         .where(
           eq(remoteAssetReferences.resultAttemptId, receipt.resultAttemptId),
         );
-      const [settings] = await db
-        .select()
-        .from(syncApiSettings)
-        .where(eq(syncApiSettings.id, 1));
       const archive = brokerArchives.get(receipt.brokeredUploadId);
-      expect(receipt).toBeTruthy();
-      expect(reference).toBeTruthy();
-      expect(archive).toBeTruthy();
+      expect(reference, seedContext).toBeTruthy();
+      expect(archive, seedContext).toBeTruthy();
       vi.unstubAllGlobals();
-      return { receipt, reference, settings, archive: archive! };
+      return { receipt, reference, settings, archive: archive!, seedContext };
     };
 
     const failures: FailureCase[] = [
@@ -6613,22 +6734,31 @@ describe("remote solver push validation regressions", () => {
         },
       );
       vi.stubGlobal("fetch", fetchMock);
-      expect(
-        await processBrokeredRemoteEvidenceReclaims(db, attemptedSettings, 1),
-        failure,
-      ).toBe(0);
-      expect(calls, failure).not.toContain("reclaim");
+      const reclaimedCount = await processBrokeredRemoteEvidenceReclaims(
+        db, attemptedSettings, 1,
+      );
       const [retained] = await db
         .select()
         .from(syncRemoteHubBindingReceipts)
         .where(eq(syncRemoteHubBindingReceipts.id, fixture.receipt.id));
-      expect(retained, failure).toMatchObject({
+      const failureContext = JSON.stringify({
+        failure,
+        elapsedMs: performance.now() - startedAt,
+        calls,
+        receiptId: fixture.receipt.id,
+        reclaimState: retained?.reclaimState,
+        reclaimAttemptCount: retained?.reclaimAttemptCount,
+        reclaimLastError: retained?.reclaimLastError,
+      });
+      expect(reclaimedCount, failureContext).toBe(0);
+      expect(calls, failureContext).not.toContain("reclaim");
+      expect(retained, failureContext).toMatchObject({
         reclaimState: "pending",
         reclaimAttemptCount: 1,
         reclaimedAt: null,
         reclaimedBytes: null,
       });
-      expect(retained.reclaimLastError, failure).toBeTruthy();
+      expect(retained.reclaimLastError, failureContext).toBeTruthy();
     }
 
     const fixture = await seedPendingReclaim("reclaim-success", 889.001);
@@ -6671,13 +6801,14 @@ describe("remote solver push validation regressions", () => {
     vi.stubGlobal("fetch", fetchMock);
     expect(
       await processBrokeredRemoteEvidenceReclaims(db, fixture.settings, 1),
+      fixture.seedContext,
     ).toBe(1);
-    expect(events).toEqual(["download", "eof", "reclaim"]);
+    expect(events, fixture.seedContext).toEqual(["download", "eof", "reclaim"]);
     const [reclaimed] = await db
       .select()
       .from(syncRemoteHubBindingReceipts)
       .where(eq(syncRemoteHubBindingReceipts.id, fixture.receipt.id));
-    expect(reclaimed).toMatchObject({
+    expect(reclaimed, fixture.seedContext).toMatchObject({
       reclaimState: "reclaimed",
       reclaimedBytes: 128,
       reclaimLastError: null,
@@ -6692,8 +6823,9 @@ describe("remote solver push validation regressions", () => {
       await processBrokeredRemoteEvidenceReclaims(db, absent.settings, 1, {
         maintenanceJobs: async () => ({ items: [] }),
       } as unknown as EngineClient),
+      absent.seedContext,
     ).toBe(1);
-    expect(absentFetch).not.toHaveBeenCalled();
+    expect(absentFetch, absent.seedContext).not.toHaveBeenCalled();
     expect(
       (
         await db
@@ -6701,12 +6833,16 @@ describe("remote solver push validation regressions", () => {
           .from(syncRemoteHubBindingReceipts)
           .where(eq(syncRemoteHubBindingReceipts.id, absent.receipt.id))
       )[0],
+      absent.seedContext,
     ).toMatchObject({
       reclaimState: "reclaimed",
       reclaimedBytes: 0,
       reclaimLastError: null,
     });
-  });
+    // Fourteen real DB-backed setup/transfer/reclaim cycles intentionally run
+    // serially: each fault must retain its own immutable evidence before cleanup.
+    // Allow the full matrix beyond Vitest's 5s default; stream limits stay real.
+  }, 120_000);
 
   it("reclaims an independent bounded batch concurrently with renewable claims", async () => {
     vi.unstubAllGlobals();
