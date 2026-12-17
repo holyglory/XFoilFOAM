@@ -25,15 +25,15 @@ export type ProcessorRegistrationResult = {
   version: 1; registered: true; verified: true; casePath: string;
   scopeSha256: string; receiptSha256: string; authorizesCleanup: false;
 };
-export type ProcessorRegistrationMode = "register" | "verify-registered";
+export type ProcessorRegistrationMode = "register" | "verify-registered" | "restore-dry-run" | "restore-apply";
 
 export function parseProcessorRegistrationArguments(args: string[]): {
   mode: ProcessorRegistrationMode; pins: ProcessorProbePins;
 } {
-  if (args.length !== 2 || (args[0] !== "--register" && args[0] !== "--verify-registered")) throw refused();
+  if (args.length !== 2 || !["--register", "--verify-registered", "--restore-dry-run", "--restore-apply"].includes(args[0]!)) throw refused();
   // Reuse every preview input bound, including duplicate-key and compact-JSON checks.
   const pins = canonicalProcessorRegistrationPins(parseProcessorProbeArguments(["--preview", args[1]!]));
-  return { mode: args[0] === "--register" ? "register" : "verify-registered", pins };
+  return { mode: args[0]!.slice(2) as ProcessorRegistrationMode, pins };
 }
 
 function result(pins: ProcessorProbePins): ProcessorRegistrationResult {
