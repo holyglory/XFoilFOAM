@@ -1190,6 +1190,11 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     assert "cases" not in registered and "case_command" not in registered
     assert "coverage-driver-contract" in registered["requires"]
     assert all(case["id"] != "campaign" for case in checks["backend-integration"]["cases"])
+    diagnostics = [case for case in checks["backend-integration"]["cases"] if case["id"] == "diagnostics"]
+    assert diagnostics == [{"id": "diagnostics", "args": ["diagnostics"]}]
+    _, *diagnostic_tests = profile_setup(tmp_path, "diagnostics", dict(os.environ))
+    assert diagnostic_tests == ["@aerodb/sweeper", "test/native-failure-diagnostic.test.ts",
+                                "test/reconcile-budget.test.ts", "test/progressive-terminal-mirror.test.ts"]
     _, *campaign = profile_setup(tmp_path, "campaign", dict(os.environ))
     assert campaign[:3] == ["@aerodb/db", "test/campaign-profile-enrollment.test.ts", "-t"]
     for name in completion_campaign_report()[31:34]:
@@ -1215,6 +1220,44 @@ def test_profiles_select_full_registered_parent_tests_and_worker_admission_suite
     _, *selected = profile_setup(tmp_path, "media-uploads", dict(os.environ))
     assert selected == ["@aerodb/sweeper", "test/retention.test.ts", "test/media-object-store.test.ts",
                         "-t", "media upload discovery|result media object storage"]
+
+
+@pytest.mark.parametrize("profile", ["campaign", "diagnostics"])
+@pytest.mark.parametrize("changed", [None, "case-database", "shared-port", "default-port", "remote-host",
+                                     "wrong-role", "empty-password", "invalid-port", "not-test", "wrong-check", "missing-run"])
+def test_registered_database_profiles_require_the_disposable_run_fixture(tmp_path, profile, changed):
+    # Exercise only the actual connection guard: no PostgreSQL or runner setup.
+    guard = re.search(r"""    "\$campaign_python" - "\$campaign_profile" <<'PY'\n(.*?)\nPY""",
+                      DRIVER.read_text(), re.DOTALL)
+    assert guard is not None
+    environment = {
+        "DEVCOORDINATOR_RUN_ID": "t20261217T013733Z-5f16bc",
+        "DEVCOORDINATOR_CHECK_NAME": "registered-campaign" if profile == "campaign" else "backend-integration",
+        "NODE_ENV": "test", "PGHOST": "127.0.0.1", "PGPORT": "49152", "PGUSER": "aerodb",
+        "PGPASSWORD": "disposable-fixture-password", "PGDATABASE": "aerodb",
+    }
+    mutations = {
+        "case-database": {"PGDATABASE": "dc2_case_" + "a" * 32},
+        "shared-port": {"PGPORT": "5544"}, "default-port": {"PGPORT": "5432"},
+        "remote-host": {"PGHOST": "database.invalid"}, "wrong-role": {"PGUSER": "other_fixture"},
+        "empty-password": {"PGPASSWORD": ""}, "invalid-port": {"PGPORT": "049152"},
+        "not-test": {"NODE_ENV": "production"}, "wrong-check": {"DEVCOORDINATOR_CHECK_NAME": "authority"},
+        "missing-run": {"DEVCOORDINATOR_RUN_ID": ""},
+    }
+    environment.update(mutations.get(changed, {}))
+    environment["DATABASE_URL"] = (f"postgresql://{environment['PGUSER']}:{environment['PGPASSWORD']}"
+                                   f"@{environment['PGHOST']}:{environment['PGPORT']}/{environment['PGDATABASE']}")
+    result = subprocess.run([sys.executable, "-c", guard[1], profile], cwd=tmp_path, env=environment,
+                            capture_output=True, text=True, timeout=15)
+    assert result.stdout == ""
+    if changed is None:
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+    else:
+        assert result.returncode != 0
+        assert result.stderr.strip() == "Registered hub/worker copies require the Coordinator run PostgreSQL fixture"
+    if environment["PGPASSWORD"]:
+        assert environment["PGPASSWORD"] not in result.stdout + result.stderr
 
 
 def test_both_official_suites_select_all_registered_targeted_short_work_cases(tmp_path):
@@ -1450,7 +1493,7 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                     "ordinary-original", "stage-selection", "settlement", "unused-checkpoint")]),
             "worker-authority": (["pg16", "cte", "locks"], [
                 ("backend-integration", name) for name in (
-                    "diagnostics", "authority", "registered-retention", "restart-retention")]),
+                    "authority", "registered-retention", "restart-retention")]),
             "artifact-transfer": (["pg16", "locks", "time"], [
                 ("backend-integration", name) for name in ("media", "media-uploads", "transfer-close")]),
             "force-evidence": (["pg16", "cte", "jsonb", "time"], [
@@ -1481,6 +1524,7 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                     "postgres": template}
         if graph_name == "stalled-campaign-recovery":
             expected_cases["backend-integration", "force-core"] = {"id": "force-core", "args": ["force-core"]}
+            expected_cases["backend-integration", "diagnostics"] = {"id": "diagnostics", "args": ["diagnostics"]}
         cases = [(check["name"], case) for check in graph["check"] for case in check.get("cases", [])]
         assert len(cases) == len(expected_cases)
         assert {(check, case["id"]): case for check, case in cases} == expected_cases
