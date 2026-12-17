@@ -548,7 +548,10 @@ export function provenTerminalRenderReceipt(verified: TerminalRenderReceipts | n
                 AND classification.state IN ('accepted','needs_urans'))
             AND NOT EXISTS(SELECT FROM result_interpretations interpretation
               WHERE interpretation.result_attempt_id=a.id AND interpretation.state='accepted')
-        )))`;
+          )
+        )
+      )
+    )`;
 }
 
 /** Only row identities and bounded metadata are rechecked under worker locks.

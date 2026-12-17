@@ -3095,23 +3095,6 @@ async function withFailedRenderMirror(
           storageOnly: !shape.ordinaryReceipt,
           progressiveEvidence: { sequence: attempt.first, reportContentSignature: original.contentSignature, pointContentSignature: attempt.point } });
         rawReceipts.push(receipt);
-        if (shape.cold) {
-          await withTerminalMirrorRole("hub", async () => {
-            const { archive } = await archiveAttemptEvidence(hub, store, { attemptId: canonical.id, bucket: env.evidenceBucket!, sourceInstance: "hub" });
-            await setAttemptEvidenceStoragePolicy(hub, { enabled: true, consumerContractVersion: 1, receiptBearing: true, canaryAttemptId: canonical.id });
-            const originalText = await readAttemptEvidenceText(hub, store, canonical.id);
-            const deps = createAttemptEvidenceSettlementDependencies(hub, request => readApiAttemptEvidenceForApp(hub, request), store);
-            // The factory's dependency verifier uses the configured sweeper
-            // reader independently of its store argument. Exercise the real
-            // server verifier against this fixture's generation-pinned store too.
-            deps.verifyDependencies = createAttemptServerDependencyVerifier(hub, store);
-            await settleAttemptEvidenceHistory(hub, deps, { attemptId: canonical.id, archiveId: archive.id });
-            const [current] = await hub.execute(sql`SELECT evidence_archive_id,evidence_payload FROM result_attempts WHERE id=${canonical.id}::uuid`);
-            expect(current.evidence_archive_id).toBe(archive.id);
-            expect(current.evidence_payload).not.toHaveProperty("steady_history.cl");
-            expect(await readAttemptEvidenceText(hub, store, canonical.id, { requireArchiveRead: true })).toBe(originalText);
-          });
-        }
       } else {
         const receipt = await recordProgressiveRemoteDiagnosticReceipt(hub, { solverId, promiseId, engineJobId: executionId,
           aoaDeg: angles[index]!, engineCaseSlug: points[index]!.case_slug ?? null,
@@ -3133,6 +3116,26 @@ async function withFailedRenderMirror(
         WHERE id=${executionId}::uuid`);
       await hub.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
       await hub.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${promiseId}::uuid`);
+    }
+    // An ordinary receipt is admitted under its live hub lease. Archive only
+    // after terminal ingestion settles that ownership; the production copy
+    // guard must continue to reject an active source.
+    if (shape.cold) for (const { resultAttemptId } of rawReceipts) {
+      await withTerminalMirrorRole("hub", async () => {
+        const { archive } = await archiveAttemptEvidence(hub, store, { attemptId: resultAttemptId, bucket: env.evidenceBucket!, sourceInstance: "hub" });
+        await setAttemptEvidenceStoragePolicy(hub, { enabled: true, consumerContractVersion: 1, receiptBearing: true, canaryAttemptId: resultAttemptId });
+        const originalText = await readAttemptEvidenceText(hub, store, resultAttemptId);
+        const deps = createAttemptEvidenceSettlementDependencies(hub, request => readApiAttemptEvidenceForApp(hub, request), store);
+        // The factory's dependency verifier uses the configured sweeper
+        // reader independently of its store argument. Exercise the real
+        // server verifier against this fixture's generation-pinned store too.
+        deps.verifyDependencies = createAttemptServerDependencyVerifier(hub, store);
+        await settleAttemptEvidenceHistory(hub, deps, { attemptId: resultAttemptId, archiveId: archive.id });
+        const [current] = await hub.execute(sql`SELECT evidence_archive_id,evidence_payload FROM result_attempts WHERE id=${resultAttemptId}::uuid`);
+        expect(current.evidence_archive_id).toBe(archive.id);
+        expect(current.evidence_payload).not.toHaveProperty("steady_history.cl");
+        expect(await readAttemptEvidenceText(hub, store, resultAttemptId, { requireArchiveRead: true })).toBe(originalText);
+      });
     }
     await db.transaction(async transaction => {
       const connection = transaction as unknown as DB;
@@ -4121,7 +4124,7 @@ function failedRenderFailure(label: string, cause: unknown): Error {
   const databaseErrors: Record<string, string> = {
     "23502": "not-null violation", "23503": "foreign-key violation", "23505": "unique violation",
     "23514": "check violation", "22P02": "invalid input syntax", "42703": "undefined column",
-    "42P01": "undefined table", "42804": "datatype mismatch", "25P02": "transaction already failed",
+    "42P01": "undefined table", "42601": "syntax error", "42804": "datatype mismatch", "25P02": "transaction already failed",
     "P0001": "raised exception",
   };
   const details: string[] = [];
@@ -4144,6 +4147,16 @@ function failedRenderFailure(label: string, cause: unknown): Error {
     if (typeof error.code === "string" && /^[0-9A-Z]{5}$/.test(error.code))
       fields.push(`SQLSTATE=${error.code}${databaseErrors[error.code] ? ` (${databaseErrors[error.code]})` : ""}`);
     else if (typeof error.code === "number") fields.push(`exit=${error.code}`);
+    // Positions and PostgreSQL source identifiers locate parser failures without
+    // disclosing the statement, parameters, detail, hint or internal query.
+    for (const key of ["position", "internal_position", "line"])
+      if ((typeof error[key] === "string" || typeof error[key] === "number") &&
+        /^[1-9][0-9]{0,9}$/.test(String(error[key])))
+        fields.push(`${key}=${error[key]}`);
+    if (typeof error.file === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,95}\.[cly]$/.test(error.file))
+      fields.push(`file=${error.file}`);
+    if (typeof error.routine === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,95}$/.test(error.routine))
+      fields.push(`routine=${error.routine}`);
     for (const key of ["table_name", "column_name", "constraint_name"])
       if (typeof error[key] === "string" && /^[a-z][a-z0-9_]{0,95}$/.test(error[key]))
         fields.push(`${key}=${error[key]}`);
@@ -4186,8 +4199,15 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
       name: "AssertionError", actual: "unsettled-reports", expected: "eligible",
       stack: `AssertionError: ${privateText}\n    at verify (apps/sweeper/test/progressive-terminal-mirror.test.ts:3200:3)`,
     });
+    const syntaxError = Object.assign(new Error(privateText), {
+      name: "PostgresError", code: "42601", position: "1234", internal_position: 56,
+      file: "scan.l", line: "1244", routine: "scanner_yyerror",
+      detail: privateText, hint: privateText, where: privateText,
+      query: privateText, internal_query: privateText, parameters: [privateText],
+    });
     const failures = [failedRenderFailure("warm GOE29B custody", queryError),
       failedRenderFailure("cold mixed GOE369 custody", assertionError),
+      failedRenderFailure("ordinary continuation SQL syntax", syntaxError),
       failedRenderFailure("redacted object check", Object.assign(new Error(privateText), {
         actual: { outcome: "unsettled-reports", reports: 70, authorization: privateText, report: privateText }, expected: privateText,
       }))];
@@ -4195,6 +4215,7 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
     expect(aggregate.message).toContain("warm GOE29B custody");
     expect(aggregate.message).toContain("cold mixed GOE369 custody");
     expect(aggregate.message).toContain("caused by PostgresError; SQLSTATE=23503 (foreign-key violation)");
+    expect(aggregate.message).toContain("PostgresError; SQLSTATE=42601 (syntax error); position=1234; internal_position=56; line=1244; file=scan.l; routine=scanner_yyerror");
     expect(aggregate.message).toContain("table_name=progressive_worker_hub_receipts");
     expect(aggregate.message).toContain('actual="unsettled-reports"; expected="eligible"');
     expect(aggregate.message).toContain('actual=object(outcome="unsettled-reports", reports=70; contents redacted)');
@@ -4204,6 +4225,14 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
       expect(error.message).not.toContain(privateText);
       expect(error.message).not.toContain("postgresql://");
       expect(error).not.toHaveProperty("cause");
+    }
+    for (const invalid of [privateText, "1 " + privateText, -1, 0, 1.5, "1e3", "9".repeat(11)]) {
+      const redacted = failedRenderFailure("unsafe PostgreSQL diagnostics", Object.assign(new Error(privateText), {
+        position: invalid, internal_position: invalid, line: invalid,
+        file: "/private/" + privateText + ".c", routine: privateText,
+      }));
+      for (const field of ["position=", "internal_position=", "line=", "file=", "routine=", privateText])
+        expect(redacted.message).not.toContain(field);
     }
     const cyclic = Object.assign(new Error(privateText), { cause: null as unknown, actual: [privateText] });
     cyclic.cause = cyclic;
