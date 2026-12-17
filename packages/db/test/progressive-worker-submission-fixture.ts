@@ -22,6 +22,7 @@ import { submitProgressiveRemoteJob } from "../../../apps/sweeper/src/progressiv
 import { PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS } from "../src/progressive-remote-start";
 import { admitRemoteSolverTick, reconcileRemoteSolverTick } from "../../../apps/sweeper/src/remote-solver";
 import { reconcileProgressiveRemoteWorker } from "../../../apps/sweeper/src/progressive-remote-reconciliation";
+import { engineStorageFixture } from "./engine-storage-fixture";
 
 async function verifyReadinessDeadlines(
   db: DB,
@@ -83,6 +84,9 @@ async function verifyReadinessDeadlines(
           body.decision.expiresAt = new Date(
             Date.parse(body.decision.authorizedAt) + grantMs,
           ).toISOString();
+          // Spend part of the grant in transit, outside the admission permit's
+          // separate 20-second wait. The barrier still tests the exact grant edge.
+          now = Math.floor(grantMs / 2);
           return Response.json(body);
         });
         const submitPolar = vi.fn(async () => ({
@@ -96,7 +100,8 @@ async function verifyReadinessDeadlines(
             application_source_sha256: analysisContentHash({ fixture: executionId }),
           },
         }));
-        const submissionEngine = { submitPolar } as unknown as EngineClient;
+        const storage = engineStorageFixture();
+        const submissionEngine = { submitPolar, ...storage } as unknown as EngineClient;
         const submit = () => submitProgressiveRemoteJob(
           delayed, submissionEngine, executionId, shortAuthorization,
         );
@@ -115,6 +120,7 @@ async function verifyReadinessDeadlines(
             expired ? (readiness === 2 ? "observe" : "stop_required") : "submitted",
           );
           expect(submitPolar).toHaveBeenCalledTimes(expired ? 0 : 1);
+          expect(storage.maintenanceDisk).toHaveBeenCalledTimes(readiness === 3 ? 1 : 0);
           const intents = await connection.execute(sql`
             SELECT assignment_signature, "authorization" FROM progressive_worker_submission_intents
             WHERE sim_job_id = ${executionId}::uuid
@@ -224,7 +230,8 @@ export async function verifyProgressiveWorkerSubmission(
       },
     };
   });
-  const engine = { submitPolar: engineSubmit } as unknown as EngineClient;
+  const storage = engineStorageFixture();
+  const engine = { submitPolar: engineSubmit, ...storage } as unknown as EngineClient;
   const authorization = vi.fn<typeof fetch>(async (url, options) => {
     expect(String(url)).toContain(
       `/progressive-executions/${executionId}/start`,
@@ -432,6 +439,7 @@ export async function verifyProgressiveWorkerSubmission(
       ]);
     }
     expect(engineSubmit).toHaveBeenCalledTimes(1);
+    expect(storage.maintenanceDisk).toHaveBeenCalled();
     expect(engineSubmit.mock.calls[0]?.[0]).toEqual(envelope.request);
     expect(await solverQueuePressure(db, { jobIds: [executionId] })).toBe(
       remoteCpuBudget,
