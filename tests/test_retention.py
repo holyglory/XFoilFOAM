@@ -1354,10 +1354,12 @@ def test_preserved_solver_samples_current_force_coefficient_generation(tmp_path)
         _preserved_solver_tree(root, Path("cases/foil/transient_a2"))
 
 
-@pytest.mark.parametrize("mode", ["no-media", "rans-images", "urans-images", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-foreign-method", "urans-foreign-solver"])
+@pytest.mark.parametrize("mode", ["no-media", "rans-images", "rans-original-images", "urans-images", "urans-all-media", "urans-all-media-typed", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-foreign-method", "urans-foreign-solver"])
 def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, monkeypatch, mode):
     keep_media = mode != "no-media"
     urans = mode.startswith("urans-")
+    mixed_media = mode.startswith("urans-all-media")
+    extended_media = mixed_media or mode == "rans-original-images"
     from datetime import datetime, timezone
     import runpy
     peer = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-engine.py"))
@@ -1379,6 +1381,14 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     members.append({"path": "time_directories/1/p", "byteSize": len(mismatch.read_bytes()), "sha256": sha(b"other")})
     members.append({"path": "openfoam/postProcessing/forceCoeffs/0/coefficient.dat", "byteSize": len(archived), "sha256": sha(archived)})
     members.append({"path": "openfoam/mesh_evidence/log.blockMesh", "byteSize": 3, "sha256": sha(b"log")})
+    archive_members = {
+        **{f"time_directories/{t}/U": archived for t in ("1", "2")},
+        "time_directories/1/p": b"other",
+        "openfoam/postProcessing/forceCoeffs/0/coefficient.dat": archived,
+        "openfoam/mesh_evidence/log.blockMesh": b"log",
+    }
+    if extended_media:
+        members[2]["byteSize"] = len(archive_members["time_directories/1/p"])
     duplicates = [copies[0], force]
     protected = {}
     if urans:
@@ -1392,7 +1402,10 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         ):
             source = _write(post / rel, rel.encode())
             if item:
+                if extended_media and item == "time_directories/1/excluded":
+                    item = "frames/excluded"
                 members.append({"path": item, "byteSize": len(rel), "sha256": sha(rel.encode())})
+                archive_members[item] = rel.encode()
             if deletable:
                 duplicates.append(source)
             else:
@@ -1407,8 +1420,9 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     cache_bytes = b"local-only cache data"
     members.append({"path":"openfoam/postProcessing/historical_cache/member.bin","byteSize":len(cache_bytes),
                     "sha256":sha(cache_bytes)})
+    archive_members["openfoam/postProcessing/historical_cache/member.bin"] = cache_bytes
     proofs, points = [], []
-    retained = {}
+    retained, archives = {}, {}
     for index in (0, 1):
         base = f"a{index}/evidence"
         directory = f"cases/foil/{base}"
@@ -1417,26 +1431,80 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         scaled = folder / "scaled_media/default_v1_zoom2/v8/pressure.png"
         has_images = keep_media and mode != "urans-empty" and (not urans or index == 0)
         pictures = [(original, b"engine image"), (scaled, b"scaled image")]
-        if urans:
+        if urans or mode == "rans-original-images":
             pictures.append((folder / "scaled_media/default_v1_zoom2/v7/pressure.png", b"previous scale"))
+        media = {"instantaneous": {"pressure": f"a{index}/images/pressure.png"} if has_images else {}}
+        media_rows = []
+        if mixed_media and has_images:
+            from airfoilfoam.models import ALL_IMAGE_FIELDS
+            pictures = []
+            media = {key: {} for key in ("instantaneous", "mean", "video")}
+            for field_index, field in enumerate(ALL_IMAGE_FIELDS):
+                for key, kind, role, suffix, mime in (
+                    ("instantaneous", "image", "instantaneous", ".png", "image/png"),
+                    ("mean", "image", "mean", "_mean.png", "image/png"),
+                    ("video", "video", "instantaneous", ".mp4", "video/mp4"),
+                ):
+                    name = field.value + suffix
+                    media[key][field.value] = f"a{index}/images/{name}"
+                    paths = [case / media[key][field.value], *(
+                        folder / f"scaled_media/default_v1_zoom2/{version}/{name}" for version in ("v8", "v7")
+                    )]
+                    for version, path in enumerate(paths):
+                        header = b"\x00\x00\x00\x18ftypmp42" if kind == "video" else b"\x89PNG\r\n\x1a\n"
+                        pictures.append((path, header + f"saved {field.value} {role} {version}".encode()))
+                    # The registered selection can be original or scaled; both
+                    # versions and all original stills/movies must remain local.
+                    registered = paths[field_index % 2]
+                    media_rows.append({
+                        "path": registered.relative_to(root).as_posix(), "field": field.value,
+                        **({"kind": kind, "role": role, "mimeType": mime}
+                           if key != "instantaneous" or mode.endswith("-typed") else {}),
+                        "id": f"00000000-0000-4000-8000-{len(media_rows) + 1:012d}",
+                        "legend": {"mode": "track", "vmin": -1.25, "vmax": 2.75,
+                                   "policy": "default_v1_zoom2", "version": 8, "status": "ready"},
+                    })
         for picture, data in pictures if has_images else ():
             _write(picture, data + str(index).encode())
             retained[picture] = picture.read_bytes()
-        native_images = {"pressure": f"a{index}/images/pressure.png"} if has_images else {}
         solver = case / f"transient_a{index}" if urans else post
         if mode == "urans-foreign-solver" and index == 0:
             solver = case / "transient_a1"
         solver.mkdir(exist_ok=True)
         mf = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
                           "methodKey": "openfoam.urans" if urans and mode != "urans-foreign-method" else "openfoam.rans",
-                          "unsteady": urans and index == 1, "bundleExcludes": ["frames", "time_directories/1/excluded"],
-                          "files": members if not index else [], "media": {"instantaneous": native_images}})
+                          "unsteady": urans and index == 1,
+                          "bundleExcludes": ["frames"] if extended_media else ["frames", "time_directories/1/excluded"],
+                          "files": members if not index else [], "media": media})
         mf_sha = sha(mf.read_bytes())
         upload = f"upload-{index}"
+        bundle = b"gzip"
+        if extended_media:
+            from airfoilfoam.evidence_store import create_tar_zst, verify_local_archive_manifest_members
+            source = tmp_path / "archive-source" / str(index)
+            _write(source / "evidence_manifest.json", mf.read_bytes())
+            bundled = {name: data for name, data in archive_members.items()
+                       if not name.startswith("frames/")} if not index else {}
+            for name, data in bundled.items():
+                _write(source / name, data)
+            archive = tmp_path / f"authenticated-{index}.tar.zst"
+            record = create_tar_zst(source, archive, level=10)
+            verified, count = verify_local_archive_manifest_members(archive, expected_manifest=mf.read_bytes())
+            assert verified == record and count == len(bundled)
+            restored = tmp_path / "archive-restored" / str(index)
+            assert extract_verified_evidence_archive(
+                archive, restored, compression="zstd", expected_manifest=mf.read_bytes(),
+            ) == len(bundled)
+            assert (restored / "evidence_manifest.json").read_bytes() == mf.read_bytes()
+            assert {p.relative_to(restored).as_posix(): p.read_bytes() for p in restored.rglob("*") if p.is_file()} == {
+                "evidence_manifest.json": mf.read_bytes(), **bundled,
+            }
+            bundle = archive.read_bytes()
+        archives[upload] = bundle
         proof = {"directory": directory, "manifestSha256": mf_sha, "manifestByteSize": mf.stat().st_size,
                  "brokeredUploadId": upload, "generation": "18446744073709551614", "receiptHmac": "f" * 64}
         auth = {"jobId": job, "caseSlug": "foil", "evidenceBase": base, "receiptHmac": proof["receiptHmac"],
-                "receipt": {"brokeredUploadId": upload, "remote": {"generation": proof["generation"], "manifestSha256": mf_sha, "storedSha256": sha(b"gzip"), "storedByteSize": 4}}}
+                "receipt": {"brokeredUploadId": upload, "remote": {"generation": proof["generation"], "manifestSha256": mf_sha, "storedSha256": sha(bundle), "storedByteSize": len(bundle)}}}
         _write_json(folder / "brokered_hub_binding.database.json", {"authorization": auth, "schemaVersion": 1, "state": "hub_progressive_custody"})
         intent = {"authorization": auth, "schemaVersion": 1, "kind": "brokered-local-evidence-reclaim-intent",
                   "paths": [], "plannedPathCount": 0, "plannedBytes": 0}
@@ -1444,7 +1512,7 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         _write_json(folder / "brokered_local_reclaim.json", {"authorization": auth, "state": "complete", "schemaVersion": 1, "bytesDeleted": 0, "deletedPaths": [],
                     "intentSha256": sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode())})
         artifacts = [{"path": f"{base}/evidence_manifest.json", "kind": "manifest", "sha256": mf_sha, "byte_size": mf.stat().st_size},
-                     {"path": f"{base}/engine_evidence.tar.zst", "kind": "engine_bundle", "sha256": sha(b"gzip"), "byte_size": 4}]
+                     {"path": f"{base}/engine_evidence.tar.zst", "kind": "engine_bundle", "sha256": sha(bundle), "byte_size": len(bundle)}]
         if not index:
             artifacts.append({"path": f"{base}/{members[0]['path']}", "kind": "time_directory", "sha256": sha(archived), "byte_size": len(archived)})
             artifacts.append({"path": f"{base}/openfoam/mesh_evidence/log.blockMesh", "kind": "mesh_evidence", "sha256": sha(b"log"), "byte_size": 3})
@@ -1454,18 +1522,26 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         if keep_media:
             if urans:
                 proof["regime"] = "urans"
-            registered = original if urans else scaled
-            proof["keepMedia"] = [{"path": registered.relative_to(root).as_posix(), "sha256": sha(retained[registered]),
+            registered = original if urans or mode == "rans-original-images" else scaled
+            proof["keepMedia"] = media_rows if mixed_media else [{"path": registered.relative_to(root).as_posix(), "sha256": sha(retained[registered]),
                                    "byteSize": len(retained[registered]), "field": "pressure"}] if has_images else []
+            for row in media_rows:
+                data = retained[root / row["path"]]
+                row.update(sha256=sha(data), byteSize=len(data), evidenceSha256=mf_sha,
+                           engineUrl=f"/jobs/{job}/files/{row['path']}")
             points[-1]["images"] = {"pressure": "/jobs/" + job + "/files/" + original.relative_to(root).as_posix()} if has_images else {}
+            if mixed_media:
+                points[-1].update({result_key: {field: f"/jobs/{job}/files/cases/foil/{name}"
+                                               for field, name in media.get(manifest_key, {}).items()}
+                                  for manifest_key, result_key in (("instantaneous", "images"), ("mean", "mean_images"), ("video", "video"))})
         proofs.append(proof)
     _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
     status = _write_json(root / "status.json", {"job_id": job, "state": "completed"})
     lockpath = _write(root / ".execute.lock", b"")
     scope = {"keepMedia": keep_media, "nonce": "test-session", "id": job, "helper": sha(native.encode()), "jobsInode": peer["inode"](root.parent),
              "jobInode": peer["inode"](root), "lockInode": peer["inode"](lockpath)}
-    readbacks = [dict(brokeredUploadId=p["brokeredUploadId"], generation=p["generation"], storedSha256=sha(b"gzip"),
-                      storedByteSize=4, verifiedAt=datetime.now(timezone.utc).isoformat()) for p in proofs]
+    readbacks = [dict(brokeredUploadId=p["brokeredUploadId"], generation=p["generation"], storedSha256=sha(archives[p["brokeredUploadId"]]),
+                      storedByteSize=len(archives[p["brokeredUploadId"]]), verifiedAt=datetime.now(timezone.utc).isoformat()) for p in proofs]
     preserve_directory = "cases/foil/transient_a2" if mode in {"urans-preserve-next", "urans-preserve-linked"} else None
     child_id = "adf10a20-1b23-463c-8027-000000000041"
     linked_owner = child_id + "/foil_a12" if mode == "urans-preserve-linked" else None
@@ -1646,7 +1722,7 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         with pytest.raises(ValueError, match="explicitly named"):
             request(peer_scope={"keepMedia":False})
         bad = [{**proofs[0], "keepMedia": [{**proofs[0]["keepMedia"][0], "path":
-                proofs[0]["keepMedia"][0]["path"].replace("pressure.png", "vorticity.png")}]}, proofs[1]]
+                proofs[0]["keepMedia"][0]["path"].rsplit("/", 1)[0] + "/unowned.png"}, *proofs[0]["keepMedia"][1:]]}, proofs[1]]
         assert "owner" in refused(bad)
         symlink = next(iter(retained)).parent / "other.png"
         symlink.symlink_to(next(iter(retained)))
@@ -1705,6 +1781,154 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     assert plan["state"] == "planned" and plan["files"] == len(duplicates)
     assert plan["bytes"] == sum(p.stat().st_size for p in duplicates)
     assert all(p.is_file() for p in copies)
+    # Compute the old fingerprint independently, including its original absent
+    # kind/role/MIME keys. Adding support must not rewrite historical receipts.
+    working_rows = [[p.relative_to(root).as_posix(), sha(p.read_bytes()), p.stat().st_size]
+                    for p in sorted(duplicates)]
+    media_rows = [{"path": p.relative_to(root).as_posix(), "sha256": sha(data), "byteSize": len(data)}
+                  for p, data in sorted(retained.items())]
+    fingerprint = [proofs, working_rows, media_rows] if keep_media else [proofs, working_rows]
+    assert plan["plan"] == sha(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode())
+    if keep_media and not mixed_media:
+        assert all(set(row) == {"path", "sha256", "byteSize", "field"} for p in proofs for row in p["keepMedia"])
+    protected_bytes = {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+                       and p not in duplicates and p != lockpath}
+    signed_proofs = json.dumps(proofs, sort_keys=True)
+    http_before = {}
+    if extended_media:
+        from airfoilfoam.api import main as api_main
+        monkeypatch.setattr(api_main, "get_settings", lambda: settings)
+        client = TestClient(api_main.create_app())
+        before_reads = _retention_snapshot(root)
+        for path, data in retained.items():
+            url = f"/jobs/{job}/files/{path.relative_to(root).as_posix()}"
+            response = client.get(url)
+            mime = "video/mp4" if path.suffix == ".mp4" else "image/png"
+            assert response.status_code == 200 and response.content == data
+            assert response.headers["content-type"] == mime
+            assert int(response.headers["content-length"]) == len(data)
+            http_before[url] = (response.content, mime)
+        assert _retention_snapshot(root) == before_reads
+        for row in proofs[0]["keepMedia"]:
+            url = f"/jobs/{job}/files/{row['path']}"
+            assert (len(http_before[url][0]), sha(http_before[url][0])) == (row["byteSize"], row["sha256"])
+    if mixed_media:
+        assert len(proofs[0]["keepMedia"]) == 24 and len(retained) == 72
+        assert len(points[0]["images"]) == len(points[0]["mean_images"]) == len(points[0]["video"]) == 8
+        assert plan["mediaFiles"] == media_rows
+
+        def untouched_refusal(proof_list=proofs, **kwargs):
+            before = _retention_snapshot(root)
+            detail = refused(proof_list, plan=plan["plan"], **kwargs)
+            assert _retention_snapshot(root) == before
+            assert all(p.is_file() for p in duplicates)
+            return detail
+
+        mean = next(i for i, row in enumerate(proofs[0]["keepMedia"]) if row.get("role") == "mean")
+        video = next(i for i, row in enumerate(proofs[0]["keepMedia"]) if row.get("kind") == "video")
+        for target, key, value, message in (
+            (mean, "kind", "video", "unknown or incomplete"),
+            (mean, "role", "instantaneous", "registered media roles differ"),
+            (mean, "mimeType", "video/mp4", "unknown or incomplete"),
+            (video, "role", "mean", "unknown or incomplete"),
+            (video, "mimeType", "image/png", "unknown or incomplete"),
+            (video, "kind", "unknown", "unknown or incomplete"),
+            (video, "currentImage", {"id": "another-attempt"}, "not the exact current attempt"),
+            (video, "byteSize", True, "invalid retained media content identity"),
+            (video, "byteSize", 0, "invalid retained media content identity"),
+            (video, "byteSize", proofs[0]["keepMedia"][video]["byteSize"] + 1, "retained media bytes"),
+            (video, "sha256", "0" * 64, "retained media bytes"),
+            (mean, "path", proofs[0]["keepMedia"][video]["path"], "different or duplicate owner"),
+        ):
+            bad = json.loads(json.dumps(proofs))
+            bad[0]["keepMedia"][target][key] = value
+            assert message in untouched_refusal(bad), (target, key)
+        for key in ("kind", "role", "mimeType"):
+            bad = json.loads(json.dumps(proofs))
+            del bad[0]["keepMedia"][mean][key]
+            assert "unknown or incomplete" in untouched_refusal(bad)
+        for target in (mean, video):
+            bad = json.loads(json.dumps(proofs))
+            for key in ("kind", "role", "mimeType"):
+                del bad[0]["keepMedia"][target][key]
+            assert "registered media roles differ" in untouched_refusal(bad)
+        bad = json.loads(json.dumps(proofs))
+        bad[0]["keepMedia"][-1] = dict(bad[0]["keepMedia"][0])
+        assert "duplicate owner" in untouched_refusal(bad)
+        bad = json.loads(json.dumps(proofs))
+        bad[0]["keepMedia"].pop(video)
+        assert "registered image fields differ" in untouched_refusal(bad)
+        bad = json.loads(json.dumps(proofs))
+        bad[0]["keepMedia"][video]["id"] = "00000000-0000-4000-8000-000000000099"
+        assert "job changed after preflight" in untouched_refusal(bad)
+        for key in ("mode", "vmin", "vmax", "version", "policy", "status"):
+            bad = json.loads(json.dumps(proofs))
+            bad[0]["keepMedia"][mean]["legend"][key] = "changed"
+            assert "job changed after preflight" in untouched_refusal(bad)
+        for key in ("mean_images", "video"):
+            saved = points[0].pop(key)
+            _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
+            assert "registered image fields differ" in untouched_refusal()
+            points[0][key] = saved
+        _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
+        for path in (case / "a0/images/velocity_magnitude_mean.png",
+                     case / "a0/images/velocity_magnitude.mp4",
+                     case / "a0/evidence/scaled_media/default_v1_zoom2/v8/velocity_magnitude.mp4",
+                     case / "a0/evidence/scaled_media/default_v1_zoom2/v7/velocity_magnitude_mean.png"):
+            data = retained[path]
+            for replacement in (None, b"", b"X" + data[1:]):
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                untouched_refusal()
+                path.write_bytes(data)
+        alias = case / "a0/images/unregistered-hardlink.mp4"
+        os.link(case / "a0/images/velocity_magnitude.mp4", alias)
+        assert "not a distinct regular file" in untouched_refusal()
+        alias.unlink()
+        for name in ("unregistered.mp4", "pressure_mean.mp4", "velocity_magnitude_mean.png"):
+            extra = _write(case / "a1/images" / name, b"unregistered saved media")
+            assert "unaccounted local media" in untouched_refusal()
+            extra.unlink()
+            extra.parent.rmdir()
+        for key, value in (("storedSha256", "0" * 64), ("storedByteSize", readbacks[0]["storedByteSize"] + 1),
+                           ("verifiedAt", "2000-01-01T00:00:00+00:00")):
+            assert "fresh complete object readback differs" in untouched_refusal(objects=[{**readbacks[0], key: value}, readbacks[1]])
+        manifest_path = case / "a0/evidence/evidence_manifest.json"
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_path.write_bytes(manifest_bytes + b" ")
+        assert "manifest size differs" in untouched_refusal()
+        manifest_path.write_bytes(manifest_bytes)
+        if mode == "urans-all-media":
+            # Sparse allocation reaches the existing byte cap without reading
+            # or allocating a 128 MiB media fixture.
+            large = root / proofs[0]["keepMedia"][video]["path"]
+            with large.open("wb") as stream:
+                stream.truncate(128 * 1024**2 + 1)
+            assert "bounded byte budget" in refused(plan=plan["plan"])
+            assert all(p.is_file() for p in duplicates)
+            large.write_bytes(retained[large])
+            extra_versions = []
+            for version in range(9, 28):
+                for row in proofs[0]["keepMedia"]:
+                    extra_versions.append(_write(case / f"a0/evidence/scaled_media/default_v1_zoom2/v{version}" / Path(row["path"]).name))
+            assert "media inventory exceeds the bounded job proof" in untouched_refusal()
+            for extra in extra_versions:
+                extra.unlink()
+            for directory in {p.parent for p in extra_versions}:
+                directory.rmdir()
+            # Registered rows are bounded independently of physical variants.
+            too_many, too_many_points = [], []
+            for index in range(11):
+                too_many.append(json.loads(json.dumps(proofs[0]).replace("a0/", f"a{index}/")))
+                too_many_points.append(json.loads(json.dumps(points[0]).replace("a0/", f"a{index}/")))
+            _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": too_many_points}]})
+            assert "registered media inventory exceeds the bounded job proof" in refused(too_many)
+            assert all(p.is_file() for p in duplicates)
+            _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
+        # Restore the original serialization too, not just equivalent maps.
+        _write(root / "result.json", protected_bytes[root / "result.json"])
     if keep_media:
         assert {f["path"] for f in plan["mediaFiles"]} == {p.relative_to(root).as_posix() for p in retained}
         assert set(plan["workingPaths"]) == {p.relative_to(root).as_posix() for p in duplicates}
@@ -1755,12 +1979,33 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
             measured["receiptAllocatedBytes"] - measured["directoryAllocatedDelta"])
     assert not copies[0].exists() and copies[1].read_bytes() == archived
     assert other.is_file() and mismatch.is_file() and (root / "result.json").is_file()
+    assert all(p.read_bytes() == data for p, data in protected_bytes.items())
+    receipt_file = root / "closed_progressive_duplicate_files.complete.json"
+    receipt_bytes = receipt_file.read_bytes()
+    expected_receipt = {"job_id": job, "plan": plan["plan"], "bytes": plan["bytes"], "files": plan["files"]}
+    assert json.loads(receipt_bytes) == expected_receipt
+    assert json.loads((root / "closed_progressive_duplicate_files.intent.json").read_bytes())["files"] == working_rows
     replay = request()
     assert replay.pop("allocation")["fileAllocatedBytes"] == measured["fileAllocatedBytes"]
     assert replay == {**plan, "replayed": True}
     retry = request(plan=plan["plan"])
     retry.pop("allocation")
     assert retry == {**plan, "state": "reclaimed", "replayed": True}
+    assert receipt_file.read_bytes() == receipt_bytes
+    assert json.dumps(proofs, sort_keys=True) == signed_proofs
+    if extended_media:
+        before_reads = _retention_snapshot(root)
+        for url, (data, mime) in http_before.items():
+            response = client.get(url)
+            assert response.status_code == 200 and response.content == data, url
+            assert response.headers["content-type"] == mime
+            assert int(response.headers["content-length"]) == len(data)
+            assert sha(response.content) == sha(data)
+        # Reading any original/mean/movie/old-scale URL must only read stored
+        # bytes; it must not render or repair evidence while the user opens it.
+        assert _retention_snapshot(root) == before_reads
+        assert all((tmp_path / f"authenticated-{index}.tar.zst").read_bytes() == archives[f"upload-{index}"]
+                   for index in (0, 1))
     if keep_media:
         assert all(p.read_bytes()==data for p,data in retained.items())
         assert (case / "constant/polyMesh").is_symlink()
