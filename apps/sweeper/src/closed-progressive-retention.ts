@@ -102,6 +102,33 @@ export interface ClosedProgressiveReclaimResponse {
   files: number;
 }
 
+/** A separate native plan; it never replaces ordinary working-file custody. */
+export interface ClosedTerminalRankScratchResponse extends Omit<ClosedProgressiveReclaimResponse, "preservedSolver"> {
+  version: 1;
+  purpose: "closed-hz-terminal-rank-scratch-v1";
+  status: "planned" | "reclaimed";
+  preservedSolver: { directory: string };
+  rankScratchPaths: string[];
+  workingPathsSha256: string;
+  plannedAllocatedBytes: number;
+  remainingFiles: number;
+  unlinkedAllocatedBytesThisRun?: number;
+}
+
+/** A post-close rank plan consumes only the completed ordinary retention
+ * receipt. It never owns a preserved solver or changes that receipt. */
+export interface ClosedPostCloseRankScratchResponse extends Omit<ClosedProgressiveReclaimResponse, "preservedSolver"> {
+  version: 2;
+  purpose: "closed-hz-post-close-rank-scratch-v1";
+  status: "planned" | "reclaimed";
+  ordinaryPlanSha256: string;
+  rankScratchPaths: string[];
+  workingPathsSha256: string;
+  plannedAllocatedBytes: number;
+  remainingFiles: number;
+  unlinkedAllocatedBytesThisRun?: number;
+}
+
 export interface ClosedProgressiveBackend {
   restoreArchive?(job: string, manifest: ClosedProgressiveManifest, remote: ProgressiveEvidenceCustodyReceipt["remote"],
                   body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<VerifiedArchiveRestore>;
@@ -112,6 +139,20 @@ export interface ClosedProgressiveBackend {
     readbacks?: ClosedProgressiveReadback[],
     signal?: AbortSignal,
   ): Promise<ClosedProgressiveReclaimResponse>;
+  reclaimClosedTerminalRankScratch?(
+    jobId: string,
+    manifests: ClosedProgressiveManifest[],
+    expectedPlan?: string,
+    readbacks?: ClosedProgressiveReadback[],
+    signal?: AbortSignal,
+  ): Promise<ClosedTerminalRankScratchResponse>;
+  reclaimClosedPostCloseRankScratch?(
+    jobId: string,
+    manifests: ClosedProgressiveManifest[],
+    expectedPlan?: string,
+    readbacks?: ClosedProgressiveReadback[],
+    signal?: AbortSignal,
+  ): Promise<ClosedPostCloseRankScratchResponse>;
 }
 
 type KeptImage = {
@@ -1169,11 +1210,7 @@ async function record(
       AND (strip_report->${field}::text)#>>'{automaticVerification,state}' IS DISTINCT FROM 'awaiting-readback'`);
 }
 
-export async function closedProgressiveJob(
-  db: DB,
-  engine: ClosedProgressiveBackend,
-  id: string,
-  options: {
+type ClosedProgressiveOptions = {
     now: Date;
     ageMs: number;
     timeoutMs: number;
@@ -1188,12 +1225,619 @@ export async function closedProgressiveJob(
     keepMedia?: boolean;
     historicalRaw?: boolean;
     preserveSolver?: string;
+    terminalRanks?: boolean;
+    postCloseRanks?: boolean;
+    ordinaryPlan?: string;
+    standaloneSibling?: boolean;
     linkedContinuation?: string;
     expectedMediaSha256?: string;
     expectedPlan?: string;
     signal?: AbortSignal;
-  },
+};
+
+type CompletedSiblingFiles = {
+  complete: true; outcome: string; planSha256: string; scientificSha256: string; mediaSha256: string;
+  files: number; bytes: number; verifiedArchives: number; preservedSolver: PreservedSolver;
+  registeredTerminalPromise?: RegisteredStop; registeredTerminalPromiseSha256?: string;
+};
+type TerminalRankJobResult = {
+  terminalRanks: true; siblingPlanSha256: string; plan: ClosedTerminalRankScratchResponse;
+  points: ScientificPoint[]; readbacks: ClosedProgressiveReadback[];
+  scientificSha256: string; mediaSha256: string; keptMediaRows: KeptImage[];
+  registeredTerminalPromise?: RegisteredStop; registeredTerminalPromiseSha256?: string;
+  allocation?: ClosedProgressiveReclaimResponse["allocation"]; settled: boolean;
+};
+
+type PostCloseRankJobResult = {
+  postCloseRanks: true; ordinaryPlanSha256: string; plan: ClosedPostCloseRankScratchResponse;
+  points: ScientificPoint[]; readbacks: ClosedProgressiveReadback[];
+  scientificSha256: string; mediaSha256: string; keptMediaRows: KeptImage[];
+  allocation?: ClosedProgressiveReclaimResponse["allocation"]; settled: boolean;
+};
+
+function checkTerminalRankPlan(plan: ClosedTerminalRankScratchResponse, id: string, directory: string,
+  manifests: ClosedProgressiveManifest[], state: "planned" | "reclaimed") {
+  checkReceipt({job_id:plan.job_id,state:plan.state,plan:plan.plan,files:plan.files,bytes:plan.bytes}, id, state);
+  const solvers = new Set(manifests.map(m => m.directory.replace(/\/a([0-9]+)\/evidence$/, "/transient_a$1")));
+  if (plan.version !== 1 || plan.purpose !== "closed-hz-terminal-rank-scratch-v1" || plan.status !== state ||
+      plan.state !== state || !plan.files || !plan.bytes || plan.files > 100_000 ||
+      canonicalAnalysisJson(plan.preservedSolver) !== canonicalAnalysisJson({directory}) ||
+      !/^[a-f0-9]{64}$/.test(plan.workingPathsSha256) ||
+      !Number.isSafeInteger(plan.plannedAllocatedBytes) || plan.plannedAllocatedBytes < 0 ||
+      !Number.isSafeInteger(plan.remainingFiles) || plan.remainingFiles < 0 || plan.remainingFiles > plan.files ||
+      !Array.isArray(plan.rankScratchPaths) || !plan.rankScratchPaths.length || plan.rankScratchPaths.length > manifests.length * 16 ||
+      (plan.unlinkedAllocatedBytesThisRun !== undefined && (!Number.isSafeInteger(plan.unlinkedAllocatedBytesThisRun) ||
+        plan.unlinkedAllocatedBytesThisRun < 0 || plan.unlinkedAllocatedBytesThisRun > plan.plannedAllocatedBytes)))
+    throw Error("Invalid terminal-rank scratch plan");
+  let previous = "";
+  for (const prefix of plan.rankScratchPaths) {
+    const match = typeof prefix === "string" && /^(cases\/[A-Za-z0-9_.-]+\/transient_a(?:0|[1-9][0-9]*))\/processor(0|[1-9][0-9]?)\/$/.exec(prefix);
+    if (!match || prefix <= previous || !solvers.has(match[1]!) || match[1] === directory || Number(match[2]) >= 16)
+      throw Error("Terminal-rank paths differ from the signed ordinary siblings");
+    previous = prefix;
+  }
+  if (plan.workingPaths !== undefined) {
+    if (!Array.isArray(plan.workingPaths) || plan.workingPaths.length !== plan.files || plan.files > 128)
+      throw Error("Incomplete terminal-rank path projection");
+    previous = "";
+    for (const path of plan.workingPaths) {
+      if (typeof path !== "string" || path <= previous || path.includes("\\") ||
+          path.split("/").some(p => !p || p === "." || p === "..") ||
+          !plan.rankScratchPaths.some(prefix => path.startsWith(prefix)))
+        throw Error("Invalid terminal-rank working path");
+      previous = path;
+    }
+    if (createHash("sha256").update(JSON.stringify(plan.workingPaths)).digest("hex") !== plan.workingPathsSha256)
+      throw Error("Terminal-rank path digest differs");
+  } else if (plan.files <= 128) {
+    throw Error("Small terminal-rank plan omitted its exact paths");
+  }
+  if (state === "reclaimed" && plan.remainingFiles !== 0)
+    throw Error("Terminal-rank removal is incomplete");
+}
+
+function checkPostCloseRankPlan(plan: ClosedPostCloseRankScratchResponse, id: string,
+  ordinaryPlan: string, manifests: ClosedProgressiveManifest[], state: "planned" | "reclaimed") {
+  checkReceipt({job_id:plan.job_id,state:plan.state,plan:plan.plan,files:plan.files,bytes:plan.bytes}, id, state);
+  const solvers = new Set(manifests.map(m => m.directory.replace(/\/a([0-9]+)\/evidence$/, "/transient_a$1")));
+  if (plan.version !== 2 || plan.purpose !== "closed-hz-post-close-rank-scratch-v1" || plan.status !== state ||
+      plan.state !== state || plan.ordinaryPlanSha256 !== ordinaryPlan ||
+      !/^[a-f0-9]{64}$/.test(plan.ordinaryPlanSha256) ||
+      Object.prototype.hasOwnProperty.call(plan, "preservedSolver") ||
+      !Number.isSafeInteger(plan.files) || plan.files < 0 || plan.files > 100_000 ||
+      !Number.isSafeInteger(plan.bytes) || plan.bytes < 0 ||
+      !/^[a-f0-9]{64}$/.test(plan.workingPathsSha256) ||
+      !Number.isSafeInteger(plan.plannedAllocatedBytes) || plan.plannedAllocatedBytes < 0 ||
+      !Number.isSafeInteger(plan.remainingFiles) || plan.remainingFiles < 0 || plan.remainingFiles > plan.files ||
+      !Array.isArray(plan.rankScratchPaths) || plan.rankScratchPaths.length > manifests.length * 16 ||
+      (plan.unlinkedAllocatedBytesThisRun !== undefined && (!Number.isSafeInteger(plan.unlinkedAllocatedBytesThisRun) ||
+        plan.unlinkedAllocatedBytesThisRun < 0 || plan.unlinkedAllocatedBytesThisRun > plan.plannedAllocatedBytes)))
+    throw Error("Invalid post-close rank scratch plan");
+  let previous = "";
+  for (const prefix of plan.rankScratchPaths) {
+    const match = typeof prefix === "string" && /^(cases\/[A-Za-z0-9_.-]+\/transient_a(?:0|[1-9][0-9]*))\/processor(0|[1-9][0-9]?)\/$/.exec(prefix);
+    if (!match || prefix <= previous || !solvers.has(match[1]!) || Number(match[2]) >= 16)
+      throw Error("Post-close rank paths differ from the signed ordinary URANS family");
+    previous = prefix;
+  }
+  if (plan.workingPaths !== undefined) {
+    if (!Array.isArray(plan.workingPaths) || plan.workingPaths.length !== plan.files || plan.files > 128)
+      throw Error("Incomplete post-close rank path projection");
+    previous = "";
+    for (const path of plan.workingPaths) {
+      if (typeof path !== "string" || path <= previous || path.includes("\\") ||
+          path.split("/").some(p => !p || p === "." || p === "..") ||
+          !plan.rankScratchPaths.some(prefix => path.startsWith(prefix)))
+        throw Error("Invalid post-close rank working path");
+      previous = path;
+    }
+    if (createHash("sha256").update(JSON.stringify(plan.workingPaths)).digest("hex") !== plan.workingPathsSha256)
+      throw Error("Post-close rank path digest differs");
+  } else if (plan.files <= 128) {
+    throw Error("Small post-close rank plan omitted its exact paths");
+  }
+  if (state === "reclaimed" && plan.remainingFiles !== 0)
+    throw Error("Post-close rank removal is incomplete");
+}
+
+/** Includes path-owned rows with broken/foreign ownership and packed histories.
+ * Relative paths are meaningful only in their recorded job/result scope. */
+async function terminalRankReferences(db: DB, id: string, prefixes: string[], lock = false,
+  allowIndexedWorkingRead = false) {
+  const indexedWorkingRead = allowIndexedWorkingRead ? sql`false` :
+    sql`coalesce(r.strip_report->'closedWorkingFileRead','{}'::jsonb)<>'{}'::jsonb`;
+  const registeredReaders = sql`EXISTS(SELECT FROM sim_jobs r WHERE
+    (r.id=${id}::uuid AND (coalesce(r.strip_report->'closedProcessorFileRead','{}'::jsonb)<>'{}'::jsonb
+      OR ${indexedWorkingRead}
+      OR coalesce(r.strip_report->'processorRegistered','false'::jsonb)<>'false'::jsonb))
+    OR (r.id<>${id}::uuid AND (position(${id} in coalesce(r.strip_report->'closedProcessorFileRead','{}'::jsonb)::text)>0
+      OR position(${id} in coalesce(r.strip_report->'closedWorkingFileRead','{}'::jsonb)::text)>0)))`;
+  if (!prefixes.length) {
+    const [guard] = await db.execute(sql`SELECT ${registeredReaders} AS readers`);
+    if (guard?.readers !== false) throw Error("Terminal-rank paths have registered processor or shared reader references");
+    return;
+  }
+  const tables = ["result_media", "solver_evidence_artifacts", "field_render_cache", "remote_asset_references",
+    "result_media_storage_bindings", "result_media_storage_uploads", "result_media_blobs",
+    "solver_evidence_blobs", "solver_evidence_archives", "solver_evidence_artifact_members",
+    "solver_evidence_orphan_quarantines", "solver_evidence_incomplete_quarantines",
+    "results", "result_attempts", "force_history", "solver_history_archives", "result_history_archives",
+    "attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections",
+    "result_history_subtree_refs", "result_media_recovery_receipts", "progressive_historical_raw_archives"];
+  const attempts = sql`SELECT id::text FROM result_attempts WHERE sim_job_id=${id}::uuid OR engine_job_id=${id}`;
+  const root = "jobs/" + id + "/";
+  const scopes = sql`WITH rank_attempts AS MATERIALIZED(
+      SELECT id,result_id FROM result_attempts WHERE sim_job_id=${id}::uuid OR engine_job_id=${id}
+    ), rank_media AS MATERIALIZED(
+      SELECT id FROM result_media WHERE result_attempt_id IN (SELECT id FROM rank_attempts) OR storage_key LIKE ${root + "%"}
+    ), rank_artifacts AS MATERIALIZED(
+      SELECT id FROM solver_evidence_artifacts WHERE result_attempt_id IN (SELECT id FROM rank_attempts)
+        OR engine_job_id=${id} OR storage_key LIKE ${root + "%"}
+    ), rank_archives AS MATERIALIZED(
+      SELECT id,blob_id FROM solver_evidence_archives WHERE result_attempt_id IN (SELECT id FROM rank_attempts)
+        OR source_artifact_id IN (SELECT id FROM rank_artifacts)
+    ), rank_ids AS MATERIALIZED(
+      SELECT id::text AS id FROM rank_attempts UNION SELECT result_id::text FROM rank_attempts
+      UNION SELECT id::text FROM rank_media UNION SELECT id::text FROM rank_artifacts
+      UNION SELECT id::text FROM rank_archives UNION SELECT blob_id::text FROM rank_archives
+      UNION SELECT blob_id::text FROM result_media_storage_bindings WHERE result_media_id IN (SELECT id FROM rank_media)
+      UNION SELECT id::text FROM attempt_evidence_archives WHERE result_attempt_id IN (SELECT id FROM rank_attempts)
+      UNION SELECT id::text FROM solver_history_archives WHERE result_id IN (SELECT result_id FROM rank_attempts)
+      UNION SELECT id::text FROM result_history_archives WHERE result_id IN (SELECT result_id FROM rank_attempts)
+    )`;
+  const owned = sql`(to_jsonb(r)->>'sim_job_id'=${id} OR to_jsonb(r)->>'engine_job_id'=${id}
+    OR to_jsonb(r)->>'source_engine_job_id'=${id} OR to_jsonb(r)->>'parent_job_id'=${id}
+    OR EXISTS(SELECT FROM jsonb_each_text(to_jsonb(r)) entry(key,value)
+      WHERE entry.key IN ('id','result_id','result_attempt_id','source_result_attempt_id','source_attempt_id',
+        'artifact_id','source_artifact_id','archive_id','source_archive_id','blob_id','result_media_id',
+        'continue_from_result_id','latest_result_attempt_id','diagnostic_attempt_id') AND entry.value IN (SELECT id FROM rank_ids)))`;
+  const referenced = sql`EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(prefixes)}::jsonb) p(prefix)
+    WHERE position((${root}||rtrim(p.prefix,'/')) in to_jsonb(r)::text)>0
+      OR position((${root + "files/"}||rtrim(p.prefix,'/')) in to_jsonb(r)::text)>0
+      OR (${owned} AND position(rtrim(p.prefix,'/') in to_jsonb(r)::text)>0))`;
+  if (lock) {
+    // The job/result/attempt locks prevent new claims via their existing FK
+    // and registration protocols. Hold existing dependency rows as well.
+    const dependencies = [...tables,"progressive_worker_reports","progressive_worker_evidence_attempts",
+      "progressive_worker_hub_receipts","progressive_worker_archive_receipts","progressive_worker_archive_reclaims",
+      "progressive_cfd_attempts","progressive_worker_evidence_delivery_claims","progressive_cfd_budget_extensions",
+      "sim_jobs","sim_urans_requests","sim_urans_verify_queue","sim_precalc_obligation_attempts",
+      "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+      "progressive_cfd_recovery_plans"];
+    await db.execute(sql`${scopes}, ${sql.join(dependencies.map((table, i) => sql`${sql.identifier("rank_held_" + i)} AS MATERIALIZED
+      (SELECT 1 FROM ${sql.identifier(table)} r WHERE ${owned} OR ${referenced} FOR SHARE OF r)`), sql`, `)}
+      SELECT ${sql.join(dependencies.map((_, i) => sql`(SELECT count(*) FROM ${sql.identifier("rank_held_" + i)})`), sql`, `)}`);
+    await db.execute(sql`WITH held AS MATERIALIZED(SELECT id FROM sim_precalc_obligations
+      WHERE id IN (SELECT obligation_id FROM sim_precalc_obligation_attempts WHERE result_attempt_id::text IN (${attempts}))
+      FOR SHARE) SELECT count(*) FROM held`);
+    await db.execute(sql`SELECT unit.id FROM progressive_cfd_recovery_plans recovery
+      JOIN progressive_cfd_units unit ON unit.id=recovery.unit_id JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id
+      JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+      WHERE recovery.parent_job_id=${id}::uuid FOR SHARE OF unit,work,generation,epoch,campaign`);
+  }
+  const [guard] = await db.execute(sql`${scopes} SELECT ${sql.join(tables.map(table => sql`EXISTS
+    (SELECT FROM ${sql.identifier(table)} r WHERE ${referenced})`), sql` OR `)} AS referenced,
+    (${registeredReaders} OR EXISTS(SELECT FROM sim_jobs r WHERE ${referenced} AND r.id<>${id}::uuid)) AS readers`);
+  if (guard?.referenced !== false || guard.readers !== false)
+    throw Error("Terminal-rank paths have registered processor, shared reader, media, evidence or history references");
+}
+
+type CompletedOrdinaryFiles = {
+  complete: true; outcome: "duplicate-files"; planSha256: string; scientificSha256: string;
+  mediaSha256: string; files: number; bytes: number; verifiedArchives: number;
+};
+type ClosedWorkingFileRead = {
+  version: 1; plan: string; filesSha256: string; workerInstance: string; assignment: string;
+  files: number; bytes: number;
+  sources: Array<{upload: string; directory: string; generation: string; manifest: string}>;
+};
+
+function checkClosedWorkingFileRead(read: unknown, saved: CompletedOrdinaryFiles,
+  archives: Archive[], ordinaryPlan: string) {
+  if (!read || typeof read !== "object" || Array.isArray(read))
+    throw Error("Post-close ranks require the prior indexed working-file read");
+  const value = read as Partial<ClosedWorkingFileRead>;
+  if (value.version !== 1 || value.plan !== ordinaryPlan || !/^[a-f0-9]{64}$/.test(value.filesSha256 ?? "") ||
+      typeof value.workerInstance !== "string" || !value.workerInstance ||
+      typeof value.assignment !== "string" || !/^[a-f0-9]{64}$/.test(value.assignment) ||
+      !Number.isSafeInteger(value.files) || value.files !== saved.files ||
+      !Number.isSafeInteger(value.bytes) || value.bytes !== saved.bytes ||
+      !Array.isArray(value.sources) || value.sources.length !== archives.length ||
+      value.sources.some(source => !source || typeof source !== "object" ||
+        typeof source.upload !== "string" || !source.upload ||
+        typeof source.directory !== "string" ||
+        !/^cases\/[A-Za-z0-9_.-]+\/a(?:0|[1-9][0-9]*)\/evidence$/.test(source.directory) ||
+        typeof source.generation !== "string" || !/^[1-9][0-9]{0,19}$/.test(source.generation) ||
+        typeof source.manifest !== "string" || !/^[a-f0-9]{64}$/.test(source.manifest)))
+    throw Error("Post-close indexed working-file read is incomplete or changed");
+  const expected = archives.map(a => ({
+    upload: a.manifest.brokeredUploadId,
+    directory: a.manifest.directory,
+    generation: a.remote.generation,
+    manifest: a.manifest.manifestSha256,
+  }));
+  if (canonicalAnalysisJson(value.sources) !== canonicalAnalysisJson(expected))
+    throw Error("Post-close indexed working-file sources differ from signed ordinary archives");
+}
+
+/** Explicit standalone operation only. Reuse the unchanged completed sibling
+ * verifier, finish all remote reads, then fence and revalidate the native apply. */
+async function closedTerminalRankScratch(db: DB, engine: ClosedProgressiveBackend, id: string,
+  options: ClosedProgressiveOptions): Promise<TerminalRankJobResult> {
+  const sha = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  const same = (a: unknown, b: unknown) => a === undefined || b === undefined ? a === b : canonicalAnalysisJson(a) === canonicalAnalysisJson(b);
+  const directory = options.preserveSolver;
+  if (options.terminalRanks !== true || options.standaloneSibling !== true || options.keepMedia !== true ||
+      options.historicalRaw || options.linkedContinuation !== undefined || options.automatic || options.registerCompletedRead ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ||
+      !directory || !/^cases\/[A-Za-z0-9_.-]+\/transient_a[0-9]+$/.test(directory) ||
+      directory.split("/").some(p => p === "." || p === "..") || !engine.reclaimClosedTerminalRankScratch)
+    throw Error("Terminal ranks require an explicit standalone named ordinary sibling scope");
+  if ((options.verifyCompleted && (!options.inspect || !sha(options.expectedPlan))) ||
+      (!options.inspect && (!sha(options.expectedPlan) || !sha(options.expectedScientificSha256) || !sha(options.expectedMediaSha256))))
+    throw Error("Terminal-rank removal or verification requires its exact pinned proof");
+  const signal = options.signal ?? AbortSignal.timeout(20 * 60_000);
+  const ownerIdentity = sql`encode(sha256(convert_to(jsonb_build_array(j.request_payload,to_jsonb(p),
+    s.instance_id,s.remote_solver_registered_id,s.upstream_base_url,s.remote_solver_transfer_paused,s.remote_solver_auth_token)::text,'UTF8')),'hex')`;
+  const [loaded] = await db.execute(sql`SELECT j.strip_report->'closedProgressiveSiblingFiles' AS sibling,
+    j.strip_report->'closedTerminalRankScratch' AS ranks,${ownerIdentity} AS owner
+    FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+    JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid`);
+  const saved = loaded?.sibling as CompletedSiblingFiles | undefined;
+  if (loaded?.ranks != null && (typeof loaded.ranks !== "object" || Array.isArray(loaded.ranks)))
+    throw Error("Invalid existing terminal-rank receipt");
+  if (!saved || saved.complete !== true || saved.outcome !== "signed-sibling-working-files" ||
+      !sha(saved.planSha256) || !sha(saved.scientificSha256) || !sha(saved.mediaSha256) ||
+      !saved.preservedSolver || saved.preservedSolver.directory !== directory || saved.preservedSolver.linkedContinuation !== undefined ||
+      ![saved.files,saved.bytes,saved.verifiedArchives].every(n => Number.isSafeInteger(n) && n > 0) ||
+      (saved.registeredTerminalPromise === undefined ? saved.registeredTerminalPromiseSha256 !== undefined :
+        !sha(saved.registeredTerminalPromiseSha256) || terminalPromiseSha256(saved.registeredTerminalPromise) !== saved.registeredTerminalPromiseSha256))
+    throw Error("Terminal ranks require the intact exact completed ordinary sibling receipt");
+  const stop = terminalPromiseSha256(saved.registeredTerminalPromise);
+  if ((options.expectedScientificSha256 !== undefined && options.expectedScientificSha256 !== saved.scientificSha256) ||
+      (options.expectedMediaSha256 !== undefined && options.expectedMediaSha256 !== saved.mediaSha256) ||
+      (options.expectedRegisteredStopSha256 !== undefined && options.expectedRegisteredStopSha256 !== stop) ||
+      (!options.inspect && stop && options.expectedRegisteredStopSha256 !== stop))
+    throw Error("Terminal-rank scientific, media or terminal owner proof differs from the original sibling receipt");
+  const replay: {manifests?: ClosedProgressiveManifest[]} = {};
+  const ordinary = await closedProgressiveJob(db, {
+    async reclaimClosedProgressiveFiles(job, proofs, expected, readbacks, nativeSignal) {
+      if (replay.manifests || job !== id || expected !== undefined || readbacks?.length)
+        throw Error("Terminal-rank verification requires one read-only ordinary replay");
+      replay.manifests = proofs;
+      return engine.reclaimClosedProgressiveFiles(job, proofs, undefined, undefined, nativeSignal);
+    },
+  }, id, {now:options.now,ageMs:options.ageMs,timeoutMs:options.timeoutMs,signal,
+    inspect:true,verifyCompleted:true,keepMedia:true,preserveSolver:directory,
+    expectedPlan:saved.planSha256,expectedScientificSha256:saved.scientificSha256,
+    expectedMediaSha256:saved.mediaSha256,expectedRegisteredStopSha256:stop});
+  const manifests = replay.manifests;
+  const ordinaryPreservedSolver = "preservedSolver" in ordinary.plan ? ordinary.plan.preservedSolver : undefined;
+  const ordinaryRegisteredTerminalPromise = "registeredTerminalPromise" in ordinary ? ordinary.registeredTerminalPromise : undefined;
+  if ("terminalRanks" in ordinary || !manifests || ordinary.plan.replayed !== true ||
+      ordinary.plan.files !== saved.files || ordinary.plan.bytes !== saved.bytes ||
+      !same(ordinaryPreservedSolver, saved.preservedSolver) ||
+      ordinary.readbacks.length !== saved.verifiedArchives || ordinary.readbacks.length !== manifests.length ||
+      !ordinary.keptMediaRows || ordinary.mediaSha256 !== saved.mediaSha256 ||
+      !same(ordinaryRegisteredTerminalPromise, saved.registeredTerminalPromise))
+    throw Error("Original sibling custody, science, media or owner differs from its completed receipt");
+  const signed = manifests;
+  const source = await proofs(db, id, ordinary.keptMediaRows, undefined, true);
+  if (!same(source.archives.map(a => a.manifest), signed) || !same(source.archives.map(a => a.point), ordinary.points) ||
+      ordinary.readbacks.some((r, i) => r.brokeredUploadId !== signed[i]!.brokeredUploadId ||
+        r.generation !== source.archives[i]!.remote.generation || r.storedSha256 !== source.archives[i]!.remote.storedSha256 ||
+        r.storedByteSize !== source.archives[i]!.remote.storedByteSize))
+    throw Error("Terminal-rank archives differ from the exact verified ordinary read");
+  const checkpointOptions = {legacyAssignment:true};
+  const checkpoint = await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions);
+  const checkRemote = async () => {
+    if (terminalPromiseSha256(await registeredTerminalPromise(db, id, signal, Boolean(stop))) !== stop ||
+        await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions) !== checkpoint)
+      throw Error("Registered terminal ownership or checkpoint release changed during terminal-rank proof");
+  };
+  const checkDatabase = async (tx: DB, rankPlan?: ClosedTerminalRankScratchResponse, lock = false) => {
+    signal.throwIfAborted();
+    if (lock) {
+      const locked = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+        JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid
+        FOR UPDATE OF j SKIP LOCKED FOR SHARE OF s,p SKIP LOCKED`);
+      if (locked.length !== 1) throw Error("Terminal-rank job or registered owner is busy");
+    }
+    const media = await registeredImages(tx, id, lock, true);
+    const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+      JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+      WHERE j.id=${id}::uuid AND ${eligible(options.now,options.ageMs,saved.planSha256,media,false,directory,saved.registeredTerminalPromise)}
+        AND j.strip_report->'closedProgressiveSiblingFiles'=${JSON.stringify(saved)}::jsonb AND ${ownerIdentity}=${loaded!.owner}
+        AND j.strip_report->'closedTerminalRankScratch' IS NOT DISTINCT FROM
+          ${loaded!.ranks == null ? sql`NULL::jsonb` : sql`${JSON.stringify(loaded!.ranks)}::jsonb`}
+        AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
+        AND NOT EXISTS(SELECT FROM sim_urans_requests u WHERE u.state IN ${LIVE} AND u.continue_from_result_id IN
+          (SELECT result_id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id))
+        AND NOT EXISTS(SELECT FROM result_media_repairs repair WHERE repair.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND (repair.state IN ('pending','running','retry_wait') OR repair.claim_expires_at>clock_timestamp()))
+        AND NOT EXISTS(SELECT FROM result_interpretation_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.requested_action='continue_exact_case' AND recovery.state IN ('pending','routing','routed','waiting','blocked'))
+        AND NOT EXISTS(SELECT FROM legacy_urans_archive_gap_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.state IN ('pending','routing'))
+        AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans recovery
+          JOIN progressive_cfd_units unit ON unit.id=recovery.unit_id JOIN progressive_work work ON work.id=unit.work_id
+          JOIN progressive_generations generation ON generation.id=work.generation_id
+          JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+          JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+          WHERE recovery.parent_job_id=j.id AND generation.status='active'
+            AND generation.plan_revision_id=campaign.current_plan_revision_id AND campaign.status IN ('active','attention','paused')
+            AND unit.state IN ('pending','running','gap','blocked'))`);
+    if (!ready) throw Error("Terminal-rank ownership, completion, lease or recovery eligibility changed");
+    const fresh = await proofs(tx, id, media, undefined, true);
+    if (!same(media, source.media) || fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
+        !same(fresh.archives, source.archives))
+      throw Error("Terminal-rank scientific evidence, media or archive custody changed");
+    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock);
+  };
+  await checkRemote();
+  await checkDatabase(db);
+  const plan = await engine.reclaimClosedTerminalRankScratch(id, signed, undefined, undefined, signal);
+  checkTerminalRankPlan(plan, id, directory, signed, "planned");
+  if (options.expectedPlan !== undefined && options.expectedPlan !== plan.plan)
+    throw Error("Terminal-rank plan differs from the pinned proof");
+  const identity = {planSha256:plan.plan,siblingPlanSha256:saved.planSha256,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,preservedSolver:{directory},files:plan.files,bytes:plan.bytes,
+    verifiedArchives:ordinary.readbacks.length,workingPathsSha256:plan.workingPathsSha256,
+    plannedAllocatedBytes:plan.plannedAllocatedBytes,rankScratchPaths:plan.rankScratchPaths,
+    ...(saved.registeredTerminalPromise ? {registeredTerminalPromise:saved.registeredTerminalPromise,
+      registeredTerminalPromiseSha256:stop!} : {})};
+  const prior = loaded!.ranks as Record<string, unknown> | null;
+  if (prior && (prior.complete !== true || prior.outcome !== "terminal-rank-scratch" || Object.entries(identity).some(([key,value]) => !same(prior[key],value)) ||
+      (!saved.registeredTerminalPromise && (prior.registeredTerminalPromise !== undefined || prior.registeredTerminalPromiseSha256 !== undefined))))
+    throw Error("A different terminal-rank receipt already owns this job");
+  if (options.verifyCompleted && (!prior || plan.replayed !== true || plan.remainingFiles !== 0))
+    throw Error("The exact terminal-rank completion receipt or native post-check is missing");
+  await checkRemote();
+  await checkDatabase(db, plan);
+  const result: TerminalRankJobResult = {terminalRanks:true,siblingPlanSha256:saved.planSha256,plan,
+    points:ordinary.points,readbacks:ordinary.readbacks,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,keptMediaRows:ordinary.keptMediaRows,
+    ...(saved.registeredTerminalPromise ? {registeredTerminalPromise:saved.registeredTerminalPromise,
+      registeredTerminalPromiseSha256:stop!} : {}),settled:false};
+  if (options.inspect) return result;
+  // No archive, checkpoint-owner or media network read occurs under these locks.
+  await db.transaction(async (raw: unknown) => {
+    const tx = raw as unknown as DB;
+    await tx.execute(sql`SELECT set_config('statement_timeout',${String(options.timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+    await checkDatabase(tx, plan, true);
+    const done = await engine.reclaimClosedTerminalRankScratch!(id, signed, plan.plan!, ordinary.readbacks, signal);
+    checkTerminalRankPlan(done, id, directory, signed, "reclaimed");
+    if (!same([done.plan,done.files,done.bytes,done.preservedSolver,done.rankScratchPaths,done.workingPathsSha256,done.plannedAllocatedBytes,done.workingPaths ?? null],
+      [plan.plan,plan.files,plan.bytes,plan.preservedSolver,plan.rankScratchPaths,plan.workingPathsSha256,plan.plannedAllocatedBytes,plan.workingPaths ?? null]))
+      throw Error("Terminal-rank removal differs from its exact preview");
+    await checkDatabase(tx, plan);
+    if (!prior) {
+      const changed = await tx.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,ARRAY['closedTerminalRankScratch'],
+        ${JSON.stringify({...identity,complete:true,outcome:"terminal-rank-scratch"})}::jsonb || jsonb_build_object('checkedAt',clock_timestamp()))
+        WHERE id=${id}::uuid AND strip_report->'closedProgressiveSiblingFiles'=${JSON.stringify(saved)}::jsonb
+          AND strip_report->'closedTerminalRankScratch' IS NULL RETURNING strip_report->'closedTerminalRankScratch' AS receipt`);
+      if (changed.length !== 1 || changed[0]!.receipt === null)
+        throw Error("Terminal-rank completion receipt was not recorded");
+      const receipt = changed[0]!.receipt as Record<string, unknown>;
+      if (receipt.complete !== true || Object.entries(identity).some(([key,value]) => !same(receipt[key],value)))
+        throw Error("Terminal-rank stored completion receipt differs from the verified removal");
+    }
+    signal.throwIfAborted();
+  });
+  return {...result,settled:true};
+}
+
+/** Release only old post-close MPI rank fields after a completed ordinary
+ * duplicate-file plan and its indexed read have been independently verified. */
+async function closedPostCloseRankScratch(db: DB, engine: ClosedProgressiveBackend, id: string,
+  options: ClosedProgressiveOptions): Promise<PostCloseRankJobResult> {
+  const sha = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  const same = (a: unknown, b: unknown) => a === undefined || b === undefined ? a === b : canonicalAnalysisJson(a) === canonicalAnalysisJson(b);
+  const ordinaryPlan = options.ordinaryPlan;
+  if (options.postCloseRanks !== true || options.terminalRanks !== undefined || options.standaloneSibling !== undefined ||
+      options.keepMedia !== true || Object.prototype.hasOwnProperty.call(options, "historicalRaw") ||
+      options.preserveSolver !== undefined || options.linkedContinuation !== undefined ||
+      Object.prototype.hasOwnProperty.call(options, "automatic") ||
+      Object.prototype.hasOwnProperty.call(options, "registerCompletedRead") ||
+      options.expectedRegisteredStopSha256 !== undefined ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[0-9a-f]{12}$/.test(id) || !sha(ordinaryPlan) ||
+      !engine.reclaimClosedPostCloseRankScratch)
+    throw Error("Post-close ranks require one explicit keep-media ordinary plan scope");
+  if ((options.verifyCompleted && (!options.inspect || !sha(options.expectedPlan))) ||
+      (!options.inspect && (!sha(options.expectedPlan) || !sha(options.expectedScientificSha256) || !sha(options.expectedMediaSha256))))
+    throw Error("Post-close rank removal or verification requires its exact pinned proof");
+  const signal = options.signal ?? AbortSignal.timeout(20 * 60_000);
+  const ownerIdentity = sql`encode(sha256(convert_to(jsonb_build_array(j.request_payload,to_jsonb(p),
+    s.instance_id,s.remote_solver_registered_id,s.upstream_base_url,s.remote_solver_transfer_paused,s.remote_solver_auth_token)::text,'UTF8')),'hex')`;
+  const [loaded] = await db.execute(sql`SELECT j.strip_report->'closedProgressiveFiles' AS ordinary,
+    j.strip_report->'closedWorkingFileRead' AS working,
+    j.strip_report->'closedPostCloseRankScratch' AS ranks,${ownerIdentity} AS owner
+    FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+    JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid`);
+  const saved = loaded?.ordinary as CompletedOrdinaryFiles | undefined;
+  const indexed = loaded?.working;
+  if (loaded?.ranks != null && (typeof loaded.ranks !== "object" || Array.isArray(loaded.ranks)))
+    throw Error("Invalid existing post-close rank receipt");
+  if (!saved || saved.complete !== true || saved.outcome !== "duplicate-files" ||
+      saved.planSha256 !== ordinaryPlan || !sha(saved.planSha256) || !sha(saved.scientificSha256) ||
+      !sha(saved.mediaSha256) || Object.prototype.hasOwnProperty.call(saved, "automaticVerification") ||
+      ![saved.files,saved.bytes,saved.verifiedArchives].every(n => Number.isSafeInteger(n) && n >= 0))
+    throw Error("Post-close ranks require the intact exact completed ordinary receipt");
+
+  const replay: {manifests?: ClosedProgressiveManifest[]} = {};
+  const ordinary = await closedProgressiveJob(db, {
+    async reclaimClosedProgressiveFiles(job, proofs, expected, readbacks, nativeSignal) {
+      if (replay.manifests || job !== id || expected !== undefined || readbacks?.length)
+        throw Error("Post-close rank verification requires one read-only ordinary replay");
+      replay.manifests = proofs;
+      return engine.reclaimClosedProgressiveFiles(job, proofs, undefined, undefined, nativeSignal);
+    },
+  }, id, {now:options.now,ageMs:options.ageMs,timeoutMs:options.timeoutMs,signal,
+    inspect:true,verifyCompleted:true,keepMedia:true,expectedPlan:saved.planSha256,
+    expectedScientificSha256:saved.scientificSha256,expectedMediaSha256:saved.mediaSha256});
+  const manifests = replay.manifests;
+  if ("terminalRanks" in ordinary || "postCloseRanks" in ordinary || !manifests || ordinary.plan.replayed !== true ||
+      ordinary.plan.files !== saved.files || ordinary.plan.bytes !== saved.bytes ||
+      Object.prototype.hasOwnProperty.call(ordinary.plan, "preservedSolver") ||
+      ordinary.readbacks.length !== saved.verifiedArchives || ordinary.readbacks.length !== manifests.length ||
+      !ordinary.keptMediaRows || ordinary.mediaSha256 !== saved.mediaSha256)
+    throw Error("Original ordinary custody, science, media or native post-check differs from its completed receipt");
+  const failedUrans = (points: readonly ScientificPoint[]) => {
+    if (points.some(point => point.regime !== "urans" || point.status !== "failed"))
+      throw Error("Post-close ranks require every signed ordinary point to be a failed URANS result");
+  };
+  failedUrans(ordinary.points);
+  const signed = manifests;
+  const source = await proofs(db, id, ordinary.keptMediaRows, undefined, true);
+  if (!same(source.archives.map(a => a.manifest), signed) || !same(source.archives.map(a => a.point), ordinary.points) ||
+      ordinary.readbacks.some((r, i) => r.brokeredUploadId !== signed[i]!.brokeredUploadId ||
+        r.generation !== source.archives[i]!.remote.generation || r.storedSha256 !== source.archives[i]!.remote.storedSha256 ||
+        r.storedByteSize !== source.archives[i]!.remote.storedByteSize))
+    throw Error("Post-close archives differ from the exact verified ordinary read");
+  failedUrans(source.archives.map(a => a.point));
+  checkClosedWorkingFileRead(indexed, saved, source.archives, saved.planSha256);
+  const workingReadSha256 = createHash("sha256").update(canonicalAnalysisJson(indexed)).digest("hex");
+  const checkpointOptions = {legacyAssignment:true};
+  const checkpoint = await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions);
+  const checkRemote = async () => {
+    if (await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions) !== checkpoint)
+      throw Error("Registered checkpoint ownership changed during post-close rank proof");
+  };
+  const checkDatabase = async (tx: DB, rankPlan?: ClosedPostCloseRankScratchResponse, lock = false) => {
+    signal.throwIfAborted();
+    if (lock) {
+      const locked = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+        JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid
+        FOR UPDATE OF j SKIP LOCKED FOR SHARE OF s,p SKIP LOCKED`);
+      if (locked.length !== 1) throw Error("Post-close rank job or registered owner is busy");
+    }
+    const media = await registeredImages(tx, id, lock, true);
+    const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+      JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+      WHERE j.id=${id}::uuid AND j.status='cancelled'
+        AND ${eligible(options.now,options.ageMs,saved.planSha256,media,false,undefined,undefined)}
+        AND j.strip_report->'closedProgressiveFiles'=${JSON.stringify(saved)}::jsonb
+        AND j.strip_report->'closedWorkingFileRead'=${JSON.stringify(indexed)}::jsonb
+        AND ${ownerIdentity}=${loaded!.owner}
+        AND j.strip_report->'closedPostCloseRankScratch' IS NOT DISTINCT FROM
+          ${loaded!.ranks == null ? sql`NULL::jsonb` : sql`${JSON.stringify(loaded!.ranks)}::jsonb`}
+        AND NOT (j.strip_report ? 'closedProgressiveSiblingFiles')
+        AND NOT (j.strip_report ? 'historicalRawFiles')
+        AND NOT (j.request_payload ? 'preserveSolver')
+        AND NOT (j.request_payload ? 'linkedContinuation')
+        AND NOT (j.request_payload ? 'historicalRaw')
+        AND NOT (j.request_payload ? 'automatic')
+        AND NOT (j.request_payload ? 'autoselection')
+        AND NOT (j.request_payload ? 'autoSelection')
+        AND NOT (j.request_payload ? 'autoSelect')
+        AND NOT EXISTS(SELECT FROM result_attempts a WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id)
+          AND (a.regime IS DISTINCT FROM 'urans' OR a.status IS DISTINCT FROM 'failed'))
+        AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
+        AND NOT EXISTS(SELECT FROM sim_urans_requests u WHERE u.state IN ${LIVE} AND u.continue_from_result_id IN
+          (SELECT result_id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id))
+        AND NOT EXISTS(SELECT FROM result_media_repairs repair WHERE repair.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND (repair.state IN ('pending','running','retry_wait') OR repair.claim_expires_at>clock_timestamp()))
+        AND NOT EXISTS(SELECT FROM result_interpretation_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.requested_action='continue_exact_case' AND recovery.state IN ('pending','routing','routed','waiting','blocked'))
+        AND NOT EXISTS(SELECT FROM legacy_urans_archive_gap_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.state IN ('pending','routing'))
+        AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans recovery
+          JOIN progressive_cfd_units unit ON unit.id=recovery.unit_id JOIN progressive_work work ON work.id=unit.work_id
+          JOIN progressive_generations generation ON generation.id=work.generation_id
+          JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+          JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+          WHERE recovery.parent_job_id=j.id AND generation.status='active'
+            AND generation.plan_revision_id=campaign.current_plan_revision_id AND campaign.status IN ('active','attention','paused')
+            AND unit.state IN ('pending','running','gap','blocked'))`);
+    if (!ready) throw Error("Post-close rank ownership, completion, lease or recovery eligibility changed");
+    const fresh = await proofs(tx, id, media, undefined, true);
+    failedUrans(fresh.archives.map(a => a.point));
+    if (!same(media, source.media) || fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
+        !same(fresh.archives, source.archives))
+      throw Error("Post-close scientific evidence, media or archive custody changed");
+    const [current] = await tx.execute(sql`SELECT strip_report->'closedWorkingFileRead' AS working FROM sim_jobs WHERE id=${id}::uuid`);
+    checkClosedWorkingFileRead(current?.working, saved, fresh.archives, saved.planSha256);
+    if (canonicalAnalysisJson(current?.working) !== canonicalAnalysisJson(indexed))
+      throw Error("Post-close indexed working-file read changed");
+    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock, true);
+  };
+  await checkRemote();
+  await checkDatabase(db);
+  const plan = await engine.reclaimClosedPostCloseRankScratch(id, signed, undefined, undefined, signal);
+  checkPostCloseRankPlan(plan, id, saved.planSha256, signed, "planned");
+  if (options.expectedPlan !== undefined && options.expectedPlan !== plan.plan)
+    throw Error("Post-close rank plan differs from the pinned proof");
+  const identity = {planSha256:plan.plan,ordinaryPlanSha256:saved.planSha256,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,files:plan.files,bytes:plan.bytes,verifiedArchives:ordinary.readbacks.length,
+    workingPathsSha256:plan.workingPathsSha256,plannedAllocatedBytes:plan.plannedAllocatedBytes,
+    rankScratchPaths:plan.rankScratchPaths,workingReadSha256,
+  };
+  const prior = loaded!.ranks as Record<string, unknown> | null;
+  if (prior && (prior.complete !== true || prior.outcome !== "post-close-rank-scratch" ||
+      Object.prototype.hasOwnProperty.call(prior, "preservedSolver") || Object.prototype.hasOwnProperty.call(prior, "linkedContinuation") ||
+      Object.entries(identity).some(([key,value]) => !same(prior[key],value))))
+    throw Error("A different post-close rank receipt already owns this job");
+  if (options.verifyCompleted && (!prior || plan.replayed !== true || plan.remainingFiles !== 0))
+    throw Error("The exact post-close rank completion receipt or native post-check is missing");
+  await checkRemote();
+  await checkDatabase(db, plan);
+  const result: PostCloseRankJobResult = {postCloseRanks:true,ordinaryPlanSha256:saved.planSha256,plan,
+    points:ordinary.points,readbacks:ordinary.readbacks,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,keptMediaRows:ordinary.keptMediaRows,settled:false};
+  if (options.inspect) return result;
+  await db.transaction(async (raw: unknown) => {
+    const tx = raw as unknown as DB;
+    await tx.execute(sql`SELECT set_config('statement_timeout',${String(options.timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+    await checkDatabase(tx, plan, true);
+    const done = await engine.reclaimClosedPostCloseRankScratch!(id, signed, plan.plan!, ordinary.readbacks, signal);
+    checkPostCloseRankPlan(done, id, saved.planSha256, signed, "reclaimed");
+    if (!same([done.plan,done.ordinaryPlanSha256,done.files,done.bytes,done.rankScratchPaths,done.workingPathsSha256,
+      done.plannedAllocatedBytes,done.workingPaths ?? null],
+      [plan.plan,plan.ordinaryPlanSha256,plan.files,plan.bytes,plan.rankScratchPaths,plan.workingPathsSha256,
+        plan.plannedAllocatedBytes,plan.workingPaths ?? null]))
+      throw Error("Post-close rank removal differs from its exact preview");
+    await checkDatabase(tx, plan);
+    if (!prior) {
+      const changed = await tx.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,ARRAY['closedPostCloseRankScratch'],
+        ${JSON.stringify({...identity,complete:true,outcome:"post-close-rank-scratch"})}::jsonb || jsonb_build_object('checkedAt',clock_timestamp()))
+        WHERE id=${id}::uuid AND strip_report->'closedProgressiveFiles'=${JSON.stringify(saved)}::jsonb
+          AND strip_report->'closedWorkingFileRead'=${JSON.stringify(indexed)}::jsonb
+          AND strip_report->'closedPostCloseRankScratch' IS NULL
+          AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${ordinaryPlan}
+        RETURNING strip_report->'closedPostCloseRankScratch' AS receipt`);
+      if (changed.length !== 1 || changed[0]!.receipt === null)
+        throw Error("Post-close rank completion receipt was not recorded");
+      const receipt = changed[0]!.receipt as Record<string, unknown>;
+      if (receipt.complete !== true || Object.entries(identity).some(([key,value]) => !same(receipt[key],value)))
+        throw Error("Post-close rank stored completion receipt differs from the verified removal");
+    }
+    signal.throwIfAborted();
+  });
+  return {...result,settled:true};
+}
+
+export async function closedProgressiveJob(
+  db: DB,
+  engine: ClosedProgressiveBackend,
+  id: string,
+  options: ClosedProgressiveOptions,
 ) {
+  if (options.postCloseRanks !== undefined) {
+    if (options.postCloseRanks !== true || options.terminalRanks !== undefined)
+      throw Error("Invalid explicit post-close-rank scope");
+    return closedPostCloseRankScratch(db, engine, id, options);
+  }
+  if (options.terminalRanks !== undefined) {
+    if (options.terminalRanks !== true) throw Error("Invalid explicit terminal-rank scope");
+    return closedTerminalRankScratch(db, engine, id, options);
+  }
   const { now, ageMs, timeoutMs } = options;
   if (options.registerCompletedRead && (!options.inspect || !options.verifyCompleted || !options.expectedPlan))
     throw Error("Working-file registration requires an exact completed read-only replay");

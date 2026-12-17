@@ -29,6 +29,7 @@ FILES = {
     "sql": "apps/sweeper/src/closed-progressive-retention.ts",
     "native": "src/airfoilfoam/closed_progressive_retention.py",
 }
+TERMINAL_RANK_FILES = {"terminalRanksNative": "scripts/deploy/hz_terminal_rank_scratch.py"}
 MEDIA_READERS = ("apps/api/src/media-store.ts", "apps/api/src/routes.ts", "apps/api/src/services/sim.ts")
 HISTORICAL_NODE_READERS = ("apps/api/src/historical-worker-restore.ts", "apps/api/src/historical-raw-archive.ts",
                           "apps/api/src/media-store.ts", "packages/db/src/registered-worker-archive-owner.ts",
@@ -142,8 +143,16 @@ def containers(include_media=False):
 
 
 def validate_sources(package):
+    terminal_ranks = package.get("terminalRanks") is True
+    post_close_ranks = package.get("postCloseRanks") is True
+    require("terminalRanks" not in package or terminal_ranks, "invalid terminal-rank source selection")
+    require("postCloseRanks" not in package or post_close_ranks, "invalid post-close-rank source selection")
+    require(not (terminal_ranks and post_close_ranks), "terminal and post-close rank sources cannot be combined")
+    require(not (terminal_ranks or post_close_ranks) or "standaloneRuntime" in package,
+            "rank scratch requires the standalone sibling runtime")
     hashes = {k: digest(v.encode()) for k, v in package["sources"].items()}
-    require(set(hashes) == set(FILES) and hashes == package["hashes"], "helper files differ")
+    require(set(hashes) == set(FILES) | (set(TERMINAL_RANK_FILES) if terminal_ranks or post_close_ranks else set()) and
+            hashes == package["hashes"], "helper files differ")
     require(set(package["nodeHashes"]) == set(NODE_FILES) and set(package["engineHashes"]) == set(ENGINE_MODULES),
             "incomplete runtime dependency identity")
     require(set(package["mediaReaderHashes"]) == set(MEDIA_READERS) and
@@ -155,6 +164,10 @@ def validate_sources(package):
     identity = {"helpers": hashes, "engine": package["engineHashes"], "node": package["nodeHashes"],
                            "mediaReaders": package["mediaReaderHashes"], "historicalNode": package["historicalNodeHashes"],
                            "historicalGateway": package["historicalGatewayHashes"]}
+    if terminal_ranks:
+        identity["terminalRanks"] = True
+    if post_close_ranks:
+        identity["postCloseRanks"] = True
     if "standaloneRuntime" in package:
         runtime = package["standaloneRuntime"]
         require(isinstance(runtime, dict) and set(runtime) == {"witnessRevision", "witnessHashes", "moduleHashes",
@@ -178,6 +191,32 @@ def standalone_selection(target):
             isinstance(name, str) and re.fullmatch(r"cases/[A-Za-z0-9_.-]+/transient_a[0-9]+", name) and
             not any(part in (".", "..") for part in name.split("/")),
             "standalone sibling requires one named keep-media preserved-solver operation")
+    return True
+
+
+def terminal_rank_selection(target):
+    if "terminalRanks" not in target:
+        return False
+    require(target["terminalRanks"] is True and standalone_selection(target) and
+            isinstance(target.get("id"), str) and UUID.fullmatch(target["id"]) and
+            target.get("linkedContinuation") is None and not target.get("historicalRaw"),
+            "terminal ranks require one named standalone keep-media preserved-solver operation without continuation links")
+    return True
+
+
+def post_close_rank_selection(target):
+    if "postCloseRanks" not in target:
+        require("ordinaryPlan" not in target, "post-close ordinary-plan binding differs")
+        return False
+    require(target["postCloseRanks"] is True and "terminalRanks" not in target and
+            "standaloneSibling" not in target and target.get("mode") in ("proof", "reclaim", "verify") and
+            target.get("keepMedia") is True and isinstance(target.get("id"), str) and
+            UUID.fullmatch(target["id"]) and isinstance(target.get("ordinaryPlan"), str) and
+            SHA.fullmatch(target["ordinaryPlan"]) and
+            not any(key in target for key in ("preserveSolver", "linkedContinuation", "historicalRaw",
+                                              "terminalStop", "expectedTerminalStop", "autoselection", "autoSelection", "autoSelect",
+                                              "automatic", "registerCompletedRead")),
+            "post-close ranks require one named keep-media ordinary-plan operation")
     return True
 
 
@@ -206,11 +245,22 @@ def send_frame(pipe, value):
 def host_job(package):
     target = package["target"]
     scope = selection(target["mode"], target["id"], target["plan"])
-    standalone = standalone_selection(target)
+    post_close_ranks = post_close_rank_selection(target)
+    standalone = standalone_selection(target) or post_close_ranks
+    terminal_ranks = terminal_rank_selection(target)
+    require(not (terminal_ranks and post_close_ranks), "terminal and post-close rank scopes cannot be combined")
     require(standalone == ("standaloneRuntime" in package), "standalone and gateway runtime profiles cannot be mixed")
+    require(terminal_ranks == (package.get("terminalRanks") is True) and
+            post_close_ranks == (package.get("postCloseRanks") is True), "rank source and operation differ")
     scope.update(helper=validate_sources(package), nonce=secrets.token_hex(32), expectedScience=target.get("science"),dependencies=target.get("dependencies"),nodePackages=target.get("nodePackages"))
+    if terminal_ranks:
+        scope.update(terminalRanks=True, terminalRanksNativeSha256=package["hashes"]["terminalRanksNative"])
+    if post_close_ranks:
+        scope.update(postCloseRanks=True, ordinaryPlan=target["ordinaryPlan"],
+                     terminalRanksNativeSha256=package["hashes"]["terminalRanksNative"])
     if standalone:
-        scope["standaloneSibling"] = True
+        if not post_close_ranks:
+            scope["standaloneSibling"] = True
         for key in ("dependencies", "nodePackages"):
             require(key not in target or isinstance(target[key], str) and SHA.fullmatch(target[key]),
                     "invalid pinned standalone dependency fingerprint")
@@ -306,9 +356,14 @@ def host_job(package):
             scope["standaloneRuntime"] = binding
             scope["standaloneRuntimeSha256"] = digest(encoded(binding))
             scope["sourceHelper"] = scope["helper"]
-            scope["helper"] = digest(encoded({"sourceHelper": scope["sourceHelper"],
-                                              "standaloneSibling": True,
-                                              "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]}))
+            helper_binding = {"sourceHelper": scope["sourceHelper"], "standaloneSibling": True,
+                              "standaloneRuntimeSha256": scope["standaloneRuntimeSha256"]}
+            if terminal_ranks:
+                helper_binding.update(terminalRanks=True, terminalRanksNativeSha256=scope["terminalRanksNativeSha256"])
+            elif post_close_ranks:
+                helper_binding.update(postCloseRanks=True, ordinaryPlan=scope["ordinaryPlan"],
+                                      terminalRanksNativeSha256=scope["terminalRanksNativeSha256"])
+            scope["helper"] = digest(encoded(helper_binding))
             require("standaloneRuntime" not in target or target["standaloneRuntime"] == binding,
                     "standalone runtime changed since the pinned proof")
             require("standaloneRuntimeSha256" not in target or target["standaloneRuntimeSha256"] == scope["standaloneRuntimeSha256"],
@@ -329,6 +384,8 @@ def host_job(package):
                 send_frame(proc.stdin, {"scope": scope, "nodeHashes": package["nodeHashes"], "sql": package["sources"]["sql"],
                                         "sqlSha": package["hashes"]["sql"]})
                 count = 0
+                preview_calls = 2 if terminal_ranks or post_close_ranks else 1
+                allowed_calls = preview_calls + (scope["mode"] == "reclaim")
                 while True:
                     line = proc.stdout.readline(FRAME + 1)
                     require(line.endswith(b"\n") and len(line) <= FRAME, "lost or oversized maintenance peer frame")
@@ -337,13 +394,16 @@ def host_job(package):
                         break
                     count += 1
                     require(msg["type"] == "engine" and msg["step"] == count and
-                            (count == 1 or count == 2 and scope["mode"] == "reclaim"), "unexpected native call")
+                            count <= allowed_calls, "unexpected native call")
                     require(containers(include_node) == topology, "runtime changed during maintenance")
                     if standalone:
                         require(standalone_probes(package, pinned, scope["id"]) == probes,
                                 "standalone runtime or lock changed during maintenance")
                     boot = {"scope": scope, "packet": msg["packet"], "native": package["sources"]["native"],
                             "nativeSha": package["hashes"]["native"]}
+                    if terminal_ranks or post_close_ranks:
+                        boot.update(terminalRanksNative=package["sources"]["terminalRanksNative"],
+                                    terminalRanksNativeSha=scope["terminalRanksNativeSha256"])
                     if standalone:
                         boot["standaloneRuntime"] = package["standaloneRuntime"]
                     else:
@@ -361,16 +421,25 @@ def host_job(package):
                 if msg["type"] == "refusal":
                     return {"status": "refused", "reason": str(msg["reason"])[:400], "job": scope["id"]}
                 receipt = msg["value"]
+                require((receipt.get("terminalRanks") is True) == terminal_ranks and
+                        (terminal_ranks or "terminalRanks" not in receipt) and
+                        (receipt.get("postCloseRanks") is True) == post_close_ranks and
+                        (post_close_ranks or "postCloseRanks" not in receipt), "rank receipt scope changed")
+                if post_close_ranks:
+                    require(receipt.get("ordinaryPlanSha256") == scope["ordinaryPlan"] and
+                            "preservedSolver" not in receipt and "linkedContinuation" not in receipt,
+                            "post-close receipt scope changed")
                 require(receipt.get("preserveSolver") == scope.get("preserveSolver"), "unreported solver scope changed")
                 require(receipt.get("linkedContinuation")==scope.get("linkedContinuation"),"linked continuation scope changed")
                 if scope["mode"] in ("proof","verify"):
-                    require(count == 1 and receipt["status"] == ("proved" if scope["mode"]=="proof" else "verified") and receipt["databaseReadOnly"] is True and
+                    require(count == preview_calls and receipt["status"] == ("proved" if scope["mode"]=="proof" else "verified") and receipt["databaseReadOnly"] is True and
                             receipt["settled"] is False, "proof peer returned an invalid receipt")
                 elif receipt["status"] == "already-settled":
                     require(count == 0 and receipt["record"]["planSha256"] == scope["plan"], "settled receipt changed")
                 else:
                     require(receipt["status"] == "settled" and receipt["settled"] is True and
-                            receipt["plan"]["plan"] == scope["plan"] and count == (2 if receipt["plan"]["files"] else 1),
+                            receipt["plan"]["plan"] == scope["plan"] and
+                            count == preview_calls + (1 if post_close_ranks else bool(receipt["plan"]["files"])),
                             "apply peer returned an invalid receipt")
                 require(code == 0 and containers(include_node) == topology, "runtime changed or receipt lost; repeat the same pinned plan")
                 if standalone:
@@ -401,14 +470,19 @@ def host_main(package):
         signal.alarm(0)
 
 
-def source_package(repo, standalone_sibling=False):
+def source_package(repo, standalone_sibling=False, terminal_ranks=False, post_close_ranks=False):
     require(type(standalone_sibling) is bool, "invalid standalone runtime selection")
+    require(type(terminal_ranks) is bool and type(post_close_ranks) is bool and
+            not (terminal_ranks and post_close_ranks) and
+            (not (terminal_ranks or post_close_ranks) or standalone_sibling),
+            "rank scratch requires the standalone sibling runtime")
     def git(*args):
         return command(["git", "-C", str(repo), *args])
     revision = git("rev-parse", "HEAD").decode().strip()
     def source(ref, path):
         return git("show", ref + ":" + path)
-    sources = {k: source(revision, path).decode() for k, path in FILES.items()}
+    files = {**FILES, **(TERMINAL_RANK_FILES if terminal_ranks or post_close_ranks else {})}
+    sources = {k: source(revision, path).decode() for k, path in files.items()}
     require(Path(__file__).read_bytes() == sources["host"].encode(), "run the operator from its committed checkout")
     package = {"revision": revision, "sources": sources, "hashes": {k: digest(v.encode()) for k,v in sources.items()},
             "mediaReaderHashes": {p: digest(source(revision, p)) for p in MEDIA_READERS},
@@ -416,6 +490,10 @@ def source_package(repo, standalone_sibling=False):
             "historicalGatewayHashes": {n: digest(source(revision, p)) for n,p in HISTORICAL_GATEWAY_MODULES.items()},
             "nodeHashes": {p: sorted({digest(source(ref, p)) for ref in (RUNTIME_BASE, revision)}) for p in NODE_FILES},
             "engineHashes": {n: digest(source(revision, f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
+    if terminal_ranks:
+        package["terminalRanks"] = True
+    if post_close_ranks:
+        package["postCloseRanks"] = True
     if standalone_sibling:
         builds = {p: source(revision, p) for p in STANDALONE_BUILDS}
         versions = dict(re.findall(r"(?m)^([a-z0-9-]+)==([^\s;\\]+)", builds["docker/requirements.lock"].decode()))
@@ -480,7 +558,20 @@ def confirm_reclaim(package, target, effect, qualified=None):
     science = effect.get("scientificSha256") or prior.get("scientificSha256")
     require(isinstance(science, str) and SHA.fullmatch(science), "completed job lacks its pre-removal scientific signature")
     check = {**selection("verify", target["id"], target["plan"]), "science": science}
-    standalone = standalone_selection(target)
+    terminal_ranks = terminal_rank_selection(target)
+    post_close_ranks = post_close_rank_selection(target)
+    standalone = standalone_selection(target) or post_close_ranks
+    require(not (terminal_ranks and post_close_ranks), "terminal and post-close rank scopes cannot be combined")
+    require((effect.get("terminalRanks") is True) == terminal_ranks and
+            (terminal_ranks or "terminalRanks" not in effect), "result belongs to another terminal-rank scope")
+    require((effect.get("postCloseRanks") is True) == post_close_ranks and
+            (post_close_ranks or "postCloseRanks" not in effect), "result belongs to another post-close-rank scope")
+    if terminal_ranks:
+        check["terminalRanks"] = True
+    if post_close_ranks:
+        ordinary_plan = effect.get("ordinaryPlanSha256") or prior.get("ordinaryPlanSha256")
+        require(ordinary_plan == target["ordinaryPlan"], "completed ordinary plan differs from its pinned proof")
+        check.update(postCloseRanks=True, ordinaryPlan=target["ordinaryPlan"])
     require((effect.get("standaloneSibling") is True) == standalone, "result belongs to another native runtime mode")
     if standalone:
         binding = effect["standaloneRuntime"]
@@ -490,9 +581,11 @@ def confirm_reclaim(package, target, effect, qualified=None):
         require(target.get("nativePackages") == effect.get("nativePackages") and
                 target.get("dependencies") == effect.get("dependenciesSha256") and
                 target.get("nodePackages") == effect.get("nodePackagesSha256"), "completed standalone dependencies changed")
-        check.update(standaloneSibling=True, standaloneRuntime=binding, standaloneRuntimeSha256=binding_sha,
+        check.update(standaloneRuntime=binding, standaloneRuntimeSha256=binding_sha,
                      dependencies=effect["dependenciesSha256"], nodePackages=effect["nodePackagesSha256"],
                      nativePackages=effect["nativePackages"])
+        if not post_close_ranks:
+            check["standaloneSibling"] = True
     if target.get("historicalRaw"):
         require(effect.get("historicalRaw") is True, "result belongs to another custody mode")
         check["historicalRaw"] = True
@@ -512,6 +605,18 @@ def confirm_reclaim(package, target, effect, qualified=None):
             after["scientificSha256"]==science and after["readbacks"] and after["points"],
             "post-operation point, native receipt or GCS verification refused: "+str(after.get("reason","missing proof"))[:300])
     require((after.get("standaloneSibling") is True) == standalone, "confirmation belongs to another native runtime mode")
+    require((after.get("terminalRanks") is True) == terminal_ranks and
+            (terminal_ranks or "terminalRanks" not in after), "confirmation belongs to another terminal-rank scope")
+    require((after.get("postCloseRanks") is True) == post_close_ranks and
+            (post_close_ranks or "postCloseRanks" not in after), "confirmation belongs to another post-close-rank scope")
+    if terminal_ranks:
+        require(after["plan"]["plan"] == target["plan"] and after["plan"].get("remainingFiles") == 0,
+                "terminal-rank post-check did not prove the exact completed plan")
+    if post_close_ranks:
+        require(after.get("ordinaryPlanSha256") == target["ordinaryPlan"] and
+                "terminalRanks" not in after and "preservedSolver" not in after and
+                "linkedContinuation" not in after,
+                "post-close post-check did not prove the exact ordinary plan")
     if standalone:
         require(after.get("standaloneRuntime") == binding and after.get("standaloneRuntimeSha256") == binding_sha and
                 after.get("nativePackages") == effect.get("nativePackages") and
@@ -552,7 +657,8 @@ def totals_add(status, receipt):
 
 def run_inventory(package, inventory, expected_sha, state, apply, runtime_proof):
     require("standaloneRuntime" not in package and not any(k in runtime_proof for k in
-            ("standaloneSibling", "standaloneRuntime", "standaloneRuntimeSha256")),
+            ("standaloneSibling", "standaloneRuntime", "standaloneRuntimeSha256", "terminalRanks", "postCloseRanks",
+             "ordinaryPlan")) and "terminalRanks" not in package and "postCloseRanks" not in package,
             "standalone sibling proofs cannot authorize an inventory")
     require(apply and state.is_absolute(), "inventory reclaim requires --apply and an absolute private state directory")
     data=inventory.read_bytes()
@@ -661,6 +767,9 @@ def main():
         sub.add_argument("--preserve-solver", help="pin and retain one unreported next URANS solver while releasing only verified copies in signed siblings")
         sub.add_argument("--keep-media", action="store_true", help="retain all proven instantaneous PNGs and verify stable, legacy and engine reads")
         sub.add_argument("--standalone-sibling", action="store_true", help="use the independently pinned installed sweeper runtime for this named keep-media preserved-solver operation")
+        sub.add_argument("--terminal-ranks", action="store_true", help="prove or reclaim terminal rank scratch after completed sibling cleanup; requires --standalone-sibling --keep-media --preserve-solver EXACTREL")
+        sub.add_argument("--post-close-ranks", action="store_true", help="prove or reclaim post-close rank scratch after the exact ordinary plan; implies the standalone runtime")
+        sub.add_argument("--ordinary-plan", help="exact SHA-256 of the completed ordinary duplicate-file plan for post-close ranks")
         sub.add_argument("plan", nargs="?" if name == "proof" else None)
         if name=="reclaim":
             sub.add_argument("--proof-receipt", type=Path, help="pin an earlier current read-only canary proof")
@@ -678,11 +787,29 @@ def main():
     full.add_argument("--apply",action="store_true")
     args = parser.parse_args()
     standalone = getattr(args, "standalone_sibling", False)
+    terminal_ranks = getattr(args, "terminal_ranks", False)
+    post_close_ranks = getattr(args, "post_close_ranks", False)
+    ordinary_plan = getattr(args, "ordinary_plan", None)
+    require(ordinary_plan is None or post_close_ranks, "--ordinary-plan requires --post-close-ranks")
+    require(not (terminal_ranks and post_close_ranks), "--terminal-ranks and --post-close-ranks are separate modes")
+    if post_close_ranks:
+        require(not standalone and not terminal_ranks and args.keep_media and
+                args.preserve_solver is None and args.linked_continuation is None and not args.historical_raw,
+                "post-close ranks cannot be combined with standalone, terminal, preserved, linked or historical scope")
+        post_close_rank_selection({"postCloseRanks": True, "ordinaryPlan": ordinary_plan, "id": args.job,
+                                   "mode": args.mode, "keepMedia": args.keep_media})
     if standalone:
         standalone_selection({"standaloneSibling": True, "mode": args.mode, "keepMedia": args.keep_media,
                               "preserveSolver": args.preserve_solver, "historicalRaw": args.historical_raw})
+    if terminal_ranks:
+        terminal_rank_selection({"terminalRanks": True, "id": args.job, "mode": args.mode,
+                                 **({"standaloneSibling": True} if standalone else {}),
+                                 "keepMedia": args.keep_media, "preserveSolver": args.preserve_solver,
+                                 "historicalRaw": args.historical_raw, "linkedContinuation": args.linked_continuation})
     repo = Path(__file__).resolve().parents[2]
-    package = source_package(repo, standalone_sibling=True) if standalone else source_package(repo)
+    package = (source_package(repo, standalone_sibling=True, terminal_ranks=True) if terminal_ranks else
+               source_package(repo, standalone_sibling=True, post_close_ranks=True) if post_close_ranks else
+               source_package(repo, standalone_sibling=True) if standalone else source_package(repo))
     if args.mode=="run-inventory":
         return run_inventory(package,args.inventory,args.sha256,args.state,args.apply,read_json(args.runtime_proof))
     offset = 0
@@ -698,6 +825,10 @@ def main():
         item=selection(args.mode, args.job, args.plan)
         if standalone:
             item["standaloneSibling"] = True
+        if terminal_ranks:
+            item["terminalRanks"] = True
+        if post_close_ranks:
+            item.update(postCloseRanks=True, ordinaryPlan=ordinary_plan)
         if args.preserve_solver is not None:
             require(args.keep_media and not args.historical_raw, "signed sibling release requires the complete local media inventory")
             item["preserveSolver"] = args.preserve_solver
@@ -714,11 +845,20 @@ def main():
         if getattr(args, "proof_receipt", None):
             proof=json.loads(args.proof_receipt.read_bytes())
             require(proof["status"]=="proved" and proof["databaseReadOnly"] is True and proof["settled"] is False and
-                    proof["job"]==args.job and proof["plan"]["plan"]==args.plan and proof["plan"]["bytes"]>0 and
+                    proof["job"]==args.job and proof["plan"]["plan"]==args.plan and
+                    (post_close_ranks or proof["plan"]["bytes"]>0) and
                     proof["readbacks"] and SHA.fullmatch(proof["scientificSha256"]), "invalid pinned pre-removal proof")
             require(proof.get("preserveSolver") == args.preserve_solver, "proof belongs to another sibling custody scope")
-            require((proof.get("standaloneSibling") is True) == standalone, "proof belongs to another native runtime mode")
-            if standalone:
+            require((proof.get("standaloneSibling") is True) == (standalone or post_close_ranks), "proof belongs to another native runtime mode")
+            require((proof.get("terminalRanks") is True) == terminal_ranks and
+                    (terminal_ranks or "terminalRanks" not in proof), "proof belongs to another terminal-rank scope")
+            require((proof.get("postCloseRanks") is True) == post_close_ranks and
+                    (post_close_ranks or "postCloseRanks" not in proof), "proof belongs to another post-close-rank scope")
+            if post_close_ranks:
+                require(proof.get("ordinaryPlanSha256") == ordinary_plan and
+                        "terminalRanks" not in proof and "preserveSolver" not in proof and
+                        "linkedContinuation" not in proof, "proof belongs to another post-close ordinary plan")
+            if standalone or post_close_ranks:
                 require(digest(encoded(proof["standaloneRuntime"])) == proof["standaloneRuntimeSha256"] and
                         proof["standaloneRuntime"]["sources"] == package["standaloneRuntime"] and
                         set(proof["nativePackages"]) == {"worker", "gateway", "sweeper"} and

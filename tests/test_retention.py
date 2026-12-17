@@ -25,6 +25,11 @@ from airfoilfoam.material_domain import material_domain_failure
 from airfoilfoam.openfoam.runner import RunResult
 from airfoilfoam.pipeline import CaseOutcome
 from airfoilfoam.retention import JobRetentionRefused, delete_job_dir, strip_job_dir
+from test_hz_processor_custody import (  # noqa: F401
+    _assert_terminal_rank_effect,
+    _inventory_snapshot,
+    terminal_rank_pilot,
+)
 
 
 def _write(path: Path, payload: bytes = b"x" * 17) -> Path:
@@ -1917,7 +1922,7 @@ _CLOSED_JOB_STANDALONE_MODULES = (
 
 
 @pytest.fixture
-def closed_standalone_package(monkeypatch):
+def closed_standalone_package(monkeypatch, request):
     import runpy
 
     repo = Path(__file__).resolve().parents[1]
@@ -1938,7 +1943,10 @@ def closed_standalone_package(monkeypatch):
         return data if ref == revision else b"legacy source\n" + data
 
     monkeypatch.setitem(operator["source_package"].__globals__, "command", git_source)
-    return operator, operator["source_package"](repo, standalone_sibling=True), reads, revision
+    options = {"standalone_sibling": True}
+    if getattr(request, "param", False):
+        options["terminal_ranks"] = True
+    return operator, operator["source_package"](repo, **options), reads, revision
 
 
 def test_closed_standalone_package_pins_two_complete_independent_source_profiles(closed_standalone_package):
@@ -2292,7 +2300,8 @@ def test_closed_legacy_witness_probe_requires_exact_old_sources_and_no_parser(tm
 
 
 @pytest.mark.parametrize("mode", ["proof", "verify"])
-def test_closed_standalone_sibling_cli_requires_an_explicit_named_scope(monkeypatch, capsys, mode):
+@pytest.mark.parametrize("terminal_ranks", [False, True])
+def test_closed_standalone_sibling_cli_requires_an_explicit_named_scope(monkeypatch, capsys, mode, terminal_ranks):
     import runpy
     import sys
 
@@ -2307,8 +2316,9 @@ def test_closed_standalone_sibling_cli_requires_an_explicit_named_scope(monkeypa
         dispatched.append(target)
         return {"status": "refused", "job": job, "reason": "isolated CLI boundary"}
 
-    def source_package(selected_repo, standalone_sibling=False):
+    def source_package(selected_repo, standalone_sibling=False, terminal_ranks=False):
         assert selected_repo == repo and standalone_sibling is True
+        assert terminal_ranks == ("--terminal-ranks" in sys.argv)
         return {}
 
     monkeypatch.setitem(main.__globals__, "source_package", source_package)
@@ -2316,6 +2326,8 @@ def test_closed_standalone_sibling_cli_requires_an_explicit_named_scope(monkeypa
     argv = ["hz-closed-job-maintenance.py", mode, job]
     if mode == "verify":
         argv.append("a" * 64)
+    if terminal_ranks:
+        argv.append("--terminal-ranks")
     monkeypatch.setattr(sys, "argv", [*argv, "--standalone-sibling", "--keep-media", "--preserve-solver", preserved])
     assert main() == 1
     assert len(dispatched) == 1
@@ -2323,6 +2335,8 @@ def test_closed_standalone_sibling_cli_requires_an_explicit_named_scope(monkeypa
     assert target["id"] == job and target["mode"] == mode
     assert target["standaloneSibling"] is True and target["keepMedia"] is True
     assert target["preserveSolver"] == preserved
+    assert (target.get("terminalRanks") is True) == terminal_ranks
+    assert terminal_ranks or "terminalRanks" not in target
     output = capsys.readouterr()
     assert json.loads(output.out)["reason"] == "isolated CLI boundary"
     assert not output.err
@@ -2352,22 +2366,82 @@ def test_closed_standalone_sibling_cli_refuses_incomplete_or_historical_scope(mo
         main()
 
 
+@pytest.mark.parametrize("mode", ["proof", "verify"])
+def test_closed_post_close_rank_cli_dispatches_only_the_named_ordinary_scope(monkeypatch, capsys, mode):
+    import runpy
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    operator = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-maintenance.py"))
+    main = operator["main"]
+    job = "00000000-0000-4000-8000-000000000057"
+    ordinary_plan = "a" * 64
+    dispatched = []
+
+    def source_package(selected_repo, standalone_sibling=False, terminal_ranks=False, post_close_ranks=False):
+        assert selected_repo == repo and standalone_sibling is True
+        assert terminal_ranks is False and post_close_ranks is True
+        return {"postCloseRanks": True}
+
+    def remote(package, target):
+        assert package["postCloseRanks"] is True
+        dispatched.append(target)
+        return {"status": "refused", "job": job, "reason": "isolated CLI boundary"}
+
+    monkeypatch.setitem(main.__globals__, "source_package", source_package)
+    monkeypatch.setitem(main.__globals__, "run_remote", remote)
+    argv = ["hz-closed-job-maintenance.py", mode, job]
+    if mode == "verify":
+        argv.append("b" * 64)
+    argv.extend(["--post-close-ranks", "--keep-media", "--ordinary-plan", ordinary_plan])
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 1
+    target = dispatched[0]
+    assert target["postCloseRanks"] is True and target["ordinaryPlan"] == ordinary_plan
+    assert target["keepMedia"] is True and "standaloneSibling" not in target
+    assert "terminalRanks" not in target and "preserveSolver" not in target and "linkedContinuation" not in target
+    assert json.loads(capsys.readouterr().out)["reason"] == "isolated CLI boundary"
+
+
+@pytest.mark.parametrize("extra", [
+    ["--standalone-sibling"],
+    ["--terminal-ranks"],
+    ["--preserve-solver", "cases/foil/transient_a2"],
+    ["--linked-continuation", "00000000-0000-4000-8000-000000000058/foil_a12"],
+    ["--historical-raw"],
+])
+def test_closed_post_close_rank_cli_refuses_prior_or_sibling_scope_flags(monkeypatch, extra):
+    import runpy
+    import sys
+
+    operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))
+    main = operator["main"]
+    monkeypatch.setitem(main.__globals__, "source_package", lambda *a, **k: pytest.fail("invalid post-close scope reached source packaging"))
+    monkeypatch.setitem(main.__globals__, "run_remote", lambda *a, **k: pytest.fail("invalid post-close scope reached remote IO"))
+    monkeypatch.setattr(sys, "argv", ["hz-closed-job-maintenance.py", "proof",
+                                    "00000000-0000-4000-8000-000000000057", "--post-close-ranks",
+                                    "--keep-media", "--ordinary-plan", "a" * 64, *extra])
+    with pytest.raises(ValueError):
+        main()
+
+
 @pytest.mark.parametrize("mode", ["batch", "run-inventory"])
-def test_closed_standalone_sibling_cli_is_unavailable_to_inventory_modes(monkeypatch, capsys, mode):
+@pytest.mark.parametrize("flag", ["--standalone-sibling", "--terminal-ranks"])
+def test_closed_standalone_sibling_cli_is_unavailable_to_inventory_modes(monkeypatch, capsys, mode, flag):
     import runpy
     import sys
 
     operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))
     main = operator["main"]
     monkeypatch.setitem(main.__globals__, "source_package", lambda *a, **k: pytest.fail("inventory scope was admitted"))
-    args = ["hz-closed-job-maintenance.py", mode, "inventory.jsonl", "--standalone-sibling"]
+    args = ["hz-closed-job-maintenance.py", mode, "inventory.jsonl", flag]
     if mode == "run-inventory":
         args += ["--sha256", "a" * 64, "--state", "state", "--runtime-proof", "proof.json"]
     monkeypatch.setattr(sys, "argv", args)
     with pytest.raises(SystemExit) as refused:
         main()
     assert refused.value.code == 2
-    assert "--standalone-sibling" in capsys.readouterr().err
+    assert flag in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("field", [None, "standaloneSibling", "standaloneRuntime", "standaloneRuntimeSha256"])
@@ -2394,10 +2468,13 @@ def _closed_standalone_proof(operator, package):
                               for name in ("worker", "api", "sweeper", "node-api")},
                "deployLockInode": [1, 5], "probes": probes}
     digest = operator["digest"](operator["encoded"](binding))
-    helper = operator["digest"](operator["encoded"]({"sourceHelper": operator["validate_sources"](package),
-                                                    "standaloneSibling": True, "standaloneRuntimeSha256": digest}))
+    helper_binding = {"sourceHelper": operator["validate_sources"](package),
+                      "standaloneSibling": True, "standaloneRuntimeSha256": digest}
+    if package.get("terminalRanks") is True:
+        helper_binding.update(terminalRanks=True, terminalRanksNativeSha256=package["hashes"]["terminalRanksNative"])
+    helper = operator["digest"](operator["encoded"](helper_binding))
     preserved = {"directory": "cases/foil/transient_a2"}
-    return {"job": "00000000-0000-4000-8000-000000000057", "status": "proved", "databaseReadOnly": True,
+    proof = {"job": "00000000-0000-4000-8000-000000000057", "status": "proved", "databaseReadOnly": True,
             "settled": False, "standaloneSibling": True, "standaloneRuntime": binding, "standaloneRuntimeSha256": digest,
             "nativePackages": {name: probe["pythonPackages"] for name, probe in probes.items()},
             "dependenciesSha256": "d" * 64, "nodePackagesSha256": "e" * 64, "helperSha256": helper,
@@ -2407,6 +2484,9 @@ def _closed_standalone_proof(operator, package):
                            "storedSha256": "b" * 64, "storedByteSize": 17}],
             "points": [{"resultId": "stable-fixture-evidence-id"}], "containers": binding["containers"],
             "deployLockInode": binding["deployLockInode"], **identity}
+    if package.get("terminalRanks") is True:
+        proof.update(terminalRanks=True, plan={**proof["plan"], "plan": "9" * 64, "remainingFiles": 1})
+    return proof
 
 
 @pytest.fixture
@@ -2417,6 +2497,7 @@ def closed_standalone_host(closed_standalone_package, tmp_path, monkeypatch):
 
     operator, package, _, _ = closed_standalone_package
     host = operator["host_job"]
+    terminal_ranks = package.get("terminalRanks") is True
     peer = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-engine.py"))
     original = _closed_standalone_proof(operator, package)
     topology = original["containers"]
@@ -2453,8 +2534,30 @@ def closed_standalone_host(closed_standalone_package, tmp_path, monkeypatch):
         assert scope["standaloneSibling"] is True and request["standaloneRuntime"] == package["standaloneRuntime"]
         assert "engineHashes" not in request
         assert packet["mac"] == peer["signature"](token, "request", scope["nonce"], packet["body"])
-        step = json.loads(packet["body"])["step"]
-        body = json.dumps({"id": scope["id"], "step": step, "result": original["plan"]})
+        req = json.loads(packet["body"])
+        step = req["step"]
+        result = original["plan"]
+        if terminal_ranks:
+            assert scope["terminalRanks"] is True
+            assert scope["terminalRanksNativeSha256"] == package["hashes"]["terminalRanksNative"]
+            assert request["terminalRanksNative"] == package["sources"]["terminalRanksNative"]
+            assert request["terminalRanksNativeSha"] == scope["terminalRanksNativeSha256"]
+            assert req["keepMedia"] is True and req["preserveSolver"] == original["preserveSolver"]
+            if step == 1:
+                assert "terminalRanks" not in req and "expectedPlan" not in req and req["readbacks"] == []
+                result = {**result, "plan": "a" * 64, "replayed": True}
+            else:
+                assert req["terminalRanks"] is True
+                if step == 2:
+                    assert "expectedPlan" not in req and req["readbacks"] == []
+                else:
+                    assert step == 3 and scope["mode"] == "reclaim"
+                    assert req["expectedPlan"] == scope["plan"] == original["plan"]["plan"]
+                    assert req["readbacks"] == original["readbacks"]
+                    result = {**result, "remainingFiles": 0}
+        else:
+            assert "terminalRanks" not in scope and "terminalRanksNative" not in request
+        body = json.dumps({"id": scope["id"], "step": step, "result": result})
         return operator["encoded"]({"body": body, "mac": peer["signature"](token, "response", scope["nonce"], body)})
 
     class Process:
@@ -2469,10 +2572,20 @@ def closed_standalone_host(closed_standalone_package, tmp_path, monkeypatch):
             if self.step:
                 answer = self.writes[-1]
                 assert answer["mac"] == peer["signature"](token, "response", scope["nonce"], answer["body"])
-            if self.step < (2 if scope["mode"] == "reclaim" else 1):
+            calls = (2 if terminal_ranks else 1) + (scope["mode"] == "reclaim")
+            if self.step < calls:
                 self.step += 1
-                body = json.dumps({"id": scope["id"], "helper": scope["helper"], "mode": scope["mode"],
-                                   "step": self.step, "expectedPlan": scope["plan"] if self.step == 2 else None})
+                req = {"id": scope["id"], "helper": scope["helper"], "mode": scope["mode"], "step": self.step}
+                if terminal_ranks:
+                    req.update(keepMedia=True, preserveSolver=original["preserveSolver"],
+                               readbacks=original["readbacks"] if self.step == 3 else [])
+                    if self.step > 1:
+                        req["terminalRanks"] = True
+                    if self.step == 3:
+                        req["expectedPlan"] = scope["plan"]
+                else:
+                    req["expectedPlan"] = scope["plan"] if self.step == 2 else None
+                body = json.dumps(req)
                 value = {"type": "engine", "step": self.step,
                          "packet": {"body": body, "mac": peer["signature"](token, "request", scope["nonce"], body)}}
             else:
@@ -2480,6 +2593,10 @@ def closed_standalone_host(closed_standalone_package, tmp_path, monkeypatch):
                          "mediaSha256", "preserveSolver", "dependenciesSha256", "nodePackagesSha256")}
                 value.update(status={"proof": "proved", "verify": "verified", "reclaim": "settled"}[scope["mode"]],
                              databaseReadOnly=scope["mode"] != "reclaim", settled=scope["mode"] == "reclaim")
+                if terminal_ranks:
+                    value["terminalRanks"] = True
+                    if scope["mode"] != "proof":
+                        value["plan"]["remainingFiles"] = 0
                 if scope["mode"] == "verify":
                     value["plan"]["replayed"] = True
                 value = {"type": "result", "value": value}
@@ -2514,6 +2631,8 @@ def closed_standalone_host(closed_standalone_package, tmp_path, monkeypatch):
     def target(mode, proof=None):
         result = {"id": original["job"], "mode": mode, "plan": None if mode == "proof" else original["plan"]["plan"],
                   "standaloneSibling": True, "keepMedia": True, "preserveSolver": original["preserveSolver"]}
+        if terminal_ranks:
+            result["terminalRanks"] = True
         if proof is not None:
             result.update(standaloneRuntime=proof["standaloneRuntime"], standaloneRuntimeSha256=proof["standaloneRuntimeSha256"],
                           nativePackages=proof["nativePackages"], dependencies=proof["dependenciesSha256"],
@@ -2526,6 +2645,7 @@ def closed_standalone_host(closed_standalone_package, tmp_path, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize("closed_standalone_package", [False, True], indirect=True)
 @pytest.mark.parametrize("mode", ["proof", "reclaim", "verify"])
 def test_closed_standalone_host_routes_only_to_sweeper_and_reprobes_each_boundary(closed_standalone_host, mode):
     state = closed_standalone_host
@@ -2537,10 +2657,15 @@ def test_closed_standalone_host_routes_only_to_sweeper_and_reprobes_each_boundar
     assert result["standaloneRuntime"] == proof["standaloneRuntime"]
     assert result["standaloneRuntimeSha256"] == proof["standaloneRuntimeSha256"]
     assert result["helperSha256"] == proof["helperSha256"]
-    assert len(state.native_calls) == (2 if mode == "reclaim" else 1)
-    assert state.probe_reads >= (4 if mode == "reclaim" else 3)
+    ranks = state.package.get("terminalRanks") is True
+    assert (result.get("terminalRanks") is True) == ranks
+    assert ranks or "terminalRanks" not in result
+    expected_calls = (2 if ranks else 1) + (mode == "reclaim")
+    assert len(state.native_calls) == expected_calls
+    assert state.probe_reads >= expected_calls + 2
 
 
+@pytest.mark.parametrize("closed_standalone_package", [False, True], indirect=True)
 @pytest.mark.parametrize("fault", ["before-apply", "before-receipt", "proof-lock", "proof-helper", "python-dependencies"])
 def test_closed_standalone_host_refuses_changed_runtime_or_substituted_proof(closed_standalone_host, fault):
     state = closed_standalone_host
@@ -2548,10 +2673,11 @@ def test_closed_standalone_host_refuses_changed_runtime_or_substituted_proof(clo
     target = state.target("reclaim", proof)
     state.native_calls.clear()
     state.probe_reads = 0
+    preview_calls = 2 if state.package.get("terminalRanks") is True else 1
     if fault == "before-apply":
-        state.drift_after_native = 1
+        state.drift_after_native = preview_calls
     elif fault == "before-receipt":
-        state.drift_after_native = 2
+        state.drift_after_native = preview_calls + 1
     elif fault == "proof-lock":
         target["proof"]["lockInode"] = [99, 99]
     elif fault == "proof-helper":
@@ -2560,11 +2686,12 @@ def test_closed_standalone_host_refuses_changed_runtime_or_substituted_proof(clo
         target["nativePackages"] = {**target["nativePackages"], "sweeper": "0" * 64}
     with pytest.raises(ValueError, match="runtime|lock changed|dependency fingerprint changed"):
         state.host({**state.package, "target": target})
-    assert len(state.native_calls) == {"before-apply": 1, "before-receipt": 2}.get(fault, 0)
+    assert len(state.native_calls) == {"before-apply": preview_calls, "before-receipt": preview_calls + 1}.get(fault, 0)
 
 
+@pytest.mark.parametrize("closed_standalone_package", [False, True], indirect=True)
 @pytest.mark.parametrize("fault", [None, "mode", "witnessHashes", "moduleHashes", "buildHashes", "dependencyVersions",
-                                   "binding-digest", "native-packages", "node-packages", "default-mode"])
+                                   "binding-digest", "native-packages", "node-packages", "default-mode", "rank-scope"])
 def test_closed_standalone_reclaim_cli_pins_receipt_and_refuses_substitution(
     closed_standalone_package, tmp_path, monkeypatch, capsys, fault
 ):
@@ -2572,6 +2699,7 @@ def test_closed_standalone_reclaim_cli_pins_receipt_and_refuses_substitution(
     import sys
 
     operator, package, _, _ = closed_standalone_package
+    terminal_ranks = package.get("terminalRanks") is True
     main = operator["main"]
     proof = deepcopy(_closed_standalone_proof(operator, package))
     if fault == "mode":
@@ -2586,6 +2714,11 @@ def test_closed_standalone_reclaim_cli_pins_receipt_and_refuses_substitution(
         proof["nativePackages"].pop("sweeper")
     elif fault == "node-packages":
         proof["nodePackagesSha256"] = "invalid"
+    elif fault == "rank-scope":
+        if terminal_ranks:
+            proof.pop("terminalRanks")
+        else:
+            proof["terminalRanks"] = True
     receipt = _write_json(tmp_path / "proof.json", proof)
     calls = []
 
@@ -2597,14 +2730,22 @@ def test_closed_standalone_reclaim_cli_pins_receipt_and_refuses_substitution(
         assert target["standaloneRuntimeSha256"] == proof["standaloneRuntimeSha256"]
         assert target["nativePackages"] == proof["nativePackages"]
         assert target["dependencies"] == proof["dependenciesSha256"] and target["nodePackages"] == proof["nodePackagesSha256"]
-        assert target["proof"]["helper"] == proof["helperSha256"]
-        assert target["proof"]["lockInode"] == proof["lockInode"]
+        assert (target.get("terminalRanks") is True) == terminal_ranks
+        assert terminal_ranks or "terminalRanks" not in target
         calls.append(target)
-        return {"status": "refused", "job": proof["job"], "reason": "isolated remote boundary"}
+        plan = {**proof["plan"], **({"remainingFiles": 0} if terminal_ranks else {})}
+        if target["mode"] == "reclaim":
+            assert target["proof"]["helper"] == proof["helperSha256"]
+            assert target["proof"]["lockInode"] == proof["lockInode"]
+            return {**deepcopy(proof), "plan": plan, "status": "settled", "settled": True, "databaseReadOnly": False}
+        assert target["mode"] == "verify" and target["plan"] == proof["plan"]["plan"]
+        assert target["science"] == proof["scientificSha256"] and target["media"] == proof["mediaSha256"]
+        return {**deepcopy(proof), "plan": {**plan, "replayed": True}, "status": "verified"}
 
-    def source_package(selected_repo, standalone_sibling=False):
+    def source_package(selected_repo, standalone_sibling=False, terminal_ranks=False):
         assert selected_repo == Path(__file__).resolve().parents[1]
         assert standalone_sibling == (fault != "default-mode")
+        assert terminal_ranks == ("--terminal-ranks" in sys.argv)
         return package
 
     monkeypatch.setitem(main.__globals__, "source_package", source_package)
@@ -2613,16 +2754,21 @@ def test_closed_standalone_reclaim_cli_pins_receipt_and_refuses_substitution(
             "--preserve-solver", proof["preserveSolver"], "--proof-receipt", str(receipt)]
     if fault != "default-mode":
         args.append("--standalone-sibling")
+    if terminal_ranks:
+        args.append("--terminal-ranks")
     monkeypatch.setattr(sys, "argv", args)
     if fault:
         with pytest.raises(ValueError):
             main()
         assert not calls
     else:
-        assert main() == 1 and len(calls) == 1
-    capsys.readouterr()
+        assert main() == 0 and len(calls) == 2
+    output = capsys.readouterr()
+    if not fault:
+        assert json.loads(output.out)["after"]["status"] == "verified"
 
 
+@pytest.mark.parametrize("closed_standalone_package", [False, True], indirect=True)
 @pytest.mark.parametrize("status,fault", [
     *(("settled", fault) for fault in (None, "mode", "runtime", "nativePackages", "dependenciesSha256", "nodePackagesSha256",
                                        "mediaSha256", "points", "readbacks", "preservedSolver")),
@@ -2640,12 +2786,17 @@ def test_closed_standalone_confirmation_preserves_all_original_proof_bindings(cl
               "nativePackages": proof["nativePackages"], "dependencies": proof["dependenciesSha256"],
               "nodePackages": proof["nodePackagesSha256"]}
     effect = {**proof, "status": "settled", "settled": True, "databaseReadOnly": False}
+    if package.get("terminalRanks") is True:
+        target["terminalRanks"] = True
+        effect["plan"] = {**effect["plan"], "remainingFiles": 0}
     if status == "already-settled":
         effect = {key: value for key, value in effect.items() if key not in
                   ("scientificSha256", "mediaSha256", "plan", "readbacks", "points", "settled")}
         effect.update(status=status, record={"planSha256": proof["plan"]["plan"], "scientificSha256": proof["scientificSha256"],
                                             "mediaSha256": proof["mediaSha256"], "preservedSolver": proof["plan"]["preservedSolver"]})
     after = deepcopy({**proof, "status": "verified", "plan": {**proof["plan"], "replayed": True}})
+    if package.get("terminalRanks") is True:
+        after["plan"]["remainingFiles"] = 0
     if fault == "mode":
         after.pop("standaloneSibling")
     elif fault == "runtime":
@@ -2667,6 +2818,7 @@ def test_closed_standalone_confirmation_preserves_all_original_proof_bindings(cl
             assert check[key] == target[key]
         assert check["mode"] == "verify" and check["science"] == proof["scientificSha256"]
         assert check["media"] == proof["mediaSha256"] and check["preserveSolver"] == proof["preserveSolver"]
+        assert (check.get("terminalRanks") is True) == (package.get("terminalRanks") is True)
         return after
 
     if fault:
@@ -2674,6 +2826,581 @@ def test_closed_standalone_confirmation_preserves_all_original_proof_bindings(cl
             operator["confirm_reclaim"](package, target, effect, verify)
     else:
         assert operator["confirm_reclaim"](package, target, effect, verify) == after
+
+
+@pytest.mark.parametrize("fault", ["standalone", "keep-media", "preserve-solver", "historical", "linked",
+                                  "relative-path", "unnamed-job", "missing-proof-receipt"])
+def test_closed_terminal_rank_cli_refuses_incomplete_scope_before_dispatch(
+    closed_standalone_package, monkeypatch, fault
+):
+    import sys
+
+    operator, _, _, _ = closed_standalone_package
+    main = operator["main"]
+    job = "all" if fault == "unnamed-job" else "00000000-0000-4000-8000-000000000057"
+    mode = "reclaim" if fault == "missing-proof-receipt" else "proof"
+    args = ["hz-closed-job-maintenance.py", mode, job]
+    if mode == "reclaim":
+        args.append("9" * 64)
+    args.append("--terminal-ranks")
+    if fault != "standalone":
+        args.append("--standalone-sibling")
+    if fault != "keep-media":
+        args.append("--keep-media")
+    if fault != "preserve-solver":
+        args.extend(["--preserve-solver", "cases/../transient_a2" if fault == "relative-path" else "cases/foil/transient_a2"])
+    if fault == "historical":
+        args.append("--historical-raw")
+    if fault == "linked":
+        args.extend(["--linked-continuation", "00000000-0000-4000-8000-000000000058/foil_a12"])
+    monkeypatch.setitem(main.__globals__, "source_package", lambda *a, **k: {})
+    monkeypatch.setitem(main.__globals__, "run_remote", lambda *a, **k: pytest.fail("invalid rank scope reached remote IO"))
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(ValueError):
+        main()
+
+
+@pytest.mark.parametrize("closed_standalone_package", [False, True], indirect=True)
+def test_closed_terminal_rank_package_authenticates_the_additional_native_source(closed_standalone_package):
+    from copy import deepcopy
+
+    operator, package, reads, revision = closed_standalone_package
+    rank = package.get("terminalRanks") is True
+    path = "scripts/deploy/hz_terminal_rank_scratch.py"
+    assert ("terminalRanks" in package) == rank
+    assert ("terminalRanksNative" in package["sources"]) == rank
+    assert ("terminalRanksNative" in package["hashes"]) == rank
+    assert ((revision, path) in reads) == rank
+    original = operator["validate_sources"](package)
+    changed = deepcopy(package)
+    if rank:
+        assert package["hashes"]["terminalRanksNative"] == hashlib.sha256(
+            (Path(__file__).resolve().parents[1] / path).read_bytes()).hexdigest()
+        changed["sources"]["terminalRanksNative"] += "\n# another candidate\n"
+        with pytest.raises(ValueError, match="helper files differ"):
+            operator["validate_sources"](changed)
+        changed["hashes"]["terminalRanksNative"] = operator["digest"](changed["sources"]["terminalRanksNative"].encode())
+        assert operator["validate_sources"](changed) != original
+        changed.pop("terminalRanks")
+    else:
+        changed["terminalRanks"] = True
+    with pytest.raises(ValueError, match="helper files differ"):
+        operator["validate_sources"](changed)
+
+
+@pytest.mark.parametrize("closed_standalone_package", [True], indirect=True)
+@pytest.mark.parametrize("fault", [None, "ordinary-confirmation", "changed-plan", "remaining-files", "missing-replay", "changed-owner"])
+def test_closed_terminal_rank_confirmation_keeps_exact_plan_completion_and_original_owner(closed_standalone_package, fault):
+    from copy import deepcopy
+
+    operator, package, _, _ = closed_standalone_package
+    proof = _closed_standalone_proof(operator, package)
+    owner = {"baseUrl": "https://terminal-fixture.invalid", "solverId": "fixture-solver", "promiseId": "fixture-promise",
+             "executionId": proof["job"], "assignmentSignature": "a" * 64, "localEnvelopeSha256": "b" * 64,
+             "stoppedReportSignature": "c" * 64, "receivedSequence": 1,
+             "promiseState": "cancelled", "jobState": "failed", "engineState": "failed"}
+    proof.update(registeredTerminalPromise=owner, registeredTerminalPromiseSha256=operator["digest"](operator["encoded"](owner)))
+    target = {"id": proof["job"], "mode": "reclaim", "plan": proof["plan"]["plan"], "keepMedia": True,
+              "preserveSolver": proof["preserveSolver"], "standaloneSibling": True, "terminalRanks": True,
+              "standaloneRuntime": proof["standaloneRuntime"], "standaloneRuntimeSha256": proof["standaloneRuntimeSha256"],
+              "nativePackages": proof["nativePackages"], "dependencies": proof["dependenciesSha256"],
+              "nodePackages": proof["nodePackagesSha256"]}
+    effect = {**proof, "status": "settled", "settled": True, "databaseReadOnly": False,
+              "plan": {**proof["plan"], "remainingFiles": 0}}
+    after = deepcopy({**proof, "status": "verified", "plan": {**proof["plan"], "remainingFiles": 0, "replayed": True}})
+    if fault == "ordinary-confirmation":
+        after.pop("terminalRanks")
+    elif fault == "changed-plan":
+        after["plan"]["plan"] = "0" * 64
+    elif fault == "remaining-files":
+        after["plan"]["remainingFiles"] = 1
+    elif fault == "missing-replay":
+        after["plan"]["replayed"] = False
+    elif fault == "changed-owner":
+        after["registeredTerminalPromise"]["localEnvelopeSha256"] = "d" * 64
+        after["registeredTerminalPromiseSha256"] = operator["digest"](operator["encoded"](after["registeredTerminalPromise"]))
+
+    def verify(check):
+        assert check["terminalRanks"] is True and check["mode"] == "verify" and check["plan"] == target["plan"]
+        assert check["terminalStop"] == proof["registeredTerminalPromiseSha256"]
+        return after
+
+    if fault:
+        with pytest.raises(ValueError):
+            operator["confirm_reclaim"](package, target, effect, verify)
+    else:
+        assert operator["confirm_reclaim"](package, target, effect, verify) == after
+
+
+@pytest.fixture
+def closed_terminal_rank_engine(terminal_rank_pilot, closed_standalone_package, monkeypatch):
+    """Use the existing real rejected-attempt archives behind the signed CLI peer.
+
+    Only installed-runtime discovery and object transport are fixtures. The
+    unchanged ordinary helper, rank helper, HMAC, locks and receipts are real.
+    """
+    from contextlib import redirect_stdout
+    from copy import deepcopy
+    import runpy
+    import sys
+    from types import SimpleNamespace
+    import airfoilfoam.config as config
+
+    pilot = terminal_rank_pilot
+    operator, ordinary_package, _, _ = closed_standalone_package
+    repo = Path(__file__).resolve().parents[1]
+    package = operator["source_package"](repo, standalone_sibling=True, terminal_ranks=True)
+    peer = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-engine.py"))
+    binding = _closed_standalone_proof(operator, package)["standaloneRuntime"]
+    identity = {"jobsInode": peer["inode"](pilot.root.parent), "jobInode": peer["inode"](pilot.root),
+                "lockInode": peer["inode"](pilot.root / ".execute.lock")}
+    for probe in binding["probes"].values():
+        probe.update(identity)
+    runtime_sha = peer["fingerprint"](binding)
+    helper_binding = {"sourceHelper": operator["validate_sources"](package), "standaloneSibling": True,
+                      "standaloneRuntimeSha256": runtime_sha, "terminalRanks": True,
+                      "terminalRanksNativeSha256": package["hashes"]["terminalRanksNative"]}
+    scope = {"id": pilot.root.name, "nonce": "isolated-terminal-rank-operation", "keepMedia": True,
+             "preserveSolver": pilot.preserve, "standaloneSibling": True, "standaloneRuntime": binding,
+             **identity, **helper_binding, "helper": peer["fingerprint"](helper_binding)}
+    token = "isolated-rank-sweeper-token-0123456789"
+    settings = Settings(_env_file=None, data_dir=pilot.root.parent.parent,
+                        control_plane_token="isolated-api-token-0123456789")
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    monkeypatch.setenv("ENGINE_CONTROL_PLANE_TOKEN", token)
+
+    def installed_runtime(runtime, job):
+        assert runtime == package["standaloneRuntime"] and job == pilot.root.name
+        return deepcopy(binding["probes"]["sweeper"])
+
+    monkeypatch.setitem(peer["standalone_binding"].__globals__, "standalone_probe", installed_runtime)
+    state = SimpleNamespace(pilot=pilot, peer=peer, package=package, scope=scope, settings=settings,
+                            operator=operator, ordinary_package=ordinary_package, locked_steps=set(), step=None)
+
+    def assert_locked():
+        with (pilot.root / ".execute.lock").open("rb") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    signature = peer["signature"]
+
+    def signed_reply(key, kind, nonce, body):
+        if kind == "response":
+            assert_locked()
+            state.locked_steps.add(state.step)
+        return signature(key, kind, nonce, body)
+
+    monkeypatch.setitem(peer["run_engine"].__globals__, "signature", signed_reply)
+
+    def call(mode="proof", step=1, plan=None, *, readbacks=None, scope_updates=None, scope_drop=(),
+             request_updates=None, request_drop=(), packet_token=token, boot_updates=None):
+        ctx = {**deepcopy(scope), "mode": mode, "plan": plan, **(scope_updates or {})}
+        for key in scope_drop:
+            ctx.pop(key, None)
+        request = {"id": ctx["id"], "step": step, "helper": ctx["helper"], "mode": ctx["mode"],
+                   "keepMedia": True, "preserveSolver": pilot.preserve, "manifests": deepcopy(pilot.proofs)}
+        if step in (2, 3):
+            request["terminalRanks"] = True
+        if step == 3:
+            request.update(expectedPlan=plan, readbacks=[] if readbacks is None else deepcopy(readbacks))
+        request.update(request_updates or {})
+        for key in request_drop:
+            request.pop(key, None)
+        body = json.dumps(request, separators=(",", ":"))
+        boot = {"scope": ctx, "packet": {"body": body, "mac": signature(packet_token, "request", ctx["nonce"], body)},
+                "native": package["sources"]["native"], "nativeSha": package["hashes"]["native"],
+                "standaloneRuntime": package["standaloneRuntime"]}
+        if ctx.get("terminalRanks") is True:
+            boot.update(terminalRanksNative=package["sources"]["terminalRanksNative"],
+                        terminalRanksNativeSha=package["hashes"]["terminalRanksNative"])
+        boot.update(boot_updates or {})
+        output = io.StringIO()
+        state.step = step
+        try:
+            with monkeypatch.context() as invocation, redirect_stdout(output):
+                invocation.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(boot).encode())))
+                invocation.setattr(peer["signal"], "signal", lambda *_: None)
+                invocation.setattr(peer["signal"], "alarm", lambda *_: 0)
+                peer["main"]()
+        finally:
+            state.step = None
+            assert all(secret not in output.getvalue() for secret in (token, settings.control_plane_token, packet_token))
+        answer = json.loads(output.getvalue())
+        if "refused" in answer:
+            raise JobRetentionRefused(answer["refused"])
+        assert answer["mac"] == signature(token, "response", ctx["nonce"], answer["body"])
+        result = json.loads(answer["body"])
+        assert result["id"] == ctx["id"] and result["step"] == step
+        return result["result"]
+
+    state.call, state.assert_locked = call, assert_locked
+    return state
+
+
+@pytest.fixture
+def closed_post_close_rank_engine(terminal_rank_pilot, closed_standalone_package, monkeypatch):
+    """Run the signed post-close native peer against a fully reported ordinary job."""
+    from contextlib import redirect_stdout
+    from copy import deepcopy
+    import runpy
+    import sys
+    from types import SimpleNamespace
+    import airfoilfoam.config as config
+
+    pilot = terminal_rank_pilot
+    operator, ordinary_package, _, _ = closed_standalone_package
+    repo = Path(__file__).resolve().parents[1]
+    package = operator["source_package"](repo, standalone_sibling=True, post_close_ranks=True)
+    peer = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-engine.py"))
+    binding = _closed_standalone_proof(operator, package)["standaloneRuntime"]
+    identity = {"jobsInode": peer["inode"](pilot.root.parent), "jobInode": peer["inode"](pilot.root),
+                "lockInode": peer["inode"](pilot.root / ".execute.lock")}
+    for probe in binding["probes"].values():
+        probe.update(identity)
+    runtime_sha = peer["fingerprint"](binding)
+    helper_binding = {"sourceHelper": operator["validate_sources"](package), "standaloneSibling": True,
+                      "standaloneRuntimeSha256": runtime_sha, "postCloseRanks": True,
+                      "ordinaryPlan": pilot.ordinary_plan,
+                      "terminalRanksNativeSha256": package["hashes"]["terminalRanksNative"]}
+    scope = {"id": pilot.root.name, "nonce": "isolated-post-close-rank-operation", "keepMedia": True,
+             "postCloseRanks": True, "ordinaryPlan": pilot.ordinary_plan,
+             "standaloneRuntime": binding, "terminalRanksNativeSha256": package["hashes"]["terminalRanksNative"],
+             **identity, "sourceHelper": helper_binding["sourceHelper"], "standaloneRuntimeSha256": runtime_sha,
+             "helper": peer["fingerprint"](helper_binding)}
+    token = "isolated-post-close-rank-sweeper-token-0123456789"
+    settings = Settings(_env_file=None, data_dir=pilot.root.parent.parent,
+                        control_plane_token="isolated-post-close-api-token-0123456789")
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    monkeypatch.setenv("ENGINE_CONTROL_PLANE_TOKEN", token)
+
+    def installed_runtime(runtime, job):
+        assert runtime == package["standaloneRuntime"] and job == pilot.root.name
+        return deepcopy(binding["probes"]["sweeper"])
+
+    monkeypatch.setitem(peer["standalone_binding"].__globals__, "standalone_probe", installed_runtime)
+    state = SimpleNamespace(pilot=pilot, peer=peer, package=package, scope=scope, settings=settings,
+                            operator=operator, ordinary_package=ordinary_package, locked_steps=set(),
+                            requests=[], step=None)
+
+    def assert_locked():
+        with (pilot.root / ".execute.lock").open("rb") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    signature = peer["signature"]
+
+    def signed_reply(key, kind, nonce, body):
+        if kind == "response":
+            assert_locked()
+            state.locked_steps.add(state.step)
+        return signature(key, kind, nonce, body)
+
+    monkeypatch.setitem(peer["run_engine"].__globals__, "signature", signed_reply)
+
+    def call(mode="proof", step=1, plan=None, *, readbacks=None, scope_updates=None, scope_drop=(),
+             request_updates=None, request_drop=(), packet_token=token, boot_updates=None):
+        ctx = {**deepcopy(scope), "mode": mode, "plan": plan, **(scope_updates or {})}
+        for key in scope_drop:
+            ctx.pop(key, None)
+        request = {"id": ctx["id"], "step": step, "helper": ctx["helper"], "mode": ctx["mode"],
+                   "keepMedia": True, "manifests": deepcopy(pilot.proofs)}
+        if step > 1:
+            request.update(postCloseRanks=True, ordinaryPlan=pilot.ordinary_plan)
+        if step == 3:
+            request.update(expectedPlan=plan, readbacks=[] if readbacks is None else deepcopy(readbacks))
+        request.update(request_updates or {})
+        for key in request_drop:
+            request.pop(key, None)
+        state.requests.append(deepcopy(request))
+        body = json.dumps(request, separators=(",", ":"))
+        boot = {"scope": ctx, "packet": {"body": body, "mac": signature(packet_token, "request", ctx["nonce"], body)},
+                "native": package["sources"]["native"], "nativeSha": package["hashes"]["native"],
+                "terminalRanksNative": package["sources"]["terminalRanksNative"],
+                "terminalRanksNativeSha": package["hashes"]["terminalRanksNative"],
+                "standaloneRuntime": package["standaloneRuntime"]}
+        boot.update(boot_updates or {})
+        output = io.StringIO()
+        state.step = step
+        try:
+            with monkeypatch.context() as invocation, redirect_stdout(output):
+                invocation.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(boot).encode())))
+                invocation.setattr(peer["signal"], "signal", lambda *_: None)
+                invocation.setattr(peer["signal"], "alarm", lambda *_: 0)
+                peer["main"]()
+        finally:
+            state.step = None
+            assert all(secret not in output.getvalue() for secret in (token, settings.control_plane_token, packet_token))
+        answer = json.loads(output.getvalue())
+        if "refused" in answer:
+            raise JobRetentionRefused(answer["refused"])
+        assert answer["mac"] == signature(token, "response", ctx["nonce"], answer["body"])
+        result = json.loads(answer["body"])
+        assert result["id"] == ctx["id"] and result["step"] == step
+        return result["result"]
+
+    state.call, state.assert_locked = call, assert_locked
+    return state
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+def test_closed_post_close_rank_signed_protocol_replays_ordinary_then_reclaims_exact_scope(
+    closed_post_close_rank_engine,
+):
+    state = closed_post_close_rank_engine
+    pilot = state.pilot
+    before = _inventory_snapshot(pilot.root)
+    ordinary_markers = {name: (pilot.root / name).read_bytes() for name in
+                        ("closed_progressive_duplicate_files.intent.json",
+                         "closed_progressive_duplicate_files.complete.json")}
+    ordinary = state.call()
+    assert ordinary["replayed"] is True and ordinary["state"] == "planned"
+    assert state.requests[-1]["step"] == 1 and all(key not in state.requests[-1]
+                                                     for key in ("postCloseRanks", "ordinaryPlan", "expectedPlan", "readbacks"))
+    preview = state.call(step=2)
+    assert preview["ordinaryPlanSha256"] == pilot.ordinary_plan
+    assert "preservedSolver" not in preview
+    assert preview["state"] == "planned" and preview["replayed"] is False
+    assert state.requests[-1]["postCloseRanks"] is True and state.requests[-1]["ordinaryPlan"] == pilot.ordinary_plan
+    assert "expectedPlan" not in state.requests[-1] and "readbacks" not in state.requests[-1]
+    rank = preview["plan"]
+    assert state.call("reclaim", 1, rank)["plan"] == ordinary["plan"]
+    assert state.call("reclaim", 2, rank) == preview
+    result = state.call("reclaim", 3, rank, readbacks=pilot.readbacks())
+    assert result["plan"] == rank and result["state"] == "reclaimed" and result["remainingFiles"] == 0
+    assert result["ordinaryPlanSha256"] == pilot.ordinary_plan and "preservedSolver" not in result
+    assert all((pilot.root / name).read_bytes() == raw for name, raw in ordinary_markers.items())
+    assert not any((pilot.root / name).exists() for name in pilot.selected)
+    assert _inventory_snapshot(pilot.root) != before
+    assert state.call("verify", 1, rank)["plan"] == ordinary["plan"]
+    verified = state.call("verify", 2, rank)
+    assert verified["plan"] == rank and verified["replayed"] is True and verified["remainingFiles"] == 0
+    assert state.locked_steps == {1, 2, 3}
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["crossed-token", "ordinary-helper", "runtime-signature", "native-source",
+                                    "native-digest", "lock-inode", "prior-sibling", "ordinary-plan-request",
+                                    "terminal-request"])
+def test_closed_post_close_rank_engine_refuses_tampered_or_prior_sibling_scope(
+    closed_post_close_rank_engine, fault,
+):
+    state = closed_post_close_rank_engine
+    kwargs = {}
+    if fault == "crossed-token":
+        kwargs["packet_token"] = state.settings.control_plane_token
+    elif fault == "ordinary-helper":
+        binding = {key: state.scope[key] for key in ("sourceHelper", "standaloneRuntimeSha256")}
+        kwargs["scope_updates"] = {"helper": state.peer["fingerprint"](binding)}
+    elif fault == "runtime-signature":
+        kwargs["scope_updates"] = {"standaloneRuntimeSha256": "0" * 64}
+    elif fault == "native-source":
+        kwargs["boot_updates"] = {"terminalRanksNative": state.package["sources"]["terminalRanksNative"] + "\n"}
+    elif fault == "native-digest":
+        kwargs["boot_updates"] = {"terminalRanksNativeSha": "0" * 64}
+    elif fault == "lock-inode":
+        kwargs["scope_updates"] = {"lockInode": [99, 99]}
+    elif fault == "prior-sibling":
+        kwargs["scope_updates"] = {"preserveSolver": "cases/foil/transient_a2"}
+    elif fault == "ordinary-plan-request":
+        kwargs["step"] = 2
+        kwargs["request_updates"] = {"postCloseRanks": True, "ordinaryPlan": "0" * 64}
+    else:
+        kwargs["step"] = 2
+        kwargs["request_updates"] = {"terminalRanks": True}
+    before = _inventory_snapshot(state.pilot.root)
+    with pytest.raises((ValueError, JobRetentionRefused)):
+        state.call(**kwargs)
+    assert _inventory_snapshot(state.pilot.root) == before
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["changed-plan", "empty-readback", "partial-readback", "stale-readback"])
+def test_closed_post_close_rank_apply_requires_exact_rank_and_fresh_original_readbacks(
+    closed_post_close_rank_engine, fault,
+):
+    from datetime import datetime, timedelta, timezone
+
+    state = closed_post_close_rank_engine
+    state.call()
+    preview = state.call(step=2)
+    rank = preview["plan"]
+    restored = state.pilot.readbacks()
+    if fault == "changed-plan":
+        rank = "0" * 64
+    elif fault == "empty-readback":
+        restored = []
+    elif fault == "partial-readback":
+        restored = restored[:1]
+    else:
+        restored[-1]["verifiedAt"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    before = _inventory_snapshot(state.pilot.root)
+    with pytest.raises((ValueError, JobRetentionRefused)):
+        state.call("reclaim", 3, rank, readbacks=restored)
+    assert _inventory_snapshot(state.pilot.root) == before
+
+
+def test_closed_terminal_rank_signed_proof_reclaim_and_verification_preserve_exact_scope(closed_terminal_rank_engine):
+    from copy import deepcopy
+
+    state = closed_terminal_rank_engine
+    pilot = state.pilot
+    before = _inventory_snapshot(pilot.root)
+    objects = deepcopy(pilot.client.objects)
+    transfers = pilot.client.upload_attempts, pilot.client.downloads
+    ordinary = state.call()
+    assert ordinary["replayed"] is True and ordinary["state"] == "planned"
+    preview = state.call(step=2)
+    assert preview["plan"] != ordinary["plan"]
+    assert preview["state"] == "planned" and preview["replayed"] is False
+    assert preview["remainingFiles"] == preview["files"] == len(pilot.selected)
+    assert preview["workingPaths"] == sorted(pilot.selected)
+    assert preview["preservedSolver"] == {"directory": pilot.preserve}
+    assert state.call(step=2, request_updates={"readbacks": []}) == preview
+    assert _inventory_snapshot(pilot.root) == before
+    assert (pilot.client.upload_attempts, pilot.client.downloads) == transfers
+
+    # Reclaim repeats both read-only stages, then applies only the rank digest.
+    rank = preview["plan"]
+    assert state.call("reclaim", 1, rank)["plan"] == ordinary["plan"]
+    assert state.call("reclaim", 2, rank) == preview
+    restored = pilot.readbacks()
+    assert len(restored) == len(pilot.proofs)
+    result = state.call("reclaim", 3, rank, readbacks=restored)
+    assert result["plan"] == rank and result["state"] == "reclaimed" and result["remainingFiles"] == 0
+    assert result["preservedSolver"] == preview["preservedSolver"]
+    _assert_terminal_rank_effect(pilot, before, pilot.selected)
+    after = _inventory_snapshot(pilot.root)
+    assert state.call("verify", 1, rank)["plan"] == ordinary["plan"]
+    verified = state.call("verify", 2, rank)
+    assert verified["plan"] == rank and verified["replayed"] is True and verified["remainingFiles"] == 0
+    assert _inventory_snapshot(pilot.root) == after
+    assert pilot.client.objects == objects
+    assert state.locked_steps == {1, 2, 3}
+    # Retrying the pinned removal also needs an exhaustive fresh object read.
+    replay = state.call("reclaim", 3, rank, readbacks=pilot.readbacks())
+    assert replay["plan"] == rank and replay["replayed"] is True and replay["remainingFiles"] == 0
+    assert _inventory_snapshot(pilot.root) == after
+
+
+@pytest.mark.parametrize("fault", ["crossed-token", "ordinary-helper", "runtime-signature", "native-source",
+                                  "native-digest", "lock-inode", "lock-path", "ordinary-profile"])
+def test_closed_terminal_rank_engine_refuses_crossed_identity_before_any_write(closed_terminal_rank_engine, fault):
+    state = closed_terminal_rank_engine
+    kwargs = {}
+    if fault == "crossed-token":
+        kwargs["packet_token"] = state.settings.control_plane_token
+    elif fault == "ordinary-helper":
+        binding = {key: state.scope[key] for key in ("sourceHelper", "standaloneSibling", "standaloneRuntimeSha256")}
+        kwargs["scope_updates"] = {"helper": state.peer["fingerprint"](binding)}
+    elif fault == "runtime-signature":
+        kwargs["scope_updates"] = {"standaloneRuntimeSha256": "0" * 64}
+    elif fault == "native-source":
+        kwargs["boot_updates"] = {"terminalRanksNative": state.package["sources"]["terminalRanksNative"] + "\n"}
+    elif fault == "native-digest":
+        kwargs["boot_updates"] = {"terminalRanksNativeSha": "0" * 64}
+    elif fault == "lock-inode":
+        kwargs["scope_updates"] = {"lockInode": [99, 99]}
+    elif fault == "lock-path":
+        replacement = _write(state.pilot.root.parent / "replacement.lock", b"substituted lock")
+        os.replace(replacement, state.pilot.root / ".execute.lock")
+    else:
+        binding = {"sourceHelper": state.operator["validate_sources"](state.ordinary_package),
+                   "standaloneSibling": True, "standaloneRuntimeSha256": state.scope["standaloneRuntimeSha256"]}
+        kwargs.update(scope_drop=("terminalRanks", "terminalRanksNativeSha256"),
+                      scope_updates={**binding, "helper": state.peer["fingerprint"](binding)},
+                      request_updates={"terminalRanks": True})
+    before = _inventory_snapshot(state.pilot.root)
+    with pytest.raises((ValueError, JobRetentionRefused)):
+        state.call(**kwargs)
+    assert _inventory_snapshot(state.pilot.root) == before
+
+
+def test_closed_terminal_rank_engine_rejects_invalid_signed_steps(closed_terminal_rank_engine):
+    state = closed_terminal_rank_engine
+    preview = state.call(step=2)
+    rank = preview["plan"]
+    invalid = [
+        {"step": step} for step in (0, 4, True, "2")
+    ] + [
+        {"request_updates": {"terminalRanks": True}},
+        {"request_updates": {"expectedPlan": None}},
+        {"step": 2, "request_updates": {"expectedPlan": None}},
+        {"step": 2, "request_drop": ("terminalRanks",)},
+        {"step": 2, "request_updates": {"terminalRanks": False}},
+        {"step": 1, "request_updates": {"readbacks": state.pilot.readbacks()}},
+        {"step": 2, "request_updates": {"readbacks": state.pilot.readbacks()}},
+        {"step": 3, "plan": rank},
+        {"mode": "verify", "step": 3, "plan": rank},
+        {"mode": "reclaim", "step": 3, "plan": rank, "request_updates": {"expectedPlan": "0" * 64}},
+        {"mode": "reclaim", "step": 3, "plan": rank, "request_drop": ("terminalRanks",)},
+        {"mode": "reclaim", "step": 3, "plan": rank, "request_drop": ("expectedPlan",)},
+    ]
+    before = _inventory_snapshot(state.pilot.root)
+    for request in invalid:
+        with pytest.raises((ValueError, JobRetentionRefused)):
+            state.call(**request)
+        assert _inventory_snapshot(state.pilot.root) == before, request
+
+
+@pytest.mark.parametrize("fault", ["ordinary-plan", "changed-plan", "empty-readback", "partial-readback", "stale-readback"])
+def test_closed_terminal_rank_apply_requires_exact_rank_digest_and_fresh_exhaustive_readback(closed_terminal_rank_engine, fault):
+    from datetime import datetime, timedelta, timezone
+
+    state = closed_terminal_rank_engine
+    ordinary = state.call()
+    rank = state.call(step=2)["plan"]
+    restored = state.pilot.readbacks()
+    if fault == "ordinary-plan":
+        rank = ordinary["plan"]
+    elif fault == "changed-plan":
+        rank = "0" * 64
+    elif fault == "empty-readback":
+        restored = []
+    elif fault == "partial-readback":
+        restored = restored[:1]
+    else:
+        restored[-1]["verifiedAt"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    before = _inventory_snapshot(state.pilot.root)
+    with pytest.raises((ValueError, JobRetentionRefused)):
+        state.call("reclaim", 3, rank, readbacks=restored)
+    assert _inventory_snapshot(state.pilot.root) == before
+
+
+@pytest.mark.parametrize("fault", ["missing-complete", "missing-intent", "changed-complete"])
+def test_closed_terminal_rank_proof_requires_intact_original_sibling_completion(closed_terminal_rank_engine, fault):
+    state = closed_terminal_rank_engine
+    path = state.pilot.root / ("closed_progressive_sibling_files.intent.json" if fault == "missing-intent"
+                               else "closed_progressive_sibling_files.complete.json")
+    if fault == "changed-complete":
+        record = json.loads(path.read_bytes())
+        record["plan"] = "0" * 64
+        _write_json(path, record)
+    else:
+        path.unlink()
+    before = _inventory_snapshot(state.pilot.root)
+    for step in (1, 2):
+        with pytest.raises((ValueError, JobRetentionRefused)):
+            state.call(step=step)
+        assert _inventory_snapshot(state.pilot.root) == before
+
+
+@pytest.mark.parametrize("fault", ["before-apply", "missing-receipt", "changed-receipt"])
+def test_closed_terminal_rank_verification_requires_exact_completed_rank_receipt(closed_terminal_rank_engine, fault):
+    state = closed_terminal_rank_engine
+    rank = state.call(step=2)["plan"]
+    if fault != "before-apply":
+        state.call("reclaim", 3, rank, readbacks=state.pilot.readbacks())
+        done = state.pilot.root / state.pilot.module._DONE
+        if fault == "missing-receipt":
+            done.unlink()
+        else:
+            record = json.loads(done.read_bytes())
+            record["plan"] = "0" * 64
+            _write_json(done, record)
+    before = _inventory_snapshot(state.pilot.root)
+    with pytest.raises((OSError, ValueError, JobRetentionRefused)):
+        state.call("verify", 2, rank)
+    assert _inventory_snapshot(state.pilot.root) == before
 
 
 def test_closed_maintenance_pins_every_engine_module_to_the_current_candidate(monkeypatch):
