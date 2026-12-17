@@ -682,13 +682,14 @@ export async function withMh44RecordedRegistrationFixture(
   verify: (fixture: Mh44RecordedRegistrationFixture) => Promise<void>,
 ) {
   const directory = await mkdtemp(join(tmpdir(), "recorded-registration-mh44-")); await chmod(directory, 0o700);
+  let secondaryDirectory: string | undefined;
   const rollback = new Error("rollback isolated MH44 recorded diagnostic registration fixture");
   try {
     await db.transaction(async rawTx => {
       const tx = rawTx as unknown as DB;
       const f = await createFixture(tx, directory, { queuedOrigin: true, aoaDeg: -4, pendingResultUnassigned: true,
         recordedTimes: mh44Times(27), playbackFps: 5, rawFields: ["U", "p", "k", "nut"] });
-      const secondaryDirectory = await mkdtemp(join(directory, "secondary-")); await chmod(secondaryDirectory, 0o700);
+      secondaryDirectory = await mkdtemp(join(tmpdir(), "recorded-registration-mh44-secondary-")); await chmod(secondaryDirectory, 0o700);
       const rows = await addMh44Rows(tx, f, secondaryDirectory);
       const scope = await createMh44Scope(tx, f, rows);
       const primary = { ...f, db: tx }, secondary = { ...rows.secondary, db: tx };
@@ -700,7 +701,13 @@ export async function withMh44RecordedRegistrationFixture(
       throw rollback;
     }, { isolationLevel: "serializable" });
   } catch (error) { if (error !== rollback) throw error; }
-  finally { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); }
+  finally {
+    vi.restoreAllMocks();
+    await Promise.all([
+      rm(directory, { recursive: true, force: true }),
+      ...(secondaryDirectory ? [rm(secondaryDirectory, { recursive: true, force: true })] : []),
+    ]);
+  }
 }
 
 export function register(f: RecordedRegistrationFixture, overrides: Partial<RecordedDiagnosticRegistrationOptions> = {}) {

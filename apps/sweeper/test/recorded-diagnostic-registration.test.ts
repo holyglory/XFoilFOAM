@@ -144,7 +144,7 @@ describe("recorded diagnostic registration against PostgreSQL", () => {
           AND cm > '-Infinity'::float8 AND cm < 'Infinity'::float8) AS finite
         FROM result_attempts WHERE sim_job_id=${f.jobId}::uuid`);
       expect(attempts).toMatchObject({ count: 7, terminal: true, finite: true });
-      const [cells] = await f.db.execute(sql`SELECT r.id AS result_id,r.status,r.source,r.current_result_attempt_id,
+      const cells = await f.db.execute(sql`SELECT r.id AS result_id,r.status,r.source,r.sim_job_id,r.engine_job_id,r.current_result_attempt_id,
           r.current_result_interpretation_id,r.current_canonical_selection_id,a.id AS attempt_id,a.status AS attempt_status,
           a.source AS attempt_source,a.valid_for_polar,a.unsteady,a.cl,a.cd,a.cm
         FROM results r JOIN result_attempts a ON a.result_id=r.id
