@@ -314,6 +314,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
     PYTHONDONTWRITEBYTECODE: "1", TMPDIR: work };
   const nativeCommand = (mode: string, ...args: string[]) => executeFile(python,
     ["-B", helper, mode, work, ...args], { cwd: work, env: childEnv, timeout: 45_000, maxBuffer: 1024 ** 2 });
+  const jitGuards = new Map<"registration" | "release" | "recovery", SQL>();
 
   // Model only the different process environments of the two loopback services.
   // Every role/auth/SQL check in their production handlers remains active. A
@@ -1102,6 +1103,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
               const value = await inner.execute(...args);
               if (query.sql.includes("set_config('jit','off',true)")) {
                 changed = true;
+                jitGuards.set("registration", args[0]);
                 const [effective] = await inner.execute(sql`SELECT current_setting('jit') AS jit`);
                 expect(effective.jit).toBe("off");
               }
@@ -1220,6 +1222,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
       const firstRegistration = await cli("--register");
       expect(firstRegistration.ok).toBe(true);
       if (!firstRegistration.ok) throw Error("Processor CLI did not register the fresh verified generation");
+      expect(jitGuards.has("registration")).toBe(true);
       expect(firstRegistration.receipt).toEqual(cliOutput(request));
       expect(firstRegistration.writes).toHaveLength(1);
       expect(ordinaryReads - counts.ordinaryReads).toBe(2);
@@ -2393,13 +2396,17 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
           if (failed) throw failure;
           return value as T;
         }
-        function releaseFacade(db: DB, readOnly: boolean, transaction = false): DB {
+        function releaseFacade(db: DB, readOnly: boolean, transaction = false,
+          jitPath: "release" | "recovery" = "release"): DB {
           return new Proxy(db, { get(target, key) {
             if (key === "execute") return async (...args: Parameters<DB["execute"]>) => {
               const query = new PgDialect().sqlToQuery(args[0]);
               releaseGuard(!/\b(?:INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP|CREATE)\b/i.test(query.sql), "release-database-write");
               if (readOnly && !transaction) return releaseReadOnly(tx => Promise.resolve(tx.execute(...args)));
-              return target.execute(...args);
+              const value = await target.execute(...args);
+              if (transaction && !readOnly && query.sql.includes("set_config('jit','off',true)"))
+                jitGuards.set(jitPath, args[0]);
+              return value;
             };
             if (key === "transaction") return async (callback: (tx: DB) => Promise<unknown>, options?: {
               isolationLevel?: string; accessMode?: string;
@@ -2413,8 +2420,10 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
                 current_setting('jit') AS jit`);
               releaseTransactions++;
               try {
+                // A prior fence must not hide a missing guard in this path.
+                await target.execute(sql`SELECT set_config('jit','on',true)`);
                 return await target.transaction(async tx => {
-                  const value = await callback(releaseFacade(tx as unknown as DB, false, true));
+                  const value = await callback(releaseFacade(tx as unknown as DB, false, true, jitPath));
                   const [effective] = await tx.execute(sql`SELECT current_setting('jit') AS jit`);
                   releaseGuard(effective.jit === "off", "release-fence-jit");
                   return value;
@@ -2721,10 +2730,14 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
         const beforeReleaseRecovery = await maintenanceInventory();
         assertNoCliTransaction = noReleaseTransaction;
         try {
-          const recovered = await restoreRegisteredProcessorWorkingFiles(releaseFacade(f.db, true), releaseFacade(f.db, false),
+          const recovered = await restoreRegisteredProcessorWorkingFiles(releaseFacade(f.db, true),
+            releaseFacade(f.db, false, false, "recovery"),
             backend, canonicalPins(request), new NativeProcessorProbe(maintenanceVolume), true, new AbortController().signal);
           expect(recovered).toEqual(recoveryReceipt(true, maintenanceFiles));
+          expect(jitGuards.has("recovery")).toBe(true);
         } finally { assertNoCliTransaction = () => {}; }
+        expect(releaseTransactions).toBe(0);
+        expect(releaseViolations).toEqual([]);
         expect(await f.snapshot()).toEqual(recoveryState);
         await assertRestored(beforeReleaseRecovery, maintenanceFiles);
         await refusedRelease("apply", digest);
@@ -2772,6 +2785,41 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
         FROM result_attempts WHERE id=${f.attempt}::uuid`);
       expect(unchangedClassification).toEqual({ status: "failed", valid_for_polar: false, converged: false });
     }));
+
+    // Fixture savepoints retain SET LOCAL until their outer rollback, so their
+    // manual cleanup alone cannot prove connection reuse is safe. Execute each
+    // actual production guard in real top-level transactions on this max:1 pool.
+    expect([...jitGuards.keys()].sort()).toEqual(["recovery", "registration", "release"]);
+    const settings = sql`SELECT pg_backend_pid() AS pid,current_setting('statement_timeout') AS statement,
+      current_setting('lock_timeout') AS lock,current_setting('idle_in_transaction_session_timeout') AS idle,
+      current_setting('jit') AS jit`;
+    const [prior] = await client.db.execute(settings);
+    try {
+      await client.db.execute(sql`SELECT set_config('jit','on',false)`);
+      const [baseline] = await client.db.execute(settings);
+      expect(baseline.jit).toBe("on");
+      for (const [path, guard] of jitGuards) {
+        const exercise = async (tx: DB) => {
+          const [before] = await tx.execute(settings);
+          expect(before, path).toEqual(baseline);
+          await tx.execute(guard);
+          const [effective] = await tx.execute(settings);
+          expect(effective.pid, path).toBe(baseline.pid);
+          expect(effective.jit, path).toBe("off");
+        };
+        await client.db.transaction(tx => exercise(tx as unknown as DB));
+        expect((await client.db.execute(settings))[0], path).toEqual(baseline);
+        const rollback = new Error("Rollback transaction-local JIT regression");
+        await expect(client.db.transaction(async tx => {
+          await exercise(tx as unknown as DB);
+          throw rollback;
+        })).rejects.toBe(rollback);
+        expect((await client.db.execute(settings))[0], path).toEqual(baseline);
+      }
+    } finally {
+      await client.db.execute(sql`SELECT set_config('jit',${String(prior.jit)},false)`);
+      expect((await client.db.execute(settings))[0]).toEqual(prior);
+    }
   } finally {
     clearTimeout(readinessTimer);
     try {
