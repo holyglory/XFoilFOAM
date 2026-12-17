@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdtemp, mkdir, readFile, readlink, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, readlink, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
@@ -1578,7 +1578,11 @@ it("proves preview, registration and registered native reads across both gateway
       // arguments before opening a database or contacting either peer.
       const require = createRequire(import.meta.url);
       for (const args of [["--register"], ["--verify-registered", "{}"], ["--preview", JSON.stringify(request)],
-        ["--register", JSON.stringify(request), "--cleanup"], ["--register", JSON.stringify(expected)]]) {
+        ["--register", JSON.stringify(request), "--cleanup"], ["--register", JSON.stringify(expected)],
+        ["--restore-apply"], ["--restore-dry-run", "{}"], ["--restore", JSON.stringify(request)],
+        ["--restore-apply", JSON.stringify(request), "--all"],
+        ["--restore-dry-run", JSON.stringify(request) + "\n"],
+        ["--restore-apply", JSON.stringify(request).slice(0, -1) + ',"generation":"1"}']]) {
         const beforeCli = await originals();
         const beforeState = await f.snapshot();
         let code: number | undefined, stdout = "", stderr = "";
@@ -1606,6 +1610,218 @@ it("proves preview, registration and registered native reads across both gateway
         expect([processorControlToken, processorFixtureToken, fixtureDatabaseEnv.PGPASSWORD,
           fixtureDatabaseEnv.DATABASE_URL].every(secret => !stderr.includes(secret))).toBe(true);
       }
+
+      // Extend this real gateway/native/PG journey with an independent complete
+      // native target. Existing read fixtures deliberately contain aliases and
+      // different local bytes; recovery must never repair those silently.
+      const maintenanceVolume = join(work, "maintenance-volume");
+      const maintenanceJob = join(maintenanceVolume, "jobs", f.job);
+      const maintenance = JSON.parse((await nativeCommand("maintenance", maintenanceVolume)).stdout) as {
+        files: { path: string; byteSize: number; sha256: string; mode: number; uid: number; gid: number; mtimeNs: string }[];
+      };
+      const originalReadFixtures = await originals();
+      const maintenanceFiles = maintenance.files;
+      const missing = maintenanceFiles.slice(1);
+      const totalBytes = maintenanceFiles.reduce((sum, row) => sum + row.byteSize, 0);
+      type NativeEntry = { directory: boolean; device: string; inode: string; mode: string; uid: string; gid: string;
+        links: string; size: string; mtimeNs: string; ctimeNs: string; sha256?: string };
+      async function maintenanceInventory() {
+        const entries: Record<string, NativeEntry> = {};
+        async function walk(relative: string) {
+          const path = join(maintenanceJob, relative);
+          const info = await lstat(path, { bigint: true });
+          expect(info.isSymbolicLink()).toBe(false);
+          entries[relative] = { directory: info.isDirectory(), device: String(info.dev), inode: String(info.ino),
+            mode: String(info.mode), uid: String(info.uid), gid: String(info.gid), links: String(info.nlink),
+            size: String(info.size), mtimeNs: String(info.mtimeNs), ctimeNs: String(info.ctimeNs),
+            ...(info.isFile() ? { sha256: sha(await readFile(path)) } : {}) };
+          if (info.isDirectory()) for (const name of (await readdir(path)).sort()) await walk(relative ? relative + "/" + name : name);
+        }
+        await walk("");
+        return entries;
+      }
+      async function maintenanceCli(mode: "--restore-dry-run" | "--restore-apply", pins = request,
+        options: { beforeWrite?: () => Promise<void>; signal?: AbortSignal } = {}) {
+        let expectedState = await f.snapshot();
+        const beforeWrite = options.beforeWrite ? async () => {
+          await options.beforeWrite!();
+          expectedState = await f.snapshot();
+        } : undefined;
+        const cli = await runProcessorRegistrationCli({ db: f.db, files: backend, volume: maintenanceVolume,
+          mode, pins, ...options, beforeWrite,
+          assertNoTransaction: check => { assertNoCliTransaction = check; } });
+        expect(cli.writes).toHaveLength(0);
+        expect(await f.snapshot()).toEqual(expectedState);
+        expect(await originals()).toEqual(originalReadFixtures);
+        return cli;
+      }
+      async function refusedMaintenance(options: Parameters<typeof maintenanceCli>[2] = {}, pins = request) {
+        const before = await maintenanceInventory();
+        const result = await maintenanceCli("--restore-apply", pins, options);
+        expect(result.ok).toBe(false);
+        expect(await maintenanceInventory()).toEqual(before);
+      }
+      function recoveryReceipt(applied: boolean, absent: typeof maintenanceFiles) {
+        const bytes = absent.reduce((sum, row) => sum + row.byteSize, 0);
+        return { version: 1, verified: true, applied, casePath: source.casePath,
+          scopeSha256: request.scopeSha256, receiptSha256: request.receiptSha256,
+          fileCount: maintenanceFiles.length, byteSize: totalBytes, missingCount: absent.length, missingBytes: bytes,
+          restoredCount: applied ? absent.length : 0, restoredBytes: applied ? bytes : 0,
+          latestTime: "0.5", rankCount: 2, authorizesCleanup: false };
+      }
+      async function assertRestored(before: Record<string, NativeEntry>, added: typeof maintenanceFiles) {
+        const after = await maintenanceInventory();
+        expect(Object.keys(after).sort()).toEqual([...Object.keys(before), ...added.map(row => row.path)].sort());
+        const changedDirectories = new Set(added.map(row => row.path.slice(0, row.path.lastIndexOf("/"))));
+        for (const [path, entry] of Object.entries(before)) {
+          if (changedDirectories.has(path)) {
+            const { size, mtimeNs, ctimeNs, ...fixed } = entry;
+            const { size: nextSize, mtimeNs: nextMtime, ctimeNs: nextCtime, ...nextFixed } = after[path]!;
+            expect(nextFixed).toEqual(fixed);
+          } else expect(after[path]).toEqual(entry);
+        }
+        for (const row of maintenanceFiles) {
+          const info = await stat(join(maintenanceJob, row.path), { bigint: true });
+          expect(sha(await readFile(join(maintenanceJob, row.path)))).toBe(row.sha256);
+          expect({ size: String(info.size), mode: Number(info.mode) & 0o7777, uid: Number(info.uid), gid: Number(info.gid),
+            mtimeNs: String(info.mtimeNs), links: String(info.nlink) }).toEqual({ size: String(row.byteSize),
+            mode: row.mode, uid: row.uid, gid: row.gid, mtimeNs: row.mtimeNs, links: "1" });
+          const remote = await stat(join(work, "processor-tree", row.path), { bigint: true });
+          expect(info.dev === remote.dev && info.ino === remote.ino).toBe(false);
+        }
+      }
+      const initialMaintenance = await maintenanceInventory();
+      const initialMaintenanceRequests = cliRequests.length;
+      const dryRun = await maintenanceCli("--restore-dry-run");
+      expect(dryRun.ok).toBe(true);
+      if (!dryRun.ok) throw Error("Processor recovery dry run refused its exact registered case");
+      expect(dryRun.receipt).toEqual(recoveryReceipt(false, missing));
+      expect(dryRun.clients.map(pool => pool.readOnly)).toEqual([true, false]);
+      expect(cliRequests.length).toBe(initialMaintenanceRequests + 1);
+      expect(cliRequests.at(-1)).toBe(registrationRequest);
+      expect(await maintenanceInventory()).toEqual(initialMaintenance);
+
+      // Neither a missing registration nor different immutable pins may reach
+      // the remote source, let alone add a native file.
+      const registeredCases = (await registration()).registrations!;
+      const noRecoveryReads = cliRequests.length;
+      await setRegistrations(Object.fromEntries(Object.entries(registeredCases).filter(([key]) => key !== source.casePath)));
+      try { await refusedMaintenance(); } finally { await setRegistrations(registeredCases); }
+      await refusedMaintenance({}, { ...request, proofGeneration: "1" });
+      expect(cliRequests.length).toBe(noRecoveryReads);
+      corruptCliFrame = true;
+      try { await refusedMaintenance(); } finally { corruptCliFrame = false; }
+
+      // Missing scaffolding must remain missing. The maintenance path has no
+      // mkdir or recursive-repair authority over the native case.
+      const emptyTime = join(maintenanceJob, source.casePath, "processor1/0.125");
+      const heldTime = join(maintenanceVolume, "held-scaffolding");
+      await rename(emptyTime, heldTime);
+      try { await refusedMaintenance(); } finally { await rename(heldTime, emptyTime); }
+      const lockPath = join(maintenanceJob, ".publication.lock");
+      const heldLock = join(maintenanceVolume, "held-publication-lock");
+      await rename(lockPath, heldLock);
+      try { await refusedMaintenance(); } finally { await rename(heldLock, lockPath); }
+
+      // An existing damaged member is retained for diagnosis, never replaced
+      // by the authenticated remote copy. Put the original inode back only as
+      // fixture setup after proving that the CLI left the bad bytes untouched.
+      const presentPath = join(maintenanceJob, maintenanceFiles[0]!.path);
+      const heldMember = join(maintenanceVolume, "held-original-member");
+      await rename(presentPath, heldMember);
+      try {
+        await writeFile(presentPath, "deliberately different fixture bytes\n");
+        await refusedMaintenance();
+      } finally {
+        await rm(presentPath);
+        await rename(heldMember, presentPath);
+      }
+
+      // A real exclusive owner of EITHER native lock blocks the entire path.
+      for (const name of [".execute.lock", ".publication.lock"]) {
+        const holder = spawn(python, ["-IB", "-c",
+          "import fcntl,sys; f=open(sys.argv[1],'rb'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print('locked',flush=True); sys.stdin.buffer.read(1)",
+          join(maintenanceJob, name)], { cwd: work, env: childEnv, stdio: ["pipe", "pipe", "ignore"] });
+        const closed = once(holder, "close");
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const [line] = await Promise.race([once(holder.stdout!, "data"), closed.then(() => {
+            throw Error("Native recovery lock fixture exited before acquisition");
+          }), new Promise<never>((_done, fail) => {
+            timer = setTimeout(() => fail(Error("Native recovery lock fixture deadline")), 10_000);
+            timer.unref();
+          })]);
+          expect(String(line).trim()).toBe("locked");
+          await refusedMaintenance();
+        } finally {
+          clearTimeout(timer);
+          holder.stdin!.end();
+          holder.kill("SIGTERM");
+          await closed;
+        }
+      }
+
+      // Race the fresh native proof at the exact transaction boundary. These
+      // are genuine PG changes and must survive the refused invocation.
+      await refusedMaintenance({ beforeWrite: async () => {
+        await setRegistrations({ ...registeredCases, [source.casePath]: { ...entry,
+          proof: { ...entry.proof, archiveSha256: "f".repeat(64) } } });
+      } });
+      await setRegistrations(registeredCases);
+      try {
+        await refusedMaintenance({ beforeWrite: async () => {
+          await f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=NULL WHERE id=1`);
+        } });
+      } finally {
+        await f.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${f.solver}::uuid WHERE id=1`);
+      }
+      const cancelRecovery = new AbortController();
+      await refusedMaintenance({ signal: cancelRecovery.signal, beforeWrite: async () => { cancelRecovery.abort(); } });
+
+      let heldBothLocks = false;
+      const beforeApply = await maintenanceInventory();
+      const recoveryReads = cliRequests.length;
+      const applied = await maintenanceCli("--restore-apply", request, { beforeWrite: async () => {
+        const checked = await executeFile(python, ["-IB", "-c", [
+          "import fcntl,json,pathlib,sys", "locked=[]", "for name in ('.execute.lock','.publication.lock'):",
+          " with (pathlib.Path(sys.argv[1])/name).open('rb') as f:",
+          "  try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)",
+          "  except BlockingIOError: locked.append(name)", "print(json.dumps(locked))",
+        ].join("\n"), maintenanceJob], { cwd: work, env: childEnv, timeout: 10_000, maxBuffer: 4096 });
+        heldBothLocks = JSON.parse(checked.stdout).join(",") === ".execute.lock,.publication.lock";
+        if (!heldBothLocks) throw Error("Native recovery released a lock before database authorization");
+      } });
+      expect(applied.ok).toBe(true);
+      expect(heldBothLocks).toBe(true);
+      if (!applied.ok) throw Error("Processor recovery failed to restore authenticated missing members");
+      expect(applied.receipt).toEqual(recoveryReceipt(true, missing));
+      expect(cliRequests.length).toBe(recoveryReads + 1);
+      await assertRestored(beforeApply, missing);
+      const completeMaintenance = await maintenanceInventory();
+      const replay = await maintenanceCli("--restore-apply");
+      expect(replay.ok).toBe(true);
+      if (!replay.ok) throw Error("Processor recovery rejected its unchanged completed replay");
+      expect(replay.receipt).toEqual(recoveryReceipt(true, []));
+      expect(await maintenanceInventory()).toEqual(completeMaintenance);
+
+      // Completely absent covered leaves are valid only with ALL original
+      // directories and witnesses retained. No release implementation runs.
+      for (const row of maintenanceFiles) await rm(join(maintenanceJob, row.path));
+      const fullyAbsent = await maintenanceInventory();
+      const absentDryRun = await maintenanceCli("--restore-dry-run");
+      expect(absentDryRun.ok).toBe(true);
+      if (!absentDryRun.ok) throw Error("Processor recovery could not validate the absent covered set");
+      expect(absentDryRun.receipt).toEqual(recoveryReceipt(false, maintenanceFiles));
+      expect(await maintenanceInventory()).toEqual(fullyAbsent);
+      const fullRestore = await maintenanceCli("--restore-apply");
+      expect(fullRestore.ok).toBe(true);
+      if (!fullRestore.ok) throw Error("Processor recovery could not restore the complete covered case");
+      expect(fullRestore.receipt).toEqual(recoveryReceipt(true, maintenanceFiles));
+      await assertRestored(fullyAbsent, maintenanceFiles);
+      expect((await registration()).registrations).toEqual(registeredCases);
+      const [unchangedClassification] = await f.db.execute(sql`SELECT status,valid_for_polar,converged
+        FROM result_attempts WHERE id=${f.attempt}::uuid`);
+      expect(unchangedClassification).toEqual({ status: "failed", valid_for_polar: false, converged: false });
     }));
   } finally {
     clearTimeout(readinessTimer);

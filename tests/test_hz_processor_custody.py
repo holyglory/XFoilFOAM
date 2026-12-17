@@ -2945,3 +2945,507 @@ def test_processor_recovery_refuses_even_allowed_but_undeclared_field_directorie
     state.local.unlink()
     (state.local.parent / "uniform").mkdir()
     _recovery_refused_unchanged(state, apply=True)
+
+
+@pytest.fixture
+def processor_release_pilot(processor_inventory_pilot):
+    """Extend the real native custody journey; authority belongs to its caller.
+
+    The in-memory intent owner below stands in for the later sweeper transaction,
+    never a production grant. Record each beforeRemove before allowing unlink so
+    replay can distinguish interrupted owned absence from unexplained loss.
+    Existing native fixtures hold both original locks throughout this test.
+    """
+    from airfoilfoam import processor_file_release as release
+
+    state = processor_inventory_pilot
+    state.release = release
+    state.intent = release.prepare_processor_file_release(
+        state.root, state.frame, pins=state.pins, authority_sha256="d" * 64, reader_sha256="e" * 64,
+    )
+    state.intent_sha256 = release.processor_release_intent_sha256(release.processor_release_intent_bytes(state.intent))
+    state.owns_release = True
+    state.owned_absence = set()
+    state.release_checks = []
+
+    def authorize(check):
+        state.release_checks.append(check)
+        assert type(check) is release.ProcessorReleaseCheck
+        assert check.phase in {"preflight", "beforeRemove", "afterRemove", "complete"}
+        assert check.intent_sha256 == state.intent_sha256
+        assert check.authority_sha256 == "d" * 64 and check.reader_sha256 == "e" * 64
+        if not state.owns_release or not set(check.missing_paths) <= state.owned_absence:
+            return False
+        if check.phase == "beforeRemove":
+            assert check.path in state.pilot.members
+            state.owned_absence.add(check.path)
+        return True
+
+    state.authorize_release = authorize
+    return state
+
+
+def _release_processors(state, *, apply=True, **kwargs):
+    arguments = dict(intent=state.intent, intent_sha256=state.intent_sha256,
+                     authorize=state.authorize_release, apply=apply)
+    arguments.update(kwargs)
+    if type(arguments["intent"]) is dict:
+        arguments["intent"] = state.release.processor_release_intent_bytes(arguments["intent"])
+    return state.release.release_processor_files(state.root, state.frame, **arguments)
+
+
+def _release_refused_unchanged(state, **kwargs):
+    from airfoilfoam.processor_file_restore import CustodyRefused
+
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    with pytest.raises(CustodyRefused):
+        _release_processors(state, **kwargs)
+    assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+def _assert_processor_release_leaves(state, before, removed):
+    after = _inventory_snapshot(state.root)
+    parents = {str(PurePosixPath(name).parent) for name in removed}
+    assert set(before) - set(after) == set(removed)
+    assert not set(after) - set(before)
+    for name in after:
+        if name in parents:
+            assert stat.S_ISDIR(after[name][0][2])
+            assert after[name][0][:6] == before[name][0][:6]
+        else:
+            assert after[name] == before[name], name
+
+
+@pytest.mark.parametrize("processor_inventory_pilot", [
+    {},
+    {"ranks": 4, "times": tuple(f"0.{index:02d}" for index in range(1, 25)), "latest": "0.370370914799"},
+    {"ranks": 16, "times": ("1e-1",), "fields": ("U", "p")},
+], indirect=True)
+def test_processor_release_real_native_journey_preserves_results_and_restores_every_member(processor_release_pilot):
+    state = processor_release_pilot
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    manifest = state.frame.manifest
+    rows = manifest["files"]
+    assert state.intent["inventorySha256"] == state.verify()["inventorySha256"]
+    # Exact compact request survives JSONB/canonical ordering, including BOTH
+    # generation pins. Preparation and dry-run never remove or register a file.
+    from airfoilfoam.processor_file_probe import _compact
+
+    assert state.intent["pinsJson"] == _compact(state.pins).decode()
+    assert json.loads(state.intent["pinsJson"])["proofGeneration"] == state.pins["proofGeneration"]
+    assert state.intent["proof"]["authorizesRegistration"] is False
+    assert state.intent["proof"]["authorizesCleanup"] is False
+    assert state.intent["manifest"] == manifest
+    canonical = state.release.processor_release_intent_bytes(json.loads(json.dumps(state.intent, sort_keys=True)))
+    assert state.release.processor_release_intent_sha256(canonical) == state.intent_sha256
+    preview = _release_processors(state, apply=False)
+    assert preview["verified"] is True and preview["applied"] is False
+    assert preview["removedCount"] == preview["removedBytes"] == preview["removedAllocatedBytes"] == 0
+    assert [check.phase for check in state.release_checks] == ["preflight", "complete"]
+    assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+    released = _release_processors(state)
+    assert released == {
+        "version": 1, "verified": True, "applied": True, "intentSha256": state.intent_sha256,
+        "casePath": state.source["casePath"], "scopeSha256": state.pins["scopeSha256"],
+        "receiptSha256": state.pins["receiptSha256"], "fileCount": len(rows),
+        "byteSize": sum(row["byteSize"] for row in rows), "missingCount": 0,
+        "removedCount": len(rows), "removedBytes": sum(row["byteSize"] for row in rows),
+        "removedAllocatedBytes": sum(pair[1] for pair in state.intent["allocation"]),
+        "latestTime": state.latest, "rankCount": manifest["rankCount"], "authorizesCleanup": False,
+    }
+    _assert_processor_release_leaves(state, before, state.pilot.members)
+    assert _inventory_snapshot(state.frame.directory) == remote
+    # The original strict verifier remains strict. Missing originals become
+    # available through authenticated scratch/recovery, not fabricated evidence.
+    _inventory_refused(state)
+    available = _recover_processors(state, apply=False)
+    assert available["verified"] is True and available["missingCount"] == len(rows)
+    empty = _inventory_snapshot(state.root)
+    replay = _release_processors(state)
+    assert replay["missingCount"] == len(rows)
+    assert replay["removedCount"] == replay["removedBytes"] == replay["removedAllocatedBytes"] == 0
+    assert _inventory_snapshot(state.root) == empty
+    assert any(check.missing_paths == tuple(row["path"] for row in rows) for check in state.release_checks)
+    restored = _recover_processors(state, apply=True)
+    assert restored["restoredCount"] == len(rows)
+    _assert_recovery_additions(state, empty, [row["path"] for row in rows])
+    assert state.verify()["fileCount"] == len(rows)
+    # Restoring identical bytes/metadata creates new inodes. Old authority can
+    # never silently absorb them into an earlier release generation.
+    _release_refused_unchanged(state)
+    fresh = state.release.prepare_processor_file_release(
+        state.root, state.frame, pins=state.pins, authority_sha256="d" * 64, reader_sha256="e" * 64,
+    )
+    assert fresh["inventorySha256"] != state.intent["inventorySha256"]
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+@pytest.mark.parametrize("answer", [False, None, 1, "true", {"authorized": True}])
+@pytest.mark.parametrize("phase", ["preflight", "beforeRemove"])
+def test_processor_release_needs_positive_separate_authority_at_each_boundary(processor_release_pilot, answer, phase):
+    state = processor_release_pilot
+
+    def refuse(check):
+        return answer if check.phase == phase else state.authorize_release(check)
+
+    _release_refused_unchanged(state, authorize=refuse)
+
+
+@pytest.mark.parametrize("apply", [0, 1, None, "true"])
+def test_processor_release_needs_explicit_boolean_apply(processor_release_pilot, apply):
+    _release_refused_unchanged(processor_release_pilot, apply=apply)
+
+
+def test_processor_release_registration_proof_is_never_cleanup_authority(processor_release_pilot):
+    state = processor_release_pilot
+    _release_refused_unchanged(state, authorize=None)
+    state.owns_release = False
+    _release_refused_unchanged(state)
+    state.owns_release = True
+    # An unowned missing file remains loss even with the same registered bundle.
+    state.local.unlink()
+    _release_refused_unchanged(state)
+    with pytest.raises(ValueError):
+        state.release.prepare_processor_file_release(
+            state.root, state.frame, pins=state.pins, authority_sha256="d" * 64, reader_sha256="e" * 64,
+        )
+
+
+def test_processor_release_preparation_is_read_only_without_granting_authority(processor_inventory_pilot, monkeypatch):
+    from airfoilfoam import processor_file_release as release
+
+    state = processor_inventory_pilot
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    opened = os.open
+
+    def read_only_open(path, flags, *args, **kwargs):
+        assert not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        return opened(path, flags, *args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("preparation has no mutation or cleanup authority")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", read_only_open)
+        for name in ("unlink", "mkdir", "rmdir", "rename", "replace", "link", "symlink", "write", "fsync"):
+            patch.setattr(os, name, forbidden)
+        first = release.prepare_processor_file_release(
+            state.root, state.frame, pins=state.pins, authority_sha256="d" * 64, reader_sha256="e" * 64,
+        )
+        second = release.prepare_processor_file_release(
+            state.root, state.frame, pins=state.pins, authority_sha256="d" * 64, reader_sha256="e" * 64,
+        )
+    assert first == second
+    assert first["inventorySha256"] == state.verify()["inventorySha256"]
+    assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+def test_processor_release_authority_exception_is_a_fixed_refusal(processor_release_pilot):
+    state = processor_release_pilot
+
+    def unavailable(check):
+        raise RuntimeError("untrusted provider diagnostic")
+
+    before = _inventory_snapshot(state.root)
+    with pytest.raises(ValueError, match="^processor release authority or intent ownership unavailable$"):
+        _release_processors(state, authorize=unavailable)
+    assert _inventory_snapshot(state.root) == before
+
+
+@pytest.mark.parametrize("fault", ["mapping", "mutable-bytes", "whitespace", "duplicate-key"])
+def test_processor_release_requires_immutable_canonical_intent_bytes(processor_release_pilot, fault):
+    state = processor_release_pilot
+    raw = state.release.processor_release_intent_bytes(state.intent)
+    if fault == "mapping":
+        supplied = state.intent
+    elif fault == "mutable-bytes":
+        supplied = bytearray(raw)
+    elif fault == "whitespace":
+        supplied = raw + b"\n"
+    else:
+        supplied = b'{"version":1,' + raw[1:]
+    digest = (_sha(supplied) if type(supplied) is bytes else state.intent_sha256)
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    with pytest.raises(ValueError):
+        state.release.release_processor_files(
+            state.root, state.frame, intent=supplied, intent_sha256=digest,
+            authorize=state.authorize_release, apply=True,
+        )
+    assert _inventory_snapshot(state.root) == before
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+def test_processor_release_snapshots_caller_mappings_without_per_leaf_rehash(processor_release_pilot, monkeypatch):
+    state = processor_release_pilot
+    raw = state.release.processor_release_intent_bytes(state.intent)
+    original_digest = state.release.processor_release_intent_sha256
+    digested = []
+
+    def counted_digest(value):
+        digested.append(value)
+        return original_digest(value)
+
+    def mutate_caller_mapping(check):
+        accepted = state.authorize_release(check)
+        if check.phase == "beforeRemove":
+            state.intent["manifest"]["files"] = []
+        return accepted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.release, "processor_release_intent_sha256", counted_digest)
+        result = _release_processors(state, intent=raw, authorize=mutate_caller_mapping)
+    assert result["removedCount"] == len(state.pilot.members)
+    assert result["intentSha256"] == state.intent_sha256
+    assert digested == [raw]
+
+
+@pytest.mark.parametrize("name", [".execute.lock", ".publication.lock", "runtime.json",
+                                  "closed_progressive_duplicate_files.complete.json"])
+def test_processor_release_requires_original_native_lock_and_custody_bindings(processor_release_pilot, name):
+    state = processor_release_pilot
+    (state.root / name).unlink()
+    _release_refused_unchanged(state)
+
+
+@pytest.mark.parametrize("fault", ["digest", "inventory", "allocation", "member", "proof", "generation",
+                                   "proof-generation", "extra-key", "identity", "listing"])
+def test_processor_release_refuses_changed_or_rehashed_intent(processor_release_pilot, fault):
+    state = processor_release_pilot
+    intent, digest = deepcopy(state.intent), state.intent_sha256
+    if fault == "digest":
+        digest = "0" * 64
+    elif fault == "inventory":
+        intent["inventorySha256"] = "0" * 64
+    elif fault == "allocation":
+        intent["allocation"][-1][1] += 512
+    elif fault == "member":
+        intent["manifest"]["files"][-1]["path"] = "../newer/U"
+    elif fault == "proof":
+        intent["proof"]["authorizesCleanup"] = True
+    elif fault in {"generation", "proof-generation"}:
+        pins = json.loads(intent["pinsJson"])
+        key = "generation" if fault == "generation" else "proofGeneration"
+        pins[key] = str(int(pins[key]) + 1)
+        from airfoilfoam.processor_file_probe import _compact
+
+        intent["pinsJson"] = _compact(pins).decode()
+    elif fault == "extra-key":
+        intent["authorizesCleanup"] = True
+    elif fault == "identity":
+        intent["local"]["entries"][-1][1][1] += 1
+    else:
+        intent["local"]["directories"][-1][1].append("newer")
+    if fault != "digest":
+        digest = state.release.processor_release_intent_sha256(state.release.processor_release_intent_bytes(intent))
+    # Even a permissive external stub cannot bypass native proof/shape checks.
+    _release_refused_unchanged(state, intent=intent, intent_sha256=digest, authorize=lambda check: True)
+
+
+@pytest.mark.parametrize("where,fault", [
+    ("local", "bytes"), ("local", "mode"), ("local", "mtime"), ("local", "replace"),
+    ("local", "symlink"), ("local", "hardlink"), ("local", "fifo"), ("local", "xattr"),
+    ("remote", "bytes"), ("remote", "missing"), ("remote", "mode"), ("remote", "manifest"),
+])
+def test_processor_release_checks_last_member_before_first_removal(processor_release_pilot, tmp_path, where, fault):
+    state = processor_release_pilot
+    row = state.frame.manifest["files"][-1]
+    base = state.root if where == "local" else state.frame.directory
+    path = base / row["path"]
+    info, raw = path.stat(), path.read_bytes()
+    if fault == "bytes":
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    elif fault == "mode":
+        path.chmod(stat.S_IMODE(info.st_mode) ^ 0o040)
+    elif fault == "mtime":
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1))
+    elif fault == "replace":
+        _replace_inventory_file(path, tmp_path / "same-bytes-new-inode")
+    elif fault == "xattr":
+        os.setxattr(path, "user.processor-release-test", b"undeclared metadata")
+    elif fault == "manifest":
+        (base / "evidence_manifest.json").write_bytes(b"{}\n")
+    else:
+        path.unlink()
+        if fault == "symlink":
+            path.symlink_to(state.local)
+        elif fault == "hardlink":
+            os.link(state.local, path)
+        elif fault == "fifo":
+            os.mkfifo(path)
+    _release_refused_unchanged(state)
+    assert state.local.is_file()
+
+
+@pytest.mark.parametrize("fault", ["latest", "new-time", "extra-rank", "time-alias", "extra-field",
+                                   "missing-directory", "symlink-parent", "closed-state", "ordinary-receipt"])
+def test_processor_release_pins_closed_owner_and_latest_scaffolding(processor_release_pilot, tmp_path, fault):
+    state = processor_release_pilot
+    if fault == "latest":
+        path = state.case / "processor1" / state.latest / "U"
+        path.write_bytes(path.read_bytes() + b"new state\n")
+    elif fault in {"new-time", "time-alias"}:
+        (state.case / "processor1" / ("0.375" if fault == "new-time" else "0.250")).mkdir()
+    elif fault == "extra-rank":
+        (state.case / "processor2").mkdir()
+    elif fault == "extra-field":
+        (state.local.parent / "unlisted").write_bytes(b"not in the release intent")
+    elif fault == "missing-directory":
+        shutil.rmtree(state.local.parent / "uniform")
+    elif fault == "symlink-parent":
+        parent = state.local.parent
+        parent.rename(tmp_path / "moved-release-time")
+        parent.symlink_to(tmp_path / "moved-release-time", target_is_directory=True)
+    else:
+        name, field, value = (("status.json", "state", "running") if fault == "closed-state" else
+                              ("closed_progressive_duplicate_files.complete.json", "bytes", 0))
+        _rewrite_marker(state, name, {**state.records[name], field: value})
+    _release_refused_unchanged(state)
+
+
+@pytest.mark.parametrize("phase", ["preflight", "beforeRemove"])
+@pytest.mark.parametrize("fault", ["target", "latest", "request", "remote", "frame"])
+def test_processor_release_refuses_drift_in_authority_callback_before_unlink(processor_release_pilot, tmp_path, phase, fault):
+    state = processor_release_pilot
+    changed = False
+    after_drift = None
+
+    def drift(check):
+        nonlocal changed, after_drift
+        accepted = state.authorize_release(check)
+        if check.phase == phase and not changed:
+            changed = True
+            if fault == "target":
+                _replace_inventory_file(state.local, tmp_path / "racing-release-target")
+            elif fault == "latest":
+                path = state.case / "processor1" / state.latest / "p"
+                path.write_bytes(path.read_bytes() + b"latest changed\n")
+            elif fault == "request":
+                (state.root / "request.json").write_bytes(b"{}\n")
+            elif fault == "remote":
+                path = state.frame.directory / state.frame.manifest["files"][-1]["path"]
+                path.write_bytes(b"source changed\n")
+            else:
+                state.frame.proof["authorizesCleanup"] = True
+            after_drift = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+        return accepted
+
+    with pytest.raises(ValueError):
+        _release_processors(state, authorize=drift)
+    assert changed
+    assert (_inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)) == after_drift
+    assert state.local.exists()
+
+
+@pytest.mark.parametrize("when", ["before-unlink", "after-unlink", "directory-fsync", "afterRemove", "complete"])
+def test_processor_release_interrupted_removal_revalidates_exact_owned_intent(processor_release_pilot, monkeypatch, when):
+    state = processor_release_pilot
+    before, remote = _inventory_snapshot(state.root), _inventory_snapshot(state.frame.directory)
+    unlink, fsync = os.unlink, os.fsync
+    interrupted = False
+
+    def interrupted_unlink(name, **kwargs):
+        nonlocal interrupted
+        if when in {"before-unlink", "after-unlink"} and not interrupted:
+            interrupted = True
+            if when == "after-unlink":
+                unlink(name, **kwargs)
+            raise KeyboardInterrupt
+        return unlink(name, **kwargs)
+
+    def interrupted_flush(descriptor):
+        nonlocal interrupted
+        if when == "directory-fsync" and stat.S_ISDIR(os.fstat(descriptor).st_mode) and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        return fsync(descriptor)
+
+    def interrupted_authority(check):
+        nonlocal interrupted
+        accepted = state.authorize_release(check)
+        if check.phase == when and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        return accepted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", interrupted_unlink)
+        patch.setattr(os, "fsync", interrupted_flush)
+        with pytest.raises(KeyboardInterrupt):
+            _release_processors(state, authorize=interrupted_authority)
+    assert interrupted
+    removed = [name for name in state.pilot.members if not (state.root / name).exists()]
+    expected_count = 0 if when == "before-unlink" else len(state.pilot.members) if when == "complete" else 1
+    assert len(removed) == expected_count
+    _assert_processor_release_leaves(state, before, removed)
+    assert state.release.processor_release_intent_sha256(state.release.processor_release_intent_bytes(state.intent)) == state.intent_sha256
+    state.owns_release = False
+    _release_refused_unchanged(state)
+    state.owns_release = True
+    result = _release_processors(state)
+    assert result["missingCount"] == expected_count
+    assert result["removedCount"] == len(state.pilot.members) - expected_count
+    _assert_processor_release_leaves(state, before, state.pilot.members)
+    assert _inventory_snapshot(state.frame.directory) == remote
+
+
+def test_processor_release_lost_authority_after_unlink_retains_truthful_prefix(processor_release_pilot):
+    state = processor_release_pilot
+    before = _inventory_snapshot(state.root)
+
+    def lose_owner(check):
+        if check.phase == "afterRemove":
+            state.owns_release = False
+        return state.authorize_release(check)
+
+    with pytest.raises(ValueError):
+        _release_processors(state, authorize=lose_owner)
+    first = state.frame.manifest["files"][0]["path"]
+    _assert_processor_release_leaves(state, before, [first])
+    _release_refused_unchanged(state)
+    state.owns_release = True
+    assert _release_processors(state)["missingCount"] == 1
+
+
+def test_processor_release_apply_has_only_exact_regular_leaf_unlink_authority(processor_release_pilot, monkeypatch):
+    state = processor_release_pilot
+    unlink, fsync, opened, removed, flushed = os.unlink, os.fsync, os.open, [], []
+    manifest_names = set(state.pilot.members)
+
+    def regular_leaf(name, *, dir_fd):
+        assert type(name) is str and "/" not in name and name not in {"", ".", ".."}
+        assert stat.S_ISDIR(os.fstat(dir_fd).st_mode)
+        absolute = Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / name
+        relative = absolute.relative_to(state.root).as_posix()
+        assert relative in manifest_names
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        removed.append(relative)
+        unlink(name, dir_fd=dir_fd)
+
+    def read_only_open(path, flags, *args, **kwargs):
+        assert not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        return opened(path, flags, *args, **kwargs)
+
+    def durable_parent(descriptor):
+        assert stat.S_ISDIR(os.fstat(descriptor).st_mode)
+        flushed.append(os.readlink(f"/proc/self/fd/{descriptor}"))
+        fsync(descriptor)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("processor release may only unlink exact covered regular leaves")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", read_only_open)
+        patch.setattr(os, "unlink", regular_leaf)
+        patch.setattr(os, "fsync", durable_parent)
+        for name in ("mkdir", "rmdir", "rename", "replace", "link", "symlink", "write", "chmod", "chown", "utime"):
+            patch.setattr(os, name, forbidden)
+        patch.setattr(shutil, "rmtree", forbidden)
+        result = _release_processors(state)
+    assert removed == [row["path"] for row in state.frame.manifest["files"]]
+    assert result["removedCount"] == len(removed) and len(flushed) >= len(removed)
