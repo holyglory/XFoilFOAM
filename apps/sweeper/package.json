@@ -21,6 +21,8 @@
     "working-files:register-read": "node --import tsx src/closed-working-file-read-cli.ts",
     "contours:import-original": "node --import tsx src/retained-attempt-contour-cli.ts",
     "contours:export-original": "node --import tsx src/retained-attempt-contour-export-cli.ts",
+    "processor-working-files": "node --import tsx src/processor-working-file-registration-cli.ts",
+    "processor-working-files:release": "node --import tsx src/processor-working-file-release-cli.ts",
     "short-work-window": "node --import tsx src/short-work-window-cli.ts",
     "successor:admit-once": "tsx src/successor-continuation-once-cli.ts",
     "urans-canary:admit-once": "tsx src/three-stage-urans-canary-once-cli.ts",

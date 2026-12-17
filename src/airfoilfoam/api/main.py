@@ -18,11 +18,11 @@ from threading import Event, Lock, Thread
 from typing import ContextManager, Iterator, Literal
 
 import numpy as np
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import historical_raw_restore, working_file_restore
+from .. import historical_raw_restore, processor_file_read, working_file_restore
 from .. import __version__, physics
 from ..airfoil import load_airfoil
 from ..archive_reduction import (
@@ -2131,6 +2131,7 @@ def create_app() -> FastAPI:
     def job_file(
         job_id: str,
         path: str,
+        request: Request,
         expected_bucket: str | None = None,
         expected_object_key: str | None = None,
         expected_generation: int | None = None,
@@ -2139,6 +2140,18 @@ def create_app() -> FastAPI:
         historical_preflight: str | None = Header(default=None, alias="x-historical-raw-preflight"),
         authorization: str | None = Header(default=None),
     ):
+        if any(name.lower().startswith(b"x-processor-working-file-") for name, _ in request.scope["headers"]):
+            _require_control_plane_bearer(settings.control_plane_token, authorization)
+            preflight = processor_file_read.validate_preflight_request(
+                request.scope, job_id, path, settings.control_plane_token)
+            # Keep the literal path: the reader checks every original component
+            # without following aliases and never falls back to local bytes.
+            job_root = store.job_dir(job_id)
+            response = processor_file_read.original_processor_file(
+                job_root, path, job_root / path, settings, preflight=preflight)
+            if response is None:
+                raise HTTPException(409, "Registered processor working-file source unavailable")
+            return response
         if not store.exists(job_id):
             raise HTTPException(status_code=404, detail="Job not found")
         try:

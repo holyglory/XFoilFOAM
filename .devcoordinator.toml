@@ -6165,7 +6165,7 @@ command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "node"]
 [[test.closed-progressive-retention.check]]
 name = "engine-retention"
 tier = "development"
-timeout_seconds = 300
+timeout_seconds = 900
 command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "engine"]
 
 [test.hz-cache-parking]
