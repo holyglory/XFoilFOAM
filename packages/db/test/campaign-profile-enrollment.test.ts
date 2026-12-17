@@ -5772,14 +5772,14 @@ describe("progressive CPU admission", () => {
           counts: { complete: 0, retry: 0, gaps: leases.length, cancelled: 0, waiting: 0 },
         });
         const settled = await db.execute(sql`SELECT unit.state,unit.lease_token,unit.lease_owner,unit.lease_until,
-          attempt.outcome,attempt.finished_at FROM progressive_cfd_units unit
+          attempt.outcome,attempt.finished_at IS NOT NULL AS finished FROM progressive_cfd_units unit
           JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
           WHERE attempt.sim_job_id=${job.id}::uuid`);
         expect(settled).toHaveLength(leases.length);
         for (const unit of settled)
           expect(unit).toEqual({
             state: "gap", lease_token: null, lease_owner: null, lease_until: null,
-            outcome: "cancelled", finished_at: expect.any(Date),
+            outcome: "cancelled", finished: true,
           });
         expect(await budgets()).toEqual(retainedBudgets);
         expect(
@@ -5788,12 +5788,12 @@ describe("progressive CPU admission", () => {
           ),
         ).toEqual(before);
         const [retired] =
-          await db.execute(sql`SELECT job.status,job."ingestedAt" AS ingested,promise.status AS promise_status,
+          await db.execute(sql`SELECT job.status,job."ingestedAt" IS NOT NULL AS ingested,promise.status AS promise_status,
           (SELECT count(*)::int FROM result_attempts WHERE sim_job_id=job.id) AS fabricated
           FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id=${promiseId}::uuid WHERE job.id=${job.id}::uuid`);
         expect(retired).toEqual({
           status: "cancelled",
-          ingested: expect.any(Date),
+          ingested: true,
           promise_status: "cancelled",
           fabricated: 0,
         });
@@ -7505,7 +7505,8 @@ describe("progressive submission recovery", () => {
     const attempts = (connection: DB) => connection.execute(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(attempt) AS attempt
       FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
       WHERE attempt.sim_job_id=${scope.composed.jobId}::uuid ORDER BY attempt.token`);
-    const units = (connection: DB) => connection.execute(sql`SELECT unit.* FROM progressive_cfd_units unit
+    const units = (connection: DB) => connection.execute(sql`SELECT unit.*,
+      unit.retry_after > clock_timestamp() AS retry_in_future FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id
       WHERE work.generation_id=${replacement!.generationId}::uuid AND work.stage=2 ORDER BY unit.id`);
     const jobs = (connection: DB) => connection.select({ id: simJobs.id }).from(simJobs)
@@ -7594,7 +7595,7 @@ describe("progressive submission recovery", () => {
         expect(await connection.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id IN
           (SELECT id FROM sim_jobs WHERE campaign_id=${scope.campaignId}::uuid)`)).toEqual([]);
         expect(await units(connection)).toEqual(pendingUnits.map(unit => ({
-          ...unit, retry_after: expect.any(Date),
+          ...unit, retry_after: expect.anything(), retry_in_future: true,
           error: "Another execution owns these result cells; preparation deferred",
         })));
         expect(await cells(connection)).toEqual(ownedCells);
@@ -7622,9 +7623,10 @@ describe("progressive submission recovery", () => {
       const [stopped] = await db.execute(sql`SELECT engine_job_id,proof FROM progressive_cfd_execution_stops
         WHERE sim_job_id=${scope.composed.jobId}::uuid`);
       expect(stopped).toEqual({ engine_job_id: scope.engineJobId, proof: scope.proof });
-      const [finished] = await db.select().from(simJobs).where(eq(simJobs.id, scope.composed.jobId));
-      expect(finished).toMatchObject({
-        status: "cancelled", ingestedAt: expect.any(Date),
+      const [finished] = await db.execute(sql`SELECT status,"ingestedAt" IS NOT NULL AS ingested
+        FROM sim_jobs WHERE id=${scope.composed.jobId}::uuid`);
+      expect(finished).toEqual({
+        status: "cancelled", ingested: true,
       });
       expect(
         await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${scope.composed.jobId}::uuid`),
