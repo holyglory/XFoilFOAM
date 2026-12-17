@@ -4,8 +4,9 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import { expect } from "vitest";
 import type { DB } from "../src/client";
 import { parseEvidenceManifest } from "../src/evidence-archive-manifest";
-import { assertAttemptSourcePins, loadAttemptSourcePins } from "../src/attempt-receipt-source";
+import { assertAttemptSourcePins, loadAttemptSourcePins, prepareAttemptSources } from "../src/attempt-receipt-source";
 import { readProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
+import { progressiveRetentionReader } from "../src/progressive-remote-retention";
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
 import type { ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import {
@@ -87,6 +88,9 @@ export function retainedAttemptContourSourceFixture(input: {
     } : { originalSource: input, retainedMedia: images }),
   }));
   return {
+    identity: { executionId: input.executionId, caseSlug: input.caseSlug, aoaDeg: input.aoaDeg,
+      sourceInstanceId: input.sourceInstanceId, remoteResultId: input.remoteResultId,
+      remoteResultAttemptId: input.remoteResultAttemptId },
     originalPaths: input.originalPaths !== undefined,
     images,
     bytes,
@@ -200,7 +204,7 @@ async function verifyRegisteredSource(db: DB, input: RetainedAttemptContourImpor
       result_attempt_id: s.resultAttemptId, input: expect.objectContaining({ scope: input.scope }) });
     expect(await readRetainedContourSource(connection, input)).toEqual(registered);
     const reordered = structuredClone(input);
-    reordered.images.reverse();
+    reordered.images = [...reordered.images].reverse();
     expect(await registerRetainedContourSource(connection, reordered, s.delivery.solverId, s.sourceInstanceId)).toEqual(registered);
     expect(await readRetainedContourSource(connection, reordered)).toEqual(registered);
     await expect(readRetainedContourSource(racing, input)).rejects.toThrow();
@@ -326,14 +330,47 @@ export async function verifyRetainedAttemptContourInventory(
       expect(original.retainedMedia).toEqual(input.images);
     }
     expect(source.memberSet.some(member => member.path.endsWith(".png"))).toBe(false);
-    expect(s.receipt.storageOnly).toBe(true);
-    expect(s.receipt.resultAttemptId).not.toBe(s.delivery.remoteResultAttemptId);
+    expect(s.sourceInstanceId).toBe(source.identity.sourceInstanceId);
+    expect(s.delivery).toMatchObject({ engineJobId: source.identity.executionId,
+      engineCaseSlug: source.identity.caseSlug, aoaDeg: source.identity.aoaDeg,
+      remoteResultId: source.identity.remoteResultId, remoteResultAttemptId: source.identity.remoteResultAttemptId });
+    // Mirrored attempts may retain their UUID. A remapped hub UUID is bound
+    // to the original by the immutable receipt, not by an inequality check.
+    expect(s.receipt).toMatchObject({ storageOnly: true, executionId: source.identity.executionId,
+      resultId: s.resultId, resultAttemptId: s.resultAttemptId,
+      remoteResultId: source.identity.remoteResultId, remoteResultAttemptId: source.identity.remoteResultAttemptId,
+      sequence: s.delivery.progressiveEvidence.sequence,
+      pointContentSignature: s.delivery.progressiveEvidence.pointContentSignature });
+    const [result] = await db.execute(sql`SELECT status,current_result_attempt_id
+      FROM results WHERE id=${s.resultId}::uuid`);
+    expect(result).toEqual({ status: "pending", current_result_attempt_id: null });
     const [attempt] = await db.execute(sql`SELECT status,source,converged,stalled,regime,unsteady,valid_for_polar
       FROM result_attempts WHERE id=${s.resultAttemptId}::uuid`);
     expect(attempt).toEqual({ status: "done", source: "solved", converged: true, stalled: false,
-      regime: "urans", unsteady: false, valid_for_polar: false });
-    const sourcePins = await loadAttemptSourcePins(db, [s.resultAttemptId, s.delivery.remoteResultAttemptId]);
-    expect(sourcePins.size).toBe(2);
+      regime: "urans", unsteady: false, valid_for_polar: true });
+    const unselectedRows = [
+      sql`SELECT to_jsonb(c) AS row FROM result_classifications c WHERE c.result_attempt_id IN
+        (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid)`,
+      sql`SELECT to_jsonb(c) AS row FROM result_canonical_selections c WHERE c.result_id=${s.resultId}::uuid`,
+      sql`SELECT to_jsonb(e) AS row FROM progressive_cfd_evidence e WHERE e.result_attempt_id IN
+        (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid)`,
+      sql`SELECT to_jsonb(e) AS row FROM progressive_cfd_evidence_reuses e WHERE e.source_result_attempt_id IN
+        (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid)`,
+      sql`SELECT to_jsonb(e) AS row FROM progressive_polar_model_evidence e WHERE e.result_attempt_id IN
+        (SELECT id FROM result_attempts WHERE result_id=${s.resultId}::uuid)`,
+    ];
+    for (const query of unselectedRows) expect(await db.execute(query)).toEqual([]);
+    // The combined worker/hub fixture can contain both owners. A real hub
+    // need not store the worker's row, and a mirror has only one local row.
+    const localAttemptIds = [...await db.execute(sql`SELECT id FROM result_attempts
+      WHERE id IN (${s.resultAttemptId}::uuid,${s.delivery.remoteResultAttemptId}::uuid) ORDER BY id`)]
+      .map(row => String(row.id));
+    expect(localAttemptIds).toContain(s.resultAttemptId);
+    const sourcePins = await loadAttemptSourcePins(db, localAttemptIds);
+    expect([...sourcePins.keys()]).toEqual(localAttemptIds);
+    const preparedSources = await prepareAttemptSources(db, progressiveRetentionReader() ?? {
+      async read() { throw new Error("Original attempt archive reader is unavailable in this fixture"); },
+    }, [...sourcePins.values()]);
     const before = await protectedState(db, input);
     const untouchedInput = structuredClone(input);
     await verifyRegisteredSource(db, input);
@@ -372,15 +409,15 @@ export async function verifyRetainedAttemptContourInventory(
       ["foreign manifest", value => { value.scope.sourceManifest.artifactId = randomUUID(); }],
       ["changed manifest hash", value => { value.scope.sourceManifest.sha256 = "0".repeat(64); }],
       ["changed manifest bytes", value => { value.scope.sourceManifest.byteSize++; }],
-      ["changed signed manifest path", value => { value.scope.sourceManifest.originalPath = value.scope.sourceManifest.originalPath.replace(/\/aoa_[^/]+\//, "/aoa_other/"); }],
+      ["changed signed manifest path", value => { value.scope.sourceManifest.originalPath = value.scope.sourceManifest.originalPath.replace(/\/(?:aoa_[^/]+|a0)\//, "/aoa_other/"); }],
       ["changed archive", value => { value.scope.custody.canonical.archiveId = randomUUID(); }],
       ["changed archive generation", value => { value.scope.custody.remote.generation = "9007199254740993124"; }],
       ["changed archive hash", value => { value.scope.custody.remote.storedSha256 = "0".repeat(64); }],
       ["changed archive size", value => { value.scope.custody.remote.storedByteSize++; }],
       ["changed archive CRC", value => { value.scope.custody.remote.crc32c = "AAAAAA=="; }],
       ["changed upload", value => { value.scope.custody.brokeredUploadId = randomUUID(); }],
-      ["other angle path", value => { value.images[0].originalPath = value.images[0].originalPath.replace(/\/aoa_[^/]+\//, "/aoa_other/"); }],
-      ["traversal path", value => { value.images[0].originalPath = value.images[0].originalPath.replace("/images/", "/../images/"); }],
+      ["other angle path", value => { value.images[0].originalPath = value.images[0].originalPath.replace(/\/(?:aoa_[^/]+|a0)\//, "/aoa_other/"); }],
+      ["traversal path", value => { value.images[0].originalPath = value.images[0].originalPath.replace(/\/([^/]+)$/, "/../$1"); }],
       ["anonymous URL", value => { value.images[0].originalPath = "https://example.invalid/pressure.png"; }],
       ["seven PNGs", value => { value.images = value.images.slice(1); }],
       ["ninth PNG", value => { value.images = [...value.images, value.images[0]]; }],
@@ -395,6 +432,7 @@ export async function verifyRetainedAttemptContourInventory(
     for (const [label, change] of alteredInputs) {
       const changed = structuredClone(input);
       change(changed);
+      expect(changed, label).not.toEqual(input);
       await expect(prepareRetainedAttemptContourScope(db, changed), label).rejects.toThrow();
       expect(await count(), label).toEqual([]);
     }
@@ -556,11 +594,14 @@ export async function verifyRetainedAttemptContourInventory(
     }
     expect(await readRetainedAttemptContour(db, { ...key, attachmentId: randomUUID() })).toBeNull();
     expect(await readRetainedAttemptContours(db, { ...key, resultId: randomUUID() })).toBeNull();
-    expect(await readRetainedAttemptContours(db, { ...key, resultAttemptId: s.delivery.remoteResultAttemptId })).toBeNull();
+    const sourceRead = await readRetainedAttemptContours(db, { ...key, resultAttemptId: s.delivery.remoteResultAttemptId });
+    if (s.resultAttemptId === s.delivery.remoteResultAttemptId) expect(sourceRead).toEqual(read);
+    else expect(sourceRead).toBeNull();
     await expect(readRetainedAttemptContours(db, { ...key, resultAttemptId: "0.00" })).rejects.toThrow("exact");
     expect(await protectedState(db, input)).toEqual(before);
     expect(await loadAttemptSourcePins(db, [...sourcePins.keys()])).toEqual(sourcePins);
-    await db.transaction(transaction => assertAttemptSourcePins(transaction as unknown as DB, [...sourcePins.values()]));
+    await db.transaction(transaction => assertAttemptSourcePins(transaction as unknown as DB,
+      [...preparedSources.values()].map(prepared => prepared.pin)));
     expect(input).toEqual(untouchedInput);
   } finally {
     if (previousRole === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;

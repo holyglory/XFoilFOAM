@@ -216,6 +216,8 @@ function normalizedInput(input: RetainedAttemptContourImportInput): RetainedAtte
 async function ownedScope(db: DB, input: RetainedAttemptContourImportInput, lock: boolean) {
   const s = input.scope;
   const d = s.delivery;
+  // The attempt's validity is immutable solver evidence, not a result selection.
+  // Only an unclassified, pending cell with no selection may retain these images.
   const [row] = await db.execute(sql`
     SELECT jsonb_build_object('epochId',epoch.id,'generationId',generation.id,'planRevisionId',generation.plan_revision_id,
       'workId',work.id,'unitId',unit.id,'executionToken',execution.token,'targetId',work.target_id,
@@ -261,12 +263,14 @@ async function ownedScope(db: DB, input: RetainedAttemptContourImportInput, lock
       AND report.content_signature=${d.progressiveEvidence.reportContentSignature}
       AND attempt.aoa_deg=${d.aoaDeg} AND attempt.engine_case_slug=${d.engineCaseSlug}
       AND attempt.status='done' AND attempt.source='solved' AND attempt.converged AND NOT attempt.stalled
-      AND attempt.regime='urans' AND NOT attempt.unsteady AND NOT attempt.valid_for_polar
-      AND result.current_result_attempt_id IS DISTINCT FROM attempt.id
+      AND attempt.regime='urans' AND NOT attempt.unsteady AND attempt.valid_for_polar
+      AND result.status='pending' AND result.current_result_attempt_id IS NULL
       AND job.status IN ('done','failed','cancelled') AND execution.outcome<>'running'
       AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at<=clock_timestamp())
       AND ${exactValidSolverManifestSql(s.resultId, s.resultAttemptId)}
-      AND NOT EXISTS(SELECT FROM result_canonical_selections selection WHERE selection.result_attempt_id=attempt.id)
+      AND NOT EXISTS(SELECT FROM result_classifications classification
+        WHERE classification.result_id=result.id OR classification.result_attempt_id=attempt.id)
+      AND NOT EXISTS(SELECT FROM result_canonical_selections selection WHERE selection.result_id=result.id)
       AND NOT EXISTS(SELECT FROM progressive_cfd_evidence evidence WHERE evidence.result_attempt_id=attempt.id)
       AND NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses reuse WHERE reuse.source_result_attempt_id=attempt.id)
       AND NOT EXISTS(SELECT FROM progressive_polar_model_evidence evidence WHERE evidence.result_attempt_id=attempt.id)
