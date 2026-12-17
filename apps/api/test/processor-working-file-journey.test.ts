@@ -1647,13 +1647,22 @@ it("proves preview, registration and registered native reads across both gateway
           await options.beforeWrite!();
           expectedState = await f.snapshot();
         } : undefined;
-        const cli = await runProcessorRegistrationCli({ db: f.db, files: backend, volume: maintenanceVolume,
-          mode, pins, ...options, beforeWrite,
-          assertNoTransaction: check => { assertNoCliTransaction = check; } });
-        expect(cli.writes).toHaveLength(0);
-        expect(await f.snapshot()).toEqual(expectedState);
-        expect(await originals()).toEqual(originalReadFixtures);
-        return cli;
+        // The real CLI reads its local root from the environment, independently
+        // of the fixture's strict RetentionFiles constructor check. Recovery
+        // targets this separate native tree and must leave the read root intact.
+        expect(process.env.AIRFOILFOAM_DATA_DIR).toBe(volume);
+        vi.stubEnv("AIRFOILFOAM_DATA_DIR", maintenanceVolume);
+        try {
+          const cli = await runProcessorRegistrationCli({ db: f.db, files: backend, volume: maintenanceVolume,
+            mode, pins, ...options, beforeWrite,
+            assertNoTransaction: check => { assertNoCliTransaction = check; } });
+          expect(cli.writes).toHaveLength(0);
+          expect(await f.snapshot()).toEqual(expectedState);
+          expect(await originals()).toEqual(originalReadFixtures);
+          return cli;
+        } finally {
+          vi.stubEnv("AIRFOILFOAM_DATA_DIR", volume);
+        }
       }
       async function refusedMaintenance(options: Parameters<typeof maintenanceCli>[2] = {}, pins = request) {
         const before = await maintenanceInventory();
