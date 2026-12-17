@@ -44,7 +44,8 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
   const [solver] = await db.execute(sql`SELECT auth_token_hash,credential_version,metadata
     FROM registered_remote_solvers WHERE id=${d.solverId}::uuid`);
   const [settings] = await db.execute(sql`SELECT remote_solver_enabled,upstream_base_url FROM sync_api_settings WHERE id=1`);
-  const [selected] = await db.execute(sql`SELECT current_result_attempt_id FROM results WHERE id=${d.remoteResultId}::uuid`);
+  const [selected] = await db.execute(sql`SELECT current_result_attempt_id,speed,chord,reynolds,mach
+    FROM results WHERE id=${d.remoteResultId}::uuid`);
   const mode = async (connection: DB, worker: boolean) => {
     // These are reversible fixture views of two deployments, never product
     // behavior or a way for a worker to override the hub's current owner.
@@ -53,8 +54,16 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
       metadata=${JSON.stringify(worker ? { source: "local-remote-solver-owner-mirror", upstreamBaseUrl: settings.upstream_base_url } : solver.metadata)}::jsonb
       WHERE id=${d.solverId}::uuid`);
     await connection.execute(sql`UPDATE sync_api_settings SET remote_solver_enabled=${worker ? true : settings.remote_solver_enabled} WHERE id=1`);
-    await connection.execute(sql`UPDATE results SET current_result_attempt_id=${worker ? d.remoteResultAttemptId : selected.current_result_attempt_id}::uuid
-      WHERE id=${d.remoteResultId}::uuid`);
+    // The unselected hub row has no solved coefficients or flow values.
+    // The worker has the projected physical cell of its own selected attempt.
+    await connection.execute(sql`UPDATE results r SET
+      current_result_attempt_id=${worker ? d.remoteResultAttemptId : selected.current_result_attempt_id}::uuid,
+      speed=${worker ? sql`(revision.snapshot#>>'{flowState,speedMps}')::float8` : selected.speed},
+      chord=${worker ? sql`(revision.snapshot#>>'{referenceGeometry,referenceLengthM}')::float8` : selected.chord},
+      reynolds=${worker ? sql`(revision.snapshot#>>'{derived,reynolds}')::bigint` : selected.reynolds},
+      mach=${worker ? sql`COALESCE(revision.snapshot#>>'{derived,mach}',revision.snapshot#>>'{flowState,mach}')::float8` : selected.mach}
+      FROM simulation_preset_revisions revision
+      WHERE r.id=${d.remoteResultId}::uuid AND revision.id=r.simulation_preset_revision_id`);
     process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = worker ? "remote-solver" : "hub";
   };
   const rollback = new Error("Restore exact HZ source mirror");
@@ -92,6 +101,10 @@ async function verifySourceExport(db: DB, input: RetainedAttemptContourImportInp
       await writeFile(path, original);
       stage = "worker source export ownership guards";
       for (const mutation of [
+        sql`UPDATE results SET speed=speed+0.125 WHERE id=${d.remoteResultId}::uuid`,
+        sql`UPDATE results SET chord=chord+0.01 WHERE id=${d.remoteResultId}::uuid`,
+        sql`UPDATE results SET reynolds=reynolds+1 WHERE id=${d.remoteResultId}::uuid`,
+        sql`UPDATE results SET mach=mach+0.001 WHERE id=${d.remoteResultId}::uuid`,
         sql`UPDATE result_media SET evidence_sha256=${"0".repeat(64)} WHERE id=${source.images[0].remoteMediaId}::uuid`,
         sql`UPDATE result_media SET color_scale_version=1 WHERE id=${source.images[0].remoteMediaId}::uuid`,
         sql`DELETE FROM result_media WHERE id=${source.images[0].remoteMediaId}::uuid`,

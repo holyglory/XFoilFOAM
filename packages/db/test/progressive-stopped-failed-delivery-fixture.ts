@@ -1914,6 +1914,11 @@ async function verifyLegacyClosedProgressiveStorage(
       const originalAttemptId = randomUUID();
       let contourSource: ReturnType<typeof retainedAttemptContourSourceFixture> | undefined;
       if (contours) {
+        if (variant !== "retained-contours") {
+          // HZ reports fractional Re and may leave Mach to the preset revision.
+          result.polars[0].reynolds -= 0.25;
+          delete result.polars[0].mach;
+        }
         const [owner] = await connection.execute(sql`SELECT result.id,solver.instance_id
           FROM results result CROSS JOIN registered_remote_solvers solver
           WHERE result.airfoil_id=${job.airfoil_id}::uuid

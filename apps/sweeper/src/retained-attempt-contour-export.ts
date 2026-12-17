@@ -20,7 +20,7 @@ import { parseEvidenceManifest, manifestMemberSetSha256 } from "@aerodb/db/evide
 import { verifyProgressiveEvidenceCustodyReceipt } from "@aerodb/db/progressive-evidence-custody";
 import { verifyProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-execution";
 import { resolveValidatedProgressivePoint, validateStoredProgressiveReport } from "@aerodb/db/progressive-remote-report";
-import { projectSignedProgressivePoint } from "@aerodb/db/progressive-remote-point-projection";
+import { assertProgressiveRemotePhysicalCase, projectSignedProgressivePoint } from "@aerodb/db/progressive-remote-point-projection";
 import { acquireResultEvidenceLock } from "@aerodb/db/result-evidence-lock";
 import { ALL_IMAGE_FIELDS } from "@aerodb/db/schema";
 import type { RetainedAttemptContourImportInput, RetainedAttemptContourImageInput,
@@ -143,7 +143,7 @@ export async function reviewRetainedAttemptContourExportPrivileges(db: DB): Prom
   const locking = ["sync_api_settings", "registered_remote_solvers", "sync_sweep_promises", "sim_jobs", "results",
     "result_attempts", "progressive_worker_submission_intents", "progressive_worker_evidence_attempts", "progressive_worker_reports",
     "progressive_worker_hub_receipts", "progressive_worker_archive_receipts", "solver_evidence_artifacts", "result_media"];
-  const reading = [...locking, "progressive_worker_report_conflicts", "progressive_worker_delivery_failures"];
+  const reading = [...locking, "simulation_preset_revisions", "progressive_worker_report_conflicts", "progressive_worker_delivery_failures"];
   const [access] = await db.execute(sql`SELECT has_schema_privilege('public','USAGE') AND
     NOT EXISTS (SELECT FROM (VALUES ${sql.join(reading.map(name => sql`(${`public.${name}`},${locking.includes(name)})`), sql`,`)})
       AS required(name,locking) WHERE NOT has_table_privilege(required.name,'SELECT')
@@ -165,7 +165,8 @@ async function loadSource(db: DB, request: RetainedAttemptContourExportRequest):
     retained.receipt::text AS receipt_text,custody.receipt::text AS custody_text,custody.brokered_upload_id,
     attempt.evidence_payload::text AS evidence_text,attempt.evidence_archive_id,attempt.evidence_storage_event_id,
     (to_jsonb(attempt)-'evidence_payload')::text AS attempt_text,
-    attempt.result_id,attempt.aoa_deg,attempt.engine_case_slug,result.reynolds,result.speed,result.chord,result.mach
+    attempt.result_id,attempt.aoa_deg,attempt.engine_case_slug,result.reynolds,result.speed,result.chord,result.mach,
+    revision.snapshot AS setup
     FROM sim_jobs job
     JOIN sync_api_settings settings ON settings.id=1
     JOIN registered_remote_solvers solver ON solver.id=settings.remote_solver_registered_id
@@ -182,6 +183,8 @@ async function loadSource(db: DB, request: RetainedAttemptContourExportRequest):
     JOIN results result ON result.id=attempt.result_id AND result.current_result_attempt_id=attempt.id
       AND result.airfoil_id=attempt.airfoil_id AND result.bc_id=attempt.bc_id AND result.aoa_deg=attempt.aoa_deg
       AND result.simulation_preset_revision_id=attempt.simulation_preset_revision_id
+    JOIN simulation_preset_revisions revision ON revision.id=result.simulation_preset_revision_id
+      AND revision.id=job.simulation_preset_revision_id AND result.airfoil_id=job.airfoil_id
     JOIN progressive_worker_evidence_attempts association ON association.sim_job_id=job.id AND association.result_attempt_id=attempt.id
       AND association.sequence=${d.progressiveEvidence.sequence} AND association.point_content_signature=${d.progressiveEvidence.pointContentSignature}
     JOIN progressive_worker_reports report ON report.sim_job_id=association.sim_job_id AND report.sequence=association.sequence
@@ -273,9 +276,16 @@ async function prepareSource(request: RetainedAttemptContourExportRequest, optio
     checked.report.sequence === d.progressiveEvidence.sequence && checked.report.result !== null,
   "original worker report differs from the acknowledged signed content");
   const pointSource = await resolveValidatedProgressivePoint(checked.report.result, { alpha: d.aoaDeg,
-    speed: Number(owner.speed), chord: Number(owner.chord), caseSlug: d.engineCaseSlug });
+    speed: envelope.request.speeds![0], chord: envelope.request.chord_lengths![0], caseSlug: d.engineCaseSlug });
+  // The signed report can omit Mach and give fractional Re. Check it against
+  // the immutable setup with the same physical projection used at ingestion,
+  // then independently check the stored worker result against that setup.
+  const setup = owner.setup as Parameters<typeof assertProgressiveRemotePhysicalCase>[1];
+  assertProgressiveRemotePhysicalCase({ ...pointSource, envelope, report: checked.report }, setup);
   requireExport(pointSource.contentSignature === d.progressiveEvidence.pointContentSignature &&
-    pointSource.polar.reynolds === Number(owner.reynolds) && (pointSource.polar.mach ?? null) === (owner.mach ?? null),
+    owner.speed === pointSource.polar.speed && owner.chord === pointSource.polar.chord &&
+    Number(owner.reynolds) === Math.round(setup.derived!.reynolds!) &&
+    owner.mach === (setup.derived?.mach ?? setup.flowState?.mach),
   "selected remote result differs from the exact signed physical point");
   const attempt = parseRetainedContourExportJson(Buffer.from(String(owner.attempt_text))) as Record<string, unknown>;
   const projected = projectSignedProgressivePoint(pointSource.point, pointSource.polar, envelope,
