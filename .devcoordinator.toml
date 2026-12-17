@@ -5183,7 +5183,7 @@ name="recorded-diagnostics"
 tier="development"
 requires=["seed"]
 timeout_seconds=900
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","--no-file-parallelism","test/recorded-diagnostic-proof.test.ts","test/recorded-diagnostic-registration.test.ts"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","--no-file-parallelism","test/recorded-diagnostic-proof.test.ts","test/recorded-diagnostic-registration.test.ts","test/retained-attempt-contours.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.stored-media-recovery.check]]
@@ -5220,6 +5220,16 @@ requires=["seed"]
 after=["recorded-diagnostics"]
 timeout_seconds=900
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","--no-file-parallelism","test/solver-work.test.ts","test/catalog.test.ts","-t","simulation media evidence|solverWorkStateForPoint|GET /api/airfoils/:slug/solver-work"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[[test.stored-media-recovery.check]]
+name="retained-original-contours"
+tier="development"
+requires=["seed"]
+# Wait for every suite that holds the shared evidence lease.
+after=["recorded-diagnostics","media-recovery","saved-points"]
+timeout_seconds=900
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","retained original contours"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.solver-tail-acceptance.postgres]

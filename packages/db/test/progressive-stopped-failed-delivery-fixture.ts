@@ -28,7 +28,7 @@ import { refreshPolarClassificationsForJob } from "../src/polar-cache";
 import { readStoppedAcceptedProgressivePublication } from "../src/progressive-stopped-publication";
 import { registerRoutes } from "../../../apps/api/src/routes";
 import { registerVerifiedBrokeredEvidenceArchive } from "../src/brokered-evidence-archive";
-import { readProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
+import { readProgressiveEvidenceCustodyReceipt, signProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
 import type { ProgressiveRemoteEvidenceDelivery } from "../src/progressive-remote-evidence-receipts";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
 import { progressiveArchiveManifestBytes, progressiveArchiveManifestSha256, progressiveArchiveMembers } from "./progressive-archive-data";
@@ -42,6 +42,8 @@ import { buildProgressiveFitRequest } from "../../../apps/sweeper/src/progressiv
 import { requeueExpiredProgressiveDeliveries } from "../../../apps/sweeper/src/progressive-expired-evidence-retry";
 import { deliverNextProgressiveWorkerEvidence } from "../../../apps/sweeper/src/progressive-worker-evidence-delivery";
 import { resolveEngineRuntimeBuild } from "../../../apps/api/src/engine-provenance";
+import { retainedAttemptContourSourceFixture, retainedContourFixtureError, verifyRetainedAttemptContourInventory } from "./retained-attempt-contours-fixture";
+import type { RetainedAttemptContourReceipt } from "../src/retained-attempt-contours";
 
 // Roll back fixture writes without replacing the original API/guard/assertion
 // failure with a second assertion about the rollback sentinel.
@@ -89,7 +91,14 @@ async function verifyLegacyFailedAttemptAck(db: DB, executionId: string) {
   expect(await db.execute(sql`SELECT sim_job_id FROM progressive_remote_diagnostic_receipts WHERE sim_job_id=${executionId}::uuid`)).toHaveLength(0);
 }
 
-async function retainStoppedArchive(db: DB, delivery: ProgressiveRemoteEvidenceDelivery, resultAttemptId: string, evidenceBase?: string) {
+async function retainStoppedArchive(
+  db: DB,
+  delivery: ProgressiveRemoteEvidenceDelivery,
+  resultAttemptId: string,
+  evidenceBase?: string,
+  sourceManifest?: ReturnType<typeof retainedAttemptContourSourceFixture>,
+  revokedRetry = false,
+) {
   const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, resultAttemptId));
   const [solver] = await db.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${delivery.solverId}::uuid`);
   const [promised] = await db.execute(sql`SELECT id FROM sync_sweep_promise_points
@@ -98,17 +107,27 @@ async function retainStoppedArchive(db: DB, delivery: ProgressiveRemoteEvidenceD
   const identity = {
     bucket: "isolated-stopped-failed-custody", objectKey: `solver-evidence/v1/sha256/cc/${"c".repeat(64)}.tar.zst`,
     generation: "9007199254740993123", crc32c: "ImIEBA==", storedSha256: "c".repeat(64), storedByteSize: 500,
-    tarSha256: "d".repeat(64), tarByteSize: 1500, manifestSha256: progressiveArchiveManifestSha256,
-    manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+    tarSha256: "d".repeat(64), tarByteSize: sourceManifest ? Math.ceil(sourceManifest.manifestBytes.byteLength / 512) * 512 + 4096 : 1500,
+    manifestSha256: sourceManifest?.manifestSha256 ?? progressiveArchiveManifestSha256,
+    manifestByteSize: (sourceManifest?.manifestBytes ?? progressiveArchiveManifestBytes).byteLength,
+    zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
   };
   await db.execute(sql`UPDATE sync_sweep_promises SET request_payload=coalesce(request_payload,'{}'::jsonb)||
     ${JSON.stringify({ solverId: delivery.solverId })}::jsonb WHERE id=${delivery.promiseId}::uuid`);
   await db.insert(syncBrokeredEvidenceUploads).values({
-    ...identity, id: uploadId, idempotencyKey: randomUUID(), state: "verified", promiseId: delivery.promiseId,
+    ...identity, id: uploadId, idempotencyKey: randomUUID(), state: revokedRetry ? "revoked" : "verified", promiseId: delivery.promiseId,
+    ...(revokedRetry ? { verifiedAt: null, revokedAt: new Date(identity.verifiedAt.getTime() - 1000),
+      sessionCancellationAcknowledgedAt: new Date(identity.verifiedAt.getTime() - 500) } : {}),
     promisePointId: String(promised.id), solverId: delivery.solverId, sourceInstanceId: String(solver.instance_id),
     remoteResultId: delivery.remoteResultId, remoteResultAttemptId: delivery.remoteResultAttemptId,
     aoaDeg: delivery.aoaDeg, engineJobId: delivery.engineJobId, engineCaseSlug: delivery.engineCaseSlug,
   });
+  if (revokedRetry) {
+    await db.update(syncBrokeredEvidenceUploads).set({ state: "issuing", attemptCount: 1,
+      sessionCancellationAcknowledgedAt: null }).where(eq(syncBrokeredEvidenceUploads.id, uploadId));
+    await db.update(syncBrokeredEvidenceUploads).set({ state: "verified", verifiedAt: identity.verifiedAt })
+      .where(eq(syncBrokeredEvidenceUploads.id, uploadId));
+  }
   const owner = {
     resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
     engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
@@ -130,9 +149,12 @@ async function retainStoppedArchive(db: DB, delivery: ProgressiveRemoteEvidenceD
   }).where(eq(syncBrokeredEvidenceUploads.id, uploadId));
   await registerVerifiedBrokeredEvidenceArchive(db, {
     resultId: raw.resultId!, resultAttemptId: raw.id, sourceArtifactId: bundle.id,
-    manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity, memberSet: progressiveArchiveMembers,
+    manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
+    memberSet: sourceManifest?.memberSet ?? progressiveArchiveMembers,
   });
-  expect((await readProgressiveEvidenceCustodyReceipt(db, delivery, uploadId)).canonical.resultAttemptId).toBe(raw.id);
+  const custody = await readProgressiveEvidenceCustodyReceipt(db, delivery, uploadId);
+  expect(custody.canonical.resultAttemptId).toBe(raw.id);
+  return { custody, manifestArtifactId: manifest.id };
 }
 
 async function verifyDiagnosticOnlyRemoteSettlement(db: DB, envelope: ProgressiveRemoteExecutionEnvelope) {
@@ -1852,9 +1874,23 @@ export async function verifyStoppedFailedProgressiveDelivery(
   await verifyLegacyClosedProgressiveStorage(db, envelope);
 }
 
-async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: ProgressiveRemoteExecutionEnvelope) {
-  for (const variant of ["failed", "untyped-failed", "accepted", "expired-unconverged"] as const) {
-    const accepted = variant === "accepted";
+export async function verifyRetainedAttemptContourDelivery(db: DB, envelope: ProgressiveRemoteExecutionEnvelope) {
+  try {
+    await verifyLegacyClosedProgressiveStorage(db, envelope, ["retained-contours", "retained-original-contours", "retained-scaled-contours"]);
+  } catch (error) {
+    throw retainedContourFixtureError("closed-assignment contour delivery", error);
+  }
+}
+
+async function verifyLegacyClosedProgressiveStorage(
+  db: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  variants: readonly ("failed" | "untyped-failed" | "accepted" | "expired-unconverged" | "retained-contours" | "retained-original-contours" | "retained-scaled-contours")[] =
+    ["failed", "untyped-failed", "accepted", "expired-unconverged"],
+) {
+  for (const variant of variants) {
+    const contours = variant === "retained-contours" || variant === "retained-original-contours" || variant === "retained-scaled-contours";
+    const accepted = variant === "accepted" || contours;
     const expired = variant === "expired-unconverged";
     const measured = accepted || expired;
     await withRollbackFixture(db, `Restore legacy closed storage ${variant}`, async (transaction) => {
@@ -1868,6 +1904,25 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
         WHERE job.id=${executionId}::uuid`);
       result.polars[0].reynolds = Number((job.snapshot as { derived: { reynolds: number } }).derived.reynolds);
       const point = result.polars[0].attempts![0];
+      const originalAttemptId = randomUUID();
+      let contourSource: ReturnType<typeof retainedAttemptContourSourceFixture> | undefined;
+      if (contours) {
+        const [owner] = await connection.execute(sql`SELECT result.id,solver.instance_id
+          FROM results result CROSS JOIN registered_remote_solvers solver
+          WHERE result.airfoil_id=${job.airfoil_id}::uuid
+            AND result.simulation_preset_revision_id=${job.simulation_preset_revision_id}::uuid
+            AND result.aoa_deg=${point.aoa_deg} AND solver.id=${envelope.solverId}::uuid`);
+        expect(owner).toBeDefined();
+        contourSource = retainedAttemptContourSourceFixture({ executionId, caseSlug: point.case_slug!, aoaDeg: point.aoa_deg,
+          sourceInstanceId: String(owner.instance_id), remoteResultId: String(owner.id), remoteResultAttemptId: originalAttemptId,
+          ...(variant !== "retained-contours" ? { originalPaths: { speedMps: result.polars[0].speed,
+            chordM: result.polars[0].chord, scaled: variant === "retained-scaled-contours" } } : {}) });
+        point.fidelity = "urans_full";
+        point.images = Object.fromEntries(contourSource.images.map(image => [image.field, image.originalPath]));
+        point.evidence_artifacts = [{ kind: "manifest", path: contourSource.originalPath, mime_type: "application/json",
+          sha256: contourSource.manifestSha256, byte_size: contourSource.manifestBytes.byteLength,
+          metadata: { localEvidenceDisposition: "volume" } }];
+      }
       point.cl = measured ? 0.4 : null;
       point.cd = measured ? 0.03 : null;
       point.cm = measured ? 0 : null;
@@ -1957,10 +2012,14 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
         VALUES(${executionId}::uuid,${queued.sequence},${queued.contentSignature})`);
       const runtime = await resolveEngineRuntimeBuild(connection, projection.engine);
       const [raw] = await connection.insert(resultAttempts).values({
+        id: originalAttemptId,
         resultId: String(cell.id), airfoilId: String(job.airfoil_id), bcId: (job.bc_ids as string[])[0],
         simulationPresetRevisionId: String(job.simulation_preset_revision_id), simJobId: executionId,
         aoaDeg: projection.aoaDeg, status: projection.status, source: projection.source, regime: projection.regime,
         cl: projection.cl, cd: projection.cd, cm: projection.cm, converged: projection.converged,
+        clCd: projection.clCd, clStd: projection.clStd, cdStd: projection.cdStd, cmStd: projection.cmStd,
+        finalResidual: projection.finalResidual, iterations: projection.iterations,
+        yPlusAvg: projection.yPlusAvg, yPlusMax: projection.yPlusMax, nCells: projection.nCells, strouhal: projection.strouhal,
         unsteady: projection.unsteady, error: projection.error, engineJobId: executionId,
         engineCaseSlug: projection.engineCaseSlug, evidencePayload: projection.evidencePayload,
         methodKey: projection.methodKey, solverImplementationId: runtime?.solverImplementationId ?? null,
@@ -2058,9 +2117,55 @@ async function verifyLegacyClosedProgressiveStorage(db: DB, envelope: Progressiv
         expect(await connection.execute(sql`SELECT evidence.result_attempt_id FROM progressive_cfd_evidence evidence
           JOIN progressive_cfd_attempts attempt ON attempt.token=evidence.attempt_token
           WHERE attempt.sim_job_id=${executionId}::uuid`)).toHaveLength(0);
-        await retainStoppedArchive(connection, delivery, String((stored.receipt as { resultAttemptId: string }).resultAttemptId));
+        const archive = await retainStoppedArchive(connection, delivery,
+          String((stored.receipt as { resultAttemptId: string }).resultAttemptId), undefined, contourSource, variant === "retained-scaled-contours");
         expect(await readProgressiveRemoteRetention(connection, executionId)).toMatchObject({ kind: "retained",
           sources: [{ archived: true, storageOnly: true }] });
+        if (contourSource) {
+          const receipt = stored.receipt as RetainedAttemptContourReceipt;
+          if (contourSource.originalPaths) {
+            await connection.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='evidence_artifacts'`);
+            // These are isolated HZ rows recorded after solving, not additional
+            // records in the original manifest or the hub storage-only receipt.
+            await connection.insert(solverEvidenceArtifacts).values({ resultId: raw.resultId!, resultAttemptId: raw.id,
+              airfoilId: raw.airfoilId, simJobId: raw.simJobId, engineJobId: raw.engineJobId,
+              engineCaseSlug: raw.engineCaseSlug, aoaDeg: raw.aoaDeg, kind: "manifest",
+              storageKey: contourSource.originalPath, mimeType: "application/json",
+              sha256: contourSource.manifestSha256, byteSize: contourSource.manifestBytes.byteLength });
+            await connection.insert(resultMedia).values(contourSource.images.map(image => ({ id: image.remoteMediaId,
+              resultId: raw.resultId!, resultAttemptId: raw.id, kind: "image" as const, field: image.field,
+              role: image.role, storageKey: image.originalPath, mimeType: image.mimeType, width: image.width, height: image.height,
+              sha256: image.sha256, byteSize: image.byteSize, evidenceSha256: contourSource.manifestSha256,
+              colorScaleVersion: variant === "retained-scaled-contours" ? 2 : null, renderProfileKey: "default:v1:zoom2" })));
+            const media = await connection.execute(sql`SELECT (to_jsonb(m)-ARRAY[
+              'id','result_id','result_attempt_id','storage_key','field','role','mime_type','sha256','byte_size','engine_url']) AS metadata,
+              id FROM result_media m WHERE m.result_attempt_id=${raw.id}::uuid ORDER BY id`);
+            for (const image of contourSource.images)
+              image.metadata = media.find(row => row.id === image.remoteMediaId)!.metadata as Record<string, unknown>;
+            await connection.execute(sql`INSERT INTO progressive_worker_archive_receipts
+              (sim_job_id,point_content_signature,brokered_upload_id,receipt) VALUES(${executionId}::uuid,
+              ${source.contentSignature},${archive.custody.brokeredUploadId}::uuid,
+              ${JSON.stringify(signProgressiveEvidenceCustodyReceipt(archive.custody, token))}::jsonb)`);
+          }
+          await verifyRetainedAttemptContourInventory(connection, {
+            scope: { campaignId: String((await connection.execute(sql`SELECT campaign_id FROM sim_jobs WHERE id=${executionId}::uuid`))[0].campaign_id),
+              resultId: receipt.resultId, resultAttemptId: receipt.resultAttemptId,
+              sourceInstanceId: String(solver.instance_id),
+              executionToken: envelope.scope.units.find(unit => unit.alpha === point.aoa_deg)!.token,
+              delivery, receipt, custody: archive.custody,
+              sourceManifest: { artifactId: archive.manifestArtifactId, originalPath: contourSource.originalPath,
+                sha256: contourSource.manifestSha256, byteSize: contourSource.manifestBytes.byteLength } },
+            images: contourSource.images,
+            provenance: { operationId: randomUUID(), actor: "retained-contour-fixture-operator", reason: "Preserve the exact original stopped no-shedding PNG inventory" },
+          }, contourSource, async (body, sourceHeaders) => {
+            const response = await app.inject({ method: "POST",
+              url: `/api/sync/v1/progressive-executions/${executionId}/retained-contour-source`,
+              headers: sourceHeaders ? Object.fromEntries(sourceHeaders) : headers, payload: body });
+            expect(response.statusCode, response.body).toBe(200);
+            expect(response.json()).toEqual({ version: 1, sourceSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+            return response.json();
+          });
+        }
       });
       expect(await connection.execute(ownership)).toEqual(before);
       expect(await connection.execute(sql`SELECT id,status,sim_job_id,current_result_attempt_id FROM results WHERE id=${cell.id}::uuid`)).toEqual([cell]);

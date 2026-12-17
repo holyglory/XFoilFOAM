@@ -50,6 +50,7 @@ import { mediaStore, resultMediaUrl } from "../media-store";
 import { readStoredForceHistory } from "../solver-history-reader";
 import { readSelectedAttemptDetailFields } from "../selected-attempt-detail-fields";
 import { publicSimAttemptVisibleSql } from "./sim-attempt";
+import { retainedAttemptContourMedia } from "../retained-attempt-contour-reader";
 
 type ReviewDisclosure = {
   verdict: "exclude";
@@ -961,5 +962,24 @@ export async function assembleAdminSim(
   const effectiveRe = projected.reynolds ?? selected.revisionReynolds;
   if (!finiteStored(effectiveRe) || effectiveRe <= 0) return null;
   const detail = await solvedDetail(selected.airfoilName, effectiveRe, projected);
-  return detail ? { ...detail, resultAttemptId: selected.attempt.id } : null;
+  if (!detail) return null;
+  // Keep the private registry out of solvedDetail: that assembly is also used
+  // by public routes. Only this exact-attempt admin path may link its images.
+  const retainedMedia = await retainedAttemptContourMedia(db, { resultId, resultAttemptId });
+  if (!retainedMedia) return { ...detail, resultAttemptId: selected.attempt.id };
+  const media = { ...detail.media, ...retainedMedia };
+  return {
+    ...detail,
+    resultAttemptId: selected.attempt.id,
+    status: "evidence",
+    observation: {
+      method: selected.attempt.regime === "urans" ? "URANS" : "RANS",
+      classification: null,
+      converged: selected.attempt.converged === true,
+      error: selected.attempt.error?.slice(0, 600) ?? null,
+    },
+    renderTarget: null,
+    media,
+    availableFields: Object.keys(media) as FieldId[],
+  };
 }

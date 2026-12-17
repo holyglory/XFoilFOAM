@@ -170,6 +170,7 @@ import {
 import { registerClosedWorkingFileSource } from "./closed-working-file-source";
 import { registerProcessorWorkingFileRoutes } from "./processor-working-file-source";
 import { registerHistoricalRawArchiveRoutes } from "./historical-raw-archive";
+import { registerRetainedContourSourceRoutes } from "./retained-contour-source-routes";
 import { registerReportArchiveBrokerRoutes } from "./report-archive-broker";
 import { registerLegacyWorkerReportReadRoutes } from "./legacy-worker-report-read";
 import {
@@ -7225,6 +7226,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
   };
   await registerReportArchiveBrokerRoutes(app, archiveAccess);
   await registerHistoricalRawArchiveRoutes(app, archiveAccess);
+  registerRetainedContourSourceRoutes(app, archiveAccess);
   registerClosedWorkingFileSource(app, db);
   registerProcessorWorkingFileRoutes(app, { db, authenticate: requireRegisteredRemoteSolver });
   app.get("/api/sync/v1/progressive-executions", async (req, reply) => {

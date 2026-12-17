@@ -304,11 +304,12 @@ async function producer(db: DB, chosen: AmbiguousRansForceGenerationSelection, r
 }
 
 async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lock: boolean,
-  reviewed?: AmbiguousRansForceGenerationManifest) {
+  reviewed?: AmbiguousRansForceGenerationManifest, pendingCallbackRepairId?: string) {
   const staleRecovery = chosen.recovery === "stale-selected-rans-v2";
   const plans: AmbiguousRansForceGenerationPlan[] = [];
   const pins: unknown[] = [];
-  const sources: Array<{ raw: Row; receipt: Row | undefined }> = [];
+  const sources: Array<{ raw: Row; receipt: Row | undefined; source: Awaited<ReturnType<typeof producer>>;
+    history: Row[]; classifications: Row[] }> = [];
   for (const expected of chosen.attempts) {
     const [raw] = await db.execute<Row>(sql`SELECT a.*,${attemptDigestColumns(sql`a`, true)},
       to_jsonb(cell) AS cell,archive.sim_job_id AS original_job,
@@ -403,6 +404,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       requireMatch(currentProjection, `${raw.id}: current interpretation/selection pair does not own the withdrawn attempt`);
     }
     let historicalAcceptance: AmbiguousRansForceGenerationPlan["historicalAcceptance"];
+    let history: Row[] = [];
     const stalePair = staleRecovery && Boolean(currentProjection);
     if (staleRecovery) {
       const previous = reviewed?.plan.find(plan => plan.resultAttemptId === raw.id)?.historicalAcceptance;
@@ -423,7 +425,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       `${raw.id}: stale completion has no ordinary retry allocation remaining`);
       historicalAcceptance = await verifyStaleSelectedRansAcceptance(db, raw, pair, lock);
       if (previous) requireMatch(same(previous, historicalAcceptance), `${raw.id}: reviewed historical acceptance changed`);
-      const history = await db.execute<Row>(sql`SELECT attempt.*,to_jsonb(job) AS job,to_jsonb(stop) AS stop
+      history = await db.execute<Row>(sql`SELECT attempt.*,to_jsonb(job) AS job,to_jsonb(stop) AS stop
         FROM progressive_cfd_attempts attempt JOIN sim_jobs job ON job.id=attempt.sim_job_id
         JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=job.id AND stop.engine_job_id=job.engine_job_id
         WHERE attempt.unit_id=${receipt?.unit.id}::uuid ORDER BY attempt.started_at,attempt.token
@@ -471,7 +473,10 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
           JOIN result_attempts retained ON retained.id=evidence.result_attempt_id JOIN result_review_verdicts review
             ON review.result_id=retained.result_id AND review."revokedAt" IS NULL WHERE history.unit_id=${receipt.unit.id}::uuid) AND
         NOT EXISTS (SELECT FROM result_media_repairs repair WHERE repair.result_id=${raw.result_id}::uuid
-          AND (repair.state<>'done' OR repair.completed_at IS NULL OR repair.downstream_finalized_at IS NULL OR repair.claim_token IS NOT NULL)) AND
+          AND (repair.state<>'done' OR repair.completed_at IS NULL OR
+            ${pendingCallbackRepairId
+              ? sql`(repair.downstream_finalized_at IS NULL AND repair.id<>${pendingCallbackRepairId}::uuid)`
+              : sql`repair.downstream_finalized_at IS NULL`} OR repair.claim_token IS NOT NULL)) AND
         NOT EXISTS (SELECT FROM sim_precalc_obligations obligation WHERE obligation.airfoil_id=${raw.airfoil_id}::uuid
           AND obligation.revision_id=${raw.simulation_preset_revision_id}::uuid AND obligation.aoa_deg=${raw.aoa_deg}
           AND obligation.state IN ('pending','running','blocked')) AND
@@ -577,9 +582,43 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       cell: raw.cell, fits, revisionFits, compatibilityFits,
       ...(currentProjection ? { currentProjection } : {}),
       ...(historicalAcceptance ? { historicalAcceptance } : {}) }));
-    sources.push({ raw, receipt });
+    sources.push({ raw, receipt, source, history, classifications });
   }
   return { plans, sources, stateSignature: analysisContentHash(pins) };
+}
+
+/** Read-only reuse of the V2 ownership proof for the separate rejected-media
+ * callback operation. Only that exact repair's unfinished marker is deferred
+ * to the caller's media/receipt proof. Withdrawal never passes this exception
+ * and still refuses every unfinished callback. This grants no retry or write. */
+export async function inspectRejectedMediaCallbackOwnership(
+  db: DB,
+  target: { repairId: string; resultId: string; resultAttemptId: string; unitId: string; jobId: string },
+  lock: boolean,
+) {
+  requireMatch(Object.values(target).every(id => typeof id === "string" && UUID.test(id)),
+    "Rejected media callback requires exact repair/result/attempt/unit/job IDs");
+  const evidence = await db.execute<Row>(sql`SELECT evidence.evidence_signature
+    FROM progressive_cfd_evidence evidence JOIN progressive_cfd_attempts attempt ON attempt.token=evidence.attempt_token
+    WHERE evidence.result_attempt_id=${target.resultAttemptId}::uuid AND attempt.unit_id=${target.unitId}::uuid
+      AND attempt.sim_job_id=${target.jobId}::uuid`);
+  requireMatch(evidence.length === 1, "Rejected media callback has no unique exact progressive evidence owner");
+  const chosen = select({ scope: "hub", recovery: "stale-selected-rans-v2", attempts: [{
+    resultAttemptId: target.resultAttemptId, resultId: target.resultId, simJobId: target.jobId,
+    evidenceSignature: evidence[0].evidence_signature,
+  }] });
+  const inspected = await inspect(db, chosen, lock, undefined, target.repairId);
+  const plan = inspected.plans[0], { raw, receipt, source, history, classifications } = inspected.sources[0];
+  requireMatch(receipt?.unit.id === target.unitId && plan.gapUnitId === target.unitId &&
+    plan.classificationBefore === "rejected" && !plan.rejectAttempt &&
+    plan.currentResultAttemptId === null && !plan.clearCurrentPointer &&
+    plan.clearCurrentProjection && plan.historicalAcceptance,
+  "Rejected media callback requires the unchanged rejected completion and its stale accepted selection pair");
+  if (lock) {
+    await db.execute(sql`SELECT result_attempt_id FROM progressive_cfd_evidence
+      WHERE attempt_token=${receipt.attempt.token}::uuid FOR SHARE`);
+  }
+  return { plan, raw, receipt: receipt!, source, history, classifications, stateSignature: inspected.stateSignature };
 }
 
 function hasWrites(plan: AmbiguousRansForceGenerationPlan) {
