@@ -21,6 +21,7 @@ import {
   type ProgressiveReportArchiveIdentity,
 } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
+import * as archiveDelivery from "../../../apps/sweeper/src/progressive-worker-archive-delivery";
 import {
   claimProgressiveWorkerArchive,
   nextProgressiveArchiveWakeAt,
@@ -257,6 +258,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       let custodyStatus = 409;
       let custodyRequests = 0;
       let uploads = 0;
+      let beforeArchiveReceipt: (() => Promise<void>) | undefined;
       const canonical = {
         resultId: (source.receipt as { resultId: string }).resultId,
         resultAttemptId: (source.receipt as { resultAttemptId: string })
@@ -366,6 +368,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
           canonical,
           boundAt,
         };
+        await beforeArchiveReceipt?.();
         return Response.json({
           fulfilledAoas: [],
           progressiveArchiveReceipts: rejectReceipt
@@ -422,6 +425,70 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         await makeDue();
       }
       rejectReceipt = false;
+      // Interrupt after the real DELETE has succeeded. Custody and settlement
+      // must both roll back, leaving the same verified upload retryable.
+      const interruption = new Error("fixture archive settlement interrupted before commit");
+      const settle = settleProgressiveWorkerArchiveClaim;
+      const settlement = vi.spyOn(archiveDelivery, "settleProgressiveWorkerArchiveClaim")
+        .mockImplementationOnce(async (database, owned, error) => {
+          expect(error).toBeUndefined();
+          await settle(database, owned);
+          expect(await database.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+            WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(1);
+          expect(await database.execute(sql`SELECT 1 FROM progressive_worker_archive_deliveries
+            WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(0);
+          throw interruption;
+        });
+      try {
+        expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        expect(settlement).toHaveBeenCalledTimes(2);
+        expect(settlement.mock.calls[0][0]).not.toBe(connection);
+        expect(settlement.mock.calls[1][0]).toBe(connection);
+        expect(settlement.mock.calls[1][2]).toBe(interruption);
+        expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(0);
+        const [retry] = await connection.execute(sql`SELECT claim_token,attempt_count,last_error,
+          retry_after > clock_timestamp() AS delayed FROM progressive_worker_archive_deliveries
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`);
+        expect(retry).toMatchObject({
+          claim_token: null, attempt_count: 4, delayed: true, last_error: interruption.message,
+        });
+        expect(uploads).toBe(1);
+        expect(await readFile(join(root, bundleKey))).toEqual(bundleBytes);
+      } finally {
+        settlement.mockRestore();
+      }
+      await makeDue();
+      // Another lane acquires the expired token before the first sender saves
+      // custody. Neither success nor its error cleanup may touch the new owner.
+      let replacementClaim: Awaited<ReturnType<typeof claimProgressiveWorkerArchive>> = null;
+      let newerOwner: unknown;
+      const deliveryState = sql`SELECT * FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`;
+      beforeArchiveReceipt = async () => {
+        const [previousOwner] = await connection.execute(deliveryState);
+        await connection.execute(sql`UPDATE progressive_worker_archive_deliveries
+          SET claim_expires_at=clock_timestamp()-interval '1 second'
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}
+            AND claim_token=${previousOwner.claim_token}::uuid`);
+        replacementClaim = await claimProgressiveWorkerArchive(connection);
+        expect(replacementClaim).toMatchObject({
+          executionId, resultAttemptId: source.result_attempt_id, pointContentSignature: source.point_content_signature,
+        });
+        expect(replacementClaim!.token).not.toBe(previousOwner.claim_token);
+        newerOwner = await connection.execute(deliveryState);
+      };
+      try {
+        expect(await deliverNextProgressiveWorkerArchive(connection, engine)).toBe(false);
+        expect(await connection.execute(deliveryState)).toEqual(newerOwner);
+        expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`)).toHaveLength(0);
+        expect(await readFile(join(root, bundleKey))).toEqual(bundleBytes);
+      } finally {
+        beforeArchiveReceipt = undefined;
+      }
+      await settleProgressiveWorkerArchiveClaim(connection, replacementClaim!, new Error("fixture replacement retry"));
+      await makeDue();
       const restores = read.mock.calls.length;
       const validations = owner.mock.calls.length;
       expect(
@@ -429,9 +496,8 @@ export async function verifyProgressiveWorkerArchiveDelivery(
       ).toBe(true);
       expect(read).toHaveBeenCalledTimes(restores + 1);
       expect(owner.mock.calls.length - validations).toBeGreaterThanOrEqual(4);
-      expect(brokerRequests).toHaveLength(3);
-      expect(brokerRequests[0]).toEqual(brokerRequests[1]);
-      expect(brokerRequests[0]).toEqual(brokerRequests[2]);
+      expect(brokerRequests).toHaveLength(5);
+      for (const request of brokerRequests) expect(request).toEqual(brokerRequests[0]);
       expect(custodyRequests).toBe(2);
       expect(uploads).toBe(1);
       expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_archive_receipts
