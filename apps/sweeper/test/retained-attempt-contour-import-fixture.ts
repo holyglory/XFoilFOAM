@@ -165,8 +165,10 @@ export async function verifyRetainedAttemptContourOperator(
   const sourceRoot = join(scratch, "source"), inventoryFile = join(scratch, "inventory.json"), receiptFile = join(scratch, "applied.json");
   const cloud = retainedContourCloudFixture();
   const legacy: LegacyInventory = { version: 1, input: structuredClone(input),
-    mediaProofs: source.images.map((image, index) => ({ remoteMediaId: image.remoteMediaId,
-      document: "manifest", pointer: `/retainedMedia/${index}` })) };
+    // The complete manifest owns the result and attempt IDs. Individual
+    // retainedMedia entries contain image metadata only.
+    mediaProofs: source.images.map((image) => ({ remoteMediaId: image.remoteMediaId,
+      document: "manifest", pointer: "" })) };
   let inventory: LegacyInventory | RetainedContourRegisteredSourceInventory = source.originalPaths ?
     { version: 1, input: structuredClone(input), sourceProof: { kind: "registered-worker-source", sourceSha256: "0".repeat(64) } } : legacy;
   const priorRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE, priorBucket = process.env.AIRFOILFOAM_EVIDENCE_BUCKET;
@@ -269,6 +271,7 @@ export async function verifyRetainedAttemptContourOperator(
           for (const alter of [
             (value: LegacyInventory) => { value.mediaProofs = value.mediaProofs.slice(1); },
             (value: LegacyInventory) => { value.mediaProofs[0].pointer = "/originalSource/remoteResultAttemptId"; },
+            (value: LegacyInventory) => { value.mediaProofs[0].pointer = "/retainedMedia/0"; },
             (value: LegacyInventory) => { value.mediaProofs[0].pointer = "/retainedMedia/1"; },
             (value: LegacyInventory) => { value.mediaProofs[0].pointer = "/__proto__/retainedMedia/0"; },
             (value: LegacyInventory) => { value.input.images[0].metadata = { renderer: "invented" }; },
