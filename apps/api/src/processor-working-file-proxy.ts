@@ -1,4 +1,8 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { FileHandle } from "node:fs/promises";
+import { mkdtemp, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { addAbortSignal, Readable } from "node:stream";
 import type { ReadableStreamDefaultReader } from "node:stream/web";
 import type { FastifyReply, FastifyRequest } from "fastify";
@@ -104,6 +108,8 @@ export async function proxyProcessorWorkingFile(req: FastifyRequest, reply: Fast
   const abort = new AbortController();
   let response: Response | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let stagedDirectory: string | undefined;
+  let stagedFile: FileHandle | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cleanup: Promise<void> | undefined;
   const disconnected = () => abort.abort();
@@ -114,12 +120,18 @@ export async function proxyProcessorWorkingFile(req: FastifyRequest, reply: Fast
       clearTimeout(timer);
       req.raw.removeListener("aborted", disconnected);
       reply.raw.removeListener("close", close);
+      const file = stagedFile;
+      stagedFile = undefined;
+      await file?.close().catch(() => undefined);
       if (reader) {
         await reader.cancel().catch(() => undefined);
-        reader.releaseLock();
+        try { reader.releaseLock(); } catch { /* already released */ }
       } else {
         await response?.body?.cancel().catch(() => undefined);
       }
+      const directory = stagedDirectory;
+      stagedDirectory = undefined;
+      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     })();
   };
   try {
@@ -181,40 +193,63 @@ export async function proxyProcessorWorkingFile(req: FastifyRequest, reply: Fast
     if (size === "0") {
       for (;;) {
         check();
-        const next = await source.read();
+        const next = await source.read().catch(() => refuse(502));
         check();
         if (next.done) break;
         if (!(next.value instanceof Uint8Array) || next.value.byteLength !== 0) refuse(502);
       }
     }
+    // Validate the complete body before sending downstream headers. A stream
+    // error after reply.send() would otherwise turn a rejected transfer into
+    // an HTTP 500 after an unverifiable prefix had already escaped. The
+    // private 0700 directory and 0600 file keep the bounded staging bytes
+    // inaccessible, and finish() removes them on every exit path.
+    stagedDirectory = await mkdtemp(join(tmpdir(), "processor-working-file-"));
+    const stagedPath = join(stagedDirectory, "member");
+    const file = await open(stagedPath, "wx+", 0o600);
+    stagedFile = file;
+    const hash = createHash("sha256");
+    let seen = 0;
+    for (;;) {
+      check();
+      const next = await source.read().catch(() => refuse(502));
+      check();
+      if (next.done) break;
+      if (!(next.value instanceof Uint8Array)) refuse(502);
+      const block = Buffer.from(next.value);
+      if (block.length === 0) continue;
+      seen += block.length;
+      if (seen > Number(size)) refuse(502);
+      hash.update(block);
+      let offset = 0;
+      while (offset < block.length) {
+        check();
+        const written = await file.write(block, offset, block.length - offset);
+        if (written.bytesWritten <= 0) throw Error("Processor staging write made no progress");
+        offset += written.bytesWritten;
+      }
+    }
+    if (seen !== Number(size) || hash.digest("hex") !== contentSha256) refuse(502);
+    check();
+    // Keep the verified descriptor and all freshness/cancellation checks alive
+    // for the downstream transfer, without reopening the temporary pathname.
     const bytes = Readable.from((async function* () {
       let completed = false;
       try {
-        const hash = createHash("sha256");
-        let seen = 0, pending: Buffer | undefined;
-        for (;;) {
+        let position = 0;
+        while (position < seen) {
           check();
-          const next = await source.read();
+          const block = Buffer.allocUnsafe(Math.min(64 * 1024, seen - position));
+          const { bytesRead } = await file.read(block, 0, block.length, position);
           check();
-          if (next.done) break;
-          if (!(next.value instanceof Uint8Array)) refuse(502);
-          const block = Buffer.from(next.value);
-          if (block.length === 0) continue;
-          seen += block.length;
-          if (seen > Number(size)) refuse(502);
-          hash.update(block);
-          if (pending) yield pending;
-          pending = block;
+          if (bytesRead <= 0) refuse(502);
+          position += bytesRead;
+          yield block.subarray(0, bytesRead);
         }
-        if (seen !== Number(size) || hash.digest("hex") !== contentSha256) refuse(502);
         check();
-        // Withhold the final chunk until authenticated length, digest and EOF
-        // are checked. Cancellation or an incomplete body never yields it.
-        if (pending) yield pending;
         completed = true;
       } catch {
-        // Stream errors can reach the HTTP logger. Keep provider exception
-        // details and any private request context out of that path.
+        // Never expose filesystem/provider exceptions to HTTP error handlers.
         throw new ProcessorReadError(502);
       } finally {
         await finish(!completed);
