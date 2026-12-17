@@ -799,6 +799,8 @@ it("keeps all 24 current URANS images, means and movies and authenticates every 
       await db.execute(sql`INSERT INTO airfoils VALUES(${foil},'all-media-foil')`);
       await db.execute(sql`INSERT INTO field_color_scales VALUES(${scale},-1,1,'linear',7,'active')`);
       const legend = { mode: "track", vmin: -0.75, vmax: 0.875, policy: "linear", version: 8, status: "active" };
+      const engine = new URL(process.env.ENGINE_URL ?? "http://api:8000");
+      const fileUrl = (path: string) => new URL(`/jobs/${id}/files/${path}`, engine).href;
       const fields = ["velocity_magnitude", "velocity_x", "velocity_y", "pressure", "pressure_coefficient",
         "vorticity", "turbulent_kinetic_energy", "turbulent_viscosity"];
       const roles = [
@@ -829,7 +831,7 @@ it("keeps all 24 current URANS images, means and movies and authenticates every 
         await db.execute(sql`INSERT INTO result_media
           (id,result_id,result_attempt_id,storage_key,engine_url,kind,role,field,mime_type,sha256,byte_size,
            evidence_sha256,color_scale_id,scale_vmin,scale_vmax,color_scale_version,scale_policy)
-          VALUES(${asset.id},${result},${point!.attempt},${`jobs/${id}/${path}`},${`/jobs/${id}/files/${path}`},
+          VALUES(${asset.id},${result},${point!.attempt},${`jobs/${id}/${path}`},${fileUrl(path)},
             ${role.kind},${role.role},${field},${role.mimeType},${asset.sha256},${asset.byteSize},
             ${point!.remote.manifestSha256},${scale},${legend.vmin},${legend.vmax},${legend.version},${legend.policy})`);
       }
@@ -921,8 +923,7 @@ it("keeps all 24 current URANS images, means and movies and authenticates every 
       const origin = `http://127.0.0.1:${address.port}`;
       const fetchHttp = globalThis.fetch.bind(globalThis);
       const proofRoutes: string[] = [];
-      const serviceOrigins = new Set([new URL(root).origin, "http://node-api:4000",
-        new URL(process.env.ENGINE_URL ?? "http://api:8000").origin]);
+      const serviceOrigins = new Set([new URL(root).origin, "http://node-api:4000", engine.origin]);
       // Redirect the fixed service origins only. The proof still consumes real
       // streamed HTTP responses and the exact binary files on disk.
       const spy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
@@ -981,7 +982,7 @@ it("keeps all 24 current URANS images, means and movies and authenticates every 
           const row = preview.keptMediaRows!.find(row => row.id === asset.id)!;
           expect(row).toMatchObject({ resultId: result, attemptId: point!.attempt, field: asset.field,
             path: asset.path, sha256: asset.sha256, byteSize: asset.byteSize,
-            evidenceSha256: point!.remote.manifestSha256, engineUrl: `/jobs/${id}/files/${asset.path}`, legend });
+            evidenceSha256: point!.remote.manifestSha256, engineUrl: fileUrl(asset.path), legend });
           if (asset.role === "mean" || asset.kind === "video")
             expect(row).toMatchObject({ kind: asset.kind, role: asset.role, mimeType: asset.mimeType });
           else expect(["kind", "role", "mimeType"].some(key => Object.hasOwn(row, key))).toBe(false);
