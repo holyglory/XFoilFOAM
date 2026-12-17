@@ -52,6 +52,9 @@ const tables = [
   // Registered claims read this policy even when no short-work-only window is active.
   "registered_short_work_only_windows",
   "progressive_cfd_execution_stops", "progressive_remote_reports", "result_attempts",
+  // Retry and terminal-recovery guards join diagnostic receipts to report inventories and sources.
+  "progressive_remote_diagnostic_receipts", "progressive_remote_report_inventories",
+  "progressive_remote_report_sources", "progressive_diagnostic_retry_reviews",
   "progressive_cfd_evidence", "progressive_cfd_execution_recipes", "progressive_generation_targets",
   "progressive_cfd_runtime_progress", "result_classifications", "result_review_verdicts", "results",
   "campaign_progressive_execution_policies", "progressive_generation_cohorts", "progressive_generation_cohort_targets",
@@ -67,6 +70,89 @@ const tables = [
   "progressive_unused_material_claims",
   "progressive_worker_submission_intents", "sync_sweep_promise_points", "sync_remote_promise_cancellations", "progressive_cancelled_runtime_charges",
 ] as const;
+
+// Stay silent (and never open an observer connection) for fast fixtures. The
+// independent, read-only client can still observe waits when either test pool
+// is occupied. Only server-classified verbs and allowlisted relation names
+// leave PostgreSQL; query text, parameters and error details never do.
+function watchFixtureDelay(suite: string, test: string | null, initialPhase: string) {
+  const started = performance.now();
+  let phase = initialPhase, stopped = false;
+  let observer: ReturnType<typeof createClient> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pending = Promise.resolve();
+  const sample = async () => {
+    const observedPhase = phase, elapsedMs = Math.round(performance.now() - started);
+    let observations: Array<Record<string, unknown>> | null = null;
+    try {
+      observer ??= createClient({ max: 1, connection: {
+        application_name: "unused-checkpoint-fixture-diagnostics", default_transaction_read_only: "on",
+        statement_timeout: "2000", lock_timeout: "1000",
+      } });
+      observations = await observer.db.execute(sql`
+        WITH observed AS (
+          SELECT activity.state, activity.wait_event_type, activity.wait_event,
+            cardinality(pg_catalog.pg_blocking_pids(activity.pid)) > 0 AS blocked,
+            CASE WHEN upper(substring(activity.query FROM '^[[:space:]]*([[:alpha:]]+)')) IN
+              ('SELECT','WITH','INSERT','UPDATE','DELETE','TRUNCATE','CREATE','ALTER','DROP','SET','SHOW','BEGIN','COMMIT','ROLLBACK')
+              THEN upper(substring(activity.query FROM '^[[:space:]]*([[:alpha:]]+)')) ELSE 'other' END AS query_verb,
+            ARRAY(SELECT DISTINCT relation.relname::text
+              FROM pg_catalog.pg_locks locks
+              JOIN pg_catalog.pg_class relation ON relation.oid=locks.relation
+              JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace
+              WHERE locks.pid=activity.pid AND locks.database=activity.datid
+                AND namespace.nspname IN (${schema}, 'public')
+                AND relation.relname IN (${sql.join(tables.map(table => sql`${table}`), sql`,`)})
+              ORDER BY relation.relname::text) AS tables,
+            extract(epoch FROM clock_timestamp()-activity.query_start)*1000 AS query_elapsed_ms
+          FROM pg_catalog.pg_stat_activity activity
+          WHERE activity.datname=current_database() AND activity.pid<>pg_backend_pid()
+            AND activity.backend_type='client backend' AND activity.state IS DISTINCT FROM 'idle'
+        )
+        SELECT state, wait_event_type, wait_event, query_verb, tables,
+          count(*)::int AS backends, count(*) FILTER (WHERE blocked)::int AS blocked,
+          round(max(query_elapsed_ms))::double precision AS longest_query_ms
+        FROM observed GROUP BY state, wait_event_type, wait_event, query_verb, tables
+        ORDER BY blocked DESC, longest_query_ms DESC NULLS LAST, state, query_verb, tables
+      `);
+    } catch {
+      // Observation must never replace a test failure or print driver/SQL details.
+    }
+    if (!stopped) console.warn("[unused-checkpoint fixture delay]", JSON.stringify({
+      suite, test, phase: observedPhase, elapsedMs, scope: "current_test_database", observations,
+      observationError: observations === null ? "wait observation unavailable" : null,
+    }));
+  };
+  const tick = () => {
+    pending = sample().finally(() => {
+      if (!stopped) timer = setTimeout(tick, 20_000).unref();
+    });
+  };
+  timer = setTimeout(tick, 4_000).unref();
+  return {
+    setPhase(next: string) { phase = next; },
+    async stop() {
+      stopped = true;
+      clearTimeout(timer);
+      // Bound observer shutdown too, including a connection/query still pending.
+      // Settling both promises keeps diagnostic errors from masking test errors.
+      await Promise.allSettled([pending, observer?.sql.end({ timeout: 1 })]);
+    },
+  };
+}
+let activeFixtureDiagnostics: ReturnType<typeof watchFixtureDelay> | undefined;
+let suiteSetupDiagnostics: ReturnType<typeof watchFixtureDelay> | undefined;
+async function observeSuiteFixture(initialPhase: string,
+  run: (setPhase: (phase: string) => void) => Promise<void>) {
+  const diagnostics = watchFixtureDelay("progressive-unused-checkpoint-rearm", null, initialPhase);
+  suiteSetupDiagnostics = diagnostics;
+  try { await run(diagnostics.setPhase); }
+  finally {
+    await diagnostics.stop();
+    if (suiteSetupDiagnostics === diagnostics) suiteSetupDiagnostics = undefined;
+  }
+}
+
 const id = Object.fromEntries(["campaign", "plan", "epoch", "generation", "work", "unit", "revision",
   "executionRevision", "airfoil", "older", "source", "failed", "sourceJob", "failedJob", "raw", "solver", "otherSolver", "promise"]
   .map(key => [key, randomUUID()])) as Record<string, string>;
@@ -178,10 +264,11 @@ async function fixture() {
     content_signature: analysisContentHash(report) });
 }
 
-beforeAll(async () => {
+beforeAll(() => observeSuiteFixture("beforeAll: create isolated schema", async setPhase => {
   await admin.db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
   for (const table of tables) {
-    if (table === "progressive_unused_material_claims") continue;
+    if (table === "progressive_unused_material_claims" || table === "progressive_diagnostic_retry_reviews") continue;
+    setPhase(`beforeAll: clone ${table}`);
     // Clone current column types. The allocation also carries the real pending /
     // claimed / exhausted constraints and uniqueness from the migrated DB.
     await admin.db.execute(table === "progressive_cfd_budget_extensions"
@@ -199,27 +286,50 @@ beforeAll(async () => {
     ["sim_jobs", ["id"]],
     ["progressive_remote_reports", ["sim_job_id", "sequence"]],
   ] as const) {
+    setPhase(`beforeAll: primary key for ${table}`);
     await client.db.execute(sql`ALTER TABLE ${sql.identifier(table)}
       ADD PRIMARY KEY (${sql.join(columns.map(column => sql.identifier(column)), sql`,`)})`);
   }
-  const unusedMaterialMigration = readFileSync(
-    new URL("../migrations/0245_progressive_unused_material_claim.sql", import.meta.url), "utf8",
-  );
-  for (const statement of unusedMaterialMigration.split("--> statement-breakpoint")) {
-    await client.db.execute(sql.raw(statement
-      .replaceAll("public.", `"${schema}".`)
-      .replaceAll("search_path = pg_catalog, public", `search_path = pg_catalog, "${schema}"`)));
+  for (const migrationName of [
+    "0245_progressive_unused_material_claim.sql",
+    "0255_progressive_diagnostic_retry_reviews.sql",
+  ]) {
+    setPhase(`beforeAll: install ${migrationName}`);
+    const migration = readFileSync(new URL(`../migrations/${migrationName}`, import.meta.url), "utf8");
+    for (const statement of migration.split("--> statement-breakpoint")) {
+      await client.db.execute(sql.raw(statement
+        .replaceAll("public.", `"${schema}".`)
+        .replaceAll("search_path = pg_catalog, public", `search_path = pg_catalog, "${schema}"`)
+        // The canonical notifier only publishes a notification; every table
+        // and the diagnostic requeue trigger remain in the isolated schema.
+        .replaceAll("EXECUTE FUNCTION notify_progressive_work_changed()",
+          "EXECUTE FUNCTION public.notify_progressive_work_changed()")));
+    }
   }
+  setPhase("beforeAll: attempt defaults");
   await client.db.execute(sql`ALTER TABLE progressive_cfd_attempts
     ALTER COLUMN outcome SET DEFAULT 'running', ALTER COLUMN active_seconds SET DEFAULT 0,
     ALTER COLUMN started_at SET DEFAULT clock_timestamp()`);
-});
-beforeEach(async () => {
+}));
+beforeEach(async context => {
+  const diagnostics = watchFixtureDelay(context.task.suite?.name ?? "progressive-unused-checkpoint-rearm",
+    context.task.name, "beforeEach: truncate isolated tables");
+  activeFixtureDiagnostics = diagnostics;
+  context.onTestFinished(async () => {
+    await diagnostics.stop();
+    if (activeFixtureDiagnostics === diagnostics) activeFixtureDiagnostics = undefined;
+  });
   await client.db.execute(sql`TRUNCATE ${sql.join(tables.map(table => sql.identifier(table)), sql`,`)}`);
+  diagnostics.setPhase("beforeEach: seed checkpoint fixture");
   await fixture();
   confirmation.checkedAt = new Date().toISOString();
+  diagnostics.setPhase("test body");
 });
 afterAll(async () => {
+  // Vitest can time out a setup hook without unwinding its pending promise.
+  // Close its observer here as well, before waiting for the fixture pools.
+  await suiteSetupDiagnostics?.stop();
+  await activeFixtureDiagnostics?.stop();
   await client.sql.end();
   await admin.db.execute(sql`DROP SCHEMA IF EXISTS ${sql.identifier(schema)} CASCADE`);
   await admin.sql.end();
@@ -2025,6 +2135,7 @@ describe("exact stopped-source precise extension", () => {
     checkedAt: new Date().toISOString() });
 
   beforeEach(async () => {
+    activeFixtureDiagnostics?.setPhase("beforeEach: prepare exact stopped source");
     await client.db.execute(sql`DELETE FROM progressive_remote_reports`);
     await client.db.execute(sql`DELETE FROM progressive_remote_dispatches`);
     await client.db.execute(sql`DELETE FROM progressive_cfd_budget_extensions`);
@@ -2035,6 +2146,7 @@ describe("exact stopped-source precise extension", () => {
     await client.db.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=40000 WHERE token=${id.source}::uuid`);
     await client.db.execute(sql`UPDATE result_attempts SET evidence_payload=${JSON.stringify(payload)}::jsonb`);
     await client.db.execute(sql`UPDATE progressive_cfd_evidence SET evidence_signature=${signature},solver_active_seconds=40000`);
+    activeFixtureDiagnostics?.setPhase("test body");
   });
 
   async function secondAngle() {
@@ -2539,12 +2651,20 @@ describe("exact stopped-source precise extension", () => {
       entered();
       await held;
     });
-    await ready;
-    const apply = recoverProgressivePreciseSource(client.db, selected,
-      { apply: true, manifest, checkpoints: [inspected()] });
-    release();
-    await reservation;
-    await expect(apply).rejects.toThrow();
+    try {
+      activeFixtureDiagnostics?.setPhase("test body: wait for holding transaction readiness");
+      await Promise.race([ready, reservation]);
+      activeFixtureDiagnostics?.setPhase("test body: apply recovery against reservation");
+      const apply = recoverProgressivePreciseSource(client.db, selected,
+        { apply: true, manifest, checkpoints: [inspected()] });
+      release();
+      await Promise.all([reservation, expect(apply).rejects.toThrow()]);
+    } finally {
+      activeFixtureDiagnostics?.setPhase("test body: settle holding transaction");
+      release();
+      await reservation.catch(() => {});
+    }
+    activeFixtureDiagnostics?.setPhase("test body");
     expect(await client.db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_budget_extensions`)).toEqual([{ count: 0 }]);
     expect(await client.db.execute(sql`SELECT attempts,active_seconds FROM progressive_cfd_units`)).toEqual([{ attempts: 2, active_seconds: 40002 }]);
   });
