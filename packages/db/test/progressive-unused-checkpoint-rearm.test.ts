@@ -52,7 +52,9 @@ const tables = [
   // Registered claims read this policy even when no short-work-only window is active.
   "registered_short_work_only_windows",
   "progressive_cfd_execution_stops", "progressive_remote_reports", "result_attempts",
-  "progressive_remote_diagnostic_receipts", "progressive_remote_report_sources", "progressive_diagnostic_retry_reviews",
+  // Retry and terminal-recovery guards join diagnostic receipts to report inventories and sources.
+  "progressive_remote_diagnostic_receipts", "progressive_remote_report_inventories",
+  "progressive_remote_report_sources", "progressive_diagnostic_retry_reviews",
   "progressive_cfd_evidence", "progressive_cfd_execution_recipes", "progressive_generation_targets",
   "progressive_cfd_runtime_progress", "result_classifications", "result_review_verdicts", "results",
   "campaign_progressive_execution_policies", "progressive_generation_cohorts", "progressive_generation_cohort_targets",
