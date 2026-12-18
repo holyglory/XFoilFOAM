@@ -6,6 +6,13 @@ campaign has contributed a second attempt. An obsolete owner is insufficient.
 Use the pre-removal identifier and storage inventories, the signed assignment
 roster, both deployed databases, and locks around each complete result family.
 This tool has no cloud writer and does not change any guard or access policy.
+
+The separate --scope stale-attempts path preserves shared result rows. Preview
+writes a new immutable --manifest for at most --limit 64 unreferenced OLD
+attempts. Rehearse/purge/prove require that file, its --manifest-sha256, and the
+preview's --discard seal. Purge always rehearses first and proves afterwards.
+Archives, interpreted history, current selections and unknown references hold
+an attempt in place; this mode never removes files or archive provenance.
 """
 import argparse
 from collections import defaultdict
@@ -38,6 +45,343 @@ PAYLOADS = {
 }
 CUTOFF = "2026-10-27 00:56:43+00"
 SEAL = digest("obsolete-only-v1:" + reports["SEAL"] + ATTEMPTS + HISTORY + POINTS + json.dumps(PAYLOADS, sort_keys=True))
+STALE_VERSION = "obsolete-hz-unreferenced-attempts-v1"
+
+
+def unarchived_stale_rows(roster, history):
+    # A missing live FK cannot erase the original signed archive provenance.
+    # If the inventory cannot attribute a shared archive to one exact old
+    # attempt, hold every old attempt on that parent instead of guessing.
+    archived, ambiguous = set(), set()
+    parents = {r[2] for r in roster.values()}
+    for row in history:
+        require(len(row) == 17, "invalid historical archive inventory")
+        if row[1] == "t":
+            continue
+        kind, exclusive, archive, result, attempt, job = row[:6]
+        require(exclusive == "f" and kind in ("force", "attempt") and uuid(archive)
+                and result in parents, "unknown shared archive provenance")
+        if attempt in roster and roster[attempt][1:3] == (job, result):
+            archived.add(attempt)
+        else:
+            ambiguous.add(result)
+    return {key: row for key, row in roster.items() if key not in archived and row[2] not in ambiguous}
+
+
+def stale_roster(args, bindings):
+    # This is the original, hash-pinned inventory, NOT a discovery query based
+    # on today's natural result identity or an operator-provided list of IDs.
+    rows = read(args.attempts, ATTEMPTS)
+    _, shared = families(rows, bindings)
+    selected = {a: (a, j, r, owner) for a, j, r, owner, exclusive in rows if exclusive == "f"}
+    require(len(selected) == 2501 and len(shared) == 2476, "shared attempt roster changed")
+    return unarchived_stale_rows(selected, read(args.history, HISTORY))
+
+
+def stale_authenticate(args):
+    bindings, _, _, _, _ = inventory(args)
+    require(not reports["pending"](list(bindings)), "retire reports and reservations before any attempts")
+    return bindings, stale_roster(args, bindings)
+
+
+def stale_contract():
+    # Bind the actual FK/trigger contract, including trigger function bodies.
+    # New dependencies are inspected too; an unknown CASCADE is never consent.
+    return """SELECT encode(sha256(convert_to(coalesce(jsonb_agg(x ORDER BY x::text),'[]'::jsonb)::text,
+      'UTF8')),'hex') FROM (
+      SELECT jsonb_build_array('fk',c.conrelid::regclass::text,c.conname,pg_get_constraintdef(c.oid),c.convalidated) x
+        FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace
+        WHERE n.nspname='public' AND c.contype='f'
+      UNION ALL SELECT jsonb_build_array('trigger',t.tgrelid::regclass::text,t.tgname,t.tgenabled,
+        pg_get_triggerdef(t.oid),pg_get_functiondef(t.tgfoid)) FROM pg_trigger t
+        JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND NOT t.tgisinternal) contract"""
+
+
+def stale_sql(rows, bindings, *, expected=None, action="preview"):
+    """One locked, bounded attempt operation; never delete a result or archive.
+
+    Only rejected classification projections and ingest completion markers may
+    cascade. All other FK consumers (including future ones), archival pointers,
+    current parents and remote identity references hold the attempt in place.
+    Rehearsal and purge execute identical statements through the final boundary.
+    """
+    require(action in ("preview", "rehearse", "purge", "prove"), "invalid stale action")
+    require(0 < len(rows) <= 64 and len({r[0] for r in rows}) == len(rows)
+            and all(len(r) == 4 and all(uuid(x) for x in r) for r in rows), "invalid stale batch")
+    members = sorted({r[i] for r in rows for i in (1, 3)})
+    require(all(j in bindings for j in members), "unsigned stale owner")
+    jobs = [bindings[j].split("|") for j in members]
+    require(all(len(r) == 3 and r[0] == j for j, r in zip(members, jobs, strict=True)), "assignment differs")
+    sql = """BEGIN;
+    SET LOCAL search_path=pg_catalog,public;
+    SET LOCAL statement_timeout='55s';
+    SET LOCAL lock_timeout='1400ms';
+    SET LOCAL idle_in_transaction_session_timeout='60s';
+    SET LOCAL max_parallel_workers_per_gather=0;
+    SET LOCAL jit=off;
+    SET LOCAL row_security=off;
+    SET CONSTRAINTS ALL IMMEDIATE;
+    """ + reports["owner_check"]()
+    sql += assertion("current_setting('session_replication_role')='origin'", "ordinary constraints required")
+    sql += f"""CREATE TEMP TABLE stale_input(id uuid PRIMARY KEY,job uuid,result_id uuid,owner uuid) ON COMMIT DROP;
+    INSERT INTO stale_input VALUES {values(rows)};
+    CREATE TEMP TABLE stale_jobs(id uuid PRIMARY KEY,sig text,promise uuid) ON COMMIT DROP;
+    INSERT INTO stale_jobs VALUES {values(jobs)};
+    ANALYZE stale_input;
+    ANALYZE stale_jobs;
+    CREATE TEMP TABLE stale_locked_jobs ON COMMIT DROP AS
+      SELECT j.id FROM sim_jobs j JOIN pg_temp.stale_jobs t USING(id)
+      WHERE {reset["SCOPE"]} AND j.request_payload->>'syncPromiseId'=t.promise::text
+        AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=t.sig
+        AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
+        AND j.status IN ('failed','cancelled','done') AND j.engine_state IN ('completed','failed','cancelled')
+        AND j.engine_job_id=j.id::text AND j."createdAt"<'{CUTOFF}'
+        AND j."ingestedAt" IS NOT NULL AND j."finishedAt" IS NOT NULL
+        AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
+        AND NOT EXISTS(SELECT FROM sync_sweep_promises p WHERE p.id=t.promise)
+      ORDER BY j.id FOR UPDATE OF j SKIP LOCKED;
+    """
+    sql += assertion(f"(SELECT count(*) FROM pg_temp.stale_locked_jobs)={len(jobs)}", "stale assignment changed or busy")
+    for table in ("progressive_worker_submission_intents", "progressive_worker_reports",
+                  "progressive_worker_delivery_points", "progressive_worker_evidence_delivery_claims",
+                  "progressive_report_archive_bundles", "progressive_remote_reports",
+                  "progressive_worker_report_conflicts", "progressive_historical_raw_archives"):
+        sql += assertion(f"NOT EXISTS(SELECT FROM {table} WHERE sim_job_id IN (SELECT id FROM pg_temp.stale_jobs))",
+                         "stale assignment still referenced")
+    sql += f"""CREATE TEMP TABLE stale_parents ON COMMIT DROP AS
+      SELECT r.id,encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex') sha
+      FROM results r JOIN (SELECT DISTINCT result_id,owner FROM pg_temp.stale_input) i ON r.id=i.result_id
+      WHERE r.sim_job_id=i.owner AND r."createdAt"<'{CUTOFF}'
+        AND r.current_result_attempt_id IS NULL AND r.current_canonical_selection_id IS NULL
+        AND r.current_result_interpretation_id IS NULL
+        AND EXISTS(SELECT FROM result_attempts n WHERE n.result_id=r.id AND n."createdAt">='{CUTOFF}'
+          AND n.sim_job_id IS NOT NULL AND n.sim_job_id<>ALL({ids(list(bindings))}))
+      ORDER BY r.id FOR UPDATE OF r SKIP LOCKED;
+    CREATE TEMP TABLE stale_locked ON COMMIT DROP AS
+      SELECT a.id FROM result_attempts a JOIN pg_temp.stale_input i USING(id)
+      JOIN pg_temp.stale_parents p ON p.id=i.result_id
+      WHERE a.result_id=i.result_id AND a.sim_job_id=i.job AND a.engine_job_id=i.job::text
+        AND a.status IN ('done','failed') AND a."createdAt"<'{CUTOFF}'
+        AND NOT EXISTS(SELECT FROM jsonb_each(to_jsonb(a)) v WHERE
+          v.key ~ '(archive|storage_event|subtree|projection)' AND v.value<>'null'::jsonb)
+        AND jsonb_path_exists(coalesce(a.evidence_payload,'{{}}'::jsonb),
+          '$.** ? (@.type() == "object").keyvalue() ? (@.key like_regex "(archive|storage|subtree|projection)" flag "i" && @.value != null)',
+          '{{}}'::jsonb,true) IS FALSE
+      ORDER BY a.id FOR UPDATE OF a SKIP LOCKED;
+    CREATE TEMP TABLE stale_siblings ON COMMIT DROP AS
+      SELECT a.id FROM result_attempts a JOIN pg_temp.stale_parents p ON p.id=a.result_id
+      WHERE a.id NOT IN (SELECT id FROM pg_temp.stale_input)
+      ORDER BY a.id FOR SHARE OF a SKIP LOCKED;
+    CREATE TEMP TABLE stale_classifications ON COMMIT DROP AS
+      SELECT c.id FROM result_classifications c JOIN pg_temp.stale_input i ON c.result_attempt_id=i.id
+      ORDER BY c.id FOR UPDATE OF c SKIP LOCKED;
+    CREATE TEMP TABLE stale_completions ON COMMIT DROP AS
+      SELECT c.result_attempt_id FROM result_attempt_ingest_completions c JOIN pg_temp.stale_input i
+        ON c.result_attempt_id=i.id ORDER BY c.result_attempt_id FOR UPDATE OF c SKIP LOCKED;
+    CREATE TEMP TABLE stale_blocked(id uuid,reason text) ON COMMIT DROP;
+    INSERT INTO stale_blocked SELECT i.id,'parent or attempt changed, archived or busy' FROM pg_temp.stale_input i
+      WHERE NOT EXISTS(SELECT FROM pg_temp.stale_parents p WHERE p.id=i.result_id)
+        OR (EXISTS(SELECT FROM result_attempts a WHERE a.id=i.id)
+          AND NOT EXISTS(SELECT FROM pg_temp.stale_locked a WHERE a.id=i.id));
+    INSERT INTO stale_blocked SELECT i.id,'retained sibling busy' FROM pg_temp.stale_input i
+      WHERE EXISTS(SELECT FROM result_attempts a WHERE a.result_id=i.result_id
+        AND a.id NOT IN (SELECT id FROM pg_temp.stale_input)
+        AND a.id NOT IN (SELECT id FROM pg_temp.stale_siblings));
+    INSERT INTO stale_blocked SELECT i.id,'attempt metadata busy' FROM pg_temp.stale_input i
+      WHERE EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=i.id
+        AND c.id NOT IN (SELECT id FROM pg_temp.stale_classifications))
+      OR EXISTS(SELECT FROM result_attempt_ingest_completions c WHERE c.result_attempt_id=i.id
+        AND c.result_attempt_id NOT IN (SELECT result_attempt_id FROM pg_temp.stale_completions));
+    """
+    # Locking attempts prevents concurrent FK references. Non-FK remote IDs and
+    # canary policies need table locks as well, held only for this short batch.
+    sql += """LOCK TABLE progressive_remote_evidence_receipts,sync_brokered_evidence_uploads,
+      attempt_evidence_storage_policy IN SHARE MODE;
+    INSERT INTO stale_blocked SELECT i.id,'remote receipt or canary' FROM pg_temp.stale_input i WHERE
+      EXISTS(SELECT FROM progressive_remote_evidence_receipts WHERE remote_result_attempt_id=i.id)
+      OR EXISTS(SELECT FROM sync_brokered_evidence_uploads WHERE remote_result_attempt_id=i.id)
+      OR EXISTS(SELECT FROM attempt_evidence_storage_policy p,jsonb_each_text(to_jsonb(p)) v
+        WHERE v.value IN (i.id::text,i.result_id::text));
+    DO $edges$ DECLARE edge record; predicate text; parent_join text; metadata_edge boolean; BEGIN
+      FOR edge IN SELECT k.*,k.conrelid::regclass relation FROM pg_constraint k
+        WHERE k.contype='f' AND k.confrelid IN ('public.result_attempts'::regclass,
+          'public.result_classifications'::regclass,'public.result_attempt_ingest_completions'::regclass)
+        ORDER BY k.conrelid,k.oid
+      LOOP
+        IF NOT edge.convalidated THEN RAISE EXCEPTION 'Unvalidated attempt dependency'; END IF;
+        SELECT bool_and((parent.attname='id' AND child.attname='result_attempt_id') OR
+            (parent.attname='result_id' AND child.attname='result_id'))
+            AND bool_or(parent.attname='id' AND child.attname='result_attempt_id') INTO metadata_edge
+          FROM unnest(edge.conkey,edge.confkey) pair(c,p)
+          JOIN pg_attribute child ON child.attrelid=edge.conrelid AND child.attnum=pair.c
+          JOIN pg_attribute parent ON parent.attrelid=edge.confrelid AND parent.attnum=pair.p;
+        IF edge.confrelid='public.result_attempts'::regclass AND edge.conrelid IN (
+          'public.result_classifications'::regclass,'public.result_attempt_ingest_completions'::regclass)
+          AND metadata_edge
+        THEN
+          IF edge.confdeltype<>'c' THEN RAISE EXCEPTION 'Unexpected metadata delete rule'; END IF;
+          CONTINUE;
+        END IF;
+        SELECT string_agg(format('c.%I=p.%I',child.attname,parent.attname),' AND ' ORDER BY pair.n)
+          INTO predicate FROM unnest(edge.conkey,edge.confkey) WITH ORDINALITY pair(c,p,n)
+          JOIN pg_attribute child ON child.attrelid=edge.conrelid AND child.attnum=pair.c
+          JOIN pg_attribute parent ON parent.attrelid=edge.confrelid AND parent.attnum=pair.p;
+        parent_join:=CASE WHEN edge.confrelid='public.result_attempts'::regclass
+          THEN 'p.id=i.id' ELSE 'p.result_attempt_id=i.id' END;
+        EXECUTE format('INSERT INTO pg_temp.stale_blocked SELECT DISTINCT i.id,$1
+          FROM pg_temp.stale_input i JOIN %s p ON %s JOIN %s c ON %s',
+          edge.confrelid::regclass,parent_join,edge.relation,predicate) USING 'retained FK dependency';
+      END LOOP;
+    END $edges$;
+    INSERT INTO stale_blocked SELECT i.id,'classification owner or acceptance' FROM pg_temp.stale_input i
+      JOIN result_classifications c ON c.result_attempt_id=i.id WHERE c.result_id IS DISTINCT FROM i.result_id
+        OR c.state<>'rejected' OR c.superseded_by_result_id IS NOT NULL;
+    INSERT INTO stale_blocked SELECT i.id,'ingest marker owner' FROM pg_temp.stale_input i
+      JOIN result_attempt_ingest_completions c ON c.result_attempt_id=i.id WHERE c.result_id IS DISTINCT FROM i.result_id;
+    """
+    sql += assertion("""NOT EXISTS(SELECT FROM pg_trigger WHERE tgenabled<>'O' AND tgrelid IN (
+      'public.results'::regclass,'public.result_attempts'::regclass,'public.result_classifications'::regclass,
+      'public.result_attempt_ingest_completions'::regclass))""", "disabled attempt guard")
+    sql += f"CREATE TEMP TABLE stale_contract ON COMMIT DROP AS {stale_contract()};\n"
+    # No evidence bodies leave PostgreSQL: only exact source/dependent hashes.
+    snapshot = """SELECT i.id, jsonb_build_object('id',i.id,'job',i.job,'result',i.result_id,'owner',i.owner,
+      'attempt', (SELECT encode(sha256(convert_to(to_jsonb(a)::text,'UTF8')),'hex') FROM result_attempts a WHERE a.id=i.id),
+      'parent', (SELECT encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex') FROM results r WHERE r.id=i.result_id),
+      'siblings', (SELECT encode(sha256(convert_to(coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.id),'[]'::jsonb)::text,'UTF8')),'hex')
+        FROM result_attempts a WHERE a.result_id=i.result_id AND a.id NOT IN (SELECT id FROM pg_temp.stale_input)),
+      'metadata', (SELECT encode(sha256(convert_to(coalesce(jsonb_agg(x ORDER BY x::text),'[]'::jsonb)::text,'UTF8')),'hex')
+        FROM (SELECT jsonb_build_array('classification',to_jsonb(c)) x FROM result_classifications c WHERE c.result_attempt_id=i.id
+          UNION ALL SELECT jsonb_build_array('ingest',to_jsonb(c)) FROM result_attempt_ingest_completions c WHERE c.result_attempt_id=i.id) m),
+      'contract',(SELECT * FROM pg_temp.stale_contract),
+      'blocked',(SELECT coalesce(jsonb_agg(DISTINCT reason ORDER BY reason),'[]'::jsonb) FROM pg_temp.stale_blocked b WHERE b.id=i.id)) doc
+      FROM pg_temp.stale_input i"""
+    sql += f"CREATE TEMP TABLE stale_before ON COMMIT DROP AS {snapshot};\n"
+    if expected is not None:
+        validate_stale_rows(expected)
+        require([r[0] for r in rows] == [r['id'] for r in expected], "manifest order differs")
+        encoded = json.dumps(expected, sort_keys=True, separators=(",", ":"))
+        sql += f"CREATE TEMP TABLE stale_expected ON COMMIT DROP AS SELECT value doc FROM jsonb_array_elements('{encoded}'::jsonb);\n"
+        empty = digest("[]")
+        sql += assertion(f"""NOT EXISTS(SELECT FROM pg_temp.stale_before b JOIN pg_temp.stale_expected e ON b.id=(e.doc->>'id')::uuid
+          WHERE b.doc<>e.doc AND b.doc<>jsonb_set(jsonb_set(e.doc,'{{attempt}}','null'::jsonb),'{{metadata}}','\"{empty}\"'::jsonb))""",
+                         "signed stale manifest changed")
+    require(action == "preview" or expected is not None, "signed stale manifest required")
+    if action != "preview":
+        sql += assertion("NOT EXISTS(SELECT FROM pg_temp.stale_blocked)", "retained stale reference")
+    if action in ("rehearse", "purge"):
+        sql += """CREATE TEMP TABLE stale_removed ON COMMIT DROP AS
+          WITH removed AS (DELETE FROM public.result_attempts a USING pg_temp.stale_locked l
+            WHERE a.id=l.id RETURNING a.id) SELECT id FROM removed;
+        SET CONSTRAINTS ALL IMMEDIATE;
+        """
+        sql += assertion("(SELECT count(*) FROM pg_temp.stale_removed)=(SELECT count(*) FROM pg_temp.stale_locked)", "unexpected attempt removal")
+    if action != "preview":
+        sql += assertion("NOT EXISTS(SELECT FROM result_attempts WHERE id IN (SELECT id FROM pg_temp.stale_input))", "stale attempt survived")
+        for table in ("result_classifications", "result_attempt_ingest_completions"):
+            sql += assertion(f"NOT EXISTS(SELECT FROM {table} WHERE result_attempt_id IN (SELECT id FROM pg_temp.stale_input))", "stale metadata survived")
+        sql += f"CREATE TEMP TABLE stale_after ON COMMIT DROP AS {snapshot};\n"
+        sql += assertion("""NOT EXISTS(SELECT FROM pg_temp.stale_before b JOIN pg_temp.stale_after a USING(id)
+          WHERE a.doc-ARRAY['attempt','metadata']<>b.doc-ARRAY['attempt','metadata'])""", "shared parent or sibling changed")
+        sql += assertion(f"(SELECT * FROM pg_temp.stale_contract)=({stale_contract()})", "constraint contract changed")
+    sql += "SELECT coalesce(jsonb_agg(doc ORDER BY id),'[]'::jsonb) FROM pg_temp.stale_before;\n"
+    return sql + ("COMMIT;\n" if action == "purge" else "ROLLBACK;\n")
+
+
+def validate_stale_rows(rows):
+    require(isinstance(rows, list) and 0 < len(rows) <= 64, "invalid stale manifest rows")
+    fields = {"id", "job", "result", "owner", "attempt", "parent", "siblings", "metadata", "contract", "blocked"}
+    require(all(isinstance(r, dict) and r.keys() == fields and r['blocked'] == []
+        and all(isinstance(r[k], str) and uuid(r[k]) for k in ('id', 'job', 'result', 'owner'))
+        and all(isinstance(r[k], str) and re.fullmatch('[a-f0-9]{64}', r[k])
+          for k in ('attempt', 'parent', 'siblings', 'metadata', 'contract')) for r in rows)
+        and len({r['id'] for r in rows}) == len(rows), "invalid stale manifest binding")
+
+
+def stale_remote_check(rows):
+    owned = ids([r[0] for r in rows])
+    # These are remote identities, not worker-local FKs. Shared result IDs may
+    # legitimately exist on the hub; only these exact OLD attempt IDs are held.
+    answer = check_db(HUB, f"""SELECT
+      NOT EXISTS(SELECT FROM result_attempts WHERE id=ANY({owned})),
+      NOT EXISTS(SELECT FROM results WHERE current_result_attempt_id=ANY({owned})),
+      NOT EXISTS(SELECT FROM progressive_remote_evidence_receipts WHERE remote_result_attempt_id=ANY({owned})),
+      NOT EXISTS(SELECT FROM sync_brokered_evidence_uploads WHERE remote_result_attempt_id=ANY({owned}))""")
+    require(answer == "t|t|t|t", "hub retains a stale attempt")
+
+
+def stale_main(args):
+    require(args.phase in ('preview', 'rehearse', 'purge', 'prove') and args.manifest is not None
+            and 1 <= args.limit <= 64, "stale mode requires an exact manifest and at most 64 attempts")
+    bindings, roster = stale_authenticate(args)
+    if args.phase == 'preview':
+        require(not args.manifest.exists(), "manifest already exists; preserve the original")
+        eligible, held = [], 0
+        # Inspect the complete historical shared roster in bounded pages. Stop
+        # after a full eligible page; never silently replace a pinned manifest.
+        keys = sorted(roster)
+        started = time.monotonic()
+        for offset in range(0, len(keys), 64):
+            require(time.monotonic() - started < 900, "renew stale preview authentication")
+            rows = [roster[k] for k in keys[offset:offset+64]]
+            stale_remote_check(rows)
+            docs = json.loads(database(stale_sql(rows, bindings)))
+            eligible.extend(d for d in docs if not d['blocked'] and d['attempt'] is not None)
+            held += sum(bool(d['blocked']) for d in docs)
+            if len(eligible) >= args.limit:
+                break
+        require(eligible, "no unreferenced stale attempts in the inspected roster")
+        # Re-read with exactly the chosen siblings excluded, so later manifests
+        # cannot accidentally bind sibling hashes from a larger discovery page.
+        rows = [roster[d['id']] for d in eligible[:args.limit]]
+        stale_remote_check(rows)
+        again, _ = stale_authenticate(args)
+        require(again == bindings, "assignment authentication changed")
+        docs = json.loads(database(stale_sql(rows, bindings)))
+        validate_stale_rows(docs)
+        payload = dict(version=STALE_VERSION, generation=SEAL,
+                       source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), rows=docs)
+        raw = (json.dumps(payload, sort_keys=True, separators=(',', ':')) + '\n').encode('ascii')
+        with args.manifest.open('xb') as stream:
+            stream.write(raw)
+        sha = hashlib.sha256(raw).hexdigest()
+        print(json.dumps(dict(manifest_sha256=sha, discard=digest(STALE_VERSION + SEAL + sha),
+            attempts=len(rows), historical_attempts=2501, archive_clear_attempts=len(roster), inspected=min(offset+64,len(keys)),
+            held_in_inspected_pages=held)), flush=True)
+        return
+    require(args.manifest_sha256 and re.fullmatch('[a-f0-9]{64}', args.manifest_sha256), "manifest digest required")
+    with args.manifest.open('rb') as stream:
+        raw = stream.read(1024**2 + 1)
+    require(len(raw) <= 1024**2 and hashlib.sha256(raw).hexdigest() == args.manifest_sha256
+        and args.discard == digest(STALE_VERSION + SEAL + args.manifest_sha256), "wrong stale manifest authorization")
+    payload = json.loads(raw)
+    require(isinstance(payload, dict) and payload.keys() == {'version', 'generation', 'source_sha256', 'rows'}
+            and payload['source_sha256'] == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            and payload['version'] == STALE_VERSION
+            and payload['generation'] == SEAL and raw ==
+            (json.dumps(payload, sort_keys=True, separators=(',', ':')) + '\n').encode('ascii'), "wrong stale manifest scope")
+    docs = payload['rows']
+    validate_stale_rows(docs)
+    rows = [(d['id'], d['job'], d['result'], d['owner']) for d in docs]
+    require(len(rows) <= args.limit and all(roster.get(r[0]) == r for r in rows), "attempt outside signed old roster")
+    stale_remote_check(rows)
+    # Every destructive invocation first executes the exact operation with
+    # ROLLBACK, then authenticates both databases again before the commit.
+    removed = 0
+    if args.phase != 'prove':
+        database(stale_sql(rows, bindings, expected=docs, action='rehearse'))
+    again, _ = stale_authenticate(args)
+    require(again == bindings, "assignment authentication changed")
+    stale_remote_check(rows)
+    if args.phase == 'purge':
+        before = json.loads(database(stale_sql(rows, bindings, expected=docs, action='purge')))
+        removed = sum(d['attempt'] is not None for d in before)
+    if args.phase in ('purge', 'prove'):
+        stale_remote_check(rows)
+        database(stale_sql(rows, bindings, expected=docs, action='prove'))
+    print(json.dumps(dict(phase=args.phase, attempts=len(rows), removed=removed, committed=args.phase == 'purge',
+        verified_absent=args.phase in ('purge', 'prove'),
+        shared_results_preserved=True, archives_preserved=True, manifest_sha256=args.manifest_sha256)), flush=True)
 
 
 def read(path, expected):
@@ -458,12 +802,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("attempts", "history", "points"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--phase", choices=("preview", "check-expired", "release-expired", "rehearse", "purge", "files"), default="preview")
+    parser.add_argument("--scope", choices=("results", "stale-attempts"), default="results")
+    parser.add_argument("--phase", choices=("preview", "check-expired", "release-expired", "rehearse", "purge", "files", "prove"), default="preview")
+    parser.add_argument("--manifest", type=Path, help="new immutable preview file, then the same file for rehearsal/purge/proof")
+    parser.add_argument("--manifest-sha256", help="exact SHA-256 printed by the stale-attempt preview")
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--discard")
     args = parser.parse_args()
     require(1 <= args.limit <= 2496 and 1 <= args.batch <= 64, "invalid limit")
+    if args.scope == "stale-attempts":
+        stale_main(args)
+        return
+    require(args.phase != "prove" and args.manifest is None and args.manifest_sha256 is None, "stale options need stale scope")
     require(args.phase == "preview" or args.discard == SEAL, "review the plan first")
     bindings, candidates, shared, copies, stamps = inventory(args)
     remaining = reference_check(candidates, shared)

@@ -32,6 +32,362 @@ from test_hz_processor_custody import (  # noqa: F401
 )
 
 
+@pytest.fixture(scope="module")
+def obsolete_attempt_database(request):
+    """The governed engine check owns this disposable PostgreSQL instance.
+
+    Existing retirement coverage above exercises files and generated SQL only.
+    These cases extend that acceptance path through the real migrated schema,
+    FK cascades and immutable triggers; no production transport is invoked.
+    """
+    import subprocess
+
+    if not os.environ.get("DEVCOORDINATOR_RUN_ID"):
+        pytest.skip("requires a governed disposable PostgreSQL check")
+    assert os.environ.get("PGHOST") and os.environ.get("PGPORT"), "governed PostgreSQL required"
+    root = Path(__file__).parents[1]
+
+    def sql(text):
+        run = subprocess.run(["psql", "-X", "-qAtw", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse"],
+                             input=text, capture_output=True, text=True, timeout=100, cwd=root)
+        if run.returncode:
+            # SQL fixture values contain no secrets. Do not include connection
+            # environment or URLs in assertion failures or retained logs.
+            message = run.stderr.strip()[:500]
+            # Keep one bounded server reason visible while unrelated archive
+            # cases continue. Expected refusals still raise normally.
+            terminal = request.config.pluginmanager.getplugin("terminalreporter")
+            if terminal:
+                terminal.write_line("stale-attempt SQL: " + message.splitlines()[0])
+            raise ValueError(message)
+        return run.stdout.strip()
+
+    for action in ("migrate", "seed"):
+        run = subprocess.run(["corepack", "pnpm", "--filter", "@aerodb/db", action], cwd=root,
+                             capture_output=True, text=True, timeout=300)
+        assert run.returncode == 0, f"disposable database {action} failed"
+    # Catalog seeding deliberately creates no immutable setup revisions.
+    # Compose one explicit test-only revision from seeded reusable profiles.
+    sql("""INSERT INTO boundary_conditions(slug,name,medium_id,reynolds,reference_chord_m,speed_mps,
+        density,dynamic_viscosity,kinematic_viscosity)
+      SELECT 'retirement-fixture-bc','Retirement fixture',id,1085411,0.7312387,21.672369,
+        1.225,0.00001789,0.000014604 FROM mediums WHERE slug='air';
+      WITH flow AS (
+      INSERT INTO flow_conditions(slug,name,medium_id,speed_mps) SELECT
+        'retirement-fixture-flow','Retirement fixture',medium_id,21.672369
+        FROM boundary_conditions ORDER BY id LIMIT 1 RETURNING id),
+      geometry AS (INSERT INTO reference_geometry_profiles(slug,name,reference_length_m)
+        VALUES('retirement-fixture-geometry','Retirement fixture',0.7312387) RETURNING id),
+      sweep AS (INSERT INTO sweep_definitions(slug,name)
+        VALUES('retirement-fixture-sweep','Retirement fixture') RETURNING id),
+      preset AS (INSERT INTO simulation_presets(slug,name,flow_condition_id,reference_geometry_profile_id,
+        boundary_profile_id,mesh_profile_id,solver_profile_id,scheduling_profile_id,output_profile_id,sweep_definition_id)
+        SELECT 'retirement-fixture-preset','Retirement fixture',flow.id,geometry.id,
+          (SELECT id FROM boundary_profiles ORDER BY id LIMIT 1),(SELECT id FROM mesh_profiles ORDER BY id LIMIT 1),
+          (SELECT id FROM solver_profiles ORDER BY id LIMIT 1),(SELECT id FROM scheduling_profiles ORDER BY id LIMIT 1),
+          (SELECT id FROM output_profiles ORDER BY id LIMIT 1),sweep.id FROM flow,geometry,sweep RETURNING id)
+      INSERT INTO simulation_preset_revisions(preset_id,revision_number,signature_hash,snapshot,reynolds,reference_length_m)
+        SELECT id,1,'retirement-fixture','{"fixture":"retirement-only"}'::jsonb,1085411,0.7312387 FROM preset;
+      """)
+    yield sql
+
+
+@pytest.fixture
+def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path):
+    import runpy
+    import uuid
+
+    sql = obsolete_attempt_database
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-obsolete-hz-results.py"))
+    namespace = module["stale_sql"].__globals__
+    job, promise, fresh, result, attempt, sibling = [str(uuid.uuid4()) for _ in range(6)]
+    bindings = {job: f"{job}|{'a' * 64}|{promise}"}
+    row = (attempt, job, result, job)
+    roster = {attempt: row}
+    historical = []
+    airfoil, bc, revision = sql("""SELECT a.id,b.id,r.id FROM airfoils a CROSS JOIN boundary_conditions b
+      CROSS JOIN simulation_preset_revisions r ORDER BY a.id,b.id,r.id LIMIT 1""").split("|")
+    request = json.dumps({"syncPromiseId": promise, "remoteProgressiveExecution": {
+        "contentSignature": "a" * 64, "scope": {"epochId": module["reset"]["OLD"],
+        "generationId": module["reset"]["GENERATION"], "executionId": job}}})
+    sql(f"""BEGIN;
+      INSERT INTO sync_api_settings(id,remote_solver_enabled,remote_solver_transfer_paused,remote_solver_registered_id)
+      VALUES(1,true,false,'{module['reports']['SOLVER']}') ON CONFLICT(id) DO UPDATE SET
+      remote_solver_enabled=true,remote_solver_transfer_paused=false,remote_solver_registered_id=EXCLUDED.remote_solver_registered_id;
+      INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,reference_chord_m,status,engine_state,
+        request_payload,"createdAt","finishedAt","ingestedAt") VALUES
+        ('{job}','{job}','{airfoil}','[]',1,'cancelled','cancelled','{request}','2026-10-01','2026-10-02','2026-10-02'),
+        ('{fresh}','{fresh}','{airfoil}','[]',1,'done','completed','{{}}','2026-12-01','2026-12-02','2026-12-02');
+      INSERT INTO results(id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status,"createdAt")
+        VALUES('{result}','{airfoil}','{bc}',123.456789,'{job}','{job}','pending','2026-10-01');
+      INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,
+        status,evidence_payload,"createdAt") VALUES
+        ('{attempt}','{result}','{airfoil}','{bc}',123.456789,'{job}','{job}','failed','{{}}','2026-10-01'),
+        ('{sibling}','{result}','{airfoil}','{bc}',123.456789,'{fresh}','{fresh}','done','{{}}','2026-12-01');
+      INSERT INTO result_classifications(result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,
+        aoa_deg,classifier_version,state) VALUES
+        ('{result}','{attempt}','{airfoil}','{revision}',123.456789,'retirement-fixture','rejected');
+      INSERT INTO result_attempt_ingest_completions(result_attempt_id,result_id,projection_version,payload_signature)
+        VALUES('{attempt}','{result}',1,'{'b' * 64}');
+      CREATE SCHEMA hz_retirement_test_hub;
+      CREATE TABLE hz_retirement_test_hub.result_attempts (LIKE public.result_attempts);
+      CREATE TABLE hz_retirement_test_hub.results (LIKE public.results);
+      CREATE TABLE hz_retirement_test_hub.progressive_remote_evidence_receipts (LIKE public.progressive_remote_evidence_receipts);
+      CREATE TABLE hz_retirement_test_hub.sync_brokered_evidence_uploads (LIKE public.sync_brokered_evidence_uploads);
+      COMMIT;""")
+    auth_calls, transactions, remote_calls = [], [], []
+
+    def authenticate(args):
+        auth_calls.append(True)
+        return bindings.copy(), module["unarchived_stale_rows"](roster, historical)
+
+    def database(text):
+        transactions.append(text)
+        return sql(text)
+
+    def remote_database(host, text):
+        remote_calls.append(host)
+        assert host == module["HUB"]
+        return sql("BEGIN READ ONLY; SET LOCAL search_path=hz_retirement_test_hub,pg_catalog;\n" + text + ";\nROLLBACK;")
+
+    # Replace only the two-host transport and fixed historical fixture roster.
+    # The complete manifest/controller, job authentication, snapshot checks,
+    # deletion, triggers, constraints and postproof execute unchanged.
+    monkeypatch.setitem(namespace, "stale_authenticate", authenticate)
+    monkeypatch.setitem(namespace, "check_db", remote_database)
+    monkeypatch.setitem(namespace, "database", database)
+    peer = dict(module=module, sql=sql, bindings=bindings, roster=roster, historical=historical, row=row, job=job, fresh=fresh,
+                result=result, attempt=attempt, sibling=sibling, revision=revision,
+                airfoil=airfoil, bc=bc, auth_calls=auth_calls, transactions=transactions,
+                remote_calls=remote_calls, manifest=tmp_path / "stale.json", namespace=namespace)
+    yield peer
+    # All rows are owned by this fixture. Remove references in dependency order;
+    # current attempts remain untouched until the fixture itself is disposed.
+    sql(f"""DROP TABLE IF EXISTS public.hz_retirement_test_reference;
+      DROP SCHEMA hz_retirement_test_hub CASCADE;
+      UPDATE results SET current_result_attempt_id=NULL,current_canonical_selection_id=NULL,
+        current_result_interpretation_id=NULL WHERE id='{result}';
+      DELETE FROM results WHERE id='{result}';
+      DELETE FROM sim_jobs WHERE id=ANY({module['ids']([*bindings, fresh])});""")
+
+
+def _obsolete_attempt_cli(peer, monkeypatch, capsys, phase, **overrides):
+    import sys
+
+    argv = ["retire-obsolete-hz-results.py", "--scope", "stale-attempts", "--phase", phase,
+            "--attempts", "unused-fixture-attempts.gz", "--history", "unused-fixture-history.gz",
+            "--points", "unused-fixture-points.gz", "--manifest", str(peer["manifest"]), "--limit", str(peer.get("limit", 1))]
+    if phase != "preview":
+        raw = peer["manifest"].read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        discard = peer["module"]["digest"](peer["module"]["STALE_VERSION"] + peer["module"]["SEAL"] + sha)
+        argv.extend(["--manifest-sha256", overrides.get("sha", sha), "--discard", overrides.get("discard", discard)])
+    monkeypatch.setattr(sys, "argv", argv)
+    peer["module"]["main"]()
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("old_count", [1, 2])
+def test_obsolete_shared_attempt_cli_rolls_back_then_removes_only_the_old_leaf(
+    obsolete_attempt_peer, monkeypatch, capsys, old_count,
+):
+    import uuid
+
+    p = obsolete_attempt_peer
+    sql, rid, aid = p["sql"], p["result"], p["attempt"]
+    if old_count == 2:
+        another, job, promise = [str(uuid.uuid4()) for _ in range(3)]
+        signature = "d" * 64
+        request = json.dumps({"syncPromiseId": promise, "remoteProgressiveExecution": {
+            "contentSignature": signature, "scope": {"epochId": p["module"]["reset"]["OLD"],
+            "generationId": p["module"]["reset"]["GENERATION"], "executionId": job}}})
+        sql(f"""BEGIN;
+          INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,reference_chord_m,status,engine_state,
+            request_payload,"createdAt","finishedAt","ingestedAt")
+          VALUES('{job}','{job}','{p['airfoil']}','[]',1,'cancelled','cancelled','{request}',
+            '2026-10-01','2026-10-02','2026-10-02');
+          INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,
+            status,evidence_payload,"createdAt")
+          VALUES('{another}','{rid}','{p['airfoil']}','{p['bc']}',123.456789,'{job}','{job}',
+            'failed','{{}}','2026-10-01'); COMMIT;""")
+        p["bindings"][job] = f"{job}|{signature}|{promise}"
+        p["roster"][another] = (another, job, rid, p["job"])
+        p["limit"] = 2
+    sql(f"""UPDATE result_attempts SET evidence_payload='{{"failure":{{"phase":"mesh","kind":"fixture-only"}},"log_tail":["failed"],"values":[1,2]}}'
+      WHERE id='{aid}';""")
+    original = sql(f"SELECT to_jsonb(r) FROM results r WHERE id='{rid}'")
+    sibling = sql(f"SELECT to_jsonb(a) FROM result_attempts a WHERE id='{p['sibling']}'")
+    planned = _obsolete_attempt_cli(p, monkeypatch, capsys, "preview")
+    assert planned["attempts"] == old_count and len(p["auth_calls"]) == 2
+    doc = json.loads(p["manifest"].read_bytes())
+    assert {r["id"] for r in doc["rows"]} == set(p["roster"]) and "evidence_payload" not in p["manifest"].read_text()
+    _obsolete_attempt_cli(p, monkeypatch, capsys, "rehearse")
+    assert sql(f"SELECT count(*) FROM result_attempts WHERE id='{aid}'") == "1"
+    assert sql(f"SELECT count(*) FROM result_attempt_ingest_completions WHERE result_attempt_id='{aid}'") == "1"
+    result = _obsolete_attempt_cli(p, monkeypatch, capsys, "purge")
+    assert result["committed"] and result["shared_results_preserved"] and result["archives_preserved"]
+    assert result["removed"] == old_count
+    assert sql(f"SELECT count(*) FROM result_attempts WHERE id=ANY({p['module']['ids'](list(p['roster']))})") == "0"
+    assert sql(f"SELECT count(*) FROM result_attempts WHERE id='{aid}'") == "0"
+    for relation in ("result_classifications", "result_attempt_ingest_completions"):
+        assert sql(f"SELECT count(*) FROM {relation} WHERE result_attempt_id='{aid}'") == "0"
+    assert sql(f"SELECT to_jsonb(r) FROM results r WHERE id='{rid}'") == original
+    assert sql(f"SELECT to_jsonb(a) FROM result_attempts a WHERE id='{p['sibling']}'") == sibling
+    assert sql(f"SELECT count(*) FROM sim_jobs WHERE id IN ('{p['job']}','{p['fresh']}')") == "2"
+    # The same immutable manifest remains usable after a completed/interrupted
+    # commit, without rediscovering a replacement attempt from display values.
+    assert _obsolete_attempt_cli(p, monkeypatch, capsys, "purge")["removed"] == 0
+    _obsolete_attempt_cli(p, monkeypatch, capsys, "prove")
+    rehearsal = next(q for q in p["transactions"] if "DELETE FROM public.result_attempts" in q)
+    assert rehearsal.endswith("ROLLBACK;\n")
+    assert rehearsal.removesuffix("ROLLBACK;\n") + "COMMIT;\n" in p["transactions"]
+    assert all("DISABLE TRIGGER" not in q and "DELETE FROM public.results" not in q for q in p["transactions"])
+
+
+@pytest.mark.parametrize("fault", ["current", "canonical", "changed-attempt", "changed-parent", "changed-sibling", "archive", "payload-pointer",
+    "cascade", "set-null", "restrict", "composite", "metadata-child", "accepted", "writer", "job-scope",
+    "wrong-digest", "wrong-seal", "authentication", "concurrent-selection", "hub-attempt", "hub-selection",
+    "substituted-roster", "forged-parent", "forged-source", "duplicate-attempt", "noncanonical-json",
+    "historical-archive", "historical-parent"])
+def test_obsolete_shared_attempt_cli_refuses_changed_or_referenced_rows(
+    obsolete_attempt_peer, monkeypatch, capsys, fault,
+):
+    p = obsolete_attempt_peer
+    sql, rid, aid = p["sql"], p["result"], p["attempt"]
+    _obsolete_attempt_cli(p, monkeypatch, capsys, "preview")
+    if fault == "current":
+        sql(f"UPDATE results SET current_result_attempt_id='{p['sibling']}' WHERE id='{rid}'")
+    elif fault == "canonical":
+        sql(f"""WITH reducer AS (INSERT INTO result_reducer_versions(reducer_key,reducer_version,build_id,policy_sha256)
+          VALUES('retirement-fixture','1','{aid}','{'c' * 64}') RETURNING id),
+          interpretation AS (INSERT INTO result_interpretations(result_id,result_attempt_id,reducer_version_id,
+            source,input_evidence_signature,state,regime) SELECT '{rid}','{p['sibling']}',id,
+            'engine_reported','fixture','legacy_uncertified','legacy_engine_reported' FROM reducer RETURNING id),
+          selection AS (INSERT INTO result_canonical_selections(result_id,result_attempt_id,result_interpretation_id,
+            selection_namespace,reason) SELECT '{rid}','{p['sibling']}',id,'fixture','retained' FROM interpretation RETURNING id,result_interpretation_id)
+          UPDATE results SET current_canonical_selection_id=selection.id,
+            current_result_interpretation_id=selection.result_interpretation_id FROM selection WHERE results.id='{rid}';""")
+    elif fault == "changed-attempt":
+        sql(f"UPDATE result_attempts SET error='new evidence' WHERE id='{aid}'")
+    elif fault == "changed-parent":
+        sql(f"UPDATE results SET error='new parent state' WHERE id='{rid}'")
+    elif fault == "changed-sibling":
+        sql(f"UPDATE result_attempts SET error='new sibling state' WHERE id='{p['sibling']}'")
+    elif fault == "archive":
+        sql(f"""UPDATE result_attempts SET evidence_payload='{{"force_history":{{"t":[0,1],"cl":[0.1,0.2],"cd":[0.01,0.02]}}}}' WHERE id='{aid}';
+          INSERT INTO attempt_evidence_archives(source_instance,result_attempt_id,result_id,sim_job_id,
+            source_sha256,source_byte_size,history_series,history_byte_size,envelope_sha256,envelope_byte_size,
+            stored_sha256,stored_byte_size,bucket,object_key,generation,crc32c,verified_at)
+          SELECT 'retirement-test',id,result_id,sim_job_id,encode(sha256(convert_to(evidence_payload::text,'UTF8')),'hex'),
+            octet_length(evidence_payload::text),attempt_evidence_series_inventory(evidence_payload),
+            (SELECT sum((v->>'byteSize')::bigint) FROM jsonb_array_elements(attempt_evidence_series_inventory(evidence_payload)) v),
+            '{'e' * 64}',100,'{'f' * 64}',100,'test-custody','retained/{aid}','7','AAAAAA==',now()
+          FROM result_attempts WHERE id='{aid}';""")
+    elif fault == "payload-pointer":
+        sql(f"UPDATE result_attempts SET evidence_payload='{{\"prior\":{{\"archiveId\":\"{aid}\"}}}}' WHERE id='{aid}'")
+    elif fault in ("cascade", "set-null", "restrict"):
+        rule = {"cascade": "CASCADE", "set-null": "SET NULL", "restrict": "RESTRICT"}[fault]
+        sql(f"""CREATE TABLE public.hz_retirement_test_reference(attempt uuid REFERENCES result_attempts(id) ON DELETE {rule});
+          INSERT INTO public.hz_retirement_test_reference VALUES('{aid}');""")
+    elif fault == "composite":
+        sql(f"""CREATE TABLE public.hz_retirement_test_reference(attempt uuid,result uuid,
+          FOREIGN KEY(attempt,result) REFERENCES result_attempts(id,result_id) ON DELETE CASCADE);
+          INSERT INTO public.hz_retirement_test_reference VALUES('{aid}','{rid}');""")
+    elif fault == "metadata-child":
+        sql(f"""CREATE TABLE public.hz_retirement_test_reference(classification uuid REFERENCES result_classifications(id) ON DELETE CASCADE);
+          INSERT INTO public.hz_retirement_test_reference SELECT id FROM result_classifications WHERE result_attempt_id='{aid}';""")
+    elif fault == "accepted":
+        sql(f"UPDATE result_classifications SET state='accepted' WHERE result_attempt_id='{aid}'")
+    elif fault == "writer":
+        sql(f"UPDATE sim_jobs SET ingest_lease_token=gen_random_uuid(),ingest_lease_expires_at=now()+interval '1 hour' WHERE id='{p['job']}'")
+    elif fault == "job-scope":
+        sql(f"UPDATE sim_jobs SET request_payload='{{}}' WHERE id='{p['job']}'")
+    elif fault in ("historical-archive", "historical-parent"):
+        p["historical"].append(["attempt", "f", p["sibling"], rid,
+            aid if fault == "historical-archive" else "", p["job"], *([""] * 11)])
+    elif fault == "hub-attempt":
+        sql(f"INSERT INTO hz_retirement_test_hub.result_attempts SELECT * FROM result_attempts WHERE id='{aid}'")
+    elif fault == "hub-selection":
+        sql(f"""INSERT INTO hz_retirement_test_hub.results SELECT * FROM results WHERE id='{rid}';
+          UPDATE hz_retirement_test_hub.results SET current_result_attempt_id='{aid}' WHERE id='{rid}';""")
+    elif fault in ("substituted-roster", "forged-parent", "forged-source", "duplicate-attempt", "noncanonical-json"):
+        manifest = json.loads(p["manifest"].read_bytes())
+        if fault == "substituted-roster":
+            manifest["rows"][0]["id"] = p["sibling"]
+        elif fault == "forged-parent":
+            manifest["rows"][0]["parent"] = "0" * 64
+        elif fault == "forged-source":
+            manifest["source_sha256"] = "0" * 64
+        elif fault == "duplicate-attempt":
+            manifest["rows"].append(manifest["rows"][0].copy())
+        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
+        p["manifest"].write_text(raw + (" " if fault == "noncanonical-json" else ""))
+    elif fault == "authentication":
+        calls = []
+        original_auth = p["namespace"]["stale_authenticate"]
+        def changed(args):
+            calls.append(True)
+            if len(calls) == 2:
+                raise ValueError("second authentication refused")
+            return original_auth(args)
+        monkeypatch.setitem(p["namespace"], "stale_authenticate", changed)
+    elif fault == "concurrent-selection":
+        original_auth = p["namespace"]["stale_authenticate"]
+        calls = []
+        def changed(args):
+            calls.append(True)
+            if len(calls) == 2:
+                sql(f"UPDATE results SET current_result_attempt_id='{p['sibling']}' WHERE id='{rid}'")
+            return original_auth(args)
+        monkeypatch.setitem(p["namespace"], "stale_authenticate", changed)
+    overrides = {"sha": "0" * 64} if fault == "wrong-digest" else {"discard": "0" * 64} if fault == "wrong-seal" else {}
+    if fault in ("archive", "cascade", "set-null", "restrict", "composite", "metadata-child"):
+        snapshot = json.loads(p["module"]["stale_sql"].__globals__["database"](
+            p["module"]["stale_sql"]([p["row"]], p["bindings"])))
+        assert "retained FK dependency" in snapshot[0]["blocked"]
+    with pytest.raises(ValueError):
+        _obsolete_attempt_cli(p, monkeypatch, capsys, "purge", **overrides)
+    assert sql(f"SELECT count(*) FROM result_attempts WHERE id IN ('{aid}','{p['sibling']}')") == "2"
+    assert sql(f"SELECT count(*) FROM results WHERE id='{rid}'") == "1"
+    assert sql(f"SELECT count(*) FROM result_attempt_ingest_completions WHERE result_attempt_id='{aid}'") == "1"
+    if fault == "archive":
+        assert sql(f"SELECT generation FROM attempt_evidence_archives WHERE result_attempt_id='{aid}'") == "7"
+
+
+@pytest.mark.parametrize("busy", ["attempt", "parent", "sibling", "classification", "ingest"])
+def test_obsolete_shared_attempt_cli_refuses_a_real_concurrent_writer(
+    obsolete_attempt_peer, monkeypatch, capsys, busy,
+):
+    import select
+    import subprocess
+
+    p = obsolete_attempt_peer
+    _obsolete_attempt_cli(p, monkeypatch, capsys, "preview")
+    column = "id"
+    if busy == "parent":
+        relation, key = "results", p["result"]
+    elif busy == "classification":
+        relation = "result_classifications"
+        key = p["sql"](f"SELECT id FROM result_classifications WHERE result_attempt_id='{p['attempt']}'")
+    elif busy == "ingest":
+        relation, column, key = "result_attempt_ingest_completions", "result_attempt_id", p["attempt"]
+    else:
+        relation, key = "result_attempts", p["attempt"] if busy == "attempt" else p["sibling"]
+    holder = subprocess.Popen(["psql", "-X", "-qAtw", "-v", "ON_ERROR_STOP=1"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        holder.stdin.write(f"BEGIN; SELECT {column} FROM {relation} WHERE {column}='{key}' FOR UPDATE;\n")
+        holder.stdin.flush()
+        assert select.select([holder.stdout], [], [], 5)[0], "fixture writer did not acquire its row lock"
+        assert holder.stdout.readline().strip() == key
+        with pytest.raises(ValueError):
+            _obsolete_attempt_cli(p, monkeypatch, capsys, "purge")
+    finally:
+        holder.communicate("ROLLBACK;\n\\q\n", timeout=10)
+    assert holder.returncode == 0
+    assert p["sql"](f"SELECT count(*) FROM result_attempts WHERE result_id='{p['result']}'") == "2"
+
+
 def _write(path: Path, payload: bytes = b"x" * 17) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
