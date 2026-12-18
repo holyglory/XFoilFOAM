@@ -48,7 +48,7 @@ import {
 } from "../src/held-unpacked-custody";
 import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
-import { retireClosedWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
+import { retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -787,7 +787,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },90000);
 
-it.each(["read","release"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+it.each(["read","release","automatic"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
   const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
   const schema = "reverification_" + randomUUID().replaceAll("-","");
   const connection = createClient({max:1,connection:{search_path:schema+",public"}});
@@ -908,47 +908,67 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       assignmentSignature:envelope.contentSignature,historicalRaw:false});
     expect((await request("?workingFileReverification=v1")).statusCode).toBe(400);
     expect((await request("?checkpoint=v1&workingFileReverification=v2")).statusCode).toBe(400);
-    const preview = await verify(true);
-    expect(preview.registered).toBe(false);
-    expect(preview.receipt).toMatchObject({kind:"closed-working-file-reverification",planSha256:expected.plan,
-      hub:{epochId:expected.epochId,campaignId:campaign,generationId:envelope.scope.generationId}});
-    expect(await report()).toEqual(old);
-    for (const bad of ["generation","bytes","truncated","response","stale"] as const) {
-      fault = bad;
+    let registered: Awaited<ReturnType<typeof verify>> | undefined;
+    if (mode === "automatic") {
+      fault = "response";
+      expect(await retireNextWorkerJob(db, AbortSignal.timeout(150_000), volume)).toBeNull();
+      expect(await report()).toMatchObject({closedWorkingFileReverificationRetry:{reason:"custody or checkpoint"}});
+      expect(await retireNextWorkerJob(db, AbortSignal.timeout(150_000), volume)).toBeNull();
+      fault = null;
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report-'closedWorkingFileReverificationRetry' WHERE id=${id}`);
+      const before = archiveReads;
+      const receipt = await retireNextWorkerJob(db, AbortSignal.timeout(150_000), volume);
+      expect(receipt).toMatchObject({kind:"closed-working-file-reverification",job:id,status:"registered",plan:expected.plan});
+      expect(archiveReads).toBe(before+1);
+      const saved = await report() as {closedProgressiveFiles:unknown;closedWorkingFileRead:{plan:string;assignment:string;sources:unknown[]};closedWorkingFileReverification:{kind:string;planSha256:string;hub:{epochId:string;campaignId:string;generationId:string}}};
+      expect(saved.closedProgressiveFiles).toEqual(old.closedProgressiveFiles);
+      expect(saved.closedWorkingFileRead.plan).toBe(expected.plan);
+      expect(saved.closedWorkingFileRead.sources).toHaveLength(1);
+      expect(saved.closedWorkingFileReverification).toMatchObject({kind:"closed-working-file-reverification",planSha256:expected.plan,
+        hub:{epochId:expected.epochId,campaignId:campaign,generationId:envelope.scope.generationId}});
+    } else {
+      const preview = await verify(true);
+      expect(preview.registered).toBe(false);
+      expect(preview.receipt).toMatchObject({kind:"closed-working-file-reverification",planSha256:expected.plan,
+        hub:{epochId:expected.epochId,campaignId:campaign,generationId:envelope.scope.generationId}});
+      expect(await report()).toEqual(old);
+      for (const bad of ["generation","bytes","truncated","response","stale"] as const) {
+        fault = bad;
+        await expect(verify()).rejects.toThrow();
+        expect(await report()).toEqual(old);
+      }
+      fault = null;
+      for (const [change,restore] of [
+        [sql`UPDATE calculation_epochs SET current=false`,sql`UPDATE calculation_epochs SET current=true`],
+        [sql`UPDATE progressive_generations SET benchmark_only=true`,sql`UPDATE progressive_generations SET benchmark_only=false`],
+        [sql`UPDATE progressive_generations SET status='complete'`,sql`UPDATE progressive_generations SET status='active'`],
+        [sql`UPDATE sim_campaigns SET current_plan_revision_id=${randomUUID()}`,sql`UPDATE sim_campaigns SET current_plan_revision_id=${revision}`],
+        [sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`,sql`UPDATE progressive_worker_reports SET acknowledged_at=now()`],
+        [sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL`,sql`UPDATE progressive_worker_archive_reclaims SET completed_at=now()`],
+        [sql`UPDATE result_attempts SET status='done'`,sql`UPDATE result_attempts SET status='failed'`],
+        [sql`UPDATE result_attempts SET regime='rans'`,sql`UPDATE result_attempts SET regime='urans'`],
+        [sql`UPDATE result_attempts SET valid_for_polar=true`,sql`UPDATE result_attempts SET valid_for_polar=false`],
+      ]) {
+        await db.execute(change!); await expect(verify()).rejects.toThrow(); await db.execute(restore!);
+        expect(await report()).toEqual(old);
+      }
+      onDownload = async () => {onDownload=undefined; await db.execute(sql`UPDATE calculation_epochs SET current=false`);};
+      await expect(verify()).rejects.toThrow(); await db.execute(sql`UPDATE calculation_epochs SET current=true`);
+      onDownload = async () => {onDownload=undefined; await db.execute(sql`INSERT INTO field_render_cache(storage_key)
+        VALUES(${`jobs/${id}/cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat`})`);};
+      await expect(verify()).rejects.toThrow(/reference/); await db.execute(sql`DELETE FROM field_render_cache`);
+      onDownload = async () => {onDownload=undefined; throw Error("interrupted restore");};
       await expect(verify()).rejects.toThrow();
       expect(await report()).toEqual(old);
+      const before = archiveReads;
+      registered = await verify();
+      expect(archiveReads).toBe(before+1);
+      const saved = await report();
+      expect(saved).toEqual({...old,closedWorkingFileRead:registered.read,closedWorkingFileReverification:registered.receipt});
+      expect(registered.receipt.ordinaryReceiptSha256).toBe(sha(canonicalAnalysisJson(old.closedProgressiveFiles)));
+      expect(await verify()).toEqual(registered);
+      expect(archiveReads).toBe(before+2);
     }
-    fault = null;
-    for (const [change,restore] of [
-      [sql`UPDATE calculation_epochs SET current=false`,sql`UPDATE calculation_epochs SET current=true`],
-      [sql`UPDATE progressive_generations SET benchmark_only=true`,sql`UPDATE progressive_generations SET benchmark_only=false`],
-      [sql`UPDATE progressive_generations SET status='complete'`,sql`UPDATE progressive_generations SET status='active'`],
-      [sql`UPDATE sim_campaigns SET current_plan_revision_id=${randomUUID()}`,sql`UPDATE sim_campaigns SET current_plan_revision_id=${revision}`],
-      [sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`,sql`UPDATE progressive_worker_reports SET acknowledged_at=now()`],
-      [sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL`,sql`UPDATE progressive_worker_archive_reclaims SET completed_at=now()`],
-      [sql`UPDATE result_attempts SET status='done'`,sql`UPDATE result_attempts SET status='failed'`],
-      [sql`UPDATE result_attempts SET regime='rans'`,sql`UPDATE result_attempts SET regime='urans'`],
-      [sql`UPDATE result_attempts SET valid_for_polar=true`,sql`UPDATE result_attempts SET valid_for_polar=false`],
-    ]) {
-      await db.execute(change!); await expect(verify()).rejects.toThrow(); await db.execute(restore!);
-      expect(await report()).toEqual(old);
-    }
-    onDownload = async () => {onDownload=undefined; await db.execute(sql`UPDATE calculation_epochs SET current=false`);};
-    await expect(verify()).rejects.toThrow(); await db.execute(sql`UPDATE calculation_epochs SET current=true`);
-    onDownload = async () => {onDownload=undefined; await db.execute(sql`INSERT INTO field_render_cache(storage_key)
-      VALUES(${`jobs/${id}/cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat`})`);};
-    await expect(verify()).rejects.toThrow(/reference/); await db.execute(sql`DELETE FROM field_render_cache`);
-    onDownload = async () => {onDownload=undefined; throw Error("interrupted restore");};
-    await expect(verify()).rejects.toThrow();
-    expect(await report()).toEqual(old);
-    const before = archiveReads;
-    const registered = await verify();
-    expect(archiveReads).toBe(before+1);
-    const saved = await report();
-    expect(saved).toEqual({...old,closedWorkingFileRead:registered.read,closedWorkingFileReverification:registered.receipt});
-    expect(registered.receipt.ordinaryReceiptSha256).toBe(sha(canonicalAnalysisJson(old.closedProgressiveFiles)));
-    expect(await verify()).toEqual(registered);
-    expect(archiveReads).toBe(before+2);
     expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
     expect(existsSync(sourceFile)).toBe(false);
     expect(await readFile(join(volume,"jobs",id,"cases/foil/transient_a0/0.5/U"),"utf8")).toBe("unarchived original field");
@@ -1026,7 +1046,7 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       expect(await readFile(fence)).toEqual(fenceBytes);
       const completed = await report() as {closedProgressiveFiles:unknown;closedWorkingFileReverification:unknown;workerRetirement:{state:string}};
       expect(completed.closedProgressiveFiles).toEqual(old.closedProgressiveFiles);
-      expect(completed.closedWorkingFileReverification).toEqual(registered.receipt);
+      expect(completed.closedWorkingFileReverification).toEqual(registered!.receipt);
       expect(completed.workerRetirement.state).toBe("removed");
       expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
       await expect(release()).rejects.toThrow(/already settled/);
