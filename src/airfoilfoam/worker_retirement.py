@@ -6,20 +6,26 @@ submission fence. A late submission must still get execution_retired.
 """
 from __future__ import annotations
 
+import base64
 import ctypes
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import stat
 import sys
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
+import google_crc32c
+
 from .automatic_retention import inode, manifest_identity, named_owner, regular_json, require
-from .closed_progressive_retention import reclaim_closed_progressive_files
+from .closed_progressive_retention import _point_media, reclaim_closed_progressive_files
 from .evidence_store import manifest_bundle_member_set_sha256
 from .retention import JobRetentionRefused
 
@@ -85,6 +91,137 @@ def _fence(directory, job, allowed):
     return [inode(directory), inode(directory / ".submission.lock"), *digests]
 
 
+def _fresh_read(value):
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(value.replace("Z", "+00:00"))).total_seconds()
+    except (AttributeError, TypeError, ValueError):
+        raise JobRetentionRefused("invalid readback timestamp") from None
+    require(-5 <= age <= 1200, "stale original or archive readback")
+
+
+def _original_source(source):
+    keys = {"version", "solverId", "sourceInstanceId", "promiseId", "executionId", "assignmentSignature",
+            "sequence", "reportSignature", "pointSignature", "remoteResultId", "remoteAttemptId", "mediaId",
+            "caseSlug", "aoaDeg", "path", "mimeType", "sha256", "byteSize"}
+    require(isinstance(source, dict) and set(source) == keys and type(source["version"]) is int and
+            source["version"] == 1, "invalid original media source")
+    require(all(isinstance(source[k], str) and _UUID.fullmatch(source[k]) for k in
+                ("solverId", "promiseId", "executionId", "remoteResultId", "remoteAttemptId", "mediaId")) and
+            all(isinstance(source[k], str) and _SHA.fullmatch(source[k]) for k in
+                ("assignmentSignature", "reportSignature", "pointSignature", "sha256")) and
+            isinstance(source["sourceInstanceId"], str) and
+            re.fullmatch(r"[A-Za-z0-9._:-]{1,200}", source["sourceInstanceId"]) and
+            isinstance(source["caseSlug"], str) and
+            re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}", source["caseSlug"]) and
+            type(source["sequence"]) is int and 0 < source["sequence"] <= 2**53 - 1 and
+            type(source["byteSize"]) is int and 0 < source["byteSize"] <= 1024**3 and
+            type(source["aoaDeg"]) in (int, float) and abs(source["aoaDeg"]) <= 180 and
+            math.isfinite(source["aoaDeg"]) and source["mimeType"] in ("image/png", "video/mp4") and
+            isinstance(source["path"], str) and len(source["path"]) <= 2048 and
+            re.fullmatch(r"[A-Za-z0-9_./-]+", source["path"]) and
+            all(p not in ("", ".", "..") for p in source["path"].split("/")) and
+            source["path"].startswith(f"jobs/{source['executionId']}/cases/{source['caseSlug']}/"),
+            "invalid exact original media identity")
+    # Match the caller's canonicalAnalysisJson for this fixed ASCII schema.
+    # AoA is the only non-integer field: JS writes 2.0 as 2, and uses decimal
+    # notation down to 1e-6. Never round a physical identity to display precision.
+    angle = source["aoaDeg"]
+    if angle == int(angle):
+        number = str(int(angle))
+    elif abs(angle) >= 1e-6:
+        number = format(Decimal(repr(angle)), "f")
+    else:
+        number = repr(angle).replace("e-0", "e-")
+    canonical = "{" + ",".join(json.dumps(k) + ":" +
+                (number if k == "aoaDeg" else json.dumps(source[k])) for k in sorted(source)) + "}"
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _originals(root, rows, declared, media_files):
+    """The trusted stdin caller supplies immutable receipts and new cloud challenges.
+
+    Its broker checks sourceInstanceId/assignmentSignature against the registered
+    worker. Here those origin pins must remain exact, and each original must also
+    belong to the locally signed case/attempt, never its scaled playback selection.
+    """
+    require(isinstance(rows, list) and 0 < len(rows) == len(declared) <= 256,
+            "incomplete original media custody")
+    remaining = dict(declared)
+    seen_ids, challenges, origin = set(), set(), None
+    for row in rows:
+        require(isinstance(row, dict) and set(row) == {"receipt", "challengeId", "readback"},
+                "invalid original media proof")
+        prior, fresh, challenge = row["receipt"], row["readback"], row["challengeId"]
+        require(isinstance(prior, dict) and set(prior) == {"version", "sourceSha256", "source", "object"} and
+                isinstance(fresh, dict) and set(fresh) == set(prior) | {"challengeId"} and
+                type(prior["version"]) is type(fresh["version"]) is int and prior["version"] == fresh["version"] == 1 and
+                isinstance(challenge, str) and _UUID.fullmatch(challenge) and challenge not in challenges and
+                fresh["challengeId"] == challenge, "original media challenge differs")
+        challenges.add(challenge)
+        source = prior["source"]
+        require(_original_source(source) == prior["sourceSha256"] == fresh["sourceSha256"] ==
+                _original_source(fresh["source"]) and source == fresh["source"], "original media source changed")
+        current_origin = tuple(source[k] for k in ("solverId", "promiseId", "sourceInstanceId", "assignmentSignature"))
+        require(origin is None or current_origin == origin, "original media origin differs")
+        origin = current_origin
+        prefix = f"jobs/{root.name}/"
+        require(source["executionId"] == root.name and source["path"].startswith(prefix) and
+                source["mediaId"] not in seen_ids, "duplicate or foreign original media")
+        seen_ids.add(source["mediaId"])
+        path = source["path"][len(prefix):]
+        require(path in remaining, "original media is not a signed original")
+        signed, mime = remaining.pop(path)
+        reference = signed["progressiveEvidence"]
+        expected = {"executionId": signed["engineJobId"], "solverId": signed["solverId"],
+                    "promiseId": signed["promiseId"], "caseSlug": signed["engineCaseSlug"],
+                    "aoaDeg": signed["aoaDeg"], "remoteResultId": signed["remoteResultId"],
+                    "remoteAttemptId": signed["remoteResultAttemptId"], "sequence": reference["sequence"],
+                    "reportSignature": reference["reportContentSignature"],
+                    "pointSignature": reference["pointContentSignature"], "mimeType": mime}
+        require(all(source[k] == value for k, value in expected.items()), "original differs from signed attempt")
+        objects = []
+        for value in (prior["object"], fresh["object"]):
+            require(isinstance(value, dict) and set(value) == {"backend", "bucket", "objectKey", "generation",
+                    "mimeType", "sha256", "byteSize", "crc32c", "verifiedAt"} and value["backend"] == "gcs" and
+                    isinstance(value["bucket"], str) and bool(value["bucket"]) and
+                    value["objectKey"] == f"worker-original-media/v1/sha256/{source['sha256'][:2]}/{source['sha256']}" and
+                    isinstance(value["generation"], str) and re.fullmatch(r"[1-9][0-9]{0,19}", value["generation"]) and
+                    int(value["generation"]) <= 2**64 - 1 and type(value["byteSize"]) is int and
+                    all(value[k] == source[k] for k in ("sha256", "byteSize", "mimeType")) and
+                    isinstance(value["crc32c"], str) and re.fullmatch(r"[A-Za-z0-9+/]{6}==", value["crc32c"]),
+                    "invalid pinned original media object")
+            objects.append({k: v for k, v in value.items() if k != "verifiedAt"})
+        require(objects[0] == objects[1], "original media generation changed")
+        _fresh_read(fresh["object"]["verifiedAt"])
+        require(path in media_files and (media_files[path]["sha256"], media_files[path]["byteSize"]) ==
+                (source["sha256"], source["byteSize"]), "original media bytes differ from local inventory")
+        original = root / path
+        require(original.resolve(strict=True) == original, "redirected original media")
+        with os.fdopen(os.open(original, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size == source["byteSize"],
+                    "original media file changed")
+            digest, checksum, size = hashlib.sha256(), google_crc32c.Checksum(), 0
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                size += len(block)
+                require(size <= source["byteSize"], "original media grew")
+                digest.update(block)
+                checksum.update(block)
+            after = original.lstat()
+            require(os.path.samestat(before, after) and before.st_size == after.st_size == size and
+                    before.st_mtime_ns == after.st_mtime_ns and before.st_ctime_ns == after.st_ctime_ns and
+                    digest.hexdigest() == source["sha256"] and
+                    base64.b64encode(checksum.digest()).decode() == fresh["object"]["crc32c"],
+                    "original media bytes changed")
+    require(not remaining, "missing original media custody")
+    # Pin immutable custody into the physical plan without pinning fresh nonce
+    # or observation times. This opaque record also survives the existing
+    # detach journal; recovery still cannot initiate a new retirement.
+    authority = sorted((row["receipt"]["sourceSha256"],
+                        {k: v for k, v in row["receipt"]["object"].items() if k != "verifiedAt"}) for row in rows)
+    return hashlib.sha256(b"XFoilFOAM original media custody v1\n" + _encode(authority)).digest()
+
+
 def _scientific(root, packet):
     """The ordinary replay authenticates manifests, solver paths and all signed point receipts."""
     proofs = packet["manifests"]
@@ -97,11 +234,15 @@ def _scientific(root, packet):
     replay = reclaim_closed_progressive_files(root, proofs, include_working_paths=True)
     require(replay.get("replayed") is True and replay["plan"] == plan and replay["job_id"] == root.name,
             "completed working-file plan changed")
-    by_path = {}
-    copies = {}
+    media_rows = packet.get("originalMedia", [])
+    require(isinstance(media_rows, list), "invalid original media inventory")
+    with_media = bool(media_rows)
+    media_files = {row["path"]: row for row in replay.get("mediaFiles", [])}
+    by_path, declared = {}, {}
+    copies = {path: {(row["byteSize"], row["sha256"])} for path, row in media_files.items()} if with_media else {}
     for proof in proofs:
         read = by_upload.pop(proof["brokeredUploadId"])
-        require(not proof.get("historicalRaw") and not proof.get("keepMedia") and
+        require(not proof.get("historicalRaw") and (with_media or not proof.get("keepMedia")) and
                 proof["generation"] == read["generation"] and _SHA.fullmatch(read["storedSha256"]) and
                 read["storedByteSize"] > 0, "archive identity changed")
         raw, manifest = manifest_identity(root, proof)
@@ -112,7 +253,7 @@ def _scientific(root, packet):
         place = proof["directory"]
         require(re.fullmatch(r"cases/[^/]+/a[0-9]+/evidence", place) and place not in by_path,
                 "unexpected point directory")
-        by_path[place] = (proof, manifest["aoaDeg"])
+        by_path[place] = (proof, manifest)
         folder = root / place
         # A retry diagnostic is evidence. Recognize it only at its original
         # angle, and only if a byte-identical copy was restored from the bundle.
@@ -134,33 +275,64 @@ def _scientific(root, packet):
                 if key.startswith("constant/polyMesh/") and name.name in _ZONES:
                     copies.setdefault(key, set()).add((item["byteSize"], item["sha256"]))
         require(set(os.listdir(folder)) <= {"evidence_manifest.json", "brokered_local_reclaim.json",
-                "brokered_local_reclaim.intent.json", "brokered_hub_binding.database.json"} and
-                all(p.is_file() for p in folder.iterdir()) and os.listdir(folder.parent) == ["evidence"],
+                "brokered_local_reclaim.intent.json", "brokered_hub_binding.database.json"} |
+                ({"scaled_media"} if with_media else set()) and
+                all(p.is_file() or (with_media and p.name == "scaled_media" and p.is_dir() and not p.is_symlink())
+                    for p in folder.iterdir()) and
+                set(os.listdir(folder.parent)) <= ({"evidence", "images"} if with_media else {"evidence"}),
                 "unaccounted evidence remains")
     _, request = regular_json(root / "request.json", 2 * 1024**2)
     _, status = regular_json(root / "status.json", 1024**2)
     _, result = regular_json(root / "result.json", 128 * 1024**2)
     require(request.get("execution_id") == status["job_id"] == result["job_id"] == root.name and
-            status["state"] == status["phase"] == result["state"] == "failed" and
+            status["state"] == status["phase"] == result["state"] == ("completed" if with_media else "failed") and
             status["completed_cases"] == status["total_cases"] == len(proofs) and
             status["active_pids"] == [] and status["cpu_tokens_held"] == status["cpu_tokens_waiting"] == 0 and
             status["active_solver"] is None and status["active_case_slug"] is None, "execution is not terminal")
+    successful = 0
+    archive_attempts, archive_origins = set(), set()
     for polar in result["polars"]:
         require(polar["points"] == polar["attempts"], "unmatched recorded solver point")
         for attempt in polar["attempts"]:
-            require(attempt["unsteady"] is True and not attempt["converged"] and
-                    attempt["method_key"] == "openfoam.urans" and attempt.get("error") and
-                    not any(attempt.get(k) for k in ("images", "mean_images", "video")),
+            success = with_media and attempt["converged"] is True and not attempt.get("error")
+            successful += bool(success)
+            require((success and type(attempt["unsteady"]) is bool or
+                     attempt["unsteady"] is True and not attempt["converged"] and attempt.get("error")) and
+                    attempt["method_key"] == "openfoam.urans" and
+                    (with_media or not any(attempt.get(k) for k in ("images", "mean_images", "video"))),
                     "unaccounted solver output")
             records = [a for a in attempt["evidence_artifacts"] if a["kind"] == "manifest"]
             require(len(records) == 1, "missing or ambiguous engine manifest")
             record = records[0]
             key = "cases/" + attempt["case_slug"] + "/" + record["path"].removesuffix("/evidence_manifest.json")
-            item, angle = by_path.pop(key)
+            item, manifest = by_path.pop(key)
             require(record["path"].endswith("/evidence_manifest.json") and record["sha256"] == item["manifestSha256"]
-                    and record["byte_size"] == item["manifestByteSize"] and angle == attempt["aoa_deg"],
+                    and record["byte_size"] == item["manifestByteSize"] and manifest["aoaDeg"] == attempt["aoa_deg"],
                     "attempt does not own the restored manifest")
+            if with_media:
+                require(item.get("regime") == "urans" and "keepMedia" in item, "incomplete URANS media scope")
+                _, ack = regular_json(root / key / "brokered_hub_binding.database.json", 65536)
+                receipt = ack["authorization"]["receipt"]
+                source = receipt["source"]
+                archive_origins.add((source["solverId"], source["promiseId"]))
+                read = next(r for r in reads if r["brokeredUploadId"] == item["brokeredUploadId"])
+                _fresh_read(read["verifiedAt"])
+                require(source["engineJobId"] == root.name and source["engineCaseSlug"] == attempt["case_slug"] and
+                        source["aoaDeg"] == attempt["aoa_deg"] and source["remoteResultAttemptId"] not in archive_attempts and
+                        manifest["methodKey"] == "openfoam.urans" and manifest["unsteady"] == attempt["unsteady"] and
+                        (read["storedSha256"], read["storedByteSize"]) ==
+                        (receipt["remote"]["storedSha256"], receipt["remote"]["storedByteSize"]),
+                        "signed archive attempt or readback differs")
+                archive_attempts.add(source["remoteResultAttemptId"])
+                media = _point_media(root.name, Path(key), attempt.get("images"), attempt.get("mean_images"),
+                                     attempt.get("video"), True)
+                for (_, kind, _), path in media.items():
+                    require(path not in declared, "overlapping original media")
+                    declared[path] = (source, "video/mp4" if kind == "video" else "image/png")
     require(not by_path, "unmatched archive")
+    if with_media:
+        require(successful > 0 and len(archive_origins) == 1, "completed job has no single successful URANS scope")
+        copies["mediaAuthority"] = _originals(root, media_rows, declared, media_files)
     for path in (root / "continuation-metadata").glob("*"):
         require(_SHA.fullmatch(path.stem) and path.suffix == ".json", "unidentified continuation metadata")
         _, data = regular_json(path, 128 * 1024**2)
@@ -241,7 +413,8 @@ def _entries(root, *, detached=False, copies=None):
 
 def _seal(job, owner, ordinary, fence, files, allocated, records):
     # No force history, solver payload or names are copied to the journal. Only
-    # a set of fixed-size file identities is needed to resume a partial unlink.
+    # fixed-size file identities and optional immutable media authority are
+    # retained to resume a partial unlink.
     body = _encode([1, job, owner, ordinary, fence, files, allocated]) + b"\n" + b"".join(sorted(records))
     return {"version": 1, "job": job, "plan": hashlib.sha256(body).hexdigest(),
             "files": files, "allocatedBytes": allocated, "status": "planned"}, body
@@ -343,6 +516,8 @@ def retire(volume, packet):
         with named_owner(root, owner, True), _lock(root / ".publication.lock"):
             copies = _scientific(root, packet)
             records, files, size = _entries(root, copies=copies)
+            if copies and "mediaAuthority" in copies:
+                records.add(copies["mediaAuthority"])
             result, body = _seal(job, owner, packet["ordinaryPlan"], fence, files, size, records)
             require(inode(root) == owner["job"] and inode(root / ".execute.lock") == owner["lock"] and
                     inode(root.parent) == owner["jobs"] and _fence(submission, job, allowed) == fence,
