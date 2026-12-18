@@ -5705,7 +5705,15 @@ def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
     assert rehearsal.removesuffix("ROLLBACK;\n") + "COMMIT;\n" == reports["purge_sql"](sample, True)
     assert "DISABLE TRIGGER" not in rehearsal and "TRUNCATE" not in rehearsal
     assert all("WHERE sim_job_id IN (SELECT id FROM pg_temp.old_ids)" in line
-               for line in rehearsal.splitlines() if line.startswith("DELETE FROM"))
+               for line in rehearsal.splitlines() if line.startswith("DELETE FROM public."))
+    remove_intent = "DELETE FROM progressive_worker_submission_intents i USING old_ids o, retirement_input x"
+    assert rehearsal.index(remove_intent) < rehearsal.index("DELETE FROM public.progressive_worker_reports ")
+    assert "i.sim_job_id=o.id AND x.id=o.id AND i.assignment_signature=x.signature" in rehearsal
+    assert "reservation survived" in rehearsal
+    repair = reports["purge_sql"](sample, True, reservations_only=True)
+    assert repair.index("reports remain on reservation") < repair.index(remove_intent)
+    assert "DELETE FROM public.progressive_worker_reports " not in repair
+    assert "CREATE OR REPLACE TRIGGER" not in repair
     assert "FOR UPDATE OF j,p SKIP LOCKED" in rehearsal
     assert "OLD.sim_job_id" in rehearsal and "TG_OP='DELETE'" in rehearsal
     assert "DROP FUNCTION public.hz_retire_90327c7b_report()" in rehearsal
