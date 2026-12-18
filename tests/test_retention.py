@@ -5688,6 +5688,29 @@ def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
         module["roster"](job + "|not-the-authorized-assignment")
     with pytest.raises(ValueError, match="proof scope"):
         module["hub_proof"]([fresh])
+    reports = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-obsolete-hz-reports.py"))
+    with pytest.raises(ValueError, match="unapproved proof class"):
+        reports["bind_guard"]("results")
+    with pytest.raises(ValueError, match="assignment digest"):
+        reports["purge_sql"]([f"{job}|changed|{fresh}"], True)
+    with pytest.raises(ValueError, match="invalid execution"):
+        reports["purge_sql"]([f"{job}|{'0' * 64}|{job}"], True)
+    with pytest.raises(ValueError, match="invalid batch"):
+        reports["purge_sql"]([], True)
+    # A rehearsal uses every scoped delete and restores the normal immutable
+    # rules, then rolls back. The committed pass differs only at that boundary.
+    sample = [f"{job}|{'0' * 64}|{fresh}"]
+    rehearsal = reports["purge_sql"](sample, False)
+    assert rehearsal.endswith("ROLLBACK;\n")
+    assert rehearsal.removesuffix("ROLLBACK;\n") + "COMMIT;\n" == reports["purge_sql"](sample, True)
+    assert "DISABLE TRIGGER" not in rehearsal and "TRUNCATE" not in rehearsal
+    assert all("WHERE sim_job_id IN (SELECT id FROM pg_temp.old_ids)" in line
+               for line in rehearsal.splitlines() if line.startswith("DELETE FROM"))
+    assert "FOR UPDATE OF j,p SKIP LOCKED" in rehearsal
+    assert "OLD.sim_job_id" in rehearsal and "TG_OP='DELETE'" in rehearsal
+    assert "DROP FUNCTION public.hz_retire_90327c7b_report()" in rehearsal
+    assert module["OLD"] in rehearsal and module["GENERATION"] in rehearsal
+    assert "NOT EXISTS (SELECT FROM progressive_worker_hub_report_links" in rehearsal
     root = tmp_path / "jobs" / job
     current = _write(tmp_path / "jobs" / fresh / "original", b"live calculation")
     fence = tmp_path / "submissions" / job
