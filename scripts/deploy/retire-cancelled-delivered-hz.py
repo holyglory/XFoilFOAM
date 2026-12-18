@@ -67,6 +67,43 @@ def selection(pairs):
     return "(VALUES " + ",".join(f"('{j}'::uuid,'{s}')" for j, s in roster(pairs)) + ")"
 
 
+POLICY_SHA = "41577a3a97ea16b90f8311ff78d1c341d77b169771bf33c976018b9db2119b89"
+
+
+def checkpoint_hold():
+    # Keep one authority for unspent allocations, including recoverable
+    # zero-runtime continuation failures on a different worker.
+    path = Path(__file__).resolve().parents[2] / "packages/db/src/progressive-checkpoint-authority.ts"
+    data = path.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == POLICY_SHA, "checkpoint policy changed")
+    body = data.decode().split("function unspentCheckpointHoldSql(): SQL {", 1)[1]
+    sql = body.split("return sql" + chr(96), 1)[1].split(chr(96) + ";", 1)[0]
+    require(sql.startswith("(checkpoint.state") and "$" not in sql, "unexpected policy")
+    return sql
+
+
+def retained_checkpoint_sql():
+    return f"""NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions checkpoint
+        LEFT JOIN progressive_cfd_evidence source_receipt ON source_receipt.attempt_token=checkpoint.source_attempt_token
+        LEFT JOIN result_attempts source_result ON source_result.id=source_receipt.result_attempt_id
+        WHERE (checkpoint.source_engine_job_id=j.id::text OR source_result.sim_job_id=j.id)
+        AND (checkpoint.state IS NULL OR checkpoint.state NOT IN ('consumed','exhausted') OR {checkpoint_hold()}))"""
+
+
+def released_child_sql(ref):
+    # A mere historical parent link must not keep scratch forever. Match
+    # both the parent and the engine checkpoint edge. Unsettled children,
+    # including a terminal child still waiting for ingestion, remain owners.
+    settled = """o.status IN ('cancelled','failed','done') AND o."ingestedAt" IS NOT NULL
+            AND o."finishedAt" IS NOT NULL AND o.ingest_lease_token IS NULL
+            AND NOT EXISTS (SELECT FROM progressive_cfd_attempts child
+                            WHERE child.sim_job_id=o.id AND child.outcome='running')"""
+    return f"""NOT EXISTS (SELECT FROM sim_jobs o WHERE o.parent_job_id=j.id AND ({settled}) IS NOT TRUE)
+        AND NOT EXISTS (SELECT FROM sim_jobs o WHERE
+             CASE WHEN octet_length({ref})<=36 THEN {ref} ELSE NULL::text END =j.id::text
+             AND ({settled}) IS NOT TRUE)"""
+
+
 def locked_sql(pairs, hub):
     # Terminal jobs are allowed to keep their already delivered attempts.
     # An expired/cancelled promise alone is never permission to discard work.
@@ -93,7 +130,12 @@ def locked_sql(pairs, hub):
             AND j.request_payload#>>'{{remoteProgressiveExecution,scope,generationId}}'='{GENERATION}'
             AND j.request_payload#>>'{{remoteProgressiveExecution,scope,epochId}}'='{N["CURRENT"]}'
             AND NOT COALESCE(j.strip_report ?| ARRAY['workerRetirement','historicalRawFiles','terminalRanks',
-                    'postCloseRanks','closedProcessorFileRead','closedProgressiveSiblingFiles'],false)
+                    'postCloseRanks','closedProcessorFileRead'],false)
+            AND (NOT COALESCE(j.strip_report?'closedProgressiveSiblingFiles',false) OR
+                 (j.engine_state='cancelled' AND j.strip_report#>>'{{closedProgressiveSiblingFiles,complete}}'='true'
+                  AND j.strip_report#>>'{{closedProgressiveSiblingFiles,outcome}}'='signed-sibling-working-files'
+                  AND j.strip_report#>>'{{closedProgressiveSiblingFiles,preservedSolver,linkedContinuation}}' IS NULL
+                  AND j.strip_report#>>'{{closedProgressiveSiblingFiles,verifiedArchives}}'=j.completed_cases::text))
             AND (SELECT count(*) FROM progressive_worker_reports t WHERE t.sim_job_id=j.id
                 AND t.stopped_engine_job_id=j.id::text AND t.assignment_signature=c.signature)=1
             AND NOT EXISTS (SELECT FROM progressive_worker_reports t WHERE t.sim_job_id=j.id AND
@@ -104,15 +146,14 @@ def locked_sql(pairs, hub):
                 (t.completed_at IS NULL OR t.claim_expires_at>now()))"""
     ref = "o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'"
     return f"""WITH chosen(id,signature) AS {selection(pairs)}
-        SELECT j.id,j.engine_state,j.completed_cases,p.id FROM chosen c JOIN sim_jobs j ON j.id=c.id {joins}
+        SELECT j.id,j.engine_state,j.completed_cases,p.id,
+            COALESCE(j.strip_report->'closedProgressiveSiblingFiles', 'null'::jsonb) FROM chosen c JOIN sim_jobs j ON j.id=c.id {joins}
         WHERE {status} AND {role} AND j.engine_job_id=j.id::text AND j.completed_cases>0
         AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL AND j.ingest_lease_token IS NULL
         AND p.registered_solver_id='{N["SOLVER"]}' AND p.status IN ('cancelled','expired')
         AND NOT EXISTS (SELECT FROM sim_jobs o WHERE o.id<>j.id AND o.engine_job_id=j.id::text)
-        AND NOT EXISTS (SELECT FROM sim_jobs o WHERE o.parent_job_id=j.id)
-        AND NOT EXISTS (SELECT FROM sim_jobs o WHERE
-             CASE WHEN octet_length({ref})<=36 THEN {ref} ELSE NULL::text END =j.id::text)
-        AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions x WHERE x.source_engine_job_id=j.id::text)
+        AND {released_child_sql(ref)}
+        AND {retained_checkpoint_sql() if hub else "NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions x WHERE x.source_engine_job_id=j.id::text)"}
         AND NOT EXISTS (SELECT FROM progressive_historical_raw_archives x WHERE x.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM progressive_cfd_attempts x WHERE x.sim_job_id=j.id AND x.outcome='running')
         AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines x WHERE x.sim_job_id=j.id)
@@ -207,9 +248,9 @@ def snapshot(query, pairs, hub):
     held = {}
     ready = {}
     for line in query(locked_sql(pairs, hub)):
-        job, engine, count, promise = line.split("|")
+        job, engine, count, promise, sibling = line.split("|", 4)
         require(job not in ready and 0 < int(count) <= 64, "unexpected execution")
-        ready[job] = [engine, int(count), promise, []]
+        ready[job] = [engine, int(count), promise, [], json.loads(sibling)]
     for j, _ in pairs:
         if j not in ready:
             held[j] = "hub-owner" if hub else "worker-owner"
@@ -218,7 +259,7 @@ def snapshot(query, pairs, hub):
         for line in query(points_sql(selected, hub)):
             job, item = line.split("|", 1)
             ready[job][3].append(json.loads(item))
-    for job, (_, count, _, points) in list(ready.items()):
+    for job, (_, count, _, points, _) in list(ready.items()):
         if count != len(points) or any(len({p[k] for p in points}) != count
                                       for k in ("remote", "id", "upload", "point")):
             held[job] = "hub-archives" if hub else "worker-archives"
@@ -288,7 +329,7 @@ def cloud_check(groups):
     require(proc.returncode == 0, "cloud reader unavailable")
     result = json.loads(proc.stdout)
     require(set(result) == set(groups), "cloud reader incomplete")
-    for job, (_, _, _, points) in groups.items():
+    for job, (_, _, _, points, _) in groups.items():
         assets = [x for point in points for x in (point, point["history"]) if x]
         if result[job].get("error"):
             continue
@@ -481,7 +522,7 @@ def save_journal(journal, receipt):
     N["sync_directory"](journal.parent)
 
 
-def retire(volume, job, engine, points, source, live, lease, apply, expected):
+def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None):
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
     root, sub = position(volume, job)
@@ -507,7 +548,14 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected):
             require(state["state"] == engine and state["active_pids"] == [] and state["completed_cases"] == len(points),
                     "unsettled engine")
             require(read(root / "request.json", job)["execution_id"] == job, "execution identity")
-            require(set(os.listdir(root)) <= {"cases", "meshes", "cancelled", ".execute.lock", ".execution-owner.json",
+            extra = set()
+            if sibling is not None:
+                extra = {"closed_progressive_sibling_files.complete.json", "closed_progressive_sibling_files.intent.json"}
+                done = read(root / "closed_progressive_sibling_files.complete.json", job)
+                require(done["plan"] == sibling["planSha256"] and done["files"] == sibling["files"]
+                        and done["bytes"] == sibling["bytes"] and done["preservedSolver"] == sibling["preservedSolver"]
+                        and "linkedContinuation" not in done["preservedSolver"], "changed sibling proof")
+            require(set(os.listdir(root)) <= extra | {"cases", "meshes", "cancelled", ".execute.lock", ".execution-owner.json",
                     ".publication.lock", ".stripped.json", "request.json", "runtime.json", "status.json", "result.json",
                     "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
                     "closed_progressive_duplicate_files.intent.json"}, "unknown top-level source")
@@ -583,7 +631,7 @@ def remote(pairs, hub, proofs, plans):
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job]])
                 points = compare(job, hub[job], worker[job])
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
-                              apply, plans[job] if apply else None)
+                              apply, plans[job] if apply else None, worker[job][4])
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
                 held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
                 continue
@@ -652,6 +700,7 @@ def controller():
         plans = {x[0]: x[2] for x in values}
     source = Path(__file__).read_text().split("# operator entry point\n")[0]
     source = source.replace("exec(shared_code(), N)", "exec(" + repr(shared_code()) + ", N)", 1)
+    source = source.replace("def checkpoint_hold():", "def checkpoint_hold():\n    return " + repr(checkpoint_hold()), 1)
     groups = []
     with database(True) as query:
         for i in range(0, len(pairs), 12):

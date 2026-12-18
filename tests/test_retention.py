@@ -6499,6 +6499,13 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
                    "solver_evidence_incomplete_quarantines", "result_media", "valid_for_polar IS NOT FALSE"))
         proof = m["points_sql"]([[job, sig]], hub)
         assert ("b.generation=u.generation" if hub else "w.assignment_signature=c.signature") in proof
+        assert "child.outcome='running'" in sql and "o.ingest_lease_token IS NULL" in sql
+        if hub:
+            assert "checkpoint.state NOT IN ('consumed','exhausted')" in sql
+            assert "retained_unit.active_seconds < retained_unit.active_budget_seconds" in sql
+            assert "source_result.sim_job_id=j.id" in sql
+        else:
+            assert "signed-sibling-working-files" in sql and "x.source_engine_job_id=j.id::text" in sql
     with pytest.raises(ValueError):
         m["roster"]([[job, sig], [job, sig]])
     root = tmp_path / "jobs" / job
@@ -6543,6 +6550,13 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     args = (tmp_path, job, "cancelled", {("c1", -2): p}, sig, set(), lambda: True)
     def check(apply=False, expected=None):
         return m["retire"](*args, apply, expected)
+    sibling = {"planSha256": "c" * 64, "files": 4, "bytes": 157, "preservedSolver": {}}
+    marker = _write_json(root / "closed_progressive_sibling_files.complete.json", {
+        "job_id": job, "plan": sibling["planSha256"], "files": 4, "bytes": 157, "preservedSolver": {}})
+    assert m["retire"](*args, False, None, sibling)["plan"]
+    with pytest.raises(ValueError, match="changed sibling proof"):
+        m["retire"](*args, False, None, dict(sibling, files=5))
+    marker.unlink()
     plan = check()
     original = manifest.read_bytes()
     manifest.write_bytes(b"{}")
