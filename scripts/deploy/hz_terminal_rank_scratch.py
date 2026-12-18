@@ -375,8 +375,11 @@ def _point(tree, root, proof, reported, declared):
              and type(remote["storedByteSize"]) is int and remote["storedByteSize"] > 0
              and type(remote["storedSha256"]) is str and custody.SHA.fullmatch(remote["storedSha256"]),
              "ordinary custody differs from the exact signed point")
+    # This path admits only instantaneous images. The shared validator
+    # keys declarations by field, media kind and role for every method.
+    instantaneous = {(field, "image", "instantaneous"): path for field, path in declared.items()}
     case, post, bundled = ordinary._checked_point_manifest(
-        root, relative, proof, reported, declared, raw,
+        root, relative, proof, reported, instantaneous, raw,
         remote["storedByteSize"], remote["storedSha256"])
     _require(len(post.parts) == 3 and custody.CASE.fullmatch(str(post))
              and len(relative.parts) == 4 and relative.parts[2] == post.name[len("transient_"):]

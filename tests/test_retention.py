@@ -1460,7 +1460,10 @@ def _assert_startup_only_sibling_retention(root, proofs, readbacks, duplicates, 
     refused(linked_continuation="another/job", match="explicit ordinary sibling scope")
     refused(include_working_paths=True, match="explicit ordinary sibling scope")
     refused(preserve_solver="cases/foil/transient_a3", match="next sibling")
-    refused(proof_list=proofs[:1], match="inventory differ")
+    # Only the second angle has an empty image inventory. Without its
+    # URANS proof the result must fail the stricter ordinary image check.
+    refused(proof_list=proofs[:1], match="point has no instantaneous image inventory")
+    refused(proof_list=proofs[1:], match="inventory differ")
     refused(proof_list=[{k: v for k, v in p.items() if k != "keepMedia"} for p in proofs], match="ordinary named URANS")
     refused(proof_list=[dict(p, regime="rans") for p in proofs], match="ordinary named URANS")
     refused(proof_list=[dict(p, historicalRaw={"original": True}) for p in proofs], match="ordinary named URANS")
