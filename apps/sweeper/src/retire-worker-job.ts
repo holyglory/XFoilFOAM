@@ -2,6 +2,8 @@
 import { createClient } from "@aerodb/db";
 import { retireClosedWorkerJob } from "./worker-retirement";
 import { FileRetentionHold } from "./retention-files";
+import { channel } from "node:diagnostics_channel";
+import { ArchiveAdmissionBusy } from "./registered-retention-owner";
 
 const [mode, job, plan, ...other] = process.argv.slice(2);
 if (!job || !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "") ||
@@ -11,6 +13,24 @@ if (!job || !["--preview", "--apply", "--recover", "--release"].includes(mode ??
 const action = mode === "--preview" ? "preview" : mode === "--recover" ? "recover" : "apply";
 const client = createClient({ max: 2, connection: { application_name: "closed-worker-retirement",
   ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } });
+// Only retain fixed categories. Never retain signed URLs, stack traces or request objects.
+const started = performance.now();
+let route = "local", requests = 0, responses = 0, lastStatus: number | undefined, busy = 0;
+const begin = ({ request }: { request: { path: string } }) => {
+  ++requests;
+  route = request.path.includes("/retention-owner") ? "owner" :
+    request.path.includes("/evidence-uploads/") ? "evidence" : "other";
+};
+const headers = ({ response }: { response: { statusCode: number } }) => {
+  ++responses;
+  lastStatus = response.statusCode;
+  if (lastStatus === 503) ++busy;
+};
+const onRequest = (value: unknown) => begin(value as Parameters<typeof begin>[0]);
+const onResponse = (value: unknown) => headers(value as Parameters<typeof headers>[0]);
+const requestChannel = channel("undici:request:create"), headerChannel = channel("undici:request:headers");
+requestChannel.subscribe(onRequest);
+headerChannel.subscribe(onResponse);
 try {
   const receipt = await retireClosedWorkerJob(client.db, job, {
     action, ...(mode === "--release" ? { ordinaryPlan: plan } : { plan }),
@@ -20,12 +40,18 @@ try {
   console.log(JSON.stringify(receipt));
 } catch (error) {
   // Do not log request errors or SQL with payloads, bindings, signed links or credentials.
-  const reason = error instanceof FileRetentionHold ? error.message :
+  const reason = error instanceof ArchiveAdmissionBusy ? "Archive admission busy" :
+    error instanceof FileRetentionHold ? error.message :
     error instanceof Error && /^[a-zA-Z0-9 ,.-]{1,140}$/.test(error.message) ? error.message : "custody check failed";
   const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
   console.error(JSON.stringify({ job, status: "held", reason,
+    elapsedMs: Math.round(performance.now() - started), route, requests, responses, busy, lastStatus,
+    failure: error instanceof ArchiveAdmissionBusy ? "busy" : error instanceof FileRetentionHold ? "native" :
+      error instanceof Error && ["TimeoutError","AbortError","TypeError"].includes(error.name) ? error.name : "verification",
     ...(cause?.code && /^[0-9A-Z]{5}$/.test(cause.code) ? { database: cause.code } : {}) }));
   process.exitCode = 1;
 } finally {
+  requestChannel.unsubscribe(onRequest);
+  headerChannel.unsubscribe(onResponse);
   await client.sql.end();
 }
