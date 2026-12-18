@@ -311,16 +311,19 @@ R14 = [
       "precalc-default-skips-duplicate-initializer")),
     ("engine", "precalc-transients", "tests.test_ladder_gate_regression",
      "test_default_precalc_march_launches_real_per_angle_transients_and_archives[{variant}]",
-     ("successful-initializers", "watchdog-fallback", "sigfpe-fallback")),
+     tuple(f"{fidelity}-{case}" for fidelity in ("precalc", "full")
+           for case in ("successful-initializers", "watchdog-fallback", "sigfpe-fallback", "native-rank-sigfpe-fallback"))),
     ("engine", "precalc-prior-generations", "tests.test_ladder_gate_regression",
      "test_default_precalc_march_refuses_prior_generations_without_mutation[{variant}]",
-     ("root-time", "rank-time", "collated-rank-time", "root-force-history", "transient-time", "angle-evidence")),
+     tuple(f"{fidelity}-{case}" for fidelity in ("precalc", "full")
+           for case in ("root-time", "rank-time", "collated-rank-time", "root-force-history", "transient-time", "angle-evidence"))),
     ("engine", "precalc-next-angle-contamination", "tests.test_ladder_gate_regression",
      "test_default_precalc_march_refuses_contamination_before_next_angle[{variant}]",
      ("root-force-history", "next-transient-time", "next-angle-evidence", "rank-time")),
     ("engine", "precalc-failed-evidence", "tests.test_ladder_gate_regression",
      "test_default_precalc_march_keeps_failed_evidence_ineligible[{variant}]",
-     ("mpi136", "isolation-collision", "sparse-frames")),
+     tuple(f"{fidelity}-{case}" for fidelity in ("precalc", "full")
+           for case in ("mpi136", "isolation-collision", "sparse-frames"))),
     ("engine", "watchdog-marker", "tests.test_divergence_watchdog", "test_check_and_condemn_kills_case_and_writes_truthful_marker[{variant}]", _force_filenames),
     ("engine", "watchdog-stale", "tests.test_divergence_watchdog", "test_stale_coefficient_segments_are_ignored[{variant}]", _force_filenames),
     ("engine", "watchdog-restart", "tests.test_divergence_watchdog", "test_watchdog_restart_generation_resets_verdict_and_never_borrows_old[{variant}]", _force_stems),

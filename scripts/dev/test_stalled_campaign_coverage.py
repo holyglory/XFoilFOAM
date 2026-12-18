@@ -264,17 +264,18 @@ R14_CASES = [
                       "precalc-explicit-init-worker-cap", "precalc-explicit-init-no-worker-cap", "precalc-short-profile",
                       "precalc-primary-rans-uncapped", "precalc-single-angle", "precalc-repeated-angle",
                       "precalc-default-skips-duplicate-initializer")],
-    *[("engine", f"r14-{guard}-{variant}", "tests.test_ladder_gate_regression", f"{name}[{variant}]")
+    *[("engine", f"r14-{guard}-{prefix}{variant}", "tests.test_ladder_gate_regression", f"{name}[{prefix}{variant}]")
       for guard, name, variants in (
           ("precalc-transients", "test_default_precalc_march_launches_real_per_angle_transients_and_archives",
-           ("successful-initializers", "watchdog-fallback", "sigfpe-fallback")),
+           ("successful-initializers", "watchdog-fallback", "sigfpe-fallback", "native-rank-sigfpe-fallback")),
           ("precalc-prior-generations", "test_default_precalc_march_refuses_prior_generations_without_mutation",
            ("root-time", "rank-time", "collated-rank-time", "root-force-history", "transient-time", "angle-evidence")),
           ("precalc-next-angle-contamination", "test_default_precalc_march_refuses_contamination_before_next_angle",
            ("root-force-history", "next-transient-time", "next-angle-evidence", "rank-time")),
           ("precalc-failed-evidence", "test_default_precalc_march_keeps_failed_evidence_ineligible",
            ("mpi136", "isolation-collision", "sparse-frames")),
-      ) for variant in variants],
+      ) for prefix in (("",) if guard == "precalc-next-angle-contamination" else ("precalc-", "full-"))
+      for variant in variants],
     *[("engine", f"r14-{guard}-{filename}", module, f"{name}[{filename}]")
       for module, guard, name in (
           ("tests.test_divergence_watchdog", "watchdog-marker", "test_check_and_condemn_kills_case_and_writes_truthful_marker"),
