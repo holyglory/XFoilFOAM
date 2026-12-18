@@ -491,6 +491,28 @@ const LEGACY_SELECTED_ADMISSION_CUTOFF = "2026-12-16T16:52:20Z";
 const LEGACY_SELECTED_ADMISSION_ERROR = "Selected media recovery refused: solver admission is busy";
 const LEGACY_SELECTED_ADMISSION_RESUME = "legacy_admission_resume";
 
+interface LegacySelectedEmptyScalePin {
+  kind: "claim-created-v1-retained-six" | "claim-created-unactivated-v1-empty-v2";
+  extentOrigin: "signed-preflight" | "claim-created";
+  claimedAt: string;
+  blockedAt: string;
+  cohort: Record<string, unknown>[];
+  activeScales: Record<string, unknown>[];
+  extents: Record<string, unknown>[];
+}
+
+function legacySelectedExtentPins(rows: readonly Record<string,unknown>[]) {
+  return rows.map(({extent,...owner})=>{
+    if (!extent || typeof extent!=='object' || Array.isArray(extent))
+      throw new Error("Selected media recovery refused: legacy admission extent pin is invalid");
+    // The existing renderer upserts unchanged extents and touches updatedAt.
+    // Every content/ownership column, including id and createdAt, stays pinned;
+    // the dry-run/apply CAS additionally includes the full observed rows.
+    const {updatedAt:_updatedAt,...content}=extent as Record<string,unknown>;
+    return {...owner,extent:content};
+  });
+}
+
 export interface LegacySelectedMediaRow extends Record<string, unknown> {
   id: string;
   field: typeof ALL_IMAGE_FIELDS[number];
@@ -637,6 +659,75 @@ async function selectedMediaScales(db: DB, context: Pick<SelectedMediaContext, '
       !Number.isFinite(scale.vmin) || !Number.isFinite(scale.vmax) || Number(scale.vmin)>Number(scale.vmax)))
     throw new Error("Selected media recovery refused: active scale proof is invalid");
   return scales;
+}
+
+/** Compatibility proof for two historical claims that had no scale to pin.
+ * This never activates a scale or replaces an earlier pin. Source signatures
+ * use the renderer's existing 24-hex extent digest and exact zero-based policy.
+ * Keep timestamp comparisons in PostgreSQL: receipt JSON retains microseconds. */
+async function legacySelectedEmptyScalePin(db: DB, context: Pick<SelectedMediaContext, 'resultId' | 'resultAttemptId' | 'evidenceSignature'>,
+  lineage: Pick<LegacySelectedEmptyScalePin, 'kind' | 'extentOrigin' | 'claimedAt' | 'blockedAt'>): Promise<LegacySelectedEmptyScalePin> {
+  const refuse=():never=>{throw new Error("Selected media recovery refused: legacy admission empty scale lineage changed");};
+  if (!['claim-created-v1-retained-six','claim-created-unactivated-v1-empty-v2'].includes(lineage.kind) ||
+      !['signed-preflight','claim-created'].includes(lineage.extentOrigin) ||
+      ![lineage.claimedAt,lineage.blockedAt].every(value=>typeof value==='string' && Number.isFinite(Date.parse(value)))) refuse();
+  const observedExtents=await db.execute(sql`SELECT to_jsonb(extent) AS extent,
+      extent."createdAt">=${lineage.claimedAt}::timestamptz AND extent."createdAt"<=${lineage.blockedAt}::timestamptz AS created_in_claim,
+      extent.airfoil_id=cell.airfoil_id AND extent.simulation_preset_revision_id=cell.simulation_preset_revision_id AS owns_setup
+    FROM result_field_extents extent JOIN results cell ON cell.id=extent.result_id
+    WHERE extent.result_attempt_id=${context.resultAttemptId}::uuid AND extent.render_profile_key='default:v1:zoom2'
+    ORDER BY extent.field LIMIT ${ALL_IMAGE_FIELDS.length+1} FOR SHARE OF extent`);
+  if (lineage.extentOrigin==='claim-created' && observedExtents.some(row=>row.created_in_claim!==true)) refuse();
+  const extents=observedExtents.map(({created_in_claim:_createdInClaim,...row})=>row);
+  if (extents.length!==ALL_IMAGE_FIELDS.length || !ALL_IMAGE_FIELDS.every(field=>extents.filter(row=>
+      (row.extent as Record<string,unknown>).field===field).length===1) || extents.some(row=>{
+    const extent=row.extent as Record<string,unknown>;
+    return row.owns_setup!==true || extent.result_id!==context.resultId || extent.result_attempt_id!==context.resultAttemptId ||
+      extent.evidence_sha256!==context.evidenceSignature.slice(-64) || !Number.isSafeInteger(extent.finite_count) || Number(extent.finite_count)<=0 ||
+      !Number.isFinite(extent.vmin) || !Number.isFinite(extent.vmax) || Number(extent.vmin)>Number(extent.vmax);
+  })) refuse();
+  const rows=await db.execute(sql`SELECT to_jsonb(scale) AS scale,
+      scale."createdAt">=${lineage.claimedAt}::timestamptz AND scale."createdAt"<=${lineage.blockedAt}::timestamptz AS created_in_claim,
+      scale."activatedAt">=scale."createdAt" AND scale."activatedAt"<=${lineage.blockedAt}::timestamptz AS activated_in_claim,
+      scale."createdAt">${lineage.blockedAt}::timestamptz AND scale."activatedAt">=scale."createdAt" AS activated_later,
+      scale."createdAt">=(SELECT extent."createdAt" FROM result_field_extents extent
+        WHERE extent.result_attempt_id=${context.resultAttemptId}::uuid AND extent.field=scale.field
+          AND extent.render_profile_key='default:v1:zoom2') AS extent_precedes_scale
+    FROM field_color_scales scale JOIN results cell ON cell.airfoil_id=scale.airfoil_id
+      AND cell.simulation_preset_revision_id=scale.simulation_preset_revision_id
+    WHERE cell.id=${context.resultId}::uuid AND scale.render_profile_key='default:v1:zoom2'
+    ORDER BY scale.version,scale.field LIMIT ${ALL_IMAGE_FIELDS.length*2+1} FOR SHARE OF scale`);
+  const retained=lineage.kind==='claim-created-v1-retained-six';
+  const versions=retained?[1]:[1,2];
+  if (rows.length!==ALL_IMAGE_FIELDS.length*versions.length || !versions.every(version=>ALL_IMAGE_FIELDS.every(field=>
+      rows.filter(row=>{const scale=row.scale as Record<string,unknown>;return scale.field===field && scale.version===version;}).length===1))) refuse();
+  if (!retained && new Set(rows.filter(row=>(row.scale as Record<string,unknown>).version===1)
+      .map(row=>(row.scale as Record<string,unknown>).status)).size!==1) refuse();
+  for (const row of rows) {
+    const scale=row.scale as Record<string,unknown>;
+    const extent=extents.find(item=>(item.extent as Record<string,unknown>).field===scale.field)!.extent as Record<string,unknown>;
+    const sequential=['velocity_magnitude','turbulent_kinetic_energy','turbulent_viscosity'].includes(String(scale.field));
+    const bound=sequential?Math.max(0,Number(extent.vmax)):Math.max(Math.abs(Number(extent.vmin)),Math.abs(Number(extent.vmax)));
+    const vmax=bound>0?bound:1e-12;
+    const signature=analysisContentHash([{resultId:context.resultId,field:scale.field,min:extent.vmin,max:extent.vmax,
+      evidenceSha256:extent.evidence_sha256}]).slice(0,24);
+    if (row.extent_precedes_scale!==true || scale.vmin!==(sequential?0:-vmax) || scale.vmax!==vmax ||
+        scale.scale_policy!==(sequential?'sequential_zero':'diverging_zero') || scale.evidence_signature!==signature) refuse();
+    if (scale.version===1) {
+      if (row.created_in_claim!==true) refuse();
+      if (retained) {
+        if (row.activated_in_claim!==true || scale.active!==true || scale.status!=='active' ||
+            scale.failure_reason!==null || scale.render_attempts!==0) refuse();
+      } else if (scale.active!==false || scale.activatedAt!==null || !(
+        scale.status==='rebalancing' && scale.failure_reason===null && scale.render_attempts===0 ||
+        scale.status==='failed' && scale.failure_reason===LEGACY_SELECTED_ADMISSION_ERROR && scale.render_attempts===1)) refuse();
+    } else if (row.activated_later!==true || scale.active!==true || scale.status!=='active' ||
+        scale.failure_reason!==null || scale.render_attempts!==0) refuse();
+  }
+  const activeScales=await selectedMediaScales(db,context);
+  if (activeScales.length!==ALL_IMAGE_FIELDS.length || !ALL_IMAGE_FIELDS.every(field=>activeScales.filter(scale=>
+      scale.field===field && scale.version===(retained?1:2)).length===1)) refuse();
+  return {...lineage,cohort:rows.map(row=>row.scale as Record<string,unknown>),activeScales,extents:legacySelectedExtentPins(extents)};
 }
 
 async function appendSelectedMediaReceipt(db: DB, context: Pick<SelectedMediaContext, "repairId" | "resultId" | "resultAttemptId">,
@@ -844,7 +935,7 @@ export async function resumeLegacySelectedResultMediaRepair(db: DB, opts: {
         Number(terminal.updatedAt)>=running.claim_expires_at || Number(terminal.updatedAt)>=Date.parse(LEGACY_SELECTED_ADMISSION_CUTOFF))
       refuse('signed repair/claim lineage changed or the renderer expired');
     const scales=await selectedMediaScales(tx,context);
-    if (!Array.isArray(manifest.scales) || analysisContentHash(scales)!==analysisContentHash(manifest.scales))
+    if (!Array.isArray(manifest.scales) || manifest.scales.length>0 && analysisContentHash(scales)!==analysisContentHash(manifest.scales))
       refuse('original scale pins are incomplete or changed');
     const media=await tx.execute(sql`SELECT to_jsonb(media) AS media FROM result_media media
       WHERE media.result_attempt_id=${target.resultAttemptId}::uuid AND media.render_profile_key='default:v1:zoom2'
@@ -872,7 +963,30 @@ export async function resumeLegacySelectedResultMediaRepair(db: DB, opts: {
         !Number.isSafeInteger(extent.finite_count) || Number(extent.finite_count)<=0 ||
         !Number.isFinite(extent.vmin) || !Number.isFinite(extent.vmax) || Number(extent.vmin)>Number(extent.vmax);
     })) refuse('complete original field extents are unavailable');
-    const scopeSignature=analysisContentHash({history,repair,grant:grant.document,scales,media,extents});
+    let emptyScalePin:LegacySelectedEmptyScalePin|undefined;
+    if (manifest.scales.length===0) {
+      if (!Array.isArray(manifest.media) || manifest.media.length!==0 || !Array.isArray(manifest.extents) ||
+          manifest.extents.length!==0 && analysisContentHash(legacySelectedExtentPins(manifest.extents))!==analysisContentHash(legacySelectedExtentPins(extents)))
+        refuse('empty preflight must retain exact signed or claim-created extents and no older media');
+      emptyScalePin=await legacySelectedEmptyScalePin(tx,context,{
+        kind:retained.length===6?'claim-created-v1-retained-six':'claim-created-unactivated-v1-empty-v2',
+        extentOrigin:manifest.extents.length===0?'claim-created':'signed-preflight',
+        claimedAt:(started.repair as Record<string,unknown>).claimedAt as string,
+        blockedAt:(blocked.repair as Record<string,unknown>).updatedAt as string,
+      });
+      // Older media, another attempt's media, custom variants, and retained
+      // rows outside the signed claim interval cannot be overwritten by this
+      // compatibility path. Subsequent new rows still use the ordinary fence.
+      const observed=await tx.execute(sql`SELECT media.id,
+          media."createdAt">=${emptyScalePin.claimedAt}::timestamptz AND media."createdAt"<=${emptyScalePin.blockedAt}::timestamptz AS created_in_claim
+        FROM result_media media WHERE media.result_attempt_id=${target.resultAttemptId}::uuid OR
+          media.color_scale_id IN (${sql.join(emptyScalePin.cohort.map(scale=>sql`${scale.id}::uuid`),sql`,`)})
+        ORDER BY media.id LIMIT ${ALL_IMAGE_FIELDS.length+1} FOR SHARE OF media`);
+      if (observed.length!==retained.length || observed.some(row=>row.created_in_claim!==true || !retained.some(prior=>prior.id===row.id)))
+        refuse('empty preflight media has unrelated or older scale ownership');
+    }
+    const scopeSignature=analysisContentHash({history,repair,grant:grant.document,scales,media,extents,
+      ...(emptyScalePin?{emptyScalePin}:{})});
     if (opts.mode==='apply') {
       if (opts.expectedSignature!==scopeSignature) refuse('preview changed before byte-verified resume');
       const restored=await tx.update(resultMediaSelectedRecoveryGrants).set({attemptCount:0,updatedAt:sql`clock_timestamp()`})
@@ -883,9 +997,10 @@ export async function resumeLegacySelectedResultMediaRepair(db: DB, opts: {
       if (restored.length!==1 || resumed.length!==1) refuse('lost its original allowance or repair');
       await appendSelectedMediaReceipt(tx,context,'started',recoveryReceiptId,{kind:SELECTED_MEDIA_RECOVERY_KIND,
         phase:LEGACY_SELECTED_ADMISSION_RESUME,scopeSignature,blockedReceiptId:receipt('blocked').id,
-        blockedSignature:receipt('blocked').signature,retainedMedia:retained,additionalAttemptsSpent:0});
+        blockedSignature:receipt('blocked').signature,retainedMedia:retained,additionalAttemptsSpent:0,
+        ...(emptyScalePin?{emptyScalePin}:{})});
     }
-    return {scopeSignature,retainedMedia:retained};
+    return {scopeSignature,retainedMedia:retained,...(emptyScalePin?{emptyScalePin}:{})};
   });
 }
 
@@ -894,16 +1009,35 @@ export async function resumeLegacySelectedResultMediaRepair(db: DB, opts: {
 export async function legacySelectedResultMediaRepairMedia(db: DB, opts: {
   resultId:string; resultAttemptId:string; recoveryReceiptId:string;
 }): Promise<LegacySelectedMediaRow[]> {
-  const receipts=await db.execute(sql`SELECT payload,signature FROM result_media_recovery_receipts
-    WHERE recovery_receipt_id=${opts.recoveryReceiptId}::uuid AND result_id=${opts.resultId}::uuid
-      AND result_attempt_id=${opts.resultAttemptId}::uuid AND event='started'
-      AND payload->>'phase'=${LEGACY_SELECTED_ADMISSION_RESUME} LIMIT 2`);
+  const receipts=await db.execute(sql`SELECT resumed.payload,resumed.signature,
+      original.payload AS original_payload,original.signature AS original_signature
+    FROM result_media_recovery_receipts resumed JOIN result_media_recovery_receipts original
+      ON original.id=resumed.recovery_receipt_id AND original.event='before' AND original.repair_id=resumed.repair_id
+        AND original.result_id=resumed.result_id AND original.result_attempt_id=resumed.result_attempt_id
+    WHERE resumed.recovery_receipt_id=${opts.recoveryReceiptId}::uuid AND resumed.result_id=${opts.resultId}::uuid
+      AND resumed.result_attempt_id=${opts.resultAttemptId}::uuid AND resumed.event='started'
+      AND resumed.payload->>'phase'=${LEGACY_SELECTED_ADMISSION_RESUME} LIMIT 2`);
   if (!receipts.length) return [];
   const [receipt]=receipts;
-  const document=receipt.payload as {kind?:string;retainedMedia?:LegacySelectedMediaRow[]};
+  const document=receipt.payload as {kind?:string;retainedMedia?:LegacySelectedMediaRow[];emptyScalePin?:LegacySelectedEmptyScalePin};
+  const original=receipt.original_payload as {kind?:string;manifest?:{scales?:unknown[];media?:unknown[];extents?:Record<string,unknown>[]}};
   if (receipts.length!==1 || analysisContentHash(receipt.payload)!==receipt.signature || document.kind!==SELECTED_MEDIA_RECOVERY_KIND ||
-      !Array.isArray(document.retainedMedia) || ![0,6].includes(document.retainedMedia.length))
+      analysisContentHash(receipt.original_payload)!==receipt.original_signature || original.kind!==SELECTED_MEDIA_RECOVERY_KIND ||
+      !Array.isArray(original.manifest?.scales) || !Array.isArray(document.retainedMedia) || ![0,6].includes(document.retainedMedia.length) ||
+      (original.manifest.scales.length===0)!==(document.emptyScalePin!==undefined))
     throw new Error("Selected media recovery refused: legacy admission resume pin is invalid");
+  if (document.emptyScalePin!==undefined) {
+    const context=await selectedMediaContext(db,opts);
+    const pin=document.emptyScalePin;
+    if (!pin || !Array.isArray(original.manifest?.media) || original.manifest.media.length!==0 ||
+        !Array.isArray(original.manifest.extents) || !(pin.extentOrigin==='claim-created' && original.manifest.extents.length===0 ||
+          pin.extentOrigin==='signed-preflight' && analysisContentHash(legacySelectedExtentPins(original.manifest.extents))===analysisContentHash(pin.extents)) ||
+        (pin.kind==='claim-created-v1-retained-six'?6:0)!==document.retainedMedia.length ||
+        analysisContentHash(await legacySelectedEmptyScalePin(db,context,{
+          kind:pin.kind,extentOrigin:pin.extentOrigin,claimedAt:pin.claimedAt,blockedAt:pin.blockedAt,
+        }))!==analysisContentHash(pin))
+      throw new Error("Selected media recovery refused: legacy admission empty scale pin changed");
+  }
   for (const prior of document.retainedMedia) {
     const [row]=await db.execute(sql`SELECT to_jsonb(media) AS media FROM result_media media
       WHERE id=${prior.id}::uuid AND result_id=${opts.resultId}::uuid AND result_attempt_id=${opts.resultAttemptId}::uuid FOR SHARE OF media`);
