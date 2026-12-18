@@ -65,6 +65,12 @@ class JobStore:
         except ValueError:
             return False
 
+    def has_submission_cancellation(self, job_id: str) -> bool:
+        try:
+            return (self.submission_dir(job_id) / ".submission-cancelled.json").is_file()
+        except ValueError:
+            return False
+
     def case_dir(self, job_id: str, slug: str) -> Path:
         return self.cases_dir(job_id) / slug
 

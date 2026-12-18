@@ -9,6 +9,7 @@ from .config import get_settings
 from .execution_stop import _namespace_identity, execution_stop_proof
 from .models import EngineIdentity
 from .storage import JobStore
+from .submission import submission_cancellation_engine
 
 
 def execute_worker_control(action: str, job_id: str, execution_pool: str, expected_engine: dict) -> dict:
@@ -21,7 +22,11 @@ def execute_worker_control(action: str, job_id: str, execution_pool: str, expect
         return {**response, "error": "Execution control belongs to another engine pool"}
     store = JobStore(settings)
     if not store.exists(job_id):
-        return {**response, "error": "Job is unavailable on this worker"}
+        try:
+            if submission_cancellation_engine(store, job_id) is None:
+                return {**response, "error": "Job is unavailable on this worker"}
+        except RuntimeError as error:
+            return {**response, "error": str(error)}
     owner = store.job_dir(job_id) / ".execution-owner.json"
     if owner.exists() and json.loads(owner.read_text()) != _namespace_identity():
         return {**response, "error": "Job belongs to another process namespace"}

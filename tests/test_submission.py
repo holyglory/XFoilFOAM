@@ -138,8 +138,13 @@ def test_unregistered_cancellation_requires_an_exact_route_and_blocks_delayed_re
     assert missing.value.code == "unregistered_execution_route_required"
     engine = EngineIdentity()
     assert fence_stable_submission(store, job_id, engine) == engine
+    assert not store.job_dir(job_id).exists()
+    receipt = json.loads((store.submission_dir(job_id) / ".submission-cancelled.json").read_text())
+    assert receipt["never_started"] is True
+    assert receipt["requested_engine"] == engine.model_dump(mode="json")
     assert store.read_request(job_id) is None and store.read_result(job_id) is None
-    assert store.read_status(job_id).state == JobState.cancelled
+    assert fence_stable_submission(store, job_id) == engine
+    assert not store.job_dir(job_id).exists()
     with pytest.raises(SubmissionError) as fenced:
         register_stable_submission(store, request, lambda *_: pytest.fail("Cancelled execution must not enqueue"))
     assert fenced.value.code == "execution_cancelled"

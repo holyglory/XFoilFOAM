@@ -86,7 +86,7 @@ from ..openfoam.dialects import (
 from ..postprocess.images import compute_field_extents, render_animations, render_contours, render_custom_field, render_mean_contours
 from ..retention import JobRetentionRefused, delete_job_dir, strip_job_dir
 from ..storage import JobStore
-from ..submission import SubmissionError, fence_stable_submission, register_stable_submission
+from ..submission import SubmissionError, fence_stable_submission, register_stable_submission, submission_cancellation_engine
 
 
 class StableCancellationRequest(BaseModel):
@@ -1486,15 +1486,23 @@ def create_app() -> FastAPI:
 
     @app.post("/jobs/{job_id}/execution-stop-proof")
     def job_execution_stop_proof(job_id: str) -> dict:
-        if not store.exists(job_id):
+        if not store.exists(job_id) and not store.has_submission_cancellation(job_id):
             raise HTTPException(status_code=404, detail="Job not found")
         from ..worker_control import request_worker_control
 
         status = store.read_status(job_id)
         request = store.read_request(job_id)
+        try:
+            submission_engine = submission_cancellation_engine(store, job_id)
+        except SubmissionError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+        if not store.exists(job_id) and submission_engine is None:
+            raise HTTPException(status_code=503, detail="Cancellation stop proof is unavailable")
         requested_engine = (
             status.requested_engine if status is not None and status.requested_engine is not None
             else request.expected_engine if request is not None and request.expected_engine is not None
+            else submission_engine
+            if submission_engine is not None
             else OPENCFD_2606_IDENTITY
         )
         try:
@@ -1519,6 +1527,7 @@ def create_app() -> FastAPI:
     @app.post("/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, cancellation: StableCancellationRequest | None = None) -> dict:
         fenced = False
+        fenced_engine: EngineIdentity | None = None
         if cancellation is not None and cancellation.expected_execution_pool is not None and cancellation.expected_engine is None:
             raise HTTPException(status_code=422, detail="Stable cancellation requires its exact engine identity")
         if cancellation is not None and cancellation.expected_engine is not None:
@@ -1528,34 +1537,36 @@ def create_app() -> FastAPI:
                     raise SubmissionError("engine_not_enabled", "The cancellation engine route is not enabled")
                 if cancellation.expected_execution_pool is not None and cancellation.expected_execution_pool != route.queue_name:
                     raise SubmissionError("execution_pool_mismatch", "Cancellation execution pool does not match its exact engine route")
-                fence_stable_submission(store, job_id, cancellation.expected_engine)
+                fenced_engine = fence_stable_submission(store, job_id, cancellation.expected_engine)
                 fenced = True
             except (SubmissionError, ValueError, UnsupportedEngineIdentity) as error:
                 raise HTTPException(status_code=error.status_code if isinstance(error, SubmissionError) else 422,
                                     detail={"code": error.code if isinstance(error, SubmissionError) else "invalid_execution_identity",
                                             "job_id": job_id, "message": str(error)}) from error
-        if not store.exists(job_id):
-            raise HTTPException(status_code=404, detail="Job not found")
-        from ..celery_app import celery_app
-        from ..worker_control import request_worker_control
-
         status_before_cancel = store.read_status(job_id)
         request_before_cancel = store.read_request(job_id)
         if not fenced and ((request_before_cancel is not None and request_before_cancel.execution_id is not None)
                 or store.has_stable_submission(job_id)):
             try:
-                fence_stable_submission(store, job_id)
+                fenced_engine = fence_stable_submission(store, job_id)
+                fenced = True
             except (SubmissionError, ValueError) as error:
                 raise HTTPException(status_code=error.status_code if isinstance(error, SubmissionError) else 422,
                                     detail={"code": error.code if isinstance(error, SubmissionError) else "invalid_execution_identity",
                                             "job_id": job_id, "message": str(error)}) from error
-        requested_engine = (
-            status_before_cancel.requested_engine
-            if status_before_cancel is not None and status_before_cancel.requested_engine is not None
-            else request_before_cancel.expected_engine
-            if request_before_cancel is not None and request_before_cancel.expected_engine is not None
-            else OPENCFD_2606_IDENTITY
-        )
+        if not store.exists(job_id) and not fenced:
+            raise HTTPException(status_code=404, detail="Job not found")
+        from ..celery_app import celery_app
+        from ..worker_control import request_worker_control
+
+        if fenced_engine is not None:
+            requested_engine = fenced_engine
+        elif status_before_cancel is not None and status_before_cancel.requested_engine is not None:
+            requested_engine = status_before_cancel.requested_engine
+        elif request_before_cancel is not None and request_before_cancel.expected_engine is not None:
+            requested_engine = request_before_cancel.expected_engine
+        else:
+            requested_engine = OPENCFD_2606_IDENTITY
         try:
             reaper_queue = get_openfoam_dialect(requested_engine).queue_name
         except UnsupportedEngineIdentity as exc:
@@ -1567,7 +1578,8 @@ def create_app() -> FastAPI:
                     "message": str(exc),
                 },
             ) from exc
-        store.mark_cancelled(job_id)
+        if store.exists(job_id):
+            store.mark_cancelled(job_id)
         reaper_results: list[dict] = []
         for _ in range(2):
             try:
@@ -1584,12 +1596,13 @@ def create_app() -> FastAPI:
             reaper_results.append(receipt if isinstance(receipt, dict) else {"error": str(receipt)})
         except Exception as exc:  # noqa: BLE001
             reaper_results.append({"error": f"post-revoke reaper failed: {exc}"})
-        status = store.read_status(job_id) or JobStatus(job_id=job_id, state=JobState.cancelled)
-        status.state = JobState.cancelled
-        status.phase = JobPhase.cancelled
-        status.message = "cancelled"
-        store.write_status(status)
-        store.terminalize_cancelled_result(job_id)
+        if store.exists(job_id):
+            status = store.read_status(job_id) or JobStatus(job_id=job_id, state=JobState.cancelled)
+            status.state = JobState.cancelled
+            status.phase = JobPhase.cancelled
+            status.message = "cancelled"
+            store.write_status(status)
+            store.terminalize_cancelled_result(job_id)
         final_reaper = reaper_results[-1] if reaper_results else None
         stop_proof = final_reaper.get("stop_proof") if isinstance(final_reaper, dict) else None
         execution_stopped = (

@@ -7,8 +7,11 @@ import hashlib
 import json
 from typing import Callable
 
-from .models import EngineIdentity, JobPhase, JobState, JobStatus, PolarRequest
+from .models import EngineIdentity, JobStatus, PolarRequest
 from .storage import JobStore
+
+
+_CANCELLED_RECEIPT = ".submission-cancelled.json"
 
 
 class SubmissionError(RuntimeError):
@@ -44,6 +47,37 @@ def _receipt(store: JobStore, job_id: str, state: str, **details) -> None:
         "version": 1, "job_id": job_id, "state": state,
         "recorded_at": datetime.now(timezone.utc).isoformat(), **details,
     }, sort_keys=True))
+
+
+def read_submission_cancellation(store: JobStore, job_id: str) -> dict | None:
+    try:
+        path = store.submission_dir(job_id) / _CANCELLED_RECEIPT
+    except ValueError:
+        return None
+    if not path.exists():
+        return None
+    try:
+        receipt = json.loads(path.read_text())
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("version") != 1
+            or receipt.get("job_id") != job_id
+            or receipt.get("state") != "cancelled"
+        ):
+            raise ValueError("invalid cancellation receipt")
+        return receipt
+    except (OSError, ValueError, TypeError) as error:
+        raise SubmissionError("submission_metadata_unavailable", "Cancellation receipt is unreadable", 503) from error
+
+
+def submission_cancellation_engine(store: JobStore, job_id: str) -> EngineIdentity | None:
+    receipt = read_submission_cancellation(store, job_id)
+    if receipt is None or receipt.get("never_started") is not True:
+        return None
+    try:
+        return EngineIdentity.model_validate(receipt["requested_engine"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise SubmissionError("submission_metadata_unavailable", "Never-started cancellation route is unreadable", 503) from error
 
 
 def register_stable_submission(store: JobStore, request: PolarRequest, enqueue: Callable[[str, PolarRequest], str],
@@ -101,11 +135,18 @@ def fence_stable_submission(store: JobStore, job_id: str, expected_engine: Engin
         directory = store.job_dir(job_id)
         request = store.read_request(job_id)
         status = store.read_status(job_id)
+        tombstone_engine = submission_cancellation_engine(store, job_id)
         # An implicit request is immutable. Use the actual route recorded at
         # registration, including jobs from a prior numerics revision.
         known_engine = request.expected_engine if request else None
         if known_engine is None and status is not None:
             known_engine = status.requested_engine
+        if request is None and status is None and tombstone_engine is not None:
+            if expected_engine is not None and tombstone_engine != expected_engine:
+                raise SubmissionError("execution_identity_conflict", "Cancellation engine does not match the recorded cancellation")
+            if directory.exists() and any(directory.iterdir()):
+                raise SubmissionError("submission_metadata_unavailable", "Never-started cancellation has unexpected execution artifacts", 503)
+            return tombstone_engine
         if known_engine is not None and expected_engine is not None and known_engine != expected_engine:
             raise SubmissionError("execution_identity_conflict", "Cancellation engine does not match the registered execution")
         if request is None and status is None:
@@ -116,9 +157,14 @@ def fence_stable_submission(store: JobStore, job_id: str, expected_engine: Engin
             if directory.exists() and any(directory.iterdir()):
                 raise SubmissionError("submission_metadata_unavailable", "Execution artifacts exist without a readable registration", 503)
             known_engine = expected_engine
-            store._write_json_atomic(directory / ".execution-not-started.json", json.dumps({"version": 1, "job_id": job_id}))
-            store.write_status(JobStatus(job_id=job_id, state=JobState.cancelled, phase=JobPhase.cancelled,
-                                        requested_engine=known_engine, message="cancelled before registration"))
+            _receipt(
+                store,
+                job_id,
+                "cancelled",
+                requested_engine=known_engine.model_dump(mode="json"),
+                never_started=True,
+            )
+            return known_engine
         elif request is None and not store.is_cancelled(job_id):
             raise SubmissionError("submission_metadata_unavailable", "Execution request is unavailable for cancellation routing", 503)
         if known_engine is None:

@@ -906,9 +906,10 @@ def test_stable_queued_cancellation_fences_replay_without_solver_evidence(client
 
     monkeypatch.setattr(store, "job_processes", inventory)
     from airfoilfoam import worker_control
-    monkeypatch.setattr(worker_control, "request_worker_control", lambda action, job_id, pool, engine: {
-        "stop_proof": execution_stop_proof(store, job_id),
-    })
+    def worker_control_receipt(action, job_id, _pool, _engine):
+        proof = execution_stop_proof(store, job_id)
+        return {"stop_proof": proof} if action == "reap" else proof
+    monkeypatch.setattr(worker_control, "request_worker_control", worker_control_receipt)
     request = {"execution_id": identity, "airfoil": {"name": "queued-n12", "coordinates": naca0012_selig_text}, "aoa": {"angles": [0]}, "expected_engine": OPENCFD_2606_IDENTITY.model_dump(mode="json")}
     if registered:
         submitted = client.post("/polars", json=request)
@@ -926,6 +927,16 @@ def test_stable_queued_cancellation_fences_replay_without_solver_evidence(client
     assert calls == ([identity] if registered else [])
     assert store.read_result(identity) is None
     assert not (store.job_dir(identity) / ".execution-owner.json").exists()
+    if not registered:
+        assert not store.job_dir(identity).exists()
+        cancellation_receipt = json.loads((store.submission_dir(identity) / ".submission-cancelled.json").read_text())
+        assert cancellation_receipt["never_started"] is True
+        if inventory_readable:
+            assert cancelled.json()["stop_proof"]["ownership_basis"] == "never_started_cancellation_fence"
+        replay_proof = client.post(f"/jobs/{identity}/execution-stop-proof")
+        assert replay_proof.status_code == 200
+        if inventory_readable:
+            assert replay_proof.json()["ownership_basis"] == "never_started_cancellation_fence"
 
 
 def test_cancel_terminalizes_partial_result_without_discarding_polars():
