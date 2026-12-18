@@ -9,6 +9,7 @@ from airfoilfoam.config import Settings
 from airfoilfoam.execution_stop import record_execution_owner
 from airfoilfoam.models import EngineIdentity, JobState, JobStatus
 from airfoilfoam.storage import JobStore
+from airfoilfoam.submission import fence_stable_submission
 
 
 def response(job_id="selected", pool="selected-pool", **changes):
@@ -94,6 +95,26 @@ def test_unreadable_inventory_never_becomes_a_stop_proof(tmp_path, monkeypatch):
     result = worker_control.execute_worker_control("inspect", "selected", "selected-pool", EngineIdentity().model_dump(mode="json"))
     assert result["receipt"]["execution_stopped"] is False
     assert "unavailable process inventory" in result["receipt"]["error"]
+
+
+def test_worker_control_accepts_a_minimal_never_started_submission_tombstone(tmp_path, monkeypatch):
+    settings = Settings(data_dir=tmp_path, celery_queue="selected-pool")
+    monkeypatch.setattr(worker_control, "get_settings", lambda: settings)
+    store = JobStore(settings)
+    job_id = "00000000-0000-4000-8000-000000000001"
+    engine = settings.engine_identity()
+    fence_stable_submission(store, job_id, engine)
+    assert not store.job_dir(job_id).exists()
+    monkeypatch.setattr(JobStore, "job_processes", lambda _store, identity, *, strict=False: [])
+
+    result = worker_control.execute_worker_control(
+        "inspect", job_id, "selected-pool", engine.model_dump(mode="json")
+    )
+
+    assert result["owner_matched"] is True
+    assert result["receipt"]["ownership_basis"] == "never_started_cancellation_fence"
+    assert result["receipt"]["execution_stopped"] is True
+    assert not store.job_dir(job_id).exists()
 
 
 @pytest.mark.parametrize("mismatch", ["pool", "engine", "namespace"])

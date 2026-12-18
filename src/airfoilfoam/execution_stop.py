@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .storage import JobStore
 from .models import JobState
+from .submission import submission_cancellation_engine
 
 
 def _namespace_identity() -> dict:
@@ -43,8 +44,14 @@ def execution_stop_proof(store: JobStore, job_id: str) -> dict:
         "fence": None,
         "ownership_basis": None,
     }
+    unstarted_tombstone = None
     if store.is_cancelled(job_id):
         proof["fence"] = "cancel_marker"
+        try:
+            unstarted_tombstone = submission_cancellation_engine(store, job_id)
+        except RuntimeError as error:
+            proof["error"] = str(error)
+            return proof
     else:
         terminal = store.read_result(job_id)
         if terminal is None or terminal.state not in {JobState.completed, JobState.failed, JobState.cancelled}:
@@ -52,6 +59,24 @@ def execution_stop_proof(store: JobStore, job_id: str) -> dict:
             return proof
         proof["fence"] = "terminal_result"
     try:
+        if unstarted_tombstone is not None and not store.job_dir(job_id).exists():
+            with (store.submission_dir(job_id) / ".submission.lock").open("a") as submission_lock:
+                try:
+                    fcntl.flock(submission_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    proof["error"] = "Submission cancellation fence is still being written"
+                    return proof
+                if submission_cancellation_engine(store, job_id) is None:
+                    proof["error"] = "Job has no exact never-started cancellation fence"
+                    return proof
+                proof["ownership_basis"] = "never_started_cancellation_fence"
+                proof["namespace_verified"] = True
+                proof["producer_stopped"] = True
+                proof["remaining"] = store.job_processes(job_id, strict=True)
+                proof["execution_stopped"] = not proof["remaining"]
+                if proof["remaining"]:
+                    proof["error"] = "Job child processes remain alive"
+            return proof
         with (store.job_dir(job_id) / ".execute.lock").open("a") as execution_lock:
             try:
                 fcntl.flock(execution_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
