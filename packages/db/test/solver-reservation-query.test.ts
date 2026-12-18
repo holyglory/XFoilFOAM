@@ -118,6 +118,27 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
     expect(counts.total).toBe(counts.unique);
     expect(Number(counts.total)).toBeGreaterThan(0);
     expect(Number(counts.total)).toBeLessThan(rows.length);
+
+    // Removing only a remote stop would silently reserve the CPU again.
+    // An obsolete assignment must retire both records in the same commit.
+    const [closed] = await transaction.execute(sql`
+      SELECT id FROM sim_jobs WHERE owner='worker' AND status='cancelled'
+      AND engine_state='cancelled' AND proof='worker' AND engine_kind='exact'`);
+    const reserved = async () => {
+      const [row] = await transaction.execute(sql`
+        SELECT ${closed.id}::uuid IN (${solverCpuReservedJobIdsSql()}) AS active`);
+      return row.active;
+    };
+    expect(await reserved()).toBe(false);
+    await transaction.execute(sql`DELETE FROM pg_temp.progressive_worker_reports
+      WHERE sim_job_id=${closed.id}::uuid`);
+    expect(await reserved()).toBe(true);
+    await transaction.execute(sql`DELETE FROM pg_temp.progressive_worker_submission_intents
+      WHERE sim_job_id=${closed.id}::uuid AND assignment_signature='owned-signature'`);
+    expect(await reserved()).toBe(false);
+    const [after] = await transaction.execute(sql`
+      SELECT count(*)::int AS total FROM (${solverCpuReservedJobIdsSql()}) remaining`);
+    expect(after.total).toBe(counts.total);
   });
 }, 30_000);
 

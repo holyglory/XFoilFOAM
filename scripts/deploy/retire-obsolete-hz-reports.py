@@ -151,7 +151,7 @@ def bind_guard(table):
             "public.hz_retire_90327c7b_report()") + ";\n", install + ";\n" + unchanged)
 
 
-def purge_sql(identities, commit):
+def purge_sql(identities, commit, *, reservations_only=False):
     """Use a transaction-private delete rule only for the exact locked jobs.
 
     The normal immutable rule is verified at both boundaries. There is no
@@ -221,6 +221,18 @@ def purge_sql(identities, commit):
                   "progressive_remote_reports", "progressive_historical_raw_archives"):
         sql += assertion(f"NOT EXISTS (SELECT FROM {table} JOIN old_ids o ON o.id=sim_job_id)",
                          "retained identity in " + table)
+    if reservations_only:
+        sql += assertion("""NOT EXISTS (SELECT FROM progressive_worker_reports
+            WHERE sim_job_id IN (SELECT id FROM old_ids))""", "reports remain on reservation")
+    # solverCpuReservedJobIdsSql treats an intent without its stop as live.
+    # Remove the matching obsolete intent in the same transaction as the stop.
+    sql += """DELETE FROM progressive_worker_submission_intents i USING old_ids o, retirement_input x
+              WHERE i.sim_job_id=o.id AND x.id=o.id AND i.assignment_signature=x.signature;
+    """
+    sql += assertion("""NOT EXISTS (SELECT FROM progressive_worker_submission_intents
+        WHERE sim_job_id IN (SELECT id FROM old_ids))""", "reservation survived")
+    if reservations_only:
+        return sql + ("COMMIT;\n" if commit else "ROLLBACK;\n")
     sql += assertion("""NOT EXISTS (SELECT FROM progressive_worker_reports r JOIN old_ids o ON o.id=r.sim_job_id
         WHERE r.acknowledged_at IS NULL)""", "unacknowledged report")
     sql += assertion(f"""NOT EXISTS (SELECT FROM progressive_report_archive_bundles b JOIN old_ids o ON o.id=b.sim_job_id
@@ -302,8 +314,13 @@ print(json.dumps(dict(verified=len(found),bytes=sum(s[1] for s in found.values()
 
 
 def pending(jobs):
-    raw = check_db(HZ, f"""SELECT sim_job_id, count(*) FROM progressive_worker_reports
-        WHERE sim_job_id=ANY({scoped(jobs)}) GROUP BY 1 ORDER BY 1""")
+    raw = check_db(HZ, f"""WITH retired AS MATERIALIZED (SELECT unnest({scoped(jobs)}) AS id)
+        SELECT sim_job_id, count(*) FROM progressive_worker_reports
+        WHERE sim_job_id IN (SELECT id FROM retired) GROUP BY 1
+        UNION ALL SELECT i.sim_job_id, 0 FROM progressive_worker_submission_intents i
+        WHERE i.sim_job_id IN (SELECT id FROM retired) AND NOT EXISTS
+            (SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=i.sim_job_id)
+        ORDER BY 1""")
     return {key: int(count) for key, count in (line.split("|") for line in raw.splitlines())}
 
 
@@ -336,6 +353,8 @@ def main():
             print_checked_files(files, False)
     else:
         selected = [k for k in (args.only or jobs) if k in waiting][:args.limit]
+        if any(waiting[key] == 0 for key in selected):
+            selected = [key for key in selected if waiting[key] == 0]
         batches = []
         batch = []
         count = 0
@@ -352,7 +371,8 @@ def main():
         finished, skipped = set(), set()
         for ix, batch in enumerate(batches):
             require(time.monotonic()-started < 900, "renew reset proof before the next page")
-            result = database(purge_sql([rows[j] for j in batch], args.phase == "purge"))
+            result = database(purge_sql([rows[j] for j in batch], args.phase == "purge",
+                                        reservations_only=all(waiting[j] == 0 for j in batch)))
             fields = result.splitlines()
             cleared = set(fields[0].split(",")) if len(fields) == 2 else set()
             require(cleared <= set(batch) and int(fields[-1]) == sum(waiting[j] for j in cleared),
