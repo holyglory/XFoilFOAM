@@ -1903,6 +1903,29 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(
     written_solver_params = []
     written_clocks = []
     failed_bytes = {}
+    failed_archive_snapshot = {}
+    tcase = tmp_path / "transient"
+    retained = (
+        tcase
+        / pipeline.URANS_NUMERICAL_RECOVERY_DIR
+        / f"v{pipeline.URANS_RECOVERY_VERSION}"
+        / "event_001"
+        / "pass_1_numerical"
+    )
+    processor_roots = (
+        ("processor0", "processor1") if processor == "processor0"
+        else (processor,) if processor is not None else ()
+    )
+
+    def assert_failed_originals():
+        for relative, content in failed_bytes.items():
+            if relative.parts[0] == "0.1":
+                destination = retained / "last_time" / relative
+            elif relative.parts[0] in {"0", "0.05"}:
+                destination = retained / "time" / relative
+            else:
+                destination = retained / relative
+            assert destination.read_bytes() == content
 
     class FakeCaseBuilder:
         def __init__(self, *args, **_kwargs):
@@ -1927,9 +1950,14 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(
                     "0.1/U": b"failed latest field",
                     "postProcessing/forceCoeffs1/0/coefficient.dat": b"# Time Cd Cl CmPitch\n0.1 9 99 -9\n",
                 }
-                if processor is not None:
-                    output[f"{processor}/0.1/U"] = b"failed rank field"
-                    output[f"{processor}/postProcessing/forceCoeffs1/0/coefficient.dat"] = b"failed rank history"
+                for rank_root in processor_roots:
+                    for time_name in ("0", "0.05", "0.1"):
+                        output[f"{rank_root}/{time_name}/U"] = (
+                            f"failed {rank_root} field at {time_name}".encode()
+                        )
+                    output[f"{rank_root}/postProcessing/forceCoeffs1/0/coefficient.dat"] = (
+                        f"failed {rank_root} history".encode()
+                    )
                 for name, content in output.items():
                     path = case_dir / name
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1941,6 +1969,13 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(
                     return _native_solver_exit(case_dir, "pimpleFoam", monitored=True)
                 return RunResult("pimpleFoam", -signal.SIGFPE, "direct floating point signal")
             if failure is not None:
+                # Every original must already be retained before the retry
+                # writes new output into the restored serial/MPI case.
+                assert_failed_originals()
+                failed_archive_snapshot.update({
+                    path.relative_to(retained): path.read_bytes()
+                    for path in retained.rglob("*") if path.is_file()
+                })
                 assert (case_dir / "0/U").read_bytes() == b"safe initial field"
                 assert not (case_dir / "0.05").exists() and not (case_dir / "0.1").exists()
                 assert not any(case_dir.glob("processor*"))
@@ -1955,7 +1990,6 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(
             return SimpleNamespace(ok=True, stdout="pimple ok")
 
     monkeypatch.setattr(pipeline, "CaseBuilder", FakeCaseBuilder)
-    tcase = tmp_path / "transient"
     (tcase / "0").mkdir(parents=True)
     (tcase / "0/U").write_bytes(b"safe initial field")
     runner = FakeRunner()
@@ -1970,7 +2004,7 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(
         roughness=RoughnessParams(),
         solver_params=SolverParams(),
         runner=runner,
-        n_proc=2 if failure == "rank-sigfpe" else 1,
+        n_proc=2 if processor_roots or failure == "rank-sigfpe" else 1,
         timeout=120,
         run_time=0.2,
         delta_t=0.001,
@@ -1991,15 +2025,11 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(
         assert written_solver_params[1].transient_max_courant <= 1
         assert written_clocks[1][:2] == written_clocks[0][:2]
         assert written_clocks[1][2] == written_clocks[0][2] * pipeline.URANS_NUMERICAL_RECOVERY_DELTA_T_FACTOR
-        retained = tcase / pipeline.URANS_NUMERICAL_RECOVERY_DIR / "v2/event_001/pass_1_numerical"
-        for relative, content in failed_bytes.items():
-            if relative.parts[0] == "0.1":
-                destination = retained / "last_time" / relative
-            elif relative.parts[0] in {"0", "0.05"}:
-                destination = retained / "time" / relative
-            else:
-                destination = retained / relative
-            assert destination.read_bytes() == content
+        assert_failed_originals()
+        assert {
+            path.relative_to(retained): path.read_bytes()
+            for path in retained.rglob("*") if path.is_file()
+        } == failed_archive_snapshot
         metadata = json.loads((retained / "failure.json").read_bytes())
         assert metadata["classification"] == "numerical"
         assert metadata["returnCode"] == (136 if failure == "rank-sigfpe" else -signal.SIGFPE)
