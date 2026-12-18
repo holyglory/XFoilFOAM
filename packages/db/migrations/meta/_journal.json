@@ -1807,6 +1807,34 @@
       "when": 1797506900000,
       "tag": "0257_recent_media_ingestion",
       "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1797507000000,
+      "tag": "0258_rejected_media_callback_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 259,
+      "version": "7",
+      "when": 1797507100000,
+      "tag": "0259_retained_attempt_contours",
+      "breakpoints": true
+    },
+    {
+      "idx": 260,
+      "version": "7",
+      "when": 1797507200000,
+      "tag": "0260_unclaimed_benchmark_result_placeholders",
+      "breakpoints": true
+    },
+    {
+      "idx": 261,
+      "version": "7",
+      "when": 1797507300000,
+      "tag": "0261_terminal_rank_reader_indexes",
+      "breakpoints": true
     }
   ]
 }

@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { compileFunction } from "node:vm";
 import { retentionTick, resetRetentionMemory } from "../src/retention";
 import { createRequire } from "node:module";
 import { preflightProgressiveArchive } from "../src/progressive-archive-reclaim";
@@ -30,6 +31,11 @@ import {
   registerClosedWorkingFileRead,
   stripClosedProgressiveJobs,
 } from "../src/closed-progressive-retention";
+import {
+  knownTerminalRankForeignOwner,
+  normalizedTerminalRankIndexExpression,
+  terminalRankReferenceIndexes,
+} from "../src/terminal-rank-reference-contracts";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -96,6 +102,40 @@ async function prepareRankReferenceTables(db: DB) {
   for (const table of ["progressive_worker_archive_deliveries","progressive_worker_delivery_failures",
     "progressive_worker_delivery_points","progressive_worker_delivery_order"])
     await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)}) ON COMMIT DROP`);
+  await db.execute(sql`UPDATE results r SET engine_job_id=a.engine_job_id,engine_case_slug=a.engine_case_slug
+    FROM result_attempts a WHERE a.id=r.current_result_attempt_id AND a.result_id=r.id AND a.sim_job_id=r.sim_job_id`);
+}
+
+/** Prepare the same scalar read contracts on the isolated PG fixtures. The
+ * absent-index refusal cases run before this helper; no production DDL or
+ * migration state is changed by the retention scenarios. */
+async function prepareRankReferenceIndexes(db: DB) {
+  for (const spec of terminalRankReferenceIndexes)
+    await db.execute(sql`CREATE INDEX ${sql.identifier(spec.name)} ON ${sql.identifier(spec.table)}
+      ((${sql.raw(spec.key)})) ${spec.predicate ? sql`WHERE ${sql.raw(spec.predicate)}` : sql``}`);
+  for (const [table, columns] of Object.entries({
+    sim_jobs: ["engine_job_id", "parent_job_id"],
+    results: ["id", "sim_job_id", "engine_job_id", "current_result_attempt_id"],
+    result_attempts: ["id", "result_id", "sim_job_id"],
+    result_media: ["id", "result_id", "result_attempt_id"],
+    solver_evidence_artifacts: ["id", "sim_job_id", "engine_job_id", "result_id", "result_attempt_id"],
+    field_render_cache: ["result_id"],
+    remote_asset_references: ["result_id", "result_attempt_id"],
+    progressive_worker_reports: ["sim_job_id"],
+  })) for (const column of columns)
+    await db.execute(sql`CREATE INDEX ${sql.identifier(`rank_fixture_${table}_${column}_idx`)}
+      ON ${sql.identifier(table)} (${sql.identifier(column)})`);
+  for (const [table, column, disagreeingOwner] of [
+    ["result_media", "storage_key", false],
+    ["solver_evidence_artifacts", "storage_key", true],
+    ["field_render_cache", "storage_key", false],
+    ["remote_asset_references", "local_storage_key", false],
+    ["remote_asset_references", "cached_storage_key", false],
+  ] as const)
+    await db.execute(sql`CREATE INDEX ${sql.identifier(`rank_fixture_${table}_${column}_path_idx`)}
+      ON ${sql.identifier(table)} (split_part(${sql.identifier(column)},'/',2))
+      WHERE starts_with(${sql.identifier(column)},'jobs/') ${disagreeingOwner
+        ? sql`AND engine_job_id IS DISTINCT FROM split_part(${sql.identifier(column)},'/',2)` : sql``}`);
 }
 
 async function insertWorkerSettings(db: DB, upstreamBaseUrl = root) {
@@ -199,6 +239,101 @@ async function fixture(db: DB, id: string, points: number, opts: {
   }
   return objects;
 }
+
+it("uses prepared 0261 indexes and classifies only exact public foreign-key tuples from PostgreSQL", async () => {
+  const journal = JSON.parse(await readFile(new URL("../../../packages/db/migrations/meta/_journal.json",import.meta.url),"utf8"));
+  expect(journal.entries.filter((entry: {tag:string}) => entry.tag.endsWith("_terminal_rank_reader_indexes"))
+    .map((entry: {tag:string}) => entry.tag)).toEqual(["0261_terminal_rank_reader_indexes"]);
+  for (const spec of terminalRankReferenceIndexes) {
+    const [index] = await client.db.execute(sql`SELECT pg_get_indexdef(c.oid) AS definition,
+      i.indisvalid AND i.indisready AND i.indislive AS usable
+      FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid
+      WHERE c.relnamespace='public'::regnamespace AND c.relname=${spec.name}`);
+    expect(index, spec.name).toBeDefined();
+    expect(index!.usable, spec.name).toBe(true);
+    const expected = `CREATE INDEX ${spec.name} ON public.${spec.table} USING btree ((${spec.key}))` +
+      (spec.predicate === undefined ? "" : ` WHERE ${spec.predicate}`);
+    expect(normalizedTerminalRankIndexExpression(String(index!.definition)),spec.name)
+      .toBe(normalizedTerminalRankIndexExpression(expected));
+  }
+  const foreignKeys = await client.db.execute<{
+    owner_schema:string;owner_table:string;target:string;local_keys:string[];target_keys:string[];
+  }>(sql`SELECT ns.nspname AS owner_schema,c.relname AS owner_table,target.relname AS target,
+      array_agg(local_attr.attname::text ORDER BY pair.ordinality) AS local_keys,
+      array_agg(remote_attr.attname::text ORDER BY pair.ordinality) AS target_keys
+    FROM pg_constraint fk JOIN pg_class c ON c.oid=fk.conrelid
+    JOIN pg_namespace ns ON ns.oid=c.relnamespace JOIN pg_class target ON target.oid=fk.confrelid
+    CROSS JOIN LATERAL unnest(fk.conkey,fk.confkey) WITH ORDINALITY pair(local_key,remote_key,ordinality)
+    JOIN pg_attribute local_attr ON local_attr.attrelid=fk.conrelid AND local_attr.attnum=pair.local_key
+    JOIN pg_attribute remote_attr ON remote_attr.attrelid=fk.confrelid AND remote_attr.attnum=pair.remote_key
+    WHERE fk.contype='f' AND ns.nspname='public' AND target.relnamespace='public'::regnamespace
+      AND c.relname IN ('result_media','force_history','polar_compatibility_fit_members','result_field_extents')
+      AND target.relname IN ('results','result_attempts')
+    GROUP BY fk.oid,ns.nspname,c.relname,target.relname`);
+  expect(foreignKeys.some(fk => fk.owner_table === "result_media" && fk.target === "result_attempts" &&
+    fk.local_keys.join(",") === "result_attempt_id,result_id" && fk.target_keys.join(",") === "id,result_id")).toBe(true);
+  expect(foreignKeys.some(fk => fk.owner_table === "force_history" && fk.target === "results")).toBe(true);
+  expect(foreignKeys.some(fk => fk.owner_table === "polar_compatibility_fit_members")).toBe(true);
+  for (const fk of foreignKeys) {
+    expect(knownTerminalRankForeignOwner(fk),JSON.stringify(fk)).toBe(true);
+    for (const changed of [
+      {...fk,owner_schema:"pg_temp_123"}, {...fk,owner_schema:"rank_foreign_schema"},
+      {...fk,owner_table:fk.owner_table+"_reader"}, {...fk,target:"sim_jobs"},
+      {...fk,local_keys:["unexpected_reader_id",...fk.local_keys.slice(1)]},
+      {...fk,local_keys:[...fk.local_keys,"extra_id"],target_keys:[...fk.target_keys,"id"]},
+      ...(fk.local_keys.length > 1 ? [
+        {...fk,local_keys:[...fk.local_keys].reverse()}, {...fk,target_keys:[...fk.target_keys].reverse()},
+        {...fk,local_keys:fk.local_keys.slice(0,1),target_keys:fk.target_keys.slice(0,1)},
+      ] : []),
+    ]) expect(knownTerminalRankForeignOwner(changed),JSON.stringify(changed)).toBe(false);
+  }
+});
+
+it("checks the original supplied science before returning an already-settled receipt without native removal", async () => {
+  // Exercise the executable shortcut itself with real PG receipts. The peer's
+  // boot checks and native transport have their own integration contracts;
+  // extracting this branch avoids inventing installed-package/secret state.
+  const source = await readFile(new URL("../../../scripts/deploy/hz-closed-job-node.mjs",import.meta.url),"utf8");
+  const start = source.indexOf("    if (!inspect && !terminalRanks && !postCloseRanks) {");
+  const end = source.indexOf("    const backend = createNativeBackend(scope, token, next);",start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const shortcut = compileFunction(`return (async () => {
+    const inspect=false,terminalRanks=false,postCloseRanks=false;
+    ${source.slice(start,end)}
+    return nativeRemoval();
+  })();`,["scope","client","require","digest","dependenciesSha256","nodePackagesSha256","nativeRemoval"]);
+  await client.db.transaction(async transaction => {
+    const db = transaction as unknown as DB, id = randomUUID();
+    await db.execute(sql`CREATE TEMP TABLE sim_jobs(id uuid PRIMARY KEY,strip_report jsonb) ON COMMIT DROP`);
+    const receipt = {complete:true,planSha256:sha("settled plan"),scientificSha256:sha("original science"),mediaSha256:sha("kept media")};
+    await db.execute(sql`INSERT INTO sim_jobs VALUES(${id},${JSON.stringify({closedProgressiveFiles:receipt})}::jsonb)`);
+    const nativeRemoval = vi.fn(() => { throw Error("Unexpected native removal"); });
+    const query = vi.fn(async (_text:string,params:[string,string]) => db.execute(sql`SELECT strip_report->${params[1]}::text AS receipt
+      FROM sim_jobs WHERE id=${params[0]}::uuid`));
+    const scope = {id,plan:receipt.planSha256,keepMedia:true,expectedScience:receipt.scientificSha256,expectedMedia:receipt.mediaSha256};
+    const invoke = (input: Record<string,unknown>) => shortcut(input,{sql:{unsafe:query}},
+      createRequire(import.meta.url),sha,sha("dependencies"),sha("node packages"),nativeRemoval);
+    expect(await invoke(scope)).toMatchObject({status:"already-settled",record:receipt,bytesFreedThisRun:0});
+    for (const expectedScience of [sha("another generation"),"",null,17])
+      await expect(invoke({...scope,expectedScience})).rejects.toThrow("A different plan is already complete");
+    expect(scope.expectedScience).toBe(receipt.scientificSha256);
+    for (const science of [undefined,null,"",sha("mixed science")]) {
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify({closedProgressiveFiles:{...receipt,scientificSha256:science}})}::jsonb`);
+      await expect(invoke(scope)).rejects.toThrow("A different plan is already complete");
+    }
+    const preserveSolver = "cases/foil/transient_a1";
+    const sibling = {...receipt,preservedSolver:{directory:preserveSolver}};
+    await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify({closedProgressiveSiblingFiles:sibling})}::jsonb`);
+    expect(await invoke({...scope,preserveSolver})).toMatchObject({status:"already-settled",record:sibling,bytesFreedThisRun:0});
+    for (const missing of [{expectedScience:undefined},{expectedMedia:undefined}])
+      await expect(invoke({...scope,preserveSolver,...missing})).rejects.toThrow("A different plan is already complete");
+    expect(nativeRemoval).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalled();
+    expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report)
+      .toEqual({closedProgressiveSiblingFiles:sibling});
+  });
+});
 
 it("rotates blocked and 409 jobs, authenticates every object before reclaim and keeps a partial receipt distinct from a full strip", async () => {
   await client.db.transaction(async (transaction) => {
@@ -1657,6 +1792,41 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
           await db.execute(reference.remove);
         }
+        // The real URL/volume readers decode escapes and normalize separators
+        // and dot segments. Foreign/dangling identities do not make those
+        // absolute aliases safe to remove.
+        for (const alias of [
+          `https://engine.example/jobs/${id}/files/${rankPrefixes[0]}999/U?download=1`,
+          `jobs/${foreignOwner}/../${id}/${rankPrefixes[0]}999/U`,
+          `jobs/${id}/cases/foil/transient_a0/unused/../processor0/999/U`,
+          `jobs/${id}/${rankPrefixes[0]!.replace("processor0","%70rocessor0")}999/U`,
+          `jobs%252F${id}%252F${rankPrefixes[0]!.replaceAll("/","%252F")}999%252FU`,
+          `https://engine.example/jobs/${id}/${rankPrefixes[0]}999/U`.replaceAll("/","\\"),
+          `jobs/${id}/${rankPrefixes[0]}bad%ZZ/U`,
+        ]) {
+          const aliasId = randomUUID();
+          await db.execute(sql`INSERT INTO field_render_cache(id,result_id,engine_url)
+            VALUES(${aliasId},${foreignResult},${alias})`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references|encoded path/i);
+          await db.execute(sql`DELETE FROM field_render_cache WHERE id=${aliasId}`);
+        }
+        for (const column of ["remote_download_url","remote_render_url"] as const) {
+          const aliasId = randomUUID();
+          await db.execute(sql`INSERT INTO remote_asset_references(id,local_row_id,${sql.identifier(column)})
+            VALUES(${aliasId},${randomUUID()},${"https://engine.example/"+absoluteRank})`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+          await db.execute(sql`DELETE FROM remote_asset_references WHERE id=${aliasId}`);
+        }
+        // Relative media is authoritative only through its actual result and
+        // attempt chain. A surviving generated renderer owns the same path.
+        const [signedOwner] = await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${signed!.attempt}`);
+        for (const relative of [rankPrefixes[0]+"999/U","transient_a0/processor0/999/U","processor0/999/U"]) {
+          const aliasId = randomUUID();
+          await db.execute(sql`INSERT INTO field_render_cache(id,result_id,storage_key)
+            VALUES(${aliasId},${signedOwner!.result_id}::uuid,${relative})`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+          await db.execute(sql`DELETE FROM field_render_cache WHERE id=${aliasId}`);
+        }
         // A relative file in another job is not a reference to this directory.
         // It must not be assigned to this job merely because the slugs agree.
         const relativeArtifact = randomUUID();
@@ -1682,12 +1852,36 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/shared|ownership/i);
         await db.execute(sql`DELETE FROM sim_jobs WHERE id=${sharedEngine}`);
 
+        // Normalized continuation queues keep the exact result/attempt pair;
+        // they are independent of text in an old report or archive manifest.
+        const continuation = randomUUID();
+        await db.execute(sql`INSERT INTO sim_urans_requests(id,sim_job_id,continue_from_result_id,continue_from_result_attempt_id,state)
+          VALUES(${continuation},${randomUUID()},${signedOwner!.result_id}::uuid,${signed!.attempt},'pending')`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/ownership|eligibility/i);
+        await db.execute(sql`DELETE FROM sim_urans_requests WHERE id=${continuation}`);
+        await db.execute(sql`INSERT INTO sim_urans_verify_queue(id,sim_job_id,precalc_result_id,precalc_result_attempt_id,latest_result_attempt_id,state,last_outcome)
+          VALUES(${continuation},${randomUUID()},${signedOwner!.result_id}::uuid,${signed!.attempt},${signed!.attempt},'pending','continuation_pending')`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/ownership|eligibility/i);
+        await db.execute(sql`DELETE FROM sim_urans_verify_queue WHERE id=${continuation}`);
+
         // A newly registered FK owner is not silently omitted when it is not
         // one of the source-owned read contracts enumerated by retention.
         await db.execute(sql`CREATE TEMP TABLE rank_extra_reader(source_job_id uuid REFERENCES sim_jobs(id)) ON COMMIT DROP`);
         await db.execute(sql`INSERT INTO rank_extra_reader VALUES(${id})`);
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
         await db.execute(sql`DELETE FROM rank_extra_reader WHERE source_job_id=${id}`);
+
+        // Matching a known table name cannot turn a temporary/foreign schema
+        // or a new column tuple into a public scientific association.
+        await db.execute(sql`CREATE UNIQUE INDEX rank_result_identity ON results(id)`);
+        await db.execute(sql`CREATE TEMP TABLE result_classifications(result_id uuid REFERENCES results(id)) ON COMMIT DROP`);
+        await db.execute(sql`INSERT INTO result_classifications VALUES(${signedOwner!.result_id}::uuid)`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM result_classifications`);
+        await db.execute(sql`ALTER TABLE rank_extra_reader ADD unexpected_result_id uuid REFERENCES results(id)`);
+        await db.execute(sql`INSERT INTO rank_extra_reader(unexpected_result_id) VALUES(${signedOwner!.result_id}::uuid)`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM rank_extra_reader`);
 
         const readerCatalogue = "rank-catalogue:"+randomUUID(), downloadsBeforeBoundedRefusal = downloads;
         await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id)
@@ -1703,6 +1897,121 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           SELECT ${reportOwner}::uuid,sequence,'{}'::jsonb FROM generate_series(1,4097) sequence`);
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/progressive_worker_reports needs a reverse index/i);
         await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${reportOwner}`);
+
+        // Even all-NULL values cannot prove absence for an over-budget,
+        // unclassified FK owner. No speculative association index is trusted.
+        await db.execute(sql`INSERT INTO rank_extra_reader(source_job_id)
+          SELECT NULL::uuid FROM generate_series(1,4097)`);
+        const downloadsBeforeUnknownOwner = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/rank_extra_reader needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeUnknownOwner);
+        await db.execute(sql`DELETE FROM rank_extra_reader`);
+
+        // Prepared indexes must support a large unrelated catalogue without
+        // loading whole jobs/reports or a JSON document to discover a path.
+        // Keep the earlier missing-index refusals intact, then exercise the
+        // actual PostgreSQL plans with the same 4097 unrelated owners.
+        await prepareRankReferenceIndexes(db);
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id,request_payload)
+          SELECT gen_random_uuid(),'cancelled',${readerCatalogue},jsonb_build_object('provenance',${absoluteRank}::text)
+          FROM generate_series(1,4097)`);
+        await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,report)
+          SELECT ${reportOwner}::uuid,sequence,jsonb_build_object('originalPath',${absoluteRank}::text,'log',repeat('history ',256))
+          FROM generate_series(1,4097) sequence`);
+        await db.execute(sql`INSERT INTO field_render_cache(id,result_id,storage_key,params)
+          SELECT gen_random_uuid(),${foreignResult}::uuid,${foreignPath},jsonb_build_object('sourcePath',${absoluteRank}::text)
+          FROM generate_series(1,4097)`);
+        const provenanceArtifact = randomUUID(), provenanceBlob = randomUUID();
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,engine_job_id,storage_key,metadata)
+          VALUES(${provenanceArtifact},'diagnostic',${foreignOwner},${foreignPath},
+            jsonb_build_object('originalPath',${absoluteRank}::text,'archiveMember',${rankPrefixes[0]+"999/U"}::text))`);
+        await db.execute(sql`INSERT INTO result_media_blobs(id,backend,object_key)
+          VALUES(${provenanceBlob},'gcs',${absoluteRank})`);
+        const boundedExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
+        const boundedExecute = boundedExecutor.execute, boundedDialect = new PgDialect();
+        const rankQueries: Array<{text:string;params:unknown[]}> = [];
+        const rankPlans: unknown[] = [];
+        const boundedSpy = vi.spyOn(boundedExecutor,"execute");
+        boundedSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
+          const compiled = typeof query === "string" ? {sql:query,params:[]} : boundedDialect.sqlToQuery(query.getSQL());
+          if (compiled.sql.includes("r.ctid::text")) rankQueries.push({text:compiled.sql,params:compiled.params});
+          const result = await boundedExecute.call(this,query);
+          if (compiled.sql.startsWith("EXPLAIN (FORMAT JSON)")) rankPlans.push(result);
+          return result;
+        }) as DB["execute"]);
+        try {
+          expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true}))
+            .toMatchObject({terminalRanks:true,settled:false,scientificSha256:rankProof.scientificSha256,mediaSha256:rankProof.mediaSha256});
+          expect(rankPlans.length).toBeGreaterThan(0);
+          expect(rankQueries.some(query => query.text.includes('FROM "sim_jobs" r') && query.params.includes(4097))).toBe(true);
+          expect(rankQueries.some(query => query.text.includes('FROM "progressive_worker_reports" r') && query.params.includes(4097))).toBe(true);
+          expect(rankQueries.some(query => query.text.includes('FROM "field_render_cache" r') && query.params.includes(4097))).toBe(true);
+          expect(rankQueries.every(query => !/to_jsonb\(r\)|r\.\*|r\."(?:request_payload|report|params)"/.test(query.text))).toBe(true);
+          expect(rankApplied).toBe(0);
+        } finally {
+          boundedSpy.mockRestore();
+          await db.execute(sql`DELETE FROM field_render_cache WHERE result_id=${foreignResult}::uuid`);
+          await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${reportOwner}`);
+          await db.execute(sql`DELETE FROM sim_jobs WHERE engine_job_id=${readerCatalogue}`);
+          await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE id=${provenanceArtifact}`);
+          await db.execute(sql`DELETE FROM result_media_blobs WHERE id=${provenanceBlob}`);
+        }
+
+        // A valid but differently filtered index cannot borrow the reviewed
+        // partial-index proof. Stale statistics cannot make a large heap small.
+        await db.execute(sql`DROP INDEX field_render_cache_rank_read_path_idx`);
+        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON field_render_cache(id)
+          WHERE storage_key ~ 'processor'`);
+        await db.execute(sql`INSERT INTO field_render_cache(id,storage_key)
+          SELECT gen_random_uuid(),${foreignPath} FROM generate_series(1,4097)`);
+        const downloadsBeforeWrongIndex = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/field_render_cache needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeWrongIndex);
+        await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${foreignPath}`);
+        await db.execute(sql`DROP INDEX field_render_cache_rank_read_path_idx`);
+        const renderIndex = terminalRankReferenceIndexes.find(spec => spec.name === "field_render_cache_rank_read_path_idx")!;
+        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON field_render_cache(id)
+          WHERE ${sql.raw(renderIndex.predicate!)}`);
+
+        const budgetPath = `jobs/${foreignOwner}/cases/foil/transient_a0/processor7/0/U`;
+        await db.execute(sql`INSERT INTO field_render_cache(id,storage_key)
+          SELECT gen_random_uuid(),${budgetPath} FROM generate_series(1,4097)`);
+        const downloadsBeforeInventoryLimit = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/bounded field_render_cache inventory/i);
+        expect(downloads).toBe(downloadsBeforeInventoryLimit);
+        await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${budgetPath}`);
+        const hugeReader = randomUUID();
+        await db.execute(sql`INSERT INTO field_render_cache(id,engine_url)
+          VALUES(${hugeReader},'https://engine.example/processor/'||repeat('retained/',2*1024*1024))`);
+        const downloadsBeforeByteLimit = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/bounded field_render_cache path evidence budget/i);
+        expect(downloads).toBe(downloadsBeforeByteLimit);
+        await db.execute(sql`DELETE FROM field_render_cache WHERE id=${hugeReader}`);
+
+        // A FK discovered in the catalogue must still resolve to that exact
+        // relation when used. Renaming it between those steps is uncertainty,
+        // even though the newly named, empty relation has no matching rows.
+        await db.execute(sql`CREATE TEMP TABLE rank_stale_reader(source_job_id uuid REFERENCES sim_jobs(id)) ON COMMIT DROP`);
+        const staleExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
+        const staleExecute = staleExecutor.execute, staleDialect = new PgDialect();
+        let renamedForeignOwner = false;
+        const staleSpy = vi.spyOn(staleExecutor,"execute");
+        staleSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
+          const compiled = typeof query === "string" ? {sql:query,params:[]} : staleDialect.sqlToQuery(query.getSQL());
+          if (!renamedForeignOwner && compiled.sql.includes(" AS same") && compiled.params.includes("rank_stale_reader")) {
+            renamedForeignOwner = true;
+            await staleExecute.call(this,sql`ALTER TABLE rank_stale_reader RENAME TO rank_stale_reader_changed`);
+          }
+          return staleExecute.call(this,query);
+        }) as DB["execute"]);
+        try {
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/unresolved foreign owner relation/i);
+          expect(renamedForeignOwner).toBe(true);
+        } finally {
+          staleSpy.mockRestore();
+          if (renamedForeignOwner)
+            await db.execute(sql`ALTER TABLE rank_stale_reader_changed RENAME TO rank_stale_reader`);
+        }
 
         duringRankPreview = async () => {
           duringRankPreview = undefined;
@@ -1772,7 +2081,28 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         const downloadsBeforeApply = downloads;
         commandStartedAt = Date.now();
         rankSteps.length = 0;
-        const rankDone = await closedProgressiveJob(db,backend,id,rankPinned);
+        const finalExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
+        const finalExecute = finalExecutor.execute, finalDialect = new PgDialect();
+        const tableFences: string[] = [], rowFences: string[] = [];
+        const finalSpy = vi.spyOn(finalExecutor,"execute");
+        finalSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
+          const text = typeof query === "string" ? query : finalDialect.sqlToQuery(query.getSQL()).sql;
+          if (text.startsWith("LOCK TABLE")) tableFences.push(text);
+          if (text.includes("FOR UPDATE OF r")) rowFences.push(text);
+          return finalExecute.call(this,query);
+        }) as DB["execute"]);
+        let rankDone: Awaited<ReturnType<typeof closedProgressiveJob>>;
+        try {
+          rankDone = await closedProgressiveJob(db,backend,id,rankPinned);
+        } finally { finalSpy.mockRestore(); }
+        expect(tableFences.length).toBeGreaterThan(0);
+        expect(tableFences.every(text => text.endsWith("IN SHARE MODE NOWAIT"))).toBe(true);
+        for (const inert of ["progressive_worker_reports","force_history","solver_history_archives",
+          "result_history_archives","solver_evidence_artifact_members","rank_extra_reader","result_classifications"])
+          expect(tableFences.every(text => !text.includes(`"${inert}"`)),inert).toBe(true);
+        expect(rowFences.length).toBeGreaterThan(0);
+        expect(rowFences.every(text => text.includes("r.ctid IN (") && text.includes("FOR UPDATE OF r NOWAIT"))).toBe(true);
+        expect(rowFences.every(text => !/FROM "(?:force_history|solver_history_archives|result_history_archives)"/.test(text))).toBe(true);
         expect(rankDone).toMatchObject({terminalRanks:true,siblingPlanSha256:preview.plan.plan,settled:true,
           plan:{plan:rankProof.plan.plan},points:after.points,scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256});
         expect(rankSteps).toEqual(["ordinary-replay","rank-preview","rank-apply"]);

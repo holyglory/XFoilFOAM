@@ -436,6 +436,11 @@ async function run(next) {
         const linkedOwner = links ? links.jobId + "/" + links.caseSlug : undefined;
         if (
           prior.receipt.planSha256 !== scope.plan ||
+          typeof prior.receipt.scientificSha256 !== "string" ||
+          !/^[0-9a-f]{64}$/.test(prior.receipt.scientificSha256) ||
+          (scope.expectedScience !== undefined &&
+            scope.expectedScience !== prior.receipt.scientificSha256) ||
+          (scope.preserveSolver && (!scope.expectedScience || !scope.expectedMedia)) ||
           (scope.preserveSolver && prior.receipt.preservedSolver?.directory !== scope.preserveSolver) ||
           linkedOwner !== scope.linkedContinuation ||
           (prior.receipt.registeredTerminalPromiseSha256 != null && oldStop !== prior.receipt.registeredTerminalPromiseSha256) ||

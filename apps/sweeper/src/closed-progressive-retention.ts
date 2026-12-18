@@ -13,6 +13,13 @@ import {
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
 import { sql, type SQL } from "drizzle-orm";
+import {
+  knownTerminalRankForeignOwner,
+  normalizedTerminalRankIndexExpression,
+  terminalRankPathReaders,
+  terminalRankReferenceIndexes,
+  terminalRankRegistrationPredicate,
+} from "./terminal-rank-reference-contracts";
 import { configuredControlPlaneToken } from "./config";
 import {
   openProgressiveArchive,
@@ -1399,22 +1406,25 @@ function checkPostCloseRankPlan(plan: ClosedPostCloseRankScratchResponse, id: st
     throw Error("Post-close rank removal is incomplete");
 }
 
-type RankReferenceArm = { where: SQL; index?: string; predicate?: string };
+type RankReferenceArm = { where: SQL; index?: string; predicate?: string; partialInventory?: boolean };
 type RankReferenceRow = Record<string, unknown>;
 
 /** These are proof budgets, never truncation/acceptance limits. A missing
  * reverse index may be checked on a small relation, but never by searching a
  * large relation and hoping its WHERE/LIMIT will stop the scan. Count a bounded
  * raw prefix BEFORE evaluating any unindexed predicate or fetching TOAST data.
- * In particular, foreign registrations and noncanonical path aliases currently
- * have no reverse index. Large installations must refuse those proofs until a
- * source-owned indexed read contract exists; raising a timeout is not a proof.
+ * Foreign registrations and noncanonical paths have their own narrow partial
+ * indexes. An absent/invalid/different index still requires a proven-small
+ * relation; neither LIMIT after a JSON predicate nor a timeout is a proof.
  */
 function terminalRankReferenceReader(db: DB, lock: boolean) {
   const limit = 4096, byteLimit = 16 * 1024 * 1024;
-  const catalogs = new Map<string, Array<{ key: string; predicate: string | null }>>();
+  const catalogs = new Map<string, Array<{ name: string; key: string; predicate: string | null }>>();
   let totalRows = 0, totalBytes = 0;
-  const normalized = (value: string) => value.replace(/::text\b|[\s"()]/g, "");
+  // Preserve string literals (including regexes, escapes and JSON paths).
+  // These contracts use only scalar expressions and associative OR predicates;
+  // no arbitrary predicate is allowed to borrow a partial index's proof.
+  const normalized = normalizedTerminalRankIndexExpression;
   const small = async (table: string) => {
     const [count] = await db.execute(sql`SELECT count(*)::int AS n FROM
       (SELECT 1 FROM ${sql.identifier(table)} LIMIT ${limit + 1}) bounded_rank_catalog`);
@@ -1426,21 +1436,47 @@ function terminalRankReferenceReader(db: DB, lock: boolean) {
     if (!arms.length) return [] as RankReferenceRow[];
     let indexes = catalogs.get(table);
     if (!indexes) {
-      indexes = await db.execute<{ key: string; predicate: string | null }>(sql`SELECT
+      indexes = await db.execute<{ name: string; key: string; predicate: string | null }>(sql`SELECT c.relname AS name,
         pg_get_indexdef(i.indexrelid,1,true) AS key,pg_get_expr(i.indpred,i.indrelid) AS predicate
         FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_am am ON am.oid=c.relam
         WHERE i.indrelid=to_regclass(format('%I',${table}::text)) AND i.indisvalid AND i.indisready AND i.indislive AND am.amname='btree'`);
       catalogs.set(table, indexes);
     }
-    if (arms.some(arm => !arm.index || !indexes!.some(index => normalized(index.key) === normalized(arm.index!) &&
-      (index.predicate === null || normalized(index.predicate) === normalized(arm.predicate ?? "") ||
-        normalized(index.predicate) === normalized(arm.index! + " IS NOT NULL"))))) await small(table);
+    const matches = (arm: RankReferenceArm) => indexes!.filter(index => arm.index &&
+      normalized(index.key) === normalized(arm.index) &&
+      (arm.partialInventory
+        ? index.predicate !== null && normalized(index.predicate) === normalized(arm.predicate ?? "")
+        : index.predicate === null || normalized(index.predicate) === normalized(arm.predicate ?? "") ||
+          normalized(index.predicate) === normalized(arm.index + " IS NOT NULL")));
+    let boundedRelation = arms.some(arm => !matches(arm).length);
+    if (boundedRelation) await small(table);
     const identify = async () => {
       const found = new Map<string, number>();
       for (const arm of arms) {
-        const rows = await db.execute(sql`SELECT r.ctid::text AS tid,
+        const query = sql`SELECT r.ctid::text AS tid,
           (${sql.join(Object.values(fields).map(field => sql`coalesce(pg_column_size(${field}),0)::float8`), sql` + `)}) AS bytes
-          FROM ${sql.identifier(table)} r WHERE ${arm.where} LIMIT ${limit + 1}`);
+          FROM ${sql.identifier(table)} r WHERE ${arm.where} LIMIT ${limit + 1}`;
+        if (!boundedRelation) {
+          // A valid index's existence is not proof that this query uses it.
+          // In particular a PK scan with a JSON Filter or a complete bitmap
+          // construction would visit unbounded unrelated rows before LIMIT.
+          const [planned] = await db.execute(sql`EXPLAIN (FORMAT JSON) ${query}`);
+          const plan = (planned?.["QUERY PLAN"] as Array<{Plan?: Record<string,unknown>}> | undefined)?.[0]?.Plan;
+          const allowed = new Set(matches(arm).map(index => index.name));
+          const boundedPlan = (node: Record<string,unknown> | undefined): boolean => {
+            if (!node) return false;
+            const children = node.Plans as Array<Record<string,unknown>> | undefined;
+            if (node["Node Type"] === "Limit" && children?.length === 1) return boundedPlan(children[0]);
+            return (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+              allowed.has(String(node["Index Name"])) && node.Filter === undefined && !children?.length &&
+              (arm.partialInventory || node["Index Cond"] !== undefined);
+          };
+          if (!boundedPlan(plan)) {
+            await small(table);
+            boundedRelation = true;
+          }
+        }
+        const rows = await db.execute(query);
         for (const row of rows) found.set(String(row.tid), Number(row.bytes));
         if (rows.length > limit || found.size > limit)
           throw Error(`Terminal-rank references exceed the bounded ${table} inventory`);
@@ -1485,8 +1521,8 @@ function terminalRankReferenceReader(db: DB, lock: boolean) {
 
 /** Typed file references, including broken/foreign owners, are independent of
  * scientific eligibility. Never deserialize unrelated table rows as a proxy for
- * a path index. Cold projections/receipts are read in their stored form; the
- * unchanged ordinary proof is responsible for authenticating their archives.
+ * a path index. The unchanged ordinary proof authenticates cold projections,
+ * receipts and archives; the reverse proof reads their exact owner keys only.
  */
 async function terminalRankReferences(db: DB, id: string, prefixes: string[], lock = false,
   allowIndexedWorkingRead = false, timeoutMs = 4500) {
@@ -1500,26 +1536,36 @@ async function terminalRankReferences(db: DB, id: string, prefixes: string[], lo
 
 async function inspectTerminalRankReferences(db: DB, id: string, prefixes: string[], lock: boolean,
   allowIndexedWorkingRead: boolean) {
+  // Partial inventories must stream at most 4097 index entries, rather than
+  // construct a relation-wide bitmap or evaluate a JSON filter on a heap scan.
+  // EXPLAIN below still proves the chosen access path; these transaction-local
+  // planner preferences do not change a timeout or a proof budget.
+  await db.execute(sql`SELECT set_config('enable_seqscan','off',true),set_config('enable_bitmapscan','off',true)`);
+  if (lock) {
+    // Row locks fence known owners, but cannot fence an inserted dangling URL
+    // or a foreign row acquiring a local path. Hold the actual reader/source
+    // relations through native removal and the final database recheck. NOWAIT
+    // preserves the existing contention refusal rather than waiting on writers.
+    const tables = [...new Set(["sim_jobs","results","result_attempts", ...terminalRankPathReaders.map(r => r.table),
+      "solver_evidence_archives","solver_evidence_blobs","result_media_blobs","attempt_evidence_archives"])].sort();
+    await db.execute(sql`LOCK TABLE ${sql.join(tables.map(table => sql.identifier(table)), sql`, `)} IN SHARE MODE NOWAIT`);
+  }
   const read = terminalRankReferenceReader(db, lock);
-  const handledTables = new Set<string>();
-  const scopedRead: typeof read = async (table, columns, arms, hold) => {
-    handledTables.add(table);
-    return read(table, columns, arms, hold);
-  };
+  const scopedRead = read;
   const fields = (...names: string[]) => Object.fromEntries(names.map(name => [name, sql`r.${sql.identifier(name)}`]));
   const ids = (rows: RankReferenceRow[], key = "id") => [...new Set(rows.flatMap(row =>
     typeof row[key] === "string" ? [row[key] as string] : []))];
   const values = (items: string[]) => sql`SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(items)}::jsonb)`;
   const by = (column: string, items: string[]): RankReferenceArm[] => items.length
-    ? [{where:sql`r.${sql.identifier(column)} IN (${values(items)})`,index:column}] : [];
+    ? [{where:sql`r.${sql.identifier(column)} IN (${sql.join([...new Set(items)].map(value => sql`${value}::uuid`),sql`, `)})`,index:column}] : [];
   const job = (column = "sim_job_id") => by(column, [id]);
   const engine = (column = "engine_job_id"): RankReferenceArm => ({where:sql`r.${sql.identifier(column)}=${id}`,index:column});
-  const all: RankReferenceArm = {where:sql`true`};
   const absolute = (column: string, disagreeingOwner = false): RankReferenceArm => ({
     where:sql`starts_with(r.${sql.identifier(column)},'jobs/') AND split_part(r.${sql.identifier(column)},'/',2)=${id}
       ${disagreeingOwner ? sql`AND r.engine_job_id IS DISTINCT FROM split_part(r.${sql.identifier(column)},'/',2)` : sql``}`,
     index:`split_part(${column},'/',2)`,
     predicate:`starts_with(${column},'jobs/')${disagreeingOwner ? ` AND engine_job_id IS DISTINCT FROM split_part(${column},'/',2)` : ""}`,
+    partialInventory:true,
   });
   const root = `jobs/${id}/`;
   let visited = 0;
@@ -1533,17 +1579,33 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
   };
   const mentions = (value: unknown, relative: boolean, caseSlug?: unknown) => {
     for (const raw of strings(value)) {
-      let decoded: string;
-      try { decoded = decodeURIComponent(raw); }
-      catch { if (/jobs[/%]|cases[/%]|processor[0-9]/.test(raw)) throw Error("Terminal-rank references contain an unresolved encoded path"); else continue; }
+      let decoded = raw;
+      // URL dispatch and the engine gateway may each decode once. Discover all
+      // encoded aliases using the partial index, then resolve them within the
+      // existing structural budget; an unresolved escape cannot authorize rm.
+      for (let depth = 0; decoded.includes("%"); depth++) {
+        if (depth >= 32) throw Error("Terminal-rank references contain an unresolved encoded path");
+        try {
+          const next = decodeURIComponent(decoded);
+          if (next === decoded) break;
+          decoded = next;
+        } catch { throw Error("Terminal-rank references contain an unresolved encoded path"); }
+      }
       const candidates = [decoded];
       // The volume and engine readers normalize dot segments. URL paths are
       // decoded before normalization as well, so /files/ and encoded aliases
       // cannot evade a prefix check on an already discovered row.
-      if (decoded.includes("jobs/")) candidates.push(posix.normalize(decoded.slice(decoded.indexOf("jobs/"))).split(/[?#]/,1)[0]!);
-      if (relative) {
-        candidates.push(posix.normalize(decoded));
-        if (typeof caseSlug === "string") candidates.push(posix.normalize(`cases/${caseSlug}/${decoded}`));
+      // HTTP URL parsing also treats backslashes as separators. Keep the
+      // original volume spelling and this conservative URL spelling. Remove
+      // the URL suffix before normalization, so query values cannot move the
+      // path's dot segments into or out of a protected directory.
+      for (const spelling of new Set([decoded,decoded.replace(/\\/g,"/")])) {
+        const path = spelling.split(/[?#]/,1)[0]!;
+        if (path.includes("jobs/")) candidates.push(posix.normalize(path.slice(path.indexOf("jobs/"))));
+        if (relative) {
+          candidates.push(posix.normalize(path));
+          if (typeof caseSlug === "string") candidates.push(posix.normalize(`cases/${caseSlug}/${path}`));
+        }
       }
       for (const candidate of candidates) for (const prefix of prefixes) {
         const base = prefix.replace(/\/$/, "");
@@ -1567,19 +1629,26 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
     for (const row of rows) if (columns.some(column => mentions(row[column], owns(row), row.engine_case_slug)))
       throw Error("Terminal-rank paths have media, evidence, archive or history references");
   };
-  // Registration is serialized by the source job. The foreign/malformed legacy
-  // forms have no reverse index: bound their catalogue before inspecting only
-  // the named registration fields, never request_payload/error/whole-row JSON.
+  // Registration is serialized by the source job. The partial index discovers
+  // foreign/malformed registrations without visiting unrelated sim_jobs or
+  // projecting request_payload/error/whole-row JSON.
   const readers = await scopedRead("sim_jobs", {
     ...fields("id"), processor:sql`r.strip_report->'closedProcessorFileRead'`,
     working:sql`r.strip_report->'closedWorkingFileRead'`, registered:sql`r.strip_report->'processorRegistered'`,
-  }, [all], false);
+  }, [...job("id"), {where:sql.raw(terminalRankRegistrationPredicate),index:"id",predicate:terminalRankRegistrationPredicate,partialInventory:true}]);
   const nonempty = (value: unknown) => value != null && canonicalAnalysisJson(value) !== "{}";
   for (const row of readers) {
     const own = row.id === id;
     if ((own && (nonempty(row.processor) || (!allowIndexedWorkingRead && nonempty(row.working)) ||
           (row.registered != null && row.registered !== false))) ||
-        (!own && [row.processor,row.working].some(value => [...strings(value)].some(text => text.includes(id)))))
+        (!own && [row.processor,row.working,row.registered].some(value => [...strings(value)].some(text => {
+          for (let depth = 0; text.includes("%"); depth++) {
+            if (depth >= 32) throw Error("Terminal-rank references contain an unresolved encoded registration");
+            try { text = decodeURIComponent(text); }
+            catch { throw Error("Terminal-rank references contain an unresolved encoded registration"); }
+          }
+          return text.includes(id);
+        }))))
       throw Error("Terminal-rank paths have registered processor or shared reader references");
   }
   if (!prefixes.length) return;
@@ -1589,9 +1658,11 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
   // the matching arm must use engine_job_id instead.
   const canonicalMedia = await scopedRead("result_media", fields("id","result_id","result_attempt_id","storage_key","engine_url"), [absolute("storage_key")]);
   check(canonicalMedia,["storage_key","engine_url"],() => false);
-  const canonicalArtifacts = await scopedRead("solver_evidence_artifacts", fields("id","result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug","storage_key","engine_url","metadata"),
+  const artifactFields = () => ({...fields("id","result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug","storage_key","engine_url"),
+    evidence_base:sql`r.metadata->>'evidenceBase'`});
+  const canonicalArtifacts = await scopedRead("solver_evidence_artifacts", artifactFields(),
     [engine(),absolute("storage_key",true)]);
-  check(canonicalArtifacts,["storage_key","engine_url","metadata"],row => row.engine_job_id === id);
+  check(canonicalArtifacts,["storage_key","engine_url","evidence_base"],row => row.engine_job_id === id);
   for (const [table, columns] of [["field_render_cache",["storage_key","engine_url"]],
     ["remote_asset_references",["local_storage_key","cached_storage_key"]]] as const) {
     const rows = await scopedRead(table,fields(...columns),columns.filter(column => column !== "engine_url").map(column => absolute(column)));
@@ -1603,19 +1674,18 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
     source:sql`r.request_payload#>'{engineRequest,continue_from}'`,
     remote_source:sql`r.request_payload#>'{remoteProgressiveExecution,request,continue_from}'`,
   }, [...job("id"),engine(),...job("parent_job_id"),
-    {where:sql`r.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=${id}
-      OR r.request_payload#>>'{remoteProgressiveExecution,request,continue_from,engine_job_id}'=${id}`}]);
+    ...terminalRankReferenceIndexes.filter(index => index.name.startsWith("sim_jobs_rank_continuation_")).map(index => ({
+      where:sql`${sql.raw(index.key)}=${id}`,index:index.key,
+    }))]);
   if (owners.some(row => row.id !== id || row.parent_job_id != null || row.source != null || row.remote_source != null))
     throw Error("Terminal-rank paths have shared engine, parent or continuation owner references");
   check(owners,["source","remote_source"]);
-  let results = await scopedRead("results", fields("id","sim_job_id","engine_job_id","engine_case_slug","current_result_attempt_id",
-    "frame_track","steady_history","frame_track_archive_id","steady_history_archive_id","frame_track_subtree_id","steady_history_subtree_id"), [...job(),engine()]);
-  let attempts = await scopedRead("result_attempts", fields("id","result_id","sim_job_id","engine_job_id","engine_case_slug","evidence_payload","evidence_archive_id","evidence_storage_event_id"),
+  let results = await scopedRead("results", fields("id","sim_job_id","engine_job_id","engine_case_slug","current_result_attempt_id"), [...job(),engine()]);
+  let attempts = await scopedRead("result_attempts", fields("id","result_id","sim_job_id","engine_job_id","engine_case_slug","evidence_archive_id","evidence_storage_event_id"),
     [...job(),engine(),...by("result_id",ids(results)),...by("id",ids(results,"current_result_attempt_id"))]);
-  results = await scopedRead("results", fields("id","sim_job_id","engine_job_id","engine_case_slug","current_result_attempt_id",
-    "frame_track","steady_history","frame_track_archive_id","steady_history_archive_id","frame_track_subtree_id","steady_history_subtree_id"),
+  results = await scopedRead("results", fields("id","sim_job_id","engine_job_id","engine_case_slug","current_result_attempt_id"),
     [...by("id",[...ids(results),...ids(attempts,"result_id")]),...by("current_result_attempt_id",ids(attempts))]);
-  attempts = await scopedRead("result_attempts", fields("id","result_id","sim_job_id","engine_job_id","engine_case_slug","evidence_payload","evidence_archive_id","evidence_storage_event_id"),
+  attempts = await scopedRead("result_attempts", fields("id","result_id","sim_job_id","engine_job_id","engine_case_slug","evidence_archive_id","evidence_storage_event_id"),
     [...by("id",[...ids(attempts),...ids(results,"current_result_attempt_id")]),...by("result_id",ids(results))]);
   const attemptIds = ids(attempts), resultIds = ids(results);
   const exact = (row: RankReferenceRow) => row.engine_job_id === id && row.sim_job_id === id;
@@ -1638,56 +1708,42 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
     if ((row.sim_job_id === id || row.engine_job_id === id) && !exact(row))
       throw Error("Terminal-rank references have a broken job/engine owner chain");
   }
-  check(results,["frame_track","steady_history"],exact);
-  check(attempts,["evidence_payload"],exact);
+  // Histories and raw attempt payloads are scientific evidence. Their actual
+  // file links are the registered artifact rows; the unchanged ordinary proof
+  // authenticates the inline/archived payload without a second path scan.
   const evidenceOwners = [...by("result_attempt_id",attemptIds),...by("result_id",resultIds)];
   const media = await scopedRead("result_media",fields("id","result_id","result_attempt_id","storage_key","engine_url"),
     [...evidenceOwners,...by("id",ids(canonicalMedia))]);
   check(media,["storage_key","engine_url"],relativeOwner);
-  const artifacts = await scopedRead("solver_evidence_artifacts",fields("id","result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug","storage_key","engine_url","metadata"),
+  const artifacts = await scopedRead("solver_evidence_artifacts",artifactFields(),
     [...evidenceOwners,...job(),engine(),...by("id",ids(canonicalArtifacts))]);
-  check(artifacts,["storage_key","engine_url","metadata"],row => relativeOwner(row) || exact(row));
+  check(artifacts,["storage_key","engine_url","evidence_base"],row => relativeOwner(row) || row.engine_job_id === id);
   const archives = await scopedRead("solver_evidence_archives",fields("id","result_id","result_attempt_id","source_artifact_id","blob_id","superseded_by_archive_id"),
     [...evidenceOwners,...by("source_artifact_id",ids(artifacts))]);
   const bindings = await scopedRead("result_media_storage_bindings",fields("result_media_id","blob_id","local_storage_key"),by("result_media_id",ids(media)));
   const mediaOwners = new Map(media.map(row => [row.id,row]));
   check(bindings,["local_storage_key"],row => relativeOwner(mediaOwners.get(row.result_media_id) ?? {}));
-  const members = await scopedRead("solver_evidence_artifact_members",fields("archive_id","artifact_id","member_path"),
-    [...by("archive_id",ids(archives)),...by("artifact_id",ids(artifacts))]);
-  check(members,["member_path"]);
-  await scopedRead("result_media_blobs",fields("id","object_key"),by("id",ids(bindings,"blob_id")));
-  const blobs = await scopedRead("solver_evidence_blobs",fields("id","backend","object_key","metadata"),by("id",ids(archives,"blob_id")));
-  check(blobs,["object_key","metadata"]);
+  await scopedRead("result_media_blobs",fields("id"),by("id",ids(bindings,"blob_id")));
+  const blobs = await scopedRead("solver_evidence_blobs",fields("id"),by("id",ids(archives,"blob_id")));
   await scopedRead("result_media_storage_uploads",fields("result_media_id"),by("result_media_id",ids(media)));
-  const coldArchives = await scopedRead("attempt_evidence_archives",fields("id","result_id","result_attempt_id","sim_job_id","history_series","object_key"),
+  const coldArchives = await scopedRead("attempt_evidence_archives",fields("id","result_id","result_attempt_id","sim_job_id"),
     [...by("result_attempt_id",attemptIds),...by("id",ids(attempts,"evidence_archive_id"))]);
-  check(coldArchives,["history_series","object_key"]);
   const scoped: Array<[string,string[],RankReferenceArm[]]> = [
-    ["field_render_cache",["id","result_id","storage_key","engine_url","params"],by("result_id",resultIds)],
-    ["remote_asset_references",["id","result_id","result_attempt_id","local_storage_key","cached_storage_key","remote_download_url","remote_render_url","metadata"],
+    ["field_render_cache",["id","result_id","storage_key","engine_url"],by("result_id",resultIds)],
+    ["remote_asset_references",["id","result_id","result_attempt_id","local_storage_key","cached_storage_key","remote_download_url","remote_render_url"],
       [...evidenceOwners,...by("local_row_id",ids(media)),...by("local_row_id",ids(artifacts))]],
-    ["solver_evidence_orphan_quarantines",["id","sim_job_id","engine_job_id","engine_case_slug","evidence_path","archive_members","source_archives","blob_id"],
+    ["solver_evidence_orphan_quarantines",["id","sim_job_id","engine_job_id","engine_case_slug","evidence_path","blob_id"],
       [...job(),engine(),...by("source_artifact_id",ids(artifacts)),...by("blob_id",ids(blobs))]],
-    ["solver_evidence_incomplete_quarantines",["id","sim_job_id","engine_job_id","engine_case_slug","evidence_path","expected_members","retained_members","missing_members","package_members","source_archives","blob_id"],
+    ["solver_evidence_incomplete_quarantines",["id","sim_job_id","engine_job_id","engine_case_slug","evidence_path","blob_id"],
       [...job(),engine(),...by("blob_id",ids(blobs))]],
-    ["force_history",["id","result_id","result_attempt_id","history_archive_id"],evidenceOwners],
-    ["solver_history_archives",["id","result_id","result_attempt_id","object_key"],evidenceOwners],
-    ["result_history_archives",["id","result_id","result_attempt_id","inline_metadata","object_key"],
-      [...evidenceOwners,...by("id",[...ids(results,"steady_history_archive_id"),...ids(results,"frame_track_archive_id")])]],
-    ["attempt_evidence_storage_events",["id","result_attempt_id","archive_id","verification"],
+    ["attempt_evidence_storage_events",["id","result_attempt_id","archive_id"],
       [...by("id",ids(attempts,"evidence_storage_event_id")),...by("result_attempt_id",attemptIds),...by("archive_id",ids(coldArchives))]],
-    ["attempt_evidence_history_projections",["result_attempt_id","archive_id","projection"],by("result_attempt_id",attemptIds)],
-    ["result_history_subtree_refs",["id","result_id","source_attempt_id","source_archive_id"],
-      [...by("result_id",resultIds),...by("source_attempt_id",attemptIds),...by("source_archive_id",ids(coldArchives)),
-        ...by("id",[...ids(results,"steady_history_subtree_id"),...ids(results,"frame_track_subtree_id")])]],
-    ["result_media_recovery_receipts",["id","result_id","result_attempt_id","payload"],evidenceOwners],
-    ["progressive_historical_raw_archives",["sim_job_id","point_content_signature","object_key"],job()],
+    ["attempt_evidence_history_projections",["result_attempt_id","archive_id"],by("result_attempt_id",attemptIds)],
   ];
   for (const [table,columns,arms] of scoped) {
     const rows = await scopedRead(table,fields(...columns),arms);
-    check(rows,columns.filter(column => ["storage_key","engine_url","params","local_storage_key","cached_storage_key","remote_download_url",
-      "remote_render_url","metadata","evidence_path","archive_members","source_archives","expected_members","retained_members","missing_members",
-      "package_members","object_key","inline_metadata","verification","projection","payload"].includes(column)),
+    check(rows,columns.filter(column => ["storage_key","engine_url","local_storage_key","cached_storage_key","remote_download_url",
+      "remote_render_url","evidence_path"].includes(column)),
       row => row.result_attempt_id != null || row.result_id != null ? relativeOwner(row) : true);
   }
   // Every existing claim/FK owner is held by its actual typed key, including
@@ -1723,8 +1779,6 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
     if (table === "sim_precalc_obligation_attempts") obligations = rows;
     if (table === "progressive_cfd_recovery_plans") recovery = rows;
   }
-  const reports = await scopedRead("progressive_worker_reports",fields("sim_job_id","report"),job());
-  check(reports,["report"],row => row.sim_job_id === id);
   await scopedRead("sim_precalc_obligations",fields("id"),by("id",ids(obligations,"obligation_id")));
   const units = await scopedRead("progressive_cfd_units",fields("id","work_id"),by("id",ids(recovery,"unit_id")));
   const work = await scopedRead("progressive_work",fields("id","generation_id"),by("id",ids(units,"work_id")));
@@ -1761,47 +1815,37 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
     const [resolved] = await db.execute(sql`SELECT to_regclass(format('%I',${fk.owner_table}::text))=
       to_regclass(format('%I.%I',${fk.owner_schema}::text,${fk.owner_table}::text)) AS same`);
     if (resolved?.same !== true) throw Error(`Terminal-rank references have an unresolved foreign owner relation: ${fk.owner_schema}.${fk.owner_table}`);
+    // A scientific/materialization FK is not local read authority. All known
+    // tuples are classified explicitly; do not lock or fetch millions of inert
+    // report, classification, fit, inventory or receipt owners. Real path and
+    // custody sources above retain their exact locks and ordinary proof.
+    if (knownTerminalRankForeignOwner(fk)) continue;
     const where = sql`EXISTS(SELECT FROM ${sql.identifier(fk.target)} source
       WHERE source.id IN (${values(selected)}) AND ${sql.join(fk.local_keys.map((key,i) =>
         sql`r.${sql.identifier(key)}=source.${sql.identifier(fk.target_keys[i]!)}`),sql` AND `)})`;
-    const known = handledTables.has(fk.owner_table);
-    const rows = await read(fk.owner_table,fields(...fk.local_keys),[{where,index:fk.local_keys[0]}],lock && known);
-    if (!known && rows.length) throw Error(`Terminal-rank paths have unclassified registered foreign owner references: ${fk.owner_table}`);
+    // Unknown contracts get no speculative index proof. A bounded small
+    // relation can prove absence; a large unknown relation refuses outright.
+    const rows = await read(fk.owner_table,fields(...fk.local_keys),[{where}],false);
+    if (rows.length) throw Error(`Terminal-rank paths have unclassified registered foreign owner references: ${fk.owner_table}`);
   }
 
-  // Actual readers accept absolute URLs and normalized volume keys as well as
-  // canonical jobs/<id>/ keys. Such a value can belong to a foreign/dangling
-  // row. Owner-scoped queries cannot prove its absence. Until these reverse
-  // contracts are indexed, inspect only a proven-small catalogue, or refuse
-  // BEFORE fetching any of its path-bearing/packed values. This deliberately
-  // does not claim that a path index proves arbitrary JSON/URL absence.
-  const globalPaths: Array<[string,string[]]> = [
-    ["result_media",["result_id","result_attempt_id","storage_key","engine_url"]],
-    ["solver_evidence_artifacts",["result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug","storage_key","engine_url","metadata"]],
-    ["field_render_cache",["result_id","storage_key","engine_url","params"]],
-    ["remote_asset_references",["result_id","result_attempt_id","local_storage_key","cached_storage_key","remote_download_url","remote_render_url","metadata"]],
-    ["result_media_storage_bindings",["local_storage_key"]],
-    ["result_media_blobs",["object_key"]],
-    ["solver_evidence_blobs",["object_key","metadata"]],
-    ["solver_evidence_artifact_members",["member_path"]],
-    ["solver_evidence_orphan_quarantines",["engine_job_id","engine_case_slug","evidence_path","archive_members","source_archives"]],
-    ["solver_evidence_incomplete_quarantines",["engine_job_id","engine_case_slug","evidence_path","expected_members","retained_members","missing_members","package_members","source_archives"]],
-    ["result_attempts",["sim_job_id","engine_job_id","engine_case_slug","evidence_payload"]],
-    ["results",["sim_job_id","engine_job_id","engine_case_slug","frame_track","steady_history"]],
-    ["attempt_evidence_storage_events",["verification"]],
-    ["attempt_evidence_history_projections",["projection"]],
-    ["attempt_evidence_archives",["object_key","history_series"]],
-    ["solver_history_archives",["object_key"]],
-    ["result_history_archives",["object_key","inline_metadata"]],
-    ["result_media_recovery_receipts",["payload"]],
-    ["progressive_historical_raw_archives",["object_key"]],
-    ["progressive_worker_hub_receipts",["receipt"]],
-    ["progressive_worker_archive_receipts",["receipt"]],
-    ["progressive_worker_reports",["report"]],
-  ];
-  for (const [table,columns] of globalPaths) {
-    const rows = await scopedRead(table,fields(...columns),[all],false);
-    check(rows,columns,row => relativeOwner(row) || exact(row));
+  // Only actual scalar path readers need global reverse discovery. Every
+  // absolute, normalized, escaped, relative or dangling processor alias must
+  // contain 'processor' or '%'. The exact partial predicate is checked against
+  // a valid/ready/live index before inspecting its bounded candidate tuples.
+  for (const contract of terminalRankPathReaders) {
+    const index = terminalRankReferenceIndexes.find(index => index.table === contract.table && index.predicate)!;
+    const ownership = contract.table === "solver_evidence_artifacts"
+      ? fields("id","result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug")
+      : contract.table === "result_media" || contract.table === "remote_asset_references"
+        ? fields("id","result_id","result_attempt_id")
+        : contract.table === "field_render_cache" ? fields("id","result_id")
+            : fields("id","sim_job_id","engine_job_id","engine_case_slug");
+    const paths = Object.fromEntries(Object.entries(contract.paths).map(([name, expression]) => [name,sql.raw(expression)]));
+    const rows = await scopedRead(contract.table,{...ownership,...paths},[
+      {where:sql.raw(index.predicate!),index:index.key,predicate:index.predicate,partialInventory:true},
+    ]);
+    check(rows,Object.keys(paths),row => relativeOwner(row) || row.engine_job_id === id || exact(row));
   }
 }
 
