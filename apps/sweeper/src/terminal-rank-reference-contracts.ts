@@ -1,3 +1,25 @@
+import type { Sql } from "@aerodb/db";
+
+type IndexSession = Awaited<ReturnType<Sql["reserve"]>>;
+
+/** Snapshot waits after validation can easily outlast preflight. Preserve
+ * stricter operator caps, including subsecond settings, on the same connection. */
+export async function rankIndexBuildWindow(session: IndexSession) {
+  const [limit] = await session`SELECT CASE
+    WHEN current_setting('lock_timeout')::interval > interval '0'
+      AND current_setting('lock_timeout')::interval < interval '60 seconds'
+    THEN current_setting('lock_timeout') ELSE '60s' END AS concurrent_wait`;
+  return async <T>(build: () => Promise<T>): Promise<T> => {
+    const [prior] = await session`SELECT current_setting('lock_timeout') AS timeout`;
+    await session`SELECT set_config('lock_timeout',${limit!.concurrent_wait},false)`;
+    try {
+      return await build();
+    } finally {
+      await session`SELECT set_config('lock_timeout',${prior!.timeout},false)`;
+    }
+  };
+}
+
 /** Local read authority, rather than arbitrary strings in retained evidence.
  * VolumeMediaStore and the engine file gateway read these stored paths;
  * routes.ts also passes a manifest's evidenceBase to the explicit renderer.

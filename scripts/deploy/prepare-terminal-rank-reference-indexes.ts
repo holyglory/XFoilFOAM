@@ -6,6 +6,7 @@
  * on a 10M-row installation this is explicit maintenance, never startup work.
  */
 import {
+  rankIndexBuildWindow,
   terminalRankReferenceIndexes,
   type TerminalRankIndex,
 } from "../../apps/sweeper/src/terminal-rank-reference-contracts";
@@ -33,6 +34,7 @@ if (args[0] === "--plan") {
     const session = await client.sql.reserve();
     let locked = false;
     try {
+      const buildIndex = await rankIndexBuildWindow(session);
       await session`SELECT set_config('search_path','pg_catalog, public',false),
         set_config('lock_timeout',CASE WHEN current_setting('lock_timeout')::interval > interval '0'
           AND current_setting('lock_timeout')::interval < interval '5 seconds'
@@ -114,7 +116,7 @@ if (args[0] === "--plan") {
         // is repairable. Never drop another session's newly appeared index.
         if (index && index.oid !== originalOid) throw Error(`public.${spec.name} changed during preparation`);
         if (index) await session.unsafe("DROP INDEX CONCURRENTLY public." + spec.name);
-        await session.unsafe(definition(spec, true));
+        await buildIndex(() => session.unsafe(definition(spec, true)));
         if (matching(spec, await inspect(spec.name), expected, tableOid)?.usable !== true)
           throw Error(`Index public.${spec.name} did not become usable`);
         indexes.push({name: spec.name, action: index ? "rebuilt" : "created"});

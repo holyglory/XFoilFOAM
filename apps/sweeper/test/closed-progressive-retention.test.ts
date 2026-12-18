@@ -39,6 +39,7 @@ import {
   normalizedTerminalRankIndexExpression,
   terminalRankInventoryIndexes,
   terminalRankReferenceIndexes,
+  rankIndexBuildWindow,
 } from "../src/terminal-rank-reference-contracts";
 import {
   heldUnpackedCustody,
@@ -282,6 +283,23 @@ async function fixture(db: DB, id: string, points: number, opts: {
 }
 
 it("uses prepared 0261 indexes and classifies only exact public foreign-key tuples from PostgreSQL", async () => {
+  const session = await client.sql.reserve();
+  const timeout = async () => Number((await session`SELECT
+    extract(epoch FROM current_setting('lock_timeout')::interval) * 1000 AS ms`)[0]!.ms);
+  try {
+    for (const [setting, ms] of [["0", 60000], ["3min", 60000], ["750ms", 750]] as const) {
+      await session`SELECT set_config('lock_timeout',${setting},false)`;
+      const build = await rankIndexBuildWindow(session);
+      await session`SET lock_timeout='5s'`;
+      expect(await build(timeout)).toBe(ms);
+      expect(await timeout()).toBe(5000);
+      await expect(build(() => session`SELECT 1 / 0`)).rejects.toMatchObject({code:"22012"});
+      expect(await timeout()).toBe(5000);
+    }
+  } finally {
+    await session`RESET lock_timeout`;
+    session.release();
+  }
   const journal = JSON.parse(await readFile(new URL("../../../packages/db/migrations/meta/_journal.json",import.meta.url),"utf8"));
   expect(journal.entries.filter((entry: {tag:string}) => entry.tag.endsWith("_terminal_rank_reader_indexes"))
     .map((entry: {tag:string}) => entry.tag)).toEqual(["0261_terminal_rank_reader_indexes"]);
