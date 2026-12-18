@@ -1600,9 +1600,14 @@ function terminalRankReferenceReader(db: DB, lock: boolean) {
     const identify = async () => {
       const found = new Map<string, number>();
       for (const arm of arms) {
+        // Request the reviewed key's order so a complete partial inventory can
+        // stream from its index to LIMIT. An unordered read can instead choose
+        // a filtered heap/bitmap path even when that index is present. The plan
+        // check below still has to prove the actual access path in full.
         const query = sql`SELECT r.ctid::text AS tid,
           (${sql.join(Object.values(fields).map(field => sql`coalesce(pg_column_size(${field}),0)::float8`), sql` + `)}) AS bytes
-          FROM ${sql.identifier(table)} r WHERE ${arm.where} LIMIT ${limit + 1}`;
+          FROM ${sql.identifier(table)} r WHERE ${arm.where}
+          ${arm.index ? sql`ORDER BY ${sql.raw(arm.index)}` : sql``} LIMIT ${limit + 1}`;
         if (!boundedRelation) {
           // A valid index's existence is not proof that this query uses it.
           // In particular a PK scan with a JSON Filter or a complete bitmap

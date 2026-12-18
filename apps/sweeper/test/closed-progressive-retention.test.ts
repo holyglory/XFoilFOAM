@@ -2560,26 +2560,77 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         const boundedExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
         const boundedExecute = boundedExecutor.execute, boundedDialect = new PgDialect();
         const rankQueries: Array<{text:string;params:unknown[]}> = [];
-        const rankPlans: unknown[] = [];
+        type RankReadPlan = {"Node Type":string;"Index Name"?:string;"Index Cond"?:string;Filter?:string;Plans?:RankReadPlan[]};
+        const rankPlans: Array<{text:string;plan:RankReadPlan | undefined}> = [];
+        let refusedPlan: {Plan?:RankReadPlan} | undefined;
         const boundedSpy = vi.spyOn(boundedExecutor,"execute");
         boundedSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
           const compiled = typeof query === "string" ? {sql:query,params:[]} : boundedDialect.sqlToQuery(query.getSQL());
           if (compiled.sql.includes("r.ctid::text")) rankQueries.push({text:compiled.sql,params:compiled.params});
           const result = await boundedExecute.call(this,query);
-          if (compiled.sql.startsWith("EXPLAIN (FORMAT JSON)")) rankPlans.push(result);
+          if (compiled.sql.startsWith("EXPLAIN (FORMAT JSON)")) {
+            const [explained] = result as unknown as Array<{"QUERY PLAN":Array<{Plan?:RankReadPlan}>}>;
+            rankPlans.push({text:compiled.sql,plan:explained?.["QUERY PLAN"]?.[0]?.Plan});
+            if (refusedPlan) return [{"QUERY PLAN":[refusedPlan]}];
+          }
           return result;
         }) as DB["execute"]);
         try {
           const downloadsBeforeIndexedRead = downloads;
-          expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true}))
+          expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true}).catch(error => {
+            throw new Error(`${error.message}; PostgreSQL rank plans: ${JSON.stringify(rankPlans)}`,{cause:error});
+          }))
             .toMatchObject({terminalRanks:true,settled:false,scientificSha256:rankProof.scientificSha256,mediaSha256:rankProof.mediaSha256});
           expect(downloads).toBe(downloadsBeforeIndexedRead + 1);
           expect(rankPlans.length).toBeGreaterThan(0);
+          const largePlans = rankPlans.filter(plan => ["sim_jobs","progressive_worker_reports","field_render_cache"]
+            .some(table => plan.text.includes(`FROM "${table}" r`)));
+          for (const observed of largePlans) {
+            const scan = observed.plan?.["Node Type"] === "Limit" ? observed.plan.Plans?.[0] : observed.plan;
+            if (observed.plan?.["Node Type"] === "Limit") expect(observed.plan.Plans,observed.text).toHaveLength(1);
+            expect(["Index Scan","Index Only Scan"],JSON.stringify(observed)).toContain(scan?.["Node Type"]);
+            expect(scan?.Filter,observed.text).toBeUndefined();
+            expect(scan?.Plans ?? [],observed.text).toEqual([]);
+          }
+          // Whole partial inventories need their exact reviewed index, even
+          // when a full primary-key index could return the requested order.
+          for (const spec of terminalRankReferenceIndexes.filter(spec => spec.key === "id" && spec.predicate &&
+            ["sim_jobs","field_render_cache"].includes(spec.table))) {
+            const observed = rankPlans.filter(plan => plan.text.includes(`FROM "${spec.table}" r WHERE ${spec.predicate}`));
+            expect(observed.length,spec.name).toBeGreaterThan(0);
+            for (const entry of observed) {
+              const scan = entry.plan?.["Node Type"] === "Limit" ? entry.plan.Plans?.[0] : entry.plan;
+              expect(scan?.["Index Name"],JSON.stringify(entry)).toBe(spec.name);
+            }
+          }
           expect(rankQueries.some(query => query.text.includes('FROM "sim_jobs" r') && query.params.includes(4097))).toBe(true);
           expect(rankQueries.some(query => query.text.includes('FROM "progressive_worker_reports" r') && query.params.includes(4097))).toBe(true);
           expect(rankQueries.some(query => query.text.includes('FROM "field_render_cache" r') && query.params.includes(4097))).toBe(true);
           expect(rankQueries.every(query => !/to_jsonb\(r\)|r\.\*|r\."(?:request_payload|report|params)"/.test(query.text))).toBe(true);
           expect(rankApplied).toBe(0);
+          // A real prepared catalogue cannot excuse an incomplete, filtered,
+          // wrong-index or bitmap plan. All must refuse in preflight, before
+          // cold evidence is downloaded or native removal can be attempted.
+          const refusedPlans: Array<{Plan?:RankReadPlan}> = [
+            {},
+            {Plan:{"Node Type":"Limit",Plans:[]}},
+            {Plan:{"Node Type":"Seq Scan"}},
+            {Plan:{"Node Type":"Index Scan","Index Name":"sim_jobs_pkey","Index Cond":"id = $1",Filter:"strip_report IS NOT NULL"}},
+            {Plan:{"Node Type":"Index Scan","Index Name":"sim_jobs_pkey"}},
+            {Plan:{"Node Type":"Index Scan","Index Name":"unreviewed_index","Index Cond":"id = $1"}},
+            {Plan:{"Node Type":"Bitmap Heap Scan",Plans:[{"Node Type":"Bitmap Index Scan","Index Name":"sim_jobs_pkey","Index Cond":"id = $1"}]}},
+            {Plan:{"Node Type":"Sort",Plans:[{"Node Type":"Index Scan","Index Name":"sim_jobs_pkey","Index Cond":"id = $1"}]}},
+          ];
+          for (const candidate of refusedPlans) {
+            refusedPlan = candidate;
+            const beforeRefusal = downloads;
+            const queriesBeforeRefusal = rankQueries.length;
+            await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+            expect(downloads,JSON.stringify(candidate)).toBe(beforeRefusal);
+            expect(rankQueries.slice(queriesBeforeRefusal).map(query => query.text.startsWith("EXPLAIN (FORMAT JSON)")))
+              .toEqual([true]);
+          }
+          refusedPlan = undefined;
         } finally {
           boundedSpy.mockRestore();
           await db.execute(sql`DELETE FROM field_render_cache WHERE result_id=${foreignResult}::uuid`);
