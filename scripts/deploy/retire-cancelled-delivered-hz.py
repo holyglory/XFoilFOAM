@@ -541,7 +541,7 @@ def scientific(root, state, points):
     return directories
 
 
-def inventory(root, directories):
+def inventory(root, directories, created_publication=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -553,6 +553,9 @@ def inventory(root, directories):
                 name = entry.name
                 path = Path(entry.path)
                 st = entry.stat(follow_symlinks=False)
+                if created_publication is not None and directory == root and name == ".publication.lock":
+                    require(publication_identity(st) == created_publication, "publication lock changed")
+                    continue
                 require(not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
                                       r"\.(?:png|webp|mp4|mov|avi|mkv|vtu|vtk|vti|vtp)$)", name, re.I),
                         "local archive, diagnostic or media")
@@ -623,6 +626,12 @@ def lock_stat(path):
     return value
 
 
+def publication_identity(value):
+    require(stat.S_ISREG(value.st_mode) and value.st_nlink == 1 and value.st_size == 0,
+            "publication lock changed")
+    return [value.st_dev, value.st_ino, value.st_ctime_ns, value.st_mtime_ns]
+
+
 def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None):
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
@@ -635,8 +644,10 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
         if engine == "cancelled":
             require(read(sub / ".submission-cancelled.json", job)["state"] == "cancelled", "cancellation missing")
         current = None
+        created_publication = None
         if os.path.lexists(journal):
             current = json.loads(checked_bytes(journal, 8192))
+            created_publication = current.pop("createdPublicationLock", None)
             require(current["job"] == job and current["authority"] == source and current["basis"] == RELEASE,
                     "different pending retirement")
         if os.path.lexists(root):
@@ -654,6 +665,12 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             publication_absent = not os.path.lexists(publication)
             if not publication_absent:
                 own_lock(".publication.lock")
+            if created_publication is not None:
+                # The exclusively created lock was absent in the original preview. A
+                # crash before detach must only replay against that exact empty inode.
+                require(not publication_absent and
+                        publication_identity(owned_locks[".publication.lock"]) == created_publication,
+                        "publication lock changed")
             state = read(root / "status.json", job)
             require(state["state"] == engine and state["active_pids"] == [] and state["completed_cases"] == len(points),
                     "unsettled engine")
@@ -670,7 +687,7 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
                     "closed_progressive_duplicate_files.intent.json"}, "unknown top-level source")
             folders = scientific(root, engine, points)
-            plan = inventory(root, folders)
+            plan = inventory(root, folders, created_publication)
             info = {"version": 1, "basis": RELEASE, "job": job, "authority": source, **plan}
             info["plan"] = digest(info)
             if publication_absent:
@@ -688,12 +705,22 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             require(current["plan"] == expected, "workspace changed since preview")
             if publication_absent:
                 fd = os.open(publication, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-                os.close(fd)
+                try:
+                    created_publication = publication_identity(os.fstat(fd))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
                 own_lock(".publication.lock")
+                require(publication_identity(owned_locks[".publication.lock"]) == created_publication,
+                        "publication lock changed")
+                N["sync_directory"](root)
                 verify_locks(root)
                 require(os.path.samestat(owner, root.lstat()) and lease(), "lost worker ownership")
             if not os.path.lexists(journal):
-                save_journal(journal, current)
+                saved = dict(current)
+                if created_publication is not None:
+                    saved["createdPublicationLock"] = created_publication
+                save_journal(journal, saved)
             verify_locks(root)
             N["detach"](root, stage)
             require(os.path.samestat(owner, stage.lstat()), "detached owner")

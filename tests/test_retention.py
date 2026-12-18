@@ -6487,7 +6487,7 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
     assert _retention_snapshot(fence) == before and other.read_bytes() == b"other job"
 
 
-def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path):
+def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path, monkeypatch):
     import runpy
     m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
     job = "e07a1045-dfa6-4b93-b06a-67498a801328"
@@ -6613,6 +6613,19 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     with pytest.raises(ValueError, match="workspace changed"):
         check(True, plan["plan"])
     current = check()
+    def interrupt_before_detach(*_args):
+        raise InterruptedError("interrupt after journal")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setitem(m["N"], "detach", interrupt_before_detach)
+        with pytest.raises(InterruptedError, match="interrupt after journal"):
+            check(True, current["plan"])
+    assert check() == current
+    with monkeypatch.context() as wrong_lock:
+        wrong_lock.setitem(m["retire"].__globals__, "publication_identity", lambda _: [0, 0, 0, 0])
+        with pytest.raises(ValueError, match="publication lock changed"):
+            check(True, current["plan"])
+    assert manifest.is_file()
     assert check(True, current["plan"]) == current
     assert not root.exists() and not (fence / m["STAGE"]).exists()
     assert (fence / ".submission-cancelled.json").exists()
