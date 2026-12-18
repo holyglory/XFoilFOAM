@@ -6,34 +6,29 @@ timeout_seconds=1800
 image="postgres:16-alpine"
 database="aerodb"
 user="aerodb"
-
 [[test.original-media-custody.check]]
 name="workspace"
 tier="development"
 timeout_seconds=600
 command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts","--offline"]
-
 [[test.original-media-custody.check]]
 name="schema"
 tier="development"
 requires=["workspace"]
 timeout_seconds=600
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
-
 [[test.original-media-custody.check]]
 name="seed"
 tier="development"
 requires=["schema"]
 timeout_seconds=600
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
-
 [[test.original-media-custody.check]]
 name="types"
 tier="development"
 requires=["workspace"]
 timeout_seconds=600
 command=["/usr/bin/corepack","pnpm","-r","--filter","@aerodb/core","--filter","@aerodb/db","--filter","@aerodb/sweeper","--filter","@aerodb/api","typecheck"]
-
 [[test.original-media-custody.check]]
 name="custody-api"
 tier="development"
@@ -42,7 +37,6 @@ timeout_seconds=600
 env={ORIGINAL_MEDIA_CUSTODY_DISPOSABLE_DB="1"}
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/original-media-custody.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
-
 [[test.original-media-custody.check]]
 name="media-store"
 tier="development"
@@ -6899,14 +6893,12 @@ requires=["workspace"]
 timeout_seconds=600
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
 
-# Isolated PostgreSQL proof of the campaign composer's guarded result claims.
 [test.hub-campaign-claims]
 timeout_seconds=1800
 [test.hub-campaign-claims.postgres]
 image="postgres:16-alpine"
 database="aerodb"
 user="aerodb"
-
 [[test.hub-campaign-claims.check]]
 name="workspace"
 tier="development"
