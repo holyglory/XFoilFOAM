@@ -47,10 +47,13 @@ STANDALONE_PYTHON = "/opt/airfoilfoam-retention/bin/python"
 STANDALONE_BUILDS = ("docker/Dockerfile.node", "docker/requirements.lock")
 STANDALONE_DEPENDENCIES = ("annotated-types", "google-crc32c", "pydantic", "pydantic-core", "pydantic-settings",
                            "python-dotenv", "typing-extensions", "typing-inspection", "zstandard")
+NODE_CANDIDATE_FILES = ("apps/sweeper/src/registered-retention-owner.ts",
+                        "packages/db/src/progressive-checkpoint-authority.ts")
 NODE_FILES = ("apps/sweeper/src/progressive-archive-reclaim.ts", "apps/sweeper/src/config.ts",
               "packages/core/src/remote-hub-url.ts", "packages/db/src/progressive-evidence-custody.ts",
               "packages/db/src/client.ts", "apps/sweeper/src/retention.ts", "pnpm-lock.yaml", "package.json",
-              "packages/db/package.json", "packages/core/package.json", "packages/engine-client/package.json", "apps/sweeper/package.json")
+              "packages/db/package.json", "packages/core/package.json", "packages/engine-client/package.json", "apps/sweeper/package.json",
+              *NODE_CANDIDATE_FILES)
 SHA = re.compile(r"[0-9a-f]{64}")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 SSH = ("ssh", "-T", "-C", "-oBatchMode=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes",
@@ -488,7 +491,9 @@ def source_package(repo, standalone_sibling=False, terminal_ranks=False, post_cl
             "mediaReaderHashes": {p: digest(source(revision, p)) for p in MEDIA_READERS},
             "historicalNodeHashes": {p: digest(source(revision, p)) for p in HISTORICAL_NODE_READERS},
             "historicalGatewayHashes": {n: digest(source(revision, p)) for n,p in HISTORICAL_GATEWAY_MODULES.items()},
-            "nodeHashes": {p: sorted({digest(source(ref, p)) for ref in (RUNTIME_BASE, revision)}) for p in NODE_FILES},
+            "nodeHashes": {p: sorted({digest(source(ref, p)) for ref in
+                                     ((revision,) if p in NODE_CANDIDATE_FILES else (RUNTIME_BASE, revision))})
+                           for p in NODE_FILES},
             "engineHashes": {n: digest(source(revision, f"src/airfoilfoam/{n}.py")) for n in ENGINE_MODULES}}
     if terminal_ranks:
         package["terminalRanks"] = True
