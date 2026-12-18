@@ -60,7 +60,10 @@ def binding(pairs):
 def proof_sql(pairs, hub):
     rows = ",".join(f"('{j}'::uuid,'{s}')" for j, s in roster(pairs))
     ref = "o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'"
-    links = f"""NOT EXISTS (SELECT FROM sim_jobs o WHERE o.parent_job_id=j.id)
+    links = f"""NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions x WHERE x.source_engine_job_id=j.id::text)
+        AND NOT EXISTS (SELECT FROM progressive_historical_raw_archives x WHERE x.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM progressive_cfd_attempts x WHERE x.sim_job_id=j.id AND x.outcome='running')
+        AND NOT EXISTS (SELECT FROM sim_jobs o WHERE o.parent_job_id=j.id)
         AND NOT EXISTS (SELECT FROM sim_jobs o WHERE o.id<>j.id AND o.engine_job_id=j.id::text)
         AND NOT EXISTS (SELECT FROM sim_jobs o WHERE
          CASE WHEN octet_length({ref})<=36 THEN {ref} ELSE NULL::text END =j.id::text)"""
@@ -152,8 +155,14 @@ def retire(volume, job, apply, live, lease):
                     and root.stat().st_dev == jobs.stat().st_dev and not os.path.lexists(stage),
                     "unsafe execution root")
             owner = root.lstat()
-            for name in (".execute.lock", ".publication.lock"):
-                locks.enter_context(N["locked"](root / name))
+            locks.enter_context(N["locked"](root / ".execute.lock"))
+            # Some executions were cancelled before their first publication.
+            # Preview must not create that file. Apply must own all three locks.
+            publication = root / ".publication.lock"
+            if apply and not os.path.lexists(publication):
+                os.close(os.open(publication, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+            if apply or os.path.lexists(publication):
+                locks.enter_context(N["locked"](publication))
             require(not set(os.listdir(root)) - {
                 ".execute.lock", ".execution-owner.json", ".publication.lock",
                 ".stripped.json", "cancelled", "cases", "meshes", "request.json",

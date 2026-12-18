@@ -6535,9 +6535,13 @@ def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_pat
         discard(tmp_path, job, True, set(), lambda: True)
     _write_json(root / "result.json", {**state, "polars": []})
     assert working.is_file()
+    (root / ".publication.lock").unlink()
+    assert discard(tmp_path, job, False, set(), lambda: True) == "planned"
+    assert not (root / ".publication.lock").exists()
     sequence = iter((True, False))
     with pytest.raises(ValueError, match="lost database transaction"):
         discard(tmp_path, job, True, set(), lambda: next(sequence))
+    assert (sub / module["STAGE"] / ".publication.lock").is_file()
     assert discard(tmp_path, job, False, set(), lambda: True) == "interrupted"
     assert discard(tmp_path, job, True, set(), lambda: True) == "removed"
     assert discard(tmp_path, job, True, set(), lambda: True) == "absent"
