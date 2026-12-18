@@ -8,7 +8,7 @@ import { sql } from "drizzle-orm";
 import { retentionConfigFromEnv, retentionTick } from "./retention";
 import { reclaimProgressiveRestartState } from "./progressive-restart-retention";
 import { configuredDeploymentRole } from "./config";
-import { retireNextWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
+import { retireCancelledWorkers, retireNextWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
 
 export async function runRetentionService(
   db: DB,
@@ -23,17 +23,23 @@ async function runCancellationRetirement(db: DB, signal: AbortSignal) {
   if (configuredDeploymentRole() !== "remote-solver" || retentionConfigFromEnv().stripMaxPerTick < 1) return;
   while (!signal.aborted) {
     let wait = 30_000;
+    const receipts = [] as Awaited<ReturnType<typeof retireCancelledWorkers>>;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     try {
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-      const receipts = await retireUnstartedWorkers(db, deadline);
-      if (receipts.length) {
-        const held = receipts.filter(row => row.status === "held").length;
-        const removed = receipts.filter(row => row.status === "removed").length;
-        console.log(JSON.stringify({ component:"unstarted-workspace-retention", checked:receipts.length, removed, held }));
-        if (receipts.length === 16 && !held) wait = 2000;
-      }
+      receipts.push(...await retireCancelledWorkers(db, deadline));
     } catch {
       if (!signal.aborted) console.error("[sweeper] cancellation cleanup deferred");
+    }
+    try {
+      receipts.push(...await retireUnstartedWorkers(db, deadline));
+    } catch {
+      if (!signal.aborted) console.error("[sweeper] cancellation cleanup deferred");
+    }
+    if (receipts.length) {
+      const held = receipts.filter(row => row.status === "held").length;
+      const removed = receipts.filter(row => row.status === "removed").length;
+      console.log(JSON.stringify({ component:"cancelled-workspace-retention", checked:receipts.length, removed, held }));
+      if (receipts.length === 16 && !held) wait = 2000;
     }
     if (!signal.aborted) await delay(wait, undefined, {signal}).catch(error => {
       if (!signal.aborted) throw error;

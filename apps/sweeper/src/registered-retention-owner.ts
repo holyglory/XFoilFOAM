@@ -14,17 +14,42 @@ export class ArchiveAdmissionBusy extends Error {
 type RetentionOwnerContext = {
   baseUrl: string; authToken: string; solverId: string; promiseId: string; assignmentSignature?: string;
 };
+type WorkingFileReverification = {
+  version: 1;
+  epochId: string;
+  generationId: string;
+  campaignId: string;
+  planRevisionId: string;
+  workerInstance: string;
+  checkedAt: string;
+};
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function exactWorkingFileReverification(value: unknown): value is WorkingFileReverification {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const body = value as Record<string, unknown>;
+  return body.version === 1 &&
+    [body.epochId, body.generationId, body.campaignId, body.planRevisionId, body.workerInstance]
+      .every(item => typeof item === "string" && uuid.test(item)) &&
+    typeof body.checkedAt === "string" && Number.isFinite(Date.parse(body.checkedAt));
+}
 
 // The historical catalogue lives on the registered hub. Both point-level and
 // job-level removal must defer to it until the original native reader changes ownership.
 async function readRetentionOwner(
   id: string, baseUrl: string, authToken: string, expected: {
     solverId: string; promiseId: string; assignmentSignature?: string;
-  }, signal: AbortSignal, requireCheckpointCheck: boolean,
+  }, signal: AbortSignal, requireCheckpointCheck: boolean, workingFileReverification = false,
+  cancelledZeroOutput = false,
 ) {
   // The native release/restore operation has its own longer deadline. Keep the
   // ordinary HTTP request bounded independently of admission retry waits.
-  const res = await fetch(`${baseUrl}/progressive-executions/${id}/historical-raw-archives/retention-owner${requireCheckpointCheck ? `?checkpoint=${CHECKPOINT_RETENTION_CAPABILITY}` : ""}`, {
+  const query = [
+    requireCheckpointCheck ? `checkpoint=${CHECKPOINT_RETENTION_CAPABILITY}` : "",
+    workingFileReverification ? "workingFileReverification=v1" : "",
+    cancelledZeroOutput ? "cancelledZeroOutput=v1" : "",
+  ].filter(Boolean).join("&");
+  const res = await fetch(`${baseUrl}/progressive-executions/${id}/historical-raw-archives/retention-owner${query ? `?${query}` : ""}`, {
     redirect: "error",
     signal: requireCheckpointCheck ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     headers: {
@@ -58,8 +83,10 @@ async function readRetentionOwner(
       owner.promiseId !== expected.promiseId || typeof owner.assignmentSignature !== "string" ||
       !/^[a-f0-9]{64}$/.test(owner.assignmentSignature) ||
       (expected.assignmentSignature !== undefined && owner.assignmentSignature !== expected.assignmentSignature) ||
-      typeof owner.historicalRaw !== "boolean") throw Error("Registered retention owner changed or was ambiguous");
-  return owner as { assignmentSignature: string; historicalRaw: boolean };
+      typeof owner.historicalRaw !== "boolean" ||
+      (workingFileReverification && !exactWorkingFileReverification(owner.workingFileReverification)))
+    throw Error("Registered retention owner changed or was ambiguous");
+  return owner as { assignmentSignature: string; historicalRaw: boolean; workingFileReverification?: WorkingFileReverification };
 }
 
 /** Both owner probes guard native release/restore, never a generic download.
@@ -68,12 +95,14 @@ async function readRetentionOwner(
  * their existing backoff under one deadline; a shorter caller still wins. */
 async function readRetentionOwnerWithBusyRetry(
   id: string, context: RetentionOwnerContext, signal: AbortSignal, requireCheckpointCheck: boolean,
+  workingFileReverification = false, cancelledZeroOutput = false,
 ) {
   const releaseSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
   for (let attempt = 0; ; attempt++) {
     releaseSignal.throwIfAborted();
     try {
-      const owner = await readRetentionOwner(id, context.baseUrl, context.authToken, context, releaseSignal, requireCheckpointCheck);
+      const owner = await readRetentionOwner(id, context.baseUrl, context.authToken, context, releaseSignal,
+        requireCheckpointCheck, workingFileReverification, cancelledZeroOutput);
       releaseSignal.throwIfAborted();
       return owner;
     } catch (error) {
@@ -103,9 +132,13 @@ export async function assertOrdinaryRegisteredCustody(db: DB, id: string, signal
  * its v1 body alone cannot authorize deleting saved solver state. */
 export async function assertRegisteredCheckpointReleased(
   db: DB, id: string, signal: AbortSignal,
-  options: { legacyAssignment?: boolean; historical?: boolean } = {},
+  options: { legacyAssignment?: boolean; historical?: boolean; workingFileReverification?: boolean; cancelledZeroOutput?: boolean } = {},
 ) {
   signal.throwIfAborted();
+  if (options.legacyAssignment && (options.workingFileReverification || options.cancelledZeroOutput))
+    throw Error("Legacy checkpoint assignment cannot affirm the current dispatch");
+  if (options.cancelledZeroOutput && !options.workingFileReverification)
+    throw Error("Zero-output cancellation requires current dispatch affirmation");
   let context: RetentionOwnerContext;
   if (options.legacyAssignment) {
     // The historical cleanup path already proves signed per-point custody.
@@ -125,7 +158,8 @@ export async function assertRegisteredCheckpointReleased(
     context = { baseUrl, authToken, solverId: envelope.solverId, promiseId: envelope.promiseId,
       assignmentSignature: envelope.contentSignature };
   }
-  const owner = await readRetentionOwnerWithBusyRetry(id, context, signal, true);
+  const owner = await readRetentionOwnerWithBusyRetry(id, context, signal, true,
+    options.workingFileReverification === true, options.cancelledZeroOutput === true);
   if (!options.historical && owner.historicalRaw) throw Error("Historical raw gateway owns this execution");
   return owner.assignmentSignature;
 }

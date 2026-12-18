@@ -78,6 +78,31 @@ it("requires the exact assignment and sends only the registered server credentia
   expect(init.signal).toBeInstanceOf(AbortSignal);
 });
 
+it("requests and validates the hub's current dispatch and checkpoint affirmation", async () => {
+  const f = fixture();
+  const affirmation = {
+    version: 1,
+    epochId: randomUUID(),
+    generationId: randomUUID(),
+    campaignId: randomUUID(),
+    planRevisionId: randomUUID(),
+    workerInstance: randomUUID(),
+    checkedAt: "2026-12-18T19:00:00.000Z",
+  };
+  f.fetcher.mockImplementation(async () => f.response(true, { workingFileReverification: affirmation }));
+  expect(await assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(1000), {
+    workingFileReverification: true, cancelledZeroOutput: true,
+  })).toBe(f.body.assignmentSignature);
+  const [url] = f.fetcher.mock.calls[0] as unknown as [string, RequestInit];
+  expect(url).toBe(`${f.base}/progressive-executions/${f.id}/historical-raw-archives/retention-owner?checkpoint=v1&workingFileReverification=v1&cancelledZeroOutput=v1`);
+
+  const missing = fixture();
+  missing.fetcher.mockImplementation(async () => missing.response());
+  await expect(assertRegisteredCheckpointReleased(missing.db, missing.id, AbortSignal.timeout(1000), {
+    workingFileReverification: true, cancelledZeroOutput: true,
+  })).rejects.toThrow("changed or was ambiguous");
+});
+
 it.each([{}, { legacyAssignment: true }])("defers on a hub checkpoint hold in assignment mode %j", async options => {
   const f = fixture();
   const legacyOwner = { ...f.row, token: f.row.auth_token, base: f.base };

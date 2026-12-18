@@ -49,7 +49,7 @@ import {
 } from "../src/held-unpacked-custody";
 import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
-import { retireClosedWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
+import { retireCancelledWorkers, retireClosedWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -4448,5 +4448,98 @@ it("retires an unregistered cancellation only after the hub acknowledged the sig
   } finally {
     if(role===undefined)delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=role;
     await rm(volume,{recursive:true,force:true});
+  }
+}, 60000);
+
+it("retires a started zero-output cancellation after current hub affirmation and keeps submission fences", async () => {
+  const role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+  const volume = await mkdtemp(join(tmpdir(), "started-cancellation-retirement-"));
+  const id = randomUUID();
+  const units = [{ unitId: randomUUID(), token: randomUUID(), alpha: 0, activeBudgetSeconds: 900 }];
+  const envelope = sealProgressiveRemoteExecution({ solverId: solver, promiseId,
+    scope: { executionContract: "progressive-cfd-v1", executionId: id, epochId: randomUUID(), generationId: randomUUID(),
+      targetId: sha("started-cancelled target"), recipeId: sha("started-cancelled recipe"), stage: 3,
+      units, tokens: units.map(unit => unit.token) },
+    request: { execution_id: id, expected_engine: { ...OPENCFD_2606_ENGINE }, expected_execution_pool: "test-pool",
+      expected_solver_budget_version: 2, expected_mesh_recovery_version: 1, airfoil: { name: "started-cancelled-fixture" },
+      chord_lengths: [1], speeds: [30], aoa: { angles: [0] }, solver: { warm_start: true },
+      resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+  const payload = { remoteSolver: true, upstreamBaseUrl: root, syncPromiseId: promiseId, solverId: solver,
+    engineRequest: envelope.request, remoteProgressiveExecution: envelope };
+  const status = { job_id: id, state: "cancelled", phase: "cancelled", total_cases: 1, completed_cases: 0,
+    requested_engine: envelope.request.expected_engine, engine: null, active_pids: [], cpu_tokens_held: 0,
+    cpu_tokens_waiting: 0, active_solver: null, active_case_slug: null, active_aoa_deg: null,
+    task_id: null, queued_at: "2026-12-18T19:00:00Z", started_at: "2026-12-18T19:00:01Z",
+    updated_at: "2026-12-18T19:00:02Z" };
+  const report = { version: 1, solverId: solver, promiseId, executionId: id,
+    assignmentSignature: envelope.contentSignature, sequence: 1, status, result: null,
+    stopProof: { version: 1, job_id: id, execution_stopped: true, producer_stopped: true,
+      namespace_verified: true, remaining: [], observed_at: "2026-12-18T19:00:02Z", error: null,
+      fence: "cancel_marker", ownership_basis: "recorded_execution_namespace" } };
+  const directory = join(volume, "jobs", id), submission = join(volume, "submissions", id);
+  const tables = [
+    "sim_jobs", "sync_sweep_promises", "sync_api_settings", "progressive_worker_submission_intents",
+    "progressive_worker_reports", "progressive_worker_report_conflicts", "result_attempts", "results",
+    "solver_evidence_artifacts", "progressive_worker_evidence_attempts", "progressive_worker_report_science_proofs",
+    "progressive_worker_report_result_anchors", "progressive_worker_hub_receipts", "progressive_worker_archive_receipts",
+    "progressive_worker_archive_deliveries", "progressive_worker_archive_reclaims", "progressive_worker_delivery_points",
+    "progressive_worker_delivery_order", "progressive_worker_delivery_failures", "progressive_worker_staging_failures",
+    "progressive_worker_evidence_delivery_claims", "progressive_remote_evidence_receipts", "sync_brokered_evidence_uploads",
+    "sync_remote_result_deliveries", "sync_remote_hub_binding_receipts", "progressive_cfd_attempts",
+    "progressive_ingestion_ownership_recoveries", "progressive_publication_recoveries", "progressive_cfd_recovery_plans",
+  ];
+  try {
+    process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+    await mkdir(join(volume, "jobs", id), { recursive: true });
+    await mkdir(join(volume, "submissions", id), { recursive: true });
+    await writeFile(join(submission, ".submission.lock"), "");
+    await writeFile(join(submission, ".submission-accepted.json"), JSON.stringify({
+      version: 1, job_id: id, state: "accepted", recorded_at: "2026-12-18T18:59:00Z",
+    }));
+    await writeFile(join(submission, ".submission-cancelled.json"), JSON.stringify({
+      version: 1, job_id: id, state: "cancelled", recorded_at: "2026-12-18T19:00:03Z",
+      requested_engine: envelope.request.expected_engine,
+    }));
+    for (const name of [".execute.lock", "cancelled"]) await writeFile(join(directory, name), name === "cancelled" ? "cancelled" : "");
+    await mkdir(join(directory, "cases"));
+    await mkdir(join(directory, "meshes"));
+    await writeFile(join(directory, "request.json"), JSON.stringify({ execution_id: id }));
+    await writeFile(join(directory, "status.json"), JSON.stringify(status));
+    await writeFile(join(directory, "result.json"), JSON.stringify({ job_id: id, state: "cancelled", polars: [] }));
+
+    await client.db.transaction(async transaction => {
+      const db = transaction as unknown as DB;
+      for (const table of tables) {
+        await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} ON COMMIT DROP AS
+          SELECT * FROM public.${sql.identifier(table)} WITH NO DATA`);
+      }
+      await insertWorkerSettings(db);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+        VALUES(${promiseId},${root},${solver},'cancelled')`);
+      await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,engine_state,total_cases,completed_cases,request_payload,
+        "finishedAt","ingestedAt",strip_report) VALUES(${id},${id},'cancelled','cancelled',1,0,${JSON.stringify(payload)}::jsonb,
+        now(),now(),'{}'::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
+        VALUES(${id},${randomUUID()},${envelope.contentSignature},${JSON.stringify({kind:"authorized",executionId:id,contentSignature:envelope.contentSignature})}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,assignment_signature,
+        stopped_engine_job_id,report,acknowledged_at) VALUES(${id},1,${analysisContentHash(report)},${envelope.contentSignature},
+        ${id},${JSON.stringify(report)}::jsonb,now())`);
+      const affirmation = { version: 1, epochId: envelope.scope.epochId, generationId: envelope.scope.generationId,
+        campaignId: randomUUID(), planRevisionId: randomUUID(), workerInstance: randomUUID(), checkedAt: "2026-12-18T19:00:04Z" };
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ version: 1, executionId: id,
+        solverId: solver, promiseId, assignmentSignature: envelope.contentSignature, historicalRaw: false,
+        workingFileReverification: affirmation }, { headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } }));
+      const receipts = await retireCancelledWorkers(db, AbortSignal.timeout(30000), { volume });
+      expect(receipts).toMatchObject([{ job: id, status: "removed" }]);
+      expect(await readFile(join(submission, ".submission-accepted.json"), "utf8")).toContain("accepted");
+      expect(await readFile(join(submission, ".submission-cancelled.json"), "utf8")).toContain("cancelled");
+      await expect(readFile(join(directory, "status.json"))).rejects.toMatchObject({ code: "ENOENT" });
+      const [saved] = await db.execute(sql`SELECT strip_report#>>'{cancelledRetirement,status}' AS receipt FROM sim_jobs`);
+      expect(saved?.receipt).toBe("removed");
+    });
+  } finally {
+    if (role === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+    else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = role;
+    await rm(volume, { recursive: true, force: true });
   }
 }, 60000);

@@ -20,11 +20,14 @@ export function registerRetentionOwnerRead(
     const params = z.object({executionId:z.string().uuid()}).strict().safeParse(req.params);
     const query = z.object({ checkpoint: z.literal(CHECKPOINT_RETENTION_CAPABILITY).optional(),
       workingFileReverification: z.literal("v1").optional(),
+      cancelledZeroOutput: z.literal("v1").optional(),
     }).strict().safeParse(req.query);
     if (!params.success || !query.success)
       return reply.code(400).send({error:"Invalid registered retention owner"});
     if (query.data.workingFileReverification && !query.data.checkpoint)
       return reply.code(400).send({error:"Working-file re-verification requires checkpoint affirmation"});
+    if (query.data.cancelledZeroOutput && !query.data.workingFileReverification)
+      return reply.code(400).send({error:"Zero-output cancellation requires current dispatch affirmation"});
     const [row] = await db.transaction(async raw => {
       const tx = raw as unknown as DB;
       await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
@@ -42,6 +45,19 @@ export function registerRetentionOwnerRead(
       ))` : sql`false`} AS "checkpointUnsettled"
       FROM progressive_remote_dispatches d JOIN registered_remote_solvers s ON s.id=d.solver_id
       WHERE d.sim_job_id=${params.data.executionId}::uuid AND d.solver_id=${owner.id}::uuid AND s.instance_id=${owner.instanceId}
+        ${query.data.cancelledZeroOutput ? sql`AND EXISTS (SELECT 1 FROM sim_jobs zero WHERE zero.id=d.sim_job_id
+          AND zero.status='cancelled' AND zero.engine_state='cancelled' AND zero.engine_job_id=zero.id::text
+          AND zero.completed_cases=0 AND zero."finishedAt" IS NOT NULL AND zero."ingestedAt" IS NOT NULL
+          AND NOT EXISTS (SELECT FROM result_attempts attempt WHERE attempt.sim_job_id=zero.id)
+          AND NOT EXISTS (SELECT FROM result_attempts attempt WHERE attempt.engine_job_id=zero.id::text)
+          AND NOT EXISTS (SELECT FROM results result WHERE result.sim_job_id=zero.id)
+          AND NOT EXISTS (SELECT FROM results result WHERE result.engine_job_id=zero.id::text)
+          AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts receipt WHERE receipt.sim_job_id=zero.id)
+          AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads upload WHERE upload.engine_job_id=zero.id::text)
+          AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries delivery
+            WHERE delivery.sim_job_id=zero.id AND delivery.state NOT IN ('delivered','superseded'))
+          AND NOT EXISTS (SELECT FROM sync_remote_promise_cancellations cancellation
+            WHERE cancellation.promise_id=d.promise_id AND cancellation.state<>'delivered'))` : sql``}
         AND s.revoked_at IS NULL AND s.auth_token_hash=${owner.authTokenHash}`);
       if (!query.data.workingFileReverification || !rows[0]) return rows;
       const source = rows[0];
