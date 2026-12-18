@@ -855,7 +855,9 @@ export async function resumeLegacySelectedResultMediaRepair(db: DB, opts: {
     throw new Error("Invalid legacy selected admission resume");
   const recoveryReceiptId=opts.recoveryReceiptId;
   return withResultMediaRepairTransaction(db,recoveryReceiptId,async tx=>{
-    const refuse=(reason:string):never=>{throw new Error(`Selected media recovery refused: legacy admission ${reason}`);};
+    const refuse: (reason: string) => never = (reason) => {
+      throw new Error(`Selected media recovery refused: legacy admission ${reason}`);
+    };
     const [owner]=await tx.execute(sql`SELECT result_id AS "resultId",result_attempt_id AS "resultAttemptId"
       FROM result_media_repairs WHERE selected_recovery_receipt_id=${recoveryReceiptId}::uuid`);
     if (!owner) refuse('grant no longer owns its repair');
