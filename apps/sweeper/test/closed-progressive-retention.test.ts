@@ -57,7 +57,7 @@ const tableDefinitions = [
   "progressive_cfd_attempts(sim_job_id uuid,outcome text,token uuid,unit_id uuid,active_seconds float8,started_at timestamptz,finished_at timestamptz)",
   "progressive_worker_reports(sim_job_id uuid,acknowledged_at timestamptz,stopped_engine_job_id text)",
   "sim_urans_requests(continue_from_result_id uuid,state text)",
-  "results(id uuid,sim_job_id uuid,current_result_attempt_id uuid)",
+  "results(id uuid,sim_job_id uuid,current_result_attempt_id uuid,engine_job_id text,engine_case_slug text)",
   "sim_precalc_obligation_attempts(obligation_id uuid,result_attempt_id uuid)",
   "sim_precalc_obligations(id uuid,state text)",
   "sim_urans_verify_queue(latest_result_attempt_id uuid,state text,last_outcome text)",
@@ -472,6 +472,11 @@ it("rotates blocked and 409 jobs, authenticates every object before reclaim and 
       });
       expect(before.settled).toBe(false);
       expect(before.readbacks).toHaveLength(2);
+      for (const expectedScientificSha256 of ["", sha("other science")])
+        await expect(closedProgressiveJob(db, api, id(12), { ...options, expectedScientificSha256 }))
+          .rejects.toThrow(/^Scientific point evidence differs from the pinned proof$/);
+      await expect(closedProgressiveJob(db, api, id(12), { ...options, expectedMediaSha256: sha("no keep set") }))
+        .rejects.toThrow(/^Kept media differ from the pinned proof$/);
       await expect(
         closedProgressiveJob(db, api, id(12), {
           ...options,
@@ -488,6 +493,7 @@ it("rotates blocked and 409 jobs, authenticates every object before reclaim and 
       });
       const retained = await closedProgressiveJob(db, api, id(12), options);
       expect(retained.settled).toBe(false);
+      expect(retained.plan.state).toBe("planned");
       expect(applied).toEqual([id(10)]);
       // One entire bounded page can be ineligible without hiding a later job.
       await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,"finishedAt")
@@ -1001,8 +1007,9 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver})`);
     await db.execute(sql`INSERT INTO sweeper_state(id) VALUES(1)`);
     const id = randomUUID(), objects = await fixture(db, id, 4, {base: root});
-    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id)
-      SELECT result_id,sim_job_id,id FROM result_attempts WHERE sim_job_id=${id}::uuid`);
+    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug)
+      SELECT result_id,sim_job_id,id,engine_job_id,engine_case_slug FROM result_attempts WHERE sim_job_id=${id}::uuid`);
+    await prepareRankReferenceTables(db);
     await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
       evidence_payload=jsonb_build_object('point',id,'force_history',jsonb_build_object('t',jsonb_build_array(0.01,0.02),
         'cl',jsonb_build_array(0.42,0.43),'cd',jsonb_build_array(0.02,0.018))) WHERE sim_job_id=${id}::uuid`);
@@ -1066,17 +1073,19 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     const ownerReads: boolean[] = [];
     let duringRestore: (() => Promise<void>) | undefined;
     const nativeOwner = { jobs:["1","2"] as [string,string], job:["1","3"] as [string,string], lock:["1","4"] as [string,string] };
+    const allocation = {fileAllocatedBytes:4096,netAttributedAllocatedBytes:-4096,filesystemFreeDelta:-8192};
     const backend: ClosedProgressiveBackend = {
       async reclaimClosedProgressiveFiles(job, manifests, expected, readbacks) {
         expect(manifests).toHaveLength(4);
+        const replayed = removed;
         if (expected) {
           expect(readbacks).toHaveLength(4);
           expect(readbacks!.every(r => r.restored && r.generation === "18446744073709551614")).toBe(true);
           removed = true; removes++;
         }
-        return {job_id:job,state:expected?"reclaimed":"planned",replayed:removed,plan:sha(id),files:1,bytes:64,
+        return {job_id:job,state:expected?"reclaimed":"planned",replayed,plan:sha(id),files:1,bytes:64,
           nativeOwner,workingPaths:["cases/foil/transient_a0/log.pimpleFoam"],workingFilesSha256:sha("files"),mediaFiles:[],
-          allocation:{fileAllocatedBytes:4096}};
+          plannedAllocatedBytes:4096,...(removed ? {allocation} : {})};
       },
       async restoreArchive(_job, manifest, remote, body) {
         const restored = await new Response(body).text();
@@ -1092,14 +1101,17 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         expect(manifests.every(manifest => manifest.regime === "urans" && manifest.keepMedia !== undefined)).toBe(true);
         const rankPrefix = "cases/foil/transient_a0/processor0/";
         const rankPaths = [rankPrefix + "0.01/U"];
+        const replayed = postCloseApplied > 0;
         if (expected !== undefined) {
+          expect(expected).toBe(sha("post-close " + id));
           expect(readbacks).toHaveLength(4);
           postCloseApplied++;
         } else expect(readbacks ?? []).toEqual([]);
         return {version:2,purpose:"closed-hz-post-close-rank-scratch-v1",job_id:job,
           state:expected !== undefined ? "reclaimed" : "planned",status:expected !== undefined ? "reclaimed" : "planned",
-          replayed:postCloseApplied > 0,plan:sha("post-close " + id),ordinaryPlanSha256:sha(id),files:1,bytes:32,
+          replayed,plan:sha("post-close " + id),ordinaryPlanSha256:sha(id),files:1,bytes:32,
           plannedAllocatedBytes:4096,remainingFiles:postCloseApplied > 0 ? 0 : 1,
+          ...(expected !== undefined && !replayed ? {unlinkedAllocatedBytesThisRun:4096} : {}),
           rankScratchPaths:[rankPrefix],workingPaths:rankPaths,workingPathsSha256:sha(JSON.stringify(rankPaths))};
       },
     };
@@ -1125,10 +1137,12 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     };
     try {
       const before = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      expect(before.plan).not.toHaveProperty("allocation");
       const applied = await closedProgressiveJob(db,backend,id,options);
-      expect(applied.settled).toBe(true);
+      expect(applied).toMatchObject({settled:true,allocation,
+        plan:{state:"reclaimed",replayed:false,plan:before.plan.plan,plannedAllocatedBytes:4096,allocation}});
       const saved = await savedReceipt();
-      expect(saved).toMatchObject({complete:false,scientificSha256:before.scientificSha256,automaticVerification:{state:"awaiting-readback"}});
+      expect(saved).toMatchObject({complete:false,allocation,scientificSha256:before.scientificSha256,automaticVerification:{state:"awaiting-readback"}});
       const late = await compact(objects[1]!.attempt, true, true);
       await compact(objects[2]!.attempt, true, false);
       const [timing] = await db.execute(sql`SELECT e.created_at-(j.strip_report#>>'{closedProgressiveFiles,checkedAt}')::timestamptz=interval '1 microsecond' AS exact
@@ -1277,7 +1291,7 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       const read = await registerClosedWorkingFileRead(db,backend,id,saved.planSha256,AbortSignal.timeout(30000));
       expect(read.sources).toHaveLength(4);
       await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
-      const postOptions = {now:clock,ageMs:1,timeoutMs:3000,postCloseRanks:true,ordinaryPlan:verified.planSha256};
+      const postOptions = {now:clock,ageMs:1,timeoutMs:3000,keepMedia:true,postCloseRanks:true,ordinaryPlan:verified.planSha256};
       const beforePostClose = (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report;
       const postPreview = await closedProgressiveJob(db,backend,id,{...postOptions,inspect:true});
       expect(postPreview).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:verified.planSha256,settled:false,
@@ -1289,9 +1303,16 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(beforePostClose)}::jsonb WHERE id=${id}`);
       const postPinned = {...postOptions,expectedPlan:postPreview.plan.plan!,expectedScientificSha256:verified.scientificSha256,
         expectedMediaSha256:verified.mediaSha256};
+      const restoresBeforeBadPin = restores;
+      await expect(closedProgressiveJob(db,backend,id,{...postPinned,expectedScientificSha256:sha("other automatic science")}))
+        .rejects.toThrow(/original ordinary receipt/);
+      expect(restores).toBe(restoresBeforeBadPin);
+      expect(postCloseApplied).toBe(0);
+      expect(await savedReceipt()).toEqual(verified);
       const postDone = await closedProgressiveJob(db,backend,id,postPinned);
       expect(postDone).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:verified.planSha256,settled:true,
-        plan:{plan:postPreview.plan.plan,remainingFiles:0}});
+        plan:{state:"reclaimed",status:"reclaimed",replayed:false,plan:postPreview.plan.plan,remainingFiles:0,
+          plannedAllocatedBytes:4096,unlinkedAllocatedBytesThisRun:4096}});
       expect(postCloseApplied).toBe(1);
       expect(await savedReceipt()).toEqual(verified);
       expect(removes).toBe(1);
@@ -1319,8 +1340,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
     await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
       evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE id=${signed!.attempt}`);
-    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id)
-      SELECT result_id,sim_job_id,id FROM result_attempts WHERE id=${signed!.attempt}`);
+    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug)
+      SELECT result_id,sim_job_id,id,engine_job_id,engine_case_slug FROM result_attempts WHERE id=${signed!.attempt}`);
     const child = randomUUID(), childCase = "foil_a12", childPromise = randomUUID();
     if (linked) {
       const foil = randomUUID(), revision = randomUUID();
@@ -1372,11 +1393,12 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         }
         expect(manifests).toHaveLength(1);
         expect(manifests[0]).toMatchObject({ directory: "cases/foil/a0/evidence", regime: "urans" });
+        const replayed = applied > 0 && ordinaryReplay;
         if (expected) {
           expect(objects?.map(o => o.brokeredUploadId)).toEqual([signed!.upload]);
           applied++;
         }
-        return { job_id: job, state: expected ? "reclaimed" : "planned", replayed: applied > 0 && ordinaryReplay,
+        return { job_id: job, state: expected ? "reclaimed" : "planned", replayed,
           plan: "5".repeat(64), files: 1, bytes: 30, mediaFiles: [],
           workingPaths: [overlap ? sample.path : "cases/foil/transient_a0/log.pimpleFoam"], preservedSolver: kept };
       },
@@ -1387,6 +1409,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         expect(manifests).toEqual([expect.objectContaining({directory:"cases/foil/a0/evidence",regime:"urans",
           brokeredUploadId:signed!.upload,generation:signed!.remote.generation,receiptHmac:signed!.signed.receiptHmac,keepMedia:[]})]);
         expect(manifests[0]).not.toHaveProperty("historicalRaw");
+        const replayed = rankApplied > 0 && rankPostcheck;
         if (expected !== undefined) {
           rankSteps.push("rank-apply");
           expect(expected).toBe(rankDigest);
@@ -1402,8 +1425,9 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           await duringRankPreview?.();
         }
         return {version:1,purpose:"closed-hz-terminal-rank-scratch-v1",job_id:job,
-          state:expected ? "reclaimed" : "planned",status:expected ? "reclaimed" : "planned",replayed:rankApplied > 0 && rankPostcheck,
+          state:expected ? "reclaimed" : "planned",status:expected ? "reclaimed" : "planned",replayed,
           plan:rankDigest,files:rankPaths.length,bytes:32,plannedAllocatedBytes:16384,
+          ...(expected !== undefined && !replayed ? {unlinkedAllocatedBytesThisRun:16384} : {}),
           remainingFiles:rankApplied && rankPostcheck ? 0 : rankPaths.length,preservedSolver:{directory},
           rankScratchPaths:rankPrefixes,workingPaths:incompleteRankPlan ? undefined : rankPaths,workingPathsSha256:sha(JSON.stringify(rankPaths))};
       },
@@ -1519,6 +1543,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
       if ("terminalRanks" in settled || "postCloseRanks" in settled)
         throw new Error("Expected an ordinary retention result");
       expect(settled.settled).toBe(true);
+      expect(settled.plan).toMatchObject({state:"reclaimed",replayed:false,plan:preview.plan.plan,preservedSolver:kept});
       expect(settled.registeredTerminalPromise).toMatchObject({promiseId,executionId:id,solverId:solver,receivedSequence:1,
         assignmentSignature:envelope.contentSignature,stoppedReportSignature:sha("report"),promiseState:"cancelled"});
       const [unchanged]=await db.execute(sql`SELECT status FROM sync_sweep_promises WHERE id=${promiseId}`);
@@ -1633,6 +1658,11 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           expect((await db.execute(sql`SELECT strip_report ? 'closedTerminalRankScratch' AS present FROM sim_jobs WHERE id=${id}`))[0]!.present).toBe(false);
         };
         const completedSiblingOptions = {...bound,inspect:true,verifyCompleted:true};
+        for (const field of ["scientificSha256","mediaSha256"]) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report #- ARRAY['closedProgressiveSiblingFiles',${field}]::text[] WHERE id=${id}`);
+          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/Completed scientific or media evidence differs from the pinned proof/);
+          await restoreReport();
+        }
         const checkpointReadsBefore = checkpointReads.length, downloadsBeforeReplay = downloads;
         const siblingReplay = await closedProgressiveJob(db,backend,id,completedSiblingOptions);
         if ("terminalRanks" in siblingReplay || "postCloseRanks" in siblingReplay)
@@ -1690,6 +1720,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,complete}','false'::jsonb)`,
           sql`strip_report#-'{closedProgressiveSiblingFiles,planSha256}'`,
           sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,planSha256}',to_jsonb(${sha("foreign ordinary plan")}::text))`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,ordinaryPlanSha256}',to_jsonb(${sha("mixed ordinary plan")}::text))`,
           sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,scientificSha256}',to_jsonb(${sha("foreign ordinary science")}::text))`,
           sql`strip_report#-'{closedProgressiveSiblingFiles,mediaSha256}'`,
           sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,registeredTerminalPromiseSha256}',to_jsonb(${sha("foreign ordinary stop")}::text))`,
@@ -1707,7 +1738,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true}),/custody receipt signature/i);
         await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=${JSON.stringify(signed!.signed)}::jsonb WHERE sim_job_id=${id}`);
         for (const override of [{standaloneSibling:false},{keepMedia:false},{preserveSolver:undefined},
-          {historicalRaw:true},{linkedContinuation:child+"/"+childCase},{automatic:true}])
+          {historicalRaw:true},{linkedContinuation:child+"/"+childCase},{automatic:true},{expectedRestoreSha256:sha("other restore")}])
           await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,...override,inspect:true}),/standalone/i);
         await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,terminalRanks:false,inspect:true}),/invalid explicit terminal-rank/i);
         rankSteps.length = 0;
@@ -1727,6 +1758,9 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/omitted its exact paths/i);
         incompleteRankPlan = false;
         await noRemoval(closedProgressiveJob(db,backend,id,rankOptions),/exact pinned proof/i);
+        for (const override of [{expectedPlan:undefined},{expectedScientificSha256:undefined},{expectedMediaSha256:undefined}])
+          await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,...override}),/exact pinned proof/i);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,ordinaryPlan:preview.plan.plan!}),/requires explicit post-close ranks/);
         await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,expectedPlan:preview.plan.plan!}),/rank plan differs/i);
         await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true,verifyCompleted:true}),/completion receipt|post-check/i);
         for (const override of [{expectedScientificSha256:sha("changed science")},{expectedMediaSha256:sha("changed media")},
@@ -2104,7 +2138,9 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         expect(rowFences.every(text => text.includes("r.ctid IN (") && text.includes("FOR UPDATE OF r NOWAIT"))).toBe(true);
         expect(rowFences.every(text => !/FROM "(?:force_history|solver_history_archives|result_history_archives)"/.test(text))).toBe(true);
         expect(rankDone).toMatchObject({terminalRanks:true,siblingPlanSha256:preview.plan.plan,settled:true,
-          plan:{plan:rankProof.plan.plan},points:after.points,scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256});
+          plan:{plan:rankProof.plan.plan,state:"reclaimed",status:"reclaimed",replayed:false,remainingFiles:0,
+            plannedAllocatedBytes:16384,unlinkedAllocatedBytesThisRun:16384,preservedSolver:{directory}},
+          points:after.points,scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256});
         expect(rankSteps).toEqual(["ordinary-replay","rank-preview","rank-apply"]);
         expect(downloads).toBeGreaterThan(downloadsBeforeApply);
         expect(rankApplied).toBe(1);
@@ -2120,12 +2156,15 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         expect((rankReceipt as Record<string, unknown>).preservedSolver).toEqual({directory});
         rankPostcheck = false;
         await expect(closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true,verifyCompleted:true})).rejects.toThrow(/completion receipt|post-check/i);
+        await expect(closedProgressiveJob(db,backend,id,rankPinned)).rejects.toThrow(/exact terminal-rank completion receipt/);
         expect(rankApplied).toBe(1);
         rankPostcheck = true;
         rankSteps.length = 0;
         const verifiedRanks = await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true,verifyCompleted:true});
-        expect(verifiedRanks).toMatchObject({terminalRanks:true,settled:false,plan:{plan:rankProof.plan.plan,replayed:true,remainingFiles:0},
+        expect(verifiedRanks).toMatchObject({terminalRanks:true,settled:false,
+          plan:{plan:rankProof.plan.plan,state:"planned",replayed:true,remainingFiles:0,plannedAllocatedBytes:16384},
           points:after.points,scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256});
+        expect(verifiedRanks.plan).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
         expect(rankSteps).toEqual(["ordinary-replay","rank-preview"]);
         expect(rankApplied).toBe(1);
         expect(applied).toBe(1);
@@ -2140,7 +2179,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
   });
 },30000);
 
-it("releases post-close ranks only after the completed ordinary receipt and indexed read stay unchanged", async () => {
+it.each([
+  {status:"failed",title:"releases post-close ranks only after the completed ordinary receipt and indexed read stay unchanged"},
+  {status:"done",title:"rejects post-close ranks when the original signed URANS attempt was marked done"},
+])("$title", async ({status}) => {
   await client.db.transaction(async (transaction: unknown) => {
     const db = transaction as unknown as DB;
     for (const definition of tableDefinitions)
@@ -2162,18 +2204,21 @@ it("releases post-close ranks only after the completed ordinary receipt and inde
     const [point] = await fixture(db, id, 1);
     await prepareRankReferenceTables(db);
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
-    await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
+    await db.execute(sql`UPDATE result_attempts SET regime='urans',status=${status},aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
       evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE id=${point!.attempt}`);
 
     const ordinaryPlan = sha("completed ordinary plan");
     const rankPlan = sha("post-close rank plan");
     const ordinaryPath = "cases/foil/a0/log.pimpleFoam";
     const rankPrefix = "cases/foil/transient_a0/processor0/";
-    const rankPaths = [rankPrefix + "0.01/U"];
-    let rankDrift = false;
-    let rankApplied = 0;
+    const rankPaths = [rankPrefix + "0.01/U",rankPrefix + "0.01/p"];
+    const rankAllocation = {fileAllocatedBytes:8192,netAttributedAllocatedBytes:4096,filesystemFreeDelta:-4096};
+    let interrupted = false;
+    let rankFault: "plan" | "mixed" | "missing-replay" | "stale-replay" | undefined;
+    let rankApplied = 0, ordinaryReads = 0;
     const backend: ClosedProgressiveBackend = {
       async reclaimClosedProgressiveFiles(job, manifests, expected, readbacks) {
+        ordinaryReads++;
         expect(job).toBe(id);
         expect(manifests).toHaveLength(1);
         expect(manifests[0]).toMatchObject({directory:"cases/foil/a0/evidence",regime:"urans",keepMedia:[]});
@@ -2186,6 +2231,9 @@ it("releases post-close ranks only after the completed ordinary receipt and inde
         expect(job).toBe(id);
         expect(manifests).toHaveLength(1);
         expect(manifests[0]).toMatchObject({directory:"cases/foil/a0/evidence",regime:"urans",keepMedia:[]});
+        const complete = rankApplied > 0;
+        const replayed = rankFault !== "stale-replay" && (interrupted || complete);
+        const remaining = complete ? 0 : interrupted ? 1 : rankPaths.length;
         if (expected !== undefined) {
           expect(expected).toBe(rankPlan);
           expect(readbacks).toHaveLength(1);
@@ -2193,11 +2241,13 @@ it("releases post-close ranks only after the completed ordinary receipt and inde
         } else {
           expect(readbacks ?? []).toEqual([]);
         }
-        const plan = rankDrift ? sha("different post-close rank plan") : rankPlan;
+        const plan = rankFault === "plan" ? sha("different post-close rank plan") : rankPlan;
         return {version:2,purpose:"closed-hz-post-close-rank-scratch-v1",job_id:job,
           state:expected !== undefined ? "reclaimed" : "planned",status:expected !== undefined ? "reclaimed" : "planned",
-          replayed:rankApplied > 0,plan,ordinaryPlanSha256:ordinaryPlan,files:rankPaths.length,bytes:32,
-          plannedAllocatedBytes:4096,remainingFiles:rankApplied > 0 ? 0 : rankPaths.length,
+          ...(rankFault === "missing-replay" ? {} : {replayed}),plan,ordinaryPlanSha256:ordinaryPlan,files:rankPaths.length,bytes:32,
+          plannedAllocatedBytes:8192,remainingFiles:expected !== undefined ? 0 : remaining,
+          ...(expected !== undefined && !complete ? {allocation:rankAllocation,unlinkedAllocatedBytesThisRun:4096 * remaining} : {}),
+          ...(rankFault === "mixed" ? {siblingPlanSha256:sha("other sibling")} : {}),
           rankScratchPaths:[rankPrefix],workingPaths:rankPaths,workingPathsSha256:sha(JSON.stringify(rankPaths))};
       },
     };
@@ -2213,6 +2263,8 @@ it("releases post-close ranks only after the completed ordinary receipt and inde
       const base = {now:clock,ageMs:1,timeoutMs:3000,keepMedia:true};
       const first = await closedProgressiveJob(db,backend,id,{...base,inspect:true});
       expect(first.plan.plan).toBe(ordinaryPlan);
+      if (!first.mediaSha256) throw new Error("Missing ordinary keep-media proof");
+      expect(first.points).toEqual([expect.objectContaining({attemptId:point!.attempt,regime:"urans",status})]);
       const indexed = {version:1,plan:ordinaryPlan,filesSha256:sha("indexed files"),workerInstance:randomUUID(),
         assignment:sha("indexed assignment"),files:first.plan.files,bytes:first.plan.bytes,
         sources:[{upload:point!.upload,directory:"cases/foil/a0/evidence",generation:point!.remote.generation,
@@ -2221,26 +2273,104 @@ it("releases post-close ranks only after the completed ordinary receipt and inde
         mediaSha256:first.mediaSha256,files:first.plan.files,bytes:first.plan.bytes,verifiedArchives:first.readbacks.length};
       await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify({closedProgressiveFiles:saved,closedWorkingFileRead:indexed})}::jsonb WHERE id=${id}`);
       const options = {...base,postCloseRanks:true,ordinaryPlan};
+      const snapshot = async () => {
+        const [row] = await db.execute<{job: Record<string, unknown>; strip_report: {
+          closedProgressiveFiles: typeof saved; closedWorkingFileRead: typeof indexed; closedPostCloseRankScratch?: unknown;
+        }}>(sql`SELECT to_jsonb(j)-'strip_report' AS job,strip_report FROM sim_jobs j WHERE id=${id}`);
+        if (!row) throw new Error("Missing post-close fixture job");
+        return row;
+      };
+      const before = await snapshot();
+      expect(before.strip_report).toEqual({closedProgressiveFiles:saved,closedWorkingFileRead:indexed});
+      if (status === "done") {
+        // A matching ordinary proof must still fail the separate URANS eligibility check.
+        await expect(closedProgressiveJob(db,backend,id,{...options,inspect:true})).rejects.toThrow(
+          /^Post-close ranks require every signed ordinary point to be a failed URANS result$/);
+        expect(rankApplied).toBe(0);
+        expect(await snapshot()).toEqual(before);
+        return;
+      }
       const proof = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
       expect(proof).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:ordinaryPlan,settled:false,
-        plan:{plan:rankPlan,ordinaryPlanSha256:ordinaryPlan,remainingFiles:rankPaths.length}});
+        plan:{plan:rankPlan,ordinaryPlanSha256:ordinaryPlan,state:"planned",replayed:false,
+          plannedAllocatedBytes:8192,remainingFiles:rankPaths.length}});
       expect(proof).not.toHaveProperty("siblingPlanSha256");
       expect(proof.plan).not.toHaveProperty("preservedSolver");
-      const before = (await db.execute(sql`SELECT to_jsonb(j)-'strip_report' AS job,strip_report FROM sim_jobs j WHERE id=${id}`))[0]!;
+      expect(await snapshot()).toEqual(before);
       const pinned = {...options,expectedPlan:rankPlan,expectedScientificSha256:first.scientificSha256,expectedMediaSha256:first.mediaSha256};
+      const readCount = ordinaryReads;
+      const wrongPins = [
+        {expectedScientificSha256:sha("foreign science")},
+        {expectedMediaSha256:sha("foreign media")},
+        {expectedScientificSha256:first.mediaSha256,expectedMediaSha256:first.scientificSha256},
+      ];
+      for (const override of wrongPins) {
+        for (const request of [{...options,inspect:true},pinned])
+          await expect(closedProgressiveJob(db,backend,id,{...request,...override}))
+            .rejects.toThrow(/^Post-close rank scientific or media proof differs from the original ordinary receipt$/);
+      }
+      for (const override of [{expectedPlan:undefined},{expectedScientificSha256:undefined},{expectedMediaSha256:undefined}])
+        await expect(closedProgressiveJob(db,backend,id,{...pinned,...override})).rejects.toThrow(/exact pinned proof/);
+      for (const override of [{ordinaryPlan:undefined},{keepMedia:false},{preserveSolver:"cases/foil/transient_a1"},
+        {expectedRestoreSha256:sha("other restore")},{expectedRegisteredStopSha256:sha("other stop")}])
+        await expect(closedProgressiveJob(db,backend,id,{...pinned,...override})).rejects.toThrow(/explicit keep-media ordinary plan scope/);
+      await expect(closedProgressiveJob(db,backend,id,{...pinned,terminalRanks:true})).rejects.toThrow(/Invalid explicit post-close-rank scope/);
+      await expect(closedProgressiveJob(db,backend,id,{...pinned,ordinaryPlan:rankPlan,expectedPlan:ordinaryPlan}))
+        .rejects.toThrow(/intact exact completed ordinary receipt/);
+      expect(ordinaryReads).toBe(readCount);
+      expect(rankApplied).toBe(0);
+      expect(await snapshot()).toEqual(before);
+
+      const ordinaryVerify = {...base,inspect:true,verifyCompleted:true,expectedPlan:ordinaryPlan,
+        expectedScientificSha256:first.scientificSha256,expectedMediaSha256:first.mediaSha256};
+      for (const field of ["scientificSha256","mediaSha256","planSha256"]) {
+        const path = sql`ARRAY['closedProgressiveFiles',${field}]::text[]`;
+        for (const missing of [true,false]) {
+          const change = missing ? sql`strip_report #- ${path}` :
+            sql`jsonb_set(strip_report,${path},to_jsonb(${sha("stale " + field)}::text))`;
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
+          const stale = await snapshot();
+          await expect(closedProgressiveJob(db,backend,id,ordinaryVerify)).rejects.toThrow(
+            field === "planSha256" ? /active ownership/ : /Completed scientific or media evidence differs from the pinned proof/);
+          await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(
+            missing || field === "planSha256" ? /intact exact completed ordinary receipt/ : /original ordinary receipt/);
+          if (missing && field === "scientificSha256")
+            await expect(registerClosedWorkingFileRead(db,backend,id,ordinaryPlan,AbortSignal.timeout(30000)))
+              .rejects.toThrow(/Incomplete ordinary working-file evidence identity/);
+          expect(ordinaryReads).toBe(readCount);
+          expect(rankApplied).toBe(0);
+          expect(await snapshot()).toEqual(stale);
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(before.strip_report)}::jsonb WHERE id=${id}`);
+        }
+      }
+      await expect(closedProgressiveJob(db,backend,id,{...pinned,expectedPlan:ordinaryPlan})).rejects.toThrow(/rank plan differs/);
+      for (const fault of ["mixed","missing-replay"] as const) {
+        rankFault = fault;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/Invalid post-close rank scratch plan/);
+      }
+      rankFault = undefined;
+      expect(rankApplied).toBe(0);
+      expect(await snapshot()).toEqual(before);
 
       await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedWorkingFileRead,files}','999'::jsonb) WHERE id=${id}`);
       await expect(closedProgressiveJob(db,backend,id,{...options,inspect:true})).rejects.toThrow(/indexed working-file read/);
       await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(before.strip_report)}::jsonb WHERE id=${id}`);
 
-      await db.execute(sql`UPDATE result_attempts SET status='done' WHERE id=${point!.attempt}`);
-      await expect(closedProgressiveJob(db,backend,id,{...options,inspect:true})).rejects.toThrow(/failed URANS/);
-      await db.execute(sql`UPDATE result_attempts SET status='failed' WHERE id=${point!.attempt}`);
+      // Changing either status or coefficients after the receipt was pinned
+      // must fail the science replay before rank eligibility is considered.
+      for (const change of [sql`status='done'`,sql`cl=1`]) {
+        await db.execute(sql`UPDATE result_attempts SET ${change} WHERE id=${point!.attempt}`);
+        await expect(closedProgressiveJob(db,backend,id,{...options,inspect:true})).rejects.toThrow(
+          /^Scientific point evidence differs from the pinned proof$/);
+        expect(rankApplied).toBe(0);
+        expect(await snapshot()).toEqual(before);
+        await db.execute(sql`UPDATE result_attempts SET status='failed',cl=0.43 WHERE id=${point!.attempt}`);
+      }
 
-      rankDrift = true;
+      rankFault = "plan";
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/rank plan differs/);
       expect(rankApplied).toBe(0);
-      rankDrift = false;
+      rankFault = undefined;
       await db.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${id}`);
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/ownership|eligibility/);
       await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
@@ -2249,21 +2379,57 @@ it("releases post-close ranks only after the completed ordinary receipt and inde
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/references/);
       await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${reference}`);
 
+      // The native journal already owns one unlink. Only the second file is removed this run.
+      interrupted = true;
       const settled = await closedProgressiveJob(db,backend,id,pinned);
-      expect(settled).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:ordinaryPlan,settled:true,
-        plan:{plan:rankPlan,remainingFiles:0}});
+      expect(settled).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:ordinaryPlan,settled:true,allocation:rankAllocation,
+        plan:{plan:rankPlan,ordinaryPlanSha256:ordinaryPlan,state:"reclaimed",status:"reclaimed",replayed:true,
+          remainingFiles:0,plannedAllocatedBytes:8192,unlinkedAllocatedBytesThisRun:4096,allocation:rankAllocation}});
       expect(rankApplied).toBe(1);
-      const after = (await db.execute(sql`SELECT to_jsonb(j)-'strip_report' AS job,strip_report FROM sim_jobs j WHERE id=${id}`))[0]!;
+      const after = await snapshot();
       expect(after.job).toEqual(before.job);
       expect(after.strip_report.closedProgressiveFiles).toEqual(before.strip_report.closedProgressiveFiles);
       expect(after.strip_report.closedWorkingFileRead).toEqual(before.strip_report.closedWorkingFileRead);
       expect(after.strip_report.closedPostCloseRankScratch).toMatchObject({complete:true,outcome:"post-close-rank-scratch",
-        planSha256:rankPlan,ordinaryPlanSha256:ordinaryPlan,workingReadSha256:sha(canonicalAnalysisJson(indexed))});
+        planSha256:rankPlan,ordinaryPlanSha256:ordinaryPlan,workingReadSha256:sha(canonicalAnalysisJson(indexed)),
+        scientificSha256:first.scientificSha256,mediaSha256:first.mediaSha256,plannedAllocatedBytes:8192});
+      expect(after.strip_report.closedPostCloseRankScratch).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
 
+      for (const override of wrongPins)
+        await expect(closedProgressiveJob(db,backend,id,{...pinned,...override,inspect:true,verifyCompleted:true}))
+          .rejects.toThrow(/original ordinary receipt/);
+      rankFault = "stale-replay";
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/exact post-close rank completion receipt/);
+      rankFault = undefined;
+      expect(rankApplied).toBe(1);
+      expect(await snapshot()).toEqual(after);
+      for (const change of [
+        sql`jsonb_set(strip_report,'{closedPostCloseRankScratch,planSha256}',to_jsonb(${sha("stale rank plan")}::text))`,
+        sql`strip_report #- '{closedPostCloseRankScratch,ordinaryPlanSha256}'`,
+        sql`jsonb_set(strip_report,'{closedPostCloseRankScratch,siblingPlanSha256}',to_jsonb(${ordinaryPlan}::text))`,
+        sql`jsonb_set(strip_report,'{closedWorkingFileRead,filesSha256}',to_jsonb(${sha("another working read")}::text))`,
+      ]) {
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
+        const stale = await snapshot();
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different post-close rank receipt/);
+        expect(rankApplied).toBe(1);
+        expect(await snapshot()).toEqual(stale);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(after.strip_report)}::jsonb WHERE id=${id}`);
+      }
       const verified = await closedProgressiveJob(db,backend,id,{...pinned,inspect:true,verifyCompleted:true});
       expect(verified).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:ordinaryPlan,settled:false,
-        plan:{plan:rankPlan,replayed:true,remainingFiles:0}});
+        plan:{plan:rankPlan,state:"planned",replayed:true,remainingFiles:0,plannedAllocatedBytes:8192}});
+      expect(verified.plan).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
       expect(verified).not.toHaveProperty("siblingPlanSha256");
+      const planOnly = await closedProgressiveJob(db,backend,id,{...options,expectedPlan:rankPlan,inspect:true,verifyCompleted:true});
+      expect(planOnly).toMatchObject({settled:false,plan:verified.plan,scientificSha256:first.scientificSha256,mediaSha256:first.mediaSha256});
+      expect(rankApplied).toBe(1);
+      const repeated = await closedProgressiveJob(db,backend,id,pinned);
+      expect(repeated).toMatchObject({settled:true,plan:{state:"reclaimed",status:"reclaimed",replayed:true,
+        plan:rankPlan,ordinaryPlanSha256:ordinaryPlan,remainingFiles:0,plannedAllocatedBytes:8192}});
+      expect(repeated.plan).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
+      expect(repeated.plan).not.toHaveProperty("allocation");
+      expect(rankApplied).toBe(2);
       expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(after.strip_report);
     } finally {
       fetcher.mockRestore();
