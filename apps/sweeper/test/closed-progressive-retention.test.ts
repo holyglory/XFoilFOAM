@@ -4066,7 +4066,12 @@ it("retires an unregistered cancellation only after the hub acknowledged the sig
       expect(await check(true)).toMatchObject([{job:id,status:"planned",files:5}]);
       await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=repeat('0',64)`);
       expect(await check(true)).toMatchObject([{job:id,status:"held"}]);
-      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=${analysisContentHash(report)}`);
+      const noProcessList={...report,stopProof:{...report.stopProof,remaining:null}};
+      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=${analysisContentHash(noProcessList)},
+        report=${JSON.stringify(noProcessList)}::jsonb`);
+      expect(await check(true)).toMatchObject([{job:id,status:"held"}]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=${analysisContentHash(report)},
+        report=${JSON.stringify(report)}::jsonb`);
       await db.execute(sql`INSERT INTO result_attempts(sim_job_id) VALUES(${id})`);
       expect(await check()).toEqual([]);
       await db.execute(sql`DELETE FROM result_attempts WHERE sim_job_id=${id}`);

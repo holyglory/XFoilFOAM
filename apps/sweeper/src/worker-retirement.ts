@@ -367,7 +367,7 @@ function cancellationOwner(row: CancelledRow) {
       report.result !== null || report.status.state !== "cancelled" || report.status.completed_cases !== 0 ||
       !proof || proof.ownership_basis !== "never_started_cancellation_fence" || proof.job_id !== row.id ||
       proof.fence !== "cancel_marker" || proof.execution_stopped !== true || proof.producer_stopped !== true ||
-      proof.namespace_verified !== true || proof.remaining.length || proof.error !== null)
+      proof.namespace_verified !== true || !Array.isArray(proof.remaining) || proof.remaining.length || proof.error !== null)
     throw Error("Missing final never-started cancellation");
   return { job: row.id, engine: envelope.request.expected_engine };
 }
@@ -413,7 +413,8 @@ export async function retireUnstartedWorkers(db: DB, signal: AbortSignal, option
       ${job ? sql`AND j.id=${job}::uuid` : sql``}
       ORDER BY j.id LIMIT ${limit}
       ${preview ? sql`` : sql`FOR UPDATE OF j SKIP LOCKED FOR SHARE OF p,r SKIP LOCKED`}`);
-    const owners = [], receipts: CancellationReceipt[] = [];
+    const owners: ReturnType<typeof cancellationOwner>[] = [];
+    const receipts: CancellationReceipt[] = [];
     for (const row of rows) {
       try { owners.push(cancellationOwner(row)); }
       catch { receipts.push({ job: row.id, status: "held", files: 0, allocatedBytes: 0 }); }
