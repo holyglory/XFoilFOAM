@@ -2786,8 +2786,16 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           expect(renamedForeignOwner).toBe(true);
         } finally {
           staleSpy.mockRestore();
-          if (renamedForeignOwner)
-            await db.execute(sql`ALTER TABLE rank_stale_reader_changed RENAME TO rank_stale_reader`);
+          if (renamedForeignOwner) {
+            // A failed ownership probe can roll the simulated rename back
+            // with its savepoint. Never mask that result with a second rename.
+            const [table] = await db.execute(sql`SELECT
+              to_regclass('pg_temp.rank_stale_reader') IS NOT NULL AS original,
+              to_regclass('pg_temp.rank_stale_reader_changed') IS NOT NULL AS changed`);
+            expect([table.original, table.changed].filter(Boolean)).toHaveLength(1);
+            if (table.changed)
+              await db.execute(sql`ALTER TABLE pg_temp.rank_stale_reader_changed RENAME TO rank_stale_reader`);
+          }
         }
 
         duringRankPreview = async () => {
