@@ -223,10 +223,13 @@ def protected_delete(keys, candidates, bindings, copies, stamps, commit):
     sql += assertion("""NOT EXISTS (SELECT FROM result_attempts a JOIN pg_temp.removed_points r
               ON a.result_id=r.id WHERE NOT EXISTS (SELECT FROM pg_temp.evidence e WHERE e.id=a.id))""",
                      "another campaign contributed an attempt")
-    sql += assertion("""NOT EXISTS(SELECT FROM solver_evidence_artifacts a
-        JOIN pg_temp.removed_points r ON r.id=a.result_id
-        WHERE NOT EXISTS(SELECT FROM pg_temp.evidence x WHERE x.id=a.result_attempt_id
-          AND x.job=a.sim_job_id AND x.result_id=r.id AND a.engine_job_id=x.job::text))""",
+    # The locked point set has just been proven to equal these signed keys.
+    # An unanalysed temporary join here otherwise scans all ten million
+    # archived artifact rows for every page, competing with solver ingestion.
+    sql += assertion(f"""NOT EXISTS(SELECT FROM solver_evidence_artifacts a
+        WHERE a.result_id=ANY({ids(keys)})
+          AND NOT EXISTS(SELECT FROM pg_temp.evidence x WHERE x.id=a.result_attempt_id
+          AND x.job=a.sim_job_id AND x.result_id=a.result_id AND a.engine_job_id=x.job::text))""",
                      "another campaign contributed an artifact")
     sql += assertion("""NOT EXISTS(SELECT FROM sync_remote_result_deliveries d
         WHERE (d.result_id IN (SELECT id FROM pg_temp.removed_points)
@@ -278,7 +281,8 @@ def protected_delete(keys, candidates, bindings, copies, stamps, commit):
                                ("solver_evidence_artifacts", "result_id", "removed_points"),
                                ("attempt_evidence_archives", "id", "expected"),
                                ("solver_history_archives", "id", "expected")):
-        sql += assertion(f"NOT EXISTS(SELECT FROM {relation} WHERE {key} IN (SELECT id FROM pg_temp.{src}))",
+        selection = f"=ANY({ids(keys)})" if src == "removed_points" else f" IN (SELECT id FROM pg_temp.{src})"
+        sql += assertion(f"NOT EXISTS(SELECT FROM {relation} WHERE {key}{selection})",
                          "cleanup incomplete in " + relation)
     return sql + ("COMMIT;\n" if commit else "ROLLBACK;\n")
 
