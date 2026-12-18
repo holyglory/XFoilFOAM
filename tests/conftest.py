@@ -2,7 +2,22 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import sys
 import tempfile
+
+# A governed run must exercise this candidate even when its launcher inherits
+# another checkout's PYTHONPATH or uses a shared virtualenv's editable install.
+# Refuse a preloaded foreign package instead of silently testing mixed sources.
+_SOURCE = Path(__file__).resolve().parents[1] / "src"
+_loaded = sys.modules.get("airfoilfoam")
+_loaded_file = getattr(_loaded, "__file__", None)
+if _loaded is not None and (
+    _loaded_file is None
+    or Path(_loaded_file).resolve() != _SOURCE / "airfoilfoam" / "__init__.py"
+):
+    raise RuntimeError(f"airfoilfoam was loaded outside the test candidate: {_loaded_file}")
+sys.path.insert(0, str(_SOURCE))
 
 # Must be set before airfoilfoam.config.get_settings() is first called.
 _TMP = tempfile.mkdtemp(prefix="airfoilfoam-tests-")

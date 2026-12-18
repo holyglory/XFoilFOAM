@@ -28,11 +28,25 @@ import uuid
 
 
 _SCRIPT = str(Path(__file__).resolve())
-_PYTHON = sys.executable
+_PYTHON = os.path.realpath(sys.executable)
 _SOLVERS = {"simpleFoam", "pimpleFoam", "rhoSimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"}
 _MPI_PARENTS = {"mpirun", "mpiexec", "orterun", "orted", "prterun", "prted"}
 _MAX_PACKET = 65536
 _STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGINT", "SIGHUP") if hasattr(signal, name))
+
+
+def _socket_directory(prefix: str) -> tempfile.TemporaryDirectory:
+    """Keep private socket names within Linux's 107-byte pathname limit.
+
+    Governed scratch roots and virtualenv checkouts can be much longer. Only
+    this disposable transport uses the short fallback; solver files and other
+    temporary work retain their configured location and ownership.
+    """
+    directory = tempfile.TemporaryDirectory(prefix=prefix)
+    if len(os.fsencode(os.path.join(directory.name, "launch"))) > 107:
+        directory.cleanup()
+        directory = tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp")
+    return directory
 
 
 def _send(connection: socket.socket, payload: dict) -> None:
@@ -142,7 +156,7 @@ class NativeMpiCapture:
         self.case = str(Path(case).resolve())
         self.ranks = ranks
         self.launch = uuid.uuid4().hex
-        self._directory = tempfile.TemporaryDirectory(prefix="airfoilfoam-ranks-")
+        self._directory = _socket_directory("airfoilfoam-ranks-")
         self._endpoint = str(Path(self._directory.name) / "launch")
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
@@ -363,7 +377,7 @@ def _launch(endpoint: str, launch: str, case: str, ranks: int, arguments: list[s
             reporting = _receive(upstream) == {"go": True}
         except (OSError, ValueError):
             pass
-        with tempfile.TemporaryDirectory(prefix="airfoilfoam-peers-") as directory, \
+        with _socket_directory("airfoilfoam-peers-") as directory, \
                 socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, \
                 selectors.DefaultSelector() as selector:
             rank_endpoint = str(Path(directory) / "ranks")

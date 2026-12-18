@@ -6,6 +6,7 @@ import shlex
 import signal
 import socket
 import sys
+import tempfile
 import textwrap
 from types import SimpleNamespace
 
@@ -191,7 +192,7 @@ def test_standard_launch_exit_codes_raise_typed_infrastructure_error(returncode)
 
 
 @pytest.fixture
-def native_rank_runner(tmp_path):
+def native_rank_runner(tmp_path, monkeypatch):
     """Real OS waits/signals on inert helpers, never MPI/OpenFOAM executables.
 
     The private child-only bashrc supplies the fixture bin directory; no host
@@ -201,10 +202,15 @@ def native_rank_runner(tmp_path):
         pytest.skip("Native rank peer authentication requires Linux /proc")
     binary = tmp_path / "bin"
     binary.mkdir()
+    # Exercise both socket supervisors under the long scratch paths used by
+    # the governed executor, including cancellation and checkpoint forwarding.
+    temporary_root = tmp_path / ("native-temporary-" + "x" * 80)
+    temporary_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary_root))
 
     def script(name, body):
         path = binary / name
-        path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+        path.write_text(f"#!{Path(sys.executable).resolve()}\n" + textwrap.dedent(body))
         path.chmod(0o700)
 
     script("mpirun", """
@@ -306,8 +312,11 @@ def native_rank_runner(tmp_path):
                 os.kill(os.getpid(), signal.SIGFPE)
         """)
     bashrc = tmp_path / "fixture-bashrc"
-    bashrc.write_text(f"export PATH={shlex.quote(str(binary))}:\"$PATH\"\n")
-    return LocalRunner(Settings(openfoam_bashrc=str(bashrc), worker_cpu_budget=4))
+    bashrc.write_text(
+        f"export PATH={shlex.quote(str(binary))}:/usr/bin:/bin\n"
+        f"export TMPDIR={shlex.quote(str(temporary_root))}\n"
+    )
+    return LocalRunner(Settings(_env_file=None, openfoam_bashrc=str(bashrc), worker_cpu_budget=4))
 
 
 def _native_path(inner, budgeted):

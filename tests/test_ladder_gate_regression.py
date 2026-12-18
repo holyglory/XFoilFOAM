@@ -452,7 +452,7 @@ def _native_solver_exit(case_dir, app, *, monitored=False, disposition="sigfpe")
 
     def executable(name, body):
         path = tools_dir / name
-        path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+        path.write_text(f"#!{Path(sys.executable).resolve()}\n" + textwrap.dedent(body))
         path.chmod(0o700)
 
     executable("mpirun", f"""
@@ -493,7 +493,7 @@ def _native_solver_exit(case_dir, app, *, monitored=False, disposition="sigfpe")
         print("Floating point exception (8): diagnostic text only", flush=True)
     """)
     startup = tools_dir / "fixture-startup.sh"
-    startup.write_text(f"export PATH={shlex.quote(str(tools_dir))}:\"$PATH\"\n")
+    startup.write_text(f"export PATH={shlex.quote(str(tools_dir))}:/usr/bin:/bin\n")
     case_dir.mkdir(parents=True, exist_ok=True)
     runner = LocalRunner(Settings(
         _env_file=None, worker_cpu_budget=2, openfoam_bashrc=str(startup),
