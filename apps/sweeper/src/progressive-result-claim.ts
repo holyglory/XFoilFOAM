@@ -4,13 +4,19 @@ import {
   PROGRESSIVE_COMPUTE_POLICY,
 } from "@aerodb/core";
 import { archivedAttemptApplicationSha256Sql } from "@aerodb/db/attempt-receipt-source";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 
 export interface ProgressiveResultClaimUnit {
   id: string;
   alpha: number;
   token: string;
 }
+
+type ProgressiveResultClaimReference = {
+  [Key in keyof ProgressiveResultClaimUnit]:
+    | ProgressiveResultClaimUnit[Key]
+    | SQL;
+};
 
 /** Correlated only from a genuinely completed previous owner. Ordinary failed
  * retries keep their existing predicate and never need this review lookup.
@@ -135,7 +141,7 @@ function reviewedWithdrawnCompletionSql(simJobId: string) {
 }
 
 export function progressiveRetryClaimSql(
-  unit: ProgressiveResultClaimUnit | undefined,
+  unit: ProgressiveResultClaimReference | undefined,
   simJobId: string,
 ) {
   if (!unit) return sql`false`;
