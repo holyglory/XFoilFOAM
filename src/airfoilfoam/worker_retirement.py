@@ -297,10 +297,17 @@ def _scientific(root, packet):
         require(polar["points"] == polar["attempts"], "unmatched recorded solver point")
         for attempt in polar["attempts"]:
             success = with_media and attempt["converged"] is True and not attempt.get("error")
+            rans = attempt.get("method_key") == "openfoam.rans"
             successful += bool(success)
-            require((success and type(attempt["unsteady"]) is bool or
-                     attempt["unsteady"] is True and not attempt["converged"] and attempt.get("error")) and
-                    attempt["method_key"] == "openfoam.urans" and
+            # PolarPoint emits convergence/unsteady; stall classification is
+            # owned by ingestion and fenced in PostgreSQL. If a legacy engine
+            # does supply that flag, it must be an exact false boolean.
+            require(((rans and success and attempt["unsteady"] is False and
+                      ("stalled" not in attempt or attempt["stalled"] is False)
+                      and attempt.get("error") is None) or
+                     (attempt["method_key"] == "openfoam.urans" and
+                      (success and type(attempt["unsteady"]) is bool or
+                       attempt["unsteady"] is True and not attempt["converged"] and attempt.get("error")))) and
                     (with_media or not any(attempt.get(k) for k in ("images", "mean_images", "video"))),
                     "unaccounted solver output")
             records = [a for a in attempt["evidence_artifacts"] if a["kind"] == "manifest"]
@@ -312,7 +319,14 @@ def _scientific(root, packet):
                     and record["byte_size"] == item["manifestByteSize"] and manifest["aoaDeg"] == attempt["aoa_deg"],
                     "attempt does not own the restored manifest")
             if with_media:
-                require(item.get("regime") == "urans" and "keepMedia" in item, "incomplete URANS media scope")
+                # Ordinary RANS proofs deliberately omit the URANS-only regime
+                # tag. Keep the completed plan byte-identical; authenticate its
+                # steady method and solver path from the restored manifest.
+                require("keepMedia" in item and
+                        ((rans and "regime" not in item and item["keepMedia"] and
+                          manifest.get("unsteady") is False and
+                          _case_path(root.name, manifest["postPath"], Path(key).parents[1]) == Path(key).parents[1]) or
+                         (not rans and item.get("regime") == "urans")), "incomplete solver media scope")
                 _, ack = regular_json(root / key / "brokered_hub_binding.database.json", 65536)
                 receipt = ack["authorization"]["receipt"]
                 source = receipt["source"]
@@ -321,7 +335,7 @@ def _scientific(root, packet):
                 _fresh_read(read["verifiedAt"])
                 require(source["engineJobId"] == root.name and source["engineCaseSlug"] == attempt["case_slug"] and
                         source["aoaDeg"] == attempt["aoa_deg"] and source["remoteResultAttemptId"] not in archive_attempts and
-                        manifest["methodKey"] == "openfoam.urans" and manifest["unsteady"] == attempt["unsteady"] and
+                        manifest["methodKey"] == attempt["method_key"] and manifest["unsteady"] == attempt["unsteady"] and
                         (read["storedSha256"], read["storedByteSize"]) ==
                         (receipt["remote"]["storedSha256"], receipt["remote"]["storedByteSize"]),
                         "signed archive attempt or readback differs")
@@ -333,7 +347,7 @@ def _scientific(root, packet):
                     declared[path] = (source, "video/mp4" if kind == "video" else "image/png")
     require(not by_path, "unmatched archive")
     if with_media:
-        require(successful > 0 and len(archive_origins) == 1, "completed job has no single successful URANS scope")
+        require(successful > 0 and len(archive_origins) == 1, "completed job has no single successful solver scope")
         copies["mediaAuthority"] = _originals(root, media_rows, declared, media_files)
     for path in (root / "continuation-metadata").glob("*"):
         require(_SHA.fullmatch(path.stem) and path.suffix == ".json", "unidentified continuation metadata")
@@ -359,6 +373,19 @@ def _archived_working_logs(job, place, manifest):
     """
     case = PurePosixPath(place).parents[1]
     transient = case / ("transient_" + PurePosixPath(place).parent.name)
+    if manifest.get("methodKey") == "openfoam.rans":
+        if (manifest.get("unsteady") is not False or
+                _case_path(job, manifest["casePath"], case) != case or
+                _case_path(job, manifest["postPath"], case) != case):
+            return {}
+        # RANS marches in the base case. Only the exact generator path and
+        # restored bytes own its live solver log; the basename grants nothing.
+        member_path = f"openfoam/logs/{case.name}/log.simpleFoam"
+        exclusions = [PurePosixPath(value) for value in (*manifest.get("bundleExcludes", []), "frames")]
+        return {(case / "log.simpleFoam").as_posix(): {
+            (member["byteSize"], member["sha256"]) for member in manifest["files"]
+            if member["path"] == member_path and not any(PurePosixPath(member_path).is_relative_to(ex) for ex in exclusions)
+        }}
     if (manifest.get("methodKey") != "openfoam.urans" or not isinstance(manifest.get("unsteady"), bool)
             or _case_path(job, manifest["casePath"], case) != case
             or _case_path(job, manifest["postPath"], case) != transient):

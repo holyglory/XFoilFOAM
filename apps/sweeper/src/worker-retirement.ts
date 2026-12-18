@@ -211,6 +211,10 @@ async function readState(
       OR m.storage_key LIKE ${`jobs/${job}/%`} ORDER BY m.id FOR UPDATE NOWAIT`);
     await db.execute(sql`SELECT r.id FROM results r WHERE r.id IN
       (SELECT result_id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) ORDER BY r.id FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT c.id FROM result_classifications c WHERE c.result_attempt_id IN
+      (SELECT id FROM result_attempts WHERE (sim_job_id=${job}::uuid OR engine_job_id=${job}) AND regime='rans')
+      OR c.result_id IN (SELECT result_id FROM result_attempts
+        WHERE (sim_job_id=${job}::uuid OR engine_job_id=${job}) AND regime='rans') ORDER BY c.id FOR UPDATE NOWAIT`);
   }
   const mediaScope = sql`(m.result_attempt_id IN (SELECT id FROM owned) OR m.storage_key LIKE ${`jobs/${job}/%`})`;
   const hasMedia = sql`EXISTS(SELECT FROM result_media m WHERE ${mediaScope})`;
@@ -235,7 +239,11 @@ async function readState(
           w.stopped_engine_job_id) ORDER BY w.sequence) FROM progressive_worker_reports w WHERE w.sim_job_id=j.id)
       ) || CASE WHEN ${hasMedia} THEN jsonb_build_array(
         (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m WHERE ${mediaScope}),
-        (SELECT jsonb_agg(jsonb_build_array(raw.id,to_jsonb(raw)->'valid_for_polar',to_jsonb(raw)->'converged',to_jsonb(raw)->'source') ORDER BY raw.id)
+        (SELECT jsonb_agg((jsonb_build_array(raw.id,to_jsonb(raw)->'valid_for_polar',to_jsonb(raw)->'converged',to_jsonb(raw)->'source')
+          || CASE WHEN raw.regime='rans' THEN jsonb_build_array(to_jsonb(raw)->'method_key',to_jsonb(raw)->'stalled',
+            to_jsonb(raw)->'unsteady',to_jsonb(raw)->'error',
+            (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c
+              WHERE c.result_attempt_id=raw.id OR c.result_id=raw.result_id)) ELSE '[]'::jsonb END) ORDER BY raw.id)
           FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)),
         (SELECT jsonb_agg(jsonb_build_array(r.id,r.current_result_attempt_id,to_jsonb(r)->'status') ORDER BY r.id)
           FROM results r WHERE r.id IN (SELECT result_id FROM owned))) ELSE '[]'::jsonb END)::text,'UTF8')),'hex') AS binding
@@ -246,7 +254,20 @@ async function readState(
     WHERE j.id=${job}::uuid AND ${eligible} AND p.status IN ('cancelled','expired')
       AND NOT s.remote_solver_transfer_paused
       AND NOT EXISTS(SELECT FROM owned a WHERE a.sim_job_id IS DISTINCT FROM j.id
-        OR a.engine_job_id IS DISTINCT FROM j.engine_job_id OR a.regime IS DISTINCT FROM 'urans'
+        OR a.engine_job_id IS DISTINCT FROM j.engine_job_id
+        OR (a.regime IS DISTINCT FROM 'urans' AND NOT (a.regime IS NOT DISTINCT FROM 'rans'
+          AND ${hasMedia} AND a.status IS NOT DISTINCT FROM 'done'
+          AND EXISTS(SELECT FROM result_attempts raw WHERE raw.id=a.id
+            AND to_jsonb(raw)->'valid_for_polar'='true'::jsonb AND to_jsonb(raw)->'converged'='true'::jsonb
+            AND to_jsonb(raw)->'source'='"solved"'::jsonb AND to_jsonb(raw)->'method_key'='"openfoam.rans"'::jsonb
+            AND to_jsonb(raw)->'stalled'='false'::jsonb AND to_jsonb(raw)->'unsteady'='false'::jsonb
+            AND to_jsonb(raw)->'error'='null'::jsonb)
+          AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
+            AND r.sim_job_id=a.sim_job_id AND r.engine_job_id=a.engine_job_id AND r.engine_case_slug=a.engine_case_slug
+            AND to_jsonb(r)->>'status'='done')
+          AND NOT EXISTS(SELECT FROM result_classifications c WHERE (c.result_attempt_id=a.id OR c.result_id=a.result_id)
+            AND (c.state IS DISTINCT FROM 'accepted' OR c.result_id IS DISTINCT FROM a.result_id
+              OR c.result_attempt_id IS DISTINCT FROM a.id))))
         OR (a.status IS DISTINCT FROM 'failed' AND NOT (${hasMedia} AND a.status='done'
           AND EXISTS(SELECT FROM result_attempts raw WHERE raw.id=a.id AND to_jsonb(raw)->>'valid_for_polar'='true'
             AND to_jsonb(raw)->>'converged'='true' AND to_jsonb(raw)->>'source'='solved')
@@ -586,7 +607,8 @@ async function retireClosedWorkerJobInternal(
           (!prior.media.length
             ? p.status !== "failed"
             : !["done", "failed"].includes(p.status ?? "")) ||
-          p.regime !== "urans",
+          (p.regime !== "urans" &&
+            !(prior.media.length && p.regime === "rans" && p.status === "done")),
       ) ||
       (prior.media.length > 0 &&
         !replay.points.some((p) => p.status === "done"))

@@ -99,6 +99,24 @@ sources/generations and challenges them again. Preview creates no retirement
 intent or cloud copy. Missing acknowledgements, provisional points or changed
 owners retain the originals.
 
+Completed RANS retirement additionally requires the exact selected result and
+attempt IDs to belong to this execution and case, typed accepted/converged
+flags, `openfoam.rans`, steady non-stalled output, and no solver error. Any
+`needs_urans`, rejected, superseded or mismatched classification retains the
+job. Classification rows and the acceptance fields are fenced along with the
+existing ownership/checkpoint protections. RANS needs the same matched current
+media, immutable archive acknowledgements, original-media receipts and fresh
+generation-pinned readbacks as completed URANS. Job status alone grants nothing.
+
+The native reader checks the original completed plan, restored RANS manifest,
+steady solver path and exact boolean engine flags before planning removal.
+Ordinary RANS proofs retain their existing format without a URANS regime tag;
+no signed report, point, manifest or old receipt is rewritten. Conflicting
+signed regime/method, convergence, selected identity or original-media metadata
+remain blocked and require a separate evidence-resolution decision. Preview
+still performs no local removal or upload. Failed RANS and provisional output
+do not enter this extension.
+
 The existing `retire-worker-job.ts --preview/--apply/--recover/--release` CLI
 automatically uses this consumer; it needs no media paths, tokens or proof
 overrides. The parent owns deployment, real Google/HZ validation and any bulk
@@ -118,5 +136,8 @@ lost-generation refusal. These checks do not prove access to a live bucket or
 the real HZ deployment. The retirement consumer is exercised with PostgreSQL,
 the registered HTTP API and the native original-media verifier; the science
 peer is isolated in that consumer fixture. The graph also runs EP's three
-archive/re-verification integration cases and all 60 native worker-retirement
-cases, including real local apply and recovery. No live cleanup is performed.
+archive/re-verification integration cases and the native worker-retirement
+cases, including accepted RANS preview/apply/recovery and rejection of untyped,
+non-converged, stalled, unsteady, stale or mismatched RANS evidence. The consumer
+fixture covers both RANS and URANS through the same PostgreSQL, HTTP and storage
+boundary. No live cleanup is performed.

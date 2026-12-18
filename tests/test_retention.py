@@ -6047,6 +6047,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
 
     options = getattr(request, "param", None)
     empty = options == "failed-no-media"
+    rans = options == "accepted-rans"
     job = "8810be0c-7dae-4539-9024-a738a4950e7b"
     root = tmp_path / "jobs" / job
     fence = tmp_path / "submissions" / job
@@ -6100,17 +6101,19 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         if index == 7 and isinstance(options, dict):
             angle = options["angle"]
         case = root / "cases/c0p05_u166"
-        solver = case / f"transient_a{index}"
+        solver = case if rans else case / f"transient_a{index}"
         directory = f"cases/c0p05_u166/a{index}/evidence"
         folder = root / directory
         images = {}
         kept = []
-        success = index == 7 and not empty
+        success = (rans or index == 7) and not empty
+        point_originals = []
         if success:
             for number, field in enumerate(fields):
                 original = _write(case / f"a{index}/images/{field}.png", png(32, 24, number + 1))
                 thumb = _write(folder / f"scaled_media/default_v1_zoom2/v8/{field}.png", png(8, 6, number + 1))
                 originals.append(original)
+                point_originals.append(original)
                 scaled.append(thumb)
                 images[field] = f"a{index}/images/{field}.png"
                 kept.append({"path": thumb.relative_to(root).as_posix(), "field": field,
@@ -6118,8 +6121,12 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         members = {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
         for name, raw in members.items():
             _write(solver / Path(name).relative_to("time_directories"), raw)
+        if rans:
+            log = f"Time = {index + 1}\nconverged steady solver\n".encode()
+            members[f"openfoam/logs/{case.name}/log.simpleFoam"] = log
+            _write(case / "log.simpleFoam", log)
         manifest_path = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
-            "aoaDeg": float(angle), "methodKey": "openfoam.urans", "unsteady": not success,
+            "aoaDeg": float(angle), "methodKey": "openfoam.rans" if rans else "openfoam.urans", "unsteady": not success,
             "media": {"instantaneous": images}, "files": [
                 {"path": name, "sha256": sha(raw), "byteSize": len(raw)} for name, raw in sorted(members.items())]})
         manifest_raw = manifest_path.read_bytes()
@@ -6139,7 +6146,9 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         proof = {"directory": directory, "manifestSha256": sha(manifest_raw), "manifestByteSize": len(manifest_raw),
                  "brokeredUploadId": upload, "generation": archive["generation"], "receiptHmac": "f" * 64}
         if not empty:
-            proof.update(regime="urans", keepMedia=kept)
+            proof.update(keepMedia=kept)
+            if not rans:
+                proof.update(regime="urans")
         signed_source = {"solverId": uuid(1), "promiseId": uuid(2), "engineJobId": job, "aoaDeg": float(angle),
                          "engineCaseSlug": case.name, "remoteResultId": uuid(200 + index),
                          "remoteResultAttemptId": uuid(300 + index), "progressiveEvidence": {"sequence": index + 1,
@@ -6161,7 +6170,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                       "sha256": record.stored_sha256, "byte_size": record.stored_size}]
         proof["catalogSha256"] = sha("\n".join(sorted(f"{a['kind']}\tjobs/{job}/cases/{case.name}/{a['path']}\t{a['byte_size']}\t{a['sha256']}"
                                                       for a in artifacts)).encode())
-        attempts.append({"case_slug": case.name, "aoa_deg": float(angle), "method_key": "openfoam.urans",
+        attempts.append({"case_slug": case.name, "aoa_deg": float(angle), "method_key": "openfoam.rans" if rans else "openfoam.urans",
                          "unsteady": not success, "converged": success, "error": None if success else "retained failed attempt",
                          "images": images, "mean_images": {}, "video": {}, "evidence_artifacts": artifacts})
         restored = restore_archive(root, {"archive": archive, "manifest": proof}, io.BytesIO(record.path.read_bytes()))
@@ -6169,23 +6178,31 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                       "storedByteSize": record.stored_size, "verifiedAt": now(), "restored": restored})
         proofs.append(proof)
         if success:
-            for number, original in enumerate(originals):
+            for number, original in enumerate(point_originals):
                 raw = original.read_bytes()
                 source = {"version": 1, "solverId": signed_source["solverId"], "sourceInstanceId": "fixture-worker",
                           "promiseId": signed_source["promiseId"], "executionId": job, "assignmentSignature": "a" * 64,
-                          "sequence": 8, "reportSignature": "8" * 64, "pointSignature": "8" * 64,
+                          "sequence": index + 1, "reportSignature": str(index + 1) * 64, "pointSignature": str(index + 1) * 64,
                           "remoteResultId": signed_source["remoteResultId"], "remoteAttemptId": signed_source["remoteResultAttemptId"],
-                          "mediaId": uuid(400 + number), "caseSlug": case.name, "aoaDeg": float(angle),
+                          "mediaId": uuid(400 + index * len(fields) + number), "caseSlug": case.name, "aoaDeg": float(angle),
                           "path": f"jobs/{job}/{original.relative_to(root).as_posix()}", "mimeType": "image/png",
                           "sha256": sha(raw), "byteSize": len(raw)}
                 obj = {"backend": "gcs", "bucket": "isolated-originals", "objectKey": f"worker-original-media/v1/sha256/{sha(raw)[:2]}/{sha(raw)}",
                        "generation": "18446744073709551614", "mimeType": "image/png", "sha256": sha(raw),
                        "byteSize": len(raw), "crc32c": crc(raw), "verifiedAt": "2025-01-01T00:00:00Z"}
                 receipt = {"version": 1, "sourceSha256": source_hash(source), "source": source, "object": obj}
-                challenge = uuid(500 + number)
+                challenge = uuid(1000 + index * len(fields) + number)
                 fresh = {**deepcopy(receipt), "challengeId": challenge}
                 fresh["object"]["verifiedAt"] = now()
                 media.append({"receipt": receipt, "challengeId": challenge, "readback": fresh})
+    if rans:
+        # Use the actual producer schema, including the intentional absence of
+        # ingestion-owned stall classification in immutable engine JSON.
+        from airfoilfoam.models import PolarPoint
+        for attempt in attempts:
+            for artifact in attempt["evidence_artifacts"]:
+                artifact["mime_type"] = "application/json" if artifact["kind"] == "manifest" else "application/zstd"
+        attempts = [PolarPoint.model_validate(attempt).model_dump(mode="json") for attempt in attempts]
     _write_json(root / "result.json", {"job_id": job, "state": state, "polars": [{"points": attempts, "attempts": attempts}]})
     ordinary = reclaim_closed_progressive_files(root, proofs)
     reclaim_closed_progressive_files(root, proofs, ordinary["plan"], reads)
@@ -6208,7 +6225,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                            retirement=retirement, volume=tmp_path)
 
 
-@pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media",
+@pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",
     pytest.param({"angle": 0.125, "wireAngle": "0.125"}, id="fractional-angle"),
     pytest.param({"angle": 1e-6, "wireAngle": "0.000001"}, id="decimal-angle"),
     pytest.param({"angle": 1e-7, "wireAngle": "1e-7"}, id="exponent-angle"),
@@ -6230,6 +6247,60 @@ def test_worker_retirement_stdin_rechecks_all_archives_and_originals(worker_reti
     assert _retention_snapshot(state.fence) == fence and state.other.read_bytes() == b"another execution"
     assert all(path.is_file() for path in state.archive_paths)
     assert state.call({**applied, "action": "recover"})["result"] == result
+
+
+@pytest.mark.parametrize("worker_retirement_job", ["accepted-rans"], indirect=True)
+@pytest.mark.parametrize("fault", [
+    "unconverged", "string-convergence", "numeric-convergence", "stalled", "numeric-stalled",
+    "unsteady", "numeric-unsteady", "error", "method", "urans-tag", "no-originals", "missing-original",
+    "stale-archive", "missing-archive", "changed-generation", "signed-attempt", "changed-log", "foreign-log",
+])
+def test_worker_retirement_selected_rans_preserves_unaccepted_or_unowned_evidence(worker_retirement_job, fault):
+    from copy import deepcopy
+    state = worker_retirement_job
+    packet = deepcopy(state.packet)
+    changes = {"unconverged": ("converged", False), "string-convergence": ("converged", "true"),
+               "numeric-convergence": ("converged", 1), "stalled": ("stalled", True),
+               "numeric-stalled": ("stalled", 0), "unsteady": ("unsteady", True),
+               "numeric-unsteady": ("unsteady", 0), "error": ("error", "non-converged diagnostic"),
+               "method": ("method_key", "openfoam.urans")}
+    if fault in changes:
+        path = state.root / "result.json"
+        result = json.loads(path.read_bytes())
+        for collection in ("points", "attempts"):
+            attempt = result["polars"][0][collection][0]
+            key, value = changes[fault]
+            attempt[key] = value
+        _write_json(path, result)
+    elif fault == "urans-tag":
+        packet["manifests"][0]["regime"] = "urans"
+    elif fault == "no-originals":
+        packet.pop("originalMedia")
+    elif fault == "missing-original":
+        packet["originalMedia"].pop()
+    elif fault == "stale-archive":
+        packet["readbacks"][0]["verifiedAt"] = "2000-01-01T00:00:00Z"
+    elif fault == "missing-archive":
+        packet["readbacks"].pop()
+    elif fault == "changed-generation":
+        packet["originalMedia"][0]["readback"]["object"]["generation"] = "2"
+    elif fault == "signed-attempt":
+        row = packet["originalMedia"][0]
+        for which in ("receipt", "readback"):
+            row[which]["source"]["remoteAttemptId"] = "00000000-0000-4000-8000-000000000999"
+        state.refresh_source(row)
+    elif fault == "changed-log":
+        log = state.root / "cases/c0p05_u166/log.simpleFoam"
+        log.write_bytes(b"x" * log.stat().st_size)
+    elif fault == "foreign-log":
+        _write(state.root / "cases/foreign/log.simpleFoam", (state.root / "cases/c0p05_u166/log.simpleFoam").read_bytes())
+    else:
+        raise AssertionError(fault)
+    before, fence = _retention_snapshot(state.root), _retention_snapshot(state.fence)
+    result = state.call(packet)
+    assert "refused" in result and "result" not in result, fault
+    assert _retention_snapshot(state.root) == before and _retention_snapshot(state.fence) == fence
+    assert state.mesh.read_bytes() == b"shared original mesh" and all(path.is_file() for path in state.archive_paths)
 
 
 def test_worker_retirement_original_challenges_refresh_without_changing_plan(worker_retirement_job):

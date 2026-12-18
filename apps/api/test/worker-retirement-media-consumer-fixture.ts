@@ -62,7 +62,7 @@ export async function verifyRetirementMediaConsumer(
     files: 1,
     bytes: 64,
   };
-  const manifests = [
+  const manifests: closed.ClosedProgressiveManifest[] = [
     {
       directory:
         source.path
@@ -173,7 +173,7 @@ export async function verifyRetirementMediaConsumer(
             resultId: source.remoteResultId,
             pointSignature: source.pointSignature,
             status: "done",
-            regime: "urans",
+            regime,
           },
         ],
         readbacks,
@@ -194,6 +194,7 @@ export async function verifyRetirementMediaConsumer(
       timeoutMs: 10_000,
       signal: AbortSignal.timeout(45_000),
     });
+  let regime: "urans" | "rans" = "urans";
   try {
     if (preparation) {
       const report = {
@@ -206,97 +207,164 @@ export async function verifyRetirementMediaConsumer(
       await preparation.exercise(run, plan, report, capture);
       return;
     }
-    for (const automatic of [true, false]) {
-      await db.execute(sql`UPDATE sim_campaigns SET status=${automatic ? "active" : "completed"}
+    for (const candidate of ["urans", "rans"] as const) {
+      regime = candidate;
+      if (regime === "rans") delete manifests[0]!.regime;
+      await db.execute(sql`UPDATE result_attempts SET regime=${regime},method_key=${`openfoam.${regime}`},
+        stalled=false,unsteady=false,error=NULL WHERE id=${source.remoteAttemptId}::uuid`);
+      for (const automatic of [true, false]) {
+        await db.execute(sql`UPDATE sim_campaigns SET status=${automatic ? "active" : "completed"}
         WHERE id=(SELECT campaign_id FROM sim_jobs WHERE id=${source.executionId}::uuid)`);
-      await db.execute(sql`UPDATE progressive_generations SET status=${automatic ? "active" : "complete"}
+        await db.execute(sql`UPDATE progressive_generations SET status=${automatic ? "active" : "complete"}
         WHERE campaign_id=(SELECT campaign_id FROM sim_jobs WHERE id=${source.executionId}::uuid)`);
-      const report = {
-        closedProgressiveFiles: {
-          ...saved,
-          ...(automatic
-            ? {
-                automaticVerification: {
-                  state: "verified",
-                  owner,
-                  restoreSha256: hash("restored"),
-                },
-              }
-            : {}),
-        },
-        closedWorkingFileRead: indexed,
-      };
-      await db.execute(
-        sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(report)}::jsonb WHERE id=${source.executionId}::uuid`,
-      );
-      const result = await run();
-      expect(result.status).toBe("planned");
-      const packet = JSON.parse(
-        (await readFile(capture, "utf8")).trim().split("\n").at(-1)!,
-      );
-      expect(packet.originalMedia).toHaveLength(1);
-      expect(packet.originalMedia[0].receipt.source).toEqual(source);
-      expect(packet.originalMedia[0].readback.challengeId).toBe(
-        packet.originalMedia[0].challengeId,
-      );
-      expect(packet.manifests).toEqual(manifests);
-      expect(packet.readbacks).toEqual(readbacks);
-      expect(
-        (
-          await db.execute(
-            sql`SELECT strip_report FROM sim_jobs WHERE id=${source.executionId}::uuid`,
-          )
-        )[0]!.strip_report,
-      ).toEqual(report);
-      const nativeBefore = await readFile(capture);
-      for (const [change, restore] of [
-        [
-          sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${source.remoteAttemptId}::uuid`,
-          sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${source.remoteAttemptId}::uuid`,
-        ],
-        [
-          sql`UPDATE result_attempts SET converged=false WHERE id=${source.remoteAttemptId}::uuid`,
-          sql`UPDATE result_attempts SET converged=true WHERE id=${source.remoteAttemptId}::uuid`,
-        ],
-        [
-          sql`UPDATE results SET current_result_attempt_id=NULL WHERE id=${source.remoteResultId}::uuid`,
-          sql`UPDATE results SET current_result_attempt_id=${source.remoteAttemptId}::uuid WHERE id=${source.remoteResultId}::uuid`,
-        ],
-        [
-          sql`UPDATE sim_jobs SET status='running' WHERE id=${source.executionId}::uuid`,
-          sql`UPDATE sim_jobs SET status='done' WHERE id=${source.executionId}::uuid`,
-        ],
-        [
-          sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL,reclaimed_bytes=NULL WHERE sim_job_id=${source.executionId}::uuid`,
-          sql`UPDATE progressive_worker_archive_reclaims SET completed_at=clock_timestamp(),reclaimed_bytes=0 WHERE sim_job_id=${source.executionId}::uuid`,
-        ],
-      ]) {
-        await db.execute(change!);
-        await expect(run()).rejects.toThrow();
-        await db.execute(restore!);
+        const report = {
+          closedProgressiveFiles: {
+            ...saved,
+            ...(automatic
+              ? {
+                  automaticVerification: {
+                    state: "verified",
+                    owner,
+                    restoreSha256: hash("restored"),
+                  },
+                }
+              : {}),
+          },
+          closedWorkingFileRead: indexed,
+        };
+        await db.execute(
+          sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(report)}::jsonb WHERE id=${source.executionId}::uuid`,
+        );
+        const result = await run();
+        expect(result.status).toBe("planned");
+        const packet = JSON.parse(
+          (await readFile(capture, "utf8")).trim().split("\n").at(-1)!,
+        );
+        expect(packet.originalMedia).toHaveLength(1);
+        expect(packet.originalMedia[0].receipt.source).toEqual(source);
+        expect(packet.originalMedia[0].readback.challengeId).toBe(
+          packet.originalMedia[0].challengeId,
+        );
+        expect(packet.manifests).toEqual(manifests);
+        expect(packet.readbacks).toEqual(readbacks);
+        expect(
+          (
+            await db.execute(
+              sql`SELECT strip_report FROM sim_jobs WHERE id=${source.executionId}::uuid`,
+            )
+          )[0]!.strip_report,
+        ).toEqual(report);
+        const nativeBefore = await readFile(capture);
+        for (const [change, restore] of [
+          [
+            sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${source.remoteAttemptId}::uuid`,
+            sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${source.remoteAttemptId}::uuid`,
+          ],
+          [
+            sql`UPDATE result_attempts SET converged=false WHERE id=${source.remoteAttemptId}::uuid`,
+            sql`UPDATE result_attempts SET converged=true WHERE id=${source.remoteAttemptId}::uuid`,
+          ],
+          [
+            sql`UPDATE results SET current_result_attempt_id=NULL WHERE id=${source.remoteResultId}::uuid`,
+            sql`UPDATE results SET current_result_attempt_id=${source.remoteAttemptId}::uuid WHERE id=${source.remoteResultId}::uuid`,
+          ],
+          [
+            sql`UPDATE sim_jobs SET status='running' WHERE id=${source.executionId}::uuid`,
+            sql`UPDATE sim_jobs SET status='done' WHERE id=${source.executionId}::uuid`,
+          ],
+          [
+            sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL,reclaimed_bytes=NULL WHERE sim_job_id=${source.executionId}::uuid`,
+            sql`UPDATE progressive_worker_archive_reclaims SET completed_at=clock_timestamp(),reclaimed_bytes=0 WHERE sim_job_id=${source.executionId}::uuid`,
+          ],
+        ]) {
+          await db.execute(change!);
+          await expect(run()).rejects.toThrow();
+          await db.execute(restore!);
+          expect(await readFile(capture)).toEqual(nativeBefore);
+        }
+        if (regime === "rans") {
+          for (const [change, restore] of [
+            [
+              sql`UPDATE result_attempts SET stalled=true WHERE id=${source.remoteAttemptId}::uuid`,
+              sql`UPDATE result_attempts SET stalled=false WHERE id=${source.remoteAttemptId}::uuid`,
+            ],
+            [
+              sql`UPDATE result_attempts SET unsteady=true WHERE id=${source.remoteAttemptId}::uuid`,
+              sql`UPDATE result_attempts SET unsteady=false WHERE id=${source.remoteAttemptId}::uuid`,
+            ],
+            [
+              sql`UPDATE result_attempts SET status='failed' WHERE id=${source.remoteAttemptId}::uuid`,
+              sql`UPDATE result_attempts SET status='done' WHERE id=${source.remoteAttemptId}::uuid`,
+            ],
+            [
+              sql`UPDATE result_attempts SET method_key='openfoam.urans' WHERE id=${source.remoteAttemptId}::uuid`,
+              sql`UPDATE result_attempts SET method_key='openfoam.rans' WHERE id=${source.remoteAttemptId}::uuid`,
+            ],
+            [
+              sql`UPDATE result_attempts SET error='retained diagnostic' WHERE id=${source.remoteAttemptId}::uuid`,
+              sql`UPDATE result_attempts SET error=NULL WHERE id=${source.remoteAttemptId}::uuid`,
+            ],
+            [
+              sql`UPDATE result_attempts SET engine_job_id=${randomUUID()} WHERE id=${source.remoteAttemptId}::uuid`,
+              sql`UPDATE result_attempts SET engine_job_id=${source.executionId} WHERE id=${source.remoteAttemptId}::uuid`,
+            ],
+            [
+              sql`UPDATE results SET engine_case_slug='foreign-case' WHERE id=${source.remoteResultId}::uuid`,
+              sql`UPDATE results SET engine_case_slug=${source.caseSlug} WHERE id=${source.remoteResultId}::uuid`,
+            ],
+            [
+              sql`UPDATE results SET sim_job_id=NULL WHERE id=${source.remoteResultId}::uuid`,
+              sql`UPDATE results SET sim_job_id=${source.executionId}::uuid WHERE id=${source.remoteResultId}::uuid`,
+            ],
+            [
+              sql`UPDATE result_media SET storage_key=${`jobs/${randomUUID()}/cases/${source.caseSlug}/a0/images/pressure.png`}
+                WHERE id=${source.mediaId}::uuid`,
+              sql`UPDATE result_media SET storage_key=${source.path} WHERE id=${source.mediaId}::uuid`,
+            ],
+          ]) {
+            await db.execute(change!);
+            await expect(run()).rejects.toThrow();
+            await db.execute(restore!);
+            expect(await readFile(capture)).toEqual(nativeBefore);
+          }
+          for (const state of [
+            "needs_urans",
+            "rejected",
+            "superseded_by_urans",
+          ] as const) {
+            await db.execute(sql`INSERT INTO result_classifications(result_id,result_attempt_id,airfoil_id,
+              simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
+            SELECT result_id,id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,'retirement-fixture',${state}
+            FROM result_attempts WHERE id=${source.remoteAttemptId}::uuid`);
+            await expect(run()).rejects.toThrow();
+            await db.execute(
+              sql`DELETE FROM result_classifications WHERE result_attempt_id=${source.remoteAttemptId}::uuid`,
+            );
+            expect(await readFile(capture)).toEqual(nativeBefore);
+          }
+        }
+        scientificPeer.mockRejectedValueOnce(
+          Error("authenticated science archive unavailable"),
+        );
+        await expect(run()).rejects.toThrow(/science archive/);
+        expect(await readFile(capture)).toEqual(nativeBefore);
+        const originalPath = join(volume, source.path),
+          originalBytes = await readFile(originalPath);
+        await writeFile(originalPath, Buffer.alloc(originalBytes.length));
+        try {
+          await expect(run()).rejects.toThrow(/Original media proof refused/);
+        } finally {
+          await writeFile(originalPath, originalBytes);
+        }
+        expect(await readFile(capture)).toEqual(nativeBefore);
+        failOriginalRead(true);
+        try {
+          await expect(run()).rejects.toThrow();
+        } finally {
+          failOriginalRead(false);
+        }
         expect(await readFile(capture)).toEqual(nativeBefore);
       }
-      scientificPeer.mockRejectedValueOnce(
-        Error("authenticated science archive unavailable"),
-      );
-      await expect(run()).rejects.toThrow(/science archive/);
-      expect(await readFile(capture)).toEqual(nativeBefore);
-      const originalPath = join(volume, source.path),
-        originalBytes = await readFile(originalPath);
-      await writeFile(originalPath, Buffer.alloc(originalBytes.length));
-      try {
-        await expect(run()).rejects.toThrow(/Original media proof refused/);
-      } finally {
-        await writeFile(originalPath, originalBytes);
-      }
-      expect(await readFile(capture)).toEqual(nativeBefore);
-      failOriginalRead(true);
-      try {
-        await expect(run()).rejects.toThrow();
-      } finally {
-        failOriginalRead(false);
-      }
-      expect(await readFile(capture)).toEqual(nativeBefore);
     }
   } finally {
     scientificPeer.mockRestore();
