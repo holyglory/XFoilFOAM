@@ -1974,6 +1974,16 @@ def test_closed_standalone_package_pins_two_complete_independent_source_profiles
         assert digest == hashlib.sha256((repo / path).read_bytes()).hexdigest()
         assert (revision, path) in reads
     fingerprint = operator["validate_sources"](package)
+    # These imported ownership guards must come from the current candidate,
+    # never the legacy Node profile, including when a helper did not exist then.
+    for path in operator["NODE_CANDIDATE_FILES"]:
+        assert package["nodeHashes"][path] == [hashlib.sha256((repo / path).read_bytes()).hexdigest()]
+        assert (revision, path) in reads and (operator["RUNTIME_BASE"], path) not in reads
+        changed = {**package["nodeHashes"], path: ["0" * 64]}
+        assert operator["validate_sources"]({**package, "nodeHashes": changed}) != fingerprint
+        partial = {key: value for key, value in package["nodeHashes"].items() if key != path}
+        with pytest.raises(ValueError, match="incomplete runtime dependency identity"):
+            operator["validate_sources"]({**package, "nodeHashes": partial})
     assert fingerprint != operator["validate_sources"]({k: v for k, v in package.items() if k != "standaloneRuntime"})
     for group in ("witnessHashes", "moduleHashes", "buildHashes", "dependencyVersions"):
         for name in runtime[group]:
@@ -3142,6 +3152,165 @@ def closed_post_close_rank_engine(terminal_rank_pilot, closed_standalone_package
     return state
 
 
+@pytest.fixture
+def closed_rank_node_backend(monkeypatch):
+    """The operator's real Node backend, signed native peer and streamed reader.
+
+    Only installed-runtime discovery and the local HTTP object transport are
+    fixtures. No owner, file digest, restore result or native method is supplied
+    by the Node driver.
+    """
+    from contextlib import contextmanager, redirect_stdout
+    from copy import deepcopy
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import select
+    import subprocess
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    repo = Path(__file__).resolve().parents[1]
+    node = shutil.which("node")
+    assert node, "The signed Node adapter acceptance path requires Node"
+    objects, gets = {}, []
+
+    class Objects(BaseHTTPRequestHandler):
+        def do_GET(self):
+            gets.append(self.path)
+            payload = objects[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zstd")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    driver = r'''
+import { createInterface } from "node:readline";
+const { createNativeBackend } = await import(process.argv[1]);
+const lines = createInterface({input:process.stdin,crlfDelay:Infinity});
+const frames = lines[Symbol.asyncIterator]();
+const next = async () => {
+  const frame = await frames.next();
+  if (frame.done || Buffer.byteLength(frame.value) > 2 * 1024 ** 2) throw Error("fixture frame ended");
+  return JSON.parse(frame.value);
+};
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+const boot = await next();
+const backend = createNativeBackend(boot.scope,boot.token,next,send,boot.runtime);
+try {
+  for (;;) {
+    const command = await next();
+    if (command.op === "stop") break;
+    try {
+      let value;
+      if (command.op === "ordinary") {
+        value = await backend.reclaimClosedProgressiveFiles(boot.scope.id,boot.manifests);
+      } else if (command.op === "rank") {
+        const method = boot.scope.postCloseRanks ? "reclaimClosedPostCloseRankScratch" : "reclaimClosedTerminalRankScratch";
+        value = await backend[method](boot.scope.id,boot.manifests,command.plan,command.readbacks);
+      } else if (command.op === "restore") {
+        const signal = AbortSignal.timeout(20000);
+        const response = await fetch(command.url,{redirect:"error",signal});
+        try {
+          value = await backend.restoreArchive(boot.scope.id,command.manifest,command.archive,response.body,signal);
+        } finally {
+          await response.body.cancel().catch(() => undefined);
+        }
+      } else throw Error("unknown fixture action");
+      send({type:"reply",value});
+    } catch (error) {
+      send({type:"refused",reason:String(error.message)});
+    }
+  }
+} finally { lines.close(); process.stdin.destroy(); }
+'''
+
+    @contextmanager
+    def session(state, mode="proof", plan=None):
+        scope = {**deepcopy(state.scope), "mode": mode, "plan": plan}
+        token = os.environ["ENGINE_CONTROL_PLANE_TOKEN"]
+        with subprocess.Popen([node, "--input-type=module", "-e", driver,
+                               (repo / "scripts/deploy/hz-closed-job-node.mjs").as_uri()],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={"PATH": os.environ.get("PATH", "")}, cwd=repo, bufsize=0) as proc:
+            def send(value):
+                proc.stdin.write(json.dumps(value).encode() + b"\n")
+                proc.stdin.flush()
+
+            send({"scope": scope, "token": token, "manifests": state.pilot.proofs,
+                  "runtime": {"python": sys.executable, "sourceRoot": str(repo / "src"),
+                              "volume": str(state.pilot.root.parent.parent)}})
+
+            def call(op, **kwargs):
+                send({"op": op, **kwargs})
+                while True:
+                    assert select.select([proc.stdout], [], [], 25)[0], "Node adapter response timed out"
+                    line = proc.stdout.readline(2 * 1024**2 + 1)
+                    assert line.endswith(b"\n") and len(line) <= 2 * 1024**2
+                    assert token.encode() not in line
+                    frame = json.loads(line)
+                    if frame["type"] != "engine":
+                        if frame["type"] == "refused":
+                            raise JobRetentionRefused(frame["reason"])
+                        assert frame["type"] == "reply"
+                        return frame["value"]
+                    packet = frame["packet"]
+                    request = json.loads(packet["body"])
+                    assert request["step"] == frame["step"]
+                    if hasattr(state, "requests"):
+                        state.requests.append(deepcopy(request))
+                    boot = {"scope": scope, "packet": packet,
+                            "native": state.package["sources"]["native"], "nativeSha": state.package["hashes"]["native"],
+                            "terminalRanksNative": state.package["sources"]["terminalRanksNative"],
+                            "terminalRanksNativeSha": state.package["hashes"]["terminalRanksNative"],
+                            "standaloneRuntime": state.package["standaloneRuntime"]}
+                    output = io.StringIO()
+                    state.step = frame["step"]
+                    try:
+                        with monkeypatch.context() as invocation, redirect_stdout(output):
+                            invocation.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(boot).encode())))
+                            invocation.setattr(state.peer["signal"], "signal", lambda *_: None)
+                            invocation.setattr(state.peer["signal"], "alarm", lambda *_: 0)
+                            state.peer["main"]()
+                        answer = json.loads(output.getvalue())
+                    except (ValueError, JobRetentionRefused) as exc:
+                        answer = {"refused": str(exc)[:350]}
+                    finally:
+                        state.step = None
+                    assert token not in json.dumps(answer)
+                    send(answer)
+
+            try:
+                yield call
+            finally:
+                if proc.poll() is None:
+                    send({"op": "stop"})
+                proc.stdin.close()
+                try:
+                    code = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    raise AssertionError("Node adapter did not release its native child")
+                errors = proc.stderr.read()
+                assert token.encode() not in errors
+                assert code == 0, errors.decode(errors="replace")[:500]
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Objects)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield SimpleNamespace(session=session, objects=objects, gets=gets,
+                              base=f"http://127.0.0.1:{server.server_port}")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 @pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
 def test_closed_post_close_rank_signed_protocol_replays_ordinary_then_reclaims_exact_scope(
     closed_post_close_rank_engine,
@@ -3154,6 +3323,16 @@ def test_closed_post_close_rank_signed_protocol_replays_ordinary_then_reclaims_e
                          "closed_progressive_duplicate_files.complete.json")}
     ordinary = state.call()
     assert ordinary["replayed"] is True and ordinary["state"] == "planned"
+    assert ordinary["nativeOwner"] == {
+        key: [str(info.st_dev), str(info.st_ino)] for key, path in
+        (("jobs", pilot.root.parent), ("job", pilot.root), ("lock", pilot.root / ".execute.lock"))
+        for info in (path.lstat(),)
+    }
+    original_rows = json.loads(ordinary_markers["closed_progressive_duplicate_files.intent.json"])["files"]
+    assert ordinary["workingFilesSha256"] == hashlib.sha256(
+        json.dumps(original_rows, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert _inventory_snapshot(pilot.root) == before
     assert state.requests[-1]["step"] == 1 and all(key not in state.requests[-1]
                                                      for key in ("postCloseRanks", "ordinaryPlan", "expectedPlan", "readbacks"))
     preview = state.call(step=2)
@@ -3175,6 +3354,228 @@ def test_closed_post_close_rank_signed_protocol_replays_ordinary_then_reclaims_e
     verified = state.call("verify", 2, rank)
     assert verified["plan"] == rank and verified["replayed"] is True and verified["remainingFiles"] == 0
     assert state.locked_steps == {1, 2, 3}
+
+
+def _closed_rank_archive_remote(entry):
+    proof, pointer, _, count, _ = entry
+    return {"bucket": pointer.bucket, "objectKey": pointer.object_key, "generation": str(pointer.generation),
+            "storedSha256": pointer.stored_sha256, "storedByteSize": pointer.stored_size,
+            "tarSha256": pointer.tar_sha256, "tarByteSize": pointer.tar_size, "crc32c": pointer.crc32c,
+            "zstdLevel": pointer.zstd_level, "bundledFileCount": count,
+            "manifestSha256": proof["manifestSha256"], "manifestByteSize": proof["manifestByteSize"]}
+
+
+def _closed_rank_node_restores(state, transport, call):
+    from datetime import datetime, timezone
+    from airfoilfoam.evidence_store import manifest_bundle_member_set_sha256
+
+    reads = []
+    for entry in state.pilot.archives:
+        proof, _, raw, _, path = entry
+        remote = _closed_rank_archive_remote(entry)
+        url = "/" + proof["brokeredUploadId"]
+        transport.objects[url] = path.read_bytes()
+        result = call("restore", manifest=proof, archive=remote, url=transport.base + url)
+        manifest = json.loads(raw)
+        bundled = [m for m in manifest["files"] if m["path"].split("/", 1)[0] not in manifest.get("bundleExcludes", [])]
+        sample = min(bundled, key=lambda member: (member["byteSize"], member["path"]))
+        count, digest = manifest_bundle_member_set_sha256(raw)
+        assert result == {"manifestSha256": proof["manifestSha256"], "memberSetSha256": digest,
+                          "memberCount": count, "sample": sample}
+        reads.append({"brokeredUploadId": proof["brokeredUploadId"], "generation": remote["generation"],
+                      "storedSha256": remote["storedSha256"], "storedByteSize": remote["storedByteSize"],
+                      "verifiedAt": datetime.now(timezone.utc).isoformat(), "restored": result})
+    return reads
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["completed-sibling", "ordinary-native-restore"])
+def test_closed_rank_signed_node_adapter_replays_streams_and_reclaims_only_scratch(
+    terminal_rank_pilot, closed_rank_node_backend, request,
+):
+    from copy import deepcopy
+    import stat
+
+    pilot = terminal_rank_pilot
+    state = request.getfixturevalue("closed_post_close_rank_engine" if pilot.post_close else "closed_terminal_rank_engine")
+    transport = closed_rank_node_backend
+    before = _inventory_snapshot(pilot.root)
+    objects = deepcopy(pilot.client.objects)
+    with transport.session(state) as call:
+        ordinary = call("ordinary")
+        assert ordinary["replayed"] is True and ordinary["plan"] == pilot.ordinary_plan
+        assert ordinary["nativeOwner"] == {
+            key: [str(info.st_dev), str(info.st_ino)] for key, path in
+            (("jobs", pilot.root.parent), ("job", pilot.root), ("lock", pilot.root / ".execute.lock"))
+            for info in (path.lstat(),)
+        }
+        if pilot.post_close:
+            intent = json.loads((pilot.root / "closed_progressive_duplicate_files.intent.json").read_bytes())
+            assert ordinary["workingFilesSha256"] == hashlib.sha256(
+                json.dumps(intent["files"], separators=(",", ":")).encode()).hexdigest()
+            proof_reads = _closed_rank_node_restores(state, transport, call)
+        preview = call("rank")
+        assert preview["workingPaths"] == sorted(pilot.selected)
+        assert preview["files"] == preview["remainingFiles"] == len(pilot.selected)
+    assert _inventory_snapshot(pilot.root) == before
+    rank = preview["plan"]
+    with transport.session(state, "reclaim", rank) as call:
+        replay = call("ordinary")
+        # Free-space observations are live counters, outside the immutable plan.
+        assert {k: v for k, v in replay.items() if k != "allocation"} == {
+            k: v for k, v in ordinary.items() if k != "allocation"}
+        reads = _closed_rank_node_restores(state, transport, call) if pilot.post_close else pilot.readbacks()
+        if pilot.post_close:
+            assert [{k: v for k, v in row.items() if k != "verifiedAt"} for row in reads] == [
+                {k: v for k, v in row.items() if k != "verifiedAt"} for row in proof_reads]
+        assert call("rank") == preview
+        assert _inventory_snapshot(pilot.root) == before
+        result = call("rank", plan=rank, readbacks=reads)
+        assert result["state"] == "reclaimed" and result["remainingFiles"] == 0
+    after = _inventory_snapshot(pilot.root)
+    assert set(before) - set(after) == set(pilot.selected)
+    markers = (pilot.module._POST_INTENT, pilot.module._POST_DONE, pilot.module._POST_JOURNAL) if pilot.post_close else (
+        pilot.module._INTENT, pilot.module._DONE, pilot.module._JOURNAL)
+    assert set(after) - set(before) == set(markers)
+    changed_directories = {".", *(str(Path(name).parent) for name in pilot.selected)}
+    for name in set(before) & set(after):
+        original, original_bytes = before[name]
+        current, current_bytes = after[name]
+        assert current_bytes == original_bytes, name
+        if stat.S_ISDIR(original[2]) and name in changed_directories:
+            assert current[:6] == original[:6], name
+        else:
+            assert current == original, name
+    with transport.session(state, "verify", rank) as call:
+        replay = call("ordinary")
+        assert {k: v for k, v in replay.items() if k != "allocation"} == {
+            k: v for k, v in ordinary.items() if k != "allocation"}
+        if pilot.post_close:
+            _closed_rank_node_restores(state, transport, call)
+        verified = call("rank")
+        assert verified["replayed"] is True and verified["remainingFiles"] == 0
+    assert _inventory_snapshot(pilot.root) == after
+    assert pilot.client.objects == objects
+    assert transport.gets == (["/" + proof["brokeredUploadId"] for proof in pilot.proofs] * 3
+                              if pilot.post_close else [])
+    assert state.locked_steps == {1, 2, 3}
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["lock-owner", "generation", "manifest", "member-count", "truncated",
+                                   "trailing-bytes", "sample-member", "last-member"])
+def test_closed_post_close_rank_node_restore_refuses_changed_identity_or_incomplete_archive(
+    closed_post_close_rank_engine, closed_rank_node_backend, tmp_path, fault,
+):
+    from copy import deepcopy
+    import google_crc32c
+    from airfoilfoam.evidence_store import create_tar_zst
+
+    state, transport = closed_post_close_rank_engine, closed_rank_node_backend
+    entry = state.pilot.archives[0]
+    proof, _, raw, _, path = entry
+    remote = _closed_rank_archive_remote(entry)
+    original_objects = deepcopy(state.pilot.client.objects)
+    payload = path.read_bytes()
+    if fault in ("sample-member", "last-member"):
+        restored = tmp_path / "tampered-archive-payload"
+        extract_verified_evidence_archive(path, restored, compression="zstd", expected_manifest=raw)
+        members = json.loads(raw)["files"]
+        member = min(members, key=lambda item: (item["byteSize"], item["path"])) if fault == "sample-member" else members[-1]
+        target = restored / member["path"]
+        original = target.read_bytes()
+        target.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        packed = create_tar_zst(restored, tmp_path / "tampered-archive.tar.zst", level=10)
+        payload = packed.path.read_bytes()
+        checksum = google_crc32c.Checksum(payload)
+        # Authenticate the outer envelope so only actual manifest-member checks
+        # can detect this corrupt sample/non-sample near the end of the archive.
+        remote.update(storedSha256=packed.stored_sha256, storedByteSize=packed.stored_size,
+                      tarSha256=packed.tar_sha256, tarByteSize=packed.tar_size,
+                      crc32c=base64.b64encode(checksum.digest()).decode())
+    elif fault == "generation":
+        remote["generation"] = str(int(remote["generation"]) + 1)
+    elif fault == "member-count":
+        remote["bundledFileCount"] += 1
+    elif fault == "truncated":
+        payload = payload[:-19]
+    elif fault == "trailing-bytes":
+        payload += b"unauthenticated trailing bytes"
+    url = "/" + proof["brokeredUploadId"]
+    transport.objects[url] = payload
+    with transport.session(state) as call:
+        call("ordinary")
+        if fault == "lock-owner":
+            lock = state.pilot.root / ".execute.lock"
+            lock.rename(lock.with_name("saved-lock"))
+            _write(lock, b"different witnessed owner")
+        elif fault == "manifest":
+            manifest = state.pilot.root / proof["directory"] / "evidence_manifest.json"
+            manifest.write_bytes(raw + b"\n")
+        before = _inventory_snapshot(state.pilot.root)
+        with pytest.raises(JobRetentionRefused):
+            call("restore", manifest=proof, archive=remote, url=transport.base + url)
+        assert _inventory_snapshot(state.pilot.root) == before
+    assert state.pilot.client.objects == original_objects
+    assert not (state.pilot.root / state.pilot.module._POST_INTENT).exists()
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["ordinary-intent", "ordinary-complete", "manifest", "scientific-catalog"])
+def test_closed_post_close_rank_node_replay_preserves_changed_completion_or_science(
+    closed_post_close_rank_engine, closed_rank_node_backend, fault,
+):
+    state = closed_post_close_rank_engine
+    root = state.pilot.root
+    if fault == "manifest":
+        path = root / state.pilot.proofs[-1]["directory"] / "evidence_manifest.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+    else:
+        filename = {"ordinary-intent": "closed_progressive_duplicate_files.intent.json",
+                    "ordinary-complete": "closed_progressive_duplicate_files.complete.json",
+                    "scientific-catalog": "result.json"}[fault]
+        path = root / filename
+        data = json.loads(path.read_bytes())
+        if fault == "ordinary-intent":
+            data["files"][-1][1] = "0" * 64
+        elif fault == "ordinary-complete":
+            data["bytes"] += 1
+        else:
+            data["polars"][0]["attempts"][-1]["evidence_artifacts"][0]["sha256"] = "0" * 64
+        path.write_text(json.dumps(data))
+    before = _inventory_snapshot(root)
+    with closed_rank_node_backend.session(state) as call:
+        with pytest.raises(JobRetentionRefused):
+            call("ordinary")
+    assert _inventory_snapshot(root) == before
+    assert not (root / state.pilot.module._POST_INTENT).exists()
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("owner", ["jobs", "job", "lock"])
+def test_closed_post_close_rank_native_revalidates_each_witness_before_signing(
+    closed_post_close_rank_engine, monkeypatch, owner,
+):
+    import airfoilfoam.closed_progressive_retention as native
+
+    state = closed_post_close_rank_engine
+    original = native.reclaim_closed_progressive_files
+    path = {"jobs": state.pilot.root.parent, "job": state.pilot.root,
+            "lock": state.pilot.root / ".execute.lock"}[owner]
+
+    def replace_after_replay(*args, **kwargs):
+        result = original(*args, **kwargs)
+        path.rename(path.with_name(path.name + ".observed-original"))
+        if owner == "lock":
+            path.write_bytes(b"new lock inode")
+        else:
+            path.mkdir()
+        return result
+
+    monkeypatch.setattr(native, "reclaim_closed_progressive_files", replace_after_replay)
+    with pytest.raises(ValueError, match="native filesystem owner changed"):
+        state.call()
+    assert state.locked_steps == set(), "A changed owner must never receive a signed replay"
 
 
 @pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)

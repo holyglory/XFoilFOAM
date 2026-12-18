@@ -1,10 +1,13 @@
 // Private stdin peer. The SSH supervisor forwards signed native calls while the job transaction is open.
+import { spawn } from "node:child_process";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 
@@ -98,6 +101,180 @@ export async function withReadbackTransport(undici, verify, onBusy = () => {}) {
     undici.setGlobalDispatcher(previous);
     await agent.destroy();
   }
+}
+
+// Reuse the normal native verifier, including its whole-archive/member/sample
+// checks. Only the small control packet and reply are JSON; bytes use stdin.
+const restoreMain = `import hashlib,json,stat,sys
+from pathlib import Path
+pins=json.loads(sys.argv.pop(1))
+source=Path(sys.argv.pop(1))
+root=source/"airfoilfoam"
+if root.resolve(strict=True)!=root or not pins:raise SystemExit("native restore source root differs")
+for name,sha in pins.items():
+ p=root/(name+".py")
+ if p.resolve(strict=True)!=p or not stat.S_ISREG(p.lstat().st_mode) or hashlib.sha256(p.read_bytes()).hexdigest()!=sha:raise SystemExit("native restore source differs")
+sys.path.insert(0,str(source))
+from airfoilfoam.automatic_retention import main
+main()
+`;
+
+async function restoreClosedJobArchive(scope, owner, job, manifest, archive, body, signal,
+  { python = "/opt/airfoilfoam-retention/bin/python", sourceRoot = "/app/src", volume = "/data/airfoilfoam" } = {}) {
+  signal.throwIfAborted();
+  const pins = scope.standaloneRuntime?.sources;
+  if (!pins || pins.python !== "/opt/airfoilfoam-retention/bin/python" ||
+      !pins.moduleHashes?.automatic_retention || !pins.moduleHashes?.evidence_store ||
+      !Number.isSafeInteger(archive.storedByteSize) || archive.storedByteSize <= 0)
+    throw Error("Archive restore requires the pinned standalone verifier");
+  const packet = Buffer.from(JSON.stringify({ action: "restore", job, manifest, archive, owner }) + "\n");
+  const bound = 2 * 1024 ** 2;
+  if (packet.length > bound) throw Error("Native archive control packet exceeded its bound");
+  const child = spawn(python, ["-IB", "-c", restoreMain, JSON.stringify(pins.moduleHashes), sourceRoot, volume], {
+    stdio: ["pipe", "pipe", "ignore"], env: { PATH: process.env.PATH }, signal,
+  });
+  const exit = new Promise((done, fail) => {
+    child.once("error", fail);
+    child.once("close", code => code === 0 ? done() : fail(Error("Native archive verifier did not complete")));
+  });
+  async function* input() {
+    yield packet;
+    let size = 0;
+    for await (const chunk of body) {
+      size += chunk.byteLength;
+      if (size > archive.storedByteSize) throw Error("Registered archive stream exceeds signed size");
+      yield chunk;
+    }
+    if (size !== archive.storedByteSize) throw Error("Registered archive stream ended before signed size");
+  }
+  const receive = async () => {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of child.stdout) {
+      size += chunk.length;
+      if (size > bound) {
+        child.kill();
+        throw Error("Native archive reply exceeded its bound");
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, size);
+  };
+  const [finished, output, sent] = await Promise.allSettled([
+    exit, receive(), pipeline(Readable.from(input()), child.stdin, { signal }),
+  ]);
+  if (finished.status === "rejected") throw finished.reason;
+  if (output.status === "rejected") throw output.reason;
+  const reply = JSON.parse(output.value.toString("utf8"));
+  if (reply.refused) throw Error("Native archive restore refused: " + String(reply.refused).slice(0, 350));
+  if (sent.status === "rejected") throw sent.reason;
+  const result = reply.result;
+  if (!result || result.manifestSha256 !== manifest.manifestSha256 ||
+      result.memberCount !== archive.bundledFileCount + 1 ||
+      !/^[0-9a-f]{64}$/.test(result.memberSetSha256) ||
+      !result.sample || typeof result.sample.path !== "string" ||
+      !Number.isSafeInteger(result.sample.byteSize) || result.sample.byteSize < 0 ||
+      !/^[0-9a-f]{64}$/.test(result.sample.sha256))
+    throw Error("Native restored member inventory differs from signed custody");
+  return result;
+}
+
+/** The same signed backend is used by the operator and isolated protocol coverage. */
+export function createNativeBackend(scope, token, next, send = emit, runtime) {
+  const terminalRanks = scope.terminalRanks === true;
+  const postCloseRanks = scope.postCloseRanks === true;
+  const inspect = scope.mode === "proof" || scope.mode === "verify";
+  let step = 0, owner, replayManifests = [];
+  async function nativeCall(
+    id,
+    manifests,
+    expectedPlan,
+    readbacks = [],
+    ranks = false,
+  ) {
+    ++step;
+    if (
+      id !== scope.id ||
+      !((terminalRanks || postCloseRanks) ? (
+        (step === 1 && !ranks && expectedPlan === undefined && readbacks.length === 0) ||
+        (step === 2 && ranks && expectedPlan === undefined && readbacks.length === 0) ||
+        (step === 3 && ranks && !inspect && expectedPlan === scope.plan &&
+          readbacks.length === manifests.length && readbacks.length > 0)
+      ) : !ranks && (
+        (step === 1 && expectedPlan === undefined) ||
+        (step === 2 && !inspect && expectedPlan === scope.plan)
+      ))
+    )
+      throw Error("Unexpected maintenance step");
+    const body = JSON.stringify({
+      id,
+      step,
+      helper: scope.helper,
+      ...(scope.keepMedia ? { keepMedia: true } : {}),
+      mode: scope.mode,
+      ...(scope.historicalRaw ? {historicalRaw:true} : {}),
+      ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
+      ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
+      ...(terminalRanks && ranks ? {terminalRanks:true}:{}),
+      ...(postCloseRanks && ranks ? {postCloseRanks:true, ordinaryPlan:scope.ordinaryPlan}:{}),
+      manifests,
+      expectedPlan,
+      ...((terminalRanks || postCloseRanks) && step === 1 ? {} : {readbacks}),
+    });
+    send({
+      type: "engine",
+      step,
+      packet: { body, mac: mac(token, "request", scope.nonce, body) },
+    });
+    const reply = await next();
+    if (reply.refused)
+      throw Error("Engine refused: " + String(reply.refused).slice(0, 400));
+    const signed = mac(token, "response", scope.nonce, reply.body);
+    if (
+      !/^[0-9a-f]{64}$/.test(reply.mac) ||
+      !timingSafeEqual(
+        Buffer.from(signed, "hex"),
+        Buffer.from(reply.mac, "hex"),
+      )
+    )
+      throw Error("Maintenance response authentication failed");
+    const response = JSON.parse(reply.body);
+    if (response.id !== id || response.step !== step)
+      throw Error("Maintenance response belongs to another request");
+    if (scope.plan && !postCloseRanks && (!response.result.files || !response.result.bytes))
+      throw Error("Pinned plan has no positive exact duplicates");
+    if (step === 1 && postCloseRanks) {
+      const witnessed = response.result.nativeOwner;
+      if (!witnessed || Object.keys(witnessed).sort().join() !== "job,jobs,lock" ||
+          !Object.values(witnessed).every(pair => Array.isArray(pair) && pair.length === 2 &&
+            pair.every(n => typeof n === "string" && /^(0|[1-9][0-9]*)$/.test(n))))
+        throw Error("Native replay omitted its witnessed filesystem owner");
+      owner = structuredClone(witnessed);
+      replayManifests = manifests.map(manifest => JSON.stringify(manifest));
+    }
+    return response.result;
+  }
+  const backend = {
+    reclaimClosedProgressiveFiles(id, manifests, expectedPlan, readbacks = []) {
+      return nativeCall(id, manifests, expectedPlan, readbacks);
+    },
+    ...(terminalRanks ? {
+      reclaimClosedTerminalRankScratch(id, manifests, expectedPlan, readbacks = []) {
+        return nativeCall(id, manifests, expectedPlan, readbacks, true);
+      },
+    } : {}),
+    ...(postCloseRanks ? {
+      async restoreArchive(id, manifest, archive, body, signal) {
+        if (id !== scope.id || step !== 1 || !owner || !replayManifests.includes(JSON.stringify(manifest)))
+          throw Error("Archive restore has no matching witnessed ordinary replay");
+        return restoreClosedJobArchive(scope, owner, id, manifest, archive, body, signal, runtime);
+      },
+      reclaimClosedPostCloseRankScratch(id, manifests, expectedPlan, readbacks = []) {
+        return nativeCall(id, manifests, expectedPlan, readbacks, true);
+      },
+    } : {}),
+  };
+  return backend;
 }
 
 async function run(next) {
@@ -241,7 +418,6 @@ async function run(next) {
       application_name: "closed-progressive-operator",
     },
   });
-  let step = 0;
   try {
     const [mode] = await client.sql.unsafe("SHOW transaction_read_only");
     if ((mode.transaction_read_only === "on") !== inspect)
@@ -282,81 +458,7 @@ async function run(next) {
         };
       }
     }
-    async function nativeCall(
-        id,
-        manifests,
-        expectedPlan,
-        readbacks = [],
-        ranks = false,
-      ) {
-        ++step;
-        if (
-          id !== scope.id ||
-          !((terminalRanks || postCloseRanks) ? (
-            (step === 1 && !ranks && expectedPlan === undefined && readbacks.length === 0) ||
-            (step === 2 && ranks && expectedPlan === undefined && readbacks.length === 0) ||
-            (step === 3 && ranks && !inspect && expectedPlan === scope.plan &&
-              readbacks.length === manifests.length && readbacks.length > 0)
-          ) : !ranks && (
-            (step === 1 && expectedPlan === undefined) ||
-            (step === 2 && !inspect && expectedPlan === scope.plan)
-          ))
-        )
-          throw Error("Unexpected maintenance step");
-        const body = JSON.stringify({
-          id,
-          step,
-          helper: scope.helper,
-          ...(scope.keepMedia ? { keepMedia: true } : {}),
-          mode: scope.mode,
-          ...(scope.historicalRaw ? {historicalRaw:true} : {}),
-          ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
-          ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
-          ...(terminalRanks && ranks ? {terminalRanks:true}:{}),
-          ...(postCloseRanks && ranks ? {postCloseRanks:true, ordinaryPlan:scope.ordinaryPlan}:{}),
-          manifests,
-          expectedPlan,
-          ...((terminalRanks || postCloseRanks) && step === 1 ? {} : {readbacks}),
-        });
-        emit({
-          type: "engine",
-          step,
-          packet: { body, mac: mac(token, "request", scope.nonce, body) },
-        });
-        const reply = await next();
-        if (reply.refused)
-          throw Error("Engine refused: " + String(reply.refused).slice(0, 400));
-        const signed = mac(token, "response", scope.nonce, reply.body);
-        if (
-          !/^[0-9a-f]{64}$/.test(reply.mac) ||
-          !timingSafeEqual(
-            Buffer.from(signed, "hex"),
-            Buffer.from(reply.mac, "hex"),
-          )
-        )
-          throw Error("Maintenance response authentication failed");
-        const response = JSON.parse(reply.body);
-        if (response.id !== id || response.step !== step)
-          throw Error("Maintenance response belongs to another request");
-        if (scope.plan && !postCloseRanks && (!response.result.files || !response.result.bytes))
-          throw Error("Pinned plan has no positive exact duplicates");
-        return response.result;
-    }
-    const backend = {
-      reclaimClosedProgressiveFiles(id, manifests, expectedPlan, readbacks = []) {
-        return nativeCall(id, manifests, expectedPlan, readbacks);
-      },
-      ...(terminalRanks ? {
-        reclaimClosedTerminalRankScratch(id, manifests, expectedPlan, readbacks = []) {
-          return nativeCall(id, manifests, expectedPlan, readbacks, true);
-        },
-      } : {}),
-      ...(postCloseRanks ? {
-        reclaimClosedPostCloseRankScratch(id, manifests, expectedPlan, readbacks = []) {
-          return nativeCall(id, manifests, expectedPlan, readbacks, true);
-        },
-      } : {}),
-    };
+    const backend = createNativeBackend(scope, token, next);
     let admissionRetries = 0;
     const result = await withReadbackTransport(
       engineRequire("undici"),

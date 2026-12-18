@@ -314,6 +314,18 @@ def run_engine(scope, packet, source, settings, terminal_rank_source=None):
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise JobRetentionRefused("worker holds .execute.lock") from exc
+        # Witness the paths while this descriptor owns admission. Saved receipts
+        # identify what to compare, never the current filesystem owner.
+        native_owner = {}
+        for key, path, kind in (("jobs", root.parent, stat.S_ISDIR), ("job", root, stat.S_ISDIR),
+                                ("lock", lock, stat.S_ISREG)):
+            observed = path.lstat()
+            require(path.resolve(strict=True) == path and kind(observed.st_mode) and
+                    [observed.st_dev, observed.st_ino] == scope[key + "Inode"],
+                    "native filesystem owner differs from the witnessed paths")
+            native_owner[key] = [str(observed.st_dev), str(observed.st_ino)]
+        require(os.path.samestat(info, lock.lstat()) and info.st_nlink == 1,
+                "execution lock path differs from the held descriptor")
         if standalone:
             require(hashlib.sha256(source.encode()).hexdigest() ==
                     scope["standaloneRuntime"]["sources"]["moduleHashes"]["closed_progressive_retention"],
@@ -347,15 +359,24 @@ def run_engine(scope, packet, source, settings, terminal_rank_source=None):
                         "post-close ranks require the intact completed ordinary plan")
         else:
             result = module.reclaim_closed_progressive_files(root, manifests, plan, readbacks,
-                                                            lock_identity=scope["lockInode"], preserve_solver=preserved, linked_continuation=linked)
+                                                            lock_identity=scope["lockInode"], preserve_solver=preserved,
+                                                            linked_continuation=linked, include_working_paths=True)
+            result = {**result, "nativeOwner": native_owner}
             if terminal_ranks:
                 require(result.get("replayed") is True and result.get("state") == "planned" and
                         isinstance(result.get("plan"), str) and re.fullmatch("[0-9a-f]{64}", result["plan"]) and
                         result.get("preservedSolver", {}).get("directory") == preserved,
                         "terminal ranks require the intact completed ordinary sibling receipt")
-        require(inode(lock) == scope["lockInode"], "execution lock was replaced")
         if standalone:
             standalone_binding(scope)
+        for key, path, kind in (("jobs", root.parent, stat.S_ISDIR), ("job", root, stat.S_ISDIR),
+                                ("lock", lock, stat.S_ISREG)):
+            observed = path.lstat()
+            require(path.resolve(strict=True) == path and kind(observed.st_mode) and
+                    [str(observed.st_dev), str(observed.st_ino)] == native_owner[key],
+                    "native filesystem owner changed during retention")
+        require(os.path.samestat(os.fstat(descriptor), lock.lstat()) and lock.lstat().st_nlink == 1,
+                "execution lock was replaced")
         if terminal_ranks:
             terminal_rank_request(scope, req)
             require(fingerprint([scope, req, packet]) == signed_state and
