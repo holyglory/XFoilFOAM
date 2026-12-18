@@ -763,6 +763,57 @@ def record_sql(job, item):
         RETURNING id"""
 
 
+def confirm_retirement(volume, job, item, *, replay=False):
+    root, sub = position(volume, job)
+    journal = sub / JOURNAL
+    with N["locked"](sub / ".submission.lock"):
+        require(not os.path.lexists(root) and not os.path.lexists(sub / STAGE), "retirement still present")
+        if replay and not os.path.lexists(journal):
+            return
+        saved = json.loads(checked_bytes(journal, 8192))
+        # A lock created during apply is only used to recover before detach.
+        # It is absent from both the reviewed plan and its committed receipt.
+        if "createdPublicationLock" in saved:
+            identity = saved.pop("createdPublicationLock")
+            require(type(identity) is list and len(identity) == 4 and
+                    all(type(x) is int and x >= 0 for x in identity), "invalid publication lock")
+        require(saved == item and item["job"] == job and item["basis"] == RELEASE and
+                item["plan"] == digest({k: v for k, v in item.items() if k != "plan"}),
+                "retirement confirmation")
+        journal.unlink()
+        N["sync_directory"](sub)
+
+
+def confirm_committed(pairs, plans):
+    """Only acknowledge an already-removed tree after an interrupted confirmation."""
+    check_volume()
+    with database(False) as query:
+        query("BEGIN")
+        rows = query(f"""WITH chosen(id,signature) AS {selection(pairs)}
+            SELECT j.strip_report->'workerRetirement'
+            FROM chosen c JOIN sim_jobs j ON j.id=c.id
+            WHERE j.status='cancelled' AND j.engine_state IN ('cancelled','failed')
+              AND j.engine_job_id=j.id::text AND j."ingestedAt" IS NOT NULL
+              AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
+              AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
+              AND j.request_payload#>>'{{remoteProgressiveExecution,scope,generationId}}'='{GENERATION}'
+              AND j.request_payload#>>'{{remoteProgressiveExecution,scope,epochId}}'='{N["CURRENT"]}'
+              AND j.strip_report#>>'{{workerRetirement,job}}'=j.id::text
+              AND j.strip_report#>>'{{workerRetirement,basis}}'='{RELEASE}'
+              AND j.strip_report#>>'{{workerRetirement,status}}'='removed'
+              AND j.strip_report#>>'{{workerRetirement,state}}'='removed'
+            ORDER BY j.id FOR UPDATE OF j NOWAIT""")
+        documents = [json.loads(row) for row in rows]
+        require({v["job"]: v["plan"] for v in documents} == plans and len(rows) == len(pairs),
+                "missing committed removal")
+        for doc in documents:
+            for key in ("authorizedAt", "removedAt", "status", "state"):
+                require(bool(doc.pop(key)), "incomplete committed removal")
+            confirm_retirement(VOLUME, doc["job"], doc, replay=True)
+        query("COMMIT")
+    print(encode({"confirmed": len(documents)}))
+
+
 def remote(pairs, hub, proofs, plans):
     check_volume()
     apply = plans is not None
@@ -794,13 +845,7 @@ def remote(pairs, hub, proofs, plans):
         query("COMMIT" if apply else "ROLLBACK")
         if apply:
             for job, item in good.items():
-                root, sub = position(VOLUME, job)
-                journal = sub / JOURNAL
-                with N["locked"](sub / ".submission.lock"):
-                    require(not os.path.lexists(root) and not os.path.lexists(sub / STAGE) and
-                            json.loads(checked_bytes(journal, 8192)) == item, "retirement confirmation")
-                    journal.unlink()
-                    N["sync_directory"](sub)
+                confirm_retirement(VOLUME, job, item)
     after = os.statvfs(VOLUME)
     print(encode({"ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
                   "held": held, "free": after.f_bavail * after.f_frsize,
@@ -838,21 +883,28 @@ def inspect_group(query, pairs, plans, source):
 
 def controller():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--discard", help="digest of the reviewed [job,signature,plan] list")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--discard", help="digest of the reviewed [job,signature,plan] list")
+    action.add_argument("--confirm-removed", help="same digest, only finalize journals of committed removals")
     args = parser.parse_args()
     values = json.load(sys.stdin)
     require(type(values) is list and all(type(x) is list for x in values), "input")
-    if args.discard is None:
+    if args.discard is None and args.confirm_removed is None:
         pairs = roster(values)
         plans = None
     else:
         require(all(len(x) == 3 and SHA.fullmatch(x[2]) for x in values) and
-                digest(sorted(values)) == args.discard, "exact reviewed plan required")
+                digest(sorted(values)) == (args.confirm_removed or args.discard), "exact reviewed plan required")
         pairs = roster([x[:2] for x in values])
         plans = {x[0]: x[2] for x in values}
     source = Path(__file__).read_text().split("# operator entry point\n")[0]
     source = source.replace("exec(shared_code(), N)", "exec(" + repr(shared_code()) + ", N)", 1)
     source = source.replace("def checkpoint_hold():", "def checkpoint_hold():\n    return " + repr(checkpoint_hold()), 1)
+    if args.confirm_removed:
+        command = N["ssh"]("hz-solver2") + ["ionice -c3 nice -n19 python3 -IB -"]
+        invocation = "\nconfirm_committed(*json.loads(" + repr(encode([pairs, plans])) + "))\n"
+        subprocess.run(command, input=source + invocation, text=True, timeout=90, check=True)
+        return
     groups = []
     with database(True) as query:
         for i in range(0, len(pairs), 12):

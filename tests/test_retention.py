@@ -6631,6 +6631,15 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     assert (fence / ".submission-cancelled.json").exists()
     assert check(True, current["plan"]) == current
     assert "workerRetirement" in m["record_sql"](job, current)
+    journal = fence / m["JOURNAL"]
+    assert journal.is_file()
+    with pytest.raises(ValueError, match="retirement confirmation"):
+        m["confirm_retirement"](args[0], job, {**current, "plan": "b" * 64})
+    assert journal.is_file()
+    m["confirm_retirement"](args[0], job, current)
+    assert not journal.exists()
+    m["confirm_retirement"](args[0], job, current, replay=True)
+    assert (fence / ".submission-cancelled.json").exists()
 
 
 def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_path):
