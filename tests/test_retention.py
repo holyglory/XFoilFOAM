@@ -5675,3 +5675,52 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
     assert retirement.retire(tmp_path, recover) == result
     assert not root.exists() and not staged.exists() and not intent.exists()
     assert _retention_snapshot(fence) == before and other.read_bytes() == b"other job"
+
+
+def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-obsolete-hz-generation.py"))
+    discard = module["retire"]
+    job = "e07a1045-dfa6-4b93-b06a-67498a801328"
+    fresh = "15537271-da7f-4f3e-b546-6b82c79a479f"
+    with pytest.raises(ValueError, match="roster changed"):
+        module["roster"](job + "|not-the-authorized-assignment")
+    with pytest.raises(ValueError, match="proof scope"):
+        module["hub_proof"]([fresh])
+    root = tmp_path / "jobs" / job
+    current = _write(tmp_path / "jobs" / fresh / "original", b"live calculation")
+    fence = tmp_path / "submissions" / job
+    _write_json(fence / ".submission-accepted.json", {"job_id": job, "state": "accepted"})
+    _write(fence / ".submission.lock", b"")
+    lock = _write(root / ".execute.lock", b"")
+    _write_json(root / "request.json", {"execution_id": job})
+    state = {"job_id": job, "state": "cancelled", "active_pids": []}
+    _write_json(root / "status.json", state)
+    (root / "reference").symlink_to(current)
+    (root / "alias").hardlink_to(current)
+    assert discard(tmp_path, job, "cancelled", False, set(), lambda: True) == "planned"
+    with lock.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            discard(tmp_path, job, "cancelled", True, set(), lambda: True)
+    with pytest.raises(ValueError, match="active"):
+        discard(tmp_path, job, "cancelled", True, {job}, lambda: True)
+    with pytest.raises(ValueError, match="exclusive"):
+        discard(tmp_path, job, "cancelled", True, set(), lambda: False)
+    _write_json(root / "status.json", {**state, "job_id": fresh})
+    with pytest.raises(ValueError, match="unrelated"):
+        discard(tmp_path, job, "cancelled", True, set(), lambda: True)
+    _write_json(root / "status.json", {**state, "active_pids": [1]})
+    with pytest.raises(ValueError, match="nonterminal"):
+        discard(tmp_path, job, "cancelled", True, set(), lambda: True)
+    _write_json(root / "status.json", state)
+    assert root.exists() and current.read_bytes() == b"live calculation"
+    checkpoints = iter([True, False])
+    with pytest.raises(ValueError, match="lost database lease"):
+        discard(tmp_path, job, "cancelled", True, set(), lambda: next(checkpoints))
+    assert discard(tmp_path, job, "cancelled", False, set(), lambda: True) == "interrupted"
+    assert discard(tmp_path, job, "cancelled", True, set(), lambda: True) == "removed"
+    assert discard(tmp_path, job, "cancelled", True, set(), lambda: True) == "absent"
+    assert not root.exists() and current.read_bytes() == b"live calculation"
+    assert sorted(p.name for p in fence.iterdir()) == [".submission-accepted.json", ".submission.lock"]
