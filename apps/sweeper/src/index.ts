@@ -28,6 +28,7 @@ import { runRetentionService } from "./retention-service";
 import { runProgressiveAssignmentIntakeService } from "./progressive-intake-service";
 import { ProgressivePriorStagingPriority } from "./progressive-prior-staging";
 import { runProgressiveRemoteObservationService } from "./progressive-observation-service";
+import { runHubProgressProcess } from "./hub-progress-process";
 import { runProgressiveHubProgressService } from "./progressive-hub-progress-service";
 import { runSweeperServices } from "./service-lifecycle";
 import { startRemoteSolverFleetHeartbeatTimer } from "./remote-solver";
@@ -35,7 +36,7 @@ import { startRemoteSolverFleetHeartbeatTimer } from "./remote-solver";
 const reportLaneCount = configuredReportPublicationLanes();
 const { db, sql, engine } = makeContext();
 const critical = makeIsolatedDatabase(2);
-const hubProgress = makeIsolatedDatabase(4);
+const hubProgress = configuredDeploymentRole() === "hub" ? null : makeIsolatedDatabase(4);
 const retention = makeIsolatedDatabase(1);
 const evidence = makeDefaultHistoricalStagingDatabase(8);
 const reports = makeIsolatedDatabase(reportLaneCount);
@@ -65,7 +66,7 @@ try {
   await Promise.all([
     sql.end(),
     critical.sql.end(),
-    hubProgress.sql.end(),
+    hubProgress?.sql.end(),
     retention.sql.end(),
     evidence.sql.end(),
     reports.sql.end(),
@@ -100,11 +101,9 @@ try {
     {
       name: "progressive-hub-progress",
       run: (signal) =>
-        runProgressiveHubProgressService(
-          hubProgress.db,
-          hubProgress.sql,
-          signal,
-        ),
+        hubProgress
+          ? runProgressiveHubProgressService(hubProgress.db, hubProgress.sql, signal)
+          : runHubProgressProcess(db, signal),
     },
     {
       name: "progressive-remote-observation",
@@ -177,7 +176,7 @@ try {
   await Promise.all([
     sql.end(),
     critical.sql.end(),
-    hubProgress.sql.end(),
+    hubProgress?.sql.end(),
     retention.sql.end(),
     evidence.sql.end(),
     reports.sql.end(),

@@ -5,11 +5,9 @@ import { runNotificationDrain } from "./notification-drain";
 import { prepareProgressiveRemoteFleet } from "./progressive-remote-admission";
 import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 
-export async function runProgressiveHubProgressService(
-  db: DB,
-  notifications: Pick<Sql, "listen">,
-  signal: AbortSignal,
-) {
+// The controller owns admission. Its normal tick and report notifications use
+// the same DB object so prepareProgressiveRemoteFleet coalesces overlapping calls.
+export function makeProgressAdmission(db: DB, signal: AbortSignal) {
   let lastAdmissionWaitReason: string | null = null;
   let admissionFlight: Promise<void> | null = null;
   const startAdmission = () => {
@@ -49,7 +47,29 @@ export async function runProgressiveHubProgressService(
         admissionFlight = null;
       });
   };
-  const progressDrain = runNotificationDrain(
+  return { startAdmission, settled: () => admissionFlight };
+}
+
+export async function runProgressiveHubProgressService(
+  db: DB,
+  notifications: Pick<Sql, "listen">,
+  signal: AbortSignal,
+) {
+  const admission = makeProgressAdmission(db, signal);
+  try {
+    await drainHubReports(db, notifications, signal, admission.startAdmission);
+  } finally {
+    await admission.settled();
+  }
+}
+
+export async function drainHubReports(
+  db: DB,
+  notifications: Pick<Sql, "listen">,
+  signal: AbortSignal,
+  startAdmission: () => void,
+) {
+  return runNotificationDrain(
     notifications,
     "progressive_remote_report_changed",
     signal,
@@ -92,6 +112,4 @@ export async function runProgressiveHubProgressService(
         ),
     },
   );
-  await progressDrain;
-  await admissionFlight;
 }

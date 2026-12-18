@@ -3,6 +3,7 @@ import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { DB, Sql } from "@aerodb/db";
 import { acknowledgeProgressiveRemoteStops } from "../src/progressive-remote-stop-receipt";
 import { reconcileProgressiveRemoteProgress } from "../src/progressive-remote-progress";
+import { runHubProgressProcess } from "../src/hub-progress-process";
 import { runProgressiveHubProgressService } from "../src/progressive-hub-progress-service";
 import { prepareProgressiveRemoteFleet } from "../src/progressive-remote-admission";
 import { createSweeperPhaseDiagnostics } from "../src/progressive-phase-diagnostics";
@@ -74,6 +75,34 @@ function fixture() {
     notify: () => listeners.forEach((listener) => listener()),
   };
 }
+
+it("drains reports in the real hub child and finishes its parent's admission on shutdown", async () => {
+  const scope = fixture();
+  vi.useRealTimers();
+  const controller = new AbortController();
+  let resolve!: () => void;
+  const pending = new Promise<void>((done) => { resolve = done; });
+  vi.mocked(prepareProgressiveRemoteFleet).mockImplementationOnce(async () => {
+    await pending;
+    return {prepared: 0, deferred: 0, waiting: 0, waitingReasons: [], errors: []};
+  });
+  let stopped = false;
+  const worker = runHubProgressProcess(scope.db, controller.signal).finally(() => { stopped = true; });
+  try {
+    await vi.waitFor(() => expect(prepareProgressiveRemoteFleet).toHaveBeenCalledWith(scope.db), {timeout: 30_000});
+    expect(acknowledgeProgressiveRemoteStops).not.toHaveBeenCalled();
+    expect(reconcileProgressiveRemoteProgress).not.toHaveBeenCalled();
+    controller.abort();
+    await new Promise((done) => setTimeout(done, 100));
+    expect(stopped).toBe(false);
+  } finally {
+    controller.abort();
+    resolve();
+    await worker;
+  }
+  expect(stopped).toBe(true);
+  expect(prepareProgressiveRemoteFleet).toHaveBeenCalledOnce();
+}, 45_000);
 
 it("releases exact stop receipts before replay and drains available ordered reports without controller ticks", async () => {
   const scope = fixture();
