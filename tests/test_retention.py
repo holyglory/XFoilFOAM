@@ -5743,6 +5743,14 @@ def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
     assert "FOR UPDATE OF r SKIP LOCKED" in checked
     assert "DELETE FROM public.results WHERE id IN (SELECT id FROM pg_temp.removed_points)" in checked
     assert "DELETE FROM public.sim_jobs" not in checked
+    # Even a terminal local assignment is still eligible for observation
+    # while its original mirror remains. Retire only the exact expired
+    # promises before deleting exclusively owned calculation families.
+    with pytest.raises(ValueError, match="assignment or expiry scope changed"):
+        points["release_expired_assignments"](bindings, False)
+    assert "NOT EXISTS (SELECT FROM sync_sweep_promises p WHERE p.id=t.promise)" in checked
+    assert "remoteProgressiveExecution,contentSignature" in checked
+    assert "remoteProgressiveExecution,scope,executionId" in checked
     with pytest.raises(ValueError, match="wrong or incomplete inventory"):
         manifest = tmp_path / "altered.gz"
         manifest.write_bytes(gzip.compress(b"incomplete"))

@@ -156,6 +156,103 @@ def values(rows):
     return ",".join("(" + ",".join("'" + k + "'" for k in row) + ")" for row in rows)
 
 
+def release_expired_assignments(bindings, commit):
+    """Remove dispatch-only mirrors after revocation, keeping the signed request.
+
+    Expired promises still participate in the remote observation join. Removing
+    a stop report without retiring its promise makes that join poll a removed
+    workspace forever, even after its CPU reservation is gone.
+    """
+    rows = [line.split("|") for line in bindings.values()]
+    require(len(rows) == reset["COUNT"] and len({row[2] for row in rows}) == len(rows),
+            "assignment or expiry scope changed")
+    reset["roster"]("\n".join(bindings.values()))
+    sql = """BEGIN;
+    SET LOCAL search_path=pg_catalog,public;
+    SET LOCAL statement_timeout='100s';
+    SET LOCAL lock_timeout='1400ms';
+    SET LOCAL idle_in_transaction_session_timeout='60s';
+    SET LOCAL jit=off;
+    SET CONSTRAINTS ALL IMMEDIATE;
+    """ + reports["owner_check"]()
+    sql += f"""CREATE TEMP TABLE leases(id uuid PRIMARY KEY,sig text,promise uuid UNIQUE NOT NULL) ON COMMIT DROP;
+    INSERT INTO leases VALUES {values(rows)};
+    ANALYZE leases;
+    CREATE TEMP TABLE closed_jobs(id uuid PRIMARY KEY) ON COMMIT DROP;
+    INSERT INTO closed_jobs
+      SELECT j.id FROM sim_jobs j JOIN pg_temp.leases l ON l.id=j.id
+      JOIN sync_sweep_promises p ON p.id=l.promise AND p.id::text=j.request_payload->>'syncPromiseId'
+      JOIN sync_api_settings s ON s.id=1 AND p.source_base_url=s.upstream_base_url
+      WHERE {reset["SCOPE"]} AND p.registered_solver_id='{reset["SOLVER"]}'
+        AND p.request_payload->>'solverId'=p.registered_solver_id::text
+        AND p.status IN ('cancelled','expired') AND p."expiresAt"<now()
+        AND j.status IN ('failed','cancelled','done') AND j.engine_state IN ('completed','failed','cancelled')
+        AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL AND j."createdAt"<'{CUTOFF}'
+        AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
+        AND (j.engine_job_id=j.id::text OR (
+          j.engine_job_id IS NULL AND j."submittedAt" IS NULL AND j.completed_cases=0
+          AND j.status='cancelled' AND j.engine_state='cancelled'
+          AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id)
+          AND NOT EXISTS (SELECT FROM results r WHERE r.sim_job_id=j.id)))
+        AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=l.sig
+        AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
+      ORDER BY j.id FOR UPDATE OF j,p;
+    """
+    sql += assertion(f"(SELECT count(*) FROM pg_temp.closed_jobs)={len(rows)}", "unsettled assignments")
+    sql += assertion("""NOT EXISTS(SELECT FROM sim_jobs x JOIN pg_temp.leases l
+        ON x.request_payload->>'syncPromiseId'=l.promise::text WHERE x.id<>l.id)""", "shared promise")
+    for relation, key, src in (
+        ("progressive_worker_submission_intents", "sim_job_id", "id"),
+        ("progressive_worker_reports", "sim_job_id", "id"),
+        ("progressive_worker_delivery_points", "sim_job_id", "id"),
+        ("progressive_worker_evidence_delivery_claims", "sim_job_id", "id"),
+        ("progressive_report_archive_bundles", "sim_job_id", "id"),
+        ("progressive_remote_reports", "sim_job_id", "id"),
+        ("progressive_remote_dispatches", "promise_id", "promise"),
+        ("sync_remote_hub_binding_receipts", "promise_id", "promise"),
+        ("sim_rans_polar_promotions", "sync_promise_id", "promise"),
+        ("progressive_historical_raw_archives", "promise_id", "promise"),
+        ("sync_brokered_evidence_uploads", "promise_id", "promise"),
+    ):
+        sql += assertion(f"NOT EXISTS(SELECT FROM {relation} WHERE {key} IN (SELECT {src} FROM pg_temp.leases))",
+                         "retained lease reference in " + relation)
+    sql += """CREATE TEMP TABLE old_deliveries(id uuid PRIMARY KEY) ON COMMIT DROP;
+    INSERT INTO old_deliveries
+      SELECT d.id FROM sync_remote_result_deliveries d JOIN pg_temp.leases l ON l.promise=d.promise_id
+      WHERE d.sim_job_id=l.id AND d.state IN ('superseded','blocked') AND d.claim_token IS NULL
+        AND (d.claim_expires_at IS NULL OR d.claim_expires_at<=now()) FOR UPDATE OF d;
+    CREATE TEMP TABLE old_cancellations(id uuid PRIMARY KEY) ON COMMIT DROP;
+    INSERT INTO old_cancellations
+      SELECT c.promise_id FROM sync_remote_promise_cancellations c JOIN pg_temp.leases l ON l.promise=c.promise_id
+      WHERE c.state='delivered' FOR UPDATE OF c;
+    CREATE TEMP TABLE old_angles(id uuid PRIMARY KEY) ON COMMIT DROP;
+    INSERT INTO old_angles
+      SELECT a.id FROM sync_sweep_promise_points a JOIN pg_temp.leases l ON l.promise=a.promise_id
+      WHERE a.status IN ('expired','cancelled') AND a.result_id IS NULL AND a.result_attempt_id IS NULL
+      FOR UPDATE OF a;
+    """
+    for relation, table, column in (
+        ("sync_remote_result_deliveries", "old_deliveries", "id"),
+        ("sync_remote_promise_cancellations", "old_cancellations", "promise_id"),
+        ("sync_sweep_promise_points", "old_angles", "id"),
+    ):
+        sql += assertion(f"""NOT EXISTS(SELECT FROM {relation} c JOIN pg_temp.leases l ON l.promise=c.promise_id
+                WHERE NOT EXISTS(SELECT FROM pg_temp.{table} o WHERE c.{column}=o.id))""",
+                         "unsettled or shared " + relation)
+    sql += """DELETE FROM sync_remote_result_deliveries WHERE id IN (SELECT id FROM pg_temp.old_deliveries);
+    DELETE FROM sync_remote_promise_cancellations WHERE promise_id IN (SELECT id FROM pg_temp.old_cancellations);
+    DELETE FROM sync_sweep_promise_points WHERE id IN (SELECT id FROM pg_temp.old_angles);
+    DELETE FROM sync_sweep_promises WHERE id IN (SELECT promise FROM pg_temp.leases);
+    SET CONSTRAINTS ALL IMMEDIATE;
+    """
+    sql += assertion("""NOT EXISTS(SELECT FROM sync_sweep_promises p JOIN pg_temp.leases l ON l.promise=p.id)""",
+                     "retired promise still observable")
+    sql += """SELECT (SELECT count(*) FROM pg_temp.closed_jobs),(SELECT count(*) FROM pg_temp.old_angles),
+        (SELECT count(*) FROM pg_temp.old_deliveries),(SELECT count(*) FROM pg_temp.old_cancellations);
+    """
+    return sql + ("COMMIT;\n" if commit else "ROLLBACK;\n")
+
+
 def protected_delete(keys, candidates, bindings, copies, stamps, commit):
     require(0 < len(keys) <= 64 and len(set(keys)) == len(keys), "invalid case count")
     source = [(a, j, rid, owner) for rid in keys for a, j, owner in candidates[rid]]
@@ -184,16 +281,16 @@ def protected_delete(keys, candidates, bindings, copies, stamps, commit):
     sql += f"""CREATE TEMP TABLE released(id uuid PRIMARY KEY) ON COMMIT DROP;
     INSERT INTO released
        SELECT j.id FROM pg_temp.jobs t JOIN sim_jobs j USING (id)
-       JOIN sync_sweep_promises p ON p.id=t.promise AND p.id::text=j.request_payload->>'syncPromiseId'
-       WHERE {reset["SCOPE"]} AND p.registered_solver_id='{reset["SOLVER"]}'
-         AND p.status IN ('cancelled','expired') AND j.status IN ('failed','cancelled','done')
+       WHERE {reset["SCOPE"]} AND t.promise::text=j.request_payload->>'syncPromiseId'
+         AND NOT EXISTS (SELECT FROM sync_sweep_promises p WHERE p.id=t.promise)
+         AND j.status IN ('failed','cancelled','done')
          AND j.engine_state IN ('completed','failed','cancelled') AND j.engine_job_id=j.id::text
          AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
          AND j."createdAt"<'{CUTOFF}'
          AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
          AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=t.sig
          AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
-       ORDER BY j.id FOR UPDATE OF j,p SKIP LOCKED;
+       ORDER BY j.id FOR UPDATE OF j SKIP LOCKED;
     """
     sql += assertion(f"(SELECT count(*) FROM pg_temp.released)={len(members)}", "active or changed job")
     for table in ("progressive_worker_submission_intents", "progressive_worker_reports",
@@ -361,7 +458,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("attempts", "history", "points"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--phase", choices=("preview", "rehearse", "purge", "files"), default="preview")
+    parser.add_argument("--phase", choices=("preview", "check-expired", "release-expired", "rehearse", "purge", "files"), default="preview")
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--discard")
@@ -376,6 +473,11 @@ def main():
         print(json.dumps(working_files(copies, False)))
         return
     require(not reports["pending"](list(bindings)), "retire reports and reservations before any points")
+    if args.phase in ("check-expired", "release-expired"):
+        commit = args.phase == "release-expired"
+        result = database(release_expired_assignments(bindings, commit), timeout=420)
+        print(json.dumps(dict(released=result, committed=commit)))
+        return
     if args.phase == "files":
         require(not remaining, "retire exclusive points first")
         print(json.dumps(dispose_unreferenced(copies)))
