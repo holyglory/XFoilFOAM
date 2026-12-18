@@ -347,6 +347,8 @@ describe("independent progressive report delivery", () => {
   });
 
   it("starts exactly the configured report publishers on the remote sweeper entry point", async () => {
+    // Cold import loads the full production controller. Give it its own
+    // integration budget so signal and fetch mocks never outlive this test.
     const config = await import("../src/config");
     const service = await import("../src/progressive-report-service");
     const lifecycle = await import("../src/service-lifecycle");
@@ -422,7 +424,7 @@ describe("independent progressive report delivery", () => {
           if (!prior.has(listener)) process.off(event, listener);
       }
     }
-  });
+  }, 45_000);
 
   it.each([0, 1, 2])(
     "advances active and terminal reports in lane %i while new active reports keep arriving",
