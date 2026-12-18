@@ -1,0 +1,100 @@
+# Registered worker original media custody
+
+Original worker media and the hub's scaled presentation media may have different
+hashes. This storage-only path retains the worker's actual bytes and immutable
+source identity separately from public `result_media` and its storage bindings.
+
+Apply migration `0262_registered_worker_original_media` on the hub before using
+the API. It adds one immutable sync metadata table; it does not backfill data.
+Objects use the existing hub evidence bucket and credentials, under
+`worker-original-media/v1/sha256/<first-two-digest-characters>/<sha256>`.
+Uploads use `ifGenerationMatch: 0`, private cache metadata, and full SHA-256/size
+readback from the exact decimal Google generation. No cloud credentials are
+needed on the worker.
+
+The source document binds registered worker/instance, promise, assignment,
+execution, report sequence/signature, point signature, original result/attempt,
+media UUID, original path, case/AoA, MIME type, SHA-256 and size. The hub requires
+the original signed report and retained point receipt, a closed execution with
+no running attempt or ingest owner, and that exact assignment in the current
+epoch and current plan of a retained ordinary campaign. Missing owners,
+benchmark-only generations, cancelled/archived campaigns, obsolete epochs,
+conflicting source metadata and lost acknowledged generations fail closed.
+This follows the registered-worker and closed-promise boundaries in
+`security-assumptions.md`.
+
+## Worker calls
+
+The exported functions in `apps/sweeper/src/original-media-custody-client.ts` are:
+
+- `putWorkerOriginalMediaCustody(db, mediaRoot, executionId, mediaId)` reads the
+  exact existing media row and its acknowledged point receipt, verifies the
+  local file, transfers it, and returns a custody receipt. `mediaRoot` is the
+  existing mounted data root containing `jobs/`; paths inside that root may not
+  traverse symlinks. The registered worker's configured upstream and token are
+  resolved server-side by the existing archive-owner protocol.
+- `verifyWorkerOriginalMediaCustody(db, receipt)` creates a new random challenge,
+  asks the hub to fully read the originally recorded generation, and checks the
+  returned source, generation, content, challenge and fresh timestamp. The local
+  row is rechecked before accepting the proof. The file itself is not needed for
+  this cloud verification.
+
+`apps/sweeper/src/original-media-custody-cli.ts` accepts one bounded private stdin
+JSON request and outputs one JSON receipt. Its operations are:
+
+```json
+{"operation":"put","mediaRoot":"/existing/mounted/data/root","executionId":"EXACT_JOB_UUID","mediaId":"EXACT_MEDIA_UUID"}
+```
+
+```json
+{"operation":"verify","receipt":{"version":1,"sourceSha256":"...","source":{},"object":{}}}
+```
+
+The second request must contain the complete prior receipt. Run using the
+existing worker Node environment, for example
+`node --import tsx apps/sweeper/src/original-media-custody-cli.ts` from its source
+checkout. Keep receipts private: they contain original paths and cloud object
+identities. The CLI sanitizes failures and does not print tokens or transport
+errors. Calls are per-media; the caller owns bounded job selection and progress.
+
+## Hub API and restoration
+
+All endpoints use the existing registered remote-solver authentication and
+`evidence_artifacts` push/fetch permissions:
+
+- `PUT /api/sync/v1/progressive-executions/:executionId/original-media/:mediaId`
+  accepts `application/octet-stream`, an exact `Content-Length`, and the
+  `x-original-media-source` header containing canonical base64url UTF-8 JSON of
+  `OriginalMediaSource`. One file is limited to 1 GiB. Upload staging requires
+  its size plus 2 GiB free space. Body transfer and cloud readback each have a
+  ten-minute ceiling. A conflicting existing receipt cannot be retargeted, and
+  a missing recorded generation is never silently recreated.
+- `POST .../:mediaId/verify` accepts exactly
+  `{sourceSha256,generation,challengeId}` and returns the original receipt with
+  a new completed-read timestamp and the supplied challenge. It performs a
+  full fresh generation-pinned read every time. The immutable stored receipt
+  is not rewritten.
+- `GET .../:mediaId` restores the verified original bytes. It resolves the
+  source from the immutable hub binding and fully verifies a private staging
+  file before sending it. The original source header, SHA-256 and generation
+  accompany the download. It needs no local worker job, media row or file; the
+  retained hub assignment and current registered worker must still qualify.
+
+The custody receipt is not a cleanup action. This implementation deletes no
+originals and does not call retirement, retention, media repair or solver code.
+A later cleanup integration must cover every original media row in its exact
+job inventory and obtain fresh proofs before any deletion. Failures retain the
+originals. The parent owns deployment, real Google/HZ validation, cleanup
+integration and any bulk transfer.
+
+## Focused validation
+
+The governed `original-media-custody` graph uses a disposable PostgreSQL database,
+the actual API over loopback HTTP, actual source/restore files and the real
+worker client. It replaces only Google transport with a local fixture that
+requires create-only uploads and exact generations above JavaScript's safe
+integer range. It verifies all eight original images separately from public
+scaled rows, strict replays, fresh challenges, restoration after source-file
+removal, source/owner/epoch rejection, corrupt or truncated cloud reads and
+lost-generation refusal. These checks do not prove access to a live bucket or
+the real HZ deployment.
