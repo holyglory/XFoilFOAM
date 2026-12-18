@@ -5628,6 +5628,13 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
     recover = {**apply, "action":"recover"}
     staged = fence / ".retiring"
     intent = fence / ".retirement-intent"
+    # Python 3.11's TemporaryFile can give us a non-linkable inode on HZ.
+    # Exercise physical publication and refusal to overwrite before detach.
+    retirement._publish_journal(intent, b"preserve")
+    with pytest.raises(FileExistsError):
+        retirement._publish_journal(intent, b"wrong")
+    assert intent.read_bytes() == b"preserve"
+    intent.unlink()
     detach, remove = retirement._detach, shutil.rmtree
     def fail_detach(src, dst):
         if interrupt == "after-detach":

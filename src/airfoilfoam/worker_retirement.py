@@ -15,7 +15,6 @@ import re
 import shutil
 import stat
 import sys
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -201,17 +200,19 @@ def _seal(job, owner, ordinary, fence, files, allocated, records):
 
 
 def _publish_journal(path, body):
-    # Publish a fully fsynced anonymous inode, or nothing. No overwrite window.
-    with tempfile.TemporaryFile(dir=path.parent) as stream:
-        stream.write(body)
-        stream.flush()
-        os.fsync(stream.fileno())
-        fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-        try:
+    # TemporaryFile can return an unlinked file that cannot be published
+    # through /proc/self/fd. Request a linkable inode in the pinned directory.
+    # A filesystem without O_TMPFILE must fail before detaching anything.
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=fd), "w+b") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
             os.link(f"/proc/self/fd/{stream.fileno()}", path.name, dst_dir_fd=fd, follow_symlinks=True)
             os.fsync(fd)
-        finally:
-            os.close(fd)
+    finally:
+        os.close(fd)
 
 
 def _detach(source, dest):
