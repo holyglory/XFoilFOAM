@@ -738,6 +738,14 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     await expect(inspect()).rejects.toThrow();
     expect(await readFile(rankFile,"utf8")).toBe("rank-local field");
     await writeFile(diagnostic,diagnosticBytes);
+    // A partition with an identical filename outside the authenticated case
+    // must not be discarded along with the initial and transient partitions.
+    const unrelated=join(directory,"cases/other/processor0/constant/polyMesh");
+    await mkdir(unrelated,{recursive:true});
+    await writeFile(join(unrelated,"faceZones"),"partitioned initial mesh");
+    await expect(inspect()).rejects.toThrow();
+    expect(await readFile(join(unrelated,"faceZones"),"utf8")).toBe("partitioned initial mesh");
+    await rm(join(directory,"cases/other"),{recursive:true});
     const planned=await inspect();
     expect(planned).toMatchObject({job:future,status:"planned"});
     expect(planned.allocatedBytes).toBeGreaterThan(0);

@@ -117,6 +117,9 @@ def _scientific(root, packet):
         # A retry diagnostic is evidence. Recognize it only at its original
         # angle, and only if a byte-identical copy was restored from the bundle.
         transient = str(Path(place).parents[1] / ("transient_" + folder.parent.name))
+        # A marched case can partition both its initial mesh and the per-angle
+        # transient mesh. Restrict both to a case named by an authenticated point.
+        copies.setdefault("partitions", set()).update((Path(place).parents[1].as_posix(), transient))
         exclusions = [*manifest.get("bundleExcludes", []), "frames"]
         for item in manifest["files"]:
             name = Path(item["path"])
@@ -175,8 +178,9 @@ _ZONE_PATH = r"constant/polyMesh/(?:(?:cell|face|point)Zones|sets/nonOrthoFaces)
 def _restored_extra(entry, path, st, copies):
     # Subdomain zone files are derived when decomposePar splits the
     # authenticated source mesh. They are never independent solution fields.
-    if re.fullmatch(r"cases/[^/]+/transient_a[0-9]+/processor[0-9]+/" + _ZONE_PATH, path):
-        return True
+    rank = re.fullmatch(r"(cases/[^/]+(?:/transient_a[0-9]+)?)/processor[0-9]+/" + _ZONE_PATH, path)
+    if rank:
+        return rank[1] in (copies or {}).get("partitions", ())
     mesh = re.fullmatch(r"meshes/[^/]+/recipe-[a-f0-9]+/(" + _ZONE_PATH + ")", path)
     identities = (copies or {}).get(mesh[1] if mesh else path, ())
     if not any(size == st.st_size for size, _ in identities):

@@ -95,6 +95,8 @@ else:
         write(root/"result.json",json.dumps(result).encode())
         write(post/"processor0/1/U", b"rank-local field")
         write(post/"processor0/constant/polyMesh/sets/nonOrthoFaces", b"decomposed set")
+        write(case/"processor0/constant/polyMesh/faceZones", b"partitioned initial mesh")
+        write(case/"processor0/constant/polyMesh/sets/nonOrthoFaces", b"initial set")
         write(post/"urans_impulse_recovery.json", b'{"restarted":true}')
         write(root/"meshes/c1/recipe-f00/constant/polyMesh/faceZones", b"mesh faces")
         write(post/"1/uniform/time", b"1")
