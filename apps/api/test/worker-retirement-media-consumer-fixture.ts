@@ -22,7 +22,22 @@ export async function verifyRetirementMediaConsumer(
   source: OriginalMediaSource,
   volume: string,
   failOriginalRead: (value: boolean) => void,
+  preparation?: {
+    sources: OriginalMediaSource[];
+    exercise: (
+      run: (
+        action?: "preview" | "apply" | "recover",
+        plan?: string,
+      ) => Promise<{ status: string; plan: string }>,
+      nativePlan: {
+        mediaFiles: { path: string; sha256: string; byteSize: number }[];
+      },
+      report: Record<string, unknown>,
+      capture: string,
+    ) => Promise<void>;
+  },
 ) {
+  const sources = preparation?.sources ?? [source];
   const owner = {
     jobs: ["1", "2"] as [string, string],
     job: ["1", "3"] as [string, string],
@@ -90,13 +105,11 @@ export async function verifyRetirementMediaConsumer(
     files: 1,
     bytes: 64,
     nativeOwner: owner,
-    mediaFiles: [
-      {
-        path: source.path.slice(`jobs/${source.executionId}/`.length),
-        sha256: source.sha256,
-        byteSize: source.byteSize,
-      },
-    ],
+    mediaFiles: sources.map((original) => ({
+      path: original.path.slice(`jobs/${source.executionId}/`.length),
+      sha256: original.sha256,
+      byteSize: original.byteSize,
+    })),
     workingPaths: [],
   };
   const previous = (
@@ -133,7 +146,7 @@ export async function verifyRetirementMediaConsumer(
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   await writeFile(
     join(volume, "retirement-science.json"),
-    JSON.stringify({ ...source, retirementPlan: hash("physical retirement") }),
+    JSON.stringify({ sources, retirementPlan: hash("physical retirement") }),
   );
   await writeFile(
     peer,
@@ -170,14 +183,29 @@ export async function verifyRetirementMediaConsumer(
         settled: false,
       } as any;
     });
-  const run = () =>
+  const run = (
+    action: "preview" | "apply" | "recover" = "preview",
+    plan?: string,
+  ) =>
     retireClosedWorkerJob(db, source.executionId, {
-      action: "preview",
+      action,
+      plan,
       volume,
       timeoutMs: 10_000,
       signal: AbortSignal.timeout(45_000),
     });
   try {
+    if (preparation) {
+      const report = {
+        closedProgressiveFiles: saved,
+        closedWorkingFileRead: indexed,
+      };
+      await db.execute(
+        sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(report)}::jsonb WHERE id=${source.executionId}::uuid`,
+      );
+      await preparation.exercise(run, plan, report, capture);
+      return;
+    }
     for (const automatic of [true, false]) {
       await db.execute(sql`UPDATE sim_campaigns SET status=${automatic ? "active" : "completed"}
         WHERE id=(SELECT campaign_id FROM sim_jobs WHERE id=${source.executionId}::uuid)`);

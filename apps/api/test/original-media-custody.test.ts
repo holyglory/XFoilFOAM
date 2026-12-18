@@ -1,8 +1,16 @@
 import Fastify from "fastify";
 import type { FastifyRequest, FastifyReply } from "fastify";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -225,6 +233,61 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
   };
 }
 
+async function configureWorker(
+  x: Awaited<ReturnType<typeof fixture>>,
+  sources: OriginalMediaSource[],
+) {
+  const source = sources[0]!;
+  const base = x.base + "/api/sync/v1";
+  await x.db
+    .execute(sql`INSERT INTO sync_api_settings(id,instance_id,remote_solver_registered_id,upstream_base_url,remote_solver_auth_token,remote_solver_enabled)
+  VALUES(1,${x.instance}::uuid,${source.solverId}::uuid,${base},${x.token},true)
+  ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,remote_solver_registered_id=excluded.remote_solver_registered_id,
+    upstream_base_url=excluded.upstream_base_url,remote_solver_auth_token=excluded.remote_solver_auth_token,remote_solver_enabled=true`);
+  await x.db.execute(
+    sql`UPDATE sync_sweep_promises SET source_base_url=${base} WHERE id=${source.promiseId}::uuid`,
+  );
+  await x.db
+    .execute(sql`UPDATE sim_jobs SET request_payload=request_payload||jsonb_build_object('remoteSolver',true,
+  'syncPromiseId',${source.promiseId}::text,'remoteProgressiveExecution',${JSON.stringify(x.envelope)}::jsonb,
+  'upstreamBaseUrl',${base}::text) WHERE id=${source.executionId}::uuid`);
+  await x.db
+    .execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+  VALUES(${source.executionId}::uuid,${source.sequence},${source.reportSignature},${x.report.text}::jsonb,clock_timestamp())`);
+  await x.db
+    .execute(sql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+  VALUES(${source.executionId}::uuid,${source.sequence},${source.reportSignature})`);
+  await x.db
+    .execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+  VALUES(${source.executionId}::uuid,${source.sequence},${source.remoteAttemptId}::uuid,${source.pointSignature})`);
+  const localReceipt = {
+    version: 1,
+    kind: "retained-progressive-attempt",
+    executionId: source.executionId,
+    sequence: source.sequence,
+    pointContentSignature: source.pointSignature,
+    resultId: source.remoteResultId,
+    resultAttemptId: source.remoteAttemptId,
+    remoteResultId: source.remoteResultId,
+    remoteResultAttemptId: source.remoteAttemptId,
+    storageOnly: false,
+    receivedAt: new Date().toISOString(),
+  };
+  await x.db
+    .execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+  VALUES(${source.executionId}::uuid,${source.sequence},${source.remoteAttemptId}::uuid,${source.pointSignature},${JSON.stringify(localReceipt)}::jsonb)`);
+  await x.db.execute(
+    sql`DELETE FROM result_media WHERE result_attempt_id=${source.remoteAttemptId}::uuid`,
+  );
+  for (const [index, original] of sources.entries()) {
+    await x.db
+      .execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,kind,field,role,storage_key,mime_type,sha256,byte_size)
+      VALUES(${original.mediaId}::uuid,${original.remoteResultId}::uuid,${original.remoteAttemptId}::uuid,
+        ${original.mimeType === "video/mp4" ? "video" : "image"},${x.originals.images[index]?.field ?? "pressure"},'instantaneous',
+        ${original.path},${original.mimeType},${original.sha256},${original.byteSize})`);
+  }
+}
+
 it("keeps all eight original media separate from scaled public media, strictly replays, freshly verifies and restores without worker files", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(
@@ -366,51 +429,7 @@ it("uploads and freshly verifies through the real worker client using only its e
         source = x.sources[0]!;
       const root = await mkdtemp(join(tmpdir(), "original-media-client-test-"));
       try {
-        const base = x.base + "/api/sync/v1";
-        await x.db
-          .execute(sql`INSERT INTO sync_api_settings(id,instance_id,remote_solver_registered_id,upstream_base_url,remote_solver_auth_token,remote_solver_enabled)
-        VALUES(1,${x.instance}::uuid,${source.solverId}::uuid,${base},${x.token},true)
-        ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,remote_solver_registered_id=excluded.remote_solver_registered_id,
-          upstream_base_url=excluded.upstream_base_url,remote_solver_auth_token=excluded.remote_solver_auth_token,remote_solver_enabled=true`);
-        await x.db.execute(
-          sql`UPDATE sync_sweep_promises SET source_base_url=${base} WHERE id=${f.promiseId}::uuid`,
-        );
-        await x.db
-          .execute(sql`UPDATE sim_jobs SET request_payload=request_payload||jsonb_build_object('remoteSolver',true,
-        'syncPromiseId',${f.promiseId}::text,'remoteProgressiveExecution',${JSON.stringify(x.envelope)}::jsonb,
-        'upstreamBaseUrl',${base}::text) WHERE id=${f.executionId}::uuid`);
-        await x.db
-          .execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
-        VALUES(${f.executionId}::uuid,${source.sequence},${source.reportSignature},${x.report.text}::jsonb,clock_timestamp())`);
-        await x.db
-          .execute(sql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
-        VALUES(${f.executionId}::uuid,${source.sequence},${source.reportSignature})`);
-        await x.db
-          .execute(sql`INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
-        VALUES(${f.executionId}::uuid,${source.sequence},${f.attemptId}::uuid,${source.pointSignature})`);
-        const localReceipt = {
-          version: 1,
-          kind: "retained-progressive-attempt",
-          executionId: f.executionId,
-          sequence: source.sequence,
-          pointContentSignature: source.pointSignature,
-          resultId: source.remoteResultId,
-          resultAttemptId: source.remoteAttemptId,
-          remoteResultId: source.remoteResultId,
-          remoteResultAttemptId: source.remoteAttemptId,
-          storageOnly: false,
-          receivedAt: new Date().toISOString(),
-        };
-        await x.db
-          .execute(sql`INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
-        VALUES(${f.executionId}::uuid,${source.sequence},${f.attemptId}::uuid,${source.pointSignature},${JSON.stringify(localReceipt)}::jsonb)`);
-        await x.db.execute(
-          sql`DELETE FROM result_media WHERE result_attempt_id=${f.attemptId}::uuid`,
-        );
-        await x.db
-          .execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,kind,field,role,storage_key,mime_type,sha256,byte_size)
-        VALUES(${source.mediaId}::uuid,${source.remoteResultId}::uuid,${source.remoteAttemptId}::uuid,'image','pressure','instantaneous',
-          ${source.path},${source.mimeType},${source.sha256},${source.byteSize})`);
+        await configureWorker(x, [source]);
         const path = join(root, source.path);
         await mkdir(dirname(path), { recursive: true });
         await writeFile(path, x.originals.bytes[0]);
@@ -562,6 +581,274 @@ it("uploads and freshly verifies through the real worker client using only its e
           sql`SELECT count(*)::int AS n FROM result_media WHERE id=${source.mediaId}::uuid`,
         );
         expect(row!.n).toBe(1);
+      } finally {
+        vi.unstubAllGlobals();
+        await x.app.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 120_000);
+
+it("automatically prepares only missing originals on a new ordinary APPLY, resumes its bounded tail and keeps recovery read-only", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const x = await fixture(f, true);
+      const root = await mkdtemp(
+        join(tmpdir(), "original-media-preparation-test-"),
+      );
+      const sources = x.sources.map((s) => ({
+        ...s,
+        path: s.path.replace(
+          /\/evidence\/scaled_media\/default_v1_zoom2\/v16\//,
+          "/images/",
+        ),
+      }));
+      const bytes = [...x.originals.bytes];
+      try {
+        const videoPath = join(root, "pressure.mp4");
+        execFileSync(
+          "ffmpeg",
+          [
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=16x16:rate=1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "mpeg4",
+            videoPath,
+          ],
+          { stdio: "pipe" },
+        );
+        const video = await readFile(videoPath);
+        const pressure = sources.find((s) => s.path.endsWith("/pressure.png"))!;
+        sources.push({
+          ...pressure,
+          mediaId: randomUUID(),
+          path: pressure.path.replace(/\.png$/, ".mp4"),
+          mimeType: "video/mp4",
+          sha256: sha(video),
+          byteSize: video.length,
+        });
+        bytes.push(video);
+        await configureWorker(x, sources);
+        for (const [index, original] of sources.entries()) {
+          const path = join(root, original.path);
+          await mkdir(dirname(path), { recursive: true });
+          await writeFile(path, bytes[index]!);
+        }
+        const nativeFetch = globalThis.fetch;
+        let puts = 0,
+          verifies = 0,
+          missingReceipt = false;
+        vi.stubGlobal(
+          "fetch",
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+            process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+            try {
+              if (init?.method === "PUT") puts++;
+              if (String(input).endsWith("/verify")) verifies++;
+              if (missingReceipt && String(input).endsWith("/receipt"))
+                return new Response("{}", {
+                  status: 409,
+                  headers: { "content-type": "application/json" },
+                });
+              return await nativeFetch(input, init);
+            } finally {
+              process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = role;
+            }
+          },
+        );
+        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        await verifyRetirementMediaConsumer(x.db, sources[0]!, root, () => {}, {
+          sources,
+          async exercise(run, plan, ordinary, capture) {
+            const saved = async () =>
+              (
+                await x.db.execute(
+                  sql`SELECT strip_report FROM sim_jobs WHERE id=${f.executionId}::uuid`,
+                )
+              )[0]!.strip_report as any;
+            const rows = async () => [
+              ...(await x.db.execute(
+                sql`SELECT to_jsonb(m)::text AS row FROM result_media m WHERE result_attempt_id=${f.attemptId}::uuid ORDER BY id`,
+              )),
+            ];
+            const before = await rows();
+            await expect(run("preview")).rejects.toThrow(/409/);
+            await expect(
+              run("recover", sha("no authorization")),
+            ).rejects.toThrow();
+            expect(puts).toBe(0);
+            // A late roster mismatch must be caught before the first upload.
+            const last = plan.mediaFiles.at(-1)!;
+            const digest = last.sha256;
+            last.sha256 = sha("scaled or changed file");
+            await expect(run("apply")).rejects.toThrow(/scientific source/);
+            last.sha256 = digest;
+            expect(puts).toBe(0);
+            for (const [change, restore] of [
+              [
+                sql`UPDATE registered_remote_solvers SET instance_id=${randomUUID()} WHERE id=${sources[0]!.solverId}::uuid`,
+                sql`UPDATE registered_remote_solvers SET instance_id=${sources[0]!.sourceInstanceId} WHERE id=${sources[0]!.solverId}::uuid`,
+              ],
+              [
+                sql`UPDATE result_media SET sha256=${sha("changed provenance")} WHERE id=${sources[0]!.mediaId}::uuid`,
+                sql`UPDATE result_media SET sha256=${sources[0]!.sha256} WHERE id=${sources[0]!.mediaId}::uuid`,
+              ],
+              [
+                sql`UPDATE calculation_epochs SET current=false WHERE id=${x.envelope.scope.epochId}::uuid`,
+                sql`UPDATE calculation_epochs SET current=true WHERE id=${x.envelope.scope.epochId}::uuid`,
+              ],
+              [
+                sql`UPDATE sim_campaigns SET status='cancelled' WHERE id=${x.campaign}::uuid`,
+                sql`UPDATE sim_campaigns SET status='completed' WHERE id=${x.campaign}::uuid`,
+              ],
+              [
+                sql`UPDATE progressive_generations SET benchmark_only=true WHERE id=${x.envelope.scope.generationId}::uuid`,
+                sql`UPDATE progressive_generations SET benchmark_only=false WHERE id=${x.envelope.scope.generationId}::uuid`,
+              ],
+              [
+                sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${f.attemptId}::uuid`,
+                sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${f.attemptId}::uuid`,
+              ],
+              [
+                sql`UPDATE sim_jobs SET status='running' WHERE id=${f.executionId}::uuid`,
+                sql`UPDATE sim_jobs SET status='done' WHERE id=${f.executionId}::uuid`,
+              ],
+            ]) {
+              await x.db.execute(change!);
+              try {
+                await expect(run("apply")).rejects.toThrow();
+              } finally {
+                await x.db.execute(restore!);
+              }
+              expect(x.cloud.state.uploads).toBe(0);
+              expect(await saved()).toEqual(ordinary);
+            }
+            // Real PNGs and MP4 cross the registered HTTP API; a ninth file is
+            // deferred without writing local authority or re-reading cloud bytes.
+            await expect(run("apply")).rejects.toThrow(/transfer budget/);
+            expect(x.cloud.state.uploads).toBe(8);
+            expect(x.cloud.objects.size).toBe(8);
+            expect(verifies).toBe(0);
+            expect(await saved()).toEqual(ordinary);
+            const partialPuts = puts;
+            await expect(run("preview")).rejects.toThrow(/409/);
+            await expect(
+              run("recover", sha("no authorization")),
+            ).rejects.toThrow();
+            expect(puts).toBe(partialPuts);
+            // Finish the missing tail, then fail a genuinely late cloud read.
+            // Every successful upload stays reusable; no retirement is authorized.
+            x.cloud.state.afterRead = async () => {
+              x.cloud.state.failTail = true;
+            };
+            try {
+              await expect(run("apply")).rejects.toThrow();
+            } finally {
+              x.cloud.state.afterRead = undefined;
+              x.cloud.state.failTail = false;
+            }
+            expect(x.cloud.state.uploads).toBe(9);
+            expect(x.cloud.objects.size).toBe(9);
+            expect(await saved()).toEqual(ordinary);
+            for (const [index, original] of sources.entries()) {
+              const object = x.cloud.objects.get(
+                `worker-original-media/v1/sha256/${original.sha256.slice(0, 2)}/${original.sha256}`,
+              )!;
+              expect(object.bytes).toEqual(bytes[index]);
+              expect(object.metadata.generation).toBe(x.cloud.generation);
+              expect(await readFile(join(root, original.path))).toEqual(
+                bytes[index],
+              );
+            }
+            const completePuts = puts;
+            // Before any durable authorization, a lost acknowledged generation
+            // still blocks APPLY without replacing the object or deleting files.
+            const acknowledged = x.cloud.objects.entries().next().value!;
+            x.cloud.objects.delete(acknowledged[0]);
+            try {
+              await expect(run("apply")).rejects.toThrow();
+              expect(x.cloud.objects.has(acknowledged[0])).toBe(false);
+              expect(puts).toBe(completePuts);
+              expect(x.cloud.state.uploads).toBe(9);
+              expect(await saved()).toEqual(ordinary);
+              for (const [index, original] of sources.entries())
+                expect(await readFile(join(root, original.path))).toEqual(
+                  bytes[index],
+                );
+            } finally {
+              x.cloud.objects.set(...acknowledged);
+            }
+            expect((await run("preview")).status).toBe("planned");
+            expect(puts).toBe(completePuts);
+            expect(await saved()).toEqual(ordinary);
+            await writeFile(join(root, "retirement-fail-apply"), "1");
+            await expect(run("apply")).rejects.toThrow(
+              /Original media proof refused/,
+            );
+            const authorized = (await saved()).workerRetirement;
+            expect(authorized.state).toBe("authorized");
+            expect(authorized.originalMedia).toHaveLength(9);
+            expect((await saved()).closedProgressiveFiles).toEqual(
+              ordinary.closedProgressiveFiles,
+            );
+            expect(puts).toBe(completePuts);
+            // Existing authorizations and recovery may never prepare a missing
+            // acknowledgement or replace a lost acknowledged generation.
+            missingReceipt = true;
+            for (const action of ["apply", "recover"] as const)
+              await expect(run(action, authorized.plan)).rejects.toThrow(/409/);
+            missingReceipt = false;
+            const first = authorized
+              .originalMedia[0] as OriginalMediaCustodyReceipt;
+            const object = x.cloud.objects.get(first.object.objectKey)!;
+            object.metadata.generation = "9007199254740993124";
+            for (const action of ["apply", "recover"] as const)
+              await expect(run(action, authorized.plan)).rejects.toThrow();
+            object.metadata.generation = first.object.generation;
+            expect(puts).toBe(completePuts);
+            expect(x.cloud.state.uploads).toBe(9);
+            expect((await saved()).workerRetirement).toEqual(authorized);
+            await rm(join(root, "retirement-fail-apply"));
+            const result = await run("apply", authorized.plan);
+            expect(result.status).toBe("removed");
+            expect((await saved()).workerRetirement.state).toBe("removed");
+            expect(await rows()).toEqual(before);
+            const packet = JSON.parse(
+              (await readFile(capture, "utf8")).trim().split("\n").at(-1)!,
+            );
+            expect(packet.originalMedia).toHaveLength(9);
+            expect(
+              new Set(packet.originalMedia.map((p: any) => p.challengeId)).size,
+            ).toBe(9);
+            for (const [index, original] of sources.entries()) {
+              await expect(
+                readFile(join(root, original.path)),
+              ).rejects.toMatchObject({ code: "ENOENT" });
+              const response = await fetch(x.url(original), {
+                headers: x.headers,
+              });
+              expect(response.status).toBe(200);
+              expect(Buffer.from(await response.arrayBuffer())).toEqual(
+                bytes[index],
+              );
+            }
+            expect(puts).toBe(completePuts);
+            expect(x.cloud.state.uploads).toBe(9);
+          },
+        });
       } finally {
         vi.unstubAllGlobals();
         await x.app.close();
