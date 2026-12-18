@@ -6830,3 +6830,134 @@ def test_retire_before_registration_checks_proof_and_preserves_cancellation(tmp_
         fence_stable_submission(store, job, engine)
     assert error.value.code == "execution_retired" and error.value.status_code == 410
     assert not root.exists()
+
+
+def _fast_v2_scratch_job(module, volume, job, *, marker=None, create_root=True):
+    root = volume / "jobs" / job
+    submission = volume / "submissions" / job
+    _write_json(submission / ".submission-accepted.json", {"job_id": job, "state": "accepted"})
+    _write(submission / ".submission.lock", b"submission lock")
+    if not create_root:
+        return None, submission
+    _write(root / ".execute.lock", b"native execution lock")
+    _write(root / ".publication.lock", b"native publication lock")
+    _write_json(root / "request.json", {"execution_id": job})
+    _write_json(root / "status.json", {"job_id": job, "state": "cancelled", "active_pids": []})
+    if marker:
+        _write(root / marker, b"retained bytes")
+    return root, submission
+
+
+def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed():
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                               "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+    jobs = [f"00000000-0000-4000-8000-{index:012x}" for index in range(1, 62)]
+    sql = module["_proof_checks"](jobs)
+    assert module["PROOF_HASH"] == "75218f23ac2f9f6ad8b1404d43b9a739a1a16d712f9a7f69e8dc4e199c444ef7"
+    assert module["GENERATIONS"] == (
+        "4c47a630-4ce1-4182-974f-2b48566a5f17",
+        "83510071-40bc-4b54-8dbe-ed51e45e4d0d",
+    )
+    assert len(module["CHECK_NAMES"]) == 14
+    for required in (
+        "retained_fast_v2_benchmarks",
+        "current_plan_revision_id",
+        "progressive_worker_archive_deliveries",
+        "sync_remote_result_deliveries",
+        "progressive_historical_raw_archives",
+        "solver_evidence_incomplete_quarantines",
+        "progressive_cfd_evidence_reuses",
+    ):
+        assert required in sql
+    assert "FOR UPDATE OF j,p" in module["lock_sql"](jobs)
+    assert "jsonb_array_length(r.proof#>'{ids,jobs}')=62" in sql
+    assert "jsonb_array_length(r.proof#>'{ids,resultAttempts}')=54" in sql
+    assert "jsonb_array_length(r.proof#>'{ids,results}')=12" in sql
+    assert "=3523" in sql
+    with pytest.raises(ValueError, match="incomplete"):
+        module["check_results"]("|".join(["t"] * 13))
+    with pytest.raises(ValueError, match="proof refused.*no-open-deliveries"):
+        module["check_results"]("|".join(
+            "f" if name == "no-open-deliveries" else "t"
+            for name in module["CHECK_NAMES"]
+        ))
+
+
+def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_replays(
+    tmp_path,
+):
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                               "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+    volume = tmp_path / "volume"
+    (volume / "jobs").mkdir(parents=True)
+    (volume / "submissions").mkdir()
+    jobs = [f"00000000-0000-4000-8000-{index:012x}" for index in range(1, 62)]
+    roots = {}
+    for index, job in enumerate(jobs):
+        roots[job] = _fast_v2_scratch_job(
+            module, volume, job, create_root=index < 47,
+            marker=".forensic-hold" if index == 2 else None,
+        )
+    (volume / "jobs" / "unrelated" / "keep").parent.mkdir(parents=True)
+    (volume / "jobs" / "unrelated" / "keep").write_bytes(b"keep")
+
+    plan, snapshots = module["filesystem_plan"](volume, jobs)
+    assert snapshots[jobs[0]]["root"]
+    assert sum(value["root"] is not None for value in snapshots.values()) == 47
+
+    # The existing native lock is a real process-wide boundary.
+    with (roots[jobs[0]][0] / ".execute.lock").open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            module["retire"](
+                volume, jobs[0], "cancelled", True, set(), lambda: True,
+                expected_root=snapshots[jobs[0]]["root"], plan=plan,
+            )
+    assert roots[jobs[0]][0].exists()
+
+    # Replacing a directory after preview cannot turn the apply into a delete
+    # of a new owner with the same UUID.
+    old_root = roots[jobs[1]][0]
+    old_root.rename(old_root.with_name(old_root.name + ".old"))
+    new_root, _ = _fast_v2_scratch_job(module, volume, jobs[1])
+    with pytest.raises(ValueError, match="changed after preview"):
+        module["retire"](
+            volume, jobs[1], "cancelled", True, set(), lambda: True,
+            expected_root=snapshots[jobs[1]]["root"], plan=plan,
+        )
+    assert new_root.exists()
+
+    # A forensic marker protects the whole job, including ordinary terminal
+    # logs beside it.
+    with pytest.raises(ValueError, match="forensic"):
+        module["retire"](
+            volume, jobs[2], "cancelled", False, set(), lambda: True,
+            expected_root=snapshots[jobs[2]]["root"], plan=plan,
+        )
+    assert roots[jobs[2]][0].exists()
+
+    # Preview is non-destructive; apply atomically detaches the exact inode,
+    # writes an anti-replay tombstone, then removes only the detached tree.
+    assert module["retire"](
+        volume, jobs[0], "cancelled", False, set(), lambda: True,
+        expected_root=snapshots[jobs[0]]["root"], plan=plan,
+    ) == "planned"
+    leases = iter([True, True])
+    assert module["retire"](
+        volume, jobs[0], "cancelled", True, set(), lambda: next(leases),
+        expected_root=snapshots[jobs[0]]["root"], plan=plan,
+    ) == "removed"
+    root, submission = roots[jobs[0]]
+    tombstone = submission / (".retired-fast-v2-" + module["PROOF_HASH"])
+    assert not root.exists() and tombstone.exists()
+    marker = json.loads(tombstone.read_text())
+    assert marker["jobId"] == jobs[0] and marker["proofHash"] == module["PROOF_HASH"]
+    assert module["retire"](
+        volume, jobs[0], "cancelled", True, set(), lambda: True,
+        expected_root=snapshots[jobs[0]]["root"], plan=plan,
+    ) == "already-retired"
+    assert (volume / "jobs" / "unrelated" / "keep").read_bytes() == b"keep"
