@@ -2962,4 +2962,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
       await rm(work, { recursive: true, force: true });
     }
   }
-}, 240_000);
+// The governed PostgreSQL custody case measured 316.7s on the cold integration
+// path, including cleanup. Keep the test below the graph's 600s case deadline
+// while leaving room for that measured setup and native gateway journey.
+}, 360_000);
