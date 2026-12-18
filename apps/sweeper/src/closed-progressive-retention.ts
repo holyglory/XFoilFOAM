@@ -1798,7 +1798,9 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
         }))))
       throw Error("Terminal-rank paths have registered processor or shared reader references");
   }
-  if (!prefixes.length) return;
+  // The pre-download check has no native rank prefixes yet. It still must
+  // prove every owner/read contract within bounds, including unknown FKs;
+  // only path matching waits for the later unlocked and locked checks.
 
   // Separate UNION-equivalent arms retain each table's real leading index.
   // The artifact expression index covers only NULL/disagreeing engine owners;

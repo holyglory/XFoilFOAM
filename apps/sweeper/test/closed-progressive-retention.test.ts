@@ -2523,7 +2523,9 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         const reportOwner = randomUUID();
         await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,report)
           SELECT ${reportOwner}::uuid,sequence,'{}'::jsonb FROM generate_series(1,4097) sequence`);
+        const downloadsBeforeUnindexedReport = downloads;
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/progressive_worker_reports needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeUnindexedReport);
         await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${reportOwner}`);
 
         // Even all-NULL values cannot prove absence for an over-budget,
@@ -2568,8 +2570,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           return result;
         }) as DB["execute"]);
         try {
+          const downloadsBeforeIndexedRead = downloads;
           expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true}))
             .toMatchObject({terminalRanks:true,settled:false,scientificSha256:rankProof.scientificSha256,mediaSha256:rankProof.mediaSha256});
+          expect(downloads).toBe(downloadsBeforeIndexedRead + 1);
           expect(rankPlans.length).toBeGreaterThan(0);
           expect(rankQueries.some(query => query.text.includes('FROM "sim_jobs" r') && query.params.includes(4097))).toBe(true);
           expect(rankQueries.some(query => query.text.includes('FROM "progressive_worker_reports" r') && query.params.includes(4097))).toBe(true);
