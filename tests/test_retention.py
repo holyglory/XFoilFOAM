@@ -5577,6 +5577,91 @@ def test_processor_manifest_requires_exact_canonical_utf8_json(processor_pilot, 
         pilot.validate_manifest(raw, source)
 
 
+@pytest.mark.parametrize("fault", [None, "material-pass", "material-direct", "settled-urans",
+    "wrong-angle", "wrong-case", "wrong-post", "wrong-job", "excluded", "nested-member", "aliased-member",
+    "other-solver", "wrong-classification", "wrong-pass", "wrong-event", "wrong-method",
+    "wrong-material-name", "wrong-direct-material-name", "uppercase-material-name", "changed-log", "changed-material", "size", "symlink"])
+def test_worker_retirement_log_ownership_uses_exact_restored_angle_and_content(tmp_path, fault):
+    """Catalog edge cases supplement the real DB/HTTP/archive retirement journey.
+
+    Exercise the physical scanner, not just a mapping's return value. The
+    integration fixture verifies whole archives before supplying this catalog;
+    here immutable catalogs vary so no issued receipt has to be rewritten.
+    """
+    import airfoilfoam.worker_retirement as retirement
+
+    job = "51a633fb-a503-4ead-a1ee-136963c4a59e"
+    root = tmp_path / "jobs" / job
+    case = root / "cases/foil"
+    post = case / "transient_a13"
+    raw = b"Time = 0.01\nattempt to use janafThermo out of temperature range; T = 92.4\n"
+    digest = hashlib.sha256(raw).hexdigest()
+    material = fault in {"material-pass", "material-direct", "wrong-classification", "wrong-pass", "wrong-event",
+                         "wrong-material-name", "wrong-direct-material-name", "uppercase-material-name", "changed-material"}
+    name = "log.material-domain-" + digest if material else "log.pimpleFoam"
+    member = "openfoam/transient/numerical_recovery/v14/event_001/pass_1_material_domain/log.pimpleFoam" if material else (
+        "openfoam/logs/transient_a13/log.pimpleFoam")
+    if fault == "material-direct":
+        member = "openfoam/logs/transient_a13/" + name
+    if fault == "wrong-angle":
+        member = member.replace("transient_a13", "transient_a12")
+    if fault == "nested-member":
+        member = member.replace("/log.pimpleFoam", "/nested/log.pimpleFoam")
+    if fault == "aliased-member":
+        member = member.replace("/log.pimpleFoam", "/./log.pimpleFoam")
+    if fault == "other-solver":
+        name, member = "log.rhoPimpleFoam", member.replace("log.pimpleFoam", "log.rhoPimpleFoam")
+    if fault == "wrong-classification":
+        member = member.replace("pass_1_material_domain", "pass_1_numerical")
+    if fault == "wrong-pass":
+        member = member.replace("pass_1_", "pass_2_")
+    if fault == "wrong-event":
+        member = member.replace("event_001", "event_0001")
+    if fault == "wrong-material-name":
+        name = "log.material-domain-" + "0" * 64
+    if fault == "wrong-direct-material-name":
+        name = "log.material-domain-" + "0" * 64
+        member = "openfoam/logs/transient_a13/" + name
+    if fault == "uppercase-material-name":
+        name = "log.material-domain-" + digest.upper()
+    live_post = root / "cases/other/transient_a13" if fault == "wrong-case" else post
+    live = _write(live_post / name, raw)
+    manifest = {"methodKey": "openfoam.urans", "unsteady": fault != "settled-urans",
+                "casePath": str(case), "postPath": str(post),
+                "files": [{"path": member, "byteSize": len(raw), "sha256": digest}]}
+    if fault == "wrong-post":
+        manifest["postPath"] = str(case / "transient_a12")
+    if fault == "wrong-job":
+        manifest["postPath"] = str(post).replace(job, "b" * 36)
+    if fault == "wrong-method":
+        manifest["methodKey"] = "openfoam.rans"
+    if fault == "excluded":
+        manifest["bundleExcludes"] = ["openfoam"]
+    if fault in {"changed-log", "changed-material"}:
+        live.write_bytes(b"x" * len(raw))
+    if fault == "size":
+        live.write_bytes(raw + b"x")
+    if fault == "symlink":
+        live.unlink()
+        target = _write(tmp_path / "retained-other-job-log", raw)
+        live.symlink_to(target)
+    before = _retention_snapshot(root)
+
+    def scan():
+        copies = retirement._archived_working_logs(job, "cases/foil/a13/evidence", manifest)
+        return retirement._entries(root, copies=copies)
+
+    if fault in {None, "material-pass", "material-direct", "settled-urans"}:
+        _, files, allocated = scan()
+        assert files == 1 and allocated > 0
+    else:
+        with pytest.raises(JobRetentionRefused):
+            scan()
+    assert _retention_snapshot(root) == before
+    assert live.read_bytes() == (b"x" * len(raw) if fault in {"changed-log", "changed-material"}
+                                 else raw + b"x" if fault == "size" else raw)
+
+
 @pytest.mark.parametrize("interrupt", ["before-detach", "after-detach", "during-unlink", "after-unlink"])
 def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, interrupt):
     """The DB/HTTP suite exercises archive custody. Here interrupt each filesystem boundary."""

@@ -31,6 +31,7 @@ import {
   type ClosedProgressiveReclaimResponse,
   closedProgressiveJob,
   registerClosedWorkingFileRead,
+  reverifyClosedWorkingFileRead,
   stripClosedProgressiveJobs,
 } from "../src/closed-progressive-retention";
 import {
@@ -785,6 +786,259 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS "+schema+" CASCADE"));await rm(volume,{recursive:true,force:true});
   }
 },90000);
+
+it.each(["read","release"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+  const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
+  const schema = "reverification_" + randomUUID().replaceAll("-","");
+  const connection = createClient({max:1,connection:{search_path:schema+",public"}});
+  const db = connection.db, id = randomUUID(), campaign = randomUUID(), revision = randomUUID();
+  const originalRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+  process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+  const rootPath = fileURLToPath(new URL("../../../",import.meta.url));
+  const python = process.env.AIRFOILFOAM_RETENTION_PYTHON || join(rootPath,".venv/bin/python");
+  const Fastify = createRequire(new URL("../../api/package.json",import.meta.url))("fastify");
+  const app = Fastify();
+  const {registerRetentionOwnerRead} = await import("../../api/src/registered-retention-owner");
+  const {RetentionFiles} = await import("../src/retention-files");
+  let fault: "generation" | "bytes" | "truncated" | "response" | "stale" | null = null;
+  let onDownload: (() => Promise<void>) | undefined;
+  let archiveReads = 0;
+  try {
+    await client.db.execute(sql.raw("CREATE SCHEMA " + schema));
+    for (const def of tableDefinitions) await db.execute(sql.raw("CREATE TABLE " + def));
+    // Keep the existing ordinary fixture's positional INSERTs, then supply the
+    // real additional typed columns used by the hub and re-verifier.
+    for (const def of tableDefinitions) {
+      const name = def.slice(0,def.indexOf("("));
+      const columns = await db.execute(sql`SELECT p.attname AS name,format_type(p.atttypid,p.atttypmod) AS type
+        FROM pg_attribute p WHERE p.attrelid=to_regclass(${"public."+name}) AND p.attnum>0 AND NOT p.attisdropped
+          AND NOT EXISTS(SELECT FROM pg_attribute f WHERE f.attrelid=to_regclass(${schema+"."+name})
+            AND f.attnum>0 AND NOT f.attisdropped AND f.attname=p.attname)`);
+      for (const col of columns) await db.execute(sql`ALTER TABLE ${sql.identifier(name)} ADD COLUMN
+        ${sql.identifier(String(col.name))} ${sql.raw(String(col.type))}`);
+    }
+    for (const table of ["progressive_worker_evidence_delivery_claims","solver_evidence_orphan_quarantines",
+      "solver_evidence_incomplete_quarantines","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
+      "progressive_cfd_evidence","result_media_repairs","result_interpretation_recovery_actions",
+      "legacy_urans_archive_gap_recovery_actions","progressive_cfd_recovery_plans","progressive_cfd_units",
+      "progressive_work","progressive_generations","calculation_epochs","sim_campaigns","progressive_cfd_execution_stops",
+      "progressive_remote_dispatches","registered_remote_solvers"])
+      await db.execute(sql`CREATE TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS)`);
+    const [instance] = await db.execute(sql`SELECT instance_id FROM public.sync_api_settings WHERE id=1`);
+    registerRetentionOwnerRead(app,db,async (req,reply) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) { reply.code(401).send(); return null; }
+      return {id:solver,instanceId:String(instance!.instance_id),authTokenHash:sha(token)};
+    });
+    app.addHook("onSend",async (_req: unknown,_reply: unknown,payload: string) => {
+      if (!payload?.includes('"workingFileReverification"')) return payload;
+      const value = JSON.parse(payload);
+      if (fault === "response") value.workingFileReverification.unrequested = true;
+      if (fault === "stale") value.workingFileReverification.checkedAt = "2025-01-01T00:00:00.000Z";
+      return JSON.stringify(value);
+    });
+    app.get("/api/sync/v1/evidence-uploads/:upload/download",async (_req: unknown,reply: {header:(...a:unknown[])=>unknown;send:(v:unknown)=>unknown}) => {
+      archiveReads++;
+      await onDownload?.();
+      const original = await readFile(join(volume,id+".tar.zst"));
+      const bytes = Buffer.from(original);
+      if (fault === "bytes") bytes[0] ^= 1;
+      reply.header("content-type","application/zstd"); reply.header("content-length",bytes.length);
+      reply.header("x-content-sha256",remote.storedSha256);
+      reply.header("x-gcs-generation",fault === "generation" ? "17" : remote.generation);
+      if (fault === "truncated") reply.header("connection","close");
+      return reply.send(fault === "truncated" ? bytes.subarray(0,bytes.length-1) : bytes);
+    });
+    const base = await app.listen({host:"127.0.0.1",port:0}) + "/api/sync/v1";
+    await insertWorkerSettings(db,base);
+    await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
+    await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+      VALUES(${promiseId},${base},${solver},'cancelled')`);
+    const generate = (action: string,signed?: unknown) => JSON.parse(execFileSync(python,["-B",
+      fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url)),volume,id,action],
+      {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:signed?JSON.stringify(signed):""}).toString());
+    const remote = generate(mode === "release" ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    // The historical non-media plan predates the named-URANS uniform-link
+    // contract. Keep that legacy fixture representable without weakening the
+    // native reader's refusal of unaccounted links. Both rank trees remain.
+    if (mode === "release") await rm(join(volume,"jobs",id,"cases/foil/transient_a0/processor0/1/uniform"));
+    const solverLog = join(volume,"jobs",id,"cases/foil/transient_a0/log.pimpleFoam");
+    const solverLogBytes = await readFile(solverLog);
+    const [point] = await fixture(db,id,1,{remote,base});
+    generate("bind",point!.signed);
+    const envelope = point!.assignment!;
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='failed',"ingestedAt"=clock_timestamp(),
+      campaign_id=${campaign}::uuid,request_payload=request_payload || ${JSON.stringify({progressive:envelope.scope,engineRequest:envelope.request})}::jsonb`);
+    await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',valid_for_polar=false,aoa_deg=0,
+      cl=0.43,cd=0.018,cm=-0.03,evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43]}}'::jsonb`);
+    await db.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${envelope.scope.epochId},true,'test-only')`);
+    await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,current_plan_revision_id)
+      VALUES(${campaign},'reverification','reverification',${id},${revision})`);
+    await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature)
+      VALUES(${envelope.scope.generationId},${envelope.scope.epochId},${campaign},${revision},'test',${sha("scope")})`);
+    await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,auth_token_hash,cpu_capacity)
+      VALUES(${solver},${instance!.instance_id},'reverification',${sha(token)},1)`);
+    await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+      VALUES(${id},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+    const nativePilot: ClosedProgressiveBackend = {async reclaimClosedProgressiveFiles(job,manifests,plan,readbacks) {
+      return JSON.parse(execFileSync(python,["-B","-c",`import json,sys
+from pathlib import Path
+from airfoilfoam.closed_progressive_retention import reclaim_closed_progressive_files
+p=json.load(sys.stdin)
+print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["job"],p["manifests"],p.get("plan"),p.get("readbacks"),include_working_paths=True)))`,volume],
+      {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:JSON.stringify({job,manifests,plan,readbacks})}).toString());
+    }};
+    await closedProgressiveJob(db,nativePilot,id,{now:new Date(),ageMs:0,timeoutMs:10000});
+    const report = async () => (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report;
+    const old = await report() as {closedProgressiveFiles:{planSha256:string}};
+    expect(old.closedProgressiveFiles).toMatchObject({complete:true,outcome:"duplicate-files"});
+    expect(old.closedProgressiveFiles).not.toHaveProperty("automaticVerification");
+    expect(old.closedProgressiveFiles).not.toHaveProperty("mediaSha256");
+    const sourceFile = join(volume,"jobs",id,"cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat");
+    expect(existsSync(sourceFile)).toBe(false);
+    const signal = AbortSignal.timeout(150_000);
+    const expected = {plan:old.closedProgressiveFiles.planSha256,epochId:envelope.scope.epochId,campaignId:campaign};
+    const verify = (preview = false) => reverifyClosedWorkingFileRead(db,new RetentionFiles(volume,signal),id,expected,signal,preview,10000);
+    const retirementOptions = {signal,volume,timeoutMs:10000};
+    const release = () => retireClosedWorkerJob(db,id,{...retirementOptions,action:"apply",ordinaryPlan:expected.plan});
+    await expect(release()).rejects.toThrow(/settled/);
+    const science = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
+    const route = `/api/sync/v1/progressive-executions/${id}/historical-raw-archives/retention-owner`;
+    const request = (suffix = "") => app.inject({method:"GET",url:route+suffix,headers:{"x-xfoilfoam-solver-token":token}});
+    expect((await request()).json()).toEqual({version:1,executionId:id,solverId:solver,promiseId,
+      assignmentSignature:envelope.contentSignature,historicalRaw:false});
+    expect((await request("?workingFileReverification=v1")).statusCode).toBe(400);
+    expect((await request("?checkpoint=v1&workingFileReverification=v2")).statusCode).toBe(400);
+    const preview = await verify(true);
+    expect(preview.registered).toBe(false);
+    expect(preview.receipt).toMatchObject({kind:"closed-working-file-reverification",planSha256:expected.plan,
+      hub:{epochId:expected.epochId,campaignId:campaign,generationId:envelope.scope.generationId}});
+    expect(await report()).toEqual(old);
+    for (const bad of ["generation","bytes","truncated","response","stale"] as const) {
+      fault = bad;
+      await expect(verify()).rejects.toThrow();
+      expect(await report()).toEqual(old);
+    }
+    fault = null;
+    for (const [change,restore] of [
+      [sql`UPDATE calculation_epochs SET current=false`,sql`UPDATE calculation_epochs SET current=true`],
+      [sql`UPDATE progressive_generations SET benchmark_only=true`,sql`UPDATE progressive_generations SET benchmark_only=false`],
+      [sql`UPDATE progressive_generations SET status='complete'`,sql`UPDATE progressive_generations SET status='active'`],
+      [sql`UPDATE sim_campaigns SET current_plan_revision_id=${randomUUID()}`,sql`UPDATE sim_campaigns SET current_plan_revision_id=${revision}`],
+      [sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`,sql`UPDATE progressive_worker_reports SET acknowledged_at=now()`],
+      [sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL`,sql`UPDATE progressive_worker_archive_reclaims SET completed_at=now()`],
+      [sql`UPDATE result_attempts SET status='done'`,sql`UPDATE result_attempts SET status='failed'`],
+      [sql`UPDATE result_attempts SET regime='rans'`,sql`UPDATE result_attempts SET regime='urans'`],
+      [sql`UPDATE result_attempts SET valid_for_polar=true`,sql`UPDATE result_attempts SET valid_for_polar=false`],
+    ]) {
+      await db.execute(change!); await expect(verify()).rejects.toThrow(); await db.execute(restore!);
+      expect(await report()).toEqual(old);
+    }
+    onDownload = async () => {onDownload=undefined; await db.execute(sql`UPDATE calculation_epochs SET current=false`);};
+    await expect(verify()).rejects.toThrow(); await db.execute(sql`UPDATE calculation_epochs SET current=true`);
+    onDownload = async () => {onDownload=undefined; await db.execute(sql`INSERT INTO field_render_cache(storage_key)
+      VALUES(${`jobs/${id}/cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat`})`);};
+    await expect(verify()).rejects.toThrow(/reference/); await db.execute(sql`DELETE FROM field_render_cache`);
+    onDownload = async () => {onDownload=undefined; throw Error("interrupted restore");};
+    await expect(verify()).rejects.toThrow();
+    expect(await report()).toEqual(old);
+    const before = archiveReads;
+    const registered = await verify();
+    expect(archiveReads).toBe(before+1);
+    const saved = await report();
+    expect(saved).toEqual({...old,closedWorkingFileRead:registered.read,closedWorkingFileReverification:registered.receipt});
+    expect(registered.receipt.ordinaryReceiptSha256).toBe(sha(canonicalAnalysisJson(old.closedProgressiveFiles)));
+    expect(await verify()).toEqual(registered);
+    expect(archiveReads).toBe(before+2);
+    expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+    expect(existsSync(sourceFile)).toBe(false);
+    expect(await readFile(join(volume,"jobs",id,"cases/foil/transient_a0/0.5/U"),"utf8")).toBe("unarchived original field");
+    expect(await readFile(join(volume,id+".tar.zst"))).toHaveLength(remote.storedByteSize);
+    if (mode === "release") {
+      const directory = join(volume,"jobs",id), rank = join(directory,"cases/foil/transient_a0/processor0/1/U");
+      const fence = join(volume,"submissions",id,".submission-accepted.json");
+      const fenceBytes = await readFile(fence);
+      const previewRetirement = () => retireClosedWorkerJob(db,id,{...retirementOptions,action:"preview"});
+      const retained = await report();
+      await writeFile(solverLog,Buffer.alloc(solverLogBytes.length));
+      await expect(release()).rejects.toThrow(/unidentified job output/);
+      expect(await readFile(solverLog)).toEqual(Buffer.alloc(solverLogBytes.length));
+      expect(await report()).toEqual(retained);
+      await writeFile(solverLog,solverLogBytes);
+      for (const [field,value] of [["restoreSha256",sha("wrong restore")],["ordinaryReceiptSha256",sha("different original")],
+        ["workingReadSha256",sha("wrong read")],["scientificSha256",sha("different science")]] as const) {
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+          ARRAY['closedWorkingFileReverification',${field}]::text[],${JSON.stringify(value)}::jsonb) WHERE id=${id}`);
+        await expect(release()).rejects.toThrow();
+        expect(await readFile(rank,"utf8")).toBe("rank-local field");
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(retained)}::jsonb WHERE id=${id}`);
+      }
+      await db.execute(sql`UPDATE calculation_epochs SET current=false`);
+      await expect(release()).rejects.toThrow(/epoch affirmation/);
+      await db.execute(sql`UPDATE calculation_epochs SET current=true`);
+      fault = "bytes";
+      await expect(release()).rejects.toThrow();
+      fault = null;
+      await db.execute(sql`INSERT INTO progressive_cfd_budget_extensions
+        (unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,source_engine_job_id,
+          source_engine_case_slug,extension_seconds,policy_version,state)
+        VALUES(${randomUUID()},${randomUUID()},${point!.attempt},${sha("held checkpoint")},${id},'foil',900,
+          'progressive-precise-budget-extension-v1','pending')`);
+      await expect(release()).rejects.toThrow(/settled/);
+      await db.execute(sql`DELETE FROM progressive_cfd_budget_extensions`);
+      onDownload = async () => {onDownload=undefined; await db.execute(sql`UPDATE calculation_epochs SET current=false`);};
+      await expect(release()).rejects.toThrow(/epoch affirmation/);
+      await db.execute(sql`UPDATE calculation_epochs SET current=true`);
+      expect(await report()).toEqual(retained);
+      onDownload = async () => {onDownload=undefined; await db.execute(sql`INSERT INTO field_render_cache(storage_key)
+        VALUES(${`jobs/${id}/cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat`})`);};
+      await expect(release()).rejects.toThrow(/reference/);
+      await db.execute(sql`DELETE FROM field_render_cache`);
+      // Rejection may follow a committed intent; its exact authority remains
+      // recoverable and is reused only after a fresh archive read.
+      const planned = await previewRetirement();
+      expect(planned).toMatchObject({job:id,status:"planned"});
+      expect(planned.files).toBeGreaterThan(0);
+      expect(planned.allocatedBytes).toBeGreaterThan(0);
+      // Simulate process loss immediately after the genuine durable authority
+      // commits. A retry must reuse it after another full archive read.
+      let interrupted = false;
+      const crashDb = new Proxy(db,{get(target,key) {
+        if (key !== "transaction") return Reflect.get(target,key);
+        return async (...args: Parameters<DB["transaction"]>) => {
+          const value = await target.transaction(...args);
+          const state = await report() as {workerRetirement?:{state:string}};
+          if (!interrupted && state.workerRetirement?.state === "authorized") {
+            interrupted = true; throw Error("interrupted after durable authorization");
+          }
+          return value;
+        };
+      }});
+      await expect(retireClosedWorkerJob(crashDb,id,{...retirementOptions,action:"apply",ordinaryPlan:expected.plan}))
+        .rejects.toThrow(/interrupted after durable authorization/);
+      expect(interrupted).toBe(true);
+      expect(await readFile(rank,"utf8")).toBe("rank-local field");
+      expect((await report() as {workerRetirement:{state:string}}).workerRetirement.state).toBe("authorized");
+      const readCount = archiveReads;
+      const removed = await release();
+      expect(archiveReads).toBe(readCount+1);
+      expect(removed).toEqual({...planned,status:"removed"});
+      expect(existsSync(directory)).toBe(false);
+      expect(await readFile(fence)).toEqual(fenceBytes);
+      const completed = await report() as {closedProgressiveFiles:unknown;closedWorkingFileReverification:unknown;workerRetirement:{state:string}};
+      expect(completed.closedProgressiveFiles).toEqual(old.closedProgressiveFiles);
+      expect(completed.closedWorkingFileReverification).toEqual(registered.receipt);
+      expect(completed.workerRetirement.state).toBe("removed");
+      expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+      await expect(release()).rejects.toThrow(/already settled/);
+    }
+  } finally {
+    await app.close(); await connection.sql.end();
+    await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS " + schema + " CASCADE"));
+    await rm(volume,{recursive:true,force:true});
+    if (originalRole===undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+    else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=originalRole;
+  }
+},180000);
 
 it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-owned images and checks every route, legend and working-file reference", async (scenario) => {
   const superseded = scenario === "superseded-urans";

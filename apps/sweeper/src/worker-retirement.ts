@@ -11,7 +11,9 @@ import { sql } from "drizzle-orm";
 import {
   closedProgressiveJob, type ClosedProgressiveManifest, type ClosedProgressiveNativeOwner,
   type ClosedProgressiveReadback,
+  type ClosedWorkingFileReverification, lockClosedWorkingFileReverification, assertWorkingPathsUnreferenced,
 } from "./closed-progressive-retention";
+import { affirmClosedWorkingFileEpoch } from "./closed-working-file-epoch";
 import { configuredDeploymentRole } from "./config";
 import { assertRegisteredCheckpointReleased } from "./registered-retention-owner";
 import { FileRetentionHold, RetentionFiles } from "./retention-files";
@@ -58,9 +60,10 @@ type RecordState = {
     files: number;
     bytes: number;
     verifiedArchives: number;
-    automaticVerification: { owner: ClosedProgressiveNativeOwner; restoreSha256: string };
+    automaticVerification?: { owner: ClosedProgressiveNativeOwner; restoreSha256: string };
   };
   indexed: { assignment: string; sources: unknown[] };
+  reverification: ClosedWorkingFileReverification | null;
   retirement: null | (Receipt & {
     state: "authorized" | "removed"; authority: string; authorizedAt: string; removedAt?: string;
   });
@@ -117,7 +120,11 @@ const eligible = sql`j.status='cancelled' AND j.engine_state='failed' AND j.engi
     AND j.request_payload->>'remoteSolver'='true' AND j.request_payload ? 'remoteProgressiveExecution'
     AND j.strip_report#>>'{closedProgressiveFiles,outcome}'='duplicate-files'
     AND j.strip_report#>>'{closedProgressiveFiles,complete}'='true'
-    AND j.strip_report#>>'{closedProgressiveFiles,automaticVerification,state}'='verified'
+    AND (j.strip_report#>>'{closedProgressiveFiles,automaticVerification,state}'='verified'
+      OR (NOT (j.strip_report->'closedProgressiveFiles' ? 'automaticVerification')
+        AND NOT (j.strip_report->'closedProgressiveFiles' ? 'mediaSha256')
+        AND j.strip_report#>>'{closedWorkingFileReverification,version}'='1'
+        AND j.strip_report#>>'{closedWorkingFileReverification,kind}'='closed-working-file-reverification'))
     AND j.strip_report ? 'closedWorkingFileRead'
     AND NOT (j.strip_report ?| ARRAY['closedProgressiveSiblingFiles','closedProcessorFileRead',
         'historicalRawFiles','terminalRanks','postCloseRanks'])
@@ -143,6 +150,7 @@ async function readState(db: DB, job: string, locked = false): Promise<RecordSta
       WHERE ar.sim_job_id=${job}::uuid
     ) SELECT j.strip_report->'closedProgressiveFiles' AS saved,
       j.strip_report->'closedWorkingFileRead' AS indexed,j.strip_report->'workerRetirement' AS retirement,
+      j.strip_report->'closedWorkingFileReverification' AS reverification,
       encode(sha256(convert_to(jsonb_build_array(j.request_payload,p.id,p.status,s.instance_id,p.registered_solver_id,
         s.upstream_base_url,(SELECT jsonb_agg(to_jsonb(o) ORDER BY o.id) FROM owned o),
         (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.point_content_signature) FROM original a),
@@ -181,21 +189,59 @@ async function readState(db: DB, job: string, locked = false): Promise<RecordSta
         OR m.storage_key LIKE ${`jobs/${job}/%`})
       AND NOT EXISTS(SELECT FROM solver_evidence_incomplete_quarantines WHERE engine_job_id=${job})
       AND NOT EXISTS(SELECT FROM solver_evidence_orphan_quarantines WHERE engine_job_id=${job})
-      AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives WHERE sim_job_id=j.id)`);
+      AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives WHERE sim_job_id=j.id)
+      AND (j.strip_report->'closedProgressiveFiles' ? 'automaticVerification' OR (
+        NOT EXISTS(SELECT FROM owned a JOIN result_attempts raw ON raw.id=a.id WHERE raw.valid_for_polar IS DISTINCT FROM false)
+        AND NOT EXISTS(SELECT FROM results r WHERE r.current_result_attempt_id IN (SELECT id FROM owned))
+        AND NOT EXISTS(SELECT FROM result_media_repairs r WHERE r.result_attempt_id IN (SELECT id FROM owned)
+          AND (r.state IN ('pending','running','retry_wait') OR r.claim_expires_at>clock_timestamp()))
+        AND NOT EXISTS(SELECT FROM result_interpretation_recovery_actions r WHERE r.result_attempt_id IN (SELECT id FROM owned)
+          AND r.requested_action='continue_exact_case' AND r.state IN ('pending','routing','routed','waiting','blocked'))
+        AND NOT EXISTS(SELECT FROM legacy_urans_archive_gap_recovery_actions r WHERE r.result_attempt_id IN (SELECT id FROM owned)
+          AND r.state IN ('pending','routing'))
+        AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans r WHERE r.parent_job_id=j.id)))`);
   if (!row || !sha.test(row.binding) || !sha.test(row.saved?.planSha256) || !sha.test(row.saved.scientificSha256) ||
-      !sha.test(row.saved.automaticVerification?.restoreSha256) || !row.saved.automaticVerification.owner ||
       !row.indexed?.sources?.length || row.indexed.sources.length !== row.saved.verifiedArchives ||
       !sha.test(row.indexed.assignment)) throw Error("No settled worker retirement authority");
+  if (row.saved.automaticVerification) {
+    if (!sha.test(row.saved.automaticVerification.restoreSha256) || !row.saved.automaticVerification.owner)
+      throw Error("No settled worker retirement authority");
+  } else {
+    const r = row.reverification;
+    const digest = (value: unknown) => createHash("sha256").update(canonicalAnalysisJson(value)).digest("hex");
+    if (!r || r.version !== 1 || r.kind !== "closed-working-file-reverification" ||
+        r.ordinaryReceiptSha256 !== digest(row.saved) || r.workingReadSha256 !== digest(row.indexed) ||
+        r.planSha256 !== row.saved.planSha256 || r.scientificSha256 !== row.saved.scientificSha256 ||
+        r.files !== row.saved.files || r.bytes !== row.saved.bytes || r.verifiedArchives !== row.saved.verifiedArchives ||
+        !sha.test(r.restoreSha256) || !r.owner ||
+        !["jobs","job","lock"].every(key => {
+          const value = r.owner[key as keyof ClosedProgressiveNativeOwner];
+          return Array.isArray(value) && value.length === 2 && value.every(part => typeof part === "string");
+        }) || !r.hub || r.hub.version !== 1 || r.hub.executionId !== job ||
+        r.hub.assignmentSignature !== row.indexed.assignment ||
+        ![r.hub.epochId,r.hub.campaignId,r.hub.generationId,r.hub.planRevisionId,r.hub.workerInstance,
+          r.hub.solverId,r.hub.promiseId].every(value => typeof value === "string" && uuid.test(value)) ||
+        !Number.isFinite(Date.parse(r.verifiedAt)) || !Number.isFinite(Date.parse(r.hub.checkedAt)))
+      throw Error("No exact historical working-file re-verification authority");
+  }
   return row;
 }
 
-function binding({ saved, indexed, binding }: RecordState) {
-  return createHash("sha256").update(canonicalAnalysisJson({ saved, indexed, binding })).digest("hex");
+function binding({ saved, indexed, binding, reverification }: RecordState) {
+  return createHash("sha256").update(canonicalAnalysisJson({ saved, indexed, binding,
+    ...(!saved.automaticVerification ? {reverification} : {}),
+  })).digest("hex");
 }
 
 async function released(db: DB, job: string, snapshot: RecordState, signal: AbortSignal) {
   const actual = await assertRegisteredCheckpointReleased(db, job, signal);
   if (!actual || actual !== snapshot.indexed.assignment) throw Error("Checkpoint authority changed");
+  if (!snapshot.saved.automaticVerification) {
+    const previous = snapshot.reverification!.hub;
+    const current = await affirmClosedWorkingFileEpoch(db,job,previous,signal);
+    const identity = ({checkedAt: _at,...value}: typeof current) => value;
+    if (!isDeepStrictEqual(identity(current),identity(previous))) throw Error("Historical working-file epoch authority changed");
+  }
 }
 
 async function fenced<T>(db: DB, job: string, prior: RecordState, timeout: number, mutate: (tx: DB) => Promise<T>) {
@@ -203,6 +249,7 @@ async function fenced<T>(db: DB, job: string, prior: RecordState, timeout: numbe
     const tx = raw as unknown as DB;
     await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeout)},true),
       set_config('lock_timeout','500ms',true),set_config('jit','off',true)`);
+    if (!prior.saved.automaticVerification) await lockClosedWorkingFileReverification(tx);
     const fresh = await readState(tx, job, true);
     if (!isDeepStrictEqual(fresh, prior)) throw Error("Worker custody or ownership changed");
     return mutate(tx);
@@ -239,7 +286,9 @@ export async function retireClosedWorkerJob(db: DB, job: string, options: Option
   if (retirement && (!authentic(retirement, job) || retirement.authority !== authority ||
       retirement.state !== "authorized" || retirement.status !== "planned" ||
       (options.plan && retirement.plan !== options.plan))) throw Error("Retirement authority changed or already settled");
-  const packet: Packet = { job, action, owner: saved.automaticVerification.owner, ordinaryPlan: saved.planSha256 };
+  const fileProof = saved.automaticVerification ?? prior.reverification!;
+  const packet: Packet = { job, action, owner: fileProof.owner, ordinaryPlan: saved.planSha256 };
+  let workingPaths: string[] | undefined;
   await released(db, job, prior, signal);
   let authorization = retirement;
   if (action === "recover") {
@@ -256,9 +305,9 @@ export async function retireClosedWorkerJob(db: DB, job: string, options: Option
       },
     }, job, {
       now: new Date(), ageMs: 0, timeoutMs, signal, inspect: true, verifyCompleted: true, registerCompletedRead: true,
-      automatic: true, keepMedia: Boolean(saved.mediaSha256), expectedPlan: saved.planSha256,
+      automatic: Boolean(saved.automaticVerification), keepMedia: Boolean(saved.mediaSha256), expectedPlan: saved.planSha256,
       expectedScientificSha256: saved.scientificSha256, expectedMediaSha256: saved.mediaSha256,
-      expectedNativeOwner: saved.automaticVerification.owner, expectedRestoreSha256: saved.automaticVerification.restoreSha256,
+      expectedNativeOwner: fileProof.owner, expectedRestoreSha256: saved.automaticVerification?.restoreSha256,
     });
     if (!("workingRead" in replay) || !isDeepStrictEqual(replay.workingRead, indexed) ||
         replay.scientificSha256 !== saved.scientificSha256 || replay.mediaSha256 !== saved.mediaSha256 ||
@@ -270,7 +319,11 @@ export async function retireClosedWorkerJob(db: DB, job: string, options: Option
         replay.points.length !== saved.verifiedArchives ||
         replay.points.some(p => p.status !== "failed" || p.regime !== "urans"))
       throw Error("Completed archive or scientific identity differs from registered custody");
+    if (!saved.automaticVerification && createHash("sha256").update(canonicalAnalysisJson(
+        replay.readbacks.map(({verifiedAt: _at,...identity}) => identity))).digest("hex") !== fileProof.restoreSha256)
+      throw Error("Historical working-file restore differs from its independent receipt");
     packet.readbacks = replay.readbacks;
+    workingPaths = replay.plan.workingPaths;
     const preview = await native(options, { ...packet, action: "preview" });
     if ((options.plan && preview.plan !== options.plan) ||
         (retirement && (preview.plan !== retirement.plan || preview.files !== retirement.files ||
@@ -287,6 +340,8 @@ export async function retireClosedWorkerJob(db: DB, job: string, options: Option
   const pinned = authorization;
   await released(db, job, prior, signal);
   return fenced(db, job, { ...prior, retirement: pinned }, timeoutMs, async tx => {
+    if (!saved.automaticVerification && workingPaths)
+      await assertWorkingPathsUnreferenced(tx,job,workingPaths);
     const result = await native(options, { ...packet, plan: pinned.plan, files: pinned.files,
       allocatedBytes: pinned.allocatedBytes });
     if (result.files !== pinned.files || result.allocatedBytes !== pinned.allocatedBytes)

@@ -6127,6 +6127,54 @@ env = { PYTHONDONTWRITEBYTECODE = "1" }
 command = ["/bin/bash", "-c", "repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_deploy_sweeper_state.py -k compaction --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/hub.xml\""]
 diagnostic_sources = [{ format = "junit", path = "hub.xml" }]
 
+[test.closed-file-reverification]
+timeout_seconds = 1800
+
+[test.closed-file-reverification.postgres]
+image = "postgres:16-alpine"
+database = "aerodb"
+user = "aerodb"
+
+[[test.closed-file-reverification.check]]
+name = "workspace"
+tier = "development"
+timeout_seconds = 600
+command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "workspace"]
+
+[[test.closed-file-reverification.check]]
+name = "schema"
+tier = "development"
+requires = ["workspace"]
+timeout_seconds = 300
+command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "schema"]
+
+[[test.closed-file-reverification.check]]
+name = "seed"
+tier = "development"
+requires = ["schema"]
+timeout_seconds = 600
+command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "seed"]
+
+[[test.closed-file-reverification.check]]
+name = "types"
+tier = "development"
+requires = ["workspace"]
+timeout_seconds = 600
+command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "types"]
+
+[[test.closed-file-reverification.check]]
+name = "native-logs"
+tier = "development"
+timeout_seconds = 300
+command = ["/bin/sh", "scripts/dev/check-closed-working-file-reverification.sh", "native-logs"]
+
+[[test.closed-file-reverification.check]]
+name = "boundary"
+tier = "development"
+requires = ["seed"]
+timeout_seconds = 300
+command = ["/bin/sh", "scripts/dev/check-closed-working-file-reverification.sh"]
+
 [test.closed-progressive-retention]
 timeout_seconds = 28800
 [test.closed-progressive-retention.postgres]
