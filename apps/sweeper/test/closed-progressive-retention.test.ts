@@ -2488,8 +2488,19 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         // Matching a known table name cannot turn a temporary/foreign schema
         // or a new column tuple into a public scientific association.
         await db.execute(sql`CREATE UNIQUE INDEX rank_result_identity ON results(id)`);
-        await db.execute(sql`CREATE TEMP TABLE result_classifications(result_id uuid REFERENCES results(id)) ON COMMIT DROP`);
-        await db.execute(sql`INSERT INTO result_classifications VALUES(${signedOwner!.result_id}::uuid)`);
+        // The checkpoint check also reads this shadow table before we reach
+        // the FK guard. Give it both ownership keys and the verdict column.
+        await db.execute(sql`CREATE TEMP TABLE result_classifications(
+          result_id uuid REFERENCES results(id),
+          result_attempt_id uuid REFERENCES result_attempts(id),
+          state text NOT NULL
+        ) ON COMMIT DROP`);
+        await db.execute(sql`INSERT INTO result_classifications(result_id,state)
+          VALUES(${signedOwner!.result_id}::uuid,'rejected')`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM result_classifications`);
+        await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,state)
+          VALUES(${signed!.attempt},'rejected')`);
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
         await db.execute(sql`DELETE FROM result_classifications`);
         await db.execute(sql`ALTER TABLE rank_extra_reader ADD unexpected_result_id uuid REFERENCES results(id)`);
