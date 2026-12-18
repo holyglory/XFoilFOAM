@@ -2,12 +2,13 @@ import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseCoordinates } from "@aerodb/core";
-import { airfoils, analysisContentHash, categories, createClient, mediums, progressiveReportedPointSources, sealProgressiveRemoteExecution, validateProgressiveRemoteReport } from "@aerodb/db";
+import { airfoils, analysisContentHash, categories, createClient, mediums, progressiveReportedPointSources, sealProgressiveRemoteExecution, validateProgressiveRemoteReport, type ProgressiveRemoteReport } from "@aerodb/db";
 import { OPENCFD_2606_ENGINE } from "@aerodb/engine-client";
 import { createMinimalSolverFixture } from "../../../packages/db/test/solver-fixture";
 import { seedRuntimeProfiles } from "../../../packages/db/seed/runtime-profiles";
 import { sql } from "drizzle-orm";
 import { classifyRetainedProgressiveEvidence } from "../src/progressive-service";
+import { storeProgressiveRemoteReport } from "@aerodb/db/progressive-remote-reports";
 import type { DB } from "@aerodb/db";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -217,6 +218,105 @@ it("returns an empty scope without opening a selection transaction", async () =>
 
 const classificationClient = createClient({ max: 1 });
 afterAll(() => classificationClient.sql.end());
+
+it("applies a bounded live report prefix through real storage", async () => {
+  const rollback = new Error("rollback live report ingestion fixture");
+  await classificationClient.db.transaction(async transaction => {
+    const db = transaction as unknown as DB;
+    const namespace = randomUUID();
+    const prefix = `live-progress-${namespace}`;
+    const mediumSlug = `${prefix}-air`;
+    await seedRuntimeProfiles(db);
+    await db.insert(mediums).values({
+      slug: mediumSlug, name: `${prefix} air`, phase: "gas", density: 1.225,
+      viscosityModel: "constant", constantDynamicViscosity: 1.8375e-5,
+      dynamicViscosity: 1.8375e-5, kinematicViscosity: 1.5e-5, speedOfSound: 340.3,
+    });
+    const [category] = await db.insert(categories).values({
+      slug: prefix, name: prefix, path: prefix, depth: 0,
+    }).returning();
+    const geometry = parseCoordinates(readFileSync(
+      new URL("../../../packages/db/seed/selig-database/ag24.dat", import.meta.url), "utf8",
+    ));
+    const [airfoil] = await db.insert(airfoils).values({
+      slug: prefix, name: `${prefix} AG24`, categoryId: category.id,
+      points: geometry.points, pointFormat: geometry.format, source: "selig-database",
+    }).returning();
+    const setup = await createMinimalSolverFixture(db, prefix, mediumSlug);
+    const [epoch] = await db.execute(sql`SELECT id FROM calculation_epochs WHERE current LIMIT 1`);
+    if (!epoch) throw new Error("Live progress fixture requires the current calculation epoch");
+    const executionId = randomUUID();
+    const solverId = randomUUID();
+    const promiseId = randomUUID();
+    const units = [0, 5].map(alpha => ({ unitId: randomUUID(), token: randomUUID(), alpha, activeBudgetSeconds: 900 }));
+    const scope = {
+      executionContract: "progressive-cfd-v1" as const,
+      executionId, epochId: String(epoch.id), generationId: randomUUID(),
+      targetId: analysisContentHash({ namespace, target: "live-progress" }),
+      stage: 3, recipeId: analysisContentHash({ revision: setup.revisionId }),
+      tokens: units.map(unit => unit.token), units,
+    };
+    const request = {
+      execution_id: executionId, airfoil: { name: String(airfoil.slug) },
+      chord_lengths: [0.987654], speeds: [19.876543], aoa: { angles: units.map(unit => unit.alpha) },
+      expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "live-progress-boundary",
+      expected_solver_budget_version: 2, expected_mesh_recovery_version: 3,
+      solver: { warm_start: true }, resources: { case_concurrency: 1, case_solver_budget_seconds: 900 },
+    };
+    const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, scope, request });
+    const runtime = {
+      ...OPENCFD_2606_ENGINE, build_id: "live-progress-boundary",
+      application_source_sha256: analysisContentHash({ namespace }),
+    };
+    const campaignId = randomUUID();
+    await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,status)
+      VALUES(${campaignId}::uuid,${namespace},'Live progress boundary fixture',${namespace},'active')`);
+    await db.execute(sql`INSERT INTO sim_jobs(id,airfoil_id,bc_ids,reference_chord_m,simulation_preset_revision_id,campaign_id,
+      engine_job_id,status,engine_state,total_cases,completed_cases,request_payload)
+      VALUES(${executionId}::uuid,${airfoil.id}::uuid,${JSON.stringify([setup.bcId])}::jsonb,0.987654,${setup.revisionId}::uuid,
+        ${campaignId}::uuid,${executionId},'running','running',2,0,
+        ${JSON.stringify({ engineRequest: request, progressive: scope })}::jsonb)`);
+    await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name)
+      VALUES(${solverId}::uuid,${executionId},'Live progress boundary fixture')`);
+    await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,status,"expiresAt")
+      VALUES(${promiseId}::uuid,${solverId}::uuid,${airfoil.id}::uuid,${setup.revisionId}::uuid,2,'active',clock_timestamp()+interval '1 hour')`);
+    await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+      VALUES(${executionId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+    const report = (sequence: number, completedCases: number): ProgressiveRemoteReport =>
+      validateProgressiveRemoteReport({
+        version: 1, solverId, promiseId, executionId, assignmentSignature: envelope.contentSignature, sequence,
+        status: {
+          job_id: executionId, state: "running", total_cases: 2, completed_cases: completedCases,
+          engine: runtime, solver_budget_progress: {
+            version: 1, job_id: executionId, observed_at: `2026-12-18T19:00:0${sequence}Z`,
+            cases: units.slice(0, completedCases).map(unit => ({
+              chord: 0.987654, speed: 19.876543, aoa_deg: unit.alpha,
+              solver_active_seconds: 10 * sequence, limit_seconds: 900, solver_running: false,
+            })),
+          },
+        },
+        result: {
+          job_id: executionId, state: "running", engine: runtime,
+          execution_pool: "live-progress-boundary", polars: [],
+        },
+        stopProof: null,
+      }, envelope).report;
+    await storeProgressiveRemoteReport(db, { executionId, solverId, promiseId, report: report(1, 0) });
+    await storeProgressiveRemoteReport(db, { executionId, solverId, promiseId, report: report(2, 1) });
+
+    const receipt = await reconcileProgressiveRemoteProgress(db, { jobIds: [executionId] });
+    expect(receipt).toMatchObject({ applied: 2, indexed: 0, stopped: 0, settled: 0, waiting: 1, errors: [] });
+    expect(await db.execute(sql`SELECT sequence::integer AS sequence FROM progressive_remote_progress_receipts
+      WHERE sim_job_id=${executionId}::uuid ORDER BY sequence`)).toEqual([{ sequence: 1 }, { sequence: 2 }]);
+    expect(await db.execute(sql`SELECT sequence::integer AS sequence FROM progressive_remote_report_inventories
+      WHERE sim_job_id=${executionId}::uuid ORDER BY sequence`)).toEqual([{ sequence: 1 }, { sequence: 2 }]);
+    expect(await db.execute(sql`SELECT completed_cases::integer AS completed_cases,engine_state,status FROM sim_jobs WHERE id=${executionId}::uuid`))
+      .toEqual([{ completed_cases: 1, engine_state: "running", status: "running" }]);
+    expect(await db.execute(sql`SELECT count(*)::integer AS count FROM progressive_remote_report_obligations
+      WHERE sim_job_id=${executionId}::uuid`)).toEqual([{ count: 0 }]);
+    throw rollback;
+  }).catch(error => { if (error !== rollback) throw error; });
+});
 
 it("classifies a healthy settled precise job through the native verifier after a broken candidate, retaining both raw attempts", async () => {
   const rollback = new Error("rollback retained classification fixture");

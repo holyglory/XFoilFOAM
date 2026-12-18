@@ -1,4 +1,4 @@
-import { hasProgressStorageColumns, prepareProgressPage, pinsMatch, type ProgressPage } from "./progressive-repeated-progress";
+import { hasProgressStorageColumns, prepareProgressPage, type ProgressPage } from "./progressive-repeated-progress";
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import {
   acknowledgeProgressiveCfdExecutionStop,
@@ -36,7 +36,9 @@ const HIGH_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION = 48;
 const HIGH_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION = 32;
 const HIGH_PROGRESSIVE_CAMPAIGN_JOBS_PER_RECONCILIATION =
   HIGH_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION + HIGH_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION;
-const PROGRESSIVE_REPORTS_PER_TRANSACTION = 8;
+// Reports are authenticated and indexed in bounded pages, then committed one
+// at a time so a campaign lock never spans a whole report drain.
+const PROGRESSIVE_REPORT_PREPARATION_PAGE_SIZE = 8;
 export const PROGRESSIVE_REPORT_BACKPRESSURE_LIMIT = 2_000;
 export const PROGRESSIVE_TERMINAL_REPORT_JOB_PRESSURE_LIMIT = 8;
 export const PROGRESSIVE_TERMINAL_REPORT_AGE_PRESSURE_MS = 60_000;
@@ -132,6 +134,129 @@ async function applyProgressiveRemoteProgressInTransaction(connection: DB, execu
     return applyVerifiedProgress(connection, executionId, job, validated, {
       progress_applied: stored.progress_applied === true, progress_indexed: stored.progress_indexed === true,
     });
+}
+
+type PreparedProgressiveRemoteReport = {
+  sequence: number;
+  contentSignature: string;
+  validated: ReturnType<typeof validateProgressiveRemoteReport>;
+  progressIndexed: boolean;
+};
+
+type PreparedProgressiveRemoteReportResult =
+  | { kind: "idle" }
+  | { kind: "unavailable" }
+  | { kind: "report"; report: PreparedProgressiveRemoteReport };
+
+/**
+ * Read and authenticate the next report without taking the campaign lock.
+ * The write transaction rechecks only the immutable sequence/signature and
+ * the current receipt flags before applying the already verified body.
+ */
+async function prepareProgressiveRemoteReport(
+  db: DB,
+  executionId: string,
+  hasStorageColumns: boolean,
+): Promise<PreparedProgressiveRemoteReportResult> {
+  const [dispatch] = await db.execute(sql`SELECT envelope, content_signature, solver_id, promise_id
+    FROM progressive_remote_dispatches WHERE sim_job_id = ${executionId}::uuid`);
+  if (!dispatch)
+    return { kind: "unavailable" };
+  const envelope = verifyProgressiveRemoteExecution(
+    dispatch.envelope as ProgressiveRemoteExecutionEnvelope,
+    {
+      executionId,
+      solverId: String(dispatch.solver_id),
+      promiseId: String(dispatch.promise_id),
+      contentSignature: String(dispatch.content_signature),
+    },
+  );
+  const [job] = await db.execute(sql`SELECT engine_job_id, status
+    FROM sim_jobs WHERE id = ${executionId}::uuid`);
+  if (!job) return { kind: "idle" };
+  const storageColumns = hasStorageColumns
+    ? sql`report.result_payload_hash AS result_payload_hash, report.archived_at AS archived_at,`
+    : sql`NULL::text AS result_payload_hash, NULL::timestamptz AS archived_at,`;
+  let [stored] = await db.execute(sql`SELECT report.sequence, report.content_signature,
+      ${storageColumns}
+      resolve_progressive_report(to_jsonb(report.*)) AS report,
+      EXISTS (SELECT 1 FROM progressive_remote_report_inventories inventory
+        WHERE inventory.sim_job_id = report.sim_job_id AND inventory.sequence = report.sequence) AS progress_indexed
+    FROM progressive_remote_reports report
+    WHERE report.sim_job_id = ${executionId}::uuid AND (NOT EXISTS (
+        SELECT 1 FROM progressive_remote_progress_receipts receipt
+        WHERE receipt.sim_job_id = report.sim_job_id AND receipt.sequence = report.sequence)
+      OR NOT EXISTS (
+        SELECT 1 FROM progressive_remote_report_inventories inventory
+        WHERE inventory.sim_job_id = report.sim_job_id AND inventory.sequence = report.sequence))
+    ORDER BY report.sequence LIMIT 1`);
+  if (!stored && job.engine_job_id === null && job.status === "pending") {
+    [stored] = await db.execute(sql`SELECT report.sequence, report.content_signature,
+        ${storageColumns}
+        resolve_progressive_report(to_jsonb(report.*)) AS report,
+        TRUE AS progress_indexed
+      FROM progressive_remote_reports report
+      WHERE report.sim_job_id = ${executionId}::uuid
+        AND EXISTS (SELECT 1 FROM progressive_remote_progress_receipts receipt
+          WHERE receipt.sim_job_id = report.sim_job_id AND receipt.sequence = report.sequence)
+        AND EXISTS (SELECT 1 FROM progressive_remote_report_inventories inventory
+          WHERE inventory.sim_job_id = report.sim_job_id AND inventory.sequence = report.sequence)
+      ORDER BY report.sequence DESC LIMIT 1`);
+  }
+  if (!stored) return { kind: "idle" };
+  const validated = validateProgressiveRemoteReport(
+    await resolveStoredProgressiveReport(db, "remote", stored, executionId),
+    envelope,
+  );
+  if (validated.contentSignature !== stored.content_signature)
+    throw new Error("Remote progress bytes differ from their immutable receipt");
+  return {
+    kind: "report",
+    report: {
+      sequence: Number(stored.sequence),
+      contentSignature: String(stored.content_signature),
+      validated,
+      progressIndexed: stored.progress_indexed === true,
+    },
+  };
+}
+
+function preparedProgressiveRemoteReportFromPage(
+  page: ProgressPage,
+  index: number,
+): PreparedProgressiveRemoteReport {
+  const head = page.heads[index];
+  const validated = page.reports[index];
+  if (!head || !validated)
+    throw new Error("Prepared remote progress page is incomplete");
+  return {
+    sequence: head.sequence,
+    contentSignature: head.signature,
+    validated,
+    progressIndexed: true,
+  };
+}
+
+async function applyPreparedProgressiveRemoteReportInTransaction(
+  connection: DB,
+  executionId: string,
+  prepared: PreparedProgressiveRemoteReport,
+) {
+  const owner = await lockProgressOwner(connection, executionId);
+  if (!owner) return { kind: "waiting" as const };
+  const [stored] = await connection.execute(sql`SELECT report.content_signature,
+      EXISTS (SELECT 1 FROM progressive_remote_progress_receipts receipt
+        WHERE receipt.sim_job_id = report.sim_job_id AND receipt.sequence = report.sequence) AS progress_applied,
+      EXISTS (SELECT 1 FROM progressive_remote_report_inventories inventory
+        WHERE inventory.sim_job_id = report.sim_job_id AND inventory.sequence = report.sequence) AS progress_indexed
+    FROM progressive_remote_reports report
+    WHERE report.sim_job_id = ${executionId}::uuid AND report.sequence = ${prepared.sequence}`);
+  if (!stored || String(stored.content_signature) !== prepared.contentSignature)
+    return { kind: "changed" as const };
+  return applyVerifiedProgress(connection, executionId, owner.job, prepared.validated, {
+    progress_applied: stored.progress_applied === true,
+    progress_indexed: stored.progress_indexed === true,
+  });
 }
 
 async function applyVerifiedProgress(connection: DB, executionId: string, job: Record<string, unknown>,
@@ -246,74 +371,93 @@ async function applyProgressiveRemoteProgressBatch(
     idle: false,
     errors: [] as Array<{ executionId: string; reason: string }>,
   };
-  let previous: ProgressPage["anchor"] | undefined;
   const canPrepare = reportLimit > 1 && await hasProgressStorageColumns(db);
-  for (
-    let reportPass = 0;
-    reportPass < reportLimit;
-    reportPass += PROGRESSIVE_REPORTS_PER_TRANSACTION
-  ) {
+  let page: ProgressPage | undefined;
+  let pageIndex = 0;
+  let changedRetries = 0;
+  for (let reportPass = 0; reportPass < reportLimit;) {
     try {
-      const limit = Math.min(reportLimit - reportPass, PROGRESSIVE_REPORTS_PER_TRANSACTION);
-      const page = canPrepare ? await prepareProgressPage(db, executionId, limit, previous) : undefined;
-      previous = page?.anchor;
-      const chunk = await db.transaction(async (transaction) => {
-        const chunkReceipt = {
-          applied: 0,
-          indexed: 0,
-          stopped: 0,
-          idle: false,
-          waiting: false,
-        };
-        const connection = transaction as unknown as DB;
-        if (page) {
-          const owner = await lockProgressOwner(connection, executionId);
-          if (!owner) return {...chunkReceipt, waiting:true};
-          if (await pinsMatch(connection, executionId, page, owner.envelope)) {
-            // Preserve every measured budget observation and its ordered receipt.
-            for (const verified of page.reports) {
-              const result = await applyVerifiedProgress(connection, executionId, owner.job, verified, {
-                progress_applied:false, progress_indexed:true,
-              });
-              chunkReceipt.applied++;
-              if (result.kind === "applied" && result.stopped) chunkReceipt.stopped++;
-            }
-          }
-        }
-        for (
-          let chunkPass = chunkReceipt.applied;
-          chunkPass < PROGRESSIVE_REPORTS_PER_TRANSACTION &&
-          reportPass + chunkPass < reportLimit;
-          chunkPass += 1
-        ) {
-          const result = await applyProgressiveRemoteProgressInTransaction(
-            connection,
-            executionId,
-          );
-          if (result.kind === "indexed") chunkReceipt.indexed += 1;
-          if (result.kind === "applied") {
-            chunkReceipt.applied += 1;
-            if (result.stopped) chunkReceipt.stopped += 1;
-          }
-          if (result.kind === "idle") {
-            chunkReceipt.idle = true;
-            break;
-          }
-          if (result.kind === "waiting") {
-            chunkReceipt.waiting = true;
-            break;
-          }
-        }
-        return chunkReceipt;
-      });
-      batchReceipt.indexed += chunk.indexed;
-      batchReceipt.applied += chunk.applied;
-      batchReceipt.stopped += chunk.stopped;
-      if (chunk.idle) {
-        batchReceipt.idle = true;
-        break;
+      if (!page || pageIndex >= page.reports.length) {
+        page = canPrepare
+          ? await prepareProgressPage(
+              db,
+              executionId,
+              Math.min(reportLimit - reportPass, PROGRESSIVE_REPORT_PREPARATION_PAGE_SIZE),
+            )
+          : undefined;
+        pageIndex = 0;
       }
-      if (chunk.waiting) break;
+      let prepared: PreparedProgressiveRemoteReport;
+      if (page && pageIndex < page.reports.length) {
+        // The page is verified outside the write transaction. Each member is
+        // committed independently so the campaign lock is released between
+        // reports while preserving the original sequence order.
+        prepared = preparedProgressiveRemoteReportFromPage(page, pageIndex);
+      } else {
+        const next = await prepareProgressiveRemoteReport(db, executionId, canPrepare);
+        if (next.kind === "unavailable") {
+          // Preserve the exact ownership error path for a missing dispatch;
+          // ordinary reports stay on the preflighted path above.
+          const fallback = await db.transaction(async (transaction) =>
+            applyProgressiveRemoteProgressInTransaction(
+              transaction as unknown as DB,
+              executionId,
+            ),
+          );
+          if (fallback.kind === "idle") {
+            batchReceipt.idle = true;
+            break;
+          }
+          if (fallback.kind === "waiting") break;
+          reportPass += 1;
+          if (fallback.kind === "indexed") batchReceipt.indexed += 1;
+          if (fallback.kind === "applied") {
+            batchReceipt.applied += 1;
+            if (fallback.stopped) batchReceipt.stopped += 1;
+          }
+          continue;
+        }
+        if (next.kind === "idle") {
+          batchReceipt.idle = true;
+          break;
+        }
+        prepared = next.report;
+        page = undefined;
+        pageIndex = 0;
+      }
+      if (!prepared.progressIndexed) {
+        // Inventory writes are immutable and can be authenticated before the
+        // campaign/job write lock is taken.
+        await indexProgressiveRemoteReport(db, {
+          report: prepared.validated.report,
+          reportContentSignature: prepared.validated.contentSignature,
+        });
+        prepared.progressIndexed = true;
+      }
+      const result = await db.transaction(async (transaction) =>
+        applyPreparedProgressiveRemoteReportInTransaction(
+          transaction as unknown as DB,
+          executionId,
+          prepared,
+        ),
+      );
+      if (result.kind === "changed") {
+        page = undefined;
+        pageIndex = 0;
+        changedRetries += 1;
+        if (changedRetries > 2)
+          throw new Error("Prepared remote progress changed during apply");
+        continue;
+      }
+      changedRetries = 0;
+      reportPass += 1;
+      if (page) pageIndex += 1;
+      if (result.kind === "indexed") batchReceipt.indexed += 1;
+      if (result.kind === "applied") {
+        batchReceipt.applied += 1;
+        if (result.stopped) batchReceipt.stopped += 1;
+      }
+      if (result.kind === "waiting") break;
     } catch (error) {
       batchReceipt.errors.push({
         executionId,

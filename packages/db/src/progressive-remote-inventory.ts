@@ -9,8 +9,9 @@ import {
 
 export function progressiveRemoteReportInventory(
   report: ProgressiveRemoteReport,
+  reportContentSignature = analysisContentHash(report),
 ) {
-  return buildInventory(report, analysisContentHash(report));
+  return buildInventory(report, reportContentSignature);
 }
 
 function buildInventory(
@@ -48,7 +49,10 @@ export async function indexProgressiveRemoteReport(
     reportContentSignature: string;
   },
 ) {
-  const inventory = progressiveRemoteReportInventory(input.report);
+  const inventory = progressiveRemoteReportInventory(
+    input.report,
+    input.reportContentSignature,
+  );
   if (inventory.reportContentSignature !== input.reportContentSignature)
     throw new Error("Remote inventory differs from its immutable report");
   return writeInventory(db, input.report, inventory);
