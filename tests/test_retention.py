@@ -6487,6 +6487,64 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
     assert _retention_snapshot(fence) == before and other.read_bytes() == b"other job"
 
 
+def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_path):
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-hz-compute.py"))
+    discard = module["retire"]
+    job = "e07a1045-dfa6-4b93-b06a-67498a801328"
+    pairs = [[job, "a" * 64]]
+    with pytest.raises(ValueError):
+        module["binding"](pairs * 2)
+    assert module["binding"](pairs) != module["binding"]([[job, "b" * 64]])
+    for hub in (True, False):
+        sql = module["proof_sql"](pairs, hub)
+        assert all(x in sql for x in ("j.status='cancelled'", "j.engine_state='cancelled'",
+                   "FOR UPDATE OF j NOWAIT", "j.ingest_lease_token IS NULL", "j.completed_cases=0",
+                   "result_attempts", "FROM results", "continue_from", "parent_job_id",
+                   "sync_brokered_evidence_uploads" if hub else "stopped_engine_job_id"))
+    root = tmp_path / "jobs" / job
+    sub = tmp_path / "submissions" / job
+    working = _write(root / "cases" / "condition" / "U", b"unfinished state")
+    live = _write(tmp_path / "jobs" / "other" / "result.json", b"unrelated")
+    (working.parent / "link").symlink_to(live)
+    for name in ("accepted", "cancelled"):
+        _write_json(sub / (".submission-" + name + ".json"), {"execution_id": job, "state": name})
+    locks = [_write(p) for p in (sub / ".submission.lock", root / ".execute.lock", root / ".publication.lock")]
+    _write_json(root / "request.json", {"execution_id": job})
+    state = {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 0}
+    _write_json(root / "status.json", state)
+    assert discard(tmp_path, job, False, set(), lambda: True) == "planned"
+    assert working.is_file()
+    for path in locks:
+        with path.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(BlockingIOError):
+                discard(tmp_path, job, True, set(), lambda: True)
+    with pytest.raises(ValueError, match="active execution"):
+        discard(tmp_path, job, True, {job}, lambda: True)
+    with pytest.raises(ValueError, match="lost ownership"):
+        discard(tmp_path, job, True, set(), lambda: False)
+    for changed in ({"state": "completed"}, {"active_pids": [17]}, {"completed_cases": 1}):
+        _write_json(root / "status.json", {**state, **changed})
+        with pytest.raises(ValueError):
+            discard(tmp_path, job, True, set(), lambda: True)
+    _write_json(root / "status.json", state)
+    _write_json(root / "result.json", {**state, "polars": [{"attempts": [{}]}]})
+    with pytest.raises(ValueError, match="has results"):
+        discard(tmp_path, job, True, set(), lambda: True)
+    _write_json(root / "result.json", {**state, "polars": []})
+    assert working.is_file()
+    sequence = iter((True, False))
+    with pytest.raises(ValueError, match="lost database transaction"):
+        discard(tmp_path, job, True, set(), lambda: next(sequence))
+    assert discard(tmp_path, job, False, set(), lambda: True) == "interrupted"
+    assert discard(tmp_path, job, True, set(), lambda: True) == "removed"
+    assert discard(tmp_path, job, True, set(), lambda: True) == "absent"
+    assert not root.exists() and not (sub / module["STAGE"]).exists()
+    assert live.read_bytes() == b"unrelated" and (sub / ".submission-cancelled.json").is_file()
+
+
 def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
     import gzip
     import runpy
