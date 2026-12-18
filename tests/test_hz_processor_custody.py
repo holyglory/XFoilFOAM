@@ -4926,3 +4926,267 @@ def test_processor_dispatch_requires_the_real_owned_durable_mount(tmp_path, monk
         else:
             with pytest.raises((ValueError, OSError)):
                 dispatch._mounted(volume)
+
+
+# The existing governed native custody check exercises this adjacent forensic
+# boundary too. Its real filesystem/Zstandard IO can express cancellation,
+# preservation and restore without a new unit suite or Coordinator declaration.
+@pytest.fixture
+def cancelled_forensic(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts/deploy"))
+    module = importlib.import_module("hz_cancelled_forensic")
+
+    def create(*, requested=7, delivered=6):
+        root = tmp_path / "00000007-1111-4111-8111-111111111111"
+        scope = {"engineJobId": root.name, "engineCaseSlug": "fixture-cancelled",
+                 "evidencePath": f"cases/fixture-cancelled/a{delivered}/evidence",
+                 "hzJobStatus": "cancelled", "engineState": "failed", "hubJobStatus": "failed",
+                 "requestedAngleCount": requested, "deliveredAngleCount": delivered}
+        evidence = root / scope["evidencePath"]
+        evidence.mkdir(parents=True)
+        files = {"openfoam/constant/polyMesh/points": b"FoamFile { class vectorField; }\n4\n((0 0 0)(1 0 0)(1 1 0)(0 1 0))\n",
+                 "openfoam/system/controlDict": b"application rhoSimpleFoam;\nendTime 320;\n",
+                 "openfoam/log.solver": b"fixture raw log: finalising\n",
+                 "time_directories/320/U": b"internalField uniform (1 0 0);\n",
+                 "time_directories/320/p": b"internalField uniform 101325;\n"}
+        for name, raw in files.items():
+            path = evidence / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        manifest = module.canonical({"schemaVersion": 2, "bundleExcludes": [],
+                                     "files": [{"path": name, "sha256": _sha(raw), "byteSize": len(raw),
+                                                "role": "raw_fixture"} for name, raw in files.items()]})
+        (evidence / module.MANIFEST).write_bytes(manifest)
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as archive:
+            for name, raw in {module.MANIFEST: manifest, **files}.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(raw)
+                archive.addfile(info, io.BytesIO(raw))
+        complete = zstandard.ZstdCompressor(write_checksum=True).compress(stream.getvalue())
+        interrupted = evidence / (".engine_evidence.tar.zst." + "a" * 32 + ".tmp")
+        interrupted.write_bytes(complete[:-3])  # Genuine premature frame EOF, not a fake gzip.
+        (root / "status.json").write_bytes(module.canonical({"job_id": root.name, "state": "failed",
+                                                            "completed_cases": delivered, "active_pids": []}))
+        return SimpleNamespace(module=module, root=root, scope=scope, evidence=evidence,
+                               files=files, manifest=manifest, interrupted=interrupted,
+                               complete=complete, output=tmp_path / "quarantine.tar.zst")
+    return create
+
+
+@pytest.mark.parametrize("requested,delivered", [(7, 6), (4, 0)])
+def test_cancelled_forensic_cli_restores_exact_blobs_without_publishing_results(cancelled_forensic, tmp_path, requested, delivered):
+    import subprocess
+
+    case = cancelled_forensic(requested=requested, delivered=delivered)
+    original = case.interrupted.read_bytes()
+    before = {p.relative_to(case.root).as_posix(): p.read_bytes() for p in case.root.rglob("*") if p.is_file()}
+    scope_file, proof_file = tmp_path / "scope.json", tmp_path / "proof.json"
+    scope_file.write_bytes(case.module.canonical(case.scope))
+    script = Path(case.module.__file__)
+    encoded = subprocess.run([sys.executable, "-B", str(script), "encode", "--job-root", str(case.root),
+                              "--scope", str(scope_file), "--scope-sha256", _sha(scope_file.read_bytes()),
+                              "--output", str(case.output)], capture_output=True, text=True, timeout=30)
+    assert encoded.returncode == 0, encoded.stderr
+    proof = json.loads(encoded.stdout)
+    proof_file.write_bytes(case.module.canonical(proof))
+    restore = tmp_path / "independent-generation-download-restore"
+    # A local copy stands for the parent's freshly generation-pinned SDK
+    # download. This tests the real native file boundary, not cloud custody.
+    downloaded = tmp_path / "downloaded.tar.zst"
+    shutil.copyfile(case.output, downloaded)
+    verified = subprocess.run([sys.executable, "-B", str(script), "verify", "--archive", str(downloaded),
+                               "--proof", str(proof_file), "--proof-sha256", _sha(proof_file.read_bytes()),
+                               "--restore-directory", str(restore)], capture_output=True, text=True, timeout=30)
+    assert verified.returncode == 0, verified.stderr
+    receipt = json.loads(verified.stdout)
+    report = proof["report"]
+    assert receipt["verified"] and receipt["verificationScope"] == "local-only"
+    assert receipt["cleanupAuthorized"] is False and receipt["databaseRegistrationCompatible"] is False
+    assert report["databaseRegistrationBlocker"] == case.module.DB_BLOCKER
+    assert (restore / "original" / case.interrupted.name).read_bytes() == original
+    assert (restore / "original/evidence_manifest.json").read_bytes() == case.manifest
+    assert receipt["restoredMemberCount"] == len(case.files) + 4
+    for name, raw in case.files.items():
+        assert (restore / "retained" / name).read_bytes() == raw
+    assert report["conservation"]["expectedMemberCount"] == report["conservation"]["retainedMemberCount"] == len(case.files)
+    assert report["conservation"]["missingMemberCount"] == 0
+    assert report["missingMembers"] == report["siblingDerivedMembers"] == []
+    assert report["sourceArchives"][0]["compression"] == "zstd"
+    assert report["sourceArchives"][0]["path"] == case.interrupted.name
+    for name, raw in before.items():
+        assert (case.root / name).read_bytes() == raw
+    assert {p.relative_to(case.root).as_posix() for p in case.root.rglob("*") if p.is_file()} == (
+        set(before) | {".execute.lock", ".publication.lock", case.module.HOLD})
+    repeated = case.module.encode(case.root, case.scope, tmp_path / "second.tar.zst")
+    assert repeated == proof
+    with pytest.raises(case.module.ForensicRefused, match="destination already exists"):
+        case.module.encode(case.root, case.scope, case.output)
+    with pytest.raises(FileExistsError):
+        case.module.verify(downloaded, proof, restore)
+
+
+@pytest.mark.parametrize("fault", ["missing", "same-size-corruption", "extra-raw", "symlink-file", "symlink-directory",
+                                  "fifo", "second-tmp", "complete-frame", "not-zstd", "live-job", "active-pids",
+                                  "different-count", "published-angle", "hub-running", "duplicate-manifest", "coerced-size",
+                                  "unsafe-path", "string-size"])
+def test_cancelled_forensic_refuses_unsafe_or_unscoped_sources_without_losing_bytes(cancelled_forensic, fault):
+    case = cancelled_forensic()
+    member = case.evidence / "time_directories/320/U"
+    if fault == "missing":
+        member.unlink()
+    elif fault == "same-size-corruption":
+        member.write_bytes(b"!" * member.stat().st_size)
+    elif fault == "extra-raw":
+        (member.parent / "unmanifested").write_bytes(b"must not be discarded")
+    elif fault == "symlink-file":
+        member.unlink()
+        member.symlink_to(case.evidence / "openfoam/system/controlDict")
+    elif fault == "symlink-directory":
+        directory = case.evidence / "time_directories"
+        directory.rename(case.root / "moved-times")
+        directory.symlink_to(case.root / "moved-times", target_is_directory=True)
+    elif fault == "fifo":
+        member.unlink()
+        os.mkfifo(member)
+    elif fault == "second-tmp":
+        (case.evidence / case.interrupted.name.replace("a" * 32, "b" * 32)).write_bytes(case.interrupted.read_bytes())
+    elif fault == "complete-frame":
+        case.interrupted.write_bytes(case.complete)
+    elif fault == "not-zstd":
+        case.interrupted.write_bytes(b"corrupt arbitrary bytes")
+    elif fault in {"live-job", "active-pids", "different-count"}:
+        status = json.loads((case.root / "status.json").read_bytes())
+        status.update({"state": "running"} if fault == "live-job" else
+                      {"active_pids": [12345]} if fault == "active-pids" else {"completed_cases": 5})
+        (case.root / "status.json").write_bytes(case.module.canonical(status))
+    elif fault == "published-angle":
+        case.scope["evidencePath"] = "cases/fixture-cancelled/a5/evidence"
+    elif fault == "hub-running":
+        case.scope["hubJobStatus"] = "running"
+    else:
+        manifest = json.loads(case.manifest)
+        if fault == "duplicate-manifest":
+            manifest["files"].append(manifest["files"][0])
+        elif fault == "unsafe-path":
+            manifest["files"][0]["path"] = "../outside"
+        elif fault == "string-size":
+            manifest["files"][0]["byteSize"] = str(manifest["files"][0]["byteSize"])
+        else:
+            manifest["files"][0]["byteSize"] = True
+        (case.evidence / case.module.MANIFEST).write_bytes(case.module.canonical(manifest))
+    interrupted_before = case.interrupted.read_bytes()
+    with pytest.raises((case.module.ForensicRefused, OSError)):
+        case.module.encode(case.root, case.scope, case.output)
+    assert not case.output.exists()
+    assert case.interrupted.read_bytes() == interrupted_before
+    assert (case.evidence / case.module.MANIFEST).is_file()
+    assert not (case.root / "result.json").exists()
+
+
+@pytest.mark.parametrize("lock_name", [".execute.lock", ".publication.lock"])
+def test_cancelled_forensic_shares_real_execution_and_publication_locks(cancelled_forensic, lock_name):
+    case = cancelled_forensic()
+    with (case.root / lock_name).open("a+b") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(case.module.ForensicRefused, match="lock is held"):
+            case.module.encode(case.root, case.scope, case.output)
+    assert case.interrupted.exists() and not case.output.exists()
+
+
+def test_cancelled_forensic_holds_retention_and_whole_job_deletion(cancelled_forensic):
+    import runpy
+    from airfoilfoam.retention import JobRetentionRefused, delete_job_dir, strip_job_dir
+
+    case = cancelled_forensic()
+    with pytest.raises(case.module.ForensicRefused, match="interrupted package"):
+        case.module.cleanup_guard(case.root)
+    with case.module.locked_job(case.root):
+        for cleanup in (delete_job_dir, strip_job_dir):
+            with pytest.raises(JobRetentionRefused, match="lock is held"):
+                cleanup(case.root)
+    case.module.encode(case.root, case.scope, case.output)
+    with pytest.raises(case.module.ForensicRefused, match="forensic retention hold"):
+        strip_job_dir(case.root, source_guard=case.module.cleanup_guard)
+    assert case.interrupted.exists()
+    assert all((case.evidence / name).read_bytes() == raw for name, raw in case.files.items())
+    assert (case.root / case.module.HOLD).exists()
+    # The unchanged deployed retirement inventory refuses the persistent hold
+    # even independently of the interrupted .tmp it already rejects.
+    retirement = runpy.run_path(str(Path(case.module.__file__).with_name("retire-cancelled-delivered-hz.py")))
+    held_only = case.root.parent / "hold-only-workspace"
+    held_only.mkdir()
+    (held_only / case.module.HOLD).write_bytes((case.root / case.module.HOLD).read_bytes())
+    with pytest.raises(ValueError, match="local archive, diagnostic or media"):
+        retirement["inventory"](held_only, set())
+
+
+@pytest.mark.parametrize("fault", ["truncated-frame", "checksum", "second-frame", "member-bytes", "tar-link", "extra-member"])
+def test_cancelled_forensic_restore_reads_outer_frame_to_eof_and_authenticates_every_blob(cancelled_forensic, tmp_path, fault):
+    case = cancelled_forensic()
+    proof = case.module.encode(case.root, case.scope, case.output)
+    original = case.output.read_bytes()
+    modified = deepcopy(proof)
+    if fault == "truncated-frame":
+        damaged = original[:-3]  # Tar has all members, frame trailer is absent.
+    elif fault == "checksum":
+        damaged = original[:-1] + bytes([original[-1] ^ 1])
+    elif fault == "second-frame":
+        damaged = original + zstandard.ZstdCompressor().compress(b"unwanted trailing frame")
+    else:
+        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(original)) as reader:
+            decoded = reader.read()
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(decoded), mode="r:") as source, tarfile.open(fileobj=buffer, mode="w") as target:
+            for info in source:
+                raw = source.extractfile(info).read()
+                if info.name == "retained/time_directories/320/U":
+                    if fault == "member-bytes":
+                        raw = b"!" * len(raw)
+                    elif fault == "tar-link":
+                        info.type, info.linkname, info.size = tarfile.SYMTYPE, "../../outside", 0
+                target.addfile(info, io.BytesIO(raw) if info.isfile() else None)
+            if fault == "extra-member":
+                info = tarfile.TarInfo("unowned-blob")
+                target.addfile(info, io.BytesIO())
+        tar_bytes = buffer.getvalue()
+        damaged = zstandard.ZstdCompressor(write_checksum=True).compress(tar_bytes)
+        modified["archive"].update(tarSha256=_sha(tar_bytes), tarByteSize=len(tar_bytes))
+    path = tmp_path / "damaged-download.tar.zst"
+    path.write_bytes(damaged)
+    # Re-pin ONLY the outer identity so member/EOF verification is independently
+    # exercised; unchanged proof member hashes must still catch the defect.
+    modified["archive"].update(sha256=_sha(damaged), byteSize=len(damaged))
+    with pytest.raises((case.module.ForensicRefused, zstandard.ZstdError)):
+        case.module.verify(path, modified, tmp_path / "failed-restore")
+    assert case.output.read_bytes() == original
+    assert all((case.evidence / name).read_bytes() == raw for name, raw in case.files.items())
+
+
+def test_cancelled_forensic_never_publishes_when_source_changes_during_local_readback(cancelled_forensic, monkeypatch):
+    case = cancelled_forensic()
+    native_verify = case.module.verify
+
+    def changed(*args, **kwargs):
+        receipt = native_verify(*args, **kwargs)
+        member = case.evidence / "time_directories/320/U"
+        member.write_bytes(b"!" * member.stat().st_size)
+        return receipt
+
+    monkeypatch.setattr(case.module, "verify", changed)
+    with pytest.raises(case.module.ForensicRefused, match="source evidence changed"):
+        case.module.encode(case.root, case.scope, case.output)
+    assert case.interrupted.exists() and not case.output.exists()
+    assert (case.root / case.module.HOLD).exists()
+
+
+def test_cancelled_forensic_keeps_header_only_interruption_truthful_and_refuses_live_restore(cancelled_forensic):
+    case = cancelled_forensic()
+    case.interrupted.write_bytes(case.complete[:4])
+    proof = case.module.encode(case.root, case.scope, case.output)
+    assert proof["report"]["sourceArchives"][0]["readableTarByteSize"] == 0
+    assert proof["report"]["missingMembers"] == []  # All raw declarations still authenticated.
+    with pytest.raises(case.module.ForensicRefused, match="outside the solver job"):
+        case.module.verify(case.output, proof, case.root / "new-restore")
+    assert not (case.root / "new-restore").exists()
+    assert case.interrupted.read_bytes() == case.complete[:4]
