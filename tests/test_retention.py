@@ -6492,6 +6492,36 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
     job = "e07a1045-dfa6-4b93-b06a-67498a801328"
     sig = "b" * 64
+    diagnostic = {"version": 2, "kind": "retained-progressive-diagnostic", "failureKind": "hard_solver",
+                  "executionId": job, "sequence": 8, "pointContentSignature": sig,
+                  "reportContentSignature": "c" * 64}
+    signed = {"diagnostic": diagnostic, "point": sig, "seq": 8, "report": "c" * 64,
+              "member": "a" * 64, "memberSize": 700, "history": None}
+    source = {"diagnostic": diagnostic, "point": sig, "seq": 8, "report": "c" * 64,
+              "case": "c1", "alpha": -2, "method": "openfoam.urans", "remote": job,
+              "failure": "hard_solver"}
+    assert m["complete_inventory"]([signed], 1, True)
+    assert not m["complete_inventory"]([signed, signed], 2, True)
+    assert not m["complete_inventory"]([], 1, True)
+    def report(points):
+        return ["failed", 1, job, points, None]
+    with pytest.raises(ValueError, match="diagnostic receipt"):
+        m["compare"](job, report([signed]), report([dict(source, seq=7)]))
+    empty = m["compare"](job, report([signed]), report([source]))
+    diagnostic_root = tmp_path / "diagnostics" / job
+    def verify_diagnostic(**changes):
+        failure = dict({"case_slug": "c1", "aoa_deg": -2, "method_key": source["method"], "converged": False,
+                        "failure_disposition": "hard_solver", "error": "solver failed", "evidence_artifacts": []},
+                       **changes)
+        _write_json(diagnostic_root / "result.json", {"job_id": job, "state": "failed",
+                    "polars": [{"points": [failure], "attempts": [failure]}]})
+        return m["scientific"](diagnostic_root, "failed", empty)
+    assert verify_diagnostic() == set()
+    for fields in ({"cl": 0.0}, {"evidence_artifacts": [{"kind": "manifest"}]}, {"force_history": [1.1]}):
+        with pytest.raises(ValueError, match="scientific output"):
+            verify_diagnostic(**fields)
+    assert "progressive_report_archive_members" in m["diagnostics_sql"]([[job, sig]], True)
+    assert "a.cl IS NULL" in m["diagnostics_sql"]([[job, sig]], False)
     for hub in (True, False):
         sql = m["locked_sql"]([[job, sig]], hub)
         assert all(x in sql for x in ("engine_state", "FOR UPDATE OF j SKIP LOCKED", "sim_job_id",

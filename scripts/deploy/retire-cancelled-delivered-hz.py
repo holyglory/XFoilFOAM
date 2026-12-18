@@ -164,6 +164,7 @@ def locked_sql(pairs, hub):
              OR a.valid_for_polar IS NOT FALSE OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
              OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id AND t.completed_at IS NULL)))
         AND j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
+            {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)" if hub else ""}
         ORDER BY j.id FOR UPDATE OF j SKIP LOCKED"""
 
 
@@ -244,6 +245,62 @@ def database(hub):
             db.wait(timeout=12)
 
 
+
+def diagnostics_sql(pairs, hub):
+    """Terminal failures without coefficients get signed report receipts instead of CFD archives."""
+    prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
+    if hub:
+        return prefix + """
+        SELECT d.sim_job_id,jsonb_build_object(
+            'diagnostic',d.receipt,'point',d.point_content_signature,'seq',d.sequence,
+            'report',r.content_signature,'bucket',b.bucket,'key',b.object_key,'generation',b.generation,
+            'crc',b.crc32c,'size',b.stored_byte_size,'sha',b.stored_sha256,
+            'member',m.report_sha256,'memberSize',m.report_byte_size,'history',NULL)
+        FROM chosen c JOIN progressive_remote_diagnostic_receipts d ON d.sim_job_id=c.id
+        JOIN progressive_remote_reports r ON (r.sim_job_id,r.sequence)=(c.id,d.sequence)
+        JOIN progressive_report_archive_bundles b ON b.id=r.archive_bundle_id AND b.sim_job_id=c.id
+        JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=c.id
+            AND m.sequence=r.sequence AND m.content_signature=r.content_signature
+        WHERE b.verified_at IS NOT NULL AND b.source_kind='remote' AND m.source_kind='remote'
+          AND b.compression='gzip' AND b.archive_format='jsonl' AND m.member_kind='report'
+          AND r.archived_at IS NOT NULL AND r.report->>'executionId'=c.id::text
+          AND r.report->>'assignmentSignature'=c.signature
+          AND d.receipt->>'kind'='retained-progressive-diagnostic'
+          AND d.receipt->>'reportContentSignature'=r.content_signature
+          AND d.receipt->>'pointContentSignature'=d.point_content_signature
+          AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e
+              WHERE e.sim_job_id=c.id AND e.point_content_signature=d.point_content_signature)
+        ORDER BY d.sim_job_id,d.sequence,d.point_content_signature FOR SHARE OF d,r,b,m NOWAIT"""
+    return prefix + """
+        SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',h.sequence,'report',w.content_signature,
+            'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
+            'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition')
+        FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
+        JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
+        JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence=h.sequence
+        WHERE a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
+          AND a.cl IS NULL AND a.cd IS NULL AND a.cm IS NULL AND a.evidence_archive_id IS NULL
+          AND a.evidence_payload IS NOT NULL AND a.evidence_payload->>'error' IS NOT NULL
+          AND a.evidence_payload->>'force_history' IS NULL AND a.evidence_payload->>'steady_history' IS NULL
+          AND a.evidence_payload->>'frame_track' IS NULL
+          AND h.delivered_at IS NOT NULL AND h.receipt->>'kind'='retained-progressive-diagnostic'
+          AND h.receipt->>'reportContentSignature'=w.content_signature
+          AND h.receipt->>'pointContentSignature'=h.point_content_signature
+          AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
+          AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
+          AND NOT EXISTS (SELECT FROM progressive_worker_archive_receipts l WHERE l.sim_job_id=c.id
+                          AND l.point_content_signature=h.point_content_signature)
+        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h NOWAIT"""
+
+
+def complete_inventory(points, count, hub):
+    ordinary = [p for p in points if "diagnostic" not in p]
+    # A diagnostic is identified by its signed point and report, never a made-up result UUID.
+    return (len(points) == count and len({p["point"] for p in points}) == count
+            and all(len({p[k] for p in ordinary}) == len(ordinary) for k in ("remote", "id", "upload"))
+            and (hub or len({p["remote"] for p in points}) == count))
+
+
 def snapshot(query, pairs, hub):
     held = {}
     ready = {}
@@ -259,9 +316,13 @@ def snapshot(query, pairs, hub):
         for line in query(points_sql(selected, hub)):
             job, item = line.split("|", 1)
             ready[job][3].append(json.loads(item))
+        gaps = [p for p in selected if ready[p[0]][1] != len(ready[p[0]][3])]
+        if gaps:
+            for line in query(diagnostics_sql(gaps, hub)):
+                job, item = line.split("|", 1)
+                ready[job][3].append(json.loads(item))
     for job, (_, count, _, points, _) in list(ready.items()):
-        if count != len(points) or any(len({p[k] for p in points}) != count
-                                      for k in ("remote", "id", "upload", "point")):
+        if not complete_inventory(points, count, hub):
             held[job] = "hub-archives" if hub else "worker-archives"
             del ready[job]
     return ready, held
@@ -282,7 +343,7 @@ const queue=[], output={};
 for(const [id,points] of Object.entries(groups)) {
   output[id]={checked:0,bytes:0};
   for(const entry of points) {
-    queue.push([id,entry,false]);
+    queue.push([id,entry,Boolean(entry.diagnostic)]);
     if(entry.history) queue.push([id,entry.history,true]);
   }
 }
@@ -341,12 +402,34 @@ def cloud_check(groups):
 def compare(job, hub, worker):
     require(hub[:3] == worker[:3], "installation identity")
     points = {}
+    diagnostic = {}
     for p in hub[3]:
+        if "diagnostic" in p:
+            require(p["point"] not in diagnostic and SHA.fullmatch(p["member"]) and p["memberSize"] > 0,
+                    "ambiguous diagnostic report")
+            diagnostic[p["point"]] = p
+            continue
         key = (p["case"], p["alpha"])
         require(key not in points, "ambiguous angle")
         points[key] = p
+    matched = set()
     for local in worker[3]:
         key = (local["case"], local["alpha"])
+        require(key not in matched, "duplicate worker angle")
+        matched.add(key)
+        if "diagnostic" in local:
+            signed = diagnostic.pop(local["point"], None)
+            receipt = local["diagnostic"]
+            require(signed is not None and signed["diagnostic"] == receipt and key not in points
+                    and receipt["kind"] == "retained-progressive-diagnostic" and receipt["version"] == 2
+                    and receipt["executionId"] == job and receipt["failureKind"] == local["failure"]
+                    and receipt["sequence"] == signed["seq"] == local["seq"]
+                    and receipt["pointContentSignature"] == signed["point"] == local["point"]
+                    and receipt["reportContentSignature"] == signed["report"] == local["report"]
+                    and SHA.fullmatch(signed["point"]) and SHA.fullmatch(signed["report"]),
+                    "diagnostic receipt")
+            points[key] = dict(signed, method=local["method"])
+            continue
         p = points[key]
         require("hmac" not in p and all(p[k] == local[k] for k in (
             "upload", "seq", "id", "remote", "rid", "method", "point")), "attempt identity")
@@ -369,6 +452,7 @@ def compare(job, hub, worker):
         require(isinstance(local["hmac"], str) and len(local["hmac"]) >= 32, "missing authentication")
         p["hmac"] = local["hmac"]
         p["receipt"] = r
+    require(not diagnostic and set(points) == matched, "unmatched report")
     return points
 
 
@@ -398,6 +482,14 @@ def scientific(root, state, points):
             require(a.get("method_key") == p["method"] and a.get("converged") is False
                     and not a.get("images") and not a.get("mean_images") and not a.get("video"),
                     "productive or media-bearing angle")
+            if "diagnostic" in p:
+                require(a.get("failure_disposition") == p["diagnostic"]["failureKind"] and a.get("error")
+                        and not a.get("evidence_artifacts")
+                        and all(a.get(k) is None for k in ("cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std",
+                            "force_history", "steady_history", "frame_track", "urans_cycle_certificate",
+                            "aperiodic_mean_certificate", "no_shedding_certificate", "rans_hold_certificate")),
+                        "diagnostic with scientific output")
+                continue
             if a.get("force_history") or a.get("steady_history"):
                 require(p["history"], "history not archived")
             artifacts = a["evidence_artifacts"]
