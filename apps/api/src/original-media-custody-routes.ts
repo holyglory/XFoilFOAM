@@ -158,6 +158,35 @@ export async function registerOriginalMediaCustodyRoutes(
         throw new OriginalMediaCustodyConflict("No original media receipt");
       return receipt;
     };
+    // Read an existing acknowledgement without creating an object or calling it
+    // fresh proof. Retirement must subsequently challenge its exact generation.
+    routes.get(
+      route + "/receipt",
+      { onRequest: guard("fetch") },
+      async (req, reply) => {
+        const owner = owners.get(req);
+        if (!owner) return;
+        if (
+          !paramsSchema.safeParse(req.params).success ||
+          !z.object({}).strict().safeParse(req.query).success
+        )
+          return reply
+            .code(400)
+            .send({ error: "An exact original media identity is required" });
+        try {
+          const receipt = await existing(req, owner);
+          const prepared = await prepareOriginalMediaCustody(
+            access.db,
+            owner,
+            receipt.source,
+          );
+          await locked(owner, receipt.source, prepared, async () => {});
+          return reply.send(receipt);
+        } catch (error) {
+          return fail(reply, error);
+        }
+      },
+    );
     routes.put(
       route,
       { bodyLimit: ORIGINAL_MEDIA_MAX_BYTES, onRequest: guard("push") },

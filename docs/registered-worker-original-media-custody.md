@@ -79,13 +79,31 @@ All endpoints use the existing registered remote-solver authentication and
   file before sending it. The original source header, SHA-256 and generation
   accompany the download. It needs no local worker job, media row or file; the
   retained hub assignment and current registered worker must still qualify.
+- `GET .../:mediaId/receipt` reads the existing immutable acknowledgement for
+  the exact authenticated worker. It creates no object and supplies no fresh
+  cloud proof; retirement follows it with a new `/verify` challenge.
 
-The custody receipt is not a cleanup action. This implementation deletes no
-originals and does not call retirement, retention, media repair or solver code.
-A later cleanup integration must cover every original media row in its exact
-job inventory and obtain fresh proofs before any deletion. Failures retain the
-originals. The parent owns deployment, real Google/HZ validation, cleanup
-integration and any bulk transfer.
+The custody API and its CLI only copy, verify and restore originals. A custody
+receipt alone does not authorize cleanup. Retirement must cover every original
+media row in its exact job inventory and obtain fresh proofs before any deletion.
+The TypeScript
+`retireClosedWorkerJob` consumer now performs those reads, matches raw native
+media paths and scientific point identities, and sends the native peer the
+exact `{receipt,challengeId,readback}` records. Scaled assets cannot replace raw
+originals. It retains EP's failed-job re-verification path and requires accepted
+selected local points for completed jobs, all science acknowledgements and
+archive reclaims, released checkpoints, stable source rows and fresh hub
+authority. Older manual ordinary receipts stay manual; their fresh proof and
+native owner enter the separate retirement intent. Recovery pins the same media
+sources/generations and challenges them again. Preview creates no retirement
+intent or cloud copy. Missing acknowledgements, provisional points or changed
+owners retain the originals.
+
+The existing `retire-worker-job.ts --preview/--apply/--recover/--release` CLI
+automatically uses this consumer; it needs no media paths, tokens or proof
+overrides. The parent owns deployment, real Google/HZ validation and any bulk
+transfer. `docs/worker-original-media-retirement-preflight.sql` is a proposed
+exact-job read-only diagnostic for the parent; it does not prove remote custody.
 
 ## Focused validation
 
@@ -97,4 +115,8 @@ integer range. It verifies all eight original images separately from public
 scaled rows, strict replays, fresh challenges, restoration after source-file
 removal, source/owner/epoch rejection, corrupt or truncated cloud reads and
 lost-generation refusal. These checks do not prove access to a live bucket or
-the real HZ deployment.
+the real HZ deployment. The retirement consumer is exercised with PostgreSQL,
+the registered HTTP API and the native original-media verifier; the science
+peer is isolated in that consumer fixture. The graph also runs EP's three
+archive/re-verification integration cases and all 60 native worker-retirement
+cases, including real local apply and recovery. No live cleanup is performed.

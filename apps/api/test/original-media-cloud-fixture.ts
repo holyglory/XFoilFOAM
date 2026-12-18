@@ -1,4 +1,4 @@
-import type { File, Storage } from "@google-cloud/storage";
+import { CRC32C, type File, type Storage } from "@google-cloud/storage";
 import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { expect } from "vitest";
@@ -30,13 +30,15 @@ export function originalMediaCloudFixture() {
           if (objects.has(options.destination))
             throw Object.assign(Error("already exists"), { code: 412 });
           const bytes = await readFile(path);
+          const checksum = new CRC32C();
+          checksum.update(bytes);
           objects.set(options.destination, {
             bytes,
             metadata: {
               ...options.metadata,
               generation,
               size: String(bytes.length),
-              crc32c: "AAAAAA==",
+              crc32c: checksum.toString(),
             },
           });
         },

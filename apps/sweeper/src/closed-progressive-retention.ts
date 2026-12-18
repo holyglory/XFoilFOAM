@@ -1236,7 +1236,7 @@ function sameScientificPointInventory(current: ScientificPoint[], replayed: Scie
   return canonicalAnalysisJson(withoutPayload(current)) === canonicalAnalysisJson(withoutPayload(replayed));
 }
 
-function isClosedProgressiveNativeOwner(value: unknown): value is ClosedProgressiveNativeOwner {
+export function isClosedProgressiveNativeOwner(value: unknown): value is ClosedProgressiveNativeOwner {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const owner = value as Record<string, unknown>;
   return ["jobs", "job", "lock"].every(key => Array.isArray(owner[key]) &&

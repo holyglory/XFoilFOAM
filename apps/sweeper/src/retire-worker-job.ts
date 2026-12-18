@@ -37,6 +37,7 @@ let route = "local", requests = 0, responses = 0, lastStatus: number | undefined
 const begin = ({ request }: { request: { path: string } }) => {
   ++requests;
   route = request.path.includes("/retention-owner") ? "owner" :
+    request.path.includes("/original-media/") ? "original-media" :
     request.path.includes("/evidence-uploads/") ? "evidence" : "other";
 };
 const headers = ({ response }: { response: { statusCode: number } }) => {

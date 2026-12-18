@@ -1,4 +1,5 @@
 import Fastify from "fastify";
+import type { FastifyRequest, FastifyReply } from "fastify";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
@@ -25,7 +26,11 @@ import { originalMediaCloudFixture } from "./original-media-cloud-fixture";
 import {
   putWorkerOriginalMediaCustody,
   verifyWorkerOriginalMediaCustody,
+  readWorkerOriginalMediaCustody,
 } from "../../sweeper/src/original-media-custody-client";
+import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
+import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
+import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
 
 const client = createClient({ max: 1 });
 const sha = (bytes: string | Buffer) =>
@@ -137,6 +142,24 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
   const cloud = originalMediaCloudFixture();
   const app = Fastify();
   const state = { push: true, fetch: true };
+  const authenticate = async (req: FastifyRequest, reply: FastifyReply) => {
+    const header = req.headers["x-xfoilfoam-solver-token"];
+    const credential =
+      req.headers.authorization?.replace(/^Bearer /, "") ??
+      (typeof header === "string" ? header : "");
+    const [owner] =
+      await db.execute(sql`SELECT id,instance_id,auth_token_hash FROM registered_remote_solvers
+      WHERE id=${body.solverId}::uuid AND auth_token_hash=${sha(credential)} AND revoked_at IS NULL`);
+    if (!owner) {
+      reply.code(401).send({ error: "invalid registered worker" });
+      return null;
+    }
+    return {
+      id: String(owner.id),
+      instanceId: String(owner.instance_id),
+      authTokenHash: String(owner.auth_token_hash),
+    };
+  };
   await registerOriginalMediaCustodyRoutes(app, {
     db,
     store: new ResultMediaObjectStore(
@@ -145,22 +168,9 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
       cloud.storage,
     ),
     permit: async (direction) => state[direction],
-    authenticate: async (req, reply) => {
-      const credential = req.headers.authorization?.replace(/^Bearer /, "");
-      const [owner] =
-        await db.execute(sql`SELECT id,instance_id,auth_token_hash FROM registered_remote_solvers
-        WHERE id=${body.solverId}::uuid AND auth_token_hash=${sha(credential ?? "")} AND revoked_at IS NULL`);
-      if (!owner) {
-        reply.code(401).send({ error: "invalid registered worker" });
-        return null;
-      }
-      return {
-        id: String(owner.id),
-        instanceId: String(owner.instance_id),
-        authTokenHash: String(owner.auth_token_hash),
-      };
-    },
+    authenticate,
   });
+  registerRetentionOwnerRead(app, db, authenticate);
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
   const url = (s: OriginalMediaSource) =>
     `${base}/api/sync/v1/progressive-executions/${job}/original-media/${s.mediaId}`;
@@ -443,6 +453,9 @@ it("uploads and freshly verifies through the real worker client using only its e
           },
         );
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        await expect(
+          readWorkerOriginalMediaCustody(x.db, source),
+        ).rejects.toThrow(/409/);
         const receipt = await putWorkerOriginalMediaCustody(
           x.db,
           root,
@@ -450,9 +463,74 @@ it("uploads and freshly verifies through the real worker client using only its e
           source.mediaId,
         );
         expect(receipt.source).toEqual(source);
+        const acknowledged = await readWorkerOriginalMediaCustody(x.db, source);
+        expect(acknowledged.sourceSha256).toBe(receipt.sourceSha256);
         const fresh = await verifyWorkerOriginalMediaCustody(x.db, receipt);
         expect(fresh.object.generation).toBe(receipt.object.generation);
         expect(fresh.challengeId).toMatch(/^[a-f0-9-]{36}$/);
+        const rows = [
+          ...(await x.db.execute(
+            sql`SELECT * FROM result_media WHERE id=${source.mediaId}::uuid`,
+          )),
+        ] as any[];
+        const files = [
+          {
+            path: source.path.slice(`jobs/${source.executionId}/`.length),
+            sha256: source.sha256,
+            byteSize: source.byteSize,
+          },
+        ];
+        const points = [
+          {
+            attemptId: source.remoteAttemptId,
+            resultId: source.remoteResultId,
+            pointSignature: source.pointSignature,
+          },
+        ];
+        const originalProofs = await prepareWorkerRetirementOriginalMedia(
+          x.db,
+          source.executionId,
+          { rows, files, points, signal: AbortSignal.timeout(30_000) },
+        );
+        expect(originalProofs).toHaveLength(1);
+        expect(originalProofs[0]!.readback.challengeId).toBe(
+          originalProofs[0]!.challengeId,
+        );
+        const prior = originalProofs.map((p) => p.receipt);
+        expect(
+          await prepareWorkerRetirementOriginalMedia(x.db, source.executionId, {
+            rows,
+            prior,
+            signal: AbortSignal.timeout(30_000),
+          }),
+        ).toHaveLength(1);
+        await expect(
+          prepareWorkerRetirementOriginalMedia(x.db, source.executionId, {
+            rows,
+            files: [],
+            points,
+            signal: AbortSignal.timeout(30_000),
+          }),
+        ).rejects.toThrow(/inventory/);
+        await expect(
+          prepareWorkerRetirementOriginalMedia(x.db, source.executionId, {
+            rows,
+            files: [{ ...files[0]!, sha256: sha("scaled presentation") }],
+            points,
+            signal: AbortSignal.timeout(30_000),
+          }),
+        ).rejects.toThrow(/scientific source/);
+        await expect(
+          prepareWorkerRetirementOriginalMedia(x.db, source.executionId, {
+            rows,
+            files,
+            points: [{ ...points[0]!, pointSignature: "f".repeat(64) }],
+            signal: AbortSignal.timeout(30_000),
+          }),
+        ).rejects.toThrow(/scientific source/);
+        await verifyRetirementMediaConsumer(x.db, source, root, (value) => {
+          x.cloud.state.failTail = value;
+        });
         replaceChallenge = true;
         await expect(
           verifyWorkerOriginalMediaCustody(x.db, receipt),

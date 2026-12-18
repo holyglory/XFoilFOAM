@@ -82,7 +82,7 @@ function custodyUrl(base: string, s: OriginalMediaSource) {
 function exactReceipt(
   value: unknown,
   source: OriginalMediaSource,
-  started: number,
+  started?: number,
 ): OriginalMediaCustodyReceipt {
   const r = value as OriginalMediaCustodyReceipt;
   if (
@@ -104,7 +104,8 @@ function exactReceipt(
     r.object.byteSize !== source.byteSize ||
     r.object.mimeType !== source.mimeType ||
     !Number.isFinite(Date.parse(r.object.verifiedAt)) ||
-    Date.parse(r.object.verifiedAt) < started - 60_000 ||
+    (started !== undefined &&
+      Date.parse(r.object.verifiedAt) < started - 60_000) ||
     Date.parse(r.object.verifiedAt) > Date.now() + 60_000
   )
     throw Error(
@@ -118,6 +119,30 @@ async function responseReceipt(response: Response) {
     throw Error(`Original media custody request failed (${response.status})`);
   }
   return readArchiveBrokerResponse(response);
+}
+
+/** Load the immutable hub acknowledgement. This is intentionally not fresh
+ * cloud proof, and cannot create custody for a missing original. */
+export async function readWorkerOriginalMediaCustody(
+  db: DB,
+  source: OriginalMediaSource,
+  signal?: AbortSignal,
+): Promise<OriginalMediaCustodyReceipt> {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
+    throw Error(
+      "Original media acknowledgement requires the registered worker",
+    );
+  originalMediaSource(source);
+  const owner = await registeredWorkerArchiveOwner(db, source.executionId);
+  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/receipt", {
+    redirect: "error",
+    signal: AbortSignal.any([
+      AbortSignal.timeout(10_000),
+      ...(signal ? [signal] : []),
+    ]),
+    headers: { authorization: `Bearer ${owner.authToken}` },
+  });
+  return exactReceipt(await responseReceipt(response), source);
 }
 
 export async function putWorkerOriginalMediaCustody(
@@ -209,6 +234,7 @@ export async function putWorkerOriginalMediaCustody(
 export async function verifyWorkerOriginalMediaCustody(
   db: DB,
   prior: OriginalMediaCustodyReceipt,
+  signal?: AbortSignal,
 ): Promise<OriginalMediaCustodyReceipt & { challengeId: string }> {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Original media verification requires the registered worker");
@@ -225,7 +251,10 @@ export async function verifyWorkerOriginalMediaCustody(
   const response = await fetch(custodyUrl(owner.baseUrl, source) + "/verify", {
     method: "POST",
     redirect: "error",
-    signal: AbortSignal.timeout(10 * 60_000),
+    signal: AbortSignal.any([
+      AbortSignal.timeout(10 * 60_000),
+      ...(signal ? [signal] : []),
+    ]),
     headers: {
       authorization: `Bearer ${owner.authToken}`,
       "content-type": "application/json",
