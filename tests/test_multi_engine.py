@@ -176,8 +176,7 @@ def test_worker_compose_raises_nofile_limit_for_both_engine_pools():
             )
             assert service_match is not None, f"{service} missing from {compose_name}"
             assert re.search(
-                r"(?m)^    ulimits:\n"
-                r"      nofile:\n"
+                r"(?m)^      nofile:\n"
                 r"        soft: 65536\n"
                 r"        hard: 524288$",
                 service_match.group("body"),

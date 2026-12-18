@@ -71,16 +71,20 @@ def store_fixture(tmp_path, monkeypatch):
     store.write_status(JobStatus(job_id="selected", state=JobState.cancelled))
     store.mark_cancelled("selected")
     record_execution_owner(store, "selected")
-    return store
+    # These tests call the worker boundary, so their same-family request must
+    # use the exact identity configured for that worker. EngineIdentity() is
+    # the legacy model default and intentionally remains useful in protocol
+    # mock tests below.
+    return store, settings.engine_identity()
 
 
 def test_worker_control_preserves_native_namespace_and_fence(tmp_path, monkeypatch):
-    store_fixture(tmp_path, monkeypatch)
+    store, engine = store_fixture(tmp_path, monkeypatch)
     def inventory(_store, job_id, *, strict):
         assert job_id == "selected" and strict is True
         return []
     monkeypatch.setattr(JobStore, "job_processes", inventory)
-    result = worker_control.execute_worker_control("inspect", "selected", "selected-pool", EngineIdentity().model_dump(mode="json"))
+    result = worker_control.execute_worker_control("inspect", "selected", "selected-pool", engine.model_dump(mode="json"))
     assert result["owner_matched"] is True
     assert result["receipt"]["namespace_verified"] is True
     assert result["receipt"]["execution_stopped"] is True
@@ -88,11 +92,11 @@ def test_worker_control_preserves_native_namespace_and_fence(tmp_path, monkeypat
 
 
 def test_unreadable_inventory_never_becomes_a_stop_proof(tmp_path, monkeypatch):
-    store_fixture(tmp_path, monkeypatch)
+    store, engine = store_fixture(tmp_path, monkeypatch)
     def unreadable(_store, job_id, *, strict):
         raise PermissionError("isolated unavailable process inventory")
     monkeypatch.setattr(JobStore, "job_processes", unreadable)
-    result = worker_control.execute_worker_control("inspect", "selected", "selected-pool", EngineIdentity().model_dump(mode="json"))
+    result = worker_control.execute_worker_control("inspect", "selected", "selected-pool", engine.model_dump(mode="json"))
     assert result["receipt"]["execution_stopped"] is False
     assert "unavailable process inventory" in result["receipt"]["error"]
 
@@ -120,18 +124,18 @@ def test_worker_control_accepts_a_minimal_never_started_submission_tombstone(tmp
 @pytest.mark.parametrize("mismatch", ["pool", "engine", "namespace"])
 def test_wrong_worker_cannot_reap_another_execution(tmp_path, monkeypatch, mismatch):
     from airfoilfoam import tasks
-    store = store_fixture(tmp_path, monkeypatch)
+    store, engine = store_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(tasks.kill_job_processes, "run", lambda identity: pytest.fail("Foreign execution must not be reaped"))
     pool = "other-pool" if mismatch == "pool" else "selected-pool"
-    engine = EngineIdentity().model_dump(mode="json")
+    requested_engine = engine.model_dump(mode="json")
     if mismatch == "engine":
-        engine["version"] = "2406"
+        requested_engine["version"] = "2406"
     if mismatch == "namespace":
         path = store.job_dir("selected") / ".execution-owner.json"
         owner = json.loads(path.read_text())
         owner["pid_namespace"] = "foreign-namespace"
         path.write_text(json.dumps(owner))
-    result = worker_control.execute_worker_control("reap", "selected", pool, engine)
+    result = worker_control.execute_worker_control("reap", "selected", pool, requested_engine)
     assert result["owner_matched"] is False
 
 
