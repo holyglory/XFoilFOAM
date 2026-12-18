@@ -902,6 +902,8 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     };
     const early = await compact(objects[0]!.attempt, false, false);
     let removed = false, removes = 0, restores = 0, wrongGeneration = false, changedRestore = false, postCloseApplied = 0;
+    let checkpointEnabled = true;
+    const ownerReads: boolean[] = [];
     let duringRestore: (() => Promise<void>) | undefined;
     const nativeOwner = { jobs:["1","2"] as [string,string], job:["1","3"] as [string,string], lock:["1","4"] as [string,string] };
     const backend: ClosedProgressiveBackend = {
@@ -943,7 +945,11 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     };
     const fetcher = vi.spyOn(globalThis,"fetch").mockImplementation(async input => {
       const owner = checkpointOwnerResponse(input);
-      if (owner) return owner;
+      if (owner) {
+        ownerReads.push(new URL(String(input)).searchParams.has("checkpoint"));
+        if (!checkpointEnabled) owner.headers.delete(CHECKPOINT_RETENTION_HEADER);
+        return owner;
+      }
       const upload = new URL(String(input)).pathname.split("/").at(-2);
       const point = objects.find(p => p.upload === upload)!;
       expect(point).toBeDefined();
@@ -1070,6 +1076,21 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/membership or sample changed/);
       changedRestore = false;
       expect(await savedReceipt()).toEqual(saved);
+      const assignment = assignmentSignatures.get(id)!;
+      duringRestore = async () => {
+        duringRestore = undefined;
+        assignmentSignatures.set(id,sha("changed ordinary owner during restore"));
+      };
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/Registered retention owner changed/);
+      assignmentSignatures.set(id,assignment);
+      duringRestore = async () => {
+        duringRestore = undefined;
+        checkpointEnabled = false;
+      };
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/checkpoint checks/);
+      checkpointEnabled = true;
+      expect(await savedReceipt()).toEqual(saved);
+      expect(removes).toBe(1);
       // A writer or reference arriving while the full archives are restored must
       // invalidate the after-read, even though its initial hash was authentic.
       duringRestore = async () => {
@@ -1079,8 +1100,10 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/reference/);
       await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${`jobs/${id}/cases/foil/transient_a0/log.pimpleFoam`}`);
       const restoredBefore = restores;
+      const ownerReadsBefore = ownerReads.length;
       const after = await closedProgressiveJob(db,backend,id,pinned);
       expect(restores-restoredBefore).toBe(4);
+      expect(ownerReads.slice(ownerReadsBefore)).toEqual([false,true,false,true]);
       expect(after.points).toEqual(before.points);
       expect(after.scientificSha256).toBe(saved.scientificSha256);
       expect(after.points.find(p => p.attemptId === objects[1]!.attempt)!.payloadSha256).toBe(snapshot!.original);
@@ -1165,6 +1188,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     let changeAfterRead: "report" | "envelope" | null = null, sawDownload = false;
     let rankMode = false, rankApplied = 0, ordinaryReplay = true, downloads = 0, commandStartedAt = 0;
     let incompleteRankPlan = false, rankPostcheck = true;
+    const legacyCheckpointAssignment = assignmentSignatures.get(id)!;
+    let checkpointAssignment = legacyCheckpointAssignment, checkpointHistorical = false, checkpointEnabled = true;
+    let wrongArchiveGeneration = false, brokenServedSample = false;
+    const checkpointReads: boolean[] = [];
     let rankDigest = sha("terminal ranks " + id);
     let duringRankDownload: (() => Promise<void>) | undefined;
     let duringRankPreview: (() => Promise<void>) | undefined;
@@ -1224,7 +1251,12 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     const routes: string[] = [];
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url,init) => {
       const owner = checkpointOwnerResponse(url);
-      if (owner) return owner;
+      if (owner) {
+        checkpointReads.push(new URL(String(url)).searchParams.has("checkpoint"));
+        if (!checkpointEnabled) owner.headers.delete(CHECKPOINT_RETENTION_HEADER);
+        return Response.json({...await owner.json(),assignmentSignature:checkpointAssignment,historicalRaw:checkpointHistorical},
+          {headers:owner.headers});
+      }
       const path = new URL(String(url)).pathname;
       routes.push(path);
       if (path === `/api/sync/v1/progressive-executions/${id}`) {
@@ -1247,10 +1279,11 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         if (resumeOnDownload) hubState="active";
         if (childBusyAfterFetch) await db.execute(sql`UPDATE sim_jobs SET status='ingesting',ingest_lease_token=${randomUUID()},ingest_lease_expires_at=clock_timestamp()+interval '10 minutes' WHERE id=${child}`);
         return new Response(signed!.upload, {headers: {"content-type":"application/zstd","content-length":String(signed!.upload.length),
-          "x-content-sha256":signed!.remote.storedSha256,"x-gcs-generation":signed!.remote.generation}});
+          "x-content-sha256":signed!.remote.storedSha256,"x-gcs-generation":wrongArchiveGeneration ? "17" : signed!.remote.generation}});
       }
       expect(path.endsWith(sample.path)).toBe(true);
-      return new Response(broken ? "different" : "0.1 0.03", {headers:{"content-length":"8"}});
+      return new Response(broken ? "different" : brokenServedSample && path.startsWith("/api/media/") ? "badbytes" : "0.1 0.03",
+        {headers:{"content-length":"8"}});
     });
     const options = {now:clock,ageMs:1,timeoutMs:3000,keepMedia:true,preserveSolver:directory,...(linked?{linkedContinuation:child+"/"+childCase}:{})};
     try {
@@ -1432,6 +1465,51 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           expect(applied).toBe(1);
           expect((await db.execute(sql`SELECT strip_report ? 'closedTerminalRankScratch' AS present FROM sim_jobs WHERE id=${id}`))[0]!.present).toBe(false);
         };
+        const completedSiblingOptions = {...bound,inspect:true,verifyCompleted:true};
+        const checkpointReadsBefore = checkpointReads.length, downloadsBeforeReplay = downloads;
+        const siblingReplay = await closedProgressiveJob(db,backend,id,completedSiblingOptions);
+        expect(siblingReplay).toMatchObject({points:after.points,scientificSha256:after.scientificSha256,
+          mediaSha256:after.mediaSha256,registeredTerminalPromise:after.registeredTerminalPromise,
+          registeredTerminalPromiseSha256:after.registeredTerminalPromiseSha256,settled:false});
+        expect(siblingReplay.plan.preservedSolver).toEqual(kept);
+        expect(siblingReplay.readbacks).toEqual(after.readbacks.map(read => expect.objectContaining({
+          brokeredUploadId:read.brokeredUploadId,generation:read.generation,
+          storedSha256:read.storedSha256,storedByteSize:read.storedByteSize})));
+        expect(downloads).toBe(downloadsBeforeReplay + 1);
+        // The legacy checkpoint signature remains exact and independent of the
+        // signed terminal envelope. An ordinary-only assertion cannot replace it.
+        expect(legacyCheckpointAssignment).not.toBe(envelope.contentSignature);
+        expect(checkpointReads.slice(checkpointReadsBefore)).toEqual([true,true]);
+        for (const [change,reason] of [
+          [() => { checkpointAssignment = sha("changed legacy checkpoint assignment"); },/checkpoint ownership/],
+          [() => { checkpointHistorical = true; },/Historical raw gateway/],
+          [() => { checkpointEnabled = false; },/checkpoint checks/],
+          [() => { hubState = "active"; },/active ownership/],
+          [() => { hubState = "expired"; },/terminal ownership changed/],
+        ] as const) {
+          duringRankDownload = async () => { duringRankDownload = undefined; change(); };
+          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),reason);
+          checkpointAssignment = legacyCheckpointAssignment; checkpointHistorical = false; checkpointEnabled = true;
+          hubState = "cancelled";
+        }
+        wrongArchiveGeneration = true;
+        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/immutable headers/);
+        wrongArchiveGeneration = false;
+        brokenServedSample = true;
+        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/File route/);
+        brokenServedSample = false;
+        const originalTree = kept.treeSha256;
+        kept.treeSha256 = sha("changed preserved solver tree");
+        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/pinned proof/);
+        kept.treeSha256 = originalTree;
+        for (const field of ["files","bytes","verifiedArchives"] as const) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+            ARRAY['closedProgressiveSiblingFiles',${field}]::text[],'99'::jsonb) WHERE id=${id}`);
+          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/pinned proof/);
+          await restoreReport();
+        }
+        expect(await scientificRows()).toEqual(scientificBefore);
+        expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(originalReport);
         const [compactionSnapshot] = await db.execute(sql`SELECT verification FROM attempt_evidence_storage_events WHERE id=${signedCompaction.event}::uuid`);
         await db.execute(sql`UPDATE attempt_evidence_storage_events SET verification=jsonb_set(
           verification,'{direct,sourceSha256}',to_jsonb(${sha("tampered signed source")}::text)) WHERE id=${signedCompaction.event}::uuid`);

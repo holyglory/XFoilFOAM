@@ -2965,7 +2965,7 @@ def closed_terminal_rank_engine(terminal_rank_pilot, closed_standalone_package, 
              **identity, **helper_binding, "helper": peer["fingerprint"](helper_binding)}
     token = "isolated-rank-sweeper-token-0123456789"
     settings = Settings(_env_file=None, data_dir=pilot.root.parent.parent,
-                        control_plane_token="isolated-api-token-0123456789")
+                        control_plane_token="synthetic-test-only-isolated-rank-api-token-0123456789")
     monkeypatch.setattr(config, "get_settings", lambda: settings)
     monkeypatch.setenv("ENGINE_CONTROL_PLANE_TOKEN", token)
 

@@ -2970,7 +2970,7 @@ def terminal_rank_pilot(request, tmp_path, monkeypatch):
     root = tmp_path / "data/jobs" / job
     case = root / "cases/foil"
     preserve = None if post_close else "cases/foil/transient_a2"
-    settings = Settings(_env_file=None, data_dir=tmp_path / "data", control_plane_token="isolated-custody-fixture")
+    settings = Settings(_env_file=None, data_dir=tmp_path / "data", control_plane_token="synthetic-test-only-isolated-rank-custody-token-0123456789")
     ranks = options.get("ranks", 2)
     client = _FakeStorageClient()
     store = native.EvidenceObjectStore("test-bucket", tmp_path / "canonical-cache", client=client)

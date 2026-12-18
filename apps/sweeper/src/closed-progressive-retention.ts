@@ -2059,7 +2059,8 @@ export async function closedProgressiveJob(
     if (!sibling || sibling.complete !== true || sibling.outcome !== "signed-sibling-working-files" ||
         sibling.planSha256 !== options.expectedPlan || sibling.scientificSha256 !== options.expectedScientificSha256 ||
         sibling.mediaSha256 !== options.expectedMediaSha256 || sibling.preservedSolver?.directory !== options.preserveSolver ||
-        sibling.preservedSolver.linkedContinuation !== undefined || sibling.files !== plan.files ||
+        sibling.preservedSolver.linkedContinuation !== undefined ||
+        canonicalAnalysisJson(sibling.preservedSolver) !== canonicalAnalysisJson(plan.preservedSolver) || sibling.files !== plan.files ||
         sibling.bytes !== plan.bytes || sibling.verifiedArchives !== points.length || !stopValid)
       throw Error("Scientific point evidence differs from the pinned proof");
     completedProof = {kind:"signed-sibling", identity:{
@@ -2247,8 +2248,16 @@ export async function closedProgressiveJob(
     const proofForReadback = completedProof;
     const scienceForReadback = completedScience;
     if (proofForReadback && scienceForReadback) {
-      if (await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
+      // Automatic proof owns the ordinary assignment. Sibling proof keeps its
+      // original terminal authority and the legacy-compatible checkpoint owner.
+      if (proofForReadback.kind === "automatic" &&
+          await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
         throw Error("Registered file owner changed during completed-plan verification");
+      if (proofForReadback.kind === "signed-sibling" &&
+          terminalPromiseSha256(await registeredTerminalPromise(db, id, restoreSignal,
+            Boolean(proofForReadback.identity.registeredTerminalPromise))) !==
+          terminalPromiseSha256(proofForReadback.identity.registeredTerminalPromise))
+        throw Error("Registered terminal ownership changed during completed readback");
       if (await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions) !== checkpointAssignment)
         throw Error("Registered checkpoint ownership changed during completed readback");
       // Restoring every generation can take time. Recheck the live guards,
