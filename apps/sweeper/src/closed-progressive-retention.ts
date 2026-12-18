@@ -287,7 +287,7 @@ async function registeredImages(
   } as unknown as KeptImage));
 }
 
-async function assertWorkingPathsUnreferenced(
+export async function assertWorkingPathsUnreferenced(
   db: DB,
   id: string,
   paths: readonly string[],
@@ -3139,6 +3139,20 @@ export type ClosedWorkingFileReverification = {
   verifiedAt: string;
 };
 
+/** Fence new claims and references only for the short local commit/removal. */
+export async function lockClosedWorkingFileReverification(tx: DB) {
+  const tables = ["sim_jobs","sync_api_settings","sync_sweep_promises","result_attempts","results",
+    "progressive_cfd_attempts","progressive_cfd_budget_extensions","progressive_cfd_evidence",
+    "progressive_worker_reports","progressive_worker_evidence_attempts","progressive_worker_hub_receipts",
+    "progressive_worker_archive_receipts","progressive_worker_archive_reclaims","progressive_worker_evidence_delivery_claims",
+    "sim_urans_requests","sim_precalc_obligation_attempts","sim_precalc_obligations","sim_urans_verify_queue",
+    "result_media","solver_evidence_artifacts","remote_asset_references","field_render_cache",
+    "solver_evidence_incomplete_quarantines","solver_evidence_orphan_quarantines","progressive_historical_raw_archives",
+    "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+    "progressive_cfd_recovery_plans"].sort();
+  await tx.execute(sql`LOCK TABLE ${sql.join(tables.map(table => sql.identifier(table)),sql`, `)} IN SHARE MODE NOWAIT`);
+}
+
 /** Historical manual removal is never relabelled automatic. Reopen every exact
  * remote generation, then atomically register only a separate read receipt.
  * This operation grants no unlink, retirement, continuation or CFD acceptance. */
@@ -3160,16 +3174,7 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
     if (lock) {
       // Fence inserted claims/references too. No cloud I/O is performed while
       // these locks are held; contention leaves all previous receipts intact.
-      const tables = ["sim_jobs","sync_api_settings","sync_sweep_promises","result_attempts","results",
-        "progressive_cfd_attempts","progressive_cfd_budget_extensions","progressive_cfd_evidence",
-        "progressive_worker_reports","progressive_worker_evidence_attempts","progressive_worker_hub_receipts",
-        "progressive_worker_archive_receipts","progressive_worker_archive_reclaims","progressive_worker_evidence_delivery_claims",
-        "sim_urans_requests","sim_precalc_obligation_attempts","sim_precalc_obligations","sim_urans_verify_queue",
-        "result_media","solver_evidence_artifacts","remote_asset_references","field_render_cache",
-        "solver_evidence_incomplete_quarantines","solver_evidence_orphan_quarantines","progressive_historical_raw_archives",
-        "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
-        "progressive_cfd_recovery_plans"].sort();
-      await tx.execute(sql`LOCK TABLE ${sql.join(tables.map(table => sql.identifier(table)),sql`, `)} IN SHARE MODE NOWAIT`);
+      await lockClosedWorkingFileReverification(tx);
     }
     const [row] = await tx.execute(sql`SELECT j.request_payload,j.strip_report->'closedProgressiveFiles' AS saved,
       j.strip_report->'closedWorkingFileRead' AS indexed,

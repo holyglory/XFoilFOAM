@@ -9,4 +9,4 @@ test -x "$python"
 export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
 exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- \
   corepack pnpm --filter @aerodb/sweeper exec vitest run --no-file-parallelism \
-  test/closed-progressive-retention.test.ts -t 'reverifies historical working-file'
+  test/closed-progressive-retention.test.ts -t 'reverifies historical working-file|runs the default sweeper past eight held jobs'

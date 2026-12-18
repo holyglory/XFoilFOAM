@@ -779,7 +779,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },90000);
 
-it("reverifies historical working-file receipts through the real hub, database and native archive reader", async () => {
+it.each(["read","release"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
   const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
   const schema = "reverification_" + randomUUID().replaceAll("-","");
   const connection = createClient({max:1,connection:{search_path:schema+",public"}});
@@ -848,7 +848,17 @@ it("reverifies historical working-file receipts through the real hub, database a
     const generate = (action: string,signed?: unknown) => JSON.parse(execFileSync(python,["-B",
       fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url)),volume,id,action],
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:signed?JSON.stringify(signed):""}).toString());
-    const remote = generate("good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const remote = generate(mode === "release" ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    // The historical non-media plan predates the named-URANS uniform-link
+    // contract. Keep that legacy fixture representable without weakening the
+    // native reader's refusal of unaccounted links. Both rank trees remain.
+    if (mode === "release") await rm(join(volume,"jobs",id,"cases/foil/transient_a0/processor0/1/uniform"));
+    const solverLog = join(volume,"jobs",id,"cases/foil/transient_a0/log.pimpleFoam");
+    const solverLogBytes = await readFile(solverLog);
+    // A supported old plan can have already lost its redundant solver-log
+    // copy. Keep its immutable archive untouched, and test the residual-log
+    // refusal explicitly below rather than teaching the remover to accept it.
+    if (mode === "release") await rm(solverLog);
     const [point] = await fixture(db,id,1,{remote,base});
     generate("bind",point!.signed);
     const envelope = point!.assignment!;
@@ -881,9 +891,12 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
     expect(old.closedProgressiveFiles).not.toHaveProperty("mediaSha256");
     const sourceFile = join(volume,"jobs",id,"cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat");
     expect(existsSync(sourceFile)).toBe(false);
-    const signal = AbortSignal.timeout(90_000);
+    const signal = AbortSignal.timeout(150_000);
     const expected = {plan:old.closedProgressiveFiles.planSha256,epochId:envelope.scope.epochId,campaignId:campaign};
     const verify = (preview = false) => reverifyClosedWorkingFileRead(db,new RetentionFiles(volume,signal),id,expected,signal,preview,10000);
+    const retirementOptions = {signal,volume,timeoutMs:10000};
+    const release = () => retireClosedWorkerJob(db,id,{...retirementOptions,action:"apply",ordinaryPlan:expected.plan});
+    await expect(release()).rejects.toThrow(/settled/);
     const science = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
     const route = `/api/sync/v1/progressive-executions/${id}/historical-raw-archives/retention-owner`;
     const request = (suffix = "") => app.inject({method:"GET",url:route+suffix,headers:{"x-xfoilfoam-solver-token":token}});
@@ -936,6 +949,84 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
     expect(existsSync(sourceFile)).toBe(false);
     expect(await readFile(join(volume,"jobs",id,"cases/foil/transient_a0/0.5/U"),"utf8")).toBe("unarchived original field");
     expect(await readFile(join(volume,id+".tar.zst"))).toHaveLength(remote.storedByteSize);
+    if (mode === "release") {
+      const directory = join(volume,"jobs",id), rank = join(directory,"cases/foil/transient_a0/processor0/1/U");
+      const fence = join(volume,"submissions",id,".submission-accepted.json");
+      const fenceBytes = await readFile(fence);
+      const previewRetirement = () => retireClosedWorkerJob(db,id,{...retirementOptions,action:"preview"});
+      const retained = await report();
+      await writeFile(solverLog,solverLogBytes);
+      await expect(release()).rejects.toThrow(/unidentified job output/);
+      expect(await readFile(solverLog)).toEqual(solverLogBytes);
+      expect(await report()).toEqual(retained);
+      await rm(solverLog);
+      for (const [field,value] of [["restoreSha256",sha("wrong restore")],["ordinaryReceiptSha256",sha("different original")],
+        ["workingReadSha256",sha("wrong read")],["scientificSha256",sha("different science")]] as const) {
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+          ARRAY['closedWorkingFileReverification',${field}]::text[],${JSON.stringify(value)}::jsonb) WHERE id=${id}`);
+        await expect(release()).rejects.toThrow();
+        expect(await readFile(rank,"utf8")).toBe("rank-local field");
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(retained)}::jsonb WHERE id=${id}`);
+      }
+      await db.execute(sql`UPDATE calculation_epochs SET current=false`);
+      await expect(release()).rejects.toThrow(/epoch affirmation/);
+      await db.execute(sql`UPDATE calculation_epochs SET current=true`);
+      fault = "bytes";
+      await expect(release()).rejects.toThrow();
+      fault = null;
+      await db.execute(sql`INSERT INTO progressive_cfd_budget_extensions
+        (unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,source_engine_job_id,
+          source_engine_case_slug,extension_seconds,policy_version,state)
+        VALUES(${randomUUID()},${randomUUID()},${point!.attempt},${sha("held checkpoint")},${id},'foil',900,
+          'progressive-precise-budget-extension-v1','pending')`);
+      await expect(release()).rejects.toThrow(/settled/);
+      await db.execute(sql`DELETE FROM progressive_cfd_budget_extensions`);
+      onDownload = async () => {onDownload=undefined; await db.execute(sql`UPDATE calculation_epochs SET current=false`);};
+      await expect(release()).rejects.toThrow(/epoch affirmation/);
+      await db.execute(sql`UPDATE calculation_epochs SET current=true`);
+      expect(await report()).toEqual(retained);
+      onDownload = async () => {onDownload=undefined; await db.execute(sql`INSERT INTO field_render_cache(storage_key)
+        VALUES(${`jobs/${id}/cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat`})`);};
+      await expect(release()).rejects.toThrow(/reference/);
+      await db.execute(sql`DELETE FROM field_render_cache`);
+      // Rejection may follow a committed intent; its exact authority remains
+      // recoverable and is reused only after a fresh archive read.
+      const planned = await previewRetirement();
+      expect(planned).toMatchObject({job:id,status:"planned"});
+      expect(planned.files).toBeGreaterThan(0);
+      expect(planned.allocatedBytes).toBeGreaterThan(0);
+      // Simulate process loss immediately after the genuine durable authority
+      // commits. A retry must reuse it after another full archive read.
+      let interrupted = false;
+      const crashDb = new Proxy(db,{get(target,key) {
+        if (key !== "transaction") return Reflect.get(target,key);
+        return async (...args: Parameters<DB["transaction"]>) => {
+          const value = await target.transaction(...args);
+          const state = await report() as {workerRetirement?:{state:string}};
+          if (!interrupted && state.workerRetirement?.state === "authorized") {
+            interrupted = true; throw Error("interrupted after durable authorization");
+          }
+          return value;
+        };
+      }});
+      await expect(retireClosedWorkerJob(crashDb,id,{...retirementOptions,action:"apply",ordinaryPlan:expected.plan}))
+        .rejects.toThrow(/interrupted after durable authorization/);
+      expect(interrupted).toBe(true);
+      expect(await readFile(rank,"utf8")).toBe("rank-local field");
+      expect((await report() as {workerRetirement:{state:string}}).workerRetirement.state).toBe("authorized");
+      const readCount = archiveReads;
+      const removed = await release();
+      expect(archiveReads).toBe(readCount+1);
+      expect(removed).toEqual({...planned,status:"removed"});
+      expect(existsSync(directory)).toBe(false);
+      expect(await readFile(fence)).toEqual(fenceBytes);
+      const completed = await report() as {closedProgressiveFiles:unknown;closedWorkingFileReverification:unknown;workerRetirement:{state:string}};
+      expect(completed.closedProgressiveFiles).toEqual(old.closedProgressiveFiles);
+      expect(completed.closedWorkingFileReverification).toEqual(registered.receipt);
+      expect(completed.workerRetirement.state).toBe("removed");
+      expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+      await expect(release()).rejects.toThrow(/already settled/);
+    }
   } finally {
     await app.close(); await connection.sql.end();
     await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS " + schema + " CASCADE"));
@@ -943,7 +1034,7 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
     if (originalRole===undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=originalRole;
   }
-},120000);
+},180000);
 
 it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-owned images and checks every route, legend and working-file reference", async (scenario) => {
   const superseded = scenario === "superseded-urans";
