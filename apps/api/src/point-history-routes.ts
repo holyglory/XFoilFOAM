@@ -24,6 +24,8 @@ import { z } from "zod";
 import { requireAdmin, sessionEmail } from "./admin-auth";
 import { db } from "./db";
 import { assembleAdminSim } from "./services/sim";
+import { registerRetainedAttemptContourRoutes } from "./retained-attempt-contour-routes";
+import { RetainedAttemptContourReadError } from "./retained-attempt-contour-reader";
 
 const listQuerySchema = z.object({
   status: z.enum(POINT_HISTORY_BUCKETS).optional(),
@@ -96,6 +98,7 @@ function sendPointError(reply: FastifyReply, e: unknown): FastifyReply {
 export async function registerPointHistoryRoutes(
   app: FastifyInstance,
 ): Promise<void> {
+  await registerRetainedAttemptContourRoutes(app);
   app.get(
     "/api/admin/point-history",
     { preHandler: requireAdmin },
@@ -155,6 +158,7 @@ export async function registerPointHistoryRoutes(
     "/api/admin/point-history/:id/sim",
     { preHandler: requireAdmin },
     async (req, reply) => {
+      reply.header("cache-control", "private, no-store");
       const params = z.object({ id: z.string().uuid() }).safeParse(req.params);
       if (!params.success)
         return reply.code(400).send({ error: "invalid point id" });
@@ -165,16 +169,22 @@ export async function registerPointHistoryRoutes(
         return reply
           .code(400)
           .send({ error: "an exact resultAttemptId is required" });
-      const sim = await assembleAdminSim(
-        params.data.id,
-        query.data.resultAttemptId,
-      );
-      if (!sim)
-        return reply.code(404).send({
-          error:
-            "the exact stored attempt has no complete coefficient evidence",
-        });
-      return sim;
+      try {
+        const sim = await assembleAdminSim(
+          params.data.id,
+          query.data.resultAttemptId,
+        );
+        if (!sim)
+          return reply.code(404).send({
+            error:
+              "the exact stored attempt has no complete coefficient evidence",
+          });
+        return sim;
+      } catch (error) {
+        if (error instanceof RetainedAttemptContourReadError)
+          return reply.code(error.statusCode).send({ error: error.message });
+        throw error;
+      }
     },
   );
 

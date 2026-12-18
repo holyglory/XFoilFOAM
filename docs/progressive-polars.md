@@ -291,6 +291,60 @@ Verified scan progress survives HTTP failure; overlapping reconciliation shares
 one in-flight owner. All terminal report, delivery, custody and hub receipt checks
 still apply before release. Intake retries normally after reconciliation.
 
+The named terminal-mirror CLI also accepts the separate operator flag
+`--failed-continuation-receipts` with one promise UUID and `--preview` or `--apply`.
+It cannot run in background passes or combine with failed-render or diagnostic
+modes. This lane covers only a stopped, failed, one-angle full-URANS continuation
+at -5 degrees for `c0p1_u90`, `c0p05_u90`, `c0p5_u90` or `c0p5_u30`. The exact
+child case ends in `_am5`; its sole retained finite attempt reports the exact
+missing child `transient` path, infrastructure failure, RANS fidelity, no
+convergence or unsteadiness, and zero solver-active seconds. Histories, physical
+artifacts, media, accepted points and unknown point shapes exclude this lane.
+The 43,200-second continuation override and the separately sealed remaining
+case allocation must match their respective original request fields.
+
+Both worker and hub independently authenticate the live registered owner, sealed
+assignment, sole terminal report, physical stop and existing version-1 retained
+attempt receipt at the same sequence. They compare the complete original point
+and its stored projection, source identities and receipt bytes. A cold hub report
+must pass the existing original-member signature and generation verification;
+the worker original and attempt remain available in full. Existing read limits
+remain in force. Resolving the predecessor's identity proves neither checkpoint
+usability nor physical startup work, and does not require the predecessor and
+child to share a worker.
+
+The authenticated assignment query `failedContinuationReceipts=1` returns
+`terminalReceipt.failedContinuationSetSignature` only after that proof. Its
+`failed-continuation-receipts` hash domain binds the assignment, continuation
+source descriptor, report, stop and full existing receipt; it cannot substitute
+a render or diagnostic signature.
+The worker compares this independently computed hash and rechecks ownership,
+leases, sibling work, competing valid/accepted candidates and artifact absence
+before the existing mirror closure. Under the confirmed boundaries in
+[`security-assumptions.md`](../security-assumptions.md), this changes scheduling
+metadata only: it never
+creates an archive or point, marks ingestion complete, frees storage, changes
+scientific classification, grants a retry or changes a budget.
+
+The same two operator flags can also prove a version-1 retained attempt delivered
+under its original lease when the attempt is a genuinely failed queued RANS
+calculation. The hub alone authenticates its progressive evidence and attempt
+rows, measured paid seconds, full original application digest and receipt time
+against the attempt lease deadline at PostgreSQL timestamp precision. The
+remote-solver worker independently authenticates its full local attempt against
+the original signed report and assignment; hub receipt IDs remain distinct from
+the worker IDs in the receipt's remote fields. Both sides bind the same point,
+signed assignment token, full application digest, original solver-active seconds
+and exact ISO receipt time before comparing receipt-set signatures. Neither
+side permits a current, selected or accepted result. The worker rechecks the
+unchanged owner, receipt, attempt and result-cell row versions, including both
+`xmin` and `ctid`, before closure. A physical stop acknowledgement and receipt
+admission are separate events; an ordinary receipt must meet its attempt lease,
+without being reclassified as storage-only. Storage-only receipts keep their
+existing stricter custody proof; this lane does not create, archive,
+select, classify, retry or clean up anything. Header and body bounds remain in
+force, so an over-limit rejected-render history stays rejected.
+
 A separate authenticated start check verifies the current epoch, campaign stage,
 exact case leases, request, worker identity, admission state and existing transfer
 permissions. Its first authorization has a fixed deadline, bounded by the case and
@@ -326,6 +380,40 @@ rows) retains the previous standby forecast rather than using a cheap partial
 subset. The query excludes geometry, dispatched remote work, uncertain engine
 ownership and durable CPU reservations. Actual admission still rechecks its normal
 ownership, priority, capacity, campaign and storage gates.
+
+Dedicated `remote-solver` deployments have a separate, guarded whole-job
+fallback when only the fleet standby envelope prevents admission. The fleet
+forecast above, including known queued forecasts, is unchanged. The fallback
+considers one candidate serially per pass in the existing recovery and assignment
+order; a disk refusal ends that pass rather than searching for cheaper work.
+Hub deployments and local admission lanes cannot use this fallback.
+
+The engine submission boundary holds the existing global admission lock through
+fresh exposure queries, disk measurement, final authorization/request checks and
+engine acceptance. It prices every local active job and durable CPU reservation
+across owners, including reservations that survive `failed`, `done` or `cancelled`
+status, and retains packaging headroom for stopped work awaiting ingestion.
+Both active and queued scope reads must be complete within 4,096 rows each.
+Unknown queued or active exposure, ambiguous ownership, continuations without an
+exact fresh shape, and incomplete reads deny the fallback. Queued siblings remain
+future work only because every start must cross this same serialized boundary.
+
+Required free bytes are the system floor plus all other active/in-flight growth
+plus the candidate's **entire** `queuedJobReserve`; CPU slots never divide that
+job's cost. An existing submitting reservation counts the candidate once. Usage
+must be strictly below the configured maximum and free bytes must strictly exceed
+the requirement. Exposure is read before sampling free space. Queries and lock
+acquisition have five-second limits, the pre-submit gate has a twenty-second wait
+budget, and disk probes have a five-second budget. A timeout denies admission;
+an unfinished probe keeps its owner until it settles. A normal fleet batch cannot
+switch silently to repeated fallback starts. Lost responses and commit failures
+retain progressive reservations for the existing physical-stop proof path. A
+remote legacy transport failure retains cancellation ownership; absent an engine
+identity, it remains unresolved rather than pretending that no work started.
+
+For example, 158 GiB free with 178.5 GiB active growth and a 20 GiB floor permits
+zero starts even before adding a candidate. Usage of 95.3% independently refuses
+admission at the 95% limit. This fallback does not justify a start in that snapshot.
 
 Assigned worker jobs have their own observation and cancellation path. Ordinary
 orphan recovery and retention cannot clear their ownership. A worker releases its
@@ -1270,6 +1358,110 @@ Production admission and distributed runtime verification remain unfinished.
 
 Stop acknowledgements are persisted immutably against the exact epoch, engine job
 and unit tokens. Unit settlement waits for both this proof and terminal ingestion.
+
+### Explicit recovery after a late hub stop acknowledgement
+
+The operator command `apps/sweeper/src/progressive-worker-late-stop-recovery-cli.ts`
+stores exact historical URANS originals when their previous retained-storage
+request reached the hub before its physical-stop acknowledgement. It is separate
+from ordinary outbox replay and automatic retry. Its only eligible failure text is
+exactly:
+
+```text
+Stopped progressive storage delivery failed (409): Stopped storage requires closed ownership and its exact stop acknowledgement
+```
+
+Use one manifest per execution, with 1..8 exact points. The SD7062/SD7003 recovery
+requires two separate manifests for the six originals, bound to their actual
+signed final reports (844 or 1188); obtain each execution's association from its
+retained records rather than guessing which final report belongs to it. Manifest
+fields are:
+
+```json
+{
+  "version": 1,
+  "executionId": "EXECUTION_UUID",
+  "promiseId": "ORIGINAL_PROMISE_UUID",
+  "assignmentSignature": "ASSIGNMENT_SHA256",
+  "finalReport": {
+    "sequence": null,
+    "reportContentSignature": "FINAL_REPORT_SHA256"
+  },
+  "points": [{
+    "resultId": "ORIGINAL_WORKER_RESULT_UUID",
+    "resultAttemptId": "ORIGINAL_WORKER_ATTEMPT_UUID",
+    "pointContentSignature": "POINT_SHA256",
+    "failedReport": {
+      "sequence": null,
+      "reportContentSignature": "ORIGINAL_FAILED_REPORT_SHA256"
+    }
+  }]
+}
+```
+
+Replace the uppercase strings and both null sequence placeholders with the exact
+stored identities and integer sequences. The failed sequence must be the
+sequence actually recorded in the delivery failure, even when it differs from
+the final sequence. Both sequences must have acknowledged, staged associations
+to the same original result attempt and point signature. Both complete signed
+reports must contain the same physical point, engine identity, mesh version and
+evidence. Missing associations cause refusal; a later sequence alone proves
+nothing. Stored attempts must already be done, solved, valid, converged URANS
+with finite coefficients. This command never changes those classifications.
+
+Run the command in the registered worker environment:
+
+```sh
+pnpm --filter @aerodb/sweeper exec tsx src/progressive-worker-late-stop-recovery-cli.ts --manifest /operator/late-stop.json --dry-run
+```
+
+Dry-run is the default and creates no delivery claim, receipt or requeue. It uses
+the existing authenticated archive broker and the registered assignment GET with
+`lateStopStorageSequences` to authenticate the failed and final hub reports, the
+exact final stop proof, and the hub stop row's actual `acknowledged_at`. That
+timestamp must be strictly later than every selected failure's `updated_at`;
+worker report receipt time and proof `observed_at` cannot substitute for it.
+Timestamp comparison retains database microseconds. Both owners must be closed
+and their promise cancelled, transfers unpaused, and worker registration and
+original submission authorization intact. Active ingestion/delivery/archive
+claims, active unit leases or settlement ownership, foreign ownership and
+pending import conflicts refuse inspection. Existing stopped-storage ownership
+rules still govern admission; later owners and published selections are never
+updated by this operation.
+
+Save exactly the returned `manifest` as the apply manifest, including its
+`dryRun.inspectedAt` and `dryRun.manifestSignature`, and inspect the selection
+before applying:
+
+```sh
+pnpm --filter @aerodb/sweeper exec tsx src/progressive-worker-late-stop-recovery-cli.ts --manifest /operator/late-stop-inspected.json --apply
+```
+
+The inspection expires after five minutes. Apply recomputes its exact state
+signature, then revalidates ownership, both report associations, original
+storage, failure timestamp/count, empty conflict IDs and authenticated hub stop
+before every send. The existing failure count must remain below five. Each send
+consumes one attempt while keeping the original failure sequence and conflict
+state; there is no generic requeue or promise/claim mutation. Only
+`POST /api/sync/v1/retained-progressive-evidence` receives the pinned final source.
+The existing retained admission and worker receipt recorder remain responsible
+for accepting and storing it, and the response must contain the exact
+`storageOnly: true` receipt with no import conflicts. Ordinary `/polars` delivery,
+publication, selected CFD evidence and aerodynamic acceptance are unchanged.
+
+A fresh refusal, malformed receipt, cancellation or deadline stops the remaining
+points, leaves the attempted failure blocked, and produces no forced receipt.
+The entire operation has a two-minute deadline. Earlier authenticated receipts
+may already be stored when a later point is blocked; inspect the per-point
+outcomes and actual receipt history. An uncertain exchange may have stored
+evidence on the hub without returning a receipt, so never edit failure text or
+insert acknowledgements to force another replay. Resolve it through authenticated
+receipt history. These boundaries preserve the confirmed registered-owner,
+immutable-evidence and historical-storage assumptions in
+[security-assumptions.md](../security-assumptions.md).
+
+### Terminal ingestion and settlement
+
 The normal reconciliation pass performs these stop checks even while scheduling is
 paused. Progressive jobs use a separate ingestion path: cancelled final histories
 are retained after a physical-stop proof, omitted angles stay absent, and the legacy

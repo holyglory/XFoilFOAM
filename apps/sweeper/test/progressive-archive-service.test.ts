@@ -59,15 +59,18 @@ it("shares two short waits across an archive claim and stops on lost ownership",
 });
 
 it.each([
-  [undefined, 8],
-  ["1", 1],
-  ["16", 16],
-  ["32", 32],
+  [undefined, undefined, 8],
+  [undefined, "1", 1],
+  [undefined, "16", 16],
+  [undefined, "32", 32],
+  ["2", "32", 2],
+  ["32", "1", 32],
 ] as const)(
-  "uses the configured archive lane count %s",
-  async (configured, expected) => {
+  "uses archive lanes %s with upload limit %s",
+  async (configured, uploads, expected) => {
     vi.useFakeTimers();
-    vi.stubEnv("REMOTE_EVIDENCE_MAX_ACTIVE_UPLOADS_PER_SOLVER", configured);
+    vi.stubEnv("REMOTE_EVIDENCE_ARCHIVE_LANES", configured);
+    vi.stubEnv("REMOTE_EVIDENCE_MAX_ACTIVE_UPLOADS_PER_SOLVER", uploads);
     const channel = notificationFixture();
     const owner = new AbortController();
     const drain = vi.fn().mockResolvedValue(false);
@@ -83,13 +86,19 @@ it.each([
     owner.abort();
     await running;
     expect(channel.unlisten).toHaveBeenCalledTimes(expected);
+    expect(vi.getTimerCount()).toBe(0);
   },
 );
 
-it.each(["", "0", "-1", "1.5", "33", "NaN", "Infinity", "unlimited"])(
-  "rejects invalid archive concurrency %s before claiming work",
-  async (configured) => {
-    vi.stubEnv("REMOTE_EVIDENCE_MAX_ACTIVE_UPLOADS_PER_SOLVER", configured);
+it.each(["", "0", "-1", "1.5", "33", "NaN", "Infinity", "unlimited"].flatMap(configured => [
+  { name: "REMOTE_EVIDENCE_ARCHIVE_LANES", configured },
+  { name: "REMOTE_EVIDENCE_MAX_ACTIVE_UPLOADS_PER_SOLVER", configured },
+]))(
+  "rejects invalid $name=$configured before claiming work",
+  async ({ name, configured }) => {
+    vi.stubEnv("REMOTE_EVIDENCE_ARCHIVE_LANES", undefined);
+    vi.stubEnv("REMOTE_EVIDENCE_MAX_ACTIVE_UPLOADS_PER_SOLVER", "8");
+    vi.stubEnv(name, configured);
     const channel = notificationFixture();
     const drain = vi.fn();
     await expect(
@@ -214,6 +223,57 @@ it("waits for durable retry deadlines without spinning idle lanes", async () => 
   await running;
 });
 
+it("keeps a failed archive lane backed off while a sibling retains its transfer", async () => {
+  vi.useFakeTimers();
+  vi.stubEnv("REMOTE_EVIDENCE_ARCHIVE_LANES", "2");
+  const channel = notificationFixture();
+  const owner = new AbortController();
+  let releaseSlow: () => void = () => {};
+  const slow = new Promise<void>(resolve => { releaseSlow = resolve; });
+  const failure = new Error("isolated archive restoration failure");
+  const reportError = vi.fn();
+  let calls = 0, active = 0, maximum = 0;
+  const drain = vi.fn(async () => {
+    const ordinal = calls++;
+    active++;
+    maximum = Math.max(maximum, active);
+    try {
+      if (ordinal === 0) await slow;
+      else if (ordinal === 1) throw failure;
+      return false;
+    } finally {
+      active--;
+    }
+  });
+  const running = runProgressiveArchiveService(
+    {} as DB, channel.connection, {} as EngineClient, owner.signal,
+    { drain, nextWakeAt: async () => null, reportError },
+  );
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(drain).toHaveBeenCalledTimes(2);
+    expect(reportError.mock.calls).toEqual([[failure]]);
+    expect(active).toBe(1);
+    channel.notify();
+    channel.notify();
+    await vi.advanceTimersByTimeAsync(99);
+    expect(drain).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(drain).toHaveBeenCalledTimes(3);
+    expect(active).toBe(1);
+    expect(maximum).toBe(2);
+    expect(channel.unlisten).not.toHaveBeenCalled();
+    expect(reportError).toHaveBeenCalledOnce();
+  } finally {
+    owner.abort();
+    releaseSlow();
+    await running;
+  }
+  expect(active).toBe(0);
+  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("refills actual delivery lanes while a sibling is slow and drains all owned transfers on shutdown", async () => {
   vi.useFakeTimers();
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
@@ -233,14 +293,20 @@ it("refills actual delivery lanes while a sibling is slow and drains all owned t
   ]);
   const db = { select: () => ({ from: () => ({ where }) }) } as unknown as DB;
   const releases: Array<(result: boolean) => void> = [];
+  const signals: AbortSignal[] = [];
   let active = 0;
   let maximum = 0;
   vi.mocked(deliverNextProgressiveWorkerArchive).mockImplementation(
-    async () => {
+    async (_db, _engine, options) => {
+      if (!options?.signal) throw new Error("Archive delivery cancellation was not supplied");
+      signals.push(options.signal);
       active += 1;
       maximum = Math.max(active, maximum);
       return new Promise<boolean>((resolve) => {
+        let released = false;
         releases.push((result) => {
+          if (released) return;
+          released = true;
           active -= 1;
           resolve(result);
         });
@@ -257,24 +323,36 @@ it("refills actual delivery lanes while a sibling is slow and drains all owned t
   ).then(() => {
     finished = true;
   });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(active).toBe(8);
-  expect(releases).toHaveLength(8);
-  releases[0](true);
-  await vi.advanceTimersByTimeAsync(0);
-  expect(releases).toHaveLength(9);
-  expect(active).toBe(8);
-  channel.notify();
-  channel.notify();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(releases).toHaveLength(9);
-  owner.abort();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(finished).toBe(false);
-  for (const release of releases.slice(1)) release(true);
-  await running;
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(active).toBe(8);
+    expect(releases).toHaveLength(8);
+    expect(signals.every(signal => !signal.aborted)).toBe(true);
+    releases[0](true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(releases).toHaveLength(9);
+    expect(active).toBe(8);
+    channel.notify();
+    channel.notify();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(releases).toHaveLength(9);
+    owner.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+    expect(finished).toBe(false);
+    expect(active).toBe(8);
+    channel.notify();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(releases).toHaveLength(9);
+    expect(finished).toBe(false);
+  } finally {
+    owner.abort();
+    for (const release of releases) release(true);
+    await running;
+  }
   expect(active).toBe(0);
   expect(maximum).toBe(8);
   expect(releases).toHaveLength(9);
   expect(channel.unlisten).toHaveBeenCalledTimes(8);
+  expect(vi.getTimerCount()).toBe(0);
 });

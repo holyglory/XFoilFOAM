@@ -26,6 +26,7 @@ import {
   reconcileRemoteSolverTick,
 } from "../../../apps/sweeper/src/remote-solver";
 import { withRegisteredRoundDatabases } from "./registered-replacement-db-fixture";
+import { engineStorageFixture } from "./engine-storage-fixture";
 
 export async function verifyRegisteredReplacementRound(
   source: DB,
@@ -200,7 +201,9 @@ export async function verifyRegisteredReplacementRound(
       await hub.sql`INSERT INTO sync_sweep_promise_points(promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
       SELECT ${oldPromise},airfoil_id,simulation_preset_revision_id,aoa_deg,'active' FROM sync_sweep_promise_points WHERE promise_id=${replacement.envelope.promiseId}`;
       const calls: PolarRequest[] = [];
+      const storage = engineStorageFixture();
       const engine = {
+        ...storage,
         submitPolar: async (req: PolarRequest) => {
           calls.push(req);
           return {
@@ -387,6 +390,7 @@ export async function verifyRegisteredReplacementRound(
           await Promise.allSettled([round, holder]);
         }
         expect(calls).toEqual([other.envelope.request]);
+        expect(storage.maintenanceDisk).toHaveBeenCalled();
         const get = (id: string) =>
           requests.some(
             (q) =>

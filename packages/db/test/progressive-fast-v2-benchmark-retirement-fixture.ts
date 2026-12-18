@@ -15,6 +15,7 @@ import { launchFastV2Benchmark, readFastV2BenchmarkReport } from "../src/progres
 import { removeFinishedFastV2Benchmark } from "../src/progressive-fast-v2-benchmark-removal";
 import { readProgressiveFitSource } from "../src/progressive-polar-cache";
 import { progressiveBenchmarkAttemptSql } from "../src/progressive-recipe-policy";
+import { releaseResultClaimsForJob } from "../src/result-claim-lifecycle";
 import { refreshPolarClassificationsForJob } from "../src/polar-cache";
 import {
   refreshPolarCompatibilityCache,
@@ -73,10 +74,11 @@ async function inventories(db: DB, scopes: EvidenceInventoryScope[]) {
 
 async function rolledBack(db: DB, verify: (connection: DB) => Promise<void>) {
   const rollback = new Error("Restore isolated benchmark-retirement alternative");
-  await expect(db.transaction(async (transaction) => {
+  const reason = await db.transaction(async (transaction) => {
     await verify(transaction as unknown as DB);
     throw rollback;
-  })).rejects.toBe(rollback);
+  }).catch((failure: unknown) => failure);
+  if (reason !== rollback) throw reason ?? new Error("Benchmark alternative committed unexpectedly");
 }
 
 /** Match the actual refusal, including postgres errors wrapped by Drizzle. */
@@ -102,6 +104,7 @@ async function terminalExecution(
   workId: string,
   benchmark: boolean,
   stopProof: RetirementFixtureInput["executionStopProof"],
+  unclaimedResults = false,
 ) {
   const leases = await claimProgressiveCfdBatch(db, {
     owner: "finished-fast-v2-retirement-fixture",
@@ -235,7 +238,13 @@ async function terminalExecution(
       evidenceSha256: analysisContentHash(payload),
       byteSize: png.byteLength,
     });
-    if (accepted) {
+    if (unclaimedResults) {
+      // The initial read still owns the queue entry. A terminal receipt can
+      // leave an unselected attempt when that claim is later released.
+      expect(cell.status).toBe("queued");
+      expect(cell.simJobId).toBe(job.id);
+      expect(cell.currentResultAttemptId).toBeNull();
+    } else if (accepted) {
       // Selected experiment evidence must stay excluded even if it already
       // occupies its exact result pointer before retirement.
       await db.update(results).set({
@@ -275,8 +284,13 @@ async function terminalExecution(
     await db.execute(sql`UPDATE progressive_cfd_units SET state=${accepted ? "complete" : "gap"},
       lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${lease.id}::uuid`);
   }
+  if (unclaimedResults) {
+    expect(await releaseResultClaimsForJob(db, job.id, ["queued"])).toBe(resultIds.length);
+  }
   return { jobId: job.id, revisionId: job.simulationPresetRevisionId!, leases,
-    rawIds, resultIds, acceptedIds, rejectedIds, archiveIds, blobIds };
+    rawIds, resultIds, acceptedIds, rejectedIds, archiveIds, blobIds,
+    unclaimedResultIds: unclaimedResults ? resultIds : [],
+    selectedAttemptIds: unclaimedResults ? [] : acceptedIds };
 }
 
 /** Called by the registered enrollment DB suite; all retained ownership rolls back. */
@@ -298,10 +312,10 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
     const benchmark = await launchFastV2Benchmark(connection, launchInput);
     const generationIds = [benchmark.currentFastGenerationId, benchmark.fastV2GenerationId];
     const executions: Awaited<ReturnType<typeof terminalExecution>>[] = [];
-    for (const generationId of generationIds) {
+    for (const [index, generationId] of generationIds.entries()) {
       const [work] = await connection.execute(sql`SELECT id FROM progressive_work
         WHERE generation_id=${generationId}::uuid AND stage=2`);
-      executions.push(await terminalExecution(connection, String(work.id), true, input.executionStopProof));
+      executions.push(await terminalExecution(connection, String(work.id), true, input.executionStopProof, index === 0));
     }
     await connection.execute(sql`UPDATE progressive_work SET state='gap',error='Retained benchmark gap'
       WHERE generation_id=ANY(${sql.param(generationIds)}::uuid[]) AND stage=2`);
@@ -319,6 +333,27 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
     const jobs = executions.map(row => row.jobId);
     const rawIds = executions.flatMap(row => row.rawIds);
     const resultIds = executions.flatMap(row => row.resultIds);
+    const unclaimedResultIds = executions.flatMap(row => row.unclaimedResultIds);
+    expect(unclaimedResultIds).toHaveLength(2);
+    expect(executions.flatMap(row => row.selectedAttemptIds)).toHaveLength(1);
+    const unclaimedRows = await connection.execute(sql`SELECT id,status,sim_job_id,engine_job_id,
+      current_result_attempt_id,current_result_interpretation_id,current_canonical_selection_id
+      FROM results WHERE id=ANY(${sql.param(unclaimedResultIds)}::uuid[]) ORDER BY id`);
+    expect(unclaimedRows).toEqual([...unclaimedResultIds].sort().map(id => ({
+      id, status: "pending", sim_job_id: null, engine_job_id: null,
+      current_result_attempt_id: null, current_result_interpretation_id: null, current_canonical_selection_id: null,
+    })));
+    expect((await connection.execute(sql`SELECT status FROM result_attempts
+      WHERE result_id=ANY(${sql.param(unclaimedResultIds)}::uuid[]) ORDER BY status`)).map(row => row.status).sort())
+      .toEqual(["done", "failed"]);
+    expect(await connection.execute(sql`SELECT id FROM result_canonical_selections
+      WHERE result_id=ANY(${sql.param(unclaimedResultIds)}::uuid[])`)).toEqual([]);
+    // The ordinary five-argument inventory must still regard pending rows as
+    // unsettled. Only the exact benchmark proof may supply the narrow exception.
+    const [strictInventory] = await connection.execute<{ inventory: { count: number; unsettled: number } }>(sql`
+      SELECT finished_benchmark_row_inventory('public.results'::regclass,'id'::name,
+        ${sql.param(unclaimedResultIds)}::uuid[],ARRAY[]::text[],true) AS inventory`);
+    expect(strictInventory.inventory).toMatchObject({ count: 2, unsettled: 2 });
     const archiveIds = executions.flatMap(row => row.archiveIds);
     const blobIds = executions.flatMap(row => row.blobIds);
     const versions = await connection.execute<{ id: string; blob_id: string; state: string }>(sql`
@@ -388,7 +423,7 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
     const dry = await removeFinishedFastV2Benchmark(connection, { ...removal, mode: "dry-run" });
     expect(dry).toMatchObject({ ...removal, mode: "dry-run", status: "ready",
       counts: { jobs: jobs.length, resultAttempts: rawIds.length,
-        currentResults: executions.flatMap(row => row.acceptedIds).length } });
+        currentResults: executions.flatMap(row => row.selectedAttemptIds).length } });
     expect(dry.proofHash).toMatch(/^[a-f0-9]{64}$/);
     expect([...dry.retainedGenerationIds].sort()).toEqual([...generationIds].sort());
     expect(dry.retainedPlanRevisionIds).toEqual([plan.id]);
@@ -426,8 +461,11 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
       expect(await campaignState()).toEqual(stateBefore);
       expect(await inventories(connection, scopes)).toEqual(evidenceBefore);
     }
-    const refusedAlternatives: Array<{ name: string; change: SQL; error: RegExp; changedScope?: string }> = [
+    const refusedAlternatives: Array<{ name: string; change: SQL | SQL[]; error: RegExp; changedScope?: string }> = [
       { name: "changed dry-run fact", change: sql`UPDATE sim_campaigns SET priority=priority+1 WHERE id=${removal.campaignId}::uuid`, error: /proof changed/ },
+      { name: "changed pending placeholder", change: sql`UPDATE results SET priority=priority+1 WHERE id=${unclaimedResultIds[0]}::uuid`, error: /proof changed/, changedScope: "results.id" },
+      { name: "pending placeholder outside its exact attempt cell", change: sql`UPDATE results SET aoa_deg=aoa_deg+1000
+        WHERE id=${unclaimedResultIds[0]}::uuid`, error: /unsettled (results|dependency: results)/ },
       { name: "changed retained media", change: sql`UPDATE result_media SET width=width+1 WHERE result_attempt_id=ANY(${sql.param(rawIds)}::uuid[])`, error: /proof changed/, changedScope: "result_media.result_attempt_id" },
       ...versions.map(version => ({
         name: `changed ${version.state} archive member`,
@@ -444,12 +482,48 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
       })),
       { name: "live engine", change: sql`UPDATE sim_jobs SET engine_state='running' WHERE id=${jobs[0]}::uuid`, error: /live, foreign or unresolved/ },
       { name: "active attempt", change: sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL WHERE sim_job_id=${jobs[0]}::uuid`, error: /live, foreign or unresolved/ },
+      { name: "pending result still owned by a terminal job", change: sql`UPDATE results SET sim_job_id=${jobs[0]}::uuid
+        WHERE id=${unclaimedResultIds[0]}::uuid`, error: /unsettled (results|dependency: results)/ },
+      { name: "pending result with a selected attempt", change: sql`UPDATE results SET current_result_attempt_id=${executions[0].acceptedIds[0]}::uuid
+        WHERE id=${executions[0].resultIds[0]}::uuid`, error: /unsettled (results|dependency: results)/ },
+      { name: "canonical selection without current pointers", change: [
+        sql`INSERT INTO result_reducer_versions (reducer_key,reducer_version,build_id,policy_sha256)
+          VALUES (${benchmarkId},'v1','retirement-fixture',${analysisContentHash({})})`,
+        sql`INSERT INTO result_interpretations
+          (result_id,result_attempt_id,reducer_version_id,source,input_evidence_signature,state,regime,cl,cd,cm)
+          SELECT raw.result_id,raw.id,reducer.id,'engine_reported',e.evidence_signature,'accepted','rans_hold',raw.cl,raw.cd,raw.cm
+          FROM result_attempts raw JOIN progressive_cfd_evidence e ON e.result_attempt_id=raw.id
+          CROSS JOIN result_reducer_versions reducer
+          WHERE raw.id=${executions[0].acceptedIds[0]}::uuid AND reducer.reducer_key=${benchmarkId}`,
+        sql`INSERT INTO result_canonical_selections
+          (result_id,result_attempt_id,result_interpretation_id,selection_namespace,reason)
+          SELECT result_id,result_attempt_id,id,${benchmarkId},'Retain an existing selection even without current pointers'
+          FROM result_interpretations WHERE result_attempt_id=${executions[0].acceptedIds[0]}::uuid`,
+      ], error: /unsettled (results|dependency: results)/ },
+      { name: "benchmark evidence reused by another unit", change: sql`INSERT INTO progressive_cfd_evidence_reuses
+        (successor_unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,source_generation_id,source_execution_recipe_id)
+        SELECT ${executions[1].leases[0].id}::uuid,e.attempt_token,e.result_attempt_id,e.evidence_signature,
+          ${generationIds[0]}::uuid,a.execution_recipe_id
+        FROM progressive_cfd_evidence e JOIN progressive_cfd_attempts a ON a.token=e.attempt_token
+        WHERE e.result_attempt_id=${executions[0].acceptedIds[0]}::uuid`,
+        // The generation FK is examined before the execution ownership check.
+        error: /Unsupported benchmark dependency: progressive_generations:progressive_cfd_evidence_reuses\.source_generation_id/ },
+      { name: "pending result owned by a live foreign job", change: sql`WITH owner AS (
+        UPDATE sim_jobs SET status='running',engine_state='running' WHERE id=${ordinary.jobId}::uuid RETURNING id
+      ) UPDATE results SET sim_job_id=owner.id FROM owner WHERE results.id=${unclaimedResultIds[0]}::uuid`,
+        error: /unsettled (results|dependency: results)/ },
+      { name: "live exact-cell job without a result pointer", change: sql`UPDATE sim_jobs
+        SET status='running',engine_state='running',simulation_preset_revision_id=${executions[0].revisionId}::uuid,
+          request_payload=jsonb_set(request_payload,'{aoas}',jsonb_build_array(
+            (SELECT aoa_deg FROM results WHERE id=${unclaimedResultIds[0]}::uuid)))
+        WHERE id=${ordinary.jobId}::uuid`, error: /unsettled (results|dependency: results)/ },
       { name: "foreign campaign plan", change: sql`UPDATE sim_campaigns SET current_plan_revision_id=${plan.id}::uuid WHERE id=${sibling.benchmarkCampaignId}::uuid`, error: /Foreign campaign/ },
       { name: "foreign condition scope", change: sql`UPDATE campaign_condition_scopes SET source_plan_revision_id=${plan.id}::uuid WHERE condition_id=${condition.id}::uuid`, error: /Foreign condition/ },
     ];
     for (const alternative of refusedAlternatives) {
       await rolledBack(connection, async changed => {
-        await changed.execute(alternative.change);
+        for (const change of Array.isArray(alternative.change) ? alternative.change : [alternative.change])
+          await changed.execute(change);
         const changedEvidence = await inventories(changed, scopes);
         const changedState = await campaignState(changed);
         if (alternative.changedScope) {
@@ -493,6 +567,9 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
     const applied = await removeFinishedFastV2Benchmark(connection, { ...removal, mode: "apply", expectedProofHash: dry.proofHash });
     expect(applied).toEqual({ ...dry, mode: "apply", status: "removed" });
     expect(await inventories(connection, scopes)).toEqual(evidenceBefore);
+    expect(await connection.execute(sql`SELECT id,status,sim_job_id,engine_job_id,
+      current_result_attempt_id,current_result_interpretation_id,current_canonical_selection_id
+      FROM results WHERE id=ANY(${sql.param(unclaimedResultIds)}::uuid[]) ORDER BY id`)).toEqual(unclaimedRows);
     expect(await inventories(connection, unrelatedScopes)).toEqual(preservedUnrelated);
     expect(await connection.execute(sql`SELECT id FROM sim_campaigns WHERE id=${removal.campaignId}::uuid`)).toEqual([]);
     for (const table of [
@@ -537,7 +614,7 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
         ids: { plans: [plan.id], generations: expect.arrayContaining(generationIds),
           jobs: expect.arrayContaining(jobs), resultAttempts: expect.arrayContaining(rawIds),
           results: expect.arrayContaining(resultIds), evidenceArchives: [...archiveIds].sort(),
-          evidenceBlobs: [...blobIds].sort() },
+          evidenceBlobs: [...blobIds].sort(), unclaimedPendingResults: [...unclaimedResultIds].sort() },
         dependencies: dry.dependencies, retained: dry.retained } });
     for (const mutation of [
       sql`UPDATE retained_fast_v2_benchmarks SET proof_hash=${"0".repeat(64)} WHERE original_campaign_id=${removal.campaignId}::uuid`,
@@ -563,8 +640,9 @@ export async function verifyFinishedFastV2BenchmarkRetirement(db: DB, input: Ret
 
 async function rolledBackSerializable(db: DB, verify: (connection: DB) => Promise<void>) {
   const rollback = new Error("Restore complete benchmark-retirement fixture, including immutable retained ownership");
-  await expect(db.transaction(async transaction => {
+  const reason = await db.transaction(async transaction => {
     await verify(transaction as unknown as DB);
     throw rollback;
-  }, { isolationLevel: "serializable" })).rejects.toBe(rollback);
+  }, { isolationLevel: "serializable" }).catch((failure: unknown) => failure);
+  if (reason !== rollback) throw reason ?? new Error("Benchmark retirement fixture committed unexpectedly");
 }

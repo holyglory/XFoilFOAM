@@ -1,21 +1,30 @@
 import type { DB } from "@aerodb/db";
+import type { EngineClient } from "@aerodb/engine-client";
 import { drizzle } from "drizzle-orm/pg-proxy";
 import { readFileSync } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_DISK_IDLE_SLOT_RESERVE_BYTES,
   DEFAULT_DISK_JOB_RESERVE_BYTES,
   DEFAULT_DISK_MAX_USED_PCT,
   DEFAULT_DISK_MIN_FREE_BYTES,
+  DISK_ADMISSION_WAIT_MS,
   configuredDiskCapacitySlots,
   diskAdmissionExposureForJobs,
   diskMeasurementFromStatfs,
+  evaluateCandidateDiskAdmission,
   evaluateDiskAdmission,
   isDiskPressureEmergency,
   loadDiskAdmissionExposure,
+  refreshSubmissionDiskAdmission,
+  remoteDiskCandidateAttempted,
+  withRemoteDiskAdmissionPass,
+  type CandidateDiskJob,
+  type CandidateDiskScope,
   type LocalDiskJob,
 } from "../src/disk-admission";
+import { GLOBAL_ADMISSION_WAIT_MS, withGlobalAdmissionPermit } from "../src/submit-lifecycle";
 
 const GIB = 1024 ** 3;
 const config = {
@@ -672,5 +681,352 @@ describe("disk admission", () => {
       free_bytes: 1_433_600,
       used_pct: 65,
     });
+  });
+});
+
+describe("guarded whole-job remote disk decision", () => {
+  function candidate(
+    id = "candidate",
+    fidelity: "precalc" | "full" = "full",
+    totalCases = 2,
+  ): CandidateDiskJob {
+    return {
+      ...exactActiveJob(fidelity, totalCases, 0),
+      id,
+      status: "pending",
+      engineState: null,
+      engineJobId: null,
+      reserved: false,
+    };
+  }
+
+  const measured = (freeBytes: number, usedPct = 80) => ({
+    total_bytes: 3_300 * GIB,
+    free_bytes: freeBytes,
+    used_pct: usedPct,
+  });
+  const scope = (
+    queuedJobs: CandidateDiskJob[] = [candidate()],
+    activeJobs: CandidateDiskJob[] = [],
+  ): CandidateDiskScope => ({ queuedJobs, activeJobs, complete: true });
+
+  it("keeps the fleet forecast intact while considering one complete job", () => {
+    const queued = [candidate(), candidate("later", "full", 20)];
+    const disk = measured(33 * GIB);
+    const fleet = diskAdmissionExposureForJobs([], config, 40, queued);
+    expect(evaluateDiskAdmission(disk, fleet, config).allowed).toBe(false);
+    expect(fleet.idleLocalReservedBytes).toBeGreaterThan(12 * GIB);
+    expect(evaluateCandidateDiskAdmission(disk, scope(queued), "candidate", config))
+      .toMatchObject({ allowed: true, reason: null, requiredFreeBytes: 32 * GIB });
+  });
+
+  it.each([1, 4, 40])("reserves the entire job at %s CPU slots", (slots) => {
+    const job = { ...candidate(), admissionCpuSlots: slots };
+    expect(evaluateCandidateDiskAdmission(measured(32 * GIB + 1), scope([job]), job.id, config))
+      .toMatchObject({ allowed: true, requiredFreeBytes: 32 * GIB });
+    expect(evaluateCandidateDiskAdmission(measured(31 * GIB), scope([job]), job.id, config).allowed)
+      .toBe(false);
+  });
+
+  it.each([
+    { force: false, fallback: false, fidelity: "full", gib: 0.625 },
+    { force: false, fallback: true, fidelity: "precalc", gib: 12 },
+    { force: true, fallback: true, fidelity: "precalc", gib: 3 },
+    { force: true, fallback: false, fidelity: "full", gib: 12 },
+  ])("retains the exact engine fidelity allowance ($force/$fallback/$fidelity)", ({ force, fallback, fidelity, gib }) => {
+    const job = candidate();
+    const payload = job.requestPayload as { engineRequest: Record<string, unknown> };
+    job.requestPayload = { engineRequest: { ...payload.engineRequest,
+      solver: { force_transient: force, transient_fallback: fallback, urans_fidelity: fidelity },
+    } };
+    const required = (20 + gib) * GIB;
+    expect(evaluateCandidateDiskAdmission(measured(required + 1), scope([job]), job.id, config))
+      .toMatchObject({ allowed: true, requiredFreeBytes: required });
+  });
+
+  it("refuses invalid disk and arithmetic bounds", () => {
+    for (const patch of [
+      { total_bytes: 0 }, { total_bytes: NaN }, { free_bytes: Infinity },
+      { free_bytes: -1 }, { free_bytes: 3_301 * GIB },
+      { free_bytes: 0.5 }, { used_pct: NaN }, { used_pct: -1 },
+    ]) expect(evaluateCandidateDiskAdmission({ ...measured(500 * GIB), ...patch }, scope(), "candidate", config).allowed).toBe(false);
+    expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope(), "candidate", { ...config, fullCaseReserveBytes: Infinity }).allowed).toBe(false);
+  });
+
+  it("requires strictly more than the floor plus active growth and the whole candidate", () => {
+    const active = { ...candidate("active", "precalc"), status: "running", engineJobId: "active", reserved: true };
+    const required = (20 + 3 + 12) * GIB;
+    for (const [free, allowed] of [[required - 1, false], [required, false], [required + 1, true]] as const) {
+      expect(evaluateCandidateDiskAdmission(measured(free), scope([candidate()], [active]), "candidate", config))
+        .toMatchObject({ allowed, requiredFreeBytes: required });
+    }
+  });
+
+  it.each([95, 95.3, 98])("refuses %s percent even with ample absolute space", (used) => {
+    expect(evaluateCandidateDiskAdmission(measured(500 * GIB, used), scope(), "candidate", config).allowed)
+      .toBe(false);
+  });
+
+  it("allows zero starts for the supplied 07:51 snapshot, independently of its percentage failure", () => {
+    const active = [
+      { ...candidate("full", "full", 30), completedCases: 1, status: "running", engineJobId: "full", reserved: true },
+      { ...candidate("fast", "precalc", 4), completedCases: 1, status: "running", engineJobId: "fast", reserved: true },
+    ];
+    expect(diskAdmissionExposureForJobs(active, config).activeLocalReservedBytes).toBe(178.5 * GIB);
+    for (const usedPct of [95.3, 94]) {
+      expect(evaluateCandidateDiskAdmission(measured(158 * GIB, usedPct), scope([candidate()], active), "candidate", config))
+        .toMatchObject({ allowed: false, requiredFreeBytes: 210.5 * GIB });
+    }
+  });
+
+  it("counts a committed submitting candidate once and never uses completed growth as its full-job reserve", () => {
+    const job = { ...candidate(), engineState: "submitting", reserved: true };
+    expect(evaluateCandidateDiskAdmission(measured(32 * GIB + 1), scope([], [job]), job.id, config))
+      .toMatchObject({ allowed: true, requiredFreeBytes: 32 * GIB });
+    expect(evaluateCandidateDiskAdmission(measured(100 * GIB), scope([], [{ ...job, completedCases: 1 }]), job.id, config).allowed)
+      .toBe(false);
+    expect(evaluateCandidateDiskAdmission(measured(100 * GIB), scope([job], [job]), job.id, config).allowed)
+      .toBe(false);
+  });
+
+  it.each(["failed", "done", "cancelled"])("retains other %s work without physical stop proof", (status) => {
+    const active = { ...candidate("other-owner"), status, engineJobId: "other-owner", reserved: true };
+    expect(evaluateCandidateDiskAdmission(measured(40 * GIB), scope([candidate()], [active]), "candidate", config))
+      .toMatchObject({ allowed: false, requiredFreeBytes: 44 * GIB });
+  });
+
+  it("keeps final packaging headroom after CPU ownership stops", () => {
+    const stopped = { ...candidate("packaging"), status: "done", completedCases: 2, engineJobId: "packaging" };
+    expect(evaluateCandidateDiskAdmission(measured(38 * GIB), scope([candidate()], [stopped]), "candidate", config))
+      .toMatchObject({ allowed: false, requiredFreeBytes: 38 * GIB });
+  });
+
+  it.each([0, 2_048, 4_095])("refuses an unknown queued sibling at index %s", (index) => {
+    const queued = Array.from({ length: 4_096 }, (_, i) => candidate(`queued-${i}`, "precalc", 1));
+    queued[index] = { ...queued[index], requestPayload: null };
+    expect(evaluateCandidateDiskAdmission(measured(2_000 * GIB), scope(queued), queued[index === 0 ? 1 : 0].id, config).allowed)
+      .toBe(false);
+  });
+
+  it("refuses incomplete reads, overflow, duplicate identities and missing candidates", () => {
+    const complete = scope();
+    for (const changed of [
+      { ...complete, complete: false },
+      scope([candidate(), ...Array.from({ length: 4_096 }, (_, i) => candidate(`queued-${i}`))]),
+      scope([candidate()], Array.from({ length: 4_097 }, (_, i) => ({ ...candidate(`active-${i}`), status: "running", engineJobId: `active-${i}`, reserved: true }))),
+      scope([candidate(), candidate()]),
+      scope([candidate("unrelated")]),
+    ]) expect(evaluateCandidateDiskAdmission(measured(2_000 * GIB), changed, "candidate", config).allowed).toBe(false);
+  });
+
+  it("refuses unknown ownership anywhere in the local scope", () => {
+    for (const patch of [
+      { admissionCpuSlots: 0 }, { admissionCpuSlots: Number.NaN },
+      { engineState: "submission_identity_conflict" }, { engineState: "submission_cancel_pending" },
+      { engineJobId: "unexplained-engine-owner" }, { reserved: true },
+    ]) {
+      expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope([candidate(), { ...candidate("sibling"), ...patch }]), "candidate", config).allowed)
+        .toBe(false);
+    }
+    const unknownActive = { ...candidate("active"), status: "running", reserved: true };
+    expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope([candidate()], [unknownActive]), "candidate", config).allowed)
+      .toBe(false);
+  });
+
+  it("preserves conflicting fidelity hints at their maximum", () => {
+    const job = candidate("candidate", "precalc");
+    job.requestPayload = { ...(job.requestPayload as object), uransFidelity: "full" };
+    expect(evaluateCandidateDiskAdmission(measured(32 * GIB + 1), scope([job]), job.id, config))
+      .toMatchObject({ allowed: true, requiredFreeBytes: 32 * GIB });
+    expect(evaluateCandidateDiskAdmission(measured(24 * GIB), scope([job]), job.id, config).allowed).toBe(false);
+  });
+
+  it("refuses an engine request bound to a different stable execution id", () => {
+    const job = candidate();
+    const payload = job.requestPayload as { engineRequest: Record<string, unknown> };
+    job.requestPayload = { engineRequest: { ...payload.engineRequest, execution_id: "different-job" } };
+    expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope([job]), job.id, config).allowed).toBe(false);
+    expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope([candidate("first"), job]), "first", config).allowed).toBe(false);
+  });
+
+  it("refuses malformed, over-cap, partial and continuation requests rather than discounting them", () => {
+    const job = candidate();
+    const request = (job.requestPayload as { engineRequest: Record<string, unknown> }).engineRequest;
+    for (const patch of [
+      { aoa: { angles: [0, 0] } }, { aoa: { angles: Array(2) } },
+      { aoa: { angles: Array.from({ length: 1_025 }, (_, i) => i) } },
+      { speeds: [] }, { speeds: [0] }, { chord_lengths: [Infinity] },
+      { continue_from: { engine_job_id: "old", case_slug: "a0" } },
+      { budget_override_s: 0 }, { corrective_tail_periods: 2 },
+      { solver: { force_transient: "false", transient_fallback: false } },
+    ]) {
+      const changed = { ...job, requestPayload: { engineRequest: { ...request, ...patch } } };
+      expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope([changed]), changed.id, config).allowed).toBe(false);
+      expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope([candidate("first"), changed]), "first", config).allowed).toBe(false);
+    }
+    expect(evaluateCandidateDiskAdmission(measured(500 * GIB), scope([{ ...job, totalCases: 3 }]), job.id, config).allowed).toBe(false);
+  });
+
+  it("retains the exact request-array cap even when the complete oversized job would fit", () => {
+    for (const [cases, allowed] of [[1_024, true], [1_025, false]] as const) {
+      const job = candidate("candidate", "precalc", cases);
+      const payload = job.requestPayload as { engineRequest: Record<string, unknown> };
+      job.requestPayload = { engineRequest: { ...payload.engineRequest,
+        aoa: { angles: Array.from({ length: cases }, (_, index) => index / 100) },
+      } };
+      expect(evaluateCandidateDiskAdmission(measured(2_000 * GIB, 40), scope([job]), job.id, config).allowed).toBe(allowed);
+    }
+  });
+});
+
+describe("fresh submission disk proof", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  const disk = { total_bytes: 330 * GIB, free_bytes: 33 * GIB, used_pct: 90 };
+
+  function fixture() {
+    for (const [name, value] of Object.entries({
+      SWEEPER_DISK_MAX_USED_PCT: "95", SWEEPER_DISK_MIN_FREE_GIB: "20",
+      SWEEPER_DISK_JOB_RESERVE_GIB: "40", SWEEPER_DISK_IDLE_SLOT_RESERVE_GIB: "30",
+      SWEEPER_DISK_RANS_CASE_RESERVE_GIB: "0.3125", SWEEPER_DISK_PRECALC_CASE_RESERVE_GIB: "1.5",
+      SWEEPER_DISK_FULL_CASE_RESERVE_GIB: "6",
+    })) vi.stubEnv(name, value);
+    const job: CandidateDiskJob = {
+      ...exactActiveJob("full", 2, 0), id: "candidate", status: "pending",
+      engineState: null, engineJobId: null, reserved: false,
+    };
+    const events: string[] = [];
+    const read = vi.fn(async (query: string) => {
+      events.push("exposure");
+      if (query.includes('from "sweeper_state"')) return { rows: [[40, 0]] };
+      expect(query).toContain('from "sim_jobs"');
+      return query.includes("jsonb_build_object")
+        ? { rows: [[job.totalCases, 0, job.admissionCpuSlots, job.requestPayload]] }
+        : { rows: [] };
+    });
+    const execute = vi.fn(async () => {
+      events.push("scope");
+      return [{ ...job, active: false }];
+    });
+    const db = new Proxy(drizzle(read), {
+      get(target, key) { return key === "execute" ? execute : Reflect.get(target, key); },
+    }) as unknown as DB;
+    const maintenanceDisk = vi.fn(async () => {
+      events.push("measurement");
+      return disk;
+    });
+    const engine = { maintenanceDisk } as unknown as EngineClient;
+    return { db, job, engine, maintenanceDisk, events, read };
+  }
+
+  it("loads the complete scope and growth before sampling free bytes", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const f = fixture();
+    expect(await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id)).toMatchObject({ allowed: true });
+    expect(f.events).toContain("scope");
+    expect(f.events).toContain("exposure");
+    expect(f.events.at(-1)).toBe("measurement");
+    expect(f.events.lastIndexOf("exposure")).toBeLessThan(f.events.indexOf("measurement"));
+    expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the hub's fleet policy when only one job would fit", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+    const f = fixture();
+    expect(await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id)).toMatchObject({ allowed: false });
+    expect(f.events).not.toContain("scope");
+  });
+
+  it("denies an incomplete exposure read before starting a disk probe", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const f = fixture();
+    f.read.mockRejectedValueOnce(new Error("exposure query unavailable"));
+    expect(await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id)).toMatchObject({ allowed: false });
+    expect(f.maintenanceDisk).not.toHaveBeenCalled();
+  });
+
+  it("spends at most one whole-job decision in the remote fallback pass", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const f = fixture();
+    await withRemoteDiskAdmissionPass(true, async () => {
+      expect(remoteDiskCandidateAttempted()).toBe(false);
+      expect(await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id)).toMatchObject({ allowed: true });
+      expect(remoteDiskCandidateAttempted()).toBe(true);
+      expect(await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id)).toMatchObject({ allowed: false });
+    });
+    expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+    expect(remoteDiskCandidateAttempted()).toBe(false);
+  });
+
+  it("does not silently turn an ordinary fleet pass into candidate starts", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const f = fixture();
+    await withRemoteDiskAdmissionPass(false, async () => {
+      expect(await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id)).toMatchObject({ allowed: false });
+      expect(remoteDiskCandidateAttempted()).toBe(false);
+    });
+  });
+
+  it("times out a slow probe, holds its ownership, and never authorizes its late result", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const f = fixture();
+    let release!: (value: typeof disk) => void;
+    const slow = new Promise<typeof disk>(resolve => { release = resolve; });
+    f.maintenanceDisk.mockImplementationOnce(() => slow);
+    const first = refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id);
+    try {
+      await vi.waitFor(() => expect(f.maintenanceDisk).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(DISK_ADMISSION_WAIT_MS + 1);
+      const refused = await first;
+      expect(refused).toMatchObject({ allowed: false });
+      expect(refused.reason).toContain("timed out");
+      const overlapping = await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id);
+      expect(overlapping).toMatchObject({ allowed: false });
+      expect(overlapping.reason).toContain("in flight");
+      expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+      release(disk);
+      await slow;
+      expect(refused.allowed).toBe(false);
+      // Only a new call after the old probe has actually settled can measure.
+      expect(await refreshSubmissionDiskAdmission(f.db, f.engine, f.job.id)).toMatchObject({ allowed: true });
+      expect(f.maintenanceDisk).toHaveBeenCalledTimes(2);
+    } finally {
+      release(disk);
+      await first;
+    }
+  });
+
+  it("does not start a late permit transaction after its pooled-connection deadline", async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    let resumed: Promise<unknown> | undefined;
+    const execute = vi.fn();
+    const transaction = vi.fn((work: (connection: DB) => Promise<unknown>) => {
+      resumed = barrier.then(() => work({ execute } as unknown as DB));
+      return resumed;
+    });
+    const operation = vi.fn(async () => "unexpected engine acceptance");
+    const pending = withGlobalAdmissionPermit(
+      { transaction } as unknown as DB, "candidate", "local", {} as never, operation,
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(GLOBAL_ADMISSION_WAIT_MS + 1);
+      expect(await pending).toMatchObject({ kind: "check_failed", error: expect.stringContaining("timed out") });
+      expect(operation).not.toHaveBeenCalled();
+      release();
+      await resumed;
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(execute).not.toHaveBeenCalled();
+      expect(operation).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await resumed;
+      await pending;
+    }
   });
 });

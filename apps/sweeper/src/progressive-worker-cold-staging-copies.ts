@@ -767,7 +767,7 @@ function wireQuery(query: SQL): WireQuery {
   });
   return { text: built.sql, params: built.params };
 }
-function localQuery(query: WireQuery): SQL {
+export function localQuery(query: WireQuery): SQL {
   return sql.join(
     query.text.split(/(\0\d+\0)/).map((part) => {
       if (!part.startsWith("\0")) return sql.raw(part);
@@ -1026,6 +1026,16 @@ export async function prepareHistoricalWorkerStagingPageInWorker(
   sequence: number,
   expires: number,
 ): Promise<PreparedPage | null> {
+  return withHistoricalStagingReadDatabase(expires, (db) =>
+    prepareHistoricalWorkerStagingPage(db, job, sequence, expires));
+}
+
+/** Execute-only RPC retains the caller's pool, connection limits and SQL policy.
+ * Shared by preparation children; it never constructs an environment DB. */
+export async function withHistoricalStagingReadDatabase<T>(
+  expires: number,
+  work: (db: DB) => Promise<T>,
+): Promise<T> {
   const port = coldPreparationPort();
   if (!port) throw new Error("Cold preparation requires its isolated process");
   let id = 0;
@@ -1060,7 +1070,7 @@ export async function prepareHistoricalWorkerStagingPageInWorker(
     },
   } as unknown as DB;
   try {
-    return await prepareHistoricalWorkerStagingPage(db, job, sequence, expires);
+    return await work(db);
   } finally {
     port.off("message", reply);
   }

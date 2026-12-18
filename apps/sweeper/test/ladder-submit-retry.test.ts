@@ -34,7 +34,7 @@ import {
   type PolarRequest,
 } from "@aerodb/engine-client";
 import { and, eq, inArray, sql as dsql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   type LadderSubmitOwner,
@@ -519,6 +519,55 @@ afterAll(async () => {
 });
 
 describe.sequential("durable final-verification submit retry", () => {
+  it.each([
+    { freeGiB: 26, usedPct: 90, allowed: false },
+    { freeGiB: 27, usedPct: 90, allowed: false },
+    { freeGiB: 2_000, usedPct: 40, allowed: true },
+    { freeGiB: 100, usedPct: 95, allowed: false },
+  ])("keeps local final verification on its fleet guard ($freeGiB GiB, $usedPct%)", async ({ freeGiB, usedPct, allowed }) => {
+    const [state] = await db.select({ enabled: sweeperState.enabled, cpuSlots: sweeperState.cpuSlots,
+      maxConcurrentJobs: sweeperState.maxConcurrentJobs }).from(sweeperState).where(eq(sweeperState.id, 1));
+    try {
+      vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+      vi.stubEnv("SWEEPER_DISK_MAX_USED_PCT", "95");
+      vi.stubEnv("SWEEPER_DISK_MIN_FREE_GIB", "20");
+      vi.stubEnv("SWEEPER_DISK_FULL_CASE_RESERVE_GIB", "6");
+      vi.stubEnv("SWEEPER_DISK_IDLE_SLOT_RESERVE_GIB", "30");
+      await db.update(sweeperState).set({ enabled: true, cpuSlots: 40, maxConcurrentJobs: 40 }).where(eq(sweeperState.id, 1));
+      const owner = await createOwner("verify", "running");
+      const jobId = await composeJob(owner);
+      const [job] = await db.select({ payload: simJobs.requestPayload }).from(simJobs).where(eq(simJobs.id, jobId));
+      const payload = job.payload as { aoas: number[] };
+      const request: PolarRequest = {
+        execution_id: jobId, airfoil: { name: `${PREFIX}-airfoil` },
+        chord_lengths: [CHORD], speeds: [20], aoa: { angles: payload.aoas },
+        solver: { force_transient: true, transient_fallback: false, urans_fidelity: "full" },
+        resources: { cpu_budget: 1, case_concurrency: 1 },
+      };
+      await db.update(simJobs).set({ admissionCpuSlots: 1, completedCases: 0,
+        requestPayload: { ...payload, engineRequest: request },
+      }).where(eq(simJobs.id, jobId));
+      const priorEvidence = await db.select().from(resultAttempts).where(eq(resultAttempts.resultId, owner.precalcResultId!));
+      const submitPolar = vi.fn(async (): Promise<JobStatus> => ({ job_id: jobId, state: "pending", total_cases: 1, completed_cases: 0 }));
+      const maintenanceDisk = vi.fn(async () => ({ total_bytes: 3_300 * 1024 ** 3,
+        free_bytes: freeGiB * 1024 ** 3, used_pct: usedPct }));
+      const outcome = await submitPendingJobWithLifecycleGuard({
+        db, jobId, engine: { submitPolar, maintenanceDisk } as unknown as EngineClient,
+        admissionLane: "local", campaignId: null, request,
+        connectionErrorPrefix: "connection: ", submitErrorPrefix: "full ladder submit: ",
+        ladderSubmitOwner: owner.submitOwner,
+      });
+      expect(outcome.kind).toBe(allowed ? "submitted" : "lifecycle_stopped");
+      expect(maintenanceDisk).toHaveBeenCalledTimes(1);
+      expect(submitPolar).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      expect(await db.select().from(resultAttempts).where(eq(resultAttempts.resultId, owner.precalcResultId!))).toEqual(priorEvidence);
+      await expectNoSolverEvidence([jobId]);
+    } finally {
+      if (state) await db.update(sweeperState).set(state).where(eq(sweeperState.id, 1));
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("MUST-CATCH: an explicit full request cannot own a direct solver job", async () => {
     const owner = await createOwner("request", "running");
 

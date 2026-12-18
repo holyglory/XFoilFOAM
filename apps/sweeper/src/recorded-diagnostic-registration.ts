@@ -20,6 +20,7 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const GENERATION = /^[1-9][0-9]{0,19}$/;
 const SOURCE_TIME = /^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+const PARTIAL_CLASSIFIER_VERSION = "fidelity-ladder-v9";
 // Preserve the existing recovery path's limits; this route grants no larger window.
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_FRAMES = 220;
@@ -70,6 +71,8 @@ export interface RecordedDiagnosticRegistrationPlan {
 
 interface Context {
   attemptSource: string;
+  partialQueued: boolean;
+  classification: unknown;
   archiveId: string;
   manifestSha256: string;
   manifestByteSize: number;
@@ -111,9 +114,9 @@ function validateOptions(opts: RecordedDiagnosticRegistrationOptions): void {
 /** A failed ingestion retains its queued origin. That label alone grants no
  * authority: authenticate the exact finished progressive owner and stop proof,
  * and retain every locked owner row in the preview/apply structural digest. */
-async function loadQueuedOwner(tx: DB, opts: RecordedDiagnosticRegistrationOptions): Promise<Record<string, unknown>> {
+async function loadQueuedOwner(tx: DB, opts: RecordedDiagnosticRegistrationOptions, partialQueued: boolean): Promise<Record<string, unknown>> {
   const owners = await tx.execute(sql`
-    SELECT ${attemptDigestColumns(sql`a`, true)}, evidence.evidence_signature,
+    SELECT a.aoa_deg,a.engine_case_slug,j.id AS sim_job_id,${attemptDigestColumns(sql`a`, true)}, evidence.evidence_signature,
       stopped.proof,stopped.proof_signature,j.engine_job_id,
       jsonb_build_object('evidence',to_jsonb(evidence),'execution',to_jsonb(execution),
         'unit',to_jsonb(unit),'work',to_jsonb(work),'generation',to_jsonb(generation),
@@ -133,6 +136,9 @@ async function loadQueuedOwner(tx: DB, opts: RecordedDiagnosticRegistrationOptio
       AND execution.outcome='failed' AND execution.finished_at IS NOT NULL
       AND execution.active_seconds>0 AND execution.active_seconds<'Infinity'::float8
       AND unit.state='gap' AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
+      ${partialQueued ? sql`AND j.status='done' AND j.engine_state='completed' AND j."ingestedAt" IS NOT NULL
+        AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
+        AND j.engine_job_id=a.engine_job_id` : sql``}
       AND j.request_payload#>>'{progressive,executionId}'=j.id::text
       AND j.request_payload#>>'{progressive,epochId}'=epoch.id::text
       AND j.request_payload#>>'{progressive,generationId}'=generation.id::text
@@ -150,13 +156,29 @@ async function loadQueuedOwner(tx: DB, opts: RecordedDiagnosticRegistrationOptio
   try { validateProgressiveExecutionStopProof(proof); }
   catch { refused("queued origin requires a verified execution-stop proof"); }
   if (proof.job_id !== owner.engine_job_id || proof.ownership_basis === "never_started_cancellation_fence" ||
+      (partialQueued && proof.ownership_basis !== "recorded_execution_namespace") ||
       analysisContentHash(proof) !== owner.proof_signature)
     refused("queued origin execution-stop identity or signature changed");
-  return owner.identity as Record<string, unknown>;
+  if (!partialQueued) return owner.identity as Record<string, unknown>;
+  const receipts = await tx.execute(sql`
+    SELECT jsonb_build_object('receipt',to_jsonb(receipt),'report',to_jsonb(report),'source',to_jsonb(source)) AS identity
+    FROM progressive_remote_evidence_receipts receipt
+    JOIN progressive_remote_reports report ON report.sim_job_id=receipt.sim_job_id AND report.sequence=receipt.sequence
+    JOIN progressive_remote_report_sources source ON source.sim_job_id=receipt.sim_job_id
+      AND source.sequence=receipt.sequence AND source.point_content_signature=receipt.point_content_signature
+      AND source.aoa_deg=${owner.aoa_deg}
+      AND source.case_slug IS NOT DISTINCT FROM ${owner.engine_case_slug}
+    WHERE receipt.sim_job_id=${owner.sim_job_id}::uuid AND receipt.result_attempt_id=${opts.attemptId}::uuid
+      AND receipt.storage_only IS FALSE
+    FOR SHARE OF receipt,report,source
+  `);
+  if (receipts.length !== 1) refused("partial completed URANS requires one exact non-storage progressive receipt for the failed angle");
+  return { ...(owner.identity as Record<string, unknown>), progressiveReceipt: receipts[0].identity };
 }
 
 /** Database only. Never fetch, read files, render, or upload while holding these
- * short locks. Absence of a quality row is required, never repaired here. */
+ * short locks. The established failed-job path requires no quality row; the
+ * partial completed-job path locks one exact rejected attempt verdict. */
 async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions): Promise<Context> {
   await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
   await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
@@ -164,6 +186,8 @@ async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions):
   const rows = await tx.execute(sql`
     SELECT a.source AS "attemptSource", archive.id AS "archiveId", manifest.sha256 AS "manifestSha256", manifest.byte_size::float8 AS "manifestByteSize",
       b.bundled_file_count AS "bundledFileCount",
+      (quality.id IS NOT NULL) AS "partialQueued",
+      to_jsonb(quality) AS classification,
       encode(sha256(convert_to(to_jsonb(revision)::text,'UTF8')),'hex') AS "setupSha256",
       encode(sha256(convert_to(jsonb_build_array(a.id,r.id,a.engine_job_id,a.engine_case_slug,a.method_key,
         a.simulation_preset_revision_id,a.aoa_deg,a.cl,a.cd,a.cm,b.generation,b.stored_sha256,b.manifest_sha256,
@@ -187,6 +211,7 @@ async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions):
     JOIN result_attempts a ON a.id=${opts.attemptId}::uuid AND a.result_id=r.id AND a.airfoil_id=r.airfoil_id
       AND a.bc_id IS NOT DISTINCT FROM r.bc_id AND a.aoa_deg=r.aoa_deg
       AND a.simulation_preset_revision_id=r.simulation_preset_revision_id
+    LEFT JOIN result_classifications quality ON quality.result_attempt_id=a.id
     JOIN simulation_preset_revisions revision ON revision.id=a.simulation_preset_revision_id
     JOIN airfoils foil ON foil.id=a.airfoil_id AND foil."archivedAt" IS NULL AND foil."deletedAt" IS NULL
     JOIN sim_jobs j ON j.id=a.sim_job_id AND j.request_payload->'setupSnapshot'=revision.snapshot
@@ -222,18 +247,53 @@ async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions):
       AND manifest.solver_runtime_build_id IS NOT DISTINCT FROM a.solver_runtime_build_id
     WHERE r.id=${opts.resultId}::uuid AND r.current_result_attempt_id IS DISTINCT FROM a.id
       AND a.status='failed' AND NOT a.valid_for_polar AND a.unsteady
-      AND (a.source='solved' OR (a.source='queued' AND r.status='pending' AND r.current_result_attempt_id IS NULL
-        AND a.cl>'-Infinity'::float8 AND a.cl<'Infinity'::float8
-        AND a.cd>'-Infinity'::float8 AND a.cd<'Infinity'::float8
-        AND a.cm>'-Infinity'::float8 AND a.cm<'Infinity'::float8
-        AND j.status='failed' AND j.engine_state='failed' AND j."ingestedAt" IS NOT NULL
-        AND j.engine_job_id=a.engine_job_id))
+      AND (
+        (quality.id IS NULL AND (a.source='solved' OR (a.source='queued' AND r.status='pending' AND r.current_result_attempt_id IS NULL
+          AND a.cl>'-Infinity'::float8 AND a.cl<'Infinity'::float8
+          AND a.cd>'-Infinity'::float8 AND a.cd<'Infinity'::float8
+          AND a.cm>'-Infinity'::float8 AND a.cm<'Infinity'::float8
+          AND j.status='failed' AND j.engine_state='failed' AND j."ingestedAt" IS NOT NULL
+          AND j.engine_job_id=a.engine_job_id)))
+        OR
+        (quality.id IS NOT NULL AND a.source='queued' AND r.source='queued' AND r.status='pending' AND r.current_result_attempt_id IS NULL
+          AND a.cl>'-Infinity'::float8 AND a.cl<'Infinity'::float8
+          AND a.cd>'-Infinity'::float8 AND a.cd<'Infinity'::float8
+          AND a.cm>'-Infinity'::float8 AND a.cm<'Infinity'::float8
+          AND j.status='done' AND j.engine_state='completed' AND j."ingestedAt" IS NOT NULL
+          AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
+          AND j.engine_job_id=a.engine_job_id
+          AND r.current_result_interpretation_id IS NULL AND r.current_canonical_selection_id IS NULL
+          AND quality.result_id IS NULL AND quality.airfoil_id=a.airfoil_id
+          AND quality.simulation_preset_revision_id=a.simulation_preset_revision_id
+          AND quality.aoa_deg=a.aoa_deg AND quality.regime='urans'
+          AND quality.regime IS NOT DISTINCT FROM a.regime
+          AND quality.classifier_version=${PARTIAL_CLASSIFIER_VERSION}
+          AND quality.state='rejected' AND quality.superseded_by_result_id IS NULL
+          AND r.cl IS NULL AND r.cd IS NULL AND r.cm IS NULL AND r.converged IS NOT TRUE
+          AND r.sim_job_id IS NULL AND r.engine_job_id IS NULL
+          AND EXISTS (SELECT FROM progressive_remote_evidence_receipts receipt
+            JOIN progressive_remote_report_sources source ON source.sim_job_id=receipt.sim_job_id
+              AND source.sequence=receipt.sequence AND source.point_content_signature=receipt.point_content_signature
+              AND source.aoa_deg=a.aoa_deg AND source.case_slug IS NOT DISTINCT FROM a.engine_case_slug
+            WHERE receipt.sim_job_id=j.id AND receipt.result_attempt_id=a.id AND receipt.storage_only IS FALSE)
+          AND EXISTS (SELECT FROM result_attempts sibling
+            JOIN result_classifications sibling_quality ON sibling_quality.result_attempt_id=sibling.id
+            WHERE sibling.id<>a.id AND sibling.sim_job_id=a.sim_job_id
+              AND sibling.airfoil_id=a.airfoil_id
+              AND sibling.simulation_preset_revision_id=a.simulation_preset_revision_id
+              AND sibling.aoa_deg IS DISTINCT FROM a.aoa_deg
+              AND sibling.regime='urans' AND sibling.status='done' AND sibling.valid_for_polar
+              AND sibling_quality.airfoil_id=sibling.airfoil_id
+              AND sibling_quality.simulation_preset_revision_id=sibling.simulation_preset_revision_id
+              AND sibling_quality.aoa_deg=sibling.aoa_deg
+              AND sibling_quality.regime IS NOT DISTINCT FROM sibling.regime
+              AND sibling_quality.state='accepted' AND sibling_quality.superseded_by_result_id IS NULL))
+      )
       AND a.regime='urans' AND a.method_key='openfoam.urans'
       AND btrim(a.engine_job_id)<>'' AND btrim(a.engine_case_slug)<>''
       AND ${exactValidSolverManifestSql(sql`r.id`, sql`a.id`)}
       AND NOT ${progressiveBenchmarkAttemptSql(sql`a.id`)}
       AND ${publicSimAttemptVisibleSql(opts.resultId, opts.attemptId, sql`a.sim_job_id`)}
-      AND NOT EXISTS (SELECT FROM result_classifications quality WHERE quality.result_attempt_id=a.id)
       AND NOT EXISTS (SELECT FROM result_interpretations selected
         WHERE selected.id=r.current_result_interpretation_id AND selected.result_attempt_id=a.id)
       AND NOT EXISTS (SELECT FROM result_canonical_selections selected
@@ -245,10 +305,38 @@ async function loadContext(tx: DB, opts: RecordedDiagnosticRegistrationOptions):
         WHERE quarantine.engine_job_id=a.engine_job_id AND quarantine.engine_case_slug=a.engine_case_slug)
     FOR UPDATE OF r FOR SHARE OF a,revision,foil,j,b,archive,blob,bundle,manifest,manifest_member
   `) as unknown as Array<Omit<Context, "remote" | "members">>;
-  if (rows.length !== 1) refused("one already-public, unselected, failed URANS attempt with an exact bound original archive and no classification/repair is required");
+  if (rows.length !== 1) refused("one already-public, unselected, failed URANS attempt with an exact bound original archive, compatible classification and no repair is required");
   const context = rows[0];
+  if (context.partialQueued) {
+    const classifications = await tx.execute(sql`
+      SELECT to_jsonb(quality) AS classification FROM result_classifications quality
+      WHERE quality.result_attempt_id=${opts.attemptId}::uuid
+      FOR SHARE OF quality
+    `);
+    if (classifications.length !== 1 || analysisContentHash(classifications[0].classification) !==
+        analysisContentHash(context.classification))
+      refused("partial completed URANS classification changed or became ambiguous while locking its scope");
+    // The pending, empty result may have its own not-solved verdict. This
+    // belongs to the result, independently of the failed attempt verdict.
+    // Lock both, and bind their exact identities into the operator proof.
+    const parents = await tx.execute(sql`
+      SELECT to_jsonb(q) AS classification,
+        (q.result_attempt_id IS NULL AND q.airfoil_id=r.airfoil_id
+          AND q.simulation_preset_revision_id=r.simulation_preset_revision_id
+          AND q.aoa_deg=r.aoa_deg AND q.regime IS NULL
+          AND q.classifier_version=${PARTIAL_CLASSIFIER_VERSION}
+          AND q.state='rejected' AND q.superseded_by_result_id IS NULL
+          AND q.reasons=ARRAY['not-solved','missing-coefficients','not-converged']::text[]) AS unresolved
+      FROM result_classifications q JOIN results r ON r.id=q.result_id
+      WHERE r.id=${opts.resultId}::uuid FOR SHARE OF q
+    `);
+    if (parents.length > 1 || (parents.length === 1 && parents[0].unresolved !== true))
+      refused("partial completed URANS requires an unselected result without a conflicting verdict");
+    context.identity = { ...context.identity, classification: classifications[0].classification,
+      parentClassification: parents[0]?.classification ?? null };
+  }
   if (context.attemptSource === "queued")
-    context.identity = { ...context.identity, queuedOwner: await loadQueuedOwner(tx, opts) };
+    context.identity = { ...context.identity, queuedOwner: await loadQueuedOwner(tx, opts, context.partialQueued) };
   if (context.setupSha256 !== opts.expectedSetupSha256 || context.provenanceSignature !== opts.proof.expectedProvenanceSignature ||
       context.manifestSha256 !== opts.proof.expectedSourceManifestSha256 || !Number.isSafeInteger(context.manifestByteSize) ||
       context.manifestByteSize < 1 || context.manifestByteSize > MAX_MANIFEST_BYTES)

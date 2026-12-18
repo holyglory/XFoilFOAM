@@ -268,18 +268,22 @@ export async function submitProgressiveRemoteJob(
     executionId,
     "remote",
     envelope.request,
-    async (connection) => {
-      if (
-        performance.now() >= deadline ||
-        !(await localSubmissionReady(connection, envelope, token)) ||
-        !(await checkpointBindingUnchanged(connection, envelope, checkpoint.proof)) ||
-        performance.now() >= deadline
-      )
-        throw new Error(
-          "The exact worker submission was withdrawn before the engine call",
-        );
+    () => {
       engineCalled = true;
       return engine.submitPolar(envelope.request);
+    },
+    {
+      engine,
+      beforeSubmit: async (connection) => {
+        if (
+          performance.now() >= deadline ||
+          !(await localSubmissionReady(connection, envelope, token)) ||
+          !(await checkpointBindingUnchanged(connection, envelope, checkpoint.proof)) ||
+          performance.now() >= deadline
+        )
+          return "The exact worker submission was withdrawn before the engine call";
+        return null;
+      },
     },
   );
   if (submitted.kind === "denied" || submitted.kind === "check_failed")

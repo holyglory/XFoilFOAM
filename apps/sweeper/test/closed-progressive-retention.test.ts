@@ -80,6 +80,15 @@ const tableDefinitions = [
   "sync_sweep_promises(id uuid,source_base_url text,registered_solver_id uuid)",
 ];
 
+// Migration 0261 reuses these four complete leading-key indexes. LIKE fixtures
+// omit indexes, so recreate their original unique contracts for bounded reads.
+const preexistingRankReferenceIndexes = [
+  { table: "solver_evidence_orphan_quarantines", name: "solver_evidence_orphan_quarantines_job_evidence_uq", key: "engine_job_id,evidence_path" },
+  { table: "solver_evidence_orphan_quarantines", name: "solver_evidence_orphan_quarantines_source_artifact_uq", key: "source_artifact_id" },
+  { table: "solver_evidence_incomplete_quarantines", name: "solver_evidence_incomplete_quarantines_job_evidence_uq", key: "engine_job_id,evidence_path" },
+  { table: "solver_evidence_incomplete_quarantines", name: "solver_evidence_incomplete_quarantines_blob_uq", key: "blob_id" },
+] as const;
+
 /** The rank proof reads typed ownership columns. Keep this isolated fixture's
  * old compact tables compatible with the real schema without changing the
  * positional INSERTs used by the ordinary-retention fixtures above. */
@@ -113,6 +122,9 @@ async function prepareRankReferenceIndexes(db: DB) {
   for (const spec of terminalRankReferenceIndexes)
     await db.execute(sql`CREATE INDEX ${sql.identifier(spec.name)} ON ${sql.identifier(spec.table)}
       ((${sql.raw(spec.key)})) ${spec.predicate ? sql`WHERE ${sql.raw(spec.predicate)}` : sql``}`);
+  for (const spec of preexistingRankReferenceIndexes)
+    await db.execute(sql`CREATE UNIQUE INDEX ${sql.identifier(spec.name)} ON ${sql.identifier(spec.table)}
+      (${sql.raw(spec.key)})`);
   for (const [table, columns] of Object.entries({
     sim_jobs: ["engine_job_id", "parent_job_id"],
     results: ["id", "sim_job_id", "engine_job_id", "current_result_attempt_id"],
@@ -244,14 +256,17 @@ it("uses prepared 0261 indexes and classifies only exact public foreign-key tupl
   const journal = JSON.parse(await readFile(new URL("../../../packages/db/migrations/meta/_journal.json",import.meta.url),"utf8"));
   expect(journal.entries.filter((entry: {tag:string}) => entry.tag.endsWith("_terminal_rank_reader_indexes"))
     .map((entry: {tag:string}) => entry.tag)).toEqual(["0261_terminal_rank_reader_indexes"]);
-  for (const spec of terminalRankReferenceIndexes) {
+  for (const spec of [
+    ...terminalRankReferenceIndexes.map(spec => ({ ...spec, unique: false })),
+    ...preexistingRankReferenceIndexes.map(spec => ({ ...spec, predicate: undefined, unique: true })),
+  ]) {
     const [index] = await client.db.execute(sql`SELECT pg_get_indexdef(c.oid) AS definition,
       i.indisvalid AND i.indisready AND i.indislive AS usable
       FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid
       WHERE c.relnamespace='public'::regnamespace AND c.relname=${spec.name}`);
     expect(index, spec.name).toBeDefined();
     expect(index!.usable, spec.name).toBe(true);
-    const expected = `CREATE INDEX ${spec.name} ON public.${spec.table} USING btree ((${spec.key}))` +
+    const expected = `CREATE ${spec.unique ? "UNIQUE " : ""}INDEX ${spec.name} ON public.${spec.table} USING btree ((${spec.key}))` +
       (spec.predicate === undefined ? "" : ` WHERE ${spec.predicate}`);
     expect(normalizedTerminalRankIndexExpression(String(index!.definition)),spec.name)
       .toBe(normalizedTerminalRankIndexExpression(expected));
@@ -680,9 +695,9 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },90000);
 
-it.each(["rans", "urans", "superseded-urans"])("keeps %s point-owned images and checks every route, legend and working-file reference", async (scenario) => {
+it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-owned images and checks every route, legend and working-file reference", async (scenario) => {
   const superseded = scenario === "superseded-urans";
-  const regime = superseded ? "urans" : scenario;
+  const regime = superseded ? "urans" : scenario === "rans-original" ? "rans" : scenario;
   await client.db.transaction(async (transaction) => {
     const db = transaction as unknown as DB;
     for (const def of tableDefinitions)
@@ -710,8 +725,9 @@ it.each(["rans", "urans", "superseded-urans"])("keeps %s point-owned images and 
     const field = "pressure",
       nativePath = "cases/foil/a0/images/pressure.png",
       scaledPath = "cases/foil/a0/evidence/scaled_media/default_v1_zoom2/v8/pressure.png";
-    const registered = regime === "urans" ? nativePath : scaledPath;
-    const registeredBytes = regime === "urans" ? "engine" : "scaled";
+    const original = regime === "urans" || scenario === "rans-original";
+    const registered = original ? nativePath : scaledPath;
+    const registeredBytes = original ? "engine" : "scaled";
     const locals = [
       { path: nativePath, sha256: sha("engine"), byteSize: 6 },
       { path: scaledPath, sha256: sha("scaled"), byteSize: 6 },
@@ -828,6 +844,21 @@ it.each(["rans", "urans", "superseded-urans"])("keeps %s point-owned images and 
         inspect: true,
       });
       expect(preview.mediaSha256).toMatch(/^[0-9a-f]{64}$/);
+      // Reconstruct the original PNG-only proof independently. Adding support
+      // for other roles must not insert default keys or change old receipts.
+      const [row] = await db.execute(sql`SELECT encode(sha256(convert_to(to_jsonb(m)::text,'UTF8')),'hex') AS sha
+        FROM result_media m WHERE id=${media}::uuid`);
+      const legacyMedia = [{ id: media, resultId: rid, attemptId: item!.attempt,
+        slug: "real-foil", path: registered, field, evidenceSha256: item!.remote.manifestSha256,
+        sha256: sha(registeredBytes), byteSize: 6, rowSha256: String(row!.sha), engineUrl: null, legend,
+        ...(regime === "urans" ? { regime: "urans" } : {}),
+        ...(superseded ? { currentImage: { id: pickedMedia, attemptId: pickedAttempt,
+          path: `jobs/${pickedJob}/${nativePath}`, sha256: sha("newpng"), byteSize: 6, legend } } : {}),
+      }];
+      expect(preview.keptMediaRows).toEqual(legacyMedia);
+      expect(preview.mediaSha256).toBe(sha(canonicalAnalysisJson({ media: legacyMedia, files: locals,
+        ...(superseded ? { priorVisibility: { [item!.attempt]: false } } : {}),
+      })));
       for (const expected of [
         `/api/result-media/${media}`,
         `/jobs/${id}/files/${nativePath}`,
@@ -925,6 +956,328 @@ it.each(["rans", "urans", "superseded-urans"])("keeps %s point-owned images and 
       spy.mockRestore();
     }
   });
+}, 30000);
+
+it("keeps all 24 current URANS images, means and movies and authenticates every HTTP URL before and after apply", async () => {
+  const volume = await mkdtemp(join(tmpdir(), "closed-retention-media-"));
+  try {
+    await client.db.transaction(async transaction => {
+      const db = transaction as unknown as DB;
+      for (const definition of tableDefinitions)
+        await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+      await insertWorkerSettings(db);
+      await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver})`);
+      const id = randomUUID(), foil = randomUUID(), scale = randomUUID();
+      const [point] = await fixture(db, id, 1);
+      const [owner] = await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${point!.attempt}::uuid`);
+      const result = String(owner!.result_id);
+      await db.execute(sql`UPDATE result_attempts SET airfoil_id=${foil},regime='urans',status='done',aoa_deg=0,
+        cl=0.43,cd=0.018,cm=-0.03,evidence_payload=${JSON.stringify({
+          force_history: { t: [0.01, 0.02], cl: [0.42, 0.43], cd: [0.02, 0.018], cm: [-0.03, -0.03] },
+          retained_metadata: { source: "isolated retention fixture", averaging_window: [0.01, 0.02] },
+        })}::jsonb WHERE id=${point!.attempt}`);
+      await db.execute(sql`INSERT INTO results VALUES(${result},${id},${point!.attempt})`);
+      await db.execute(sql`INSERT INTO airfoils VALUES(${foil},'all-media-foil')`);
+      await db.execute(sql`INSERT INTO field_color_scales VALUES(${scale},-1,1,'linear',7,'active')`);
+      const legend = { mode: "track", vmin: -0.75, vmax: 0.875, policy: "linear", version: 8, status: "active" };
+      const engine = new URL(process.env.ENGINE_URL ?? "http://api:8000");
+      const fileUrl = (path: string) => new URL(`/jobs/${id}/files/${path}`, engine).href;
+      const fields = ["velocity_magnitude", "velocity_x", "velocity_y", "pressure", "pressure_coefficient",
+        "vorticity", "turbulent_kinetic_energy", "turbulent_viscosity"];
+      const roles = [
+        { kind: "image", role: "instantaneous", mimeType: "image/png", suffix: ".png" },
+        { kind: "image", role: "mean", mimeType: "image/png", suffix: "_mean.png" },
+        { kind: "video", role: "instantaneous", mimeType: "video/mp4", suffix: ".mp4" },
+      ] as const;
+      const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+      type File = { path: string; sha256: string; byteSize: number };
+      const physical = new Map<string, { bytes: Buffer; mimeType: string }>();
+      const assets: (File & { id: string; field: string; kind: "image" | "video";
+        role: "instantaneous" | "mean"; mimeType: "image/png" | "video/mp4" })[] = [];
+      for (const field of fields) for (const role of roles) {
+        const name = field + role.suffix;
+        const path = `cases/foil/a0/evidence/scaled_media/default_v1_zoom2/v8/${name}`;
+        for (const location of [`cases/foil/a0/images/${name}`, path, path.replace("/v8/", "/v7/")]) {
+          // Deliberately distinct binary bytes detect role swaps, text decoding,
+          // and replacement of an old scale version with the current version.
+          const bytes = Buffer.concat([Buffer.from([0, 255, 137, 1]), Buffer.from(location)]);
+          physical.set(location, { bytes, mimeType: role.mimeType });
+          await mkdir(join(volume, location.slice(0, location.lastIndexOf("/"))), { recursive: true });
+          await writeFile(join(volume, location), bytes);
+        }
+        const bytes = physical.get(path)!.bytes;
+        const asset = { id: randomUUID(), path, field, kind: role.kind, role: role.role,
+          mimeType: role.mimeType, sha256: digest(bytes), byteSize: bytes.length };
+        assets.push(asset);
+        await db.execute(sql`INSERT INTO result_media
+          (id,result_id,result_attempt_id,storage_key,engine_url,kind,role,field,mime_type,sha256,byte_size,
+           evidence_sha256,color_scale_id,scale_vmin,scale_vmax,color_scale_version,scale_policy)
+          VALUES(${asset.id},${result},${point!.attempt},${`jobs/${id}/${path}`},${fileUrl(path)},
+            ${role.kind},${role.role},${field},${role.mimeType},${asset.sha256},${asset.byteSize},
+            ${point!.remote.manifestSha256},${scale},${legend.vmin},${legend.vmax},${legend.version},${legend.policy})`);
+      }
+      expect(assets).toHaveLength(24);
+      expect(physical.size).toBe(72);
+      const files: File[] = [...physical].map(([path, file]) => ({ path, sha256: digest(file.bytes), byteSize: file.bytes.length }));
+      let inventory = files;
+      const candidate = "cases/foil/transient_a0/log.pimpleFoam";
+      let applied = 0;
+      const proposals: Parameters<ClosedProgressiveBackend["reclaimClosedProgressiveFiles"]>[1][] = [];
+      // This peer isolates the control-plane proof; the registered native
+      // retention test above owns authenticated full archive restore/deletion.
+      const native: ClosedProgressiveBackend = {
+        async reclaimClosedProgressiveFiles(job, manifests, plan, readbacks) {
+          proposals.push(manifests);
+          if (plan) {
+            expect(readbacks).toMatchObject([{ brokeredUploadId: point!.upload, generation: point!.remote.generation,
+              storedSha256: point!.remote.storedSha256, storedByteSize: point!.remote.storedByteSize }]);
+            applied++;
+          }
+          return { job_id: job, state: plan ? "reclaimed" : "planned", replayed: !plan && applied > 0,
+            plan: "d".repeat(64), files: 1, bytes: 32, mediaFiles: inventory, workingPaths: [candidate] };
+        },
+      };
+      const displayed = () => Object.fromEntries(fields.map(field => {
+        const rows = assets.filter(asset => asset.field === field);
+        const image = rows.find(asset => asset.kind === "image" && asset.role === "instantaneous")!;
+        const mean = rows.find(asset => asset.role === "mean")!;
+        const video = rows.find(asset => asset.kind === "video")!;
+        return [field, { kind: "video", id: video.id, url: `/api/result-media/${video.id}`,
+          resultId: result, resultAttemptId: point!.attempt, mimeType: video.mimeType,
+          sha256: video.sha256, byteSize: video.byteSize, evidenceSha256: point!.remote.manifestSha256,
+          imageId: image.id, imageUrl: `/api/result-media/${image.id}`, imageMimeType: image.mimeType,
+          meanId: mean.id, meanUrl: `/api/result-media/${mean.id}`, meanMimeType: mean.mimeType,
+          videoId: video.id, videoUrl: `/api/result-media/${video.id}`, videoMimeType: video.mimeType, scale: legend }];
+      }));
+      let alterDetail: ((media: ReturnType<typeof displayed>) => void) | undefined;
+      let fileFault: { path: string; kind: "bytes" | "mime" | "missing" | "size" } | undefined;
+      let archiveFault: "bytes" | "generation" | undefined;
+      let afterArchiveRead: (() => Promise<void>) | undefined;
+      const serverErrors: unknown[] = [];
+      const server = createServer(async (req, res) => {
+        try {
+          const url = new URL(req.url!, "http://retention.fixture");
+          const ownerResponse = checkpointOwnerResponse(url);
+          if (ownerResponse) {
+            res.writeHead(ownerResponse.status, Object.fromEntries(ownerResponse.headers));
+            res.end(await ownerResponse.text());
+            return;
+          }
+          if (url.pathname === `/api/sync/v1/evidence-uploads/${point!.upload}/download`) {
+            if (afterArchiveRead) { const action = afterArchiveRead; afterArchiveRead = undefined; await action(); }
+            const bytes = Buffer.from(point!.upload);
+            if (archiveFault === "bytes") bytes[0] ^= 1;
+            res.writeHead(200, { "content-type": "application/zstd", "content-length": bytes.length,
+              "x-content-sha256": point!.remote.storedSha256,
+              "x-gcs-generation": archiveFault === "generation" ? "123" : point!.remote.generation }).end(bytes);
+            return;
+          }
+          if (url.pathname === "/api/airfoils/all-media-foil/sim") {
+            const media = displayed();
+            alterDetail?.(media);
+            res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ resultId: result, media }));
+            return;
+          }
+          const stable = assets.find(asset => url.pathname === `/api/result-media/${asset.id}`);
+          const path = stable?.path ?? [ `/jobs/${id}/files/`, `/api/media/jobs/${id}/` ]
+            .flatMap(prefix => url.pathname.startsWith(prefix) ? [url.pathname.slice(prefix.length)] : [])[0];
+          const file = path ? physical.get(path) : undefined;
+          if (!path || !file || fileFault?.path === url.pathname && fileFault.kind === "missing") {
+            res.writeHead(404).end();
+            return;
+          }
+          const bytes = await readFile(join(volume, path));
+          if (fileFault?.path === url.pathname && fileFault.kind === "bytes") bytes[0] ^= 1;
+          res.writeHead(200, { "content-type": fileFault?.path === url.pathname && fileFault.kind === "mime"
+            ? "application/octet-stream" : file.mimeType,
+          "content-length": bytes.length + (fileFault?.path === url.pathname && fileFault.kind === "size" ? 1 : 0) }).end(bytes);
+        } catch (error) {
+          serverErrors.push(error);
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        }
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw Error("Media fixture server has no address");
+      const origin = `http://127.0.0.1:${address.port}`;
+      const fetchHttp = globalThis.fetch.bind(globalThis);
+      const proofRoutes: string[] = [];
+      const serviceOrigins = new Set([new URL(root).origin, "http://node-api:4000", engine.origin]);
+      // Redirect the fixed service origins only. The proof still consumes real
+      // streamed HTTP responses and the exact binary files on disk.
+      const spy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        const url = new URL(String(input));
+        expect(serviceOrigins.has(url.origin)).toBe(true);
+        proofRoutes.push(url.pathname);
+        return fetchHttp(new URL(url.pathname + url.search, origin), init);
+      });
+      const urls = new Map<string, File & { mimeType: string }>();
+      for (const file of files) for (const prefix of [`/jobs/${id}/files/`, `/api/media/jobs/${id}/`])
+        urls.set(prefix + file.path, { ...file, mimeType: physical.get(file.path)!.mimeType });
+      for (const asset of assets) urls.set(`/api/result-media/${asset.id}`, asset);
+      async function readEveryUrl() {
+        const observed = new Map<string, string>();
+        for (const [url, expected] of urls) {
+          const response = await fetchHttp(origin + url);
+          expect(response.status, url).toBe(200);
+          expect(response.headers.get("content-type"), url).toBe(expected.mimeType);
+          expect(response.headers.get("content-length"), url).toBe(String(expected.byteSize));
+          const bytes = Buffer.from(await response.arrayBuffer());
+          expect(bytes, url).toEqual(physical.get(expected.path)!.bytes);
+          expect(digest(bytes), url).toBe(expected.sha256);
+          observed.set(url, digest(bytes));
+        }
+        return observed;
+      }
+      async function immutableState() {
+        const state: Record<string, unknown> = {};
+        for (const table of ["results", "result_attempts", "result_media", "field_color_scales", "solver_evidence_artifacts",
+          "remote_asset_references", "progressive_worker_evidence_attempts", "progressive_worker_hub_receipts",
+          "progressive_worker_archive_receipts", "progressive_worker_archive_reclaims"])
+          state[table] = await db.execute(sql`SELECT to_jsonb(r) AS row FROM ${sql.identifier(table)} r ORDER BY to_jsonb(r)::text`);
+        return state;
+      }
+      const options = { now: clock, ageMs: 1, timeoutMs: 3000, keepMedia: true };
+      async function refusedChange(change: (scoped: DB) => Promise<void>) {
+        const rollback = new Error("Restore isolated media refusal fixture");
+        await expect(db.transaction(async raw => {
+          await change(raw as unknown as DB);
+          throw rollback;
+        })).rejects.toBe(rollback);
+        expect(applied).toBe(0);
+      }
+      try {
+        const science = await immutableState();
+        const before = await readEveryUrl();
+        await expect(closedProgressiveJob(db, native, id, { ...options, keepMedia: false, inspect: true }))
+          .rejects.toThrow(/unbound media/);
+        const preview = await closedProgressiveJob(db, native, id, { ...options, inspect: true });
+        expect(preview.keptMediaRows).toHaveLength(24);
+        expect(preview.plan.mediaFiles).toEqual(files);
+        const proposed = proposals.at(-1)![0]!;
+        expect(proposed.regime).toBe("urans");
+        expect(proposed.keepMedia).toEqual(preview.keptMediaRows);
+        for (const asset of assets) {
+          const row = preview.keptMediaRows!.find(row => row.id === asset.id)!;
+          expect(row).toMatchObject({ resultId: result, attemptId: point!.attempt, field: asset.field,
+            path: asset.path, sha256: asset.sha256, byteSize: asset.byteSize,
+            evidenceSha256: point!.remote.manifestSha256, engineUrl: fileUrl(asset.path), legend });
+          if (asset.role === "mean" || asset.kind === "video")
+            expect(row).toMatchObject({ kind: asset.kind, role: asset.role, mimeType: asset.mimeType });
+          else expect(["kind", "role", "mimeType"].some(key => Object.hasOwn(row, key))).toBe(false);
+        }
+        for (const url of urls.keys()) expect(proofRoutes, url).toContain(url);
+        const pinned = { ...options, expectedPlan: preview.plan.plan!, expectedMediaSha256: preview.mediaSha256 };
+        for (const asset of assets.slice(0, 3)) {
+          for (const path of [asset.path, asset.path.replace("/evidence/scaled_media/default_v1_zoom2/v8/", "/images/")]) {
+            inventory = files.filter(file => file.path !== path);
+            await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/Protected image\/working-file inventory is incomplete or overlaps/);
+          }
+          inventory = files;
+          await refusedChange(async scoped => {
+            await scoped.execute(sql`DELETE FROM result_media WHERE id=${asset.id}::uuid`);
+            await expect(closedProgressiveJob(scoped, native, id, pinned)).rejects.toThrow(/Protected image\/working-file inventory is incomplete or overlaps/);
+          });
+          for (const url of [`/jobs/${id}/files/${asset.path}`, `/api/media/jobs/${id}/${asset.path}`, `/api/result-media/${asset.id}`]) {
+            fileFault = { path: url, kind: "bytes" };
+            await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/different bytes/);
+          }
+          for (const kind of ["mime", "missing", "size"] as const) {
+            fileFault = { path: `/api/result-media/${asset.id}`, kind };
+            await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/stored identity/);
+          }
+          fileFault = undefined;
+        }
+        for (const extra of [files[0]!, { ...files[0]!, path: "cases/foil/a0/images/unregistered.mp4" }]) {
+          inventory = [...files, extra];
+          await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/Protected image\/working-file inventory is incomplete or overlaps/);
+        }
+        inventory = Array.from({ length: 513 }, (_, index) => ({ ...files[0]!, path: `cases/foil/a0/images/unknown_${index}.png` }));
+        await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/omitted the protected media or working-file inventory/);
+        inventory = files.map((file, index) => index ? file : { ...file, byteSize: 128 * 1024 ** 2 });
+        await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/bounded byte budget/);
+        inventory = files;
+        const mean = assets[1]!, video = assets[2]!;
+        for (const [column, value] of [["kind", null], ["role", null], ["mime_type", null], ["kind", "audio"],
+          ["role", "unknown"], ["role", "mean"], ["mime_type", "image/png"], ["sha256", null], ["byte_size", 0]] as const) {
+          await refusedChange(async scoped => {
+            await scoped.execute(sql`UPDATE result_media SET ${sql.identifier(column)}=${value} WHERE id=${video.id}::uuid`);
+            await expect(closedProgressiveJob(scoped, native, id, pinned)).rejects.toThrow(/bounded inventory of exact current-job/);
+          });
+        }
+        await refusedChange(async scoped => {
+          await scoped.execute(sql`UPDATE results SET current_result_attempt_id=${randomUUID()} WHERE id=${result}::uuid`);
+          await expect(closedProgressiveJob(scoped, native, id, pinned)).rejects.toThrow(/bounded inventory of exact current-job/);
+        });
+        await refusedChange(async scoped => {
+          await scoped.execute(sql`UPDATE result_media SET evidence_sha256=${"f".repeat(64)} WHERE id=${mean.id}::uuid`);
+          await expect(closedProgressiveJob(scoped, native, id, pinned)).rejects.toThrow(/exact signed point owner/);
+        });
+        await refusedChange(async scoped => {
+          await scoped.execute(sql`INSERT INTO result_media
+            SELECT ${randomUUID()}::uuid,result_attempt_id,replace(storage_key,'/v8/','/v9/'),sha256,byte_size,mime_type,
+              result_id,engine_url,field,kind,role,evidence_sha256,color_scale_id,scale_vmin,scale_vmax,color_scale_version,scale_policy
+            FROM result_media WHERE id=${mean.id}::uuid`);
+          await expect(closedProgressiveJob(scoped, native, id, pinned)).rejects.toThrow(/Overlapping registered point images|Ambiguous registered point media role/);
+        });
+        await refusedChange(async scoped => {
+          await scoped.execute(sql`INSERT INTO result_media
+            SELECT gen_random_uuid(),result_attempt_id,storage_key,sha256,byte_size,mime_type,
+              result_id,engine_url,field,kind,role,evidence_sha256,color_scale_id,scale_vmin,scale_vmax,color_scale_version,scale_policy
+            FROM result_media CROSS JOIN generate_series(1,233) WHERE id=${mean.id}::uuid`);
+          await expect(closedProgressiveJob(scoped, native, id, pinned)).rejects.toThrow(/exceeds 256 registered media files/);
+        });
+        for (const key of ["meanUrl", "meanId", "meanMimeType", "videoUrl", "videoId", "videoMimeType", "imageUrl",
+          "imageId", "imageMimeType", "id", "url", "kind", "resultId", "resultAttemptId", "mimeType", "sha256",
+          "byteSize", "evidenceSha256"] as const) {
+          alterDetail = media => { delete (media[fields[0]!] as Record<string, unknown>)[key]; };
+          await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/link or color legend changed/);
+        }
+        for (const [key, value] of [["mode", "fixed"], ["vmin", -1], ["vmax", 1], ["policy", "log"], ["version", 7], ["status", "retired"]] as const) {
+          alterDetail = media => { media[fields[0]!]!.scale = { ...legend, [key]: value }; };
+          await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(/link or color legend changed/);
+        }
+        alterDetail = undefined;
+        for (const fault of ["bytes", "generation"] as const) {
+          archiveFault = fault;
+          await expect(closedProgressiveJob(db, native, id, pinned)).rejects.toThrow(
+            fault === "bytes" ? /failed its complete byte proof/ : /changed its immutable headers/,
+          );
+        }
+        archiveFault = undefined;
+        await refusedChange(async scoped => {
+          afterArchiveRead = async () => { await scoped.execute(sql`UPDATE result_media SET scale_vmax=2 WHERE id=${mean.id}::uuid`); };
+          await expect(closedProgressiveJob(scoped, native, id, pinned)).rejects.toThrow(/custody changed during preflight/);
+          expect(afterArchiveRead).toBeUndefined();
+        });
+        expect(applied).toBe(0);
+        expect(await immutableState()).toEqual(science);
+        const done = await closedProgressiveJob(db, native, id, pinned);
+        expect(done.settled).toBe(true);
+        expect(applied).toBe(1);
+        proofRoutes.length = 0;
+        const after = await closedProgressiveJob(db, native, id, { ...pinned, inspect: true, verifyCompleted: true });
+        expect(after.mediaSha256).toBe(preview.mediaSha256);
+        expect(after.keptMediaRows).toEqual(preview.keptMediaRows);
+        expect(after.plan.mediaFiles).toEqual(preview.plan.mediaFiles);
+        for (const url of urls.keys()) expect(proofRoutes, url).toContain(url);
+        expect(await readEveryUrl()).toEqual(before);
+        for (const [path, file] of physical) expect(await readFile(join(volume, path)), path).toEqual(file.bytes);
+        expect(await immutableState()).toEqual(science);
+        const [saved] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${id}`);
+        expect(saved!.receipt).toMatchObject({ complete: true, mediaSha256: preview.mediaSha256, verifiedArchives: 1 });
+        expect(serverErrors).toEqual([]);
+      } finally {
+        spy.mockRestore();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+  } finally {
+    await rm(volume, { recursive: true, force: true });
+  }
 }, 30000);
 
 it("binds an explicitly empty URANS image set to its normal per-job proof", async () => {
