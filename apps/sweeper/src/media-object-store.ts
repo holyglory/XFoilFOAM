@@ -7,9 +7,10 @@ import {
   resultMediaStorageUploads,
 } from "@aerodb/db";
 import { Storage } from "@google-cloud/storage";
+import { pinExactGcsGeneration } from "@aerodb/core/gcs-exact-generation";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { createReadStream } from "node:fs";
-import { stat, unlink } from "node:fs/promises";
+import { open, stat, unlink } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve, sep } from "node:path";
 
@@ -92,6 +93,27 @@ async function sha256Stream(stream: NodeJS.ReadableStream): Promise<{
   return { sha256: hash.digest("hex"), byteSize };
 }
 
+/** Storage metadata requests must not hold an admitted custody transfer forever.
+ * The SDK read itself may finish after cancellation; it cannot bind a receipt. */
+async function mediaOperation<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  signal.throwIfAborted();
+  let aborted: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      operation(),
+      new Promise<never>((_resolve, reject) => {
+        aborted = () => reject(signal.reason);
+        signal.addEventListener("abort", aborted, { once: true });
+      }),
+    ]);
+  } finally {
+    if (aborted) signal.removeEventListener("abort", aborted);
+  }
+}
+
 export class ResultMediaObjectStore {
   private readonly prefix: string;
 
@@ -117,6 +139,8 @@ export class ResultMediaObjectStore {
     mimeType: string;
     sha256: string;
     byteSize: number;
+    private?: boolean;
+    signal?: AbortSignal;
   }): Promise<StoredResultMediaObject> {
     const sha256 = input.sha256.trim().toLowerCase();
     const mimeType = exactText(input.mimeType, "result media MIME type");
@@ -139,9 +163,12 @@ export class ResultMediaObjectStore {
         destination: objectKey,
         resumable: input.byteSize >= TEN_MIB,
         validation: "crc32c",
+        timeout: 10 * 60_000,
         preconditionOpts: { ifGenerationMatch: 0 },
         metadata: {
-          cacheControl: "public, max-age=31536000, immutable",
+          cacheControl: input.private
+            ? "private, no-store"
+            : "public, max-age=31536000, immutable",
           contentType: mimeType,
           metadata: {
             sha256,
@@ -155,7 +182,8 @@ export class ResultMediaObjectStore {
     }
 
     const file = bucket.file(objectKey);
-    const [metadata] = await file.getMetadata();
+    const signal = input.signal ?? AbortSignal.timeout(10 * 60_000);
+    const [metadata] = await mediaOperation(() => file.getMetadata(), signal);
     const generation = exactText(
       metadata.generation,
       "result media generation",
@@ -168,6 +196,8 @@ export class ResultMediaObjectStore {
       !CRC32C_PATTERN.test(crc32c) ||
       storedSize !== input.byteSize ||
       metadata.contentType !== mimeType ||
+      metadata.contentEncoding ||
+      (input.private && metadata.cacheControl !== "private, no-store") ||
       custom.sha256 !== sha256 ||
       custom.byteSize !== String(input.byteSize)
     ) {
@@ -176,30 +206,93 @@ export class ResultMediaObjectStore {
       );
     }
 
-    // GCS exposes CRC32C but not SHA-256. Stream the pinned generation to EOF
-    // once so both new uploads and create-only retry hits prove the exact
-    // application-level digest before the database can acknowledge them.
-    const pinned = bucket.file(objectKey, { generation });
-    const remote = await sha256Stream(
-      pinned.createReadStream({ validation: true }),
+    // Both creates and retry hits require full exact-generation SHA-256 proof.
+    return this.verifyObject(
+      {
+        backend: "gcs",
+        bucket: this.bucketName,
+        objectKey,
+        generation,
+        mimeType,
+        sha256,
+        byteSize: input.byteSize,
+        crc32c,
+        verifiedAt: new Date(),
+      },
+      undefined,
+      signal,
     );
-    if (remote.byteSize !== input.byteSize || remote.sha256 !== sha256) {
-      throw new Error(
-        "result media object bytes failed exact readback verification",
-      );
-    }
+  }
 
-    return {
-      backend: "gcs",
-      bucket: this.bucketName,
-      objectKey,
-      generation,
-      mimeType,
-      sha256,
-      byteSize: input.byteSize,
-      crc32c,
-      verifiedAt: new Date(),
-    };
+  /** Always reads metadata and every byte of the recorded decimal generation.
+   * Optional output is a new private restore file, verified before publication. */
+  async verifyObject(
+    identity: StoredResultMediaObject,
+    outputPath?: string,
+    signal: AbortSignal = AbortSignal.timeout(10 * 60_000),
+  ): Promise<StoredResultMediaObject> {
+    signal.throwIfAborted();
+    if (
+      identity.backend !== "gcs" ||
+      identity.bucket !== this.bucketName ||
+      identity.objectKey !== this.objectKey(identity.sha256) ||
+      !GENERATION_PATTERN.test(identity.generation) ||
+      !CRC32C_PATTERN.test(identity.crc32c) ||
+      !Number.isSafeInteger(identity.byteSize) ||
+      identity.byteSize <= 0
+    ) {
+      throw new Error("Invalid exact result media object identity");
+    }
+    const file = pinExactGcsGeneration(
+      this.storage.bucket(identity.bucket).file(identity.objectKey),
+      identity.generation,
+    );
+    const [m] = await mediaOperation(() => file.getMetadata(), signal);
+    if (
+      m.generation !== identity.generation ||
+      Number(m.size) !== identity.byteSize ||
+      m.contentType !== identity.mimeType ||
+      m.contentEncoding ||
+      m.crc32c !== identity.crc32c ||
+      m.metadata?.sha256 !== identity.sha256 ||
+      m.metadata?.byteSize !== String(identity.byteSize)
+    ) {
+      throw new Error("Recorded result media generation metadata changed");
+    }
+    const output = outputPath ? await open(outputPath, "wx", 0o600) : undefined;
+    let byteSize = 0;
+    const hash = createHash("sha256");
+    const stream = file.createReadStream({
+      validation: true,
+      decompress: false,
+    });
+    const abort = () =>
+      stream.destroy(new Error("Original media readback was cancelled"));
+    try {
+      signal.throwIfAborted();
+      signal.addEventListener("abort", abort, { once: true });
+      for await (const raw of stream) {
+        const bytes = Buffer.from(raw);
+        byteSize += bytes.byteLength;
+        if (byteSize > identity.byteSize)
+          throw new Error("Result media readback exceeds its recorded size");
+        hash.update(bytes);
+        if (output) await output.writeFile(bytes);
+      }
+      if (
+        byteSize !== identity.byteSize ||
+        hash.digest("hex") !== identity.sha256
+      ) {
+        throw new Error(
+          "Result media object bytes failed exact readback verification",
+        );
+      }
+      return { ...identity, verifiedAt: new Date() };
+    } finally {
+      signal.removeEventListener("abort", abort);
+      stream.destroy();
+      await output?.close();
+    }
   }
 }
 

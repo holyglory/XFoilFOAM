@@ -1,4 +1,4 @@
-import { Storage } from "@google-cloud/storage";
+import { Storage, type File } from "@google-cloud/storage";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,12 +17,15 @@ interface FakeObject {
   crc32c: string;
   contentType: string;
   metadata: Record<string, string>;
+  cacheControl: string;
 }
 
 class FakeStorage {
   readonly objects = new Map<string, FakeObject>();
   uploads = 0;
   reads = 0;
+  hangRead = false;
+  lastRead?: Readable;
 
   bucket(bucketName: string) {
     return {
@@ -32,6 +35,7 @@ class FakeStorage {
           destination: string;
           preconditionOpts: { ifGenerationMatch: number };
           metadata: {
+            cacheControl: string;
             contentType: string;
             metadata: Record<string, string>;
           };
@@ -45,24 +49,39 @@ class FakeStorage {
         }
         this.objects.set(key, {
           bytes: readFileSync(localPath),
-          generation: "123456789",
+          generation: "9007199254740993123",
           crc32c: "AAAAAA==",
           contentType: options.metadata.contentType,
           metadata: { ...options.metadata.metadata },
+          cacheControl: options.metadata.cacheControl,
         });
       },
       file: (objectKey: string, options?: { generation?: string }) => {
         const key = `${bucketName}/${objectKey}`;
+        const interceptors: File["interceptors"] = [];
         const object = () => {
+          let request: Parameters<File["interceptors"][number]["request"]>[0] =
+            {
+              uri: "https://isolated-storage.invalid",
+              qs: options?.generation
+                ? { generation: Number(options.generation) }
+                : {},
+            };
+          for (const interceptor of interceptors)
+            request = interceptor.request(request);
           const value = this.objects.get(key);
           if (!value)
             throw Object.assign(new Error("not found"), { code: 404 });
-          if (options?.generation && value.generation !== options.generation) {
+          if (
+            request.qs.generation &&
+            value.generation !== request.qs.generation
+          ) {
             throw Object.assign(new Error("generation changed"), { code: 412 });
           }
           return value;
         };
         return {
+          interceptors,
           getMetadata: async () => {
             const value = object();
             return [
@@ -72,11 +91,25 @@ class FakeStorage {
                 size: String(value.bytes.byteLength),
                 contentType: value.contentType,
                 metadata: { ...value.metadata },
+                cacheControl: value.cacheControl,
               },
             ];
           },
           createReadStream: () => {
             this.reads += 1;
+            if (this.hangRead) {
+              let started = false;
+              const bytes = object().bytes;
+              this.lastRead = new Readable({
+                read() {
+                  if (!started) {
+                    started = true;
+                    this.push(bytes.subarray(0, 1));
+                  }
+                },
+              });
+              return this.lastRead;
+            }
             return Readable.from(object().bytes);
           },
         };
@@ -173,5 +206,68 @@ describe("result media object storage", () => {
     expect(() =>
       resultMediaLocalPath("jobs/a/file.png", "/tmp/media"),
     ).not.toThrow();
+  });
+
+  it("freshly reads the exact recorded generation without a local source and rejects replacement or corrupt bytes", async () => {
+    const local = mediaFile(Buffer.from("retained original bytes"));
+    const fake = new FakeStorage();
+    const store = new ResultMediaObjectStore(
+      "media-bucket",
+      "worker-original-media/v1",
+      fake as unknown as Storage,
+    );
+    const identity = await store.putFile({
+      localPath: local.path,
+      mimeType: "image/png",
+      ...local,
+      private: true,
+    });
+    rmSync(local.path);
+    const output = join(temporaryRoots.at(-1)!, "restored");
+    const proof = await store.verifyObject(identity, output);
+    expect(readFileSync(output)).toEqual(
+      Buffer.from("retained original bytes"),
+    );
+    expect(proof.generation).toBe("9007199254740993123");
+    expect(fake.reads).toBe(2);
+    const object = fake.objects.get(
+      `${identity.bucket}/${identity.objectKey}`,
+    )!;
+    object.bytes = Buffer.from("retained corrupt bytes!");
+    await expect(store.verifyObject(identity)).rejects.toThrow(
+      /metadata changed|readback verification/,
+    );
+    object.bytes = readFileSync(output);
+    object.generation = "9007199254740993124";
+    await expect(store.verifyObject(identity)).rejects.toThrow(
+      /generation changed/,
+    );
+  });
+
+  it("cancels a stalled fresh cloud read without issuing a verification proof", async () => {
+    const local = mediaFile(Buffer.from("original bytes"));
+    const fake = new FakeStorage();
+    const store = new ResultMediaObjectStore(
+      "media-bucket",
+      "worker-original-media/v1",
+      fake as unknown as Storage,
+    );
+    const identity = await store.putFile({
+      localPath: local.path,
+      mimeType: "image/png",
+      ...local,
+      private: true,
+    });
+    fake.hangRead = true;
+    const cancellation = new AbortController();
+    const timer = setTimeout(() => cancellation.abort(), 20);
+    try {
+      await expect(
+        store.verifyObject(identity, undefined, cancellation.signal),
+      ).rejects.toThrow(/cancelled/);
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(fake.lastRead?.destroyed).toBe(true);
   });
 });

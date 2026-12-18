@@ -1,0 +1,259 @@
+import {
+  originalMediaSource,
+  originalMediaSourceHeader,
+  ORIGINAL_MEDIA_SOURCE_HEADER,
+  type OriginalMediaCustodyReceipt,
+  type OriginalMediaSource,
+} from "@aerodb/core/original-media-custody";
+import {
+  analysisContentHash,
+  registeredWorkerArchiveOwner,
+  type DB,
+} from "@aerodb/db";
+import { sql } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { resolve, sep } from "node:path";
+import { ownReadable } from "./owned-readable";
+import { readArchiveBrokerResponse } from "./report-archive-broker-client";
+
+/** Load the actual original row, not a hub presentation variant or a rounded
+ * physical lookup. This function never mutates or retires worker state. */
+export async function workerOriginalMediaSource(
+  db: DB,
+  executionId: string,
+  mediaId: string,
+): Promise<OriginalMediaSource> {
+  const owner = await registeredWorkerArchiveOwner(db, executionId);
+  const rows =
+    await db.execute(sql`SELECT media.id,media.result_id,media.result_attempt_id,media.storage_key,
+    media.sha256,media.byte_size,media.mime_type,attempt.aoa_deg,attempt.engine_case_slug,
+    report.sequence,report.content_signature,report.assignment_signature,association.point_content_signature,retained.receipt
+    FROM result_media media
+    JOIN result_attempts attempt ON attempt.id=media.result_attempt_id AND attempt.result_id=media.result_id
+    JOIN sim_jobs job ON job.id=attempt.sim_job_id AND job.id::text=attempt.engine_job_id AND job.engine_job_id=attempt.engine_job_id
+      AND job.status IN ('done','failed','cancelled') AND job.engine_state IN ('completed','failed','cancelled')
+      AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at<=clock_timestamp())
+    JOIN progressive_worker_evidence_attempts association ON association.sim_job_id=job.id AND association.result_attempt_id=attempt.id
+    JOIN progressive_worker_reports report ON report.sim_job_id=association.sim_job_id AND report.sequence=association.sequence
+      AND report.acknowledged_at IS NOT NULL AND report.assignment_signature=${owner.envelope.contentSignature}
+    JOIN progressive_worker_hub_receipts retained ON retained.sim_job_id=association.sim_job_id
+      AND retained.sequence=association.sequence AND retained.result_attempt_id=association.result_attempt_id
+      AND retained.point_content_signature=association.point_content_signature
+    WHERE media.id=${mediaId}::uuid AND job.id=${executionId}::uuid`);
+  if (rows.length !== 1) throw Error("No exact closed worker media source");
+  const r = rows[0]!,
+    receipt = r.receipt as Record<string, unknown>;
+  if (
+    receipt.version !== 1 ||
+    receipt.kind !== "retained-progressive-attempt" ||
+    receipt.executionId !== executionId ||
+    receipt.sequence !== Number(r.sequence) ||
+    receipt.pointContentSignature !== r.point_content_signature ||
+    receipt.remoteResultId !== r.result_id ||
+    receipt.remoteResultAttemptId !== r.result_attempt_id
+  )
+    throw Error("Original worker media differs from its retained hub receipt");
+  return originalMediaSource({
+    version: 1,
+    solverId: owner.envelope.solverId,
+    sourceInstanceId: owner.workerInstance,
+    promiseId: owner.envelope.promiseId,
+    executionId,
+    assignmentSignature: owner.envelope.contentSignature,
+    sequence: Number(r.sequence),
+    reportSignature: String(r.content_signature),
+    pointSignature: receipt.pointContentSignature,
+    remoteResultId: String(r.result_id),
+    remoteAttemptId: String(r.result_attempt_id),
+    mediaId: String(r.id),
+    caseSlug: String(r.engine_case_slug),
+    aoaDeg: Number(r.aoa_deg),
+    path: String(r.storage_key),
+    sha256: r.sha256,
+    byteSize: Number(r.byte_size),
+    mimeType: r.mime_type,
+  });
+}
+function custodyUrl(base: string, s: OriginalMediaSource) {
+  return `${base}/progressive-executions/${s.executionId}/original-media/${s.mediaId}`;
+}
+function exactReceipt(
+  value: unknown,
+  source: OriginalMediaSource,
+  started: number,
+): OriginalMediaCustodyReceipt {
+  const r = value as OriginalMediaCustodyReceipt;
+  if (
+    !r ||
+    r.version !== 1 ||
+    analysisContentHash(originalMediaSource(r.source)) !==
+      analysisContentHash(source) ||
+    r.sourceSha256 !== analysisContentHash(source) ||
+    r.object?.backend !== "gcs" ||
+    typeof r.object.bucket !== "string" ||
+    !r.object.bucket ||
+    r.object.objectKey !==
+      `worker-original-media/v1/sha256/${source.sha256.slice(0, 2)}/${source.sha256}` ||
+    typeof r.object.generation !== "string" ||
+    !/^[1-9][0-9]{0,19}$/.test(r.object.generation) ||
+    BigInt(r.object.generation) > 18_446_744_073_709_551_615n ||
+    !/^[A-Za-z0-9+/]{6}==$/.test(r.object.crc32c) ||
+    r.object.sha256 !== source.sha256 ||
+    r.object.byteSize !== source.byteSize ||
+    r.object.mimeType !== source.mimeType ||
+    !Number.isFinite(Date.parse(r.object.verifiedAt)) ||
+    Date.parse(r.object.verifiedAt) < started - 60_000 ||
+    Date.parse(r.object.verifiedAt) > Date.now() + 60_000
+  )
+    throw Error(
+      "Original media acknowledgement differs from its exact source or fresh readback",
+    );
+  return r;
+}
+async function responseReceipt(response: Response) {
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Error(`Original media custody request failed (${response.status})`);
+  }
+  return readArchiveBrokerResponse(response);
+}
+
+export async function putWorkerOriginalMediaCustody(
+  db: DB,
+  mediaRoot: string,
+  executionId: string,
+  mediaId: string,
+): Promise<OriginalMediaCustodyReceipt> {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
+    throw Error("Original media upload requires the registered worker");
+  const source = await workerOriginalMediaSource(db, executionId, mediaId);
+  const owner = await registeredWorkerArchiveOwner(db, executionId);
+  const root = await realpath(mediaRoot),
+    path = resolve(root, source.path);
+  if (!path.startsWith(root + sep) || (await realpath(path)) !== path)
+    throw Error("Original media path leaves its exact local root");
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let body: ReturnType<typeof ownReadable> | undefined;
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || before.size !== source.byteSize)
+      throw Error("Original worker media size changed");
+    const hash = createHash("sha256");
+    let size = 0;
+    for await (const chunk of file.createReadStream({
+      start: 0,
+      autoClose: false,
+    })) {
+      size += chunk.length;
+      if (size > source.byteSize)
+        throw Error("Original worker media grew during verification");
+      hash.update(chunk);
+    }
+    if (size !== source.byteSize || hash.digest("hex") !== source.sha256)
+      throw Error("Original worker media SHA-256 differs");
+    const started = Date.now();
+    body = ownReadable(
+      file.createReadStream({ start: 0, end: size - 1, autoClose: false }),
+    );
+    const response = await fetch(custodyUrl(owner.baseUrl, source), {
+      method: "PUT",
+      redirect: "error",
+      signal: AbortSignal.timeout(10 * 60_000),
+      headers: {
+        authorization: `Bearer ${owner.authToken}`,
+        "content-type": "application/octet-stream",
+        "content-length": String(size),
+        [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source),
+      },
+      body: body.stream as unknown as RequestInit["body"],
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+    const receipt = exactReceipt(
+      await responseReceipt(response),
+      source,
+      started,
+    );
+    body.throwIfFailed();
+    const after = await file.stat();
+    const currentPath = await lstat(path);
+    if (
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs ||
+      before.ctimeMs !== after.ctimeMs ||
+      !currentPath.isFile() ||
+      currentPath.dev !== before.dev ||
+      currentPath.ino !== before.ino ||
+      currentPath.size !== before.size ||
+      currentPath.mtimeMs !== before.mtimeMs ||
+      currentPath.ctimeMs !== before.ctimeMs ||
+      (await realpath(path)) !== path ||
+      analysisContentHash(
+        await workerOriginalMediaSource(db, executionId, mediaId),
+      ) !== receipt.sourceSha256
+    )
+      throw Error("Original worker media source changed during custody");
+    return receipt;
+  } finally {
+    try {
+      await body?.close();
+    } finally {
+      await file.close();
+    }
+  }
+}
+
+/** A new nonce and a full hub read of the recorded generation on every call.
+ * This is proof for a later cleanup caller, never permission to delete here. */
+export async function verifyWorkerOriginalMediaCustody(
+  db: DB,
+  prior: OriginalMediaCustodyReceipt,
+): Promise<OriginalMediaCustodyReceipt & { challengeId: string }> {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
+    throw Error("Original media verification requires the registered worker");
+  const source = await workerOriginalMediaSource(
+    db,
+    prior.source.executionId,
+    prior.source.mediaId,
+  );
+  if (analysisContentHash(source) !== prior.sourceSha256)
+    throw Error("Original media source differs from its acknowledgement");
+  const owner = await registeredWorkerArchiveOwner(db, source.executionId);
+  const challengeId = randomUUID(),
+    started = Date.now();
+  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/verify", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(10 * 60_000),
+    headers: {
+      authorization: `Bearer ${owner.authToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      sourceSha256: prior.sourceSha256,
+      generation: prior.object.generation,
+      challengeId,
+    }),
+  });
+  const raw = (await responseReceipt(
+    response,
+  )) as OriginalMediaCustodyReceipt & { challengeId: string };
+  const fresh = exactReceipt(raw, source, started);
+  const content = ({
+    verifiedAt: _verifiedAt,
+    ...rest
+  }: OriginalMediaCustodyReceipt["object"]) => rest;
+  if (
+    raw.challengeId !== challengeId ||
+    analysisContentHash(content(fresh.object)) !==
+      analysisContentHash(content(prior.object)) ||
+    analysisContentHash(
+      await workerOriginalMediaSource(db, source.executionId, source.mediaId),
+    ) !== prior.sourceSha256
+  )
+    throw Error(
+      "Fresh original media proof changed its source, challenge or immutable generation",
+    );
+  return { ...fresh, challengeId };
+}
