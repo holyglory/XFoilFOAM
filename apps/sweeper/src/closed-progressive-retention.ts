@@ -1224,7 +1224,11 @@ type CompletedSiblingScientificIdentity = {
 
 type CompletedScientificProof =
   | { kind: "automatic"; identity: CompletedScientificIdentity }
-  | { kind: "signed-sibling"; identity: CompletedSiblingScientificIdentity };
+  | { kind: "signed-sibling"; identity: CompletedSiblingScientificIdentity }
+  | { kind: "legacy-media"; identity: {
+      plan: string; scientific: string; media: string; complete: true; files: number; bytes: number;
+      receipt: CompletedOrdinaryFiles;
+    } };
 
 function sameScientificPointInventory(current: ScientificPoint[], replayed: ScientificPoint[], allowRecoveredPayload = false) {
   if (canonicalAnalysisJson(current) === canonicalAnalysisJson(replayed)) return true;
@@ -1251,6 +1255,7 @@ async function completedScientificPoints(
   const expected = proof.identity;
   const automaticIdentity = proof.kind === "automatic" ? proof.identity : undefined;
   const siblingIdentity = proof.kind === "signed-sibling" ? proof.identity : undefined;
+  const legacyIdentity = proof.kind === "legacy-media" ? proof.identity : undefined;
   const requested = sql.join(points.map((p, ordinal) => sql`(${ordinal}::int,${p.attemptId}::uuid,
     ${p.resultId}::uuid,${p.pointSignature}::text,${p.canonicalAttemptId}::uuid,
     ${p.canonicalResultId}::uuid,${p.payloadSha256}::text)`), sql`,`);
@@ -1265,6 +1270,11 @@ async function completedScientificPoints(
             'owner',${JSON.stringify(automaticIdentity!.owner)}::jsonb,'restoreSha256',${automaticIdentity!.restore}::text))
         AND j.strip_report#>'{closedProgressiveFiles,automaticVerification,owner}'=${JSON.stringify(automaticIdentity!.owner)}::jsonb
         AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' IS NOT DISTINCT FROM ${expected.media ?? null}::text
+        AND jsonb_typeof(j.strip_report#>'{closedProgressiveFiles,checkedAt}')='string'`
+    : legacyIdentity ? sql`SELECT j.id,j.request_payload,j.strip_report->'closedProgressiveFiles' AS saved
+      FROM sim_jobs j WHERE j.id=${id}::uuid AND j.stripped_at IS NULL AND j.engine_state='completed'
+        AND j.strip_report->'closedProgressiveFiles'=${JSON.stringify(legacyIdentity.receipt)}::jsonb
+        AND NOT (j.strip_report->'closedProgressiveFiles' ? 'automaticVerification')
         AND jsonb_typeof(j.strip_report#>'{closedProgressiveFiles,checkedAt}')='string'`
     : sql`SELECT j.id,j.request_payload,j.strip_report->'closedProgressiveSiblingFiles' AS saved
       FROM sim_jobs j WHERE j.id=${id}::uuid AND j.stripped_at IS NULL
@@ -2620,6 +2630,28 @@ export async function closedProgressiveJob(
     points = completedScience.points;
     scientificSha256 = createHash("sha256").update(JSON.stringify(points)).digest("hex");
   } else if (options.expectedScientificSha256 && options.expectedScientificSha256 !== scientificSha256 &&
+      options.registerCompletedRead && options.keepMedia && !options.automatic && !historical && !options.preserveSolver &&
+      options.expectedPlan && options.expectedMediaSha256 &&
+      points.every(p => p.regime === "urans" && (p.status === "done" || p.status === "failed")) &&
+      points.some(p => p.status === "done") && source.media.length > 0) {
+    // Historical ordinary removals have no automatic owner/restore receipt.
+    // Recover only their exact pre-compaction payload identities; the full
+    // native archive restore and fresh owner/checkpoint checks below still run.
+    const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS saved
+      FROM sim_jobs WHERE id=${id}::uuid AND stripped_at IS NULL AND engine_state='completed'`);
+    const saved = row?.saved as CompletedOrdinaryFiles | undefined;
+    if (!saved || saved.complete !== true || saved.outcome !== "duplicate-files" ||
+        Object.hasOwn(saved,"automaticVerification") || !validOrdinaryFilePins(saved) ||
+        saved.planSha256 !== options.expectedPlan || saved.scientificSha256 !== options.expectedScientificSha256 ||
+        saved.mediaSha256 !== options.expectedMediaSha256 || saved.files !== plan.files || saved.bytes !== plan.bytes ||
+        saved.verifiedArchives !== points.length)
+      throw Error("Scientific point evidence differs from the pinned proof");
+    completedProof = {kind:"legacy-media",identity:{plan:saved.planSha256,scientific:saved.scientificSha256,
+      media:saved.mediaSha256,complete:true,files:saved.files,bytes:saved.bytes,receipt:saved}};
+    completedScience = await completedScientificPoints(db, id, source.instance, points, completedProof);
+    points = completedScience.points;
+    scientificSha256 = createHash("sha256").update(JSON.stringify(points)).digest("hex");
+  } else if (options.expectedScientificSha256 && options.expectedScientificSha256 !== scientificSha256 &&
       options.inspect && options.verifyCompleted && !historical && options.preserveSolver &&
       options.expectedPlan && options.expectedMediaSha256) {
     const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveSiblingFiles' AS saved
@@ -2824,9 +2856,9 @@ export async function closedProgressiveJob(
     const proofForReadback = completedProof;
     const scienceForReadback = completedScience;
     if (proofForReadback && scienceForReadback) {
-      // Automatic proof owns the ordinary assignment. Sibling proof keeps its
+      // Ordinary proofs own the registered assignment. Sibling proof keeps its
       // original terminal authority and the legacy-compatible checkpoint owner.
-      if (proofForReadback.kind === "automatic" &&
+      if (proofForReadback.kind !== "signed-sibling" &&
           await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
         throw Error("Registered file owner changed during completed-plan verification");
       if (proofForReadback.kind === "signed-sibling" &&

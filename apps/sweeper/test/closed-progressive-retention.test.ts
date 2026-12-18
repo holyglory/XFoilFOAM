@@ -1344,7 +1344,7 @@ it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-
 // Separate refusal families from the full positive HTTP journey. Every row
 // creates a new volume, server, transaction, assignment and set of mutations.
 it.each([
-  "complete", "asset-0", "asset-1", "asset-2", "inventory", "metadata", "owners",
+  "complete", "legacy-compact", "asset-0", "asset-1", "asset-2", "inventory", "metadata", "owners",
   "mean-links", "video-links", "image-links", "identity-links", "legend", "archive",
 ] as const)("keeps all 24 current URANS images, means and movies and authenticates every HTTP URL before and after apply [%s]", async (scenario) => {
   const volume = await mkdtemp(join(tmpdir(), "closed-retention-media-"));
@@ -1356,7 +1356,8 @@ it.each([
       await insertWorkerSettings(db);
       await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver})`);
       const id = randomUUID(), foil = randomUUID(), scale = randomUUID();
-      const [point] = await fixture(db, id, 1);
+      const legacy = scenario === "legacy-compact";
+      const [point] = await fixture(db, id, 1, legacy ? {base:root} : {});
       const [owner] = await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${point!.attempt}::uuid`);
       const result = String(owner!.result_id);
       await db.execute(sql`UPDATE result_attempts SET airfoil_id=${foil},regime='urans',status='done',aoa_deg=0,
@@ -1367,6 +1368,14 @@ it.each([
       await db.execute(sql`INSERT INTO results VALUES(${result},${id},${point!.attempt})`);
       await db.execute(sql`INSERT INTO airfoils VALUES(${foil},'all-media-foil')`);
       await db.execute(sql`INSERT INTO field_color_scales VALUES(${scale},-1,1,'linear',7,'active')`);
+      if (legacy) {
+        await prepareCompletedScienceFixture(db);
+        await prepareRankReferenceTables(db);
+        await db.execute(sql`ALTER TABLE sim_jobs ADD engine_state text DEFAULT 'completed'`);
+        await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("r")},
+          assignment_signature=${point!.assignment!.contentSignature}`);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt||'{"storageOnly":false}'::jsonb`);
+      }
       const legend = { mode: "track", vmin: -0.75, vmax: 0.875, policy: "linear", version: 8, status: "active" };
       const engine = new URL(process.env.ENGINE_URL ?? "http://api:8000");
       const fileUrl = (path: string) => new URL(`/jobs/${id}/files/${path}`, engine).href;
@@ -1409,7 +1418,8 @@ it.each([
       const files: File[] = [...physical].map(([path, file]) => ({ path, sha256: digest(file.bytes), byteSize: file.bytes.length }));
       let inventory = files;
       const candidate = "cases/foil/transient_a0/log.pimpleFoam";
-      let applied = 0;
+      let applied = 0, restored = 0;
+      const nativeOwner = {jobs:["1","2"] as [string,string],job:["1","3"] as [string,string],lock:["1","4"] as [string,string]};
       const proposals: Parameters<ClosedProgressiveBackend["reclaimClosedProgressiveFiles"]>[1][] = [];
       // This peer isolates the control-plane proof; the registered native
       // retention test above owns authenticated full archive restore/deletion.
@@ -1422,8 +1432,19 @@ it.each([
             applied++;
           }
           return { job_id: job, state: plan ? "reclaimed" : "planned", replayed: !plan && applied > 0,
-            plan: "d".repeat(64), files: 1, bytes: 32, mediaFiles: inventory, workingPaths: [candidate] };
+            plan: "d".repeat(64), files: 1, bytes: 32, mediaFiles: inventory, workingPaths: [candidate],
+            ...(legacy ? {nativeOwner,workingFilesSha256:sha(candidate)} : {}) };
         },
+        ...(legacy ? {async restoreArchive(_job, manifest, remote, body) {
+          // Consume the actual HTTP stream to EOF; corrupt bodies cannot
+          // register a read even when the pinned headers remain unchanged.
+          const bytes = Buffer.from(await new Response(body).arrayBuffer());
+          if (bytes.length !== remote.storedByteSize || digest(bytes) !== remote.storedSha256)
+            throw Error("Restored archive differs from its complete byte proof");
+          restored++;
+          return {manifestSha256:manifest.manifestSha256,memberSetSha256:sha("members"),memberCount:1,
+            sample:{path:"openfoam/log.solver",sha256:sha("solver"),byteSize:6}};
+        }} satisfies Partial<ClosedProgressiveBackend> : {}),
       };
       const displayed = () => Object.fromEntries(fields.map(field => {
         const rows = assets.filter(asset => asset.field === field);
@@ -1452,6 +1473,7 @@ it.each([
             return;
           }
           if (url.pathname === `/api/sync/v1/evidence-uploads/${point!.upload}/download`) {
+            if (req.headers["x-xfoilfoam-solver-token"] !== token) { res.writeHead(403).end(); return; }
             if (afterArchiveRead) { const action = afterArchiveRead; afterArchiveRead = undefined; await action(); }
             const bytes = Buffer.from(point!.upload);
             if (archiveFault === "bytes") bytes[0] ^= 1;
@@ -1544,7 +1566,7 @@ it.each([
       }
       try {
         const science = await immutableState();
-        const before = scenario === "complete" ? await readEveryUrl() : undefined;
+        const before = scenario === "complete" || legacy ? await readEveryUrl() : undefined;
         await expect(closedProgressiveJob(db, native, id, { ...options, keepMedia: false, inspect: true }))
           .rejects.toThrow(/unbound media/);
         const preview = await closedProgressiveJob(db, native, id, { ...options, inspect: true });
@@ -1663,7 +1685,7 @@ it.each([
         }
         expect(applied).toBe(0);
         expect(await immutableState()).toEqual(science);
-        if (scenario === "complete") {
+        if (scenario === "complete" || legacy) {
           const done = await closedProgressiveJob(db, native, id, pinned);
           expect(done.settled).toBe(true);
           expect(applied).toBe(1);
@@ -1678,6 +1700,66 @@ it.each([
           expect(await immutableState()).toEqual(science);
           const [saved] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${id}`);
           expect(saved!.receipt).toMatchObject({ complete: true, mediaSha256: preview.mediaSha256, verifiedArchives: 1 });
+          if (legacy) {
+            expect(saved!.receipt).not.toHaveProperty("automaticVerification");
+            await compactRetainedPoint(db,point!.attempt,true,true);
+            const [hashes] = await db.execute(sql`SELECT ar.source_sha256 AS original,
+              encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex') AS compact
+              FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.id=a.evidence_archive_id`);
+            expect(hashes!.original).toBe(preview.points[0]!.payloadSha256);
+            expect(hashes!.compact).not.toBe(hashes!.original);
+            const evidence = await immutableState();
+            const signal = AbortSignal.timeout(60000);
+            const read = (dry = false) => registerClosedWorkingFileRead(db,native,id,preview.plan.plan!,signal,dry,3000);
+            const report = async () => (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report as Record<string,unknown>;
+            const originalReport = await report();
+            // A plain legacy replay still cannot bypass full native restore.
+            await expect(closedProgressiveJob(db,native,id,{...pinned,inspect:true,verifyCompleted:true,
+              expectedScientificSha256:preview.scientificSha256})).rejects.toThrow(/pinned proof/);
+            await expect(registerClosedWorkingFileRead(db,{...native,restoreArchive:undefined},id,preview.plan.plan!,signal))
+              .rejects.toThrow(/verified native archive reader/);
+            for (const archiveError of ["generation","bytes"] as const) {
+              archiveFault = archiveError;
+              await expect(read()).rejects.toThrow();
+              expect(await report()).toEqual(originalReport);
+            }
+            archiveFault = undefined;
+            for (const change of [
+              sql`UPDATE result_attempts SET cl=1`,
+              sql`UPDATE attempt_evidence_storage_events SET completed=false`,
+              sql`UPDATE attempt_evidence_storage_events SET created_at=(SELECT (strip_report#>>'{closedProgressiveFiles,checkedAt}')::timestamptz FROM sim_jobs)`,
+              sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`,
+              sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveFiles,files}','2')`,
+              sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveFiles,automaticVerification}','null')`,
+            ]) {
+              const rollback = new Error("Restore legacy authority refusal");
+              await expect(db.transaction(async raw => {
+                const tx = raw as unknown as DB;
+                await tx.execute(change);
+                await expect(registerClosedWorkingFileRead(tx,native,id,preview.plan.plan!,signal)).rejects.toThrow();
+                throw rollback;
+              })).rejects.toBe(rollback);
+              expect(await report()).toEqual(originalReport);
+            }
+            // Mutate the exact saved receipt during full restore. A fresh
+            // comparison must refuse even a change outside the hash fields.
+            afterArchiveRead = async () => { await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+              '{closedProgressiveFiles,changedDuringRestore}','true') WHERE id=${id}`); };
+            await expect(read()).rejects.toThrow(/pinned proof|changed during completed readback/);
+            await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(originalReport)}::jsonb WHERE id=${id}`);
+            const restoresBefore = restored;
+            const checked = await read(true);
+            expect(restored).toBe(restoresBefore+1);
+            expect(checked).toMatchObject({plan:preview.plan.plan,files:1,bytes:32,assignment:point!.assignment!.contentSignature});
+            expect(await report()).toEqual(originalReport);
+            const registered = await read();
+            expect(registered).toEqual(checked);
+            expect(await report()).toEqual({...originalReport,closedWorkingFileRead:registered});
+            expect(await read()).toEqual(registered);
+            expect(applied).toBe(1);
+            expect(await immutableState()).toEqual(evidence);
+            expect(await readEveryUrl()).toEqual(before);
+          }
         }
         expect(serverErrors).toEqual([]);
       } finally {
@@ -1736,37 +1818,92 @@ it("binds an explicitly empty URANS image set to its normal per-job proof", asyn
   });
 }, 30000);
 
+async function prepareCompletedScienceFixture(db: DB) {
+  await db.execute(sql`ALTER TABLE result_attempts ADD evidence_archive_id uuid,ADD evidence_storage_event_id uuid`);
+  await db.execute(sql`ALTER TABLE progressive_worker_reports ADD sequence bigint,ADD content_signature text,ADD assignment_signature text`);
+  await db.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD sequence bigint`);
+  // The checkpoint-retention guard reads the receipt's full identity even
+  // when this isolated fixture has no CFD receipts.
+  for (const name of ["attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections", "progressive_cfd_evidence"])
+    await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
+  await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
+  for (const name of ["progressive_worker_evidence_delivery_claims","solver_evidence_blobs","solver_evidence_archives",
+    "solver_evidence_artifact_members","solver_evidence_orphan_quarantines","solver_evidence_incomplete_quarantines",
+    "force_history","solver_history_archives","result_history_archives","result_history_subtree_refs",
+    "result_media_recovery_receipts","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
+    "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+    "progressive_cfd_recovery_plans","progressive_cfd_units","progressive_work","progressive_generations",
+    "calculation_epochs","sim_campaigns"])
+    await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
+  // Use the real native decoders, including packed proofs. Only this test's
+  // isolated tables stand in for storage; no shared fixture rows are changed.
+  await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
+    SELECT e.id,e.result_attempt_id,e.archive_id,e.action,e.completed,e.app_readback_at,e.created_at,
+      attempt_evidence_expand_receipt(e.verification,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS verification
+    FROM attempt_evidence_storage_events e JOIN attempt_evidence_archives ar ON ar.id=e.archive_id AND ar.result_attempt_id=e.result_attempt_id`);
+  await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_projections AS
+    SELECT p.result_attempt_id,p.archive_id,p.created_at,
+      attempt_evidence_expand_projection(p.projection,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS projection
+    FROM attempt_evidence_history_projections p JOIN attempt_evidence_archives ar ON ar.id=p.archive_id AND ar.result_attempt_id=p.result_attempt_id`);
+}
+
+async function compactRetainedPoint(db: DB, attempt: string, after: boolean, packed: boolean) {
+  const archive = randomUUID(), event = randomUUID();
+  await db.execute(sql`INSERT INTO attempt_evidence_archives(id,result_attempt_id,result_id,sim_job_id,source_instance,
+    source_sha256,source_byte_size,history_series,history_byte_size,envelope_sha256,envelope_byte_size,
+    stored_sha256,stored_byte_size,bucket,object_key,generation,crc32c,verified_at)
+    SELECT ${archive}::uuid,a.id,a.result_id,a.sim_job_id,cfg.instance_id::text,
+      encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex'),octet_length(a.evidence_payload::text),
+      attempt_evidence_series_inventory(a.evidence_payload),1,${sha(archive)},512,${sha(event)},64,
+      'attempt-bucket',${"attempt/" + archive},'18446744073709551614','AAAAAA==',clock_timestamp()
+    FROM result_attempts a CROSS JOIN sync_api_settings cfg WHERE a.id=${attempt}::uuid AND cfg.id=1`);
+  await db.execute(sql`INSERT INTO attempt_evidence_history_projections(result_attempt_id,archive_id,projection,created_at)
+    SELECT a.id,ar.id,attempt_evidence_make_projection(a.evidence_payload,a.id,ar.id),clock_timestamp()
+    FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.result_attempt_id=a.id WHERE ar.id=${archive}::uuid`);
+  await db.execute(sql`INSERT INTO attempt_evidence_storage_events(id,result_attempt_id,archive_id,action,verification,
+    transaction_id,source_stored_bytes,completed,created_at,app_readback_at)
+    SELECT ${event}::uuid,a.id,ar.id,'shorten',jsonb_build_object(
+      'direct',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'bucket',ar.bucket,'objectKey',ar.object_key,
+        'generation',ar.generation,'storedSha256',ar.stored_sha256,'storedByteSize',ar.stored_byte_size,
+        'crc32c',ar.crc32c,'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
+      'app',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'forceArchive',true,'source','worker-volume',
+        'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
+      'dependencies',jsonb_build_object('contractVersion',1,'attemptId',a.id,'archiveId',ar.id,'sourceSha256',ar.source_sha256,
+        'verifier','server-consumers/hz-settled-receipt-v3','classificationEquivalent',true,'equalityEquivalent',true,
+        'scientificEquivalent',true,'readDependenciesSatisfied',true,'applicationSha256',${sha("application")}::text,
+        'jobDecisionsSha256',${sha("decisions")}::text,'workerScope',jsonb_build_object('contract','settled-receipt-v3',
+          'job',a.sim_job_id,'attempt',a.id,'result',a.result_id,'archive',ar.id,'instance',ar.source_instance,
+          'solver',cfg.remote_solver_registered_id,'promise',j.request_payload->>'syncPromiseId',
+          'assignment',j.request_payload#>>'{remoteProgressiveExecution,contentSignature}',
+          'point',h.point_content_signature,'hubAttempt',h.receipt->>'resultAttemptId','hubResult',h.receipt->>'resultId',
+          'storageOnly',h.receipt->'storageOnly','sequence',1,'report',${sha("r")}::text,'stopSequence',1,'stopReport',${sha("r")}::text,
+          'selectionSha256',${sha("selection")}::text))),
+      pg_current_xact_id()::text,pg_column_size(a.evidence_payload),true,
+      CASE WHEN ${after} THEN (j.strip_report#>>'{closedProgressiveFiles,checkedAt}')::timestamptz+interval '1 microsecond'
+        ELSE '2001-01-01'::timestamptz END,clock_timestamp()+interval '1 second'
+    FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.id=${archive}::uuid AND ar.result_attempt_id=a.id
+    JOIN sim_jobs j ON j.id=a.sim_job_id JOIN sync_api_settings cfg ON cfg.id=1
+    JOIN progressive_worker_hub_receipts h ON h.sim_job_id=j.id AND h.result_attempt_id=a.id`);
+  if (packed) {
+    await db.execute(sql`UPDATE attempt_evidence_history_projections p SET projection=attempt_evidence_pack_projection(p.projection,
+      jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) FROM attempt_evidence_archives ar WHERE ar.id=p.archive_id AND ar.id=${archive}::uuid`);
+    await db.execute(sql`UPDATE attempt_evidence_storage_events e SET verification=attempt_evidence_pack_receipt(e.verification,
+      jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) FROM attempt_evidence_archives ar WHERE ar.id=e.archive_id AND ar.id=${archive}::uuid`);
+    const [short] = await db.execute(sql`SELECT p.projection?'shortFacts' AS projection,e.verification?'shortReceipt' AS receipt
+      FROM attempt_evidence_history_projections p JOIN attempt_evidence_storage_events e ON e.archive_id=p.archive_id WHERE e.id=${event}::uuid`);
+    expect(short).toMatchObject({projection:true,receipt:true});
+  }
+  await db.execute(sql`UPDATE result_attempts SET evidence_payload=attempt_evidence_compact(evidence_payload),
+    evidence_archive_id=${archive}::uuid,evidence_storage_event_id=${event}::uuid WHERE id=${attempt}::uuid`);
+  return {archive,event};
+}
+
 it("reads an automatic removal's original science across mixed before/after HZ compaction without repinning", async () => {
   await client.db.transaction(async transaction => {
     const db = transaction as unknown as DB;
     for (const definition of tableDefinitions)
       await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
-    await db.execute(sql`ALTER TABLE result_attempts ADD evidence_archive_id uuid,ADD evidence_storage_event_id uuid`);
-    await db.execute(sql`ALTER TABLE progressive_worker_reports ADD sequence bigint,ADD content_signature text,ADD assignment_signature text`);
-    await db.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD sequence bigint`);
-    // The checkpoint-retention guard reads the receipt's full identity even
-    // when this isolated fixture has no CFD receipts.
-    for (const name of ["attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections", "progressive_cfd_evidence"])
-      await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
-    await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
-    for (const name of ["progressive_worker_evidence_delivery_claims","solver_evidence_blobs","solver_evidence_archives",
-      "solver_evidence_artifact_members","solver_evidence_orphan_quarantines","solver_evidence_incomplete_quarantines",
-      "force_history","solver_history_archives","result_history_archives","result_history_subtree_refs",
-      "result_media_recovery_receipts","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
-      "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
-      "progressive_cfd_recovery_plans","progressive_cfd_units","progressive_work","progressive_generations",
-      "calculation_epochs","sim_campaigns"])
-      await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
-    // Use the real native decoders, including packed proofs. Only this test's
-    // isolated tables stand in for storage; no shared fixture rows are changed.
-    await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
-      SELECT e.id,e.result_attempt_id,e.archive_id,e.action,e.completed,e.app_readback_at,e.created_at,
-        attempt_evidence_expand_receipt(e.verification,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS verification
-      FROM attempt_evidence_storage_events e JOIN attempt_evidence_archives ar ON ar.id=e.archive_id AND ar.result_attempt_id=e.result_attempt_id`);
-    await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_projections AS
-      SELECT p.result_attempt_id,p.archive_id,p.created_at,
-        attempt_evidence_expand_projection(p.projection,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS projection
-      FROM attempt_evidence_history_projections p JOIN attempt_evidence_archives ar ON ar.id=p.archive_id AND ar.result_attempt_id=p.result_attempt_id`);
+    await prepareCompletedScienceFixture(db);
     await insertWorkerSettings(db);
     await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver})`);
     await db.execute(sql`INSERT INTO sweeper_state(id) VALUES(1)`);
@@ -1781,56 +1918,7 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       assignment_signature=${objects[0]!.assignment!.contentSignature} WHERE sim_job_id=${id}::uuid`);
     await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt||'{"storageOnly":true}'::jsonb WHERE sim_job_id=${id}::uuid`);
 
-    const compact = async (attempt: string, after: boolean, packed: boolean) => {
-      const archive = randomUUID(), event = randomUUID();
-      await db.execute(sql`INSERT INTO attempt_evidence_archives(id,result_attempt_id,result_id,sim_job_id,source_instance,
-        source_sha256,source_byte_size,history_series,history_byte_size,envelope_sha256,envelope_byte_size,
-        stored_sha256,stored_byte_size,bucket,object_key,generation,crc32c,verified_at)
-        SELECT ${archive}::uuid,a.id,a.result_id,a.sim_job_id,cfg.instance_id::text,
-          encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex'),octet_length(a.evidence_payload::text),
-          attempt_evidence_series_inventory(a.evidence_payload),1,${sha(archive)},512,${sha(event)},64,
-          'attempt-bucket',${"attempt/" + archive},'18446744073709551614','AAAAAA==',clock_timestamp()
-        FROM result_attempts a CROSS JOIN sync_api_settings cfg WHERE a.id=${attempt}::uuid AND cfg.id=1`);
-      await db.execute(sql`INSERT INTO attempt_evidence_history_projections(result_attempt_id,archive_id,projection,created_at)
-        SELECT a.id,ar.id,attempt_evidence_make_projection(a.evidence_payload,a.id,ar.id),clock_timestamp()
-        FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.result_attempt_id=a.id WHERE ar.id=${archive}::uuid`);
-      await db.execute(sql`INSERT INTO attempt_evidence_storage_events(id,result_attempt_id,archive_id,action,verification,
-        transaction_id,source_stored_bytes,completed,created_at,app_readback_at)
-        SELECT ${event}::uuid,a.id,ar.id,'shorten',jsonb_build_object(
-          'direct',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'bucket',ar.bucket,'objectKey',ar.object_key,
-            'generation',ar.generation,'storedSha256',ar.stored_sha256,'storedByteSize',ar.stored_byte_size,
-            'crc32c',ar.crc32c,'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
-          'app',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'forceArchive',true,'source','worker-volume',
-            'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
-          'dependencies',jsonb_build_object('contractVersion',1,'attemptId',a.id,'archiveId',ar.id,'sourceSha256',ar.source_sha256,
-            'verifier','server-consumers/hz-settled-receipt-v3','classificationEquivalent',true,'equalityEquivalent',true,
-            'scientificEquivalent',true,'readDependenciesSatisfied',true,'applicationSha256',${sha("application")}::text,
-            'jobDecisionsSha256',${sha("decisions")}::text,'workerScope',jsonb_build_object('contract','settled-receipt-v3',
-              'job',a.sim_job_id,'attempt',a.id,'result',a.result_id,'archive',ar.id,'instance',ar.source_instance,
-              'solver',cfg.remote_solver_registered_id,'promise',j.request_payload->>'syncPromiseId',
-              'assignment',j.request_payload#>>'{remoteProgressiveExecution,contentSignature}',
-              'point',h.point_content_signature,'hubAttempt',h.receipt->>'resultAttemptId','hubResult',h.receipt->>'resultId',
-              'storageOnly',h.receipt->'storageOnly','sequence',1,'report',${sha("r")}::text,'stopSequence',1,'stopReport',${sha("r")}::text,
-              'selectionSha256',${sha("selection")}::text))),
-          pg_current_xact_id()::text,pg_column_size(a.evidence_payload),true,
-          CASE WHEN ${after} THEN (j.strip_report#>>'{closedProgressiveFiles,checkedAt}')::timestamptz+interval '1 microsecond'
-            ELSE '2001-01-01'::timestamptz END,clock_timestamp()+interval '1 second'
-        FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.id=${archive}::uuid AND ar.result_attempt_id=a.id
-        JOIN sim_jobs j ON j.id=a.sim_job_id JOIN sync_api_settings cfg ON cfg.id=1
-        JOIN progressive_worker_hub_receipts h ON h.sim_job_id=j.id AND h.result_attempt_id=a.id`);
-      if (packed) {
-        await db.execute(sql`UPDATE attempt_evidence_history_projections p SET projection=attempt_evidence_pack_projection(p.projection,
-          jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) FROM attempt_evidence_archives ar WHERE ar.id=p.archive_id AND ar.id=${archive}::uuid`);
-        await db.execute(sql`UPDATE attempt_evidence_storage_events e SET verification=attempt_evidence_pack_receipt(e.verification,
-          jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) FROM attempt_evidence_archives ar WHERE ar.id=e.archive_id AND ar.id=${archive}::uuid`);
-        const [short] = await db.execute(sql`SELECT p.projection?'shortFacts' AS projection,e.verification?'shortReceipt' AS receipt
-          FROM attempt_evidence_history_projections p JOIN attempt_evidence_storage_events e ON e.archive_id=p.archive_id WHERE e.id=${event}::uuid`);
-        expect(short).toMatchObject({projection:true,receipt:true});
-      }
-      await db.execute(sql`UPDATE result_attempts SET evidence_payload=attempt_evidence_compact(evidence_payload),
-        evidence_archive_id=${archive}::uuid,evidence_storage_event_id=${event}::uuid WHERE id=${attempt}::uuid`);
-      return {archive,event};
-    };
+    const compact = (attempt: string, after: boolean, packed: boolean) => compactRetainedPoint(db,attempt,after,packed);
     const early = await compact(objects[0]!.attempt, false, false);
     let removed = false, removes = 0, restores = 0, wrongGeneration = false, changedRestore = false, postCloseApplied = 0;
     let checkpointEnabled = true;
