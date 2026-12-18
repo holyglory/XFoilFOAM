@@ -6157,6 +6157,12 @@ timeout_seconds = 600
 command = ["/bin/sh", "scripts/dev/check-closed-retention.sh", "types"]
 
 [[test.closed-file-reverification.check]]
+name = "native-logs"
+tier = "development"
+timeout_seconds = 300
+command = ["/bin/sh", "scripts/dev/check-closed-working-file-reverification.sh", "native-logs"]
+
+[[test.closed-file-reverification.check]]
 name = "boundary"
 tier = "development"
 requires = ["seed"]

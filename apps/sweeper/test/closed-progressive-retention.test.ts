@@ -855,10 +855,6 @@ it.each(["read","release"] as const)("reverifies historical working-file receipt
     if (mode === "release") await rm(join(volume,"jobs",id,"cases/foil/transient_a0/processor0/1/uniform"));
     const solverLog = join(volume,"jobs",id,"cases/foil/transient_a0/log.pimpleFoam");
     const solverLogBytes = await readFile(solverLog);
-    // A supported old plan can have already lost its redundant solver-log
-    // copy. Keep its immutable archive untouched, and test the residual-log
-    // refusal explicitly below rather than teaching the remover to accept it.
-    if (mode === "release") await rm(solverLog);
     const [point] = await fixture(db,id,1,{remote,base});
     generate("bind",point!.signed);
     const envelope = point!.assignment!;
@@ -955,11 +951,11 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       const fenceBytes = await readFile(fence);
       const previewRetirement = () => retireClosedWorkerJob(db,id,{...retirementOptions,action:"preview"});
       const retained = await report();
-      await writeFile(solverLog,solverLogBytes);
+      await writeFile(solverLog,Buffer.alloc(solverLogBytes.length));
       await expect(release()).rejects.toThrow(/unidentified job output/);
-      expect(await readFile(solverLog)).toEqual(solverLogBytes);
+      expect(await readFile(solverLog)).toEqual(Buffer.alloc(solverLogBytes.length));
       expect(await report()).toEqual(retained);
-      await rm(solverLog);
+      await writeFile(solverLog,solverLogBytes);
       for (const [field,value] of [["restoreSha256",sha("wrong restore")],["ordinaryReceiptSha256",sha("different original")],
         ["workingReadSha256",sha("wrong read")],["scientificSha256",sha("different science")]] as const) {
         await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,

@@ -16,10 +16,10 @@ import shutil
 import stat
 import sys
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .automatic_retention import inode, manifest_identity, named_owner, regular_json, require
-from .closed_progressive_retention import reclaim_closed_progressive_files
+from .closed_progressive_retention import _case_path, reclaim_closed_progressive_files
 from .evidence_store import manifest_bundle_member_set_sha256
 from .retention import JobRetentionRefused
 
@@ -120,6 +120,8 @@ def _scientific(root, packet):
         # A marched case can partition both its initial mesh and the per-angle
         # transient mesh. Restrict both to a case named by an authenticated point.
         copies.setdefault("partitions", set()).update((Path(place).parents[1].as_posix(), transient))
+        for path, identities in _archived_working_logs(root.name, place, manifest).items():
+            copies.setdefault(path, set()).update(identities)
         exclusions = [*manifest.get("bundleExcludes", []), "frames"]
         for item in manifest["files"]:
             name = Path(item["path"])
@@ -173,6 +175,42 @@ def _scientific(root, packet):
 
 _ZONES = {"cellZones", "faceZones", "pointZones", "nonOrthoFaces"}
 _ZONE_PATH = r"constant/polyMesh/(?:(?:cell|face|point)Zones|sets/nonOrthoFaces)"
+
+
+def _archived_working_logs(job, place, manifest):
+    """Only generator-defined aliases of members in this restored angle.
+
+    URANS writes log.pimpleFoam even when the actual solver application differs.
+    material_domain_failure names its retained UTF-8 stdout by the bytes' SHA;
+    the first material-domain recovery pass archives those same stdout bytes.
+    Neither a scratch basename nor a matching log from another angle is custody.
+    """
+    case = PurePosixPath(place).parents[1]
+    transient = case / ("transient_" + PurePosixPath(place).parent.name)
+    if (manifest.get("methodKey") != "openfoam.urans" or not isinstance(manifest.get("unsteady"), bool)
+            or _case_path(job, manifest["casePath"], case) != case
+            or _case_path(job, manifest["postPath"], case) != transient):
+        return {}
+    exclusions = [PurePosixPath(value) for value in (*manifest.get("bundleExcludes", []), "frames")]
+    copies = {}
+    for member in manifest["files"]:
+        path = PurePosixPath(member["path"])
+        if path.as_posix() != member["path"] or any(path.is_relative_to(excluded) for excluded in exclusions):
+            continue
+        name = None
+        if path.parts == ("openfoam", "logs", transient.name, "log.pimpleFoam"):
+            name = "log.pimpleFoam"
+        elif path.parts[:3] == ("openfoam", "logs", transient.name) and len(path.parts) == 4:
+            match = re.fullmatch(r"log\.material-domain-([a-f0-9]{64})", path.name)
+            if match and match[1] == member["sha256"]:
+                name = path.name
+        elif re.fullmatch(r"openfoam/transient/numerical_recovery/v[1-9][0-9]*/"
+                          r"event_(?:00[1-9]|0[1-9][0-9]|[1-9][0-9]{2,})/"
+                          r"pass_1_material_domain/log\.pimpleFoam", path.as_posix()):
+            name = "log.material-domain-" + member["sha256"]
+        if name is not None:
+            copies.setdefault((transient / name).as_posix(), set()).add((member["byteSize"], member["sha256"]))
+    return copies
 
 
 def _restored_extra(entry, path, st, copies):

@@ -44,6 +44,9 @@ else:
     if action == "retiring":
         archived["openfoam/transient/urans_impulse_recovery.json"] = b'{"restarted":true}'
         archived["openfoam/transient/constant/polyMesh/faceZones"] = b"mesh faces"
+        material_stdout = b"Time = 0.01\nattempt to use janafThermo out of temperature range 100 -> 2000; T = 92.4\n"
+        archived["openfoam/transient/numerical_recovery/v14/event_001/pass_1_material_domain/log.pimpleFoam"] = material_stdout
+        write(post / ("log.material-domain-" + sha(material_stdout)), material_stdout)
     for name,data in archived.items():
         write(evidence/name,data)
     write(post/"postProcessing/forceCoeffs/0/coefficient.dat", next(iter(archived.values())))
