@@ -98,6 +98,7 @@ def _scientific(root, packet):
     require(replay.get("replayed") is True and replay["plan"] == plan and replay["job_id"] == root.name,
             "completed working-file plan changed")
     by_path = {}
+    copies = {}
     for proof in proofs:
         read = by_upload.pop(proof["brokeredUploadId"])
         require(not proof.get("historicalRaw") and not proof.get("keepMedia") and
@@ -113,6 +114,22 @@ def _scientific(root, packet):
                 "unexpected point directory")
         by_path[place] = (proof, manifest["aoaDeg"])
         folder = root / place
+        # A retry diagnostic is evidence. Recognize it only at its original
+        # angle, and only if a byte-identical copy was restored from the bundle.
+        transient = str(Path(place).parents[1] / ("transient_" + folder.parent.name))
+        exclusions = [*manifest.get("bundleExcludes", []), "frames"]
+        for item in manifest["files"]:
+            name = Path(item["path"])
+            if any(name.is_relative_to(Path(ex)) for ex in exclusions):
+                continue
+            if name.is_relative_to("openfoam/transient"):
+                key = name.relative_to("openfoam/transient").as_posix()
+                if key.startswith("numerical_recovery/") or key in {
+                    "urans_impulse_recovery.json", "urans_early_stop.json", "transient_start.json"
+                }:
+                    copies.setdefault(transient + "/" + key, set()).add((item["byteSize"], item["sha256"]))
+                if key.startswith("constant/polyMesh/") and name.name in _ZONES:
+                    copies.setdefault(key, set()).add((item["byteSize"], item["sha256"]))
         require(set(os.listdir(folder)) <= {"evidence_manifest.json", "brokered_local_reclaim.json",
                 "brokered_local_reclaim.intent.json", "brokered_hub_binding.database.json"} and
                 all(p.is_file() for p in folder.iterdir()) and os.listdir(folder.parent) == ["evidence"],
@@ -148,9 +165,33 @@ def _scientific(root, packet):
                 data["polars"] and all(any(saved["attempts"] == original["attempts"] and
                 saved["points"] == original["points"] for original in result["polars"]) for saved in data["polars"]),
                 "unreported continuation results")
+    return copies
 
 
-def _entries(root, *, detached=False):
+_ZONES = {"cellZones", "faceZones", "pointZones", "nonOrthoFaces"}
+_ZONE_PATH = r"constant/polyMesh/(?:(?:cell|face|point)Zones|sets/nonOrthoFaces)"
+
+
+def _restored_extra(entry, path, st, copies):
+    # Subdomain zone files are derived when decomposePar splits the
+    # authenticated source mesh. They are never independent solution fields.
+    if re.fullmatch(r"cases/[^/]+/transient_a[0-9]+/processor[0-9]+/" + _ZONE_PATH, path):
+        return True
+    mesh = re.fullmatch(r"meshes/[^/]+/recipe-[a-f0-9]+/(" + _ZONE_PATH + ")", path)
+    identities = (copies or {}).get(mesh[1] if mesh else path, ())
+    if not any(size == st.st_size for size, _ in identities):
+        return False
+    with os.fdopen(os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        held = os.fstat(stream.fileno())
+        require(os.path.samestat(held, st) and held.st_size == st.st_size, "diagnostic owner changed")
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        require(os.fstat(stream.fileno()).st_ctime_ns == st.st_ctime_ns, "diagnostic changed")
+        return (st.st_size, digest.hexdigest()) in identities
+
+
+def _entries(root, *, detached=False, copies=None):
     """Pin each inode. Directory times change during the removal of its children."""
     device = root.lstat().st_dev
     stack = [(root, "")]
@@ -180,8 +221,11 @@ def _entries(root, *, detached=False):
                     else:
                         require(stat.S_ISREG(st.st_mode), "unexpected special file")
                         if prefix and not prefix.startswith("continuation-metadata/"):
-                            require(child.name in _SCRATCH or re.fullmatch(r"log\.a[0-9]+", child.name) or
-                                    re.fullmatch(r"cases/[^/]+/a[0-9]+/evidence/", prefix),
+                            # After detach every surviving entry must still be a
+                            # member of the exact digest set sealed before rename.
+                            require(detached or child.name in _SCRATCH or re.fullmatch(r"log\.a[0-9]+", child.name) or
+                                    re.fullmatch(r"cases/[^/]+/a[0-9]+/evidence/", prefix) or
+                                    _restored_extra(child, path, st, copies),
                                     "unidentified job output")
                     key.extend([st.st_size, st.st_mtime_ns, st.st_ctime_ns])
                     files += 1
@@ -293,8 +337,8 @@ def retire(volume, packet):
         require(root.resolve(strict=True) == root and root.is_dir() and set(os.listdir(root)) <= _ROOT,
                 "unclassified job content")
         with named_owner(root, owner, True), _lock(root / ".publication.lock"):
-            _scientific(root, packet)
-            records, files, size = _entries(root)
+            copies = _scientific(root, packet)
+            records, files, size = _entries(root, copies=copies)
             result, body = _seal(job, owner, packet["ordinaryPlan"], fence, files, size, records)
             require(inode(root) == owner["job"] and inode(root / ".execute.lock") == owner["lock"] and
                     inode(root.parent) == owner["jobs"] and _fence(submission, job, allowed) == fence,

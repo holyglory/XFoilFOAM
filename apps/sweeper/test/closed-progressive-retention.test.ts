@@ -731,6 +731,13 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     await expect(inspect()).rejects.toThrow();
     readFault=null;
     expect(existsSync(rankFile)).toBe(true);
+    const diagnostic=join(directory,"cases/foil/transient_a0/urans_impulse_recovery.json");
+    const diagnosticBytes=await readFile(diagnostic);
+    // Same size, different bytes. A familiar name cannot make this disposable.
+    await writeFile(diagnostic,Buffer.alloc(diagnosticBytes.length));
+    await expect(inspect()).rejects.toThrow();
+    expect(await readFile(rankFile,"utf8")).toBe("rank-local field");
+    await writeFile(diagnostic,diagnosticBytes);
     const planned=await inspect();
     expect(planned).toMatchObject({job:future,status:"planned"});
     expect(planned.allocatedBytes).toBeGreaterThan(0);

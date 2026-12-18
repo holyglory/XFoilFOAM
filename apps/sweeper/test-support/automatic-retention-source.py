@@ -41,6 +41,9 @@ else:
         "openfoam/postProcessing/forceCoeffs/0/coefficient.dat": b"# Time Cl Cd Cm\n0.01 0.42 0.02 -0.03\n0.02 0.43 0.018 -0.03\n",
         "openfoam/logs/transient_a0/log.pimpleFoam": b"Time = 0.02\nsolver stopped with finite non-converged evidence\n",
     }
+    if action == "retiring":
+        archived["openfoam/transient/urans_impulse_recovery.json"] = b'{"restarted":true}'
+        archived["openfoam/transient/constant/polyMesh/faceZones"] = b"mesh faces"
     for name,data in archived.items():
         write(evidence/name,data)
     write(post/"postProcessing/forceCoeffs/0/coefficient.dat", next(iter(archived.values())))
@@ -91,6 +94,9 @@ else:
         polar["points"] = polar["attempts"]
         write(root/"result.json",json.dumps(result).encode())
         write(post/"processor0/1/U", b"rank-local field")
+        write(post/"processor0/constant/polyMesh/sets/nonOrthoFaces", b"decomposed set")
+        write(post/"urans_impulse_recovery.json", b'{"restarted":true}')
+        write(root/"meshes/c1/recipe-f00/constant/polyMesh/faceZones", b"mesh faces")
         write(post/"1/uniform/time", b"1")
         (post/"processor0/1/uniform").symlink_to("../../1/uniform", target_is_directory=True)
     print(json.dumps({"bucket":"fixture-bucket","objectKey":"solver-evidence/v1/"+sha(compressed)+".tar.zst",
