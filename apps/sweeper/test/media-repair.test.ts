@@ -5818,15 +5818,34 @@ describe("durable result media repair", () => {
     // Immutable receipt timestamps are supplied at INSERT, never rewritten.
     async function legacyAdmissionGrant(connection:DB,fixture:Fixture,retained:0|6,opts:{
       error?:string; fresh?:boolean; omit?:string; forged?:string;
+      emptyScales?:'retained-v1'|'empty-v2'; failedV1?:boolean; claimCreatedExtents?:boolean;
       edit?:(event:string,payload:Record<string,unknown>)=>void;
     }={}) {
+      const at=new Date(opts.fresh?Date.now():Date.parse('2026-12-16T16:00:00Z'));
+      const start=new Date(at.getTime()+1000),finish=new Date(at.getTime()+2000);
       await connection.delete(resultMedia).where(and(eq(resultMedia.resultAttemptId,fixture.resultAttemptId),
         inArray(resultMedia.field,retained===0?[...ALL_IMAGE_FIELDS]:ALL_IMAGE_FIELDS.slice(6))));
+      const originalScales=await connection.select().from(fieldColorScales).where(and(
+        eq(fieldColorScales.airfoilId,fixture.airfoilId),eq(fieldColorScales.simulationPresetRevisionId,revisionId)));
+      const retainedRows=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
+      const claimExtents=opts.claimCreatedExtents?await connection.select().from(resultFieldExtents)
+        .where(eq(resultFieldExtents.resultAttemptId,fixture.resultAttemptId)):[];
+      if (opts.emptyScales) {
+        expect(retained).toBe(opts.emptyScales==='retained-v1'?6:0);
+        expect(originalScales).toHaveLength(8);
+        // The signed preflight really has no media or scales. Recreate only
+        // the historical claim's cohort, keeping real file bytes and ids.
+        await connection.delete(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
+        await connection.delete(fieldColorScales).where(eq(fieldColorScales.airfoilId,fixture.airfoilId));
+        if (opts.claimCreatedExtents) {
+          expect(claimExtents).toHaveLength(8);
+          await connection.delete(resultFieldExtents).where(eq(resultFieldExtents.resultAttemptId,fixture.resultAttemptId));
+        } else await connection.update(resultFieldExtents).set({createdAt:new Date(at.getTime()-500),updatedAt:new Date(at.getTime()-500)})
+          .where(eq(resultFieldExtents.resultAttemptId,fixture.resultAttemptId));
+      }
       const {repair,targets}=await blockSelectedMediaRecovery(connection,fixture);
       const preview=await requeueSelectedResultMediaRepairs(connection,{mode:'dry-run',targets});
       const receiptId=randomUUID();
-      const at=new Date(opts.fresh?Date.now():Date.parse('2026-12-16T16:00:00Z'));
-      const start=new Date(at.getTime()+1000),finish=new Date(at.getTime()+2000);
       const kind='selected-result-media-only-v1';
       const append=async(event:'before'|'queued'|'started'|'blocked',payload:Record<string,unknown>,createdAt:Date)=>{
         if (opts.omit===event) return;
@@ -5853,16 +5872,44 @@ describe("durable result media repair", () => {
       await connection.update(resultMediaSelectedRecoveryGrants).set({attemptCount:1,updatedAt:start})
         .where(eq(resultMediaSelectedRecoveryGrants.id,receiptId));
       await append('started',{repair:claim,additionalAttemptsSpent:1},start);
+      if (opts.emptyScales) {
+        expect(preview.manifest[0].scales).toEqual([]);
+        expect(preview.manifest[0].media).toEqual([]);
+        expect(preview.manifest[0].extents).toHaveLength(opts.claimCreatedExtents?0:8);
+        if (claimExtents.length) await connection.insert(resultFieldExtents).values(claimExtents.map(extent=>({
+          ...extent,createdAt:new Date(start.getTime()+50),updatedAt:new Date(start.getTime()+50),
+        })));
+        await connection.insert(fieldColorScales).values(originalScales.map(scale=>({...scale,version:1,
+          active:retained===6,status:retained===6?'active' as const:opts.failedV1?'failed' as const:'rebalancing' as const,
+          failureReason:opts.failedV1?'Selected media recovery refused: solver admission is busy':null,
+          renderAttempts:opts.failedV1?1:0,createdAt:new Date(start.getTime()+100),
+          activatedAt:retained===6?new Date(start.getTime()+200):null})));
+        if (retainedRows.length) await connection.insert(resultMedia).values(retainedRows.map(row=>({
+          ...row,createdAt:new Date(start.getTime()+300),
+        })));
+      }
       await connection.update(resultMediaRepairs).set({state:'blocked',claimToken:null,claimedAt:null,claimExpiresAt:null,
         lastError:opts.error??'Selected media recovery refused: solver admission is busy',nextAttemptAt:finish,updatedAt:finish})
         .where(eq(resultMediaRepairs.id,repair.id));
       await append('blocked',{repair:await snapshot(),additionalAttemptsSpent:1},finish);
+      if (opts.emptyScales==='empty-v2') await connection.insert(fieldColorScales).values(originalScales.map(scale=>({
+        ...scale,id:randomUUID(),version:2,active:true,status:'active' as const,failureReason:null,renderAttempts:0,
+        createdAt:new Date(finish.getTime()+100),activatedAt:new Date(finish.getTime()+200),
+      })));
       return {receiptId,repair};
     }
 
-    it.each([0,6] as const)('explicitly resumes genuine prepatch admission failure with %s/8 fields, preserving its grant and bytes',async retained=>{
-      await withSelectedMediaRecovery(`legacy-admission-${retained}`,false,async(connection,fixture,engine)=>{
-        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,retained);
+    it.each([
+      {retained:0},{retained:6},{retained:6,emptyScales:'retained-v1'},{retained:0,emptyScales:'empty-v2'},
+      {retained:0,emptyScales:'empty-v2',failedV1:true},
+      {retained:6,emptyScales:'retained-v1',claimCreatedExtents:true},
+      {retained:0,emptyScales:'empty-v2',claimCreatedExtents:true},
+    ] as const)('explicitly resumes genuine prepatch admission failure ($retained/8, $emptyScales, $failedV1), preserving its grant and bytes',async scenario=>{
+      const {retained}=scenario,emptyScales='emptyScales' in scenario?scenario.emptyScales:undefined;
+      const failedV1='failedV1' in scenario?scenario.failedV1:undefined;
+      const claimCreatedExtents='claimCreatedExtents' in scenario?scenario.claimCreatedExtents:undefined;
+      await withSelectedMediaRecovery(`legacy-admission-${retained}-${emptyScales??'pinned'}-${failedV1??false}-${claimCreatedExtents??false}`,false,async(connection,fixture,engine)=>{
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,retained,{emptyScales,failedV1,claimCreatedExtents});
         const scientific=await selectedMediaScientificState(connection,fixture);
         const original=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
         const bytes=original.map(row=>readFileSync(resolve(MEDIA_ROOT,row.storageKey)));
@@ -5874,6 +5921,13 @@ describe("durable result media repair", () => {
         expect(render).not.toHaveBeenCalled();
         const preview=await resumeLegacySelectedResultMediaRepair(connection,{recoveryReceiptId:receiptId,mode:'dry-run'});
         expect(preview.retainedMedia).toHaveLength(retained);
+        if (emptyScales) {
+          expect(preview.emptyScalePin).toMatchObject({kind:retained===6?'claim-created-v1-retained-six':'claim-created-unactivated-v1-empty-v2'});
+          expect(preview.emptyScalePin!.cohort).toHaveLength(retained===6?8:16);
+          expect(preview.emptyScalePin!.activeScales).toHaveLength(8);
+          expect(preview.emptyScalePin!.extents).toHaveLength(8);
+          expect(preview.emptyScalePin!.extentOrigin).toBe(claimCreatedExtents?'claim-created':'signed-preflight');
+        } else expect(preview.emptyScalePin).toBeUndefined();
         await expect(resumeLegacySelectedResultMediaRepair(connection,{recoveryReceiptId:receiptId,mode:'apply',expectedSignature:'0'.repeat(64)}))
           .rejects.toThrow('preview changed');
         expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
@@ -5892,6 +5946,8 @@ describe("durable result media repair", () => {
         const after=await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id));
         expect(after.filter(row=>receipts.some(prior=>prior.id===row.id)).sort((a,b)=>a.id.localeCompare(b.id))).toEqual(receipts);
         expect(after.filter(row=>(row.payload as {phase?:string}).phase==='legacy_admission_resume')).toHaveLength(1);
+        if (emptyScales) expect(after.find(row=>(row.payload as {phase?:string}).phase==='legacy_admission_resume')!.payload)
+          .toMatchObject({emptyScalePin:preview.emptyScalePin});
         expect(after.every(row=>analysisContentHash(row.payload)===row.signature)).toBe(true);
         expect(await selectedMediaScientificState(connection,fixture)).toEqual(scientific);
         await expectSelectedMediaBytes(connection,fixture,false);
@@ -5901,9 +5957,9 @@ describe("durable result media repair", () => {
       });
     });
 
-    it('keeps the same legacy allowance through typed contention and never refunds a later genuine renderer failure',async()=>{
-      await withSelectedMediaRecovery('legacy-admission-then-failure',false,async(connection,fixture,engine)=>{
-        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,6);
+    it.each([undefined,'retained-v1','empty-v2'] as const)('keeps the same legacy allowance through typed contention and never refunds a later genuine renderer failure (%s)',async emptyScales=>{
+      await withSelectedMediaRecovery(`legacy-admission-then-failure-${emptyScales??'pinned'}`,false,async(connection,fixture,engine)=>{
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,emptyScales==='empty-v2'?0:6,{emptyScales});
         const scientific=await selectedMediaScientificState(connection,fixture);
         const render=vi.spyOn(engine,'renderDefaultMedia').mockRejectedValueOnce(new SelectedResultMediaRepairContentionError(receiptId));
         expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId],resumeLegacyAdmissionCollisions:true}))
@@ -5925,6 +5981,247 @@ describe("durable result media repair", () => {
         expect(receipts.filter(row=>(row.payload as {phase?:string}).phase==='blocked_after_legacy_admission_resume')).toHaveLength(1);
         expect(render).toHaveBeenCalledTimes(2);
         expect(await selectedMediaScientificState(connection,fixture)).toEqual(scientific);
+      });
+    });
+
+    it.each(['retained-v1','empty-v2'] as const)('restarts %s with the same signed cohort and allowance after repeated typed contention',async emptyScales=>{
+      await withSelectedMediaRecovery(`legacy-empty-restart-${emptyScales}`,false,async(connection,fixture,engine)=>{
+        const retained=emptyScales==='retained-v1'?6:0;
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,retained,{emptyScales,claimCreatedExtents:true});
+        const scientific=await selectedMediaScientificState(connection,fixture);
+        const original=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        const bytes=original.map(row=>readFileSync(resolve(MEDIA_ROOT,row.storageKey)));
+        const scales=await connection.select().from(fieldColorScales).where(eq(fieldColorScales.airfoilId,fixture.airfoilId)).orderBy(fieldColorScales.id);
+        vi.spyOn(engine,'renderDefaultMedia').mockRejectedValue(new SelectedResultMediaRepairContentionError(receiptId));
+        for (let wait=0;wait<2;wait++) {
+          expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId],resumeLegacyAdmissionCollisions:wait===0}))
+            .toMatchObject({claimed:1,completed:0,retrying:1,blocked:0});
+          expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(0);
+          await connection.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.id,repair.id));
+        }
+        // A new runner/engine reads the immutable resume receipt; it does not
+        // receive the preview or permission to create another allowance.
+        const restarted=engineWith(),render=vi.spyOn(restarted,'renderDefaultMedia'),extents=vi.spyOn(restarted,'computeFieldExtents');
+        expect(await repairSelectedResultMediaRepairs(connection,restarted,{recoveryReceiptIds:[receiptId]}))
+          .toMatchObject({claimed:1,completed:1,repairedMedia:8-retained,retrying:0,blocked:0,refused:[]});
+        expect(render).toHaveBeenCalledTimes(1);
+        expect(extents).not.toHaveBeenCalled();
+        for (const [index,row] of original.entries()) {
+          expect((await connection.select().from(resultMedia).where(eq(resultMedia.id,row.id)))[0]).toEqual(row);
+          expect(readFileSync(resolve(MEDIA_ROOT,row.storageKey))).toEqual(bytes[index]);
+        }
+        expect(await connection.select().from(fieldColorScales).where(eq(fieldColorScales.airfoilId,fixture.airfoilId)).orderBy(fieldColorScales.id)).toEqual(scales);
+        const receipts=await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id));
+        expect(receipts.filter(row=>(row.payload as {phase?:string}).phase==='legacy_admission_resume')).toHaveLength(1);
+        expect(receipts.filter(row=>(row.payload as {phase?:string}).phase==='admission_wait')).toHaveLength(2);
+        expect(receipts.filter(row=>row.event==='completed')).toHaveLength(1);
+        expect(await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.resultAttemptId,fixture.resultAttemptId)))
+          .toMatchObject([{id:receiptId,attemptCount:1}]);
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(scientific);
+        await expectSelectedMediaBytes(connection,fixture,false);
+      });
+    });
+
+    it('reverifies the six claim-created v1 image bytes after a restart before claiming the same allowance',async()=>{
+      await withSelectedMediaRecovery('legacy-empty-retained-readback',false,async(connection,fixture,engine)=>{
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,6,{emptyScales:'retained-v1'});
+        vi.spyOn(engine,'renderDefaultMedia').mockRejectedValueOnce(new SelectedResultMediaRepairContentionError(receiptId));
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId],resumeLegacyAdmissionCollisions:true}))
+          .toMatchObject({claimed:1,completed:0,retrying:1,blocked:0});
+        await connection.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.id,repair.id));
+        const original=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        expect(original).toHaveLength(6);
+        const path=resolve(MEDIA_ROOT,original[0].storageKey),bytes=readFileSync(path);
+        const receipts=await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id)).orderBy(resultMediaRecoveryReceipts.id);
+        const restarted=engineWith(),render=vi.spyOn(restarted,'renderDefaultMedia');
+        try {
+          writeFileSync(path,Buffer.alloc(bytes.length,33));
+          expect(await repairSelectedResultMediaRepairs(connection,restarted,{recoveryReceiptIds:[receiptId]}))
+            .toMatchObject({claimed:0,completed:0,retrying:0,blocked:0,refused:[{recoveryReceiptId:receiptId}]});
+          expect(render).not.toHaveBeenCalled();
+          expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(0);
+          expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(original);
+          expect(await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id)).orderBy(resultMediaRecoveryReceipts.id)).toEqual(receipts);
+        } finally {writeFileSync(path,bytes);}
+        expect(await repairSelectedResultMediaRepairs(connection,restarted,{recoveryReceiptIds:[receiptId]}))
+          .toMatchObject({claimed:1,completed:1,repairedMedia:2,refused:[]});
+        expect(render).toHaveBeenCalledTimes(1);
+        expect(await connection.select().from(resultMedia).where(inArray(resultMedia.id,original.map(row=>row.id))).orderBy(resultMedia.id)).toEqual(original);
+        expect(readFileSync(path)).toEqual(bytes);
+        await expectSelectedMediaBytes(connection,fixture,false);
+      });
+    });
+
+    it.each(['retained-v1','empty-v2'] as const)('binds %s scale identities, provenance and observed extent timestamps into the dry-run CAS',async emptyScales=>{
+      await withSelectedMediaRecovery(`legacy-empty-cas-${emptyScales}`,false,async(connection,fixture)=>{
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,emptyScales==='retained-v1'?6:0,{emptyScales});
+        for (const scope of ['v1-created','active-activated','extent-observed'] as const) {
+          const preview=await resumeLegacySelectedResultMediaRepair(connection,{recoveryReceiptId:receiptId,mode:'dry-run'});
+          if (scope==='v1-created') await connection.execute(querySql`UPDATE field_color_scales SET "createdAt"="createdAt"+interval '1 microsecond'
+            WHERE airfoil_id=${fixture.airfoilId}::uuid AND version=1`);
+          if (scope==='active-activated') await connection.execute(querySql`UPDATE field_color_scales SET "activatedAt"="activatedAt"+interval '1 microsecond'
+            WHERE airfoil_id=${fixture.airfoilId}::uuid AND active`);
+          if (scope==='extent-observed') await connection.execute(querySql`UPDATE result_field_extents SET "updatedAt"="updatedAt"+interval '1 microsecond'
+            WHERE result_attempt_id=${fixture.resultAttemptId}::uuid`);
+          await expect(resumeLegacySelectedResultMediaRepair(connection,{recoveryReceiptId:receiptId,mode:'apply',expectedSignature:preview.scopeSignature}))
+            .rejects.toThrow('preview changed');
+          expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
+          expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0].state).toBe('blocked');
+        }
+      });
+    });
+
+    it.each((['retained-v1','empty-v2'] as const).flatMap(emptyScales=>([
+      'forged','partial-v1','extra-field','extra-version','foreign-source','changed-extent','missing-extent','scale-policy',
+      'v1-before-claim','v1-after-block-microsecond','activation','older-media','actual-pin','partial-preflight','extent-before-claim','extent-after-scale',
+    ] as const).map(fault=>({emptyScales,fault}))))('refuses $emptyScales with $fault before restoring or rendering',async({emptyScales,fault})=>{
+      await withSelectedMediaRecovery(`legacy-empty-refuse-${emptyScales}-${fault}`,false,async(connection,fixture,engine)=>{
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,emptyScales==='retained-v1'?6:0,{
+          emptyScales,forged:fault==='forged'?'before':undefined,
+          claimCreatedExtents:fault==='extent-before-claim'||fault==='extent-after-scale',
+          edit:(event,payload)=>{
+            if (event==='before' && fault==='partial-preflight') {
+              const manifest=payload.manifest as {extents:unknown[]};
+              manifest.extents=manifest.extents.slice(0,7);
+            }
+          },
+        });
+        const [v1]=await connection.select().from(fieldColorScales).where(and(eq(fieldColorScales.airfoilId,fixture.airfoilId),eq(fieldColorScales.version,1)));
+        if (fault==='partial-v1') await connection.delete(fieldColorScales).where(eq(fieldColorScales.id,v1.id));
+        if (fault==='extra-field'||fault==='extra-version') await connection.insert(fieldColorScales).values({
+          ...v1,id:randomUUID(),active:false,field:fault==='extra-field'?'unknown-field':v1.field,version:fault==='extra-version'?3:1,
+        });
+        if (fault==='foreign-source') await connection.update(fieldColorScales).set({evidenceSignature:'f'.repeat(24)}).where(eq(fieldColorScales.id,v1.id));
+        if (fault==='changed-extent') await connection.update(resultFieldExtents).set({finiteCount:499})
+          .where(and(eq(resultFieldExtents.resultAttemptId,fixture.resultAttemptId),eq(resultFieldExtents.field,v1.field)));
+        if (fault==='missing-extent') await connection.delete(resultFieldExtents)
+          .where(and(eq(resultFieldExtents.resultAttemptId,fixture.resultAttemptId),eq(resultFieldExtents.field,v1.field)));
+        if (fault==='extent-before-claim'||fault==='extent-after-scale') await connection.update(resultFieldExtents).set({
+          createdAt:new Date(fault==='extent-before-claim'?'2026-12-16T16:00:00.900Z':'2026-12-16T16:00:01.150Z'),
+        }).where(and(eq(resultFieldExtents.resultAttemptId,fixture.resultAttemptId),eq(resultFieldExtents.field,v1.field)));
+        if (fault==='scale-policy') await connection.update(fieldColorScales).set({scalePolicy:'minmax'}).where(eq(fieldColorScales.id,v1.id));
+        if (fault==='v1-before-claim') await connection.update(fieldColorScales).set({createdAt:new Date('2026-12-16T16:00:00Z')}).where(eq(fieldColorScales.id,v1.id));
+        if (fault==='v1-after-block-microsecond') await connection.execute(querySql`UPDATE field_color_scales SET "createdAt"='2026-12-16T16:00:02.000001Z'::timestamptz
+          WHERE id=${v1.id}::uuid`);
+        if (fault==='activation') await connection.update(fieldColorScales).set({activatedAt:new Date(emptyScales==='retained-v1'
+          ?'2026-12-16T16:00:02.001Z':'2026-12-16T16:00:01.200Z')}).where(eq(fieldColorScales.id,v1.id));
+        if (fault==='actual-pin') {
+          const [scale]=await connection.execute(querySql`SELECT id,field,version,vmin,vmax,scale_policy,evidence_signature,status
+            FROM field_color_scales WHERE airfoil_id=${fixture.airfoilId}::uuid AND active ORDER BY field LIMIT 1`);
+          const payload={kind:'selected-result-media-only-v1',phase:'scale_pinned',scale};
+          await connection.insert(resultMediaRecoveryReceipts).values({repairId:repair.id,resultId:fixture.resultId,
+            resultAttemptId:fixture.resultAttemptId,event:'started',recoveryReceiptId:receiptId,payload,
+            signature:analysisContentHash(payload),createdAt:new Date('2026-12-16T16:00:02.200Z')});
+        }
+        if (fault==='older-media') {
+          if (emptyScales==='retained-v1') await connection.update(resultMedia).set({createdAt:new Date('2026-12-16T15:00:00Z')})
+            .where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
+          else await connection.insert(resultMedia).values({resultId:fixture.resultId,resultAttemptId:fixture.resultAttemptId,
+            kind:'image',role:'instantaneous',field:v1.field,storageKey:`${PREFIX}/older-${receiptId}.png`,mimeType:'image/png',
+            colorScaleId:v1.id,colorScaleVersion:1,scaleVmin:v1.vmin,scaleVmax:v1.vmax,scalePolicy:v1.scalePolicy,
+            evidenceSha256:fixture.manifestSha,sha256:'f'.repeat(64),byteSize:1,engineUrl:'http://engine.test/older',
+            createdAt:new Date('2026-12-16T15:00:00Z')});
+        }
+        const unchanged={
+          repair:await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)),
+          grant:await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)),
+          media:await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id),
+          receipts:await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id)).orderBy(resultMediaRecoveryReceipts.id),
+          scientific:await selectedMediaScientificState(connection,fixture),
+        };
+        const render=vi.spyOn(engine,'renderDefaultMedia'),extents=vi.spyOn(engine,'computeFieldExtents');
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId],resumeLegacyAdmissionCollisions:true}))
+          .toMatchObject({claimed:0,completed:0,retrying:0,blocked:0,refused:[{recoveryReceiptId:receiptId}]});
+        expect(render).not.toHaveBeenCalled();
+        expect(extents).not.toHaveBeenCalled();
+        expect(await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id))).toEqual(unchanged.repair);
+        expect(await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId))).toEqual(unchanged.grant);
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(unchanged.media);
+        expect(await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id)).orderBy(resultMediaRecoveryReceipts.id)).toEqual(unchanged.receipts);
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(unchanged.scientific);
+      });
+    });
+
+    it.each(['partial-v2','foreign-v2','policy-v2','early-v2','unactivated-v2','mixed-v1','unrelated-v1-failure'] as const)(
+      'refuses a zero-media successor with %s',async fault=>{
+      await withSelectedMediaRecovery(`legacy-empty-v2-refuse-${fault}`,false,async(connection,fixture,engine)=>{
+        const {receiptId}=await legacyAdmissionGrant(connection,fixture,0,{emptyScales:'empty-v2'});
+        const [v1]=await connection.select().from(fieldColorScales).where(and(eq(fieldColorScales.airfoilId,fixture.airfoilId),eq(fieldColorScales.version,1)));
+        const [v2]=await connection.select().from(fieldColorScales).where(and(eq(fieldColorScales.airfoilId,fixture.airfoilId),eq(fieldColorScales.version,2)));
+        if (fault==='partial-v2') await connection.delete(fieldColorScales).where(eq(fieldColorScales.id,v2.id));
+        if (fault==='foreign-v2') await connection.update(fieldColorScales).set({evidenceSignature:'f'.repeat(24)}).where(eq(fieldColorScales.id,v2.id));
+        if (fault==='policy-v2') await connection.update(fieldColorScales).set({scalePolicy:'minmax'}).where(eq(fieldColorScales.id,v2.id));
+        if (fault==='early-v2') await connection.update(fieldColorScales).set({createdAt:new Date('2026-12-16T16:00:01.900Z')}).where(eq(fieldColorScales.id,v2.id));
+        if (fault==='unactivated-v2') await connection.update(fieldColorScales).set({activatedAt:null}).where(eq(fieldColorScales.id,v2.id));
+        if (fault==='mixed-v1') await connection.update(fieldColorScales).set({status:'failed',renderAttempts:1,
+          failureReason:'Selected media recovery refused: solver admission is busy'}).where(eq(fieldColorScales.id,v1.id));
+        if (fault==='unrelated-v1-failure') await connection.update(fieldColorScales).set({status:'failed',renderAttempts:1,
+          failureReason:'renderer failed'}).where(and(eq(fieldColorScales.airfoilId,fixture.airfoilId),eq(fieldColorScales.version,1)));
+        const render=vi.spyOn(engine,'renderDefaultMedia');
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId],resumeLegacyAdmissionCollisions:true}))
+          .toMatchObject({claimed:0,completed:0,retrying:0,blocked:0,refused:[{recoveryReceiptId:receiptId}]});
+        expect(render).not.toHaveBeenCalled();
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId))).toEqual([]);
+      });
+    });
+
+    it.each((['retained-v1','empty-v2'] as const).flatMap(emptyScales=>(['cohort-time','extent-content','extra-version'] as const)
+      .map(fault=>({emptyScales,fault}))))('rechecks $emptyScales after restart and refuses $fault drift before spending its grant',async({emptyScales,fault})=>{
+      await withSelectedMediaRecovery(`legacy-empty-pin-${emptyScales}-${fault}`,false,async(connection,fixture,engine)=>{
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,emptyScales==='retained-v1'?6:0,{emptyScales});
+        const render=vi.spyOn(engine,'renderDefaultMedia').mockRejectedValueOnce(new SelectedResultMediaRepairContentionError(receiptId));
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId],resumeLegacyAdmissionCollisions:true}))
+          .toMatchObject({claimed:1,completed:0,retrying:1,blocked:0});
+        await connection.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.id,repair.id));
+        if (fault==='cohort-time') await connection.execute(querySql`UPDATE field_color_scales SET "createdAt"="createdAt"+interval '1 microsecond'
+          WHERE airfoil_id=${fixture.airfoilId}::uuid AND version=1`);
+        if (fault==='extent-content') await connection.update(resultFieldExtents).set({finiteCount:499}).where(eq(resultFieldExtents.resultAttemptId,fixture.resultAttemptId));
+        if (fault==='extra-version') {
+          const [v1]=await connection.select().from(fieldColorScales).where(and(eq(fieldColorScales.airfoilId,fixture.airfoilId),eq(fieldColorScales.version,1)));
+          await connection.insert(fieldColorScales).values({...v1,id:randomUUID(),version:3,active:false});
+        }
+        const media=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        const receipts=await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id)).orderBy(resultMediaRecoveryReceipts.id);
+        const restarted=engineWith(),renderAfter=vi.spyOn(restarted,'renderDefaultMedia');
+        expect(await repairSelectedResultMediaRepairs(connection,restarted,{recoveryReceiptIds:[receiptId]}))
+          .toMatchObject({claimed:0,completed:0,retrying:0,blocked:0,refused:[{recoveryReceiptId:receiptId}]});
+        expect(render).toHaveBeenCalledTimes(1);
+        expect(renderAfter).not.toHaveBeenCalled();
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(0);
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(media);
+        expect(await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id)).orderBy(resultMediaRecoveryReceipts.id)).toEqual(receipts);
+        await expect(completeSelectedResultMediaRepair(connection,receiptId)).rejects.toThrow('legacy admission');
+      });
+    });
+
+    it.each(['retained-v1','empty-v2'] as const)('fences %s dormant/active cohort drift after upload and before publication',async emptyScales=>{
+      await withSelectedMediaRecovery(`legacy-empty-upload-${emptyScales}`,false,async(connection,fixture,engine,setStore)=>{
+        const {receiptId,repair}=await legacyAdmissionGrant(connection,fixture,emptyScales==='retained-v1'?6:0,{emptyScales});
+        const scientific=await selectedMediaScientificState(connection,fixture);
+        const media=await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id);
+        let changed:Promise<unknown>|undefined;
+        const store={putFile:vi.fn(async(input:ResultMediaObjectInput)=>{
+          const object=storedMediaObject(input);
+          changed??=connection.execute(querySql`UPDATE field_color_scales SET "createdAt"="createdAt"+interval '1 microsecond'
+            WHERE airfoil_id=${fixture.airfoilId}::uuid AND version=1`);
+          await changed;
+          return object;
+        })} as unknown as ResultMediaObjectStore;
+        setStore(store);
+        const render=vi.spyOn(engine,'renderDefaultMedia');
+        expect(await repairSelectedResultMediaRepairs(connection,engine,{recoveryReceiptIds:[receiptId],resumeLegacyAdmissionCollisions:true}))
+          .toMatchObject({claimed:1,completed:0,retrying:0,blocked:1,refused:[{recoveryReceiptId:receiptId}]});
+        expect(render).toHaveBeenCalledTimes(1);
+        expect(store.putFile).toHaveBeenCalled();
+        expect(await connection.select().from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId)).orderBy(resultMedia.id)).toEqual(media);
+        expect(await selectedMediaScientificState(connection,fixture)).toEqual(scientific);
+        expect((await connection.select().from(resultMediaSelectedRecoveryGrants).where(eq(resultMediaSelectedRecoveryGrants.id,receiptId)))[0].attemptCount).toBe(1);
+        expect((await connection.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id)))[0]).toMatchObject({state:'blocked',claimToken:null,attemptCount:3,maxAttempts:3});
+        const receipts=await connection.select().from(resultMediaRecoveryReceipts).where(eq(resultMediaRecoveryReceipts.repairId,repair.id));
+        expect(receipts.filter(row=>row.event==='completed')).toEqual([]);
+        expect(receipts.filter(row=>(row.payload as {phase?:string}).phase==='blocked_after_legacy_admission_resume')).toHaveLength(1);
+        await expect(completeSelectedResultMediaRepair(connection,receiptId)).rejects.toThrow('legacy admission');
       });
     });
 
