@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
@@ -16,12 +16,13 @@ import { afterAll, expect, it, vi } from "vitest";
 import {
   canonicalAnalysisJson,
   createClient,
+  analysisContentHash,
   signProgressiveEvidenceCustodyReceipt,
   sealProgressiveRemoteExecution,
   type DB,
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
-import { EngineError, OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
+import { EngineError, OPENCFD_2606_ENGINE, type EngineClient, type JobResult, type Polar, type PolarPoint } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
@@ -37,6 +38,14 @@ import {
   normalizedTerminalRankIndexExpression,
   terminalRankReferenceIndexes,
 } from "../src/terminal-rank-reference-contracts";
+import {
+  heldUnpackedCustody,
+  type HeldUnpackedCustodyInput,
+  type HeldUnpackedScope,
+  type HeldUnpackedRemoved,
+} from "../src/held-unpacked-custody";
+import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
+import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -3179,3 +3188,634 @@ it("lets a delayed archive response finish inside the proof deadline and restore
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 15_000);
+
+// Separate connections are essential here: intent and the one-use apply fence
+// must really commit before the guarded native callback is allowed to run.
+async function heldUnpackedFixture(work: (fixture: {
+  db: DB; observer: DB;
+  make: (alpha?: number, speed?: number) => Promise<HeldUnpackedCustodyInput>;
+  checkpoint: { held: boolean; foreign: boolean; capability: boolean; probes: number };
+}) => Promise<void>) {
+  const schema = "held_unpacked_" + randomUUID().replaceAll("-", "");
+  await client.db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
+  const open = () => createClient({ max: 1, connection: { search_path: schema + ",public", application_name: "held-unpacked-custody-fixture" } });
+  const connection = open(), observing = open();
+  const db = connection.db, observer = observing.db;
+  const checkpoint = { held: false, foreign: false, capability: true, probes: 0 };
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    const request = new URL(String(url));
+    const id = request.pathname.match(/\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
+    expect(id).toBeTruthy();
+    expect(request.searchParams.get("checkpoint")).toBe(CHECKPOINT_RETENTION_CAPABILITY);
+    expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+    checkpoint.probes++;
+    return Response.json({ version: 1, executionId: id, solverId: solver, promiseId,
+      assignmentSignature: checkpoint.foreign ? sha("foreign assignment") : assignmentSignatures.get(id!),
+      historicalRaw: checkpoint.held },
+    { headers: checkpoint.capability ? { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } : {} });
+  });
+  try {
+    for (const definition of tableDefinitions) await db.execute(sql.raw("CREATE TABLE " + definition));
+    // Keep the existing fixture's positional insert columns, and provide every
+    // additional real column used by the production ownership predicates.
+    for (const definition of tableDefinitions) {
+      const name = definition.slice(0, definition.indexOf("("));
+      const columns = await db.execute(sql`SELECT p.attname AS name,format_type(p.atttypid,p.atttypmod) AS type
+        FROM pg_attribute p WHERE p.attrelid=to_regclass(${"public." + name}) AND p.attnum>0 AND NOT p.attisdropped
+          AND NOT EXISTS(SELECT FROM pg_attribute f WHERE f.attrelid=to_regclass(${schema + "." + name})
+            AND f.attnum>0 AND NOT f.attisdropped AND f.attname=p.attname)`);
+      for (const column of columns) await db.execute(sql`ALTER TABLE ${sql.identifier(name)}
+        ADD COLUMN ${sql.identifier(String(column.name))} ${sql.raw(String(column.type))}`);
+    }
+    for (const name of ["attempt_evidence_archives", "progressive_worker_report_conflicts", "progressive_worker_evidence_delivery_claims",
+      "progressive_worker_archive_deliveries", "progressive_historical_raw_archives", "solver_evidence_incomplete_quarantines",
+      "solver_evidence_orphan_quarantines", "result_media_repairs", "progressive_cfd_budget_extensions", "progressive_cfd_evidence",
+      "progressive_cfd_units", "progressive_work", "progressive_generations", "calculation_epochs", "sim_campaigns",
+      "progressive_cfd_execution_stops", "progressive_remote_dispatches", "progressive_cfd_runtime_progress", "result_classifications"])
+      await db.execute(sql`CREATE TABLE ${sql.identifier(name)} (LIKE public.${sql.identifier(name)} INCLUDING DEFAULTS)`);
+    await insertWorkerSettings(db);
+    await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
+    await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status) VALUES(${promiseId},${root},${solver},'cancelled')`);
+    const make = async (alpha = 12.5, speed = 30): Promise<HeldUnpackedCustodyInput> => {
+      const id = randomUUID(), objects = await fixture(db, id, 6);
+      const caseSlug = speed === 30.123456 ? "c1_u30p1235" : speed === 123456.5 ? "c1_u123456" : "c1_u30";
+      const units = [...[0, 1, 2, 3, 4, 5], alpha].map(angle => ({ unitId: randomUUID(), token: randomUUID(), alpha: angle, activeBudgetSeconds: 900 }));
+      const envelope = sealProgressiveRemoteExecution({ solverId: solver, promiseId,
+        scope: { executionContract: "progressive-cfd-v1", executionId: id, epochId: randomUUID(), generationId: randomUUID(),
+          targetId: sha("held physical target"), recipeId: sha("held numerical recipe"), stage: 3, units, tokens: units.map(unit => unit.token) },
+        request: { execution_id: id, expected_engine: { ...OPENCFD_2606_ENGINE }, expected_execution_pool: "test-pool",
+          expected_solver_budget_version: 2, expected_mesh_recovery_version: 1, airfoil: { name: "held-unpacked-fixture" },
+          chord_lengths: [1], speeds: [speed], aoa: { angles: units.map(unit => unit.alpha) }, solver: { warm_start: true },
+          resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+      assignmentSignatures.set(id, envelope.contentSignature);
+      const engine = { ...OPENCFD_2606_ENGINE, build_id: "held-custody-fixture", application_source_sha256: sha("held fixture source") };
+      const attempts: PolarPoint[] = objects.map((_, n) => ({ aoa_deg: n, cl: null, cd: null, cm: null, converged: false,
+        unsteady: true, solver_active_seconds: 1, engine, case_slug: caseSlug, first_order_fallback: false, images: {} }));
+      const polar: Polar = { chord: 1, speed, reynolds: 2000000, mach: null, points: [], attempts };
+      const result: JobResult = { job_id: id, state: "cancelled", engine, polars: [polar] };
+      const earlier = { version: 1, solverId: solver, promiseId, executionId: id, assignmentSignature: envelope.contentSignature,
+        sequence: 1, status: { job_id: id, state: "cancelled", total_cases: units.length, completed_cases: 6 },
+        result,
+        stopProof: { version: 1, job_id: id, execution_stopped: true, producer_stopped: true, namespace_verified: true,
+          remaining: [], observed_at: "2026-12-17T20:00:00Z", error: null, fence: "cancel_marker", ownership_basis: "recorded_execution_namespace" } };
+      const report = { ...earlier, sequence: 2 };
+      const reportSignature = analysisContentHash(report), earlierSignature = analysisContentHash(earlier);
+      const base = { job_id: id, bytes_freed: 17, files_removed: 2,
+        closedProgressiveScan: { reason: "held unreported solver", attempts: 2, retryAfter: "2020-01-01T00:00:00Z" } };
+      await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',strip_report=${JSON.stringify(base)}::jsonb,
+        request_payload=request_payload||${JSON.stringify({ remoteProgressiveExecution: envelope })}::jsonb WHERE id=${id}::uuid`);
+      await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${earlierSignature},assignment_signature=${envelope.contentSignature},
+        report=${JSON.stringify(earlier)}::jsonb WHERE sim_job_id=${id}::uuid`);
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,assignment_signature,stopped_engine_job_id,acknowledged_at,report)
+        VALUES(${id},2,${reportSignature},${envelope.contentSignature},${id},clock_timestamp(),${JSON.stringify(report)}::jsonb)`);
+      for (const [n, object] of objects.entries()) {
+        // These are rejected, separately retained raw URANS generations. They
+        // must stay intact and are not evidence at the inaccessible angle.
+        const oldSignature = object.signed.receipt.source.progressiveEvidence.pointContentSignature;
+        const pointSignature = progressiveReportedPointSignature(earlier.result, polar, attempts[n]!);
+        const receipt: ProgressiveEvidenceCustodyReceipt = { ...object.signed.receipt,
+          source: { ...object.signed.receipt.source, engineCaseSlug: caseSlug,
+            progressiveEvidence: { sequence: 1, reportContentSignature: earlierSignature, pointContentSignature: pointSignature } } };
+        const signed = signProgressiveEvidenceCustodyReceipt(receipt, token);
+        await db.execute(sql`UPDATE result_attempts SET aoa_deg=${n},engine_case_slug=${caseSlug},status='failed',regime='urans',
+          evidence_payload=${JSON.stringify({ attempt: attempts[n], generation: n })}::jsonb WHERE id=${object.attempt}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1,point_content_signature=${pointSignature}
+          WHERE sim_job_id=${id}::uuid AND result_attempt_id=${object.attempt}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET point_content_signature=${pointSignature}
+          WHERE sim_job_id=${id}::uuid AND result_attempt_id=${object.attempt}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_archive_receipts SET point_content_signature=${pointSignature},receipt=${JSON.stringify(signed)}::jsonb
+          WHERE sim_job_id=${id}::uuid AND point_content_signature=${oldSignature}`);
+        await db.execute(sql`UPDATE progressive_worker_archive_reclaims SET point_content_signature=${pointSignature}
+          WHERE sim_job_id=${id}::uuid AND point_content_signature=${oldSignature}`);
+      }
+      await db.execute(sql`UPDATE solver_evidence_artifacts SET storage_key=replace(storage_key,'/cases/foil/',${"/cases/" + caseSlug + "/"}) WHERE engine_job_id=${id}`);
+      await db.execute(sql`UPDATE remote_asset_references SET local_storage_key=replace(local_storage_key,'/cases/foil/',${"/cases/" + caseSlug + "/"})
+        WHERE local_storage_key LIKE ${`jobs/${id}/%`}`);
+      // A genuine archived earlier attempt is allowed; it is not treated as
+      // ownership of the held angle or as a competing cleanup operation.
+      const archivedBytes = JSON.stringify(attempts[0]);
+      await db.execute(sql`INSERT INTO attempt_evidence_archives(id,source_instance,result_attempt_id,sim_job_id,
+        source_sha256,source_byte_size,history_series,history_byte_size,envelope_sha256,envelope_byte_size,
+        stored_sha256,stored_byte_size,bucket,object_key,generation,crc32c,verified_at)
+        VALUES(${randomUUID()},'held-fixture',${objects[0]!.attempt},${id},${sha(archivedBytes)},${Buffer.byteLength(archivedBytes)},
+          '[]'::jsonb,2,${sha(archivedBytes)},${Buffer.byteLength(archivedBytes)},${sha("archived fixture blob")},64,
+          'held-fixture',${`attempt-history/${id}`},'1','AAAAAA==',clock_timestamp())`);
+      const unit = units.at(-1)!;
+      const pin = { simJobId: id, assignmentSignature: envelope.contentSignature, sequence: 2, contentSignature: reportSignature };
+      const scope: HeldUnpackedScope = { schemaVersion: 1, purpose: "held-hz-complete-pair-forensic-copy",
+        source: { instanceId: String((await db.execute(sql`SELECT instance_id FROM sync_api_settings WHERE id=1`))[0]!.instance_id),
+          solverId: solver, engineJobId: id, unitId: unit.unitId, token: unit.token, evidencePath: `cases/${caseSlug}/a6/evidence`, alpha },
+        archive: { sha256: sha(id + "archive"), byteSize: 128, tarSha256: sha(id + "tar"), tarByteSize: 10240 },
+        manifest: { sha256: sha(id + "manifest"), byteSize: 512, closedMemberCount: 4, closedMemberSetSha256: sha(id + "members") },
+        report: pin, stop: { ...pin, stoppedEngineJobId: id } };
+      const scopeSha256 = heldScopeSha256(scope);
+      return { mode: "proof", scope, scopeSha256,
+        receipt: { scopeSha256, archiveSha256: scope.archive.sha256, archiveBytes: scope.archive.byteSize,
+          manifestSha256: scope.manifest.sha256, manifestBytes: scope.manifest.byteSize,
+          generation: "18446744073709551614", proofGeneration: "18446744073709551615", receiptSha256: sha(id + "restore"), restoredAt: new Date().toISOString() },
+        plan: { state: "planned", scopeSha256, planSha256: sha(id + "locked native plan"), duplicateBytes: 256, duplicateCount: 3, removedBytes: 0 } };
+    };
+    await work({ db, observer, make, checkpoint });
+  } finally {
+    fetcher.mockRestore();
+    await connection.sql.end();
+    await observing.sql.end();
+    await client.db.execute(sql`DROP SCHEMA ${sql.identifier(schema)} CASCADE`);
+  }
+}
+
+function heldRemoved(input: HeldUnpackedCustodyInput): HeldUnpackedRemoved {
+  return { ...input.plan, state: "removed", removedBytes: input.plan.duplicateBytes };
+}
+
+// Independent native serialization: alphabetical ASCII keys, compact JSON,
+// one LF. These fixtures use an actual integer or decimal alpha.
+function heldScopeSha256(scope: HeldUnpackedScope) {
+  const canonical = (value: unknown): string => value && typeof value === "object" && !Array.isArray(value)
+    ? "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + canonical((value as Record<string, unknown>)[key])).join(",") + "}"
+    : JSON.stringify(value);
+  return sha(canonical(scope) + "\n");
+}
+
+function heldChangedScope(input: HeldUnpackedCustodyInput, scope: HeldUnpackedScope): HeldUnpackedCustodyInput {
+  const scopeSha256 = heldScopeSha256(scope);
+  return { ...input, scope, scopeSha256, receipt: { ...input.receipt, scopeSha256 }, plan: { ...input.plan, scopeSha256 } };
+}
+
+it("requires separate durable held-tree intent, applies once, and verifies without touching earlier solver data or existing retention metadata", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make, checkpoint }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const evidence = async () => (await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`)).map(row => row.row);
+    const originalEvidence = await evidence();
+    const retained = async () => observer.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE engine_job_id=${id}) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM attempt_evidence_archives a WHERE sim_job_id=${id}::uuid) AS packed,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_reports r WHERE sim_job_id=${id}::uuid) AS reports,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_receipts r WHERE sim_job_id=${id}::uuid) AS archives`);
+    const originalRetained = await retained();
+    const original = (await observer.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}::uuid`))[0]!.strip_report;
+    const proof = await heldUnpackedCustody(db, input);
+    expect(proof).toMatchObject({ complete: false, acknowledgement: null });
+    expect(proof.ownerSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect((await observer.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}::uuid`))[0]!.strip_report).toEqual(original);
+    const pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    const remove = vi.fn(async () => heldRemoved(input));
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, remove)).rejects.toThrow(/separate durable intent/);
+    expect(remove).not.toHaveBeenCalled();
+    const intent = await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+    expect(intent).toMatchObject({ complete: false, acknowledgement: { state: "intent", complete: false } });
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "intent" })).toEqual(intent);
+    const durable = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(durable).toEqual(intent.acknowledgement);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "verify" })).rejects.toThrow(/pending/);
+    const applied = await heldUnpackedCustody(db, { ...pinned, mode: "apply" }, async ack => {
+      await remove();
+      expect(Object.isFrozen(ack)).toBe(true);
+      expect(ack).toMatchObject({ state: "applying", complete: false, ownerSha256: proof.ownerSha256 });
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(ack);
+      return heldRemoved(input);
+    });
+    expect(applied).toMatchObject({ complete: true, acknowledgement: { state: "complete", complete: true, result: heldRemoved(input) } });
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "apply" }, remove)).toEqual(applied);
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "intent" })).toEqual(applied);
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "verify" })).toEqual(applied);
+    await db.transaction(async tx => {
+      await tx.execute(sql`SET TRANSACTION READ ONLY`);
+      expect(await heldUnpackedCustody(tx as unknown as DB, { ...pinned, mode: "verify" })).toEqual(applied);
+      expect(await heldUnpackedCustody(tx as unknown as DB, input)).toEqual(applied);
+    });
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(checkpoint.probes).toBeGreaterThan(5);
+    expect(await evidence()).toEqual(originalEvidence);
+    expect(await retained()).toEqual(originalRetained);
+    expect(originalEvidence).toHaveLength(6);
+    const [remaining] = await observer.execute(sql`SELECT status,engine_state,stripped_at,strip_report-'heldUnpackedCopies' AS original,
+      (SELECT count(*)::int FROM result_attempts WHERE sim_job_id=${id}::uuid AND status='failed' AND regime='urans') AS earlier,
+      (SELECT count(*)::int FROM result_attempts WHERE sim_job_id=${id}::uuid AND aoa_deg=${input.scope.source.alpha}) AS held
+      FROM sim_jobs WHERE id=${id}::uuid`);
+    expect(remaining).toMatchObject({ status: "cancelled", engine_state: "cancelled", stripped_at: null, original, earlier: 6, held: 0 });
+  });
+}, 30000);
+
+it("refuses changed held-tree pins, stale restoration, live owners, references, missing acknowledgements and corrupt science without creating intent", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make, checkpoint }) => {
+    const input = await make(12), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    const remove = vi.fn(async () => heldRemoved(input));
+    for (const change of [
+      { expectedOwnerSha256: undefined }, { expectedOwnerSha256: sha("other owner") },
+      { scopeSha256: sha("different scope") },
+      { scopeSha256: sha(JSON.stringify(input.scope)) },
+      { scope: { ...input.scope, extra: true } },
+      { scope: { ...input.scope, report: { ...input.scope.report, simJobId: randomUUID() } } },
+      { scope: { ...input.scope, stop: { ...input.scope.stop, sequence: 3 } } },
+      { scope: { ...input.scope, source: { ...input.scope.source, alpha: 12.5 } } },
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() - 600001).toISOString() } },
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() + 60000).toISOString() } },
+      { receipt: { ...input.receipt, generation: 42 } },
+      { receipt: { ...input.receipt, generation: "18446744073709551616" } },
+      { receipt: { ...input.receipt, archiveBytes: input.receipt.archiveBytes + 1 } },
+      { receipt: { ...input.receipt, receiptSha256: sha("other restoration") } },
+      { plan: { ...input.plan, duplicateCount: 2 } },
+      { plan: { ...input.plan, removedBytes: 1 } },
+      { plan: { ...input.plan, planSha256: sha("another native plan") } },
+    ]) await expect(heldUnpackedCustody(db, { ...pinned, ...change, mode: "intent" } as HeldUnpackedCustodyInput)).rejects.toThrow();
+    for (const scope of [
+      { ...input.scope, source: { ...input.scope.source, evidencePath: "cases/c1_u31/a6/evidence" } },
+      { ...input.scope, source: { ...input.scope.source, evidencePath: "cases/c1_u30/a5/evidence" } },
+      { ...input.scope, source: { ...input.scope.source, unitId: randomUUID() } },
+      { ...input.scope, source: { ...input.scope.source, token: randomUUID() } },
+      { ...input.scope, archive: { ...input.scope.archive, tarByteSize: 256 * 1024 ** 3 + 1 } },
+      { ...input.scope, manifest: { ...input.scope.manifest, byteSize: 64 * 1024 ** 2 + 1 } },
+    ]) await expect(heldUnpackedCustody(db, heldChangedScope(input, scope))).rejects.toThrow();
+    for (const speed of [30.123456, 123456.5]) {
+      const rounded = await make(12.5, speed);
+      expect(await heldUnpackedCustody(db, rounded)).toMatchObject({ complete: false, acknowledgement: null });
+      const wrong = { ...rounded.scope, source: { ...rounded.scope.source, evidencePath: "cases/c1_u31/a6/evidence" } };
+      await expect(heldUnpackedCustody(db, heldChangedScope(rounded, wrong))).rejects.toThrow(/different physical conditions/);
+    }
+    for (const key of ["held", "foreign"] as const) {
+      checkpoint[key] = true;
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow();
+      checkpoint[key] = false;
+    }
+    checkpoint.capability = false;
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/checkpoint checks/);
+    checkpoint.capability = true;
+    const [prior] = await db.execute(sql`SELECT a.id,a.result_id,s.point_content_signature FROM result_attempts a
+      JOIN progressive_worker_evidence_attempts s ON s.result_attempt_id=a.id WHERE a.sim_job_id=${id}::uuid LIMIT 1`);
+    const refuseChange = async (change: (scoped: DB) => Promise<void>, expected: RegExp) => {
+      await db.transaction(async tx => {
+        const scoped = tx as unknown as DB;
+        await change(scoped);
+        await expect(heldUnpackedCustody(scoped, pinned)).rejects.toThrow(expected);
+        tx.rollback();
+      }).catch(error => { if (error?.constructor.name !== "TransactionRollbackError") throw error; });
+    };
+    await refuseChange(scoped => scoped.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()},
+      ingest_lease_expires_at=clock_timestamp()-interval '1 minute' WHERE id=${id}::uuid`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL
+      WHERE sim_job_id=${id}::uuid AND sequence=2`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+      (sim_job_id,sequence,result_attempt_id,point_content_signature,claim_token,claim_expires_at)
+      VALUES(${id},1,${prior!.id},${prior!.point_content_signature},${randomUUID()},clock_timestamp()+interval '1 minute')`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`INSERT INTO progressive_cfd_budget_extensions
+      (unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,source_engine_job_id,source_engine_case_slug,extension_seconds,policy_version,state)
+      VALUES(${randomUUID()},${randomUUID()},${prior!.id},${sha("held checkpoint")},${id},'c1_u30',900,'progressive-precise-budget-extension-v1','pending')`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`INSERT INTO result_media_repairs(result_id,result_attempt_id,evidence_signature,state)
+      VALUES(${prior!.result_id},${prior!.id},${sha("held repair")},'pending')`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE sim_jobs SET strip_report=strip_report||'{"closedProcessorFileRead":{}}'::jsonb
+      WHERE id=${id}::uuid`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL WHERE sim_job_id=${id}::uuid`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`DELETE FROM progressive_worker_hub_receipts WHERE sim_job_id=${id}::uuid`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof,remaining}','[123]'::jsonb)
+      WHERE sim_job_id=${id}::uuid AND sequence=2`).then(() => undefined), /verified execution-stop proof/);
+    await refuseChange(async scoped => {
+      const child = randomUUID();
+      await scoped.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,parent_job_id,status,request_payload)
+        VALUES(${child},${child},${id},'cancelled','{}'),(${randomUUID()},NULL,${child},'running','{}')`);
+    }, /source ownership/);
+    // These committed owner changes are restored exactly, not repinned.
+    await db.execute(sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseId}`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}`);
+    for (const state of ["running", "failed"] as const) {
+      await db.execute(sql`UPDATE sim_jobs SET engine_state=${state} WHERE id=${id}::uuid`);
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    }
+    await db.execute(sql`UPDATE sim_jobs SET engine_state='cancelled' WHERE id=${id}::uuid`);
+    const storage = `jobs/${id}/${input.scope.source.evidencePath}/openfoam/constant/polyMesh/points`;
+    await db.execute(sql`INSERT INTO field_render_cache(storage_key) VALUES(${storage})`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${storage}`);
+    const [earlier] = await db.execute(sql`SELECT result_attempt_id AS attempt,point_content_signature AS signature,receipt
+      FROM progressive_worker_hub_receipts WHERE sim_job_id=${id}::uuid LIMIT 1`);
+    await db.execute(sql`UPDATE result_attempts SET aoa_deg=${input.scope.source.alpha} WHERE id=${earlier!.attempt}::uuid`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    await db.execute(sql`UPDATE result_attempts SET aoa_deg=(SELECT (r.receipt#>>'{receipt,source,aoaDeg}')::float8
+      FROM progressive_worker_archive_receipts r WHERE r.sim_job_id=${id}::uuid AND r.point_content_signature=${earlier!.signature}) WHERE id=${earlier!.attempt}::uuid`);
+    await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=jsonb_set(receipt,'{receiptHmac}',to_jsonb(${sha("bad hmac")}::text))
+      WHERE sim_job_id=${id}::uuid AND point_content_signature=${earlier!.signature}`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/signature is invalid/);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, remove)).rejects.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("leaves failed or corrupt native applies incomplete and fences every replay, while read-only verify never invents success", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    for (const failure of ["throw", "partial", "extra", "owner-drift"] as const) {
+      const input = await make(), id = input.scope.source.engineJobId;
+      const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+      await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+      const perform = vi.fn(async () => {
+        if (failure === "throw") throw Error("interrupted native removal");
+        if (failure === "partial") return { ...heldRemoved(input), removedBytes: 1 };
+        if (failure === "extra") return { ...heldRemoved(input), unverified: true };
+        await observer.execute(sql`INSERT INTO field_render_cache(storage_key)
+          VALUES(${`jobs/${id}/${input.scope.source.evidencePath}/time_directories/1/U`})`);
+        return heldRemoved(input);
+      });
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, perform)).rejects.toThrow();
+      const [saved] = await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`);
+      expect(saved!.ack).toMatchObject({ complete: false, state: "applying", result: null });
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, perform)).rejects.toThrow();
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "verify" })).rejects.toThrow();
+      expect(perform).toHaveBeenCalledTimes(1);
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved!.ack);
+    }
+  });
+}, 30000);
+
+const heldPeerSecret = "held-peer-private-fixture-" + "k".repeat(32) + "\u03b1";
+type HeldPeerFrame = { nonce: string; method: string; body: Record<string, unknown>; mac: string };
+
+// Independent worker-side wire fixture. The real DB custody/stop/assignment
+// guards and durable commits remain in use; only the private worker transport
+// is replaced. Actual Python/native reader integration is separate proof.
+function heldPeerJson(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(heldPeerJson).join(",") + "]";
+  if (value !== null && typeof value === "object") return "{" + Object.keys(value).sort()
+    .map(key => JSON.stringify(key) + ":" + heldPeerJson((value as Record<string, unknown>)[key])).join(",") + "}";
+  if (typeof value === "number" && !Number.isInteger(value) && Math.abs(value) < 1e-4)
+    return value.toExponential().replace(/e([+-]?)([0-9]+)$/, (_, sign: string, digits: string) =>
+      "e" + (sign || "+") + digits.padStart(2, "0"));
+  return JSON.stringify(value);
+}
+
+function heldPeerSigned(nonce: string, method: string, body: Record<string, unknown>): HeldPeerFrame {
+  return { nonce, method, body, mac: createHmac("sha256", Buffer.from(heldPeerSecret, "utf8"))
+    .update("held-peer-v1\n" + heldPeerJson({ nonce, method, body }), "utf8").digest("hex") };
+}
+
+function heldWorkerPeer(input: HeldUnpackedCustodyInput, inspect?: (frame: HeldPeerFrame) => Promise<void>) {
+  let nonce: string | undefined, acknowledgement: unknown, summary: Record<string, unknown> | undefined;
+  const challenge = randomBytes(32).toString("hex"), methods = new Set<string>();
+  const witness = [
+    { path: input.scope.source.evidencePath + "/openfoam/constant/polyMesh/points", byteSize: 64, sha256: sha("held fixture mesh") },
+    { path: input.scope.source.evidencePath + "/time_directories/1/U", byteSize: 64, sha256: sha("held fixture velocity") },
+  ];
+  const exchange = vi.fn(async (value: object): Promise<unknown> => {
+    const frame = value as HeldPeerFrame;
+    expect(Object.keys(frame).sort()).toEqual(["body", "mac", "method", "nonce"]);
+    expect(frame.nonce).toMatch(/^[a-f0-9]{64}$/);
+    nonce ??= frame.nonce;
+    expect(frame.nonce).toBe(nonce);
+    expect(methods.has(frame.method)).toBe(false);
+    methods.add(frame.method);
+    expect(frame).toEqual(heldPeerSigned(frame.nonce, frame.method, frame.body));
+    expect(Buffer.byteLength(heldPeerJson(frame))).toBeLessThanOrEqual(128 * 1024);
+    expect(Object.isFrozen(frame)).toBe(true);
+    expect(Object.isFrozen(frame.body)).toBe(true);
+    await inspect?.(frame);
+    if (frame.method === "plan") {
+      expect(frame.body).toEqual({ scope: input.scope, scopeSha256: input.scopeSha256 });
+      return heldPeerSigned(nonce, "planned", { plan: input.plan, witness });
+    }
+    if (frame.method === "apply" || frame.method === "verify") {
+      expect(Object.keys(frame.body)).toEqual(["acknowledgement"]);
+      acknowledgement = frame.body.acknowledgement;
+      expect(acknowledgement).toMatchObject({ scope: input.scope, scopeSha256: input.scopeSha256,
+        receipt: input.receipt, plan: input.plan, state: frame.method === "apply" ? "applying" : "complete",
+        complete: frame.method === "verify", applyToken: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+      summary = frame.method === "apply" ? { ...input.plan, witness } : {
+        ...input.plan, state: "verified", planSha256: sha("verified empty held tree"),
+        duplicateBytes: 0, duplicateCount: 0, removedBytes: 0, originalPlanSha256: input.plan.planSha256, witness,
+      };
+      return heldPeerSigned(nonce, "authorize", { acknowledgement, summary, challenge });
+    }
+    expect(frame.method).toBe("authorized");
+    expect(summary).toBeDefined();
+    expect(frame.body).toEqual({ acknowledgement, summary, challenge });
+    return methods.has("apply")
+      ? heldPeerSigned(nonce, "applied", { result: { ...heldRemoved(input), witness } })
+      : heldPeerSigned(nonce, "verified", { result: summary });
+  });
+  return { exchange, witness };
+}
+
+it("keeps held-peer proof and intent read-only on the worker, reserves once for apply and verifies the saved complete acknowledgement", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(12), id = input.scope.source.engineJobId;
+    const retained = () => observer.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE sim_job_id=${id}::uuid) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE engine_job_id=${id}) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM attempt_evidence_archives a WHERE sim_job_id=${id}::uuid) AS packed,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_reports r WHERE sim_job_id=${id}::uuid) AS reports,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_receipts r WHERE sim_job_id=${id}::uuid) AS archives`);
+    const original = await retained();
+    const { plan: _plan, ...withoutPlan } = input;
+    const proofPeer = heldWorkerPeer(input);
+    const proof = await runHeldUnpackedPeer(db, withoutPlan, proofPeer.exchange, heldPeerSecret);
+    expect(proof).toEqual({ plan: input.plan, witness: proofPeer.witness, ownerSha256: expect.stringMatching(/^[a-f0-9]{64}$/), complete: false });
+    expect(proofPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["plan"]);
+    const pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+    const intentPeer = heldWorkerPeer(input);
+    expect(await runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, intentPeer.exchange, heldPeerSecret)).toEqual(proof);
+    expect(intentPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["plan"]);
+    const savedIntent = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(savedIntent).toMatchObject({ state: "intent", complete: false, applyToken: null });
+    const applyPeer = heldWorkerPeer(input, async frame => {
+      const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+      expect(saved).toMatchObject({ state: "applying", complete: false, applyToken: expect.any(String) });
+      expect(frame.body.acknowledgement).toEqual(saved);
+    });
+    const applied = await runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, applyPeer.exchange, heldPeerSecret);
+    expect(applied).toEqual({ ...proof, complete: true });
+    expect(applyPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["apply", "authorized"]);
+    expect(new Set([proofPeer, intentPeer, applyPeer].map(peer => (peer.exchange.mock.calls[0]![0] as HeldPeerFrame).nonce)).size).toBe(3);
+    const savedComplete = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(savedComplete).toMatchObject({ state: "complete", complete: true, result: heldRemoved(input) });
+    const verifyPeer = heldWorkerPeer(input, async frame => { expect(frame.body.acknowledgement).toEqual(savedComplete); });
+    // Verification can inspect the immutable completed generation long after
+    // its original restore; it neither refreshes intent nor repeats removal.
+    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60 * 1000);
+    try {
+      expect(await runHeldUnpackedPeer(db, { ...pinned, mode: "verify" }, verifyPeer.exchange, heldPeerSecret)).toEqual(applied);
+    } finally { later.mockRestore(); }
+    expect(verifyPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["verify", "authorized"]);
+    expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(savedComplete);
+    expect(await retained()).toEqual(original);
+    expect(original[0]!.attempts).toHaveLength(6);
+    const noReplay = vi.fn();
+    await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, noReplay, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+    expect(noReplay).not.toHaveBeenCalled();
+  });
+}, 30000);
+
+it("requires held-peer plan and owner pins outside proof and rejects stale proof generations and unsafe JSON before any exchange", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), exchange = vi.fn(), id = input.scope.source.engineJobId;
+    for (const mode of ["intent", "apply", "verify"] as const) {
+      await expect(runHeldUnpackedPeer(db, { ...input, mode }, exchange, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      const { plan: _plan, ...missing } = input;
+      await expect(runHeldUnpackedPeer(db, { ...missing, mode, expectedOwnerSha256: sha("owner") }, exchange, heldPeerSecret)).rejects.toThrow();
+    }
+    for (const change of [
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() - 600001).toISOString() } },
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() + 60000).toISOString() } },
+      { receipt: { ...input.receipt, proofGeneration: "0" } },
+      { receipt: { ...input.receipt, generation: "18446744073709551616" } },
+      { scopeSha256: sha("different scope") },
+      { note: "unrecognized input" }, { note: "non-ASCII: \u00e9" },
+      { note: "x".repeat(128 * 1024) }, { note: Number.NaN }, { note: -0 },
+      { note: Number.MAX_SAFE_INTEGER + 1 }, { note: Object.create({ inherited: true }) }, { note: [ , 1] },
+    ]) await expect(runHeldUnpackedPeer(db, { ...input, ...change }, exchange, heldPeerSecret)).rejects.toThrow();
+    const getter = vi.fn(() => input.scope), unsafe = { ...input };
+    Object.defineProperty(unsafe, "scope", { enumerable: true, get: getter });
+    await expect(runHeldUnpackedPeer(db, unsafe, exchange, heldPeerSecret)).rejects.toThrow();
+    expect(getter).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("authenticates every held-peer proof frame and refuses changed plans, witnesses, echoes and replayed sessions without intent", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const mutations: ((frame: HeldPeerFrame) => unknown)[] = [
+      frame => ({ ...frame, mac: "0".repeat(64) }),
+      frame => heldPeerSigned(sha("other session"), frame.method, frame.body),
+      frame => heldPeerSigned(frame.nonce, "plan", frame.body),
+      frame => ({ ...frame, unsolicited: true }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, extra: true }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, scopeSha256: sha("other source") } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, duplicateCount: 2 } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, duplicateBytes: input.scope.archive.tarByteSize + 1 } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [
+        { path: input.scope.source.evidencePath + "/openfoam/../U", byteSize: 1, sha256: sha("bad") },
+      ] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [
+        { path: input.scope.source.evidencePath + "/openfoam/U", byteSize: 1, sha256: sha("one") },
+        { path: input.scope.source.evidencePath + "/openfoam/p", byteSize: 1, sha256: sha("two") },
+      ] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [{
+        path: input.scope.source.evidencePath + "/time_directories/1/U", byteSize: 1, sha256: sha("bad"), body: "not allowed",
+      }] }),
+      frame => ({ ...frame, body: "x".repeat(128 * 1024) }),
+      frame => ({ ...frame, body: Object.create({ inherited: "authority" }) }),
+      () => undefined,
+    ];
+    for (const mutate of mutations) {
+      const peer = heldWorkerPeer(input);
+      await expect(runHeldUnpackedPeer(db, input, async frame => mutate(await peer.exchange(frame) as HeldPeerFrame), heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      expect(peer.exchange).toHaveBeenCalledTimes(1);
+    }
+    const peer = heldWorkerPeer(input);
+    let replay: unknown;
+    await runHeldUnpackedPeer(db, input, async frame => { replay = await peer.exchange(frame); return replay; }, heldPeerSecret);
+    await expect(runHeldUnpackedPeer(db, input, async () => replay, heldPeerSecret)).rejects.toThrow();
+    const proof = await heldUnpackedCustody(db, input);
+    const changed = heldWorkerPeer({ ...input, plan: { ...input.plan, planSha256: sha("changed inode set") } });
+    await expect(runHeldUnpackedPeer(db, { ...input, mode: "intent", expectedOwnerSha256: proof.ownerSha256 }, changed.exchange, heldPeerSecret)).rejects.toThrow();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("leaves interrupted or tampered held-peer applies fenced and refuses intent, apply and verify replay", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    for (const failure of ["ack", "summary", "challenge", "partial", "extra", "witness", "repeated-method", "eof"] as const) {
+      const input = await make(), id = input.scope.source.engineJobId;
+      const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+      await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+      const originalEvidence = await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`);
+      const peer = heldWorkerPeer(input);
+      const exchange = vi.fn(async (request: object) => {
+        const reply = await peer.exchange(request) as HeldPeerFrame;
+        if (failure === "eof") throw Error(heldPeerSecret + " private provider failure");
+        const body = JSON.parse(JSON.stringify(reply.body)) as Record<string, unknown>;
+        if (reply.method === "authorize") {
+          if (failure === "ack") (body.acknowledgement as Record<string, unknown>).applyToken = randomUUID();
+          if (failure === "summary") (body.summary as Record<string, unknown>).duplicateBytes = input.plan.duplicateBytes + 1;
+          if (failure === "challenge") body.challenge = "A".repeat(64);
+        } else {
+          const result = body.result as Record<string, unknown>;
+          if (failure === "partial") result.removedBytes = 1;
+          if (failure === "extra") result.assumedComplete = true;
+          if (failure === "witness") (result.witness as { sha256: string }[])[0]!.sha256 = sha("changed final reader");
+          if (failure === "repeated-method") return heldPeerSigned(reply.nonce, "authorize", body);
+        }
+        return heldPeerSigned(reply.nonce, reply.method, body);
+      });
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, exchange, heldPeerSecret)).rejects.toThrow(/^Held unpacked peer refused; source custody remains required$/);
+      expect(exchange).toHaveBeenCalledTimes(["ack", "summary", "challenge", "eof"].includes(failure) ? 1 : 2);
+      const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+      expect(saved).toMatchObject({ state: "applying", complete: false, result: null });
+      const noReplay = vi.fn();
+      for (const mode of ["intent", "apply", "verify"] as const)
+        await expect(runHeldUnpackedPeer(db, { ...pinned, mode }, noReplay, heldPeerSecret)).rejects.toThrow();
+      expect(noReplay).not.toHaveBeenCalled();
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved);
+      expect(await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`)).toEqual(originalEvidence);
+    }
+  });
+}, 30000);
+
+it("keeps held-peer verify read-only on a signed but incomplete or changed native verification", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+    await heldUnpackedCustody(db, { ...pinned, mode: "apply" }, async () => heldRemoved(input));
+    const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    for (const failure of ["original-plan", "remaining", "ack", "final-witness"] as const) {
+      const peer = heldWorkerPeer(input);
+      const exchange = vi.fn(async (request: object) => {
+        const reply = await peer.exchange(request) as HeldPeerFrame;
+        const body = JSON.parse(JSON.stringify(reply.body)) as Record<string, unknown>;
+        if (reply.method === "authorize") {
+          if (failure === "original-plan") (body.summary as Record<string, unknown>).originalPlanSha256 = sha("wrong original plan");
+          if (failure === "remaining") (body.summary as Record<string, unknown>).duplicateCount = 1;
+          if (failure === "ack") (body.acknowledgement as Record<string, unknown>).complete = false;
+        } else if (failure === "final-witness")
+          ((body.result as Record<string, unknown>).witness as { sha256: string }[])[0]!.sha256 = sha("changed verification reader");
+        return heldPeerSigned(reply.nonce, reply.method, body);
+      });
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "verify" }, exchange, heldPeerSecret)).rejects.toThrow();
+      expect(exchange).toHaveBeenCalledTimes(failure === "final-witness" ? 2 : 1);
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved);
+    }
+  });
+}, 30000);
+
+it("rechecks restoration freshness and genuine checkpoint eligibility after held-peer proof, and bounds a silent exchange", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make, checkpoint }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    const started = Date.now(), now = vi.spyOn(Date, "now").mockReturnValue(started);
+    try {
+      const peer = heldWorkerPeer(input);
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, async frame => {
+        const reply = await peer.exchange(frame);
+        now.mockReturnValue(started + 600001);
+        return reply;
+      }, heldPeerSecret)).rejects.toThrow();
+      expect(peer.exchange).toHaveBeenCalledTimes(1);
+    } finally { now.mockRestore(); }
+    const peer = heldWorkerPeer(input);
+    await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, async frame => {
+      const reply = await peer.exchange(frame);
+      checkpoint.held = true;
+      return reply;
+    }, heldPeerSecret)).rejects.toThrow();
+    checkpoint.held = false;
+    expect(peer.exchange).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const silent = vi.fn(async () => new Promise<never>(() => {}));
+      const refused = expect(runHeldUnpackedPeer(db, input, silent, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1);
+      await refused;
+      expect(silent).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);

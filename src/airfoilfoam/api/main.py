@@ -22,7 +22,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import historical_raw_restore, processor_file_read, working_file_restore
+from .. import historical_raw_restore, held_raw_restore, processor_file_read, working_file_restore
 from .. import __version__, physics
 from ..airfoil import load_airfoil
 from ..archive_reduction import (
@@ -2138,6 +2138,7 @@ def create_app() -> FastAPI:
         expected_stored_sha256: str | None = None,
         expected_stored_size: int | None = None,
         historical_preflight: str | None = Header(default=None, alias="x-historical-raw-preflight"),
+        held_raw_preflight: str | None = Header(default=None, alias="x-held-raw-preflight"),
         authorization: str | None = Header(default=None),
     ):
         if any(name.lower().startswith(b"x-processor-working-file-") for name, _ in request.scope["headers"]):
@@ -2159,9 +2160,25 @@ def create_app() -> FastAPI:
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid path")
         job_root = safe_job_root(job_id)
+        held_preflight = held_raw_preflight is not None
+        if held_preflight and held_raw_preflight != "1":
+            raise HTTPException(status_code=400, detail="Invalid held raw preflight")
+        if held_preflight and historical_preflight is not None:
+            raise HTTPException(status_code=400, detail="Conflicting file preflight")
+        if held_raw_restore.marker_request(job_root, path, target):
+            raise HTTPException(status_code=404, detail="File not found")
+        target_is_direct_file = target.is_file() and held_raw_restore.local_target_is_safe(
+            job_root, path, target
+        )
+        if held_preflight:
+            _require_control_plane_bearer(settings.control_plane_token, authorization)
         if historical_preflight is not None:
             _require_control_plane_bearer(settings.control_plane_token, authorization)
-        if historical_preflight is not None or not target.is_file() or expected_generation is not None:
+        if not held_preflight and (
+            historical_preflight is not None
+            or not target_is_direct_file
+            or expected_generation is not None
+        ):
             try:
                 historic = historical_raw_restore.original_scope(job_root, target, historical_preflight)
             except (KeyError, TypeError, OSError, ValueError, EvidenceStoreError) as exc:
@@ -2184,6 +2201,43 @@ def create_app() -> FastAPI:
                 response.headers["x-historical-raw-source"] = "registered-hub"
                 response.headers["x-gcs-generation"] = str(pin.generation)
                 return response
+
+        has_expected_remote_identity = any(
+            value is not None
+            for value in (
+                expected_bucket,
+                expected_object_key,
+                expected_generation,
+                expected_stored_sha256,
+                expected_stored_size,
+            )
+        )
+        if (held_preflight or not target_is_direct_file) and not has_expected_remote_identity:
+            try:
+                held_member = held_raw_restore.read_held_raw_member(
+                    job_root=job_root,
+                    job_id=job_id,
+                    requested_path=path,
+                    target=target,
+                    settings=settings,
+                    preflight=held_preflight,
+                )
+            except Exception:  # noqa: BLE001 - held reads fail closed
+                raise HTTPException(status_code=404, detail="File not found") from None
+            if held_member is not None:
+                return StreamingResponse(
+                    held_member.iter_bytes(),
+                    media_type=mimetypes.guess_type(target.name)[0]
+                    or "application/octet-stream",
+                    headers={
+                        "content-length": str(held_member.byte_size),
+                        "x-content-sha256": held_member.sha256,
+                        "x-held-source": held_raw_restore.HELD_RAW_SOURCE,
+                        "x-held-plan": held_member.plan_sha256,
+                    },
+                )
+            if held_preflight:
+                raise HTTPException(status_code=404, detail="File not found")
         evidence_dir = _evidence_dir_for_target(job_root, target)
         expected_pointer: RemoteEvidencePointer | None = None
         if any(
@@ -2209,7 +2263,7 @@ def create_app() -> FastAPI:
                 expected_stored_sha256=expected_stored_sha256,
                 expected_stored_size=expected_stored_size,
             )
-        if target.is_file():
+        if target_is_direct_file:
             if expected_pointer is not None:
                 return _stream_verified_local_archive(target, expected_pointer)
             return FileResponse(target)
