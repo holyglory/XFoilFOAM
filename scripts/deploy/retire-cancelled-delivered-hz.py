@@ -164,6 +164,7 @@ def locked_sql(pairs, hub):
              OR a.valid_for_polar IS NOT FALSE OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
              OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id AND t.completed_at IS NULL)))
         AND j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
+            {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)" if hub else ""}
         ORDER BY j.id FOR UPDATE OF j SKIP LOCKED"""
 
 
@@ -244,6 +245,62 @@ def database(hub):
             db.wait(timeout=12)
 
 
+
+def diagnostics_sql(pairs, hub):
+    """Terminal failures without coefficients get signed report receipts instead of CFD archives."""
+    prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
+    if hub:
+        return prefix + """
+        SELECT d.sim_job_id,jsonb_build_object(
+            'diagnostic',d.receipt,'point',d.point_content_signature,'seq',d.sequence,
+            'report',r.content_signature,'bucket',b.bucket,'key',b.object_key,'generation',b.generation,
+            'crc',b.crc32c,'size',b.stored_byte_size,'sha',b.stored_sha256,
+            'member',m.report_sha256,'memberSize',m.report_byte_size,'history',NULL)
+        FROM chosen c JOIN progressive_remote_diagnostic_receipts d ON d.sim_job_id=c.id
+        JOIN progressive_remote_reports r ON (r.sim_job_id,r.sequence)=(c.id,d.sequence)
+        JOIN progressive_report_archive_bundles b ON b.id=r.archive_bundle_id AND b.sim_job_id=c.id
+        JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=c.id
+            AND m.sequence=r.sequence AND m.content_signature=r.content_signature
+        WHERE b.verified_at IS NOT NULL AND b.source_kind='remote' AND m.source_kind='remote'
+          AND b.compression='gzip' AND b.archive_format='jsonl' AND m.member_kind='report'
+          AND r.archived_at IS NOT NULL AND r.report->>'executionId'=c.id::text
+          AND r.report->>'assignmentSignature'=c.signature
+          AND d.receipt->>'kind'='retained-progressive-diagnostic'
+          AND d.receipt->>'reportContentSignature'=r.content_signature
+          AND d.receipt->>'pointContentSignature'=d.point_content_signature
+          AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e
+              WHERE e.sim_job_id=c.id AND e.point_content_signature=d.point_content_signature)
+        ORDER BY d.sim_job_id,d.sequence,d.point_content_signature FOR SHARE OF d,r,b,m NOWAIT"""
+    return prefix + """
+        SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',h.sequence,'report',w.content_signature,
+            'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
+            'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition')
+        FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
+        JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
+        JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence=h.sequence
+        WHERE a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
+          AND a.cl IS NULL AND a.cd IS NULL AND a.cm IS NULL AND a.evidence_archive_id IS NULL
+          AND a.evidence_payload IS NOT NULL AND a.evidence_payload->>'error' IS NOT NULL
+          AND a.evidence_payload->>'force_history' IS NULL AND a.evidence_payload->>'steady_history' IS NULL
+          AND a.evidence_payload->>'frame_track' IS NULL
+          AND h.delivered_at IS NOT NULL AND h.receipt->>'kind'='retained-progressive-diagnostic'
+          AND h.receipt->>'reportContentSignature'=w.content_signature
+          AND h.receipt->>'pointContentSignature'=h.point_content_signature
+          AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
+          AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
+          AND NOT EXISTS (SELECT FROM progressive_worker_archive_receipts l WHERE l.sim_job_id=c.id
+                          AND l.point_content_signature=h.point_content_signature)
+        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h NOWAIT"""
+
+
+def complete_inventory(points, count, hub):
+    ordinary = [p for p in points if "diagnostic" not in p]
+    # A diagnostic is identified by its signed point and report, never a made-up result UUID.
+    return (len(points) == count and len({p["point"] for p in points}) == count
+            and all(len({p[k] for p in ordinary}) == len(ordinary) for k in ("remote", "id", "upload"))
+            and (hub or len({p["remote"] for p in points}) == count))
+
+
 def snapshot(query, pairs, hub):
     held = {}
     ready = {}
@@ -259,9 +316,13 @@ def snapshot(query, pairs, hub):
         for line in query(points_sql(selected, hub)):
             job, item = line.split("|", 1)
             ready[job][3].append(json.loads(item))
+        gaps = [p for p in selected if ready[p[0]][1] != len(ready[p[0]][3])]
+        if gaps:
+            for line in query(diagnostics_sql(gaps, hub)):
+                job, item = line.split("|", 1)
+                ready[job][3].append(json.loads(item))
     for job, (_, count, _, points, _) in list(ready.items()):
-        if count != len(points) or any(len({p[k] for p in points}) != count
-                                      for k in ("remote", "id", "upload", "point")):
+        if not complete_inventory(points, count, hub):
             held[job] = "hub-archives" if hub else "worker-archives"
             del ready[job]
     return ready, held
@@ -282,7 +343,7 @@ const queue=[], output={};
 for(const [id,points] of Object.entries(groups)) {
   output[id]={checked:0,bytes:0};
   for(const entry of points) {
-    queue.push([id,entry,false]);
+    queue.push([id,entry,Boolean(entry.diagnostic)]);
     if(entry.history) queue.push([id,entry.history,true]);
   }
 }
@@ -341,12 +402,34 @@ def cloud_check(groups):
 def compare(job, hub, worker):
     require(hub[:3] == worker[:3], "installation identity")
     points = {}
+    diagnostic = {}
     for p in hub[3]:
+        if "diagnostic" in p:
+            require(p["point"] not in diagnostic and SHA.fullmatch(p["member"]) and p["memberSize"] > 0,
+                    "ambiguous diagnostic report")
+            diagnostic[p["point"]] = p
+            continue
         key = (p["case"], p["alpha"])
         require(key not in points, "ambiguous angle")
         points[key] = p
+    matched = set()
     for local in worker[3]:
         key = (local["case"], local["alpha"])
+        require(key not in matched, "duplicate worker angle")
+        matched.add(key)
+        if "diagnostic" in local:
+            signed = diagnostic.pop(local["point"], None)
+            receipt = local["diagnostic"]
+            require(signed is not None and signed["diagnostic"] == receipt and key not in points
+                    and receipt["kind"] == "retained-progressive-diagnostic" and receipt["version"] == 2
+                    and receipt["executionId"] == job and receipt["failureKind"] == local["failure"]
+                    and receipt["sequence"] == signed["seq"] == local["seq"]
+                    and receipt["pointContentSignature"] == signed["point"] == local["point"]
+                    and receipt["reportContentSignature"] == signed["report"] == local["report"]
+                    and SHA.fullmatch(signed["point"]) and SHA.fullmatch(signed["report"]),
+                    "diagnostic receipt")
+            points[key] = dict(signed, method=local["method"])
+            continue
         p = points[key]
         require("hmac" not in p and all(p[k] == local[k] for k in (
             "upload", "seq", "id", "remote", "rid", "method", "point")), "attempt identity")
@@ -369,6 +452,7 @@ def compare(job, hub, worker):
         require(isinstance(local["hmac"], str) and len(local["hmac"]) >= 32, "missing authentication")
         p["hmac"] = local["hmac"]
         p["receipt"] = r
+    require(not diagnostic and set(points) == matched, "unmatched report")
     return points
 
 
@@ -398,6 +482,14 @@ def scientific(root, state, points):
             require(a.get("method_key") == p["method"] and a.get("converged") is False
                     and not a.get("images") and not a.get("mean_images") and not a.get("video"),
                     "productive or media-bearing angle")
+            if "diagnostic" in p:
+                require(a.get("failure_disposition") == p["diagnostic"]["failureKind"] and a.get("error")
+                        and not a.get("evidence_artifacts")
+                        and all(a.get(k) is None for k in ("cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std",
+                            "force_history", "steady_history", "frame_track", "urans_cycle_certificate",
+                            "aperiodic_mean_certificate", "no_shedding_certificate", "rans_hold_certificate")),
+                        "diagnostic with scientific output")
+                continue
             if a.get("force_history") or a.get("steady_history"):
                 require(p["history"], "history not archived")
             artifacts = a["evidence_artifacts"]
@@ -449,7 +541,108 @@ def scientific(root, state, points):
     return directories
 
 
-def inventory(root, directories):
+# Read-only verification in the deployed credentialless worker environment. The
+# parser streams to EOF and checks every member, including the manifest itself.
+VERIFY_ABORTED = r"""
+import sys,json,hashlib,os
+from pathlib import Path
+src=Path("/app/src")
+if hashlib.sha256((src/"airfoilfoam/evidence_store.py").read_bytes()).hexdigest()!="bd77f6d39fce93b4d83ab1d1fab13a4e6450bd6a7d52dd3a99f1a41acd797738":
+ raise ValueError("verifier revision")
+sys.path.insert(0,str(src))
+from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+d=Path('/data/airfoilfoam/jobs') / sys.argv[1]
+if d.resolve()!=d or not d.is_dir():raise ValueError("archive root")
+manifest=(d/"evidence_manifest.json").read_bytes()
+if hashlib.sha256(manifest).hexdigest()!=sys.argv[2]:raise ValueError("manifest fingerprint")
+archive,n=verify_local_archive_manifest_members(d/"engine_evidence.tar.zst",expected_manifest=manifest)
+print(json.dumps([archive.stored_sha256,archive.stored_size,archive.tar_sha256,archive.tar_size,n]))
+"""
+
+
+def streamed_digest(path):
+    with path.open("rb") as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode) and path.resolve(strict=True) == path and
+                os.path.samestat(st, path.lstat()), "invalid interrupted member")
+        sha = hashlib.sha256()
+        while block := stream.read(1024 * 1024):
+            sha.update(block)
+        again = path.lstat()
+        require(os.path.samestat(st, again) and st.st_size == again.st_size
+                and st.st_ctime_ns == again.st_ctime_ns, "interrupted data changed")
+        return sha.hexdigest(), st.st_size
+
+
+def verify_aborted_bundle(root, path, sha):
+    require(root.parent == VOLUME / "jobs", "wrong verifier volume")
+    cmd = ["docker", "exec", "-i", "hz-solver2-sweeper-1", "nice", "-n", "19",
+           "/opt/airfoilfoam-retention/bin/python", "-IB", "-",
+           str(path.relative_to(root.parent)), sha]
+    try:
+        proc = subprocess.run(cmd, input=VERIFY_ABORTED, capture_output=True, timeout=100, check=True, text=True)
+        return json.loads(proc.stdout)
+    except (subprocess.SubprocessError, ValueError) as err:
+        raise ValueError("unverified interrupted archive") from err
+
+
+def interrupted_angle(root, folders, points, state):
+    """Allow only the next unpublished, no-media angle of a cancelled sweep."""
+    found = {f.parent for f in root.glob("cases/*/*/evidence/evidence_manifest.json")}
+    if found == folders:
+        return None
+    require(state["state"] == "cancelled" and len(found - folders) == 1 and folders <= found and
+            len(folders) == len(points) == state["completed_cases"] and points, "additional evidence directory")
+    folder, = found - folders
+    case = folder.parent.parent.name
+    index = len(points)
+    require(re.fullmatch(r"[a-zA-Z0-9._-]+", case) and case not in (".", "..") and
+            folder == root / "cases" / case / f"a{index}" / "evidence" and
+            folder.resolve(strict=True) == folder and
+            set(os.listdir(folder)) == {"engine_evidence.tar.zst", "evidence_manifest.json",
+                                        "openfoam", "time_directories"}, "unsupported interrupted workspace")
+    request = N["stable_read"](root / "request.json", root.name)
+    angles = request["aoa"]["angles"]
+    require(type(angles) is list and index < len(angles) == state["total_cases"] and
+            len(set(angles)) == len(angles) and {(case, a) for a in angles[:index]} == set(points)
+            and all(root / "cases" / case / f"a{i}" / "evidence" in folders for i in range(index)),
+            "interrupted sweep differs")
+    manifest = checked_bytes(folder / "evidence_manifest.json", 64 * 1024**2)
+    m = json.loads(manifest)
+    media = m["media"]
+    expected = Path("/data/airfoilfoam/jobs") / root.name / "cases" / case
+    require(m["casePath"] == str(expected) and m["postPath"] == str(expected / f"transient_a{index}") and
+            m["aoaDeg"] == angles[index] and (case, angles[index]) not in points and
+            m["methodKey"] == "openfoam.urans" and all(p["method"] == m["methodKey"] for p in points.values()) and
+            not any(media[key] for key in ("instantaneous", "mean", "video", "requestedFields")) and
+            m.get("bundleExcludes") == ["frames"] and type(m["files"]) is list and m["files"],
+            "unmatched interrupted angle")
+    bundle = folder / "engine_evidence.tar.zst"
+    sha = hashlib.sha256(manifest).hexdigest()
+    archive, size, tar, length, count = verify_aborted_bundle(root, folder, sha)
+    require(SHA.fullmatch(tar) and length > 0 and count == len(m["files"])
+            and (archive, size) == streamed_digest(bundle), "unverified interrupted members")
+    expected = set()
+    for entry in m["files"]:
+        rel = Path(entry["path"])
+        require(not rel.is_absolute() and ".." not in rel.parts and len(rel.parts)>1
+                and rel.parts[0] in ("openfoam", "time_directories") and str(rel) == entry["path"]
+                and rel not in expected, "interrupted member path")
+        expected.add(rel)
+        member = folder / rel
+        require(member.resolve(strict=True) == member and stat.S_ISREG(member.lstat().st_mode)
+                and streamed_digest(member) == (entry["sha256"], entry["byteSize"]), "interrupted member bytes")
+    actual = set()
+    for item in folder.rglob("*"):
+        require(not item.is_symlink(), "linked interrupted angle")
+        if not item.is_dir() and item not in (bundle, folder / "evidence_manifest.json"):
+            actual.add(item.relative_to(folder))
+    require(expected == actual, "unlisted interrupted member")
+    return {"case": case, "index": index, "angle": angles[index], "manifest": sha,
+            "archive": archive, "bytes": size, "tar": tar, "members": count}
+
+
+def inventory(root, directories, created_publication=None, interrupted_bundle=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -461,7 +654,10 @@ def inventory(root, directories):
                 name = entry.name
                 path = Path(entry.path)
                 st = entry.stat(follow_symlinks=False)
-                require(not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
+                if created_publication is not None and directory == root and name == ".publication.lock":
+                    require(publication_identity(st) == created_publication, "publication lock changed")
+                    continue
+                require(path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
                                       r"\.(?:png|webp|mp4|mov|avi|mkv|vtu|vtk|vti|vtp)$)", name, re.I),
                         "local archive, diagnostic or media")
                 if name == "evidence_manifest.json":
@@ -522,7 +718,22 @@ def save_journal(journal, receipt):
     N["sync_directory"](journal.parent)
 
 
-def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None):
+def lock_stat(path):
+    try:
+        value = path.lstat()
+    except FileNotFoundError:
+        require(False, "lock changed")
+    require(stat.S_ISREG(value.st_mode) and value.st_nlink == 1, "lock changed")
+    return value
+
+
+def publication_identity(value):
+    require(stat.S_ISREG(value.st_mode) and value.st_nlink == 1 and value.st_size == 0,
+            "publication lock changed")
+    return [value.st_dev, value.st_ino, value.st_ctime_ns, value.st_mtime_ns]
+
+
+def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False):
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
     root, sub = position(volume, job)
@@ -534,16 +745,33 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
         if engine == "cancelled":
             require(read(sub / ".submission-cancelled.json", job)["state"] == "cancelled", "cancellation missing")
         current = None
+        created_publication = None
         if os.path.lexists(journal):
             current = json.loads(checked_bytes(journal, 8192))
+            created_publication = current.pop("createdPublicationLock", None)
             require(current["job"] == job and current["authority"] == source and current["basis"] == RELEASE,
                     "different pending retirement")
         if os.path.lexists(root):
             owner = root.lstat()
             require(not os.path.lexists(stage) and root.resolve(strict=True) == root and root.is_dir()
                     and owner.st_dev == sub.stat().st_dev, "unsafe owner")
-            for name in (".execute.lock", ".publication.lock"):
-                locks.enter_context(N["locked"](root / name))
+            owned_locks = {}
+            def own_lock(name):
+                path = root / name
+                locks.enter_context(N["locked"](path))
+                owned_locks[name] = lock_stat(path)
+
+            own_lock(".execute.lock")
+            publication = root / ".publication.lock"
+            publication_absent = not os.path.lexists(publication)
+            if not publication_absent:
+                own_lock(".publication.lock")
+            if created_publication is not None:
+                # The exclusively created lock was absent in the original preview. A
+                # crash before detach must only replay against that exact empty inode.
+                require(not publication_absent and
+                        publication_identity(owned_locks[".publication.lock"]) == created_publication,
+                        "publication lock changed")
             state = read(root / "status.json", job)
             require(state["state"] == engine and state["active_pids"] == [] and state["completed_cases"] == len(points),
                     "unsettled engine")
@@ -560,19 +788,55 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
                     "closed_progressive_duplicate_files.intent.json"}, "unknown top-level source")
             folders = scientific(root, engine, points)
-            plan = inventory(root, folders)
+            abort = None
+            bundle = None
+            if allow_interrupted:
+                require(engine == "cancelled" and sibling is None, "interrupted sweep ownership")
+                abort = interrupted_angle(root, folders, points, state)
+                if abort:
+                    last = root / "cases" / abort["case"] / ("a" + str(abort["index"])) / "evidence"
+                    folders.add(last)
+                    bundle = last / "engine_evidence.tar.zst"
+            plan = inventory(root, folders, created_publication, bundle)
+            if abort:
+                plan["unpublishedCancelledAngle"] = abort
             info = {"version": 1, "basis": RELEASE, "job": job, "authority": source, **plan}
             info["plan"] = digest(info)
+            if publication_absent:
+                require(not os.path.lexists(publication), "workspace changed")
             require(current is None or current == info, "changed workspace")
             current = info
+            def verify_locks(directory):
+                for name, before in owned_locks.items():
+                    require(os.path.samestat(before, lock_stat(directory / name)), "lock changed")
+
+            verify_locks(root)
             require(os.path.samestat(owner, root.lstat()) and lease(), "lost worker ownership")
             if not apply:
                 return current
             require(current["plan"] == expected, "workspace changed since preview")
+            if publication_absent:
+                fd = os.open(publication, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                try:
+                    created_publication = publication_identity(os.fstat(fd))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                own_lock(".publication.lock")
+                require(publication_identity(owned_locks[".publication.lock"]) == created_publication,
+                        "publication lock changed")
+                N["sync_directory"](root)
+                verify_locks(root)
+                require(os.path.samestat(owner, root.lstat()) and lease(), "lost worker ownership")
             if not os.path.lexists(journal):
-                save_journal(journal, current)
+                saved = dict(current)
+                if created_publication is not None:
+                    saved["createdPublicationLock"] = created_publication
+                save_journal(journal, saved)
+            verify_locks(root)
             N["detach"](root, stage)
             require(os.path.samestat(owner, stage.lstat()), "detached owner")
+            verify_locks(stage)
         require(current is not None, "absent or previously retired")
         if not apply:
             return current
@@ -611,7 +875,58 @@ def record_sql(job, item):
         RETURNING id"""
 
 
-def remote(pairs, hub, proofs, plans):
+def confirm_retirement(volume, job, item, *, replay=False):
+    root, sub = position(volume, job)
+    journal = sub / JOURNAL
+    with N["locked"](sub / ".submission.lock"):
+        require(not os.path.lexists(root) and not os.path.lexists(sub / STAGE), "retirement still present")
+        if replay and not os.path.lexists(journal):
+            return
+        saved = json.loads(checked_bytes(journal, 8192))
+        # A lock created during apply is only used to recover before detach.
+        # It is absent from both the reviewed plan and its committed receipt.
+        if "createdPublicationLock" in saved:
+            identity = saved.pop("createdPublicationLock")
+            require(type(identity) is list and len(identity) == 4 and
+                    all(type(x) is int and x >= 0 for x in identity), "invalid publication lock")
+        require(saved == item and item["job"] == job and item["basis"] == RELEASE and
+                item["plan"] == digest({k: v for k, v in item.items() if k != "plan"}),
+                "retirement confirmation")
+        journal.unlink()
+        N["sync_directory"](sub)
+
+
+def confirm_committed(pairs, plans):
+    """Only acknowledge an already-removed tree after an interrupted confirmation."""
+    check_volume()
+    with database(False) as query:
+        query("BEGIN")
+        rows = query(f"""WITH chosen(id,signature) AS {selection(pairs)}
+            SELECT j.strip_report->'workerRetirement'
+            FROM chosen c JOIN sim_jobs j ON j.id=c.id
+            WHERE j.status='cancelled' AND j.engine_state IN ('cancelled','failed')
+              AND j.engine_job_id=j.id::text AND j."ingestedAt" IS NOT NULL
+              AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
+              AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
+              AND j.request_payload#>>'{{remoteProgressiveExecution,scope,generationId}}'='{GENERATION}'
+              AND j.request_payload#>>'{{remoteProgressiveExecution,scope,epochId}}'='{N["CURRENT"]}'
+              AND j.strip_report#>>'{{workerRetirement,job}}'=j.id::text
+              AND j.strip_report#>>'{{workerRetirement,basis}}'='{RELEASE}'
+              AND j.strip_report#>>'{{workerRetirement,status}}'='removed'
+              AND j.strip_report#>>'{{workerRetirement,state}}'='removed'
+            ORDER BY j.id FOR UPDATE OF j NOWAIT""")
+        documents = [json.loads(row) for row in rows]
+        require({v["job"]: v["plan"] for v in documents} == plans and len(rows) == len(pairs),
+                "missing committed removal")
+        for doc in documents:
+            for key in ("authorizedAt", "removedAt", "status", "state"):
+                require(bool(doc.pop(key)), "incomplete committed removal")
+            confirm_retirement(VOLUME, doc["job"], doc, replay=True)
+        query("COMMIT")
+    print(encode({"confirmed": len(documents)}))
+
+
+def remote(pairs, hub, proofs, plans, allow_interrupted=False):
     check_volume()
     apply = plans is not None
     good = {}
@@ -631,7 +946,7 @@ def remote(pairs, hub, proofs, plans):
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job]])
                 points = compare(job, hub[job], worker[job])
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
-                              apply, plans[job] if apply else None, worker[job][4])
+                              apply, plans[job] if apply else None, worker[job][4], allow_interrupted)
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
                 held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
                 continue
@@ -642,20 +957,14 @@ def remote(pairs, hub, proofs, plans):
         query("COMMIT" if apply else "ROLLBACK")
         if apply:
             for job, item in good.items():
-                root, sub = position(VOLUME, job)
-                journal = sub / JOURNAL
-                with N["locked"](sub / ".submission.lock"):
-                    require(not os.path.lexists(root) and not os.path.lexists(sub / STAGE) and
-                            json.loads(checked_bytes(journal, 8192)) == item, "retirement confirmation")
-                    journal.unlink()
-                    N["sync_directory"](sub)
+                confirm_retirement(VOLUME, job, item)
     after = os.statvfs(VOLUME)
     print(encode({"ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
                   "held": held, "free": after.f_bavail * after.f_frsize,
                   "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}), flush=True)
 
 
-def inspect_group(query, pairs, plans, source):
+def inspect_group(query, pairs, plans, source, allow_interrupted=False):
     query("BEGIN")
     try:
         tx, = query("SELECT txid_current()::text")
@@ -669,7 +978,7 @@ def inspect_group(query, pairs, plans, source):
         if not selected:
             return {"ok": {}, "held": held}
         require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost hub ownership")
-        args = [selected, ready, cloud, plans]
+        args = [selected, ready, cloud, plans, allow_interrupted]
         command = N["ssh"]("hz-solver2") + ["ionice -c3 nice -n19 python3 -IB -"]
         proc = subprocess.run(command, input=source + "\nremote(*json.loads(" + repr(encode(args)) + "))\n",
                               text=True, stdout=subprocess.PIPE, timeout=145, check=True)
@@ -686,25 +995,35 @@ def inspect_group(query, pairs, plans, source):
 
 def controller():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--discard", help="digest of the reviewed [job,signature,plan] list")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--discard", help="digest of the reviewed [job,signature,plan] list")
+    action.add_argument("--confirm-removed", help="same digest, only finalize journals of committed removals")
+    parser.add_argument("--include-aborted", action="store_true",
+                        help="also authenticate one unreported trailing angle of a cancelled sweep")
     args = parser.parse_args()
     values = json.load(sys.stdin)
     require(type(values) is list and all(type(x) is list for x in values), "input")
-    if args.discard is None:
+    if args.discard is None and args.confirm_removed is None:
         pairs = roster(values)
         plans = None
     else:
         require(all(len(x) == 3 and SHA.fullmatch(x[2]) for x in values) and
-                digest(sorted(values)) == args.discard, "exact reviewed plan required")
+                digest(sorted(values)) == (args.confirm_removed or args.discard), "exact reviewed plan required")
         pairs = roster([x[:2] for x in values])
         plans = {x[0]: x[2] for x in values}
     source = Path(__file__).read_text().split("# operator entry point\n")[0]
     source = source.replace("exec(shared_code(), N)", "exec(" + repr(shared_code()) + ", N)", 1)
     source = source.replace("def checkpoint_hold():", "def checkpoint_hold():\n    return " + repr(checkpoint_hold()), 1)
+    if args.confirm_removed:
+        command = N["ssh"]("hz-solver2") + ["ionice -c3 nice -n19 python3 -IB -"]
+        invocation = "\nconfirm_committed(*json.loads(" + repr(encode([pairs, plans])) + "))\n"
+        subprocess.run(command, input=source + invocation, text=True, timeout=90, check=True)
+        return
     groups = []
     with database(True) as query:
-        for i in range(0, len(pairs), 12):
-            group = inspect_group(query, pairs[i:i+12], plans, source)
+        batch = 1 if args.include_aborted else 12
+        for i in range(0, len(pairs), batch):
+            group = inspect_group(query, pairs[i:i+batch], plans, source, args.include_aborted)
             groups.append(group)
             print(encode(group), flush=True)
     ready = {j: x for group in groups for j, x in group["ok"].items()}

@@ -6487,11 +6487,41 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
     assert _retention_snapshot(fence) == before and other.read_bytes() == b"other job"
 
 
-def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path):
+def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path, monkeypatch):
     import runpy
     m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
     job = "e07a1045-dfa6-4b93-b06a-67498a801328"
     sig = "b" * 64
+    diagnostic = {"version": 2, "kind": "retained-progressive-diagnostic", "failureKind": "hard_solver",
+                  "executionId": job, "sequence": 8, "pointContentSignature": sig,
+                  "reportContentSignature": "c" * 64}
+    signed = {"diagnostic": diagnostic, "point": sig, "seq": 8, "report": "c" * 64,
+              "member": "a" * 64, "memberSize": 700, "history": None}
+    source = {"diagnostic": diagnostic, "point": sig, "seq": 8, "report": "c" * 64,
+              "case": "c1", "alpha": -2, "method": "openfoam.urans", "remote": job,
+              "failure": "hard_solver"}
+    assert m["complete_inventory"]([signed], 1, True)
+    assert not m["complete_inventory"]([signed, signed], 2, True)
+    assert not m["complete_inventory"]([], 1, True)
+    def report(points):
+        return ["failed", 1, job, points, None]
+    with pytest.raises(ValueError, match="diagnostic receipt"):
+        m["compare"](job, report([signed]), report([dict(source, seq=7)]))
+    empty = m["compare"](job, report([signed]), report([source]))
+    diagnostic_root = tmp_path / "diagnostics" / job
+    def verify_diagnostic(**changes):
+        failure = dict({"case_slug": "c1", "aoa_deg": -2, "method_key": source["method"], "converged": False,
+                        "failure_disposition": "hard_solver", "error": "solver failed", "evidence_artifacts": []},
+                       **changes)
+        _write_json(diagnostic_root / "result.json", {"job_id": job, "state": "failed",
+                    "polars": [{"points": [failure], "attempts": [failure]}]})
+        return m["scientific"](diagnostic_root, "failed", empty)
+    assert verify_diagnostic() == set()
+    for fields in ({"cl": 0.0}, {"evidence_artifacts": [{"kind": "manifest"}]}, {"force_history": [1.1]}):
+        with pytest.raises(ValueError, match="scientific output"):
+            verify_diagnostic(**fields)
+    assert "progressive_report_archive_members" in m["diagnostics_sql"]([[job, sig]], True)
+    assert "a.cl IS NULL" in m["diagnostics_sql"]([[job, sig]], False)
     for hub in (True, False):
         sql = m["locked_sql"]([[job, sig]], hub)
         assert all(x in sql for x in ("engine_state", "FOR UPDATE OF j SKIP LOCKED", "sim_job_id",
@@ -6514,7 +6544,6 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
         _write_json(fence / f".submission-{name}.json", {"state": name, "execution_id": job})
     _write(fence / ".submission.lock", b"")
     _write(root / ".execute.lock", b"")
-    _write(root / ".publication.lock", b"")
     _write_json(root / "request.json", {"execution_id": job})
     _write_json(root / "status.json", {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 1})
     mesh = root / "meshes" / "real" / "constant" / "polyMesh"
@@ -6557,7 +6586,76 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     with pytest.raises(ValueError, match="changed sibling proof"):
         m["retire"](*args, False, None, dict(sibling, files=5))
     marker.unlink()
+    # A cancellation during packaging can leave one more local angle than was
+    # reported. Exercise the real retention and zstd paths on a separate root.
+    from airfoilfoam.evidence_store import create_tar_zst, verify_local_archive_manifest_members
+    trial = tmp_path / "interrupted"
+    interrupted_root = trial / "jobs" / job
+    shutil.copytree(root, interrupted_root, symlinks=True)
+    shutil.copytree(fence, trial / "submissions" / job)
+    _write_json(interrupted_root / "request.json", {"execution_id": job, "aoa": {"angles": [-2, 1, 2]}})
+    _write_json(interrupted_root / "status.json", {
+        "job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 1, "total_cases": 3,
+    })
+    expected_case = f"/data/airfoilfoam/jobs/{job}/cases/c1"
+    last = interrupted_root / "cases/c1/a1/evidence"
+    member = _write(last / "time_directories/0.1/p", b"pressure")
+    (last / "openfoam").mkdir()
+    sidecar = _write_json(last / "evidence_manifest.json", {
+        "methodKey": p["method"], "casePath": expected_case, "postPath": expected_case + "/transient_a1",
+        "aoaDeg": 1, "bundleExcludes": ["frames"],
+        "media": {"requestedFields": [], "instantaneous": {}, "mean": {}, "video": {}},
+        "files": [{"path": "time_directories/0.1/p", "byteSize": 8,
+                   "sha256": hashlib.sha256(b"pressure").hexdigest()}],
+    })
+    packed = tmp_path / "trailing.tar.zst"
+    record = create_tar_zst(last, packed, level=10)
+    archive = packed.rename(last / "engine_evidence.tar.zst")
+
+    def authenticated(local_root, path, sha):
+        assert local_root == interrupted_root and path == last
+        assert sha == hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        try:
+            data, count = verify_local_archive_manifest_members(archive, expected_manifest=sidecar.read_bytes())
+        except Exception as exc:
+            raise ValueError("unverified interrupted archive") from exc
+        return data.stored_sha256, data.stored_size, data.tar_sha256, data.tar_size, count
+
+    def interrupted_check(expected=None):
+        return m["retire"](trial, *args[1:], expected is not None, expected, allow_interrupted=True)
+
+    with monkeypatch.context() as native:
+        native.setitem(m["interrupted_angle"].__globals__, "verify_aborted_bundle", authenticated)
+        with pytest.raises(ValueError, match="local archive"):
+            m["retire"](trial, *args[1:], False, None)
+        allowed = interrupted_check()
+        assert allowed["unpublishedCancelledAngle"]["archive"] == record.stored_sha256
+        valid = archive.read_bytes()
+        archive.write_bytes(valid[:-12])
+        with pytest.raises(ValueError, match="unverified interrupted"):
+            interrupted_check(allowed["plan"])
+        archive.write_bytes(valid)
+        member.write_bytes(b"tampered")
+        with pytest.raises(ValueError, match="interrupted member bytes"):
+            interrupted_check(allowed["plan"])
+        member.write_bytes(b"pressure")
+        extra_field = _write(last / "openfoam/unlisted", b"extra")
+        with pytest.raises(ValueError, match="unlisted interrupted member"):
+            interrupted_check()
+        extra_field.unlink()
+        next_angle = _write(last.parents[1] / "a2/evidence/evidence_manifest.json", b"{}")
+        with pytest.raises(ValueError, match="additional evidence directory"):
+            interrupted_check()
+        next_angle.unlink()
+        assert archive.exists() and member.exists()
+        with pytest.raises(ValueError, match="workspace changed"):
+            interrupted_check(allowed["plan"])
+        approved = interrupted_check()
+        assert interrupted_check(approved["plan"]) == approved
+        assert not interrupted_root.exists()
+        m["confirm_retirement"](trial, job, approved)
     plan = check()
+    assert not (root / ".publication.lock").exists()
     original = manifest.read_bytes()
     manifest.write_bytes(b"{}")
     with pytest.raises(ValueError, match="match cloud"):
@@ -6570,12 +6668,46 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     extra.unlink()
     with pytest.raises(ValueError, match="workspace changed"):
         check(True, plan["plan"])
+    publication = _write(root / ".publication.lock", b"")
+    with publication.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            check(True, plan["plan"])
+    publication.unlink()
+    (root / ".execute.lock").unlink()
+    with pytest.raises(FileNotFoundError):
+        check(True, plan["plan"])
+    _write(root / ".execute.lock", b"")
+    with pytest.raises(ValueError, match="workspace changed"):
+        check(True, plan["plan"])
     current = check()
+    def interrupt_before_detach(*_args):
+        raise InterruptedError("interrupt after journal")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setitem(m["N"], "detach", interrupt_before_detach)
+        with pytest.raises(InterruptedError, match="interrupt after journal"):
+            check(True, current["plan"])
+    assert check() == current
+    with monkeypatch.context() as wrong_lock:
+        wrong_lock.setitem(m["retire"].__globals__, "publication_identity", lambda _: [0, 0, 0, 0])
+        with pytest.raises(ValueError, match="publication lock changed"):
+            check(True, current["plan"])
+    assert manifest.is_file()
     assert check(True, current["plan"]) == current
     assert not root.exists() and not (fence / m["STAGE"]).exists()
     assert (fence / ".submission-cancelled.json").exists()
     assert check(True, current["plan"]) == current
     assert "workerRetirement" in m["record_sql"](job, current)
+    journal = fence / m["JOURNAL"]
+    assert journal.is_file()
+    with pytest.raises(ValueError, match="retirement confirmation"):
+        m["confirm_retirement"](args[0], job, {**current, "plan": "b" * 64})
+    assert journal.is_file()
+    m["confirm_retirement"](args[0], job, current)
+    assert not journal.exists()
+    m["confirm_retirement"](args[0], job, current, replay=True)
+    assert (fence / ".submission-cancelled.json").exists()
 
 
 def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_path):
