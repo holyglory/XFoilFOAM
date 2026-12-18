@@ -6586,6 +6586,74 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     with pytest.raises(ValueError, match="changed sibling proof"):
         m["retire"](*args, False, None, dict(sibling, files=5))
     marker.unlink()
+    # A cancellation during packaging can leave one more local angle than was
+    # reported. Exercise the real retention and zstd paths on a separate root.
+    from airfoilfoam.evidence_store import create_tar_zst, verify_local_archive_manifest_members
+    trial = tmp_path / "interrupted"
+    interrupted_root = trial / "jobs" / job
+    shutil.copytree(root, interrupted_root, symlinks=True)
+    shutil.copytree(fence, trial / "submissions" / job)
+    _write_json(interrupted_root / "request.json", {"execution_id": job, "aoa": {"angles": [-2, 1, 2]}})
+    _write_json(interrupted_root / "status.json", {
+        "job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 1, "total_cases": 3,
+    })
+    expected_case = f"/data/airfoilfoam/jobs/{job}/cases/c1"
+    last = interrupted_root / "cases/c1/a1/evidence"
+    member = _write(last / "time_directories/0.1/p", b"pressure")
+    (last / "openfoam").mkdir()
+    sidecar = _write_json(last / "evidence_manifest.json", {
+        "methodKey": p["method"], "casePath": expected_case, "postPath": expected_case + "/transient_a1",
+        "aoaDeg": 1, "bundleExcludes": ["frames"],
+        "media": {"requestedFields": [], "instantaneous": {}, "mean": {}, "video": {}},
+        "files": [{"path": "time_directories/0.1/p", "byteSize": 8,
+                   "sha256": hashlib.sha256(b"pressure").hexdigest()}],
+    })
+    packed = tmp_path / "trailing.tar.zst"
+    record = create_tar_zst(last, packed, level=10)
+    archive = packed.rename(last / "engine_evidence.tar.zst")
+
+    def authenticated(local_root, path, sha):
+        assert local_root == interrupted_root and path == last
+        assert sha == hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        try:
+            data, count = verify_local_archive_manifest_members(archive, expected_manifest=sidecar.read_bytes())
+        except Exception as exc:
+            raise ValueError("unverified interrupted archive") from exc
+        return data.stored_sha256, data.stored_size, data.tar_sha256, data.tar_size, count
+
+    def interrupted_check(expected=None):
+        return m["retire"](trial, *args[1:], expected is not None, expected, allow_interrupted=True)
+
+    with monkeypatch.context() as native:
+        native.setitem(m["interrupted_angle"].__globals__, "verify_aborted_bundle", authenticated)
+        with pytest.raises(ValueError, match="local archive"):
+            m["retire"](trial, *args[1:], False, None)
+        allowed = interrupted_check()
+        assert allowed["unpublishedCancelledAngle"]["archive"] == record.stored_sha256
+        valid = archive.read_bytes()
+        archive.write_bytes(valid[:-12])
+        with pytest.raises(ValueError, match="unverified interrupted"):
+            interrupted_check(allowed["plan"])
+        archive.write_bytes(valid)
+        member.write_bytes(b"tampered")
+        with pytest.raises(ValueError, match="interrupted member bytes"):
+            interrupted_check(allowed["plan"])
+        member.write_bytes(b"pressure")
+        extra_field = _write(last / "openfoam/unlisted", b"extra")
+        with pytest.raises(ValueError, match="unlisted interrupted member"):
+            interrupted_check()
+        extra_field.unlink()
+        next_angle = _write(last.parents[1] / "a2/evidence/evidence_manifest.json", b"{}")
+        with pytest.raises(ValueError, match="additional evidence directory"):
+            interrupted_check()
+        next_angle.unlink()
+        assert archive.exists() and member.exists()
+        with pytest.raises(ValueError, match="workspace changed"):
+            interrupted_check(allowed["plan"])
+        approved = interrupted_check()
+        assert interrupted_check(approved["plan"]) == approved
+        assert not interrupted_root.exists()
+        m["confirm_retirement"](trial, job, approved)
     plan = check()
     assert not (root / ".publication.lock").exists()
     original = manifest.read_bytes()

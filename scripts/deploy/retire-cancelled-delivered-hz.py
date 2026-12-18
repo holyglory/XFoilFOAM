@@ -541,7 +541,108 @@ def scientific(root, state, points):
     return directories
 
 
-def inventory(root, directories, created_publication=None):
+# Read-only verification in the deployed credentialless worker environment. The
+# parser streams to EOF and checks every member, including the manifest itself.
+VERIFY_ABORTED = r"""
+import sys,json,hashlib,os
+from pathlib import Path
+src=Path("/app/src")
+if hashlib.sha256((src/"airfoilfoam/evidence_store.py").read_bytes()).hexdigest()!="bd77f6d39fce93b4d83ab1d1fab13a4e6450bd6a7d52dd3a99f1a41acd797738":
+ raise ValueError("verifier revision")
+sys.path.insert(0,str(src))
+from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+d=Path('/data/airfoilfoam/jobs') / sys.argv[1]
+if d.resolve()!=d or not d.is_dir():raise ValueError("archive root")
+manifest=(d/"evidence_manifest.json").read_bytes()
+if hashlib.sha256(manifest).hexdigest()!=sys.argv[2]:raise ValueError("manifest fingerprint")
+archive,n=verify_local_archive_manifest_members(d/"engine_evidence.tar.zst",expected_manifest=manifest)
+print(json.dumps([archive.stored_sha256,archive.stored_size,archive.tar_sha256,archive.tar_size,n]))
+"""
+
+
+def streamed_digest(path):
+    with path.open("rb") as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode) and path.resolve(strict=True) == path and
+                os.path.samestat(st, path.lstat()), "invalid interrupted member")
+        sha = hashlib.sha256()
+        while block := stream.read(1024 * 1024):
+            sha.update(block)
+        again = path.lstat()
+        require(os.path.samestat(st, again) and st.st_size == again.st_size
+                and st.st_ctime_ns == again.st_ctime_ns, "interrupted data changed")
+        return sha.hexdigest(), st.st_size
+
+
+def verify_aborted_bundle(root, path, sha):
+    require(root.parent == VOLUME / "jobs", "wrong verifier volume")
+    cmd = ["docker", "exec", "-i", "hz-solver2-sweeper-1", "nice", "-n", "19",
+           "/opt/airfoilfoam-retention/bin/python", "-IB", "-",
+           str(path.relative_to(root.parent)), sha]
+    try:
+        proc = subprocess.run(cmd, input=VERIFY_ABORTED, capture_output=True, timeout=100, check=True, text=True)
+        return json.loads(proc.stdout)
+    except (subprocess.SubprocessError, ValueError) as err:
+        raise ValueError("unverified interrupted archive") from err
+
+
+def interrupted_angle(root, folders, points, state):
+    """Allow only the next unpublished, no-media angle of a cancelled sweep."""
+    found = {f.parent for f in root.glob("cases/*/*/evidence/evidence_manifest.json")}
+    if found == folders:
+        return None
+    require(state["state"] == "cancelled" and len(found - folders) == 1 and folders <= found and
+            len(folders) == len(points) == state["completed_cases"] and points, "additional evidence directory")
+    folder, = found - folders
+    case = folder.parent.parent.name
+    index = len(points)
+    require(re.fullmatch(r"[a-zA-Z0-9._-]+", case) and case not in (".", "..") and
+            folder == root / "cases" / case / f"a{index}" / "evidence" and
+            folder.resolve(strict=True) == folder and
+            set(os.listdir(folder)) == {"engine_evidence.tar.zst", "evidence_manifest.json",
+                                        "openfoam", "time_directories"}, "unsupported interrupted workspace")
+    request = N["stable_read"](root / "request.json", root.name)
+    angles = request["aoa"]["angles"]
+    require(type(angles) is list and index < len(angles) == state["total_cases"] and
+            len(set(angles)) == len(angles) and {(case, a) for a in angles[:index]} == set(points)
+            and all(root / "cases" / case / f"a{i}" / "evidence" in folders for i in range(index)),
+            "interrupted sweep differs")
+    manifest = checked_bytes(folder / "evidence_manifest.json", 64 * 1024**2)
+    m = json.loads(manifest)
+    media = m["media"]
+    expected = Path("/data/airfoilfoam/jobs") / root.name / "cases" / case
+    require(m["casePath"] == str(expected) and m["postPath"] == str(expected / f"transient_a{index}") and
+            m["aoaDeg"] == angles[index] and (case, angles[index]) not in points and
+            m["methodKey"] == "openfoam.urans" and all(p["method"] == m["methodKey"] for p in points.values()) and
+            not any(media[key] for key in ("instantaneous", "mean", "video", "requestedFields")) and
+            m.get("bundleExcludes") == ["frames"] and type(m["files"]) is list and m["files"],
+            "unmatched interrupted angle")
+    bundle = folder / "engine_evidence.tar.zst"
+    sha = hashlib.sha256(manifest).hexdigest()
+    archive, size, tar, length, count = verify_aborted_bundle(root, folder, sha)
+    require(SHA.fullmatch(tar) and length > 0 and count == len(m["files"])
+            and (archive, size) == streamed_digest(bundle), "unverified interrupted members")
+    expected = set()
+    for entry in m["files"]:
+        rel = Path(entry["path"])
+        require(not rel.is_absolute() and ".." not in rel.parts and len(rel.parts)>1
+                and rel.parts[0] in ("openfoam", "time_directories") and str(rel) == entry["path"]
+                and rel not in expected, "interrupted member path")
+        expected.add(rel)
+        member = folder / rel
+        require(member.resolve(strict=True) == member and stat.S_ISREG(member.lstat().st_mode)
+                and streamed_digest(member) == (entry["sha256"], entry["byteSize"]), "interrupted member bytes")
+    actual = set()
+    for item in folder.rglob("*"):
+        require(not item.is_symlink(), "linked interrupted angle")
+        if not item.is_dir() and item not in (bundle, folder / "evidence_manifest.json"):
+            actual.add(item.relative_to(folder))
+    require(expected == actual, "unlisted interrupted member")
+    return {"case": case, "index": index, "angle": angles[index], "manifest": sha,
+            "archive": archive, "bytes": size, "tar": tar, "members": count}
+
+
+def inventory(root, directories, created_publication=None, interrupted_bundle=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -556,7 +657,7 @@ def inventory(root, directories, created_publication=None):
                 if created_publication is not None and directory == root and name == ".publication.lock":
                     require(publication_identity(st) == created_publication, "publication lock changed")
                     continue
-                require(not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
+                require(path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
                                       r"\.(?:png|webp|mp4|mov|avi|mkv|vtu|vtk|vti|vtp)$)", name, re.I),
                         "local archive, diagnostic or media")
                 if name == "evidence_manifest.json":
@@ -632,7 +733,7 @@ def publication_identity(value):
     return [value.st_dev, value.st_ino, value.st_ctime_ns, value.st_mtime_ns]
 
 
-def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None):
+def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False):
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
     root, sub = position(volume, job)
@@ -687,7 +788,18 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
                     "closed_progressive_duplicate_files.intent.json"}, "unknown top-level source")
             folders = scientific(root, engine, points)
-            plan = inventory(root, folders, created_publication)
+            abort = None
+            bundle = None
+            if allow_interrupted:
+                require(engine == "cancelled" and sibling is None, "interrupted sweep ownership")
+                abort = interrupted_angle(root, folders, points, state)
+                if abort:
+                    last = root / "cases" / abort["case"] / ("a" + str(abort["index"])) / "evidence"
+                    folders.add(last)
+                    bundle = last / "engine_evidence.tar.zst"
+            plan = inventory(root, folders, created_publication, bundle)
+            if abort:
+                plan["unpublishedCancelledAngle"] = abort
             info = {"version": 1, "basis": RELEASE, "job": job, "authority": source, **plan}
             info["plan"] = digest(info)
             if publication_absent:
@@ -814,7 +926,7 @@ def confirm_committed(pairs, plans):
     print(encode({"confirmed": len(documents)}))
 
 
-def remote(pairs, hub, proofs, plans):
+def remote(pairs, hub, proofs, plans, allow_interrupted=False):
     check_volume()
     apply = plans is not None
     good = {}
@@ -834,7 +946,7 @@ def remote(pairs, hub, proofs, plans):
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job]])
                 points = compare(job, hub[job], worker[job])
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
-                              apply, plans[job] if apply else None, worker[job][4])
+                              apply, plans[job] if apply else None, worker[job][4], allow_interrupted)
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
                 held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
                 continue
@@ -852,7 +964,7 @@ def remote(pairs, hub, proofs, plans):
                   "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}), flush=True)
 
 
-def inspect_group(query, pairs, plans, source):
+def inspect_group(query, pairs, plans, source, allow_interrupted=False):
     query("BEGIN")
     try:
         tx, = query("SELECT txid_current()::text")
@@ -866,7 +978,7 @@ def inspect_group(query, pairs, plans, source):
         if not selected:
             return {"ok": {}, "held": held}
         require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost hub ownership")
-        args = [selected, ready, cloud, plans]
+        args = [selected, ready, cloud, plans, allow_interrupted]
         command = N["ssh"]("hz-solver2") + ["ionice -c3 nice -n19 python3 -IB -"]
         proc = subprocess.run(command, input=source + "\nremote(*json.loads(" + repr(encode(args)) + "))\n",
                               text=True, stdout=subprocess.PIPE, timeout=145, check=True)
@@ -886,6 +998,8 @@ def controller():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--discard", help="digest of the reviewed [job,signature,plan] list")
     action.add_argument("--confirm-removed", help="same digest, only finalize journals of committed removals")
+    parser.add_argument("--include-aborted", action="store_true",
+                        help="also authenticate one unreported trailing angle of a cancelled sweep")
     args = parser.parse_args()
     values = json.load(sys.stdin)
     require(type(values) is list and all(type(x) is list for x in values), "input")
@@ -907,8 +1021,9 @@ def controller():
         return
     groups = []
     with database(True) as query:
-        for i in range(0, len(pairs), 12):
-            group = inspect_group(query, pairs[i:i+12], plans, source)
+        batch = 1 if args.include_aborted else 12
+        for i in range(0, len(pairs), batch):
+            group = inspect_group(query, pairs[i:i+batch], plans, source, args.include_aborted)
             groups.append(group)
             print(encode(group), flush=True)
     ready = {j: x for group in groups for j, x in group["ok"].items()}
