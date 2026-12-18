@@ -681,6 +681,17 @@ async function registeredTerminalPromise(db: DB, id: string, signal?: AbortSigna
 }
 
 const LIVE = sql`('pending','submitted','running','ingesting')`;
+
+/** The retention eligibility proof includes the checkpoint custody predicate,
+ * whose join graph has grown beyond the useful JIT/planner search budget. Keep
+ * these controls local to the proof transaction so the statement deadline and
+ * the caller's session settings remain unchanged. */
+async function setClosedRetentionPlanningLimits(db: DB, timeoutMs: number, lockTimeout = true) {
+  const lock = lockTimeout ? sql`set_config('lock_timeout','500ms',true),` : sql``;
+  await db.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),${lock}
+    set_config('jit','off',true),set_config('join_collapse_limit','1',true),set_config('from_collapse_limit','1',true)`);
+}
+
 function closedFileReceipt(historical = false, preserveSolver?: string) {
   const key = preserveSolver ? "closedProgressiveSiblingFiles" : historical ? "historicalRawFiles" : "closedProgressiveFiles";
   return sql`j.strip_report->${key}::text`;
@@ -1661,11 +1672,11 @@ function terminalRankReferenceReader(db: DB, lock: boolean) {
  * receipts and archives; the reverse proof reads their exact owner keys only.
  */
 async function terminalRankReferences(db: DB, id: string, prefixes: string[], lock = false,
-  allowIndexedWorkingRead = false, timeoutMs = 4500) {
-  if (lock) return inspectTerminalRankReferences(db,id,prefixes,true,allowIndexedWorkingRead);
+  allowIndexedWorkingRead = false, timeoutMs = 4500, inTransaction = false) {
+  if (lock || inTransaction) return inspectTerminalRankReferences(db,id,prefixes,lock,allowIndexedWorkingRead);
   return db.transaction(async raw => {
     const tx = raw as unknown as DB;
-    await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+    await setClosedRetentionPlanningLimits(tx, timeoutMs);
     await inspectTerminalRankReferences(tx,id,prefixes,false,allowIndexedWorkingRead);
   });
 }
@@ -2155,10 +2166,15 @@ async function closedTerminalRankScratch(db: DB, engine: ClosedProgressiveBacken
           canonicalAnalysisJson(replayed.points) !== canonicalAnalysisJson(ordinary.points))
         throw Error("Terminal-rank scientific point evidence changed during locked readback");
     }
-    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock, false, options.timeoutMs);
+    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock, false, options.timeoutMs, true);
   };
+  const checkDatabaseRead = async (rankPlan?: ClosedTerminalRankScratchResponse) => db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs, false);
+    return checkDatabase(tx, rankPlan);
+  });
   await checkRemote();
-  await checkDatabase(db);
+  await checkDatabaseRead();
   const plan = await engine.reclaimClosedTerminalRankScratch(id, signed, undefined, undefined, signal);
   checkTerminalRankPlan(plan, id, directory, signed, "planned");
   if (options.expectedPlan !== undefined && options.expectedPlan !== plan.plan)
@@ -2177,7 +2193,7 @@ async function closedTerminalRankScratch(db: DB, engine: ClosedProgressiveBacken
   if ((options.verifyCompleted || prior) && (!prior || plan.replayed !== true || plan.remainingFiles !== 0))
     throw Error("The exact terminal-rank completion receipt or native post-check is missing");
   await checkRemote();
-  await checkDatabase(db, plan);
+  await checkDatabaseRead(plan);
   const result: TerminalRankJobResult = {terminalRanks:true,siblingPlanSha256:saved.planSha256,plan,
     points:ordinary.points,readbacks:ordinary.readbacks,scientificSha256:ordinary.scientificSha256,
     mediaSha256:ordinary.mediaSha256,keptMediaRows:ordinary.keptMediaRows,
@@ -2187,7 +2203,7 @@ async function closedTerminalRankScratch(db: DB, engine: ClosedProgressiveBacken
   // No archive, checkpoint-owner or media network read occurs under these locks.
   const applied = await db.transaction(async (raw: unknown) => {
     const tx = raw as unknown as DB;
-    await tx.execute(sql`SELECT set_config('statement_timeout',${String(options.timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs);
     await checkDatabase(tx, plan, true);
     const done = await engine.reclaimClosedTerminalRankScratch!(id, signed, plan.plan!, ordinary.readbacks, signal);
     checkTerminalRankPlan(done, id, directory, signed, "reclaimed");
@@ -2384,10 +2400,15 @@ async function closedPostCloseRankScratch(db: DB, engine: ClosedProgressiveBacke
     checkClosedWorkingFileRead(current?.working, saved, fresh.archives, saved.planSha256);
     if (canonicalAnalysisJson(current?.working) !== canonicalAnalysisJson(indexed))
       throw Error("Post-close indexed working-file read changed");
-    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock, true, options.timeoutMs);
+    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock, true, options.timeoutMs, true);
   };
+  const checkDatabaseRead = async (rankPlan?: ClosedPostCloseRankScratchResponse) => db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs, false);
+    return checkDatabase(tx, rankPlan);
+  });
   await checkRemote();
-  await checkDatabase(db);
+  await checkDatabaseRead();
   const plan = await engine.reclaimClosedPostCloseRankScratch(id, signed, undefined, undefined, signal);
   checkPostCloseRankPlan(plan, id, saved.planSha256, signed, "planned");
   if (options.expectedPlan !== undefined && options.expectedPlan !== plan.plan)
@@ -2405,14 +2426,14 @@ async function closedPostCloseRankScratch(db: DB, engine: ClosedProgressiveBacke
   if ((options.verifyCompleted || prior) && (!prior || plan.replayed !== true || plan.remainingFiles !== 0))
     throw Error("The exact post-close rank completion receipt or native post-check is missing");
   await checkRemote();
-  await checkDatabase(db, plan);
+  await checkDatabaseRead(plan);
   const result: PostCloseRankJobResult = {postCloseRanks:true,ordinaryPlanSha256:saved.planSha256,plan,
     points:ordinary.points,readbacks:ordinary.readbacks,scientificSha256:ordinary.scientificSha256,
     mediaSha256:ordinary.mediaSha256,keptMediaRows:ordinary.keptMediaRows,settled:false};
   if (options.inspect) return result;
   const applied = await db.transaction(async (raw: unknown) => {
     const tx = raw as unknown as DB;
-    await tx.execute(sql`SELECT set_config('statement_timeout',${String(options.timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs);
     await checkDatabase(tx, plan, true);
     const done = await engine.reclaimClosedPostCloseRankScratch!(id, signed, plan.plan!, ordinary.readbacks, signal);
     checkPostCloseRankPlan(done, id, saved.planSha256, signed, "reclaimed");
@@ -2496,9 +2517,7 @@ export async function closedProgressiveJob(
     throw Error("Registered terminal source differs from the pinned read-only proof");
   const source = await db.transaction(async (raw) => {
     const tx = raw as unknown as DB;
-    await tx.execute(
-      sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('lock_timeout','500ms',true)`,
-    );
+    await setClosedRetentionPlanningLimits(tx, timeoutMs);
     if (options.linkedContinuation !== undefined)
       await assertClosedContinuation(tx, id, options.preserveSolver!, options.linkedContinuation, false);
     const media = inspectMedia
@@ -2814,7 +2833,7 @@ export async function closedProgressiveJob(
       // catalogue, active compact bytes and immutable proof before returning it.
       const freshScience = await db.transaction(async raw => {
         const tx = raw as unknown as DB;
-        await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+        await setClosedRetentionPlanningLimits(tx, timeoutMs);
         const media = await registeredImages(tx, id, false, true);
         const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid
           AND ${eligible(now, ageMs, options.expectedPlan, media, false, options.preserveSolver,
@@ -2871,9 +2890,7 @@ export async function closedProgressiveJob(
     throw Error("Registered checkpoint ownership changed during restore");
   const applied = await db.transaction(async (raw) => {
     const tx = raw as unknown as DB;
-    await tx.execute(
-      sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true)`,
-    );
+    await setClosedRetentionPlanningLimits(tx, timeoutMs, false);
     const [locked] = await tx.execute(
       sql`SELECT id FROM sim_jobs WHERE id=${id}::uuid FOR UPDATE SKIP LOCKED`,
     );
@@ -3004,7 +3021,7 @@ function validOrdinaryFilePins(saved: AppliedFileReceipt) {
 
 async function loadClosedOwnerPage(db: DB, now: Date, ageMs: number, timeoutMs: number, automatic: boolean) {
   return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true)`);
+    await setClosedRetentionPlanningLimits(tx as unknown as DB, timeoutMs, false);
     const [cursor] = await tx.execute(sql`SELECT closed_progressive_retention_after_id AS after
       FROM sweeper_state WHERE id=1`);
     if (!cursor) return null;

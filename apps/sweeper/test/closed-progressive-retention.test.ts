@@ -325,6 +325,7 @@ it("checks the original supplied science before returning an already-settled rec
   expect(end).toBeGreaterThan(start);
   const shortcut = compileFunction(`return (async () => {
     const inspect=false,terminalRanks=false,postCloseRanks=false;
+    const startupOnly = scope.startupOnly === true;
     ${source.slice(start,end)}
     return nativeRemoval();
   })();`,["scope","client","require","digest","dependenciesSha256","nodePackagesSha256","nativeRemoval"]);
@@ -1775,6 +1776,8 @@ it.each([872, 882, 919])("preserves a pinned startup without inventing a force s
         expect(calls).toBe(before);
       }
       const preview = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      if (!("preservedSolver" in preview.plan))
+        throw new Error("Expected a startup-only preserved solver plan");
       expect(preview).toMatchObject({startupOnly:true,settled:false,plan:{startupOnly:true,preservedSolver}});
       expect(preview.plan.preservedSolver).not.toHaveProperty("sample");
       expect(preview.points).toHaveLength(2);
@@ -1864,15 +1867,20 @@ it.each([872, 882, 919])("preserves a pinned startup without inventing a force s
         '{closedProgressiveSiblingFiles,preservedSolver,treeSha256}',${JSON.stringify(sha("changed tree"))}::jsonb) WHERE id=${id}`);
       await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(/preservation proof changed/);
       await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
-      for (const change of [
-        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,startupOnly}','false'::jsonb)`,
-        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,scientificSha256}',to_jsonb(${sha("changed science")}::text))`,
-        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,mediaSha256}',to_jsonb(${sha("changed media")}::text))`,
-        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,verifiedArchives}','3'::jsonb)`,
-        sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,allocation,fileAllocatedBytes}','12288'::jsonb)`,
-      ]) {
+      for (const [change,reason] of [
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,startupOnly}','false'::jsonb)`,
+          /^Native startup-only scope differs from the explicit operation$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,scientificSha256}',to_jsonb(${sha("changed science")}::text))`,
+          /^Completed scientific or media evidence differs from the pinned proof$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,mediaSha256}',to_jsonb(${sha("changed media")}::text))`,
+          /^Completed scientific or media evidence differs from the pinned proof$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,verifiedArchives}','3'::jsonb)`,
+          /^Completed startup sibling archive count changed$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,allocation,fileAllocatedBytes}','12288'::jsonb)`,
+          /^Completed sibling preservation proof changed during replay$/],
+      ] as const) {
         await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
-        await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(/startup|preservation proof/i);
+        await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(reason);
         await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
       }
       const beforeVerify = fileRoutes.length;
@@ -2267,12 +2275,16 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         brokenServedSample = false;
         const originalTree = kept.treeSha256;
         kept.treeSha256 = sha("changed preserved solver tree");
-        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/pinned proof/);
+        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/^Completed sibling preservation proof changed during replay$/);
         kept.treeSha256 = originalTree;
-        for (const field of ["files","bytes","verifiedArchives"] as const) {
+        for (const [field,reason] of [
+          ["files",/^Completed sibling preservation proof changed during replay$/],
+          ["bytes",/^Completed sibling preservation proof changed during replay$/],
+          ["verifiedArchives",/^Scientific point evidence differs from the pinned proof$/],
+        ] as const) {
           await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
             ARRAY['closedProgressiveSiblingFiles',${field}]::text[],'99'::jsonb) WHERE id=${id}`);
-          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/pinned proof/);
+          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),reason);
           await restoreReport();
         }
         expect(await scientificRows()).toEqual(scientificBefore);

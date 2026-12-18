@@ -1191,7 +1191,8 @@ def held_operator_case(held_session_case, tmp_path, monkeypatch):
     scope_file = private / "scope.json"
     scope_file.write_bytes(case["arguments"]["scope_bytes"])
     scope_file.chmod(0o600)
-    clock = [time.time()]
+    # Match receipt precision so datetime rounding cannot make a restore future-dated.
+    clock = [time.time_ns() // 1_000_000 / 1000]
 
     class ClockDateTime(datetime):
         @classmethod
@@ -1314,6 +1315,10 @@ def test_held_operator_four_commands_pin_receipts_and_preserve_real_reader_acces
             case["clock"][0] += 601
         result, phase = case["execute"](mode)
         assert result["status"] == status and phase["mode"] == mode
+        if mode == "proof":
+            assert datetime.fromisoformat(
+                phase["restoration"]["restoredAt"].replace("Z", "+00:00")
+            ).timestamp() == case["clock"][0]
         assert phase["predecessors"] == predecessors
         path, digest = case["receipts"][mode]
         raw = path.read_bytes()
