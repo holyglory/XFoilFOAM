@@ -23,6 +23,7 @@ from airfoilfoam.postprocess.unsteady import (
     estimate_period,
     force_history,
     integer_period_window,
+    measure_period,
     shedding_frequency_band,
     stable_two_period_window,
     strouhal,
@@ -167,6 +168,37 @@ def test_thick_section_wake_scale_corroborates_high_frequency_period():
     )
 
 
+@pytest.mark.parametrize("with_flow_context", [False, True])
+def test_period_tracking_keeps_overlap_correction_opt_in(with_flow_context):
+    """Clean-tail accuracy must not change ordinary continuation estimates.
+
+    A short cosine observation exposes the legacy finite-overlap attenuation.
+    General tracking must keep that cadence; only explicit terminal-evidence
+    refinement removes it.  The continuation suites separately pin the
+    three-period resume boundary and projected wall-budget decisions.
+    """
+    period = 0.5
+    times = np.linspace(0.0, 4.5 * period, 901)
+    lift = 0.7 + 0.05 * np.cos(2.0 * math.pi * times / period)
+    band = (0.2, 2.0) if with_flow_context else None
+    context = dict(speed=10.0, chord=1.0) if with_flow_context else {}
+
+    tracked = measure_period(times, lift, period_band=band)
+    explicit_raw = measure_period(
+        times, lift, period_band=band, refine_overlap=False,
+    )
+    refined = measure_period(
+        times, lift, period_band=band, refine_overlap=True,
+    )
+    estimate = estimate_period(times, lift, **context)
+
+    assert tracked is not None and tracked == explicit_raw
+    assert 0.97 * period < tracked < 0.995 * period
+    assert refined == pytest.approx(period, rel=0.001)
+    assert estimate is not None and not estimate.ambiguous
+    assert estimate.period_s == tracked
+
+
 @pytest.mark.parametrize("phase_shift", [0.0, math.pi / 2.0])
 def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path, phase_shift):
     """A geometry-scale wake still uses the strict clean-suffix contract."""
@@ -214,9 +246,9 @@ def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path, phase_s
     assert min(history.cl) > -0.46
     assert max(history.cl) < -0.43
 
-    # Publication and recovery both inherit the shared estimator.  Short
-    # clean suffixes and their independent halves must measure the physical
-    # cadence accurately, whatever phase the final sample happens to have.
+    # Publication and terminal recovery explicitly refine overlap.  Short clean
+    # suffixes and their independent halves must measure the physical cadence
+    # accurately, whatever phase the final sample happens to have.
     source = coefficient_series(path)
     tail = clean_periodic_tail(
         *source,

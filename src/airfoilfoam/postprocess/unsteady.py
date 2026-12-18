@@ -1436,44 +1436,43 @@ def _refined_lag_period(
     ac: np.ndarray,
     k: int,
     dt: float,
-    values: np.ndarray,
+    values: np.ndarray | None,
     *,
     minimum_correlation: float,
     lag_bounds: tuple[int, int] | None = None,
 ) -> float:
-    """Refine an eligible peak without the finite-overlap attenuation bias.
+    """Refine an eligible peak, optionally correcting finite-overlap bias.
 
     Raw autocorrelation still selects the credible peak.  Its shrinking
     overlap pulls a short observation's maximum toward shorter lags, even
     for an exactly periodic waveform.  Normalise by the two overlapping
     vectors' energies only inside that peak's existing lobe, retaining the
-    original correlation floor and physical lag bounds.
+    original correlation floor and physical lag bounds.  Without ``values``,
+    retain the raw parabolic refinement used for ordinary period tracking.
     """
-    lower, upper = lag_bounds if lag_bounds is not None else (1, ac.size - 2)
-    left = right = k
-    while left > lower and ac[left - 1] < ac[left]:
-        left -= 1
-    while right < upper and ac[right + 1] < ac[right]:
-        right += 1
-    lags = np.arange(left, right + 1)
-    energy = np.concatenate(([0.0], np.cumsum(values * values)))
-    overlap_energy = np.sqrt(
-        energy[values.size - lags] * (energy[-1] - energy[lags])
-    )
-    if np.all(np.isfinite(overlap_energy)) and np.all(overlap_energy > 0):
-        correlation = ac[lags] * energy[-1] / overlap_energy
-        peak = int(np.argmax(correlation))
-        if (
-            0 < peak < correlation.size - 1
-            and ac[lags[peak]] >= minimum_correlation
-        ):
-            k = int(lags[peak])
-            ac = correlation
-            centre = peak
-        else:
-            centre = k
-    else:
-        centre = k
+    centre = k
+    if values is not None:
+        lower, upper = lag_bounds if lag_bounds is not None else (1, ac.size - 2)
+        left = right = k
+        while left > lower and ac[left - 1] < ac[left]:
+            left -= 1
+        while right < upper and ac[right + 1] < ac[right]:
+            right += 1
+        lags = np.arange(left, right + 1)
+        energy = np.concatenate(([0.0], np.cumsum(values * values)))
+        overlap_energy = np.sqrt(
+            energy[values.size - lags] * (energy[-1] - energy[lags])
+        )
+        if np.all(np.isfinite(overlap_energy)) and np.all(overlap_energy > 0):
+            correlation = ac[lags] * energy[-1] / overlap_energy
+            peak = int(np.argmax(correlation))
+            if (
+                0 < peak < correlation.size - 1
+                and ac[lags[peak]] >= minimum_correlation
+            ):
+                k = int(lags[peak])
+                ac = correlation
+                centre = peak
     y0, y1, y2 = (
         float(ac[centre - 1]), float(ac[centre]), float(ac[centre + 1])
     )
@@ -1490,6 +1489,8 @@ def measure_period(
     corr_threshold: float = 0.2,
     period_band: "tuple[float, float] | None" = None,
     peak_tolerance: float = SUBHARMONIC_PEAK_TOLERANCE,
+    *,
+    refine_overlap: bool = False,
 ) -> float | None:
     """Shedding period [s] measured by AUTOCORRELATION of the (uniformly
     resampled, demeaned) signal — robust for noisy periodic force histories
@@ -1511,6 +1512,11 @@ def measure_period(
     the signal — restricted to the same band — is the fallback. Callers
     without flow context pass ``period_band=None`` and keep the legacy
     unconstrained behavior unchanged.
+
+    ``refine_overlap`` is reserved for terminal evidence suffixes: it removes
+    finite-overlap bias within the already eligible peak.  Ordinary tracking
+    keeps the original refinement so continuation thresholds and budget sizing
+    retain their existing behavior.
     """
     t, v = _normalise_series(times, values)
     if t.size < 16 or float(t[-1]) <= float(t[0]):
@@ -1561,7 +1567,7 @@ def measure_period(
                         ac,
                         k,
                         dt,
-                        vu,
+                        vu if refine_overlap else None,
                         minimum_correlation=max(corr_threshold, peak_tolerance * best),
                         lag_bounds=(k_lo, k_hi),
                     )
@@ -1607,7 +1613,8 @@ def measure_period(
     if k <= 0 or k >= n - 1 or float(ac[k]) < corr_threshold:
         return None
     period = _refined_lag_period(
-        ac, k, dt, vu, minimum_correlation=corr_threshold
+        ac, k, dt, vu if refine_overlap else None,
+        minimum_correlation=corr_threshold,
     )
     if not math.isfinite(period) or period <= 0 or span < min_cycles * period:
         return None
@@ -1635,6 +1642,7 @@ def estimate_period(
     ambiguity_tolerance: float = PERIOD_AMBIGUITY_TOLERANCE,
     alpha_deg: "float | None" = None,
     section_thickness_ratio: "float | None" = None,
+    refine_overlap: bool = False,
 ) -> "PeriodEstimate | None":
     """Flow-context-aware shedding period with a stability check.
 
@@ -1645,6 +1653,8 @@ def estimate_period(
     estimates differing by more than ``ambiguity_tolerance``, marks the period
     AMBIGUOUS.  The full-window estimate remains usable for continuation sizing,
     but an ambiguous estimate must never certify established oscillation.
+    Terminal-suffix callers may opt into ``refine_overlap`` for the full
+    estimate and both independent halves without changing ordinary tracking.
     """
     band = shedding_period_band(
         speed,
@@ -1656,7 +1666,8 @@ def estimate_period(
     if t.size == 0:
         return None
     full = measure_period(
-        t, v, min_cycles=min_cycles, corr_threshold=corr_threshold, period_band=band
+        t, v, min_cycles=min_cycles, corr_threshold=corr_threshold, period_band=band,
+        refine_overlap=refine_overlap,
     )
     if full is None:
         return None
@@ -1666,10 +1677,12 @@ def estimate_period(
     p1 = measure_period(
         t[first_mask], v[first_mask],
         min_cycles=min_cycles, corr_threshold=corr_threshold, period_band=band,
+        refine_overlap=refine_overlap,
     )
     p2 = measure_period(
         t[second_mask], v[second_mask],
         min_cycles=min_cycles, corr_threshold=corr_threshold, period_band=band,
+        refine_overlap=refine_overlap,
     )
     # A full-window cadence is not evidence that the oscillation has settled
     # across time.  Both independent halves must corroborate it before callers
@@ -2443,7 +2456,9 @@ def clean_periodic_tail(
     suffix has a contiguous terminal run of individually clean Cl/Cd/Cm
     cycles.  ``frame_times`` is optional for historical coefficient-only
     callers; when supplied each selected cycle must independently satisfy the
-    requested frame floor.
+    requested frame floor.  Only these evidence suffixes use overlap-corrected
+    period refinement; ordinary scheduling estimates keep their original
+    cadence.
     """
     # Preserve a direct raw non-finite row before normalisation drops it.  The
     # archive/live callers may additionally provide defects found while
@@ -2497,6 +2512,7 @@ def clean_periodic_tail(
             chord=chord,
             alpha_deg=alpha_deg,
             section_thickness_ratio=section_thickness_ratio,
+            refine_overlap=True,
         )
         if estimate is None or estimate.ambiguous:
             continue
@@ -2522,6 +2538,7 @@ def clean_periodic_tail(
             chord=chord,
             alpha_deg=alpha_deg,
             section_thickness_ratio=section_thickness_ratio,
+            refine_overlap=True,
         )
         if confirmed is None or confirmed.ambiguous:
             continue
@@ -2634,6 +2651,8 @@ def terminal_period_estimate(
     run :func:`audit_period_cycles` with the preserved corruption timestamps
     before it can request more physical periods.  Returning a cadence here
     therefore enables a bounded exact continuation, never a false publish.
+    Like clean-tail certification, this terminal-evidence search explicitly
+    uses overlap-corrected refinement, including its independent halves.
     """
     t, vcl, vcd, vcm = _normalise_series(times, cl, cd, cm)
     requirement = required_clean_cycle_count(
@@ -2663,6 +2682,7 @@ def terminal_period_estimate(
             chord=chord,
             alpha_deg=alpha_deg,
             section_thickness_ratio=section_thickness_ratio,
+            refine_overlap=True,
         )
         if estimate is None or estimate.ambiguous or estimate.period_s <= 0:
             continue
@@ -2677,6 +2697,7 @@ def terminal_period_estimate(
             chord=chord,
             alpha_deg=alpha_deg,
             section_thickness_ratio=section_thickness_ratio,
+            refine_overlap=True,
         )
         if confirmed is None or confirmed.ambiguous or confirmed.period_s <= 0:
             continue
