@@ -2487,7 +2487,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
 
         // Matching a known table name cannot turn a temporary/foreign schema
         // or a new column tuple into a public scientific association.
+        // The compact temporary tables omit primary keys. Restore both unique
+        // identities before the shadow table declares its foreign keys.
         await db.execute(sql`CREATE UNIQUE INDEX rank_result_identity ON results(id)`);
+        await db.execute(sql`CREATE UNIQUE INDEX rank_attempt_identity ON result_attempts(id)`);
         // The checkpoint check also reads this shadow table before we reach
         // the FK guard. Give it both ownership keys and the verdict column.
         await db.execute(sql`CREATE TEMP TABLE result_classifications(
