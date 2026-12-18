@@ -7,12 +7,38 @@ import {
 import { sql } from "drizzle-orm";
 import { retentionConfigFromEnv, retentionTick } from "./retention";
 import { reclaimProgressiveRestartState } from "./progressive-restart-retention";
+import { configuredDeploymentRole } from "./config";
+import { retireNextWorkerJob } from "./worker-retirement";
 
 export async function runRetentionService(
   db: DB,
   engine: EngineClient,
   signal: AbortSignal,
 ): Promise<void> {
+  // Large archive restores must never delay cleanup of ordinary completed files.
+  await Promise.all([runFileRetention(db, engine, signal), runWorkerRetirement(db, signal)]);
+}
+
+async function runWorkerRetirement(db: DB, signal: AbortSignal) {
+  if (configuredDeploymentRole() !== "remote-solver" || retentionConfigFromEnv().stripMaxPerTick < 1) return;
+  while (!signal.aborted) {
+    let wait = 15_000;
+    try {
+      const receipt = await retireNextWorkerJob(db, signal);
+      if (receipt) {
+        console.log(JSON.stringify({component:"remote-workspace-retention", ...receipt}));
+        wait = 1000;
+      }
+    } catch {
+      if (!signal.aborted) console.error("[sweeper] remote workspace retention deferred");
+    }
+    if (!signal.aborted) await delay(wait, undefined, {signal}).catch(error => {
+      if (!signal.aborted) throw error;
+    });
+  }
+}
+
+async function runFileRetention(db: DB, engine: EngineClient, signal: AbortSignal) {
   while (!signal.aborted) {
     let reclaimOptionalCaseState = false;
     try {

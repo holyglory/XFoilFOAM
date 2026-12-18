@@ -34,7 +34,7 @@ if action == "bind":
     assert not (evidence/"engine_evidence.tar.zst").exists()
     print(json.dumps({"state":result.state}))
 else:
-    assert action in {"good", "bad-member"}
+    assert action in {"good", "bad-member", "retiring"}
     write(root/".execute.lock", b"")
     write(root/"request.json", json.dumps({"execution_id":job}).encode())
     archived = {
@@ -51,6 +51,8 @@ else:
     manifest = {"schemaVersion":2,"methodKey":"openfoam.urans","unsteady":True,"casePath":str(case),"postPath":str(post),
                 "files":[{"path":n,"byteSize":len(b),"sha256":sha(b)} for n,b in archived.items()],
                 "bundleExcludes":["frames"],"media":{"instantaneous":{},"mean":{},"video":{}}}
+    if action == "retiring":
+        manifest["aoaDeg"] = 0
     raw = json.dumps(manifest,sort_keys=True).encode()
     write(evidence/"evidence_manifest.json",raw)
     payload = io.BytesIO()
@@ -70,6 +72,27 @@ else:
     write(root/"status.json",json.dumps({"job_id":job,"state":"cancelled","completed_cases":1}).encode())
     write(root/"result.json",json.dumps({"job_id":job,"state":"cancelled","polars":[{"attempts":[{"case_slug":"foil",
           "aoa_deg":0,"cl":0.43,"cd":0.018,"cm":-0.03,"converged":False,"images":{},"evidence_artifacts":artifacts}]}]}).encode())
+    if action == "retiring":
+        write(root/".publication.lock", b"")
+        fence = volume / "submissions" / job
+        write(fence/".submission.lock", b"")
+        for state in ("accepted", "dispatching"):
+            record = {"version":1,"job_id":job,"state":state,"recorded_at":"2025-01-01T00:00:00Z"}
+            if state == "dispatching":
+                record["request_sha256"] = sha((root/"request.json").read_bytes())
+            write(fence/f".submission-{state}.json", json.dumps(record).encode())
+        write(root/"status.json",json.dumps({"job_id":job,"state":"failed","phase":"failed","completed_cases":1,
+              "total_cases":1,"active_pids":[],"active_solver":None,"active_case_slug":None,
+              "cpu_tokens_held":0,"cpu_tokens_waiting":0}).encode())
+        result = json.loads((root/"result.json").read_bytes())
+        result["state"] = "failed"
+        polar = result["polars"][0]
+        polar["attempts"][0].update(method_key="openfoam.urans",unsteady=True,error="time budget exhausted")
+        polar["points"] = polar["attempts"]
+        write(root/"result.json",json.dumps(result).encode())
+        write(post/"processor0/1/U", b"rank-local field")
+        write(post/"1/uniform/time", b"1")
+        (post/"processor0/1/uniform").symlink_to("../../1/uniform", target_is_directory=True)
     print(json.dumps({"bucket":"fixture-bucket","objectKey":"solver-evidence/v1/"+sha(compressed)+".tar.zst",
                       "generation":"18446744073709551614","storedSha256":sha(compressed),"storedByteSize":len(compressed),
                       "tarSha256":sha(tar_bytes),"tarByteSize":len(tar_bytes),"manifestSha256":sha(raw),"manifestByteSize":len(raw),

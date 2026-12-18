@@ -47,6 +47,7 @@ import {
 } from "../src/held-unpacked-custody";
 import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
+import { retireClosedWorkerJob } from "../src/worker-retirement";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -695,7 +696,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
       assignment_signature=${assignments.get(good)!} WHERE sim_job_id=${good}::uuid`);
     await verifyClosedWorkingFileRead(connection.db,good,rootPath,volume,python,assignments.get(good)!,mode=>{readFault=mode;});
     // A future closed execution can sort before the current durable cursor.
-    const future=owned(0), remote=generate(future,"good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const future=owned(0), remote=generate(future,"retiring") as ProgressiveEvidenceCustodyReceipt["remote"];
     const [late]=await fixture(connection.db,future,1,{remote,base:upstream});
     assignments.set(future,late!.assignment!.contentSignature);generate(future,"bind",late!.signed);
     await connection.db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',valid_for_polar=false WHERE id=${late!.attempt}`);
@@ -705,6 +706,53 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     expect(existsSync(sourceFile(future))).toBe(false);
     expect((await connection.db.execute(sql`SELECT stripped_at,strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${future}`))[0])
       .toMatchObject({stripped_at:null,receipt:{complete:true,automaticVerification:{state:"verified"}}});
+    // The old partial strip left the processor tree indefinitely. Test the final
+    // disposition through real SQL, the registered HTTP peer and a process restart.
+    const directory=join(jobs,future), registration=join(volume,"submissions",future);
+    const rankFile=join(directory,"cases/foil/transient_a0/processor0/1/U");
+    const antiReplay=join(registration,".submission-accepted.json");
+    const fence=await readFile(antiReplay);
+    const options={signal:AbortSignal.timeout(90_000),volume,timeoutMs:10_000};
+    const inspect=()=>retireClosedWorkerJob(connection.db,future,{...options,action:"preview"});
+    await expect(inspect()).rejects.toThrow(/settled/);
+    await connection.db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='failed',"ingestedAt"=now()
+      WHERE id=${future}`);
+    await connection.db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false WHERE id=1`);
+    await connection.db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("stopped")},
+      assignment_signature=${assignments.get(future)!} WHERE sim_job_id=${future}::uuid`);
+    const saved=async()=>connection.db.execute(sql`SELECT status,regime,id,evidence_payload::text FROM result_attempts
+      WHERE sim_job_id=${future}::uuid`);
+    const recorded=await saved();
+    expect(recorded).toMatchObject([{status:"failed",regime:"urans"}]);
+    protectedJobs.add(future);
+    await expect(inspect()).rejects.toThrow(/Historical raw/);
+    protectedJobs.delete(future);
+    readFault="bad-bytes";
+    await expect(inspect()).rejects.toThrow();
+    readFault=null;
+    expect(existsSync(rankFile)).toBe(true);
+    const planned=await inspect();
+    expect(planned).toMatchObject({job:future,status:"planned"});
+    expect(planned.allocatedBytes).toBeGreaterThan(0);
+    await connection.sql.end();connection=open();
+    const finish=(plan:string)=>retireClosedWorkerJob(connection.db,future,{...options,action:"apply",plan});
+    await expect(finish(sha("different plan"))).rejects.toThrow(/plan changed/);
+    await connection.db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${future}::uuid`);
+    await expect(finish(planned.plan)).rejects.toThrow(/settled/);
+    await connection.db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=now() WHERE sim_job_id=${future}::uuid`);
+    expect(await readFile(rankFile,"utf8")).toBe("rank-local field");
+    expect(await finish(planned.plan)).toEqual({...planned,status:"removed"});
+    expect(existsSync(directory)).toBe(false);
+    expect(existsSync(join(registration,".retiring"))).toBe(false);
+    expect(existsSync(join(registration,".retirement-intent"))).toBe(false);
+    expect(await readFile(antiReplay)).toEqual(fence);
+    expect(await saved()).toEqual(recorded);
+    expect(createHash("sha256").update(await readFile(join(volume,future+".tar.zst"))).digest("hex")).toBe(remote.storedSha256);
+    expect(existsSync(join(jobs,good))).toBe(true);
+    expect((await connection.db.execute(sql`SELECT strip_report#>>'{workerRetirement,state}' AS state,
+      strip_report#>>'{closedProgressiveFiles,complete}' AS earlier FROM sim_jobs WHERE id=${future}`))[0])
+      .toEqual({state:"removed",earlier:"true"});
+    await expect(finish(planned.plan)).rejects.toThrow(/settled/);
     expect(engine.deleteJob).not.toHaveBeenCalled();expect(engine.stripJob).not.toHaveBeenCalled();
     expect(captureErrors.mock.calls.flat().map(String).filter(v=>v.includes("Failed query")||v.includes("strip reaper failed"))).toEqual([]);
   } finally {

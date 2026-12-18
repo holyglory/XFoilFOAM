@@ -5575,3 +5575,96 @@ def test_processor_manifest_requires_exact_canonical_utf8_json(processor_pilot, 
         raw = b"\xff" + raw
     with pytest.raises(ValueError):
         pilot.validate_manifest(raw, source)
+
+
+@pytest.mark.parametrize("interrupt", ["before-detach", "after-detach", "during-unlink", "after-unlink"])
+def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, interrupt):
+    """The DB/HTTP suite exercises archive custody. Here interrupt each filesystem boundary."""
+    import airfoilfoam.worker_retirement as retirement
+    from airfoilfoam.retention import JobRetentionRefused
+
+    job = "51a633fb-a503-4ead-a1ee-136963c4a59e"
+    root = tmp_path / "jobs" / job
+    fence = tmp_path / "submissions" / job
+    lock = _write(root / ".execute.lock", b"")
+    publication = _write(root / ".publication.lock", b"")
+    registration = _write(fence / ".submission.lock", b"")
+    for state in ("accepted", "dispatching"):
+        _write_json(fence / f".submission-{state}.json",
+                    {"job_id": job, "state": state, "version": 1, "recorded_at": "2026-01-01",
+                     "request_sha256": "1" * 64})
+    before = _retention_snapshot(fence)
+    case = root / "cases/foil/transient_a0"
+    velocity = _write(case / "processor0/1/U", b"rank-local field")
+    _write(case / "1/uniform/time", b"1")
+    (case / "processor0/1/uniform").symlink_to("../../1/uniform", target_is_directory=True)
+    other = _write(root.parent / "other/keep", b"other job")
+    owner = {"jobs":retirement.inode(root.parent), "job":retirement.inode(root), "lock":retirement.inode(lock)}
+    base = {"action":"preview", "job":job, "owner":owner, "ordinaryPlan":"a"*64}
+    monkeypatch.setattr(retirement, "_scientific", lambda path, packet: None)
+    for path in (lock, publication, registration):
+        with path.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(BlockingIOError):
+                retirement.retire(tmp_path, base)
+    unknown = _write(case / "unique-record.bin", b"not disposable")
+    with pytest.raises(JobRetentionRefused, match="unidentified"):
+        retirement.retire(tmp_path, base)
+    unknown.unlink()
+    link = case / "constant/polyMesh"
+    link.parent.mkdir()
+    link.symlink_to(other.parent, target_is_directory=True)
+    with pytest.raises(JobRetentionRefused, match="external"):
+        retirement.retire(tmp_path, base)
+    link.unlink()
+    preview = retirement.retire(tmp_path, base)
+    assert preview["allocatedBytes"] > 0 and preview["files"] > 0
+    assert _retention_snapshot(fence) == before and velocity.exists()
+    velocity.write_bytes(b"changed")
+    with pytest.raises(JobRetentionRefused, match="changed"):
+        retirement.retire(tmp_path, {**base, "action":"apply", "plan":preview["plan"]})
+    preview = retirement.retire(tmp_path, base)
+    apply = {**base, **preview, "action":"apply"}
+    recover = {**apply, "action":"recover"}
+    staged = fence / ".retiring"
+    intent = fence / ".retirement-intent"
+    detach, remove = retirement._detach, shutil.rmtree
+    def fail_detach(src, dst):
+        if interrupt == "after-detach":
+            detach(src, dst)
+        raise InterruptedError()
+    def fail_remove(folder):
+        assert folder == staged and not root.exists()
+        if interrupt == "during-unlink":
+            (folder / velocity.relative_to(root)).unlink()
+        else:
+            remove(folder)
+        raise InterruptedError()
+    fail_remove.avoids_symlink_attacks = True
+    with monkeypatch.context() as m:
+        if interrupt in {"before-detach", "after-detach"}:
+            m.setattr(retirement, "_detach", fail_detach)
+        else:
+            m.setattr(shutil, "rmtree", fail_remove)
+        with pytest.raises(InterruptedError):
+            retirement.retire(tmp_path, apply)
+    assert intent.exists()
+    with pytest.raises(JobRetentionRefused):
+        retirement.retire(tmp_path, {**recover, "plan":"0"*64})
+    if interrupt == "before-detach":
+        with pytest.raises(JobRetentionRefused, match="fresh"):
+            retirement.retire(tmp_path, recover)
+        assert retirement.retire(tmp_path, base) == preview
+        result = retirement.retire(tmp_path, apply)
+    else:
+        if staged.exists():
+            unknown = _write(staged / "new", b"new evidence")
+            with pytest.raises(JobRetentionRefused, match="unverified"):
+                retirement.retire(tmp_path, recover)
+            assert unknown.is_file()
+            unknown.unlink()
+        result = retirement.retire(tmp_path, recover)
+    assert result == {**preview, "status":"removed"}
+    assert retirement.retire(tmp_path, recover) == result
+    assert not root.exists() and not staged.exists() and not intent.exists()
+    assert _retention_snapshot(fence) == before and other.read_bytes() == b"other job"
