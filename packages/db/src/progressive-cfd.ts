@@ -98,6 +98,10 @@ export const MAX_PRECISE_CFD_BATCH_UNITS = 8;
 
 // A query-cost bound only; a prefix miss always runs the unrestricted selector.
 export const PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE = 64;
+// Registered workers can skip entire groups of retries owned by a different
+// solver. Give the ordered index probes more room before ranking the full
+// campaign. Each candidate still goes through the same eligibility and locks.
+const REMOTE_CFD_CANDIDATE_PREFIX_SIZE = 512;
 export const PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT = 64;
 export const PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT = 3;
 // Only the bounded completion probe uses this ceiling; ordinary claims retain
@@ -703,7 +707,8 @@ export async function claimProgressiveCfdUnit(
               GROUP BY fast.generation_id, fast.target_id
               HAVING bool_and(fast_unit.state IN ('complete','gap'))
             ))
-          ORDER BY ${candidateOrder} LIMIT ${PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE}
+          ORDER BY ${candidateOrder}
+          LIMIT ${input.remoteSolverId ? REMOTE_CFD_CANDIDATE_PREFIX_SIZE : PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE}
           )) WITH ORDINALITY AS head(id, head_order)
         )`;
         candidatePrefix = {

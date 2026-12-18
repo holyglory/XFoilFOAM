@@ -17624,7 +17624,7 @@ describe("durable progressive CFD units", () => {
       chunk instanceof SQL ? emptyPrefix(chunk)
         : typeof chunk === "number" && chunk === PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE ? sql`${0}` : chunk));
     async function probe(connection: DB, forceEmpty = false,
-      sameTarget?: Parameters<typeof claimProgressiveCfdUnit>[1]["sameTarget"], checkLocks = false) {
+      sameTarget?: Parameters<typeof claimProgressiveCfdUnit>[1]["sameTarget"], checkLocks = false, remoteSolverId?: string) {
       const rollback = new Error("restore candidate-prefix claim");
       let lease: ProgressiveCfdLease | null = null;
       const calls: string[] = [];
@@ -17666,7 +17666,7 @@ describe("durable progressive CFD units", () => {
       } as unknown as DB;
       try {
         await claimProgressiveCfdUnit(captured, {
-          owner: "candidate-prefix-fixture", leaseSeconds: 120, localTimeStepVersion: 1, sameTarget,
+          owner: "candidate-prefix-fixture", leaseSeconds: 120, localTimeStepVersion: 1, sameTarget, remoteSolverId,
         });
         throw new Error("Candidate-prefix fixture did not roll back");
       } catch (error) {
@@ -17725,6 +17725,15 @@ describe("durable progressive CFD units", () => {
               await connection.execute(sql`UPDATE progressive_generation_cohorts SET stage=3 WHERE generation_id=${first.id}::uuid`);
             }
             await compare(connection, String(tail.id), false);
+            // The first 64 cheap heads can all be ineligible for HZ. Select
+            // the same real tail without invoking the full-campaign scan.
+            const solverId = randomUUID();
+            await connection.execute(sql`INSERT INTO registered_remote_solvers
+              (id, instance_id, instance_name, cpu_capacity, cpu_budget, max_active_polar_promises)
+              VALUES (${solverId}::uuid, ${randomUUID()}, 'remote candidate window', 96, 96, 96)`);
+            const remote = await probe(connection, false, undefined, false, solverId);
+            expect(remote.calls).toEqual(["prefix"]);
+            expect(remote.lease?.id).toBe(tail.id);
             throw rollback;
           });
           throw new Error("Unavailable-prefix fixture did not roll back");
