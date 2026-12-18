@@ -5876,7 +5876,13 @@ tier="development"
 requires=["workspace"]
 timeout_seconds=600
 case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","custody"]
-cases=[{id="closed-job-database",args=[],postgres="relation-retention"}]
+# Each workload keeps its own deadline and diagnostics; database consumers
+# migrate and seed independent clones without serializing the native proof.
+cases=[
+  {id="closed-job-native",args=["native"]},
+  {id="closed-job-api",args=["api"],postgres="relation-retention"},
+  {id="closed-job-database",args=[],postgres="relation-retention"},
+]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.progressive-report-archive.check]]

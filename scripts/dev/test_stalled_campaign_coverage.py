@@ -1316,7 +1316,17 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     assert closed["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
     custody = archive["closed-job-custody"]
     assert custody["case_command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "custody"]
-    assert custody["cases"] == [{"id": "closed-job-database", "args": [], "postgres": "relation-retention"}]
+    # A full release or selection of this check runs every workload. Each case
+    # gets the original ceiling and its own diagnostics, without fake ordering.
+    assert custody["requires"] == ["workspace"]
+    assert custody["tier"] == "development"
+    assert custody["timeout_seconds"] == 600
+    assert custody["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
+    assert custody["cases"] == [
+        {"id": "closed-job-native", "args": ["native"]},
+        {"id": "closed-job-api", "args": ["api"], "postgres": "relation-retention"},
+        {"id": "closed-job-database", "args": [], "postgres": "relation-retention"},
+    ]
     closed_driver = DRIVER.with_name("check-closed-retention.sh").read_text()
     # Every archive-bearing invocation remains visible to this registered
     # driver check. Preserve all earlier suites and verify the additions in
@@ -1331,13 +1341,21 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     custody, node = closed_driver.split(custody_marker, 1)[1].split("\n    fi\n", 1)
     custody_commands = [line.strip() for line in custody.splitlines()
                         if line.strip() and not line.lstrip().startswith("#")]
-    api = 'corepack pnpm --filter @aerodb/api exec vitest run --no-file-parallelism test/processor-working-file-source.test.ts test/processor-working-file-journey.test.ts'
+    api_suites = ' --no-file-parallelism test/processor-working-file-source.test.ts test/processor-working-file-journey.test.ts'
+    api = 'corepack pnpm --filter @aerodb/api exec vitest run' + api_suites
     worker_suites = ' --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts test/processor-working-file-probe.test.ts test/registered-retention-owner.test.ts'
     assert custody_commands == [
+        'case "${2:-sweeper}" in',
+        'native)',
+        'exec ' + wrapper + '"$python" -m pytest tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;',
+        'api|sweeper) ;;',
+        '*) exit 2 ;;',
+        'esac',
         'corepack pnpm --filter @aerodb/db migrate',
         'corepack pnpm --filter @aerodb/db seed',
-        wrapper + '"$python" -m pytest tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q',
-        wrapper + api,
+        'if [ "${2:-sweeper}" = api ]; then',
+        'exec ' + wrapper + 'bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/api' + api_suites,
+        'fi',
         'exec ' + wrapper + 'bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper' + worker_suites,
     ]
     node_commands = [line.strip() for line in node.splitlines()
@@ -1481,6 +1499,7 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                 ("legacy-custody", "isolated-custody")]),
             "relation-retention": (["pg16", "jsonb"], [
                 ("legacy-report-storage", "empty-schema"),
+                ("closed-job-custody", "closed-job-api"),
                 ("closed-job-custody", "closed-job-database"),
                 ("worker-report-native-reclamation", "disposable-relation")]),
             "legacy-transport": (["pg16", "jsonb", "locks"], [
@@ -1525,6 +1544,10 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                 expected_cases[check, case] = {
                     "id": case, "args": [] if graph_name == "progressive-report-archive" else [case],
                     "postgres": template}
+        if graph_name == "progressive-report-archive":
+            expected_cases["closed-job-custody", "closed-job-api"]["args"] = ["api"]
+            expected_cases["closed-job-custody", "closed-job-native"] = {
+                "id": "closed-job-native", "args": ["native"]}
         if graph_name == "stalled-campaign-recovery":
             expected_cases["backend-integration", "force-core"] = {"id": "force-core", "args": ["force-core"]}
             expected_cases["backend-integration", "diagnostics"] = {"id": "diagnostics", "args": ["diagnostics"]}
