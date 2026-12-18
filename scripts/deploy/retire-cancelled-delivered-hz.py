@@ -5,6 +5,8 @@ An operator must supply exact [job, assignment signature] pairs and review the
 preview. Only the local execution workspace is discarded. Every reported angle
 must already have a durable brokered archive and completed native reclaim.
 Neither GCS nor the evidence records can be removed or edited by this command.
+With --historical-working-files, original history and bindings remain local;
+only authenticated duplicate positive-time fields can be retired.
 """
 import argparse
 import collections
@@ -886,9 +888,21 @@ def controller():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--discard", help="digest of the reviewed [job,signature,plan] list")
     action.add_argument("--confirm-removed", help="same digest, only finalize journals of committed removals")
+    parser.add_argument("--historical-working-files", action="store_true",
+                        help="retain historical originals and retire only authenticated duplicate time fields")
     args = parser.parse_args()
     values = json.load(sys.stdin)
     require(type(values) is list and all(type(x) is list for x in values), "input")
+    if args.historical_working_files:
+        require(args.confirm_removed is None, "historical originals cannot be retired")
+        historical = {"__name__": "cancelled_historical_receipts"}
+        code = Path(__file__).with_name("cancelled_historical_receipts.py").read_text()
+        exec(compile(code, "<versioned historical receipts>", "exec"), historical)
+        source = Path(__file__).read_text().split("# operator entry point\n")[0]
+        source = source.replace("exec(shared_code(), N)", "exec(" + repr(shared_code()) + ", N)", 1)
+        source = source.replace("def checkpoint_hold():", "def checkpoint_hold():\n    return " + repr(checkpoint_hold()), 1)
+        historical["controller"](globals(), code, source, values, args.discard)
+        return
     if args.discard is None and args.confirm_removed is None:
         pairs = roster(values)
         plans = None
