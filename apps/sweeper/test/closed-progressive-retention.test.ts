@@ -46,10 +46,10 @@ const promiseId = randomUUID(),
   token = "fixture-token";
 const clock = new Date("2031-01-01");
 const assignmentSignatures = new Map<string, string>();
-function checkpointOwnerResponse(input: unknown) {
+function checkpointOwnerResponse(input: unknown, checkpoint?: { assignmentSignature: string; historicalRaw: boolean }) {
   const id = new URL(String(input)).pathname.match(/^\/api\/sync\/v1\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
   return id ? Response.json({ version: 1, executionId: id, solverId: solver, promiseId,
-    assignmentSignature: assignmentSignatures.get(id), historicalRaw: false },
+    ...(checkpoint ?? { assignmentSignature: assignmentSignatures.get(id), historicalRaw: false }) },
   { headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } }) : undefined;
 }
 const tableDefinitions = [
@@ -1787,12 +1787,13 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     };
     const routes: string[] = [];
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url,init) => {
-      const owner = checkpointOwnerResponse(url);
+      const owner = checkpointOwnerResponse(url, {
+        assignmentSignature: checkpointAssignment, historicalRaw: checkpointHistorical,
+      });
       if (owner) {
         checkpointReads.push(new URL(String(url)).searchParams.has("checkpoint"));
         if (!checkpointEnabled) owner.headers.delete(CHECKPOINT_RETENTION_HEADER);
-        return Response.json({...await owner.json(),assignmentSignature:checkpointAssignment,historicalRaw:checkpointHistorical},
-          {headers:owner.headers});
+        return owner;
       }
       const path = new URL(String(url)).pathname;
       routes.push(path);

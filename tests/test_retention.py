@@ -1827,6 +1827,22 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         assert complete["state"] == "reclaimed" and not coefficient.exists() and unique.is_file()
         assert (root / "closed_progressive_sibling_files.complete.json").is_file()
         return
+    # Pin the original working files before any interruption or removal. Only
+    # replays of a completed ordinary cleanup include their separate digest.
+    working_rows = [[p.relative_to(root).as_posix(), sha(p.read_bytes()), p.stat().st_size]
+                    for p in sorted(duplicates)]
+    working_sha = sha(json.dumps(working_rows, separators=(",", ":")).encode())
+
+    def assert_completed_replays(plan, measured):
+        assert "workingFilesSha256" not in plan
+        expected = {**plan, "replayed": True, "workingFilesSha256": working_sha}
+        replay = request()
+        assert replay.pop("allocation")["fileAllocatedBytes"] == measured["fileAllocatedBytes"]
+        assert replay == expected
+        retry = request(plan=plan["plan"])
+        assert retry.pop("allocation")["fileAllocatedBytes"] == measured["fileAllocatedBytes"]
+        assert retry == {**expected, "state": "reclaimed"}
+
     if mode == "urans-empty":
         plan = request()
         assert plan["mediaFiles"] == [] and set(plan["workingPaths"]) == {p.relative_to(root).as_posix() for p in duplicates}
@@ -1841,7 +1857,8 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
         done = request(plan=plan["plan"])
         assert done["state"] == "reclaimed" and not any(p.exists() for p in duplicates)
-        assert request()["replayed"] and all(p.read_bytes() == data for p, data in protected.items())
+        assert_completed_replays(plan, done["allocation"])
+        assert all(p.read_bytes() == data for p, data in protected.items())
         return
     if mode in {"urans-foreign-method", "urans-foreign-solver"}:
         assert "does not own this transient solver" in refused()
@@ -1918,8 +1935,6 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     assert all(p.is_file() for p in copies)
     # Compute the old fingerprint independently, including its original absent
     # kind/role/MIME keys. Adding support must not rewrite historical receipts.
-    working_rows = [[p.relative_to(root).as_posix(), sha(p.read_bytes()), p.stat().st_size]
-                    for p in sorted(duplicates)]
     media_rows = [{"path": p.relative_to(root).as_posix(), "sha256": sha(data), "byteSize": len(data)}
                   for p, data in sorted(retained.items())]
     fingerprint = [proofs, working_rows, media_rows] if keep_media else [proofs, working_rows]
@@ -2120,12 +2135,7 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     expected_receipt = {"job_id": job, "plan": plan["plan"], "bytes": plan["bytes"], "files": plan["files"]}
     assert json.loads(receipt_bytes) == expected_receipt
     assert json.loads((root / "closed_progressive_duplicate_files.intent.json").read_bytes())["files"] == working_rows
-    replay = request()
-    assert replay.pop("allocation")["fileAllocatedBytes"] == measured["fileAllocatedBytes"]
-    assert replay == {**plan, "replayed": True}
-    retry = request(plan=plan["plan"])
-    retry.pop("allocation")
-    assert retry == {**plan, "state": "reclaimed", "replayed": True}
+    assert_completed_replays(plan, measured)
     assert receipt_file.read_bytes() == receipt_bytes
     assert json.dumps(proofs, sort_keys=True) == signed_proofs
     if extended_media:
