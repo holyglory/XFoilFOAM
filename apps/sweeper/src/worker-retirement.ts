@@ -25,6 +25,7 @@ import {
 } from "./closed-progressive-retention";
 import {
   prepareWorkerRetirementOriginalMedia,
+  allowsWorkerOriginalMediaPreparation,
   type WorkerRetirementMediaRow,
   type WorkerRetirementOriginalMedia,
 } from "./worker-retirement-original-media";
@@ -45,7 +46,8 @@ import { FileRetentionHold, RetentionFiles } from "./retention-files";
 const sha = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const root = fileURLToPath(new URL("../../../src/", import.meta.url));
-const main = "import sys; sys.path.insert(0,sys.argv.pop(1)); from airfoilfoam.worker_retirement import main; main()";
+const main =
+  "import sys; sys.path.insert(0,sys.argv.pop(1)); from airfoilfoam.worker_retirement import main; main()";
 const installed = "/opt/airfoilfoam-retention/bin/python";
 const live = sql`('pending','submitted','running','ingesting')`;
 
@@ -372,6 +374,7 @@ async function released(
   job: string,
   snapshot: RecordState,
   signal: AbortSignal,
+  prepareMissingOriginals = false,
 ) {
   const actual = await assertRegisteredCheckpointReleased(db, job, signal);
   if (!actual || actual !== snapshot.indexed.assignment)
@@ -384,7 +387,17 @@ async function released(
       job,
       snapshot.media[0]!.id,
     );
-    await readWorkerOriginalMediaCustody(db, source, signal);
+    try {
+      await readWorkerOriginalMediaCustody(db, source, signal);
+    } catch (error) {
+      // Only a new APPLY may reach the authoritative create-only upload gate.
+      // Preview, replay and recovery still require existing acknowledgement.
+      if (
+        !prepareMissingOriginals ||
+        !allowsWorkerOriginalMediaPreparation(error)
+      )
+        throw error;
+    }
   } else if (!snapshot.saved.automaticVerification) {
     const previous = snapshot.reverification!.hub;
     const current = await affirmClosedWorkingFileEpoch(
@@ -419,7 +432,11 @@ async function fenced<T>(
   });
 }
 
-async function persist(tx: DB, job: string, value: NonNullable<RecordState["retirement"]>) {
+async function persist(
+  tx: DB,
+  job: string,
+  value: NonNullable<RecordState["retirement"]>,
+) {
   const rows = await tx.execute(sql`UPDATE sim_jobs SET strip_report =
     (strip_report - 'workerRetirementRetry') || jsonb_build_object('workerRetirement',${JSON.stringify(value)}::jsonb)
     WHERE id=${job}::uuid RETURNING id`);
@@ -487,7 +504,8 @@ async function retireClosedWorkerJobInternal(
   )
     throw Error("Missing original media retirement authority");
   let workingPaths: string[] | undefined;
-  await released(db, job, prior, signal);
+  const prepareMissingOriginals = action === "apply" && !retirement;
+  await released(db, job, prior, signal, prepareMissingOriginals);
   let authorization = retirement;
   if (action === "recover") {
     if (!retirement || retirement.plan !== options.plan)
@@ -605,6 +623,9 @@ async function retireClosedWorkerJobInternal(
           files: replay.plan.mediaFiles,
           points: replay.points,
           prior: retirement?.originalMedia,
+          ...(prepareMissingOriginals
+            ? { transfer: { mediaRoot: options.volume } }
+            : {}),
           signal,
         },
       );
@@ -776,7 +797,12 @@ export async function retireNextWorkerJob(
       nextWorkerRetentionLane = "retire";
       return {
         selected: true,
-        receipt: await reverifyClosedWorkingFileCandidate(db, candidate, signal, volume),
+        receipt: await reverifyClosedWorkingFileCandidate(
+          db,
+          candidate,
+          signal,
+          volume,
+        ),
       };
     };
     const chooseRetirement = async (): Promise<LaneAttempt> => {
@@ -784,7 +810,10 @@ export async function retireNextWorkerJob(
       if (!candidate) return { selected: false, receipt: null };
       nextWorkerRetentionLane = "reverify";
       const job = candidate.id;
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
+      const deadline = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(30 * 60_000),
+      ]);
       let receipt: Receipt | null = null;
       try {
         if (!uuid.test(job) || !sha.test(candidate.ordinary))
@@ -824,12 +853,14 @@ export async function retireNextWorkerJob(
       }
       return { selected: true, receipt };
     };
-    const first = nextWorkerRetentionLane === "reverify"
-      ? chooseReverification
-      : chooseRetirement;
-    const second = nextWorkerRetentionLane === "reverify"
-      ? chooseRetirement
-      : chooseReverification;
+    const first =
+      nextWorkerRetentionLane === "reverify"
+        ? chooseReverification
+        : chooseRetirement;
+    const second =
+      nextWorkerRetentionLane === "reverify"
+        ? chooseRetirement
+        : chooseReverification;
     const selected = await first();
     return selected.selected ? selected.receipt : (await second()).receipt;
   });
