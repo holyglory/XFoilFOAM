@@ -17,7 +17,7 @@ case "$1" in
     fi
     test -x "$python"
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
-    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi
+    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py tests/test_evidence_store.py tests/test_api_remote_evidence.py -q; fi
     if [ "$1" = custody ]; then
       corepack pnpm --filter @aerodb/db migrate
       corepack pnpm --filter @aerodb/db seed

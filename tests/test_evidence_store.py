@@ -6,6 +6,7 @@ import errno
 import fcntl
 import gzip
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -15,6 +16,7 @@ import tarfile
 import threading
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -121,18 +123,23 @@ class _StoredObject:
     content_type: str
     crc32c: str
     generation: int
+    etag: str = '"immutable-test-object"'
+    content_encoding: str | None = None
 
 
 class _FakeBlob:
-    def __init__(self, client: "_FakeStorageClient", bucket: str, name: str):
+    def __init__(self, client: "_FakeStorageClient", bucket: str, name: str, *, generation: int | None = None):
         self.client = client
         self.bucket_name = bucket
         self.name = name
         self.metadata: dict[str, str] | None = None
         self.content_type: str | None = None
         self.crc32c: str | None = None
-        self.generation: int | None = None
+        self.generation: int | None = generation
+        self._pinned_generation = generation
         self.size: int | None = None
+        self.etag: str | None = None
+        self.content_encoding: str | None = None
 
     @property
     def _identity(self) -> tuple[str, str]:
@@ -167,9 +174,26 @@ class _FakeBlob:
         self.client.objects[self._identity] = stored
         self._load(stored)
 
-    def reload(self, *, timeout: float) -> None:
+    def reload(self, *, timeout: float, if_generation_match: int | None = None,
+               if_etag_match: str | None = None) -> None:
         assert timeout > 0
-        self._load(self.client.objects[self._identity])
+        stored = self.client.objects[self._identity]
+        self._check_pins(stored, if_generation_match, if_etag_match)
+        self._load(stored)
+
+    def _check_pins(self, stored, generation, etag=None):
+        if ((self._pinned_generation is not None and stored.generation != self._pinned_generation)
+                or (generation is not None and stored.generation != generation)
+                or (etag is not None and stored.etag != etag)):
+            raise FakePreconditionFailed("generation or ETag changed")
+
+    def download_to_file(self, file, *, if_generation_match: int, if_etag_match: str,
+                         checksum: str, raw_download: bool, retry, timeout: float) -> None:
+        assert checksum == "crc32c" and raw_download is True and retry is None and timeout > 0
+        stored = self.client.objects[self._identity]
+        self._check_pins(stored, if_generation_match, if_etag_match)
+        self.client.downloads += 1
+        file.write(stored.data)
 
     def download_to_filename(
         self,
@@ -182,8 +206,7 @@ class _FakeBlob:
         assert checksum == "crc32c"
         assert timeout > 0
         stored = self.client.objects[self._identity]
-        if stored.generation != if_generation_match:
-            raise FakePreconditionFailed("generation changed")
+        self._check_pins(stored, if_generation_match)
         self.client.downloads += 1
         if self.client.download_delay:
             time.sleep(self.client.download_delay)
@@ -195,6 +218,8 @@ class _FakeBlob:
         self.crc32c = stored.crc32c
         self.generation = stored.generation
         self.size = len(stored.data)
+        self.etag = stored.etag
+        self.content_encoding = stored.content_encoding
 
 
 class _FakeBucket:
@@ -202,8 +227,8 @@ class _FakeBucket:
         self.client = client
         self.name = name
 
-    def blob(self, name: str) -> _FakeBlob:
-        return _FakeBlob(self.client, self.name, name)
+    def blob(self, name: str, *, generation: int | None = None) -> _FakeBlob:
+        return _FakeBlob(self.client, self.name, name, generation=generation)
 
 
 class _FakeStorageClient:
@@ -2087,3 +2112,1489 @@ def test_held_hz_local_proof_is_never_overwritten_and_cli_hides_provider_details
     assert not captured.out and "source remains held" in captured.err
     assert "provider-private-details" not in captured.err
     _assert_held_hz_sources(pair)
+
+
+def _held_unpacked_pair(tmp_path, monkeypatch):
+    # Extend the nearest complete held-HZ fixture. The real native all-member
+    # reader verifies VTK too, although only expanded OpenFOAM/time files are
+    # present locally. No transport/database/lock/credential stand-ins confer
+    # deletion authority: each apply still needs its exact plan and callback.
+    pair = _held_hz_pair(tmp_path, monkeypatch)
+    source = tmp_path / "original"
+    manifest = json.loads(pair.manifest_bytes)
+    additions = {
+        "openfoam/system/controlDict": b"application simpleFoam;\n",
+        "time_directories/141/U": b"real stored field fixture\x00\xff\n" * 97,
+        "time_directories/141/p": b"",
+    }
+    for relative, payload in additions.items():
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        manifest["files"].append({"path": relative, "byteSize": len(payload), "sha256": _sha(payload)})
+    pair.manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (source / pair.module.MANIFEST).write_bytes(pair.manifest_bytes)
+    record = create_tar_zst(source, tmp_path / "expanded-source.tar.zst")
+    pair.archive_bytes = record.path.read_bytes()
+    scope = deepcopy(pair.scope)
+    scope["archive"] = {"sha256": record.stored_sha256, "byteSize": record.stored_size,
+                        "tarSha256": record.tar_sha256, "tarByteSize": record.tar_size}
+    count, digest = manifest_bundle_member_set_sha256(pair.manifest_bytes)
+    scope["manifest"] = {"sha256": _sha(pair.manifest_bytes), "byteSize": len(pair.manifest_bytes),
+                         "closedMemberCount": count, "closedMemberSetSha256": digest}
+    _stage_held_hz_scope(pair, scope)
+    path = Path(__file__).resolve().parents[1] / "scripts/deploy/hz_held_unpacked.py"
+    spec = importlib.util.spec_from_file_location("held_hz_unpacked_test", path)
+    pair.unpacked = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pair.unpacked)
+    pair.job_root = tmp_path / "jobs" / pair.expected[2]
+    pair.evidence = pair.job_root / scope["source"]["evidencePath"]
+    pair.evidence.mkdir(parents=True)
+    for name, payload in ((pair.module.ARCHIVE, pair.archive_bytes), (pair.module.MANIFEST, pair.manifest_bytes)):
+        local = pair.evidence / name
+        local.write_bytes(payload)
+        local.chmod(0o400)
+    pair.payloads = {row["path"]: (source / row["path"]).read_bytes() for row in manifest["files"]
+                     if row["path"].split("/", 1)[0] in {"openfoam", "time_directories"}}
+    for relative, payload in pair.payloads.items():
+        local = pair.evidence / relative
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(payload)
+    pair.protected = {
+        pair.job_root / "mesh" / "points": b"shared mesh",
+        pair.job_root / "restart" / "state": b"restart state",
+        pair.job_root / "media" / "field.png": b"stored media",
+        pair.job_root / "cases" / "c23_u17" / "a1" / "evidence" / "original": b"other angle",
+        tmp_path / "jobs" / "other-job" / "original": b"other job",
+    }
+    for path, payload in pair.protected.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    pair.original_identities = {name: (pair.evidence / name).stat() for name in (pair.module.ARCHIVE, pair.module.MANIFEST)}
+    return pair
+
+
+def _held_unpacked_call(pair, **kwargs):
+    return pair.unpacked.held_unpacked(
+        pair.job_root, pair.raw, scope_sha256=pair.digest,
+        expected_instance_id=pair.expected[0], expected_solver_id=pair.expected[1],
+        expected_engine_job_id=pair.expected[2], **kwargs,
+    )
+
+
+def _assert_unpacked_survivors(pair):
+    for name, payload in ((pair.module.ARCHIVE, pair.archive_bytes), (pair.module.MANIFEST, pair.manifest_bytes)):
+        path = pair.evidence / name
+        assert path.read_bytes() == payload
+        before, after = pair.original_identities[name], path.stat()
+        assert (after.st_dev, after.st_ino, after.st_mode, after.st_uid, after.st_gid,
+                after.st_nlink, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+            before.st_dev, before.st_ino, before.st_mode, before.st_uid, before.st_gid,
+            before.st_nlink, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+        )
+    assert all(path.read_bytes() == payload for path, payload in pair.protected.items())
+    assert pair.client.upload_attempts == 0 and not pair.client.objects
+
+
+def test_held_unpacked_plan_apply_and_verify_authenticate_surviving_pair(tmp_path, monkeypatch):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    native_verify = evidence_store._verify_archive_manifest_members
+    verified = []
+
+    def verify(path, pointer, *, expected_manifest):
+        assert str(path).startswith("/proc/self/fd/")
+        assert (pointer.stored_sha256, pointer.stored_size, pointer.tar_sha256, pointer.tar_size) == (
+            pair.scope["archive"]["sha256"], pair.scope["archive"]["byteSize"],
+            pair.scope["archive"]["tarSha256"], pair.scope["archive"]["tarByteSize"],
+        )
+        assert expected_manifest == pair.manifest_bytes
+        verified.append(path)
+        return native_verify(path, pointer, expected_manifest=expected_manifest)
+
+    monkeypatch.setattr(evidence_store, "_verify_archive_manifest_members", verify)
+    planned = _held_unpacked_call(pair)
+    assert planned == _held_unpacked_call(pair)
+    assert set(planned) == {"planSha256", "removedBytes", "duplicateBytes", "duplicateCount", "scopeSha256", "state"}
+    assert planned["state"] == "planned" and planned["removedBytes"] == 0
+    assert planned["duplicateCount"] == len(pair.payloads)
+    assert planned["duplicateBytes"] == sum(map(len, pair.payloads.values()))
+    assert planned["scopeSha256"] == pair.digest
+    assert all((pair.evidence / path).read_bytes() == payload for path, payload in pair.payloads.items())
+    authorized = []
+
+    def authorize(document):
+        assert _sha(pair.module._json_bytes(document)) == planned["planSha256"]
+        assert {row["path"] for row in document["files"]} == set(pair.payloads)
+        assert document["source"] == pair.scope["source"]
+        authorized.append(document)
+        return True
+
+    applied = _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=authorize)
+    assert applied == {**planned, "removedBytes": planned["duplicateBytes"], "state": "removed"}
+    assert len(authorized) == 1 and len(verified) == 4  # two plans, apply before AND after deletion
+    assert all(not (pair.evidence / path).exists() for path in pair.payloads)
+    _assert_unpacked_survivors(pair)
+    empty = _held_unpacked_call(pair, verify_only=True)
+    assert empty["state"] == "verified"
+    assert empty["duplicateCount"] == empty["duplicateBytes"] == empty["removedBytes"] == 0
+    assert len(verified) == 5
+    with pytest.raises(ValueError, match="incomplete"):
+        _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=authorize)
+    assert len(authorized) == 1
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("authorization", [None, False, 1, "yes"])
+def test_held_unpacked_requires_literal_authorization_for_exact_plan(tmp_path, monkeypatch, authorization):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    plan = _held_unpacked_call(pair)
+    callback = None if authorization is None else lambda document: authorization
+    with pytest.raises(ValueError, match="authorization"):
+        _held_unpacked_call(pair, expected_plan=plan["planSha256"], authorize=callback)
+    assert all((pair.evidence / path).read_bytes() == payload for path, payload in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+def test_held_unpacked_default_never_authorizes_and_wrong_plan_never_calls_callback(tmp_path, monkeypatch):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+
+    def forbidden(document):
+        pytest.fail("a default proof or mismatched plan must never request authorization")
+
+    assert _held_unpacked_call(pair, authorize=forbidden)["removedBytes"] == 0
+    with pytest.raises(ValueError, match="plan digest mismatch"):
+        _held_unpacked_call(pair, expected_plan="0" * 64, authorize=forbidden)
+    with pytest.raises(ValueError, match="unexpected evidence entry"):
+        _held_unpacked_call(pair, verify_only=True)
+    assert all((pair.evidence / path).read_bytes() == payload for path, payload in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("failure", ["member-digest", "member-size", "missing", "extra-file", "extra-directory",
+                                      "media", "symlink", "directory-symlink", "hardlink", "fifo"])
+def test_held_unpacked_refuses_entire_invalid_expanded_set_before_unlink(tmp_path, monkeypatch, failure):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    planned = _held_unpacked_call(pair)
+    target = pair.evidence / "time_directories/141/U"
+    outside = tmp_path / "outside-original"
+    original = target.read_bytes()
+    outside.write_bytes(original)
+    if failure == "member-digest":
+        target.write_bytes(b"!" + original[1:])
+    elif failure == "member-size":
+        target.write_bytes(original[:-1])
+    elif failure == "missing":
+        target.unlink()
+    elif failure == "extra-file":
+        (target.parent / "unmanifested").write_bytes(b"extra")
+    elif failure == "extra-directory":
+        (target.parent / "empty-unmanifested").mkdir()
+    elif failure == "media":
+        (pair.evidence / "VTK").mkdir()
+        (pair.evidence / "VTK/a.vtu").write_bytes(b"media stays")
+    elif failure == "symlink":
+        target.unlink()
+        target.symlink_to(outside)
+    elif failure == "directory-symlink":
+        moved = tmp_path / "outside-times"
+        target.parent.rename(moved)
+        target.parent.symlink_to(moved, target_is_directory=True)
+    elif failure == "hardlink":
+        os.link(target, tmp_path / "member-hardlink")
+    else:
+        target.unlink()
+        os.mkfifo(target)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid inventory must refuse before any unlink")
+
+    monkeypatch.setattr(pair.unpacked.os, "unlink", forbidden)
+    with pytest.raises((ValueError, OSError)):
+        _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=lambda document: True)
+    assert (pair.evidence / "openfoam/logs/log.simpleFoam").read_bytes() == pair.payloads["openfoam/logs/log.simpleFoam"]
+    assert outside.read_bytes() == original
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("change", ["content", "links", "permissions", "directory", "extra", "pair", "plan-document"])
+def test_held_unpacked_rechecks_all_metadata_after_authorization_before_first_unlink(tmp_path, monkeypatch, change):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    planned = _held_unpacked_call(pair)
+    target = pair.evidence / "time_directories/141/U"
+
+    def authorize(document):
+        if change == "content":
+            original = target.read_bytes()
+            info = target.stat()
+            target.write_bytes(b"!" + original[1:])
+            os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+        elif change == "links":
+            os.link(target, tmp_path / "late-hardlink")
+        elif change == "permissions":
+            target.chmod(0o400)
+        elif change == "directory":
+            moved = tmp_path / "renamed-times"
+            target.parent.rename(moved)
+            target.parent.mkdir()
+            for path in moved.iterdir():
+                shutil.copyfile(path, target.parent / path.name)
+        elif change == "extra":
+            (target.parent / "late-extra").write_bytes(b"not in the plan")
+        elif change == "pair":
+            archive = pair.evidence / pair.module.ARCHIVE
+            replacement = tmp_path / "replacement-archive"
+            replacement.write_bytes(pair.archive_bytes)
+            replacement.chmod(0o400)
+            os.replace(replacement, archive)
+        else:
+            document["files"] = []
+        return True
+
+    native_unlink = pair.unpacked.os.unlink
+    unlinked = []
+
+    def unlink(*args, **kwargs):
+        unlinked.append(args)
+        return native_unlink(*args, **kwargs)
+
+    monkeypatch.setattr(pair.unpacked.os, "unlink", unlink)
+    with pytest.raises((ValueError, OSError)):
+        _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=authorize)
+    assert not unlinked
+    assert (pair.evidence / "openfoam/logs/log.simpleFoam").read_bytes() == pair.payloads["openfoam/logs/log.simpleFoam"]
+    assert all(path.read_bytes() == payload for path, payload in pair.protected.items())
+
+
+def test_held_unpacked_refuses_changed_remaining_set_and_never_replays_partial_cleanup(tmp_path, monkeypatch):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    planned = _held_unpacked_call(pair)
+    native_unlink = pair.unpacked.os.unlink
+    removed = []
+    late = pair.evidence / "time_directories/141/U"
+
+    def concurrent_unlink(name, *, dir_fd):
+        native_unlink(name, dir_fd=dir_fd)
+        removed.append(name)
+        os.link(late, tmp_path / "concurrent-hardlink")
+
+    monkeypatch.setattr(pair.unpacked.os, "unlink", concurrent_unlink)
+    with pytest.raises(ValueError, match="linked"):
+        _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=lambda document: True)
+    assert removed == ["log.simpleFoam"]
+    assert (pair.evidence / "openfoam/system/controlDict").read_bytes() == pair.payloads["openfoam/system/controlDict"]
+    with pytest.raises(ValueError):
+        _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=lambda document: True)
+    assert removed == ["log.simpleFoam"]
+    with pytest.raises(ValueError):
+        _held_unpacked_call(pair, verify_only=True)
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("failure", ["stored-digest", "sidecar-digest", "tar-digest", "member-count", "member-set",
+                                      "partial-payload", "non-target-member", "bundled-sidecar", "trailing-frame"])
+def test_held_unpacked_requires_full_native_archive_and_exact_scope_pins_before_authorization(tmp_path, monkeypatch, failure):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    scope = deepcopy(pair.scope)
+    archive_path, manifest_path = (pair.evidence / name for name in (pair.module.ARCHIVE, pair.module.MANIFEST))
+    archive_bytes, manifest_bytes = pair.archive_bytes, pair.manifest_bytes
+    if failure == "stored-digest":
+        archive_bytes = b"!" + archive_bytes[1:]
+    elif failure == "sidecar-digest":
+        manifest_bytes = b"!" + manifest_bytes[1:]
+    elif failure == "tar-digest":
+        scope["archive"]["tarSha256"] = "0" * 64
+    elif failure == "member-count":
+        scope["manifest"]["closedMemberCount"] += 1
+    elif failure == "member-set":
+        scope["manifest"]["closedMemberSetSha256"] = "0" * 64
+    elif failure == "trailing-frame":
+        archive_bytes += zstandard.ZstdCompressor().compress(b"unapproved trailing bytes")
+        scope["archive"].update(sha256=_sha(archive_bytes), byteSize=len(archive_bytes))
+    else:
+        source = tmp_path / "original"
+        payloads = {str(path.relative_to(source)): path.read_bytes() for path in source.rglob("*") if path.is_file()}
+        if failure == "partial-payload":
+            del payloads["time_directories/141/U"]
+        elif failure == "non-target-member":
+            payloads["VTK/a.vtu"] = b"!" + payloads["VTK/a.vtu"][1:]
+        else:
+            payloads[pair.module.MANIFEST] += b"\n"
+        record = _record_from_tar_bytes(tmp_path / "bad-held.tar.zst", _tar_with_members([
+            (tarfile.TarInfo(name), payload) for name, payload in sorted(payloads.items())
+        ]))
+        archive_bytes = record.path.read_bytes()
+        scope["archive"] = {"sha256": record.stored_sha256, "byteSize": record.stored_size,
+                            "tarSha256": record.tar_sha256, "tarByteSize": record.tar_size}
+    for path, payload in ((archive_path, archive_bytes), (manifest_path, manifest_bytes)):
+        path.chmod(0o600)
+        path.write_bytes(payload)
+        path.chmod(0o400)
+    pair.raw = pair.module._json_bytes(scope)
+    pair.digest = _sha(pair.raw)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a broken archive/scope must never authorize or remove anything")
+
+    monkeypatch.setattr(pair.unpacked.os, "unlink", forbidden)
+    with pytest.raises((ValueError, EvidenceStoreError)):
+        _held_unpacked_call(pair, expected_plan="0" * 64, authorize=forbidden)
+    assert archive_path.read_bytes() == archive_bytes
+    assert manifest_path.read_bytes() == manifest_bytes
+    assert all((pair.evidence / path).read_bytes() == payload for path, payload in pair.payloads.items())
+    assert all(path.read_bytes() == payload for path, payload in pair.protected.items())
+    assert pair.client.upload_attempts == 0 and not pair.client.objects
+
+
+@pytest.mark.parametrize("name", ["engine_evidence.tar.zst", "evidence_manifest.json"])
+@pytest.mark.parametrize("failure", ["symlink", "hardlink"])
+def test_held_unpacked_pair_must_remain_independent_regular_files(tmp_path, monkeypatch, name, failure):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    planned = _held_unpacked_call(pair)
+    path = pair.evidence / name
+    before = path.read_bytes()
+    outside = tmp_path / "outside-pair"
+    if failure == "hardlink":
+        os.link(path, outside)
+    else:
+        path.rename(outside)
+        path.symlink_to(outside)
+    with pytest.raises((ValueError, OSError)):
+        _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=lambda document: True)
+    assert outside.read_bytes() == before
+    assert all((pair.evidence / relative).read_bytes() == payload for relative, payload in pair.payloads.items())
+
+
+@pytest.mark.parametrize("component", ["job", "case", "evidence"])
+def test_held_unpacked_never_follows_redirected_source_components(tmp_path, monkeypatch, component):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    path = {"job": pair.job_root, "case": pair.job_root / "cases/c23_u17", "evidence": pair.evidence}[component]
+    outside = tmp_path / "redirected-source"
+    path.rename(outside)
+    path.symlink_to(outside, target_is_directory=True)
+    with pytest.raises((ValueError, OSError)):
+        _held_unpacked_call(pair)
+    assert all((pair.evidence / relative).read_bytes() == payload for relative, payload in pair.payloads.items())
+
+
+def test_held_unpacked_never_lists_job_root_or_siblings(tmp_path, monkeypatch):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    scandir = os.scandir
+    allowed = {os.stat(pair.evidence).st_ino}
+    allowed.update(path.stat().st_ino for path in pair.evidence.rglob("*") if path.is_dir())
+    listed = []
+
+    def exact_tree_only(descriptor):
+        assert type(descriptor) is int
+        info = os.fstat(descriptor)
+        assert info.st_ino in allowed, "never enumerate a job, mesh, media or sibling tree"
+        listed.append(info.st_ino)
+        return scandir(descriptor)
+
+    monkeypatch.setattr(pair.unpacked.os, "scandir", exact_tree_only)
+    planned = _held_unpacked_call(pair)
+    _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=lambda document: True)
+    _held_unpacked_call(pair, verify_only=True)
+    assert listed
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("failure", ["scope-bytes", "identity", "relative-root", "wrong-root", "traversal"])
+def test_held_unpacked_requires_exact_scope_identity_and_job_root(tmp_path, monkeypatch, failure):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    if failure == "scope-bytes":
+        pair.raw += b" "
+    elif failure == "identity":
+        pair.expected = ("other-instance", *pair.expected[1:])
+    elif failure == "relative-root":
+        pair.job_root = Path("jobs") / pair.expected[2]
+    elif failure == "wrong-root":
+        pair.job_root = pair.job_root.parent / "other-job"
+    else:
+        scope = deepcopy(pair.scope)
+        scope["source"]["evidencePath"] = "cases/c23_u17/a0/../evidence"
+        pair.raw = pair.module._json_bytes(scope)
+        pair.digest = _sha(pair.raw)
+    with pytest.raises(ValueError):
+        _held_unpacked_call(pair)
+    assert all((pair.evidence / relative).read_bytes() == payload for relative, payload in pair.payloads.items())
+
+
+def test_held_unpacked_authorization_exception_preserves_full_set(tmp_path, monkeypatch):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    planned = _held_unpacked_call(pair)
+
+    def unavailable(document):
+        raise RuntimeError("caller custody check unavailable")
+
+    with pytest.raises(RuntimeError, match="custody check unavailable"):
+        _held_unpacked_call(pair, expected_plan=planned["planSha256"], authorize=unavailable)
+    assert all((pair.evidence / relative).read_bytes() == payload for relative, payload in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("name", ["141", "U"])
+def test_held_unpacked_refuses_device_boundary_without_removing_any_file(tmp_path, monkeypatch, name):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    original_stat = os.stat
+
+    def changed_device(path, *, dir_fd=None, follow_symlinks=True):
+        info = original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if dir_fd is not None and path == name:
+            # Model a mount/device boundary at the descriptor-relative lookup;
+            # an actual privileged mount would exceed this fixture's boundary.
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev + 1,
+                                   st_nlink=info.st_nlink, st_size=info.st_size)
+        return info
+
+    monkeypatch.setattr(pair.unpacked.os, "stat", changed_device)
+    with pytest.raises(ValueError, match="device"):
+        _held_unpacked_call(pair)
+    assert all((pair.evidence / relative).read_bytes() == payload for relative, payload in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("kind", ["stored", "tar", "manifest"])
+def test_held_unpacked_preserves_native_limits_before_reading_any_archive(tmp_path, monkeypatch, kind):
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    scope = deepcopy(pair.scope)
+    if kind == "stored":
+        scope["archive"]["byteSize"] = evidence_store._MAX_REMOTE_EVIDENCE_STORED_BYTES + 1
+    elif kind == "tar":
+        scope["archive"]["tarByteSize"] = evidence_store._MAX_LOCAL_EVIDENCE_TAR_BYTES + 1
+    else:
+        scope["manifest"]["byteSize"] = evidence_store.MAX_EVIDENCE_MANIFEST_BYTES + 1
+    pair.raw = pair.module._json_bytes(scope)
+    pair.digest = _sha(pair.raw)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a pointer beyond native bounds must refuse before opening the tree")
+
+    monkeypatch.setattr(pair.unpacked.os, "open", forbidden)
+    with pytest.raises((ValueError, evidence_store.EvidenceIntegrityError), match="limit"):
+        _held_unpacked_call(pair)
+    _assert_unpacked_survivors(pair)
+
+
+def _held_guard_pair(tmp_path, monkeypatch):
+    # Extend the real complete-archive integration fixture. The guard owns no
+    # DB/cloud client: these caller callbacks prove their local test boundary,
+    # not production DB acknowledgement or real remote custody.
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    path = Path(__file__).resolve().parents[1] / "scripts/deploy/hz_held_guard.py"
+    spec = importlib.util.spec_from_file_location("held_hz_guard_test", path)
+    pair.guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pair.guard)
+    for name in (".execute.lock", ".publication.lock"):
+        (pair.job_root / name).write_bytes(b"")
+    records = {
+        "status.json": {"job_id": pair.expected[2], "state": "cancelled", "active_pids": []},
+        "result.json": {"job_id": pair.expected[2], "state": "cancelled", "polars": []},
+        "runtime.json": {"job_id": pair.expected[2], "phase": "cancelled", "processes": [], "process_count": 0},
+    }
+    for name, value in records.items():
+        (pair.job_root / name).write_bytes(json.dumps(value).encode())
+    pair.marker = pair.job_root / pair.guard.MARKER
+    pair.control_token = "fixture-held-control-token-\u00e9"
+    pair.restored_archive = tmp_path / "independent-restored.tar.zst"
+    pair.restored_archive.write_bytes(pair.archive_bytes)
+    pair.authorizations, pair.probes, pair.reads = [], [], []
+    pair.intent = None
+
+    def assert_locks():
+        for name in (".execute.lock", ".publication.lock"):
+            with (pair.job_root / name).open("rb") as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def read_route(route, witness):
+        archive = pair.evidence / pair.module.ARCHIVE if route == "original" else pair.restored_archive
+        destination = tmp_path / f"guard-read-{len(pair.reads)}"
+        pair.reads.append(route)
+        count = extract_verified_evidence_archive(
+            archive, destination, compression="zstd",
+            pointer=pair.module._expected_pointer(pair.scope), expected_manifest=pair.manifest_bytes,
+        )
+        assert count + 1 == pair.scope["manifest"]["closedMemberCount"]
+        for row in witness:
+            relative = Path(row["path"]).relative_to(pair.scope["source"]["evidencePath"])
+            payload = (destination / relative).read_bytes()
+            assert len(payload) == row["byteSize"] and _sha(payload) == row["sha256"]
+
+    def authorize(summary):
+        assert_locks()
+        assert pair.intent is not None
+        if summary["state"] == "planned":
+            assert summary == pair.intent and not pair.marker.exists()
+        else:
+            assert summary["originalPlanSha256"] == pair.intent["planSha256"]
+            assert summary["witness"] == pair.intent["witness"]
+        # A fresh independent restore is required BEFORE marker creation.
+        read_route("restored", summary["witness"])
+        pair.authorizations.append(deepcopy(summary))
+        return True
+
+    def probe(phase, witness):
+        assert_locks()
+        assert pair.marker.is_file() and witness == pair.intent["witness"]
+        if phase == "before":
+            assert all((pair.evidence / path).read_bytes() == payload for path, payload in pair.payloads.items())
+        else:
+            assert phase == "after" and all(not (pair.evidence / path).exists() for path in pair.payloads)
+        read_route("original", witness)
+        read_route("restored", witness)
+        pair.probes.append(phase)
+        return True
+
+    pair.authorize, pair.probe = authorize, probe
+    return pair
+
+
+def _held_guard_call(pair, *, mode="proof", **kwargs):
+    return pair.guard.run_guard(
+        pair.job_root, pair.raw, scope_sha256=pair.digest,
+        expected_instance_id=pair.expected[0], expected_solver_id=pair.expected[1],
+        expected_engine_job_id=pair.expected[2], mode=mode, **kwargs,
+    )
+
+
+def _held_guard_proof(pair):
+    pair.intent = _held_guard_call(pair)
+    return pair.intent
+
+
+def _held_guard_release(pair, *, mode="apply", **kwargs):
+    arguments = dict(expected_plan=pair.intent["planSha256"], control_token=pair.control_token,
+                     authorize=pair.authorize, probe=pair.probe)
+    arguments.update(kwargs)
+    return _held_guard_call(pair, mode=mode, **arguments)
+
+
+def test_held_guard_proof_is_native_read_only_with_one_smallest_positive_witness_per_root(tmp_path, monkeypatch):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    snapshot = {path: pair.unpacked._identity(path.lstat()) for path in [pair.job_root, *pair.job_root.rglob("*")]}
+    proof = _held_guard_proof(pair)
+    assert {key: value for key, value in proof.items() if key != "witness"} == _held_unpacked_call(pair)
+    assert proof == _held_guard_call(pair)
+    assert proof["witness"] == [
+        {"path": pair.scope["source"]["evidencePath"] + "/" + name,
+         "byteSize": len(pair.payloads[name]), "sha256": _sha(pair.payloads[name])}
+        for name in ("openfoam/logs/log.simpleFoam", "time_directories/141/U")
+    ]  # the zero-length p member must never be selected
+    assert snapshot == {path: pair.unpacked._identity(path.lstat()) for path in snapshot}
+    assert not pair.marker.exists() and not pair.authorizations and not pair.probes
+    _assert_unpacked_survivors(pair)
+
+
+def test_held_guard_releases_exact_native_plan_and_verifies_both_original_and_independent_restore(tmp_path, monkeypatch, capsys):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    proof = _held_guard_proof(pair)
+    native = pair.guard.held.held_unpacked
+    delegated = []
+
+    def inspect_plan(*args, **kwargs):
+        callback = kwargs.get("authorize")
+        if callback is not None:
+            def authorize(plan):
+                delegated.append(deepcopy(plan))
+                return callback(plan)
+            kwargs["authorize"] = authorize
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(pair.guard.held, "held_unpacked", inspect_plan)
+    result = _held_guard_release(pair)
+    assert result == {**proof, "state": "removed", "removedBytes": proof["duplicateBytes"]}
+    assert pair.probes == ["before", "after"] and len(pair.authorizations) == 1
+    assert pair.reads == ["restored", "original", "restored", "original", "restored"]
+    assert all(not (pair.evidence / name).exists() for name in pair.payloads)
+    # The marker is the only permitted change between the two native plans.
+    assert len(delegated) == 2
+    index = len(pair.job_root.parts) - 1
+    assert delegated[0]["pinnedEntries"][index]["name"] == pair.expected[2]
+    assert delegated[0]["pinnedEntries"][index]["identity"][:6] == delegated[1]["pinnedEntries"][index]["identity"][:6]
+    assert delegated[1]["pinnedEntries"][index]["identity"] == list(pair.guard.held._identity(pair.job_root.stat()))
+    delegated[0]["pinnedEntries"][index] = delegated[1]["pinnedEntries"][index]
+    assert delegated[0] == delegated[1]
+    raw, info = pair.marker.read_bytes(), pair.marker.stat()
+    marker = json.loads(raw)
+    signature = marker.pop("signature")
+    assert marker == {
+        "schemaVersion": 1, "jobId": pair.expected[2], "evidencePath": pair.scope["source"]["evidencePath"],
+        "scopeSha256": pair.digest, "planSha256": proof["planSha256"],
+        "archiveSha256": pair.scope["archive"]["sha256"], "archiveBytes": len(pair.archive_bytes),
+        "tarSha256": pair.scope["archive"]["tarSha256"], "tarBytes": pair.scope["archive"]["tarByteSize"],
+        "manifestSha256": _sha(pair.manifest_bytes), "manifestBytes": len(pair.manifest_bytes),
+    }
+    payload = json.dumps(marker, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    assert signature == hmac.new(pair.control_token.encode("utf-8"), b"held-raw-v1\n" + payload, hashlib.sha256).hexdigest()
+    for mode in ("verify", "apply"):
+        verified = _held_guard_release(pair, mode=mode)
+        assert verified["state"] == "verified" and verified["originalPlanSha256"] == proof["planSha256"]
+        assert verified["duplicateBytes"] == verified["duplicateCount"] == verified["removedBytes"] == 0
+        assert verified["witness"] == proof["witness"]
+        assert pair.marker.read_bytes() == raw and pair.guard.held._identity(pair.marker.stat()) == pair.guard.held._identity(info)
+    assert pair.probes == ["before", "after", "after", "after"]
+    assert pair.control_token not in json.dumps(result) and signature not in json.dumps(result)
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("name", [".execute.lock", ".publication.lock"])
+def test_held_guard_refuses_existing_busy_lock_without_any_mutation(tmp_path, monkeypatch, name):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    with (pair.job_root / name).open("rb") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match="lock"):
+            _held_guard_call(pair)
+    assert not pair.marker.exists()
+    assert all((pair.evidence / name).read_bytes() == value for name, value in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize(("name", "field", "value"), [
+    ("status.json", "state", "completed"), ("result.json", "state", "running"),
+    ("status.json", "active_pids", [123]), ("result.json", "active_pids", [123]),
+    ("status.json", "active_pids", False), ("runtime.json", "processes", {}),
+    ("runtime.json", "phase", "running"), ("runtime.json", "processes", [{"pid": 123}]),
+    ("runtime.json", "process_count", 1), ("runtime.json", "process_count", False),
+    ("runtime.json", "process_count", "0"), ("runtime.json", "process_count", None),
+    ("status.json", "job_id", "wrong"), ("result.json", "job_id", "wrong"),
+    ("runtime.json", "job_id", "wrong"),
+])
+def test_held_guard_requires_exact_cancelled_records(tmp_path, monkeypatch, name, field, value):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    record = pair.job_root / name
+    document = json.loads(record.read_bytes())
+    document[field] = value
+    record.write_text(json.dumps(document))
+    with pytest.raises(ValueError):
+        _held_guard_call(pair)
+    assert not pair.marker.exists()
+    assert all((pair.evidence / path).read_bytes() == data for path, data in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("name", [".execute.lock", ".publication.lock", "status.json", "result.json", "runtime.json"])
+@pytest.mark.parametrize("kind", ["missing", "symlink", "hardlink"])
+def test_held_guard_requires_original_regular_single_link_records_and_locks(tmp_path, monkeypatch, name, kind):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    path = pair.job_root / name
+    other = tmp_path / "separate-original"
+    other.write_bytes(path.read_bytes())
+    if kind == "hardlink":
+        other.unlink()
+        os.link(path, other)
+    else:
+        path.unlink()
+        if kind == "symlink":
+            path.symlink_to(other)
+    with pytest.raises((ValueError, OSError)):
+        _held_guard_call(pair)
+    assert not pair.marker.exists()
+    assert all((pair.evidence / path).read_bytes() == data for path, data in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("expected_plan", None), ("expected_plan", "0" * 64), ("expected_plan", 1),
+    ("control_token", None), ("control_token", b"bytes-are-not-settings-text"), ("control_token", ""),
+    ("authorize", None), ("probe", None),
+])
+@pytest.mark.parametrize("mode", ["apply", "verify"])
+def test_held_guard_requires_explicit_pins_token_and_callbacks(tmp_path, monkeypatch, field, value, mode):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+    with pytest.raises(ValueError):
+        _held_guard_release(pair, mode=mode, **{field: value})
+    assert not pair.marker.exists() and not pair.authorizations and not pair.probes
+    assert all((pair.evidence / name).exists() for name in pair.payloads)
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("stage", ["authorize", "before", "after"])
+@pytest.mark.parametrize("answer", [False, None, 1, "yes", "raise", "mutate"])
+def test_held_guard_literal_callbacks_preserve_preflight_or_hold_post_unlink_marker(tmp_path, monkeypatch, stage, answer):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+
+    def fail(*args):
+        if answer == "raise":
+            raise RuntimeError(pair.control_token)
+        if answer == "mutate":
+            if stage == "authorize":
+                args[0]["planSha256"] = "0" * 64
+            else:
+                args[1].clear()
+            return True
+        return answer
+
+    def probe(phase, witness):
+        return fail(phase, witness) if phase == stage else pair.probe(phase, witness)
+
+    with pytest.raises(ValueError) as error:
+        _held_guard_release(pair, authorize=fail if stage == "authorize" else pair.authorize, probe=probe)
+    assert pair.control_token not in str(error.value)
+    assert pair.marker.exists() == (stage == "after")
+    assert all((pair.evidence / name).exists() == (stage != "after") for name in pair.payloads)
+    if stage == "after":
+        assert _held_guard_release(pair, mode="verify")["state"] == "verified"
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("stage", ["authorize", "before"])
+@pytest.mark.parametrize("change", ["status", "runtime", "result", "execution-lock", "publication-lock", "duplicate", "linked-duplicate"])
+def test_held_guard_rechecks_frozen_identity_after_callbacks_before_any_unlink(tmp_path, monkeypatch, stage, change):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+
+    def drift():
+        if change.endswith("lock"):
+            path = pair.job_root / (".execute.lock" if change == "execution-lock" else ".publication.lock")
+            path.rename(tmp_path / "held-original-lock")
+            path.write_bytes(b"")
+        elif change in {"status", "runtime", "result"}:
+            path = pair.job_root / (change + ".json")
+            path.write_bytes(path.read_bytes() + b"\n")
+        else:
+            path = pair.evidence / sorted(pair.payloads)[0]
+            if change == "linked-duplicate":
+                os.link(path, tmp_path / "linked-original")
+            else:
+                path.write_bytes(b"changed same-sized bytes"[:path.stat().st_size])
+
+    def authorize(summary):
+        drift()
+        return True
+
+    def probe(phase, witness):
+        drift()
+        return True
+
+    with pytest.raises(ValueError):
+        _held_guard_release(pair, authorize=authorize if stage == "authorize" else pair.authorize,
+                            probe=probe if stage == "before" else pair.probe)
+    assert all((pair.evidence / name).exists() for name in pair.payloads)
+    if stage == "authorize" or not change.endswith("lock"):
+        assert not pair.marker.exists()
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("after_unlink", [False, True])
+def test_held_guard_interrupted_unlink_never_replays_a_partial_set(tmp_path, monkeypatch, after_unlink):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+    unlink = os.unlink
+    first = Path(sorted(pair.payloads)[0]).name
+
+    def interrupt(name, *, dir_fd=None):
+        if name == first:
+            if after_unlink:
+                unlink(name, dir_fd=dir_fd)
+            raise OSError("injected unlink interruption")
+        return unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(pair.guard.held.os, "unlink", interrupt)
+    with pytest.raises(OSError, match="interruption"):
+        _held_guard_release(pair)
+    monkeypatch.setattr(pair.guard.held.os, "unlink", unlink)
+    missing = [name for name in pair.payloads if not (pair.evidence / name).exists()]
+    assert len(missing) == int(after_unlink) and pair.marker.exists() == after_unlink
+    if after_unlink:
+        for mode in ("apply", "verify", "proof"):
+            with pytest.raises(ValueError):
+                _held_guard_call(pair) if mode == "proof" else _held_guard_release(pair, mode=mode)
+        assert missing == [name for name in pair.payloads if not (pair.evidence / name).exists()]
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("route", ["original", "restored"])
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_held_guard_requires_real_archive_reads_on_both_routes_before_and_after(tmp_path, monkeypatch, route, phase):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+
+    def probe(current, witness):
+        if current == phase:
+            path = pair.evidence / pair.module.ARCHIVE if route == "original" else pair.restored_archive
+            payload = path.read_bytes()
+            path.chmod(0o600)
+            path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+        return pair.probe(current, witness)
+
+    with pytest.raises(ValueError):
+        _held_guard_release(pair, probe=probe)
+    assert all((pair.evidence / name).exists() == (phase == "before") for name in pair.payloads)
+    assert pair.marker.exists() == (phase == "after")
+    assert (pair.evidence / pair.module.MANIFEST).read_bytes() == pair.manifest_bytes
+    assert all(path.read_bytes() == value for path, value in pair.protected.items())
+
+
+@pytest.mark.parametrize("mode", ["apply", "verify"])
+def test_held_guard_after_probe_cannot_reintroduce_duplicate_members(tmp_path, monkeypatch, mode):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+    if mode == "verify":
+        _held_guard_release(pair)
+
+    def probe(phase, witness):
+        answer = pair.probe(phase, witness)
+        if phase == "after":
+            name = sorted(pair.payloads)[0]
+            (pair.evidence / name).write_bytes(pair.payloads[name])
+        return answer
+
+    with pytest.raises(ValueError):
+        _held_guard_release(pair, mode=mode, probe=probe)
+    assert pair.marker.exists()
+    with pytest.raises(ValueError):
+        _held_guard_release(pair, mode="verify")
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("change", ["bytes", "signature", "extra-field", "token", "plan", "symlink", "hardlink"])
+def test_held_guard_exact_marker_required_on_verify_and_idempotent_apply(tmp_path, monkeypatch, change):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+    _held_guard_release(pair)
+    extra = {}
+    if change == "token":
+        extra["control_token"] = pair.control_token + "-changed"
+    elif change == "plan":
+        extra["expected_plan"] = "0" * 64
+    elif change in {"symlink", "hardlink"}:
+        other = tmp_path / "retained-reader-marker"
+        if change == "symlink":
+            pair.marker.rename(other)
+            pair.marker.symlink_to(other)
+        else:
+            os.link(pair.marker, other)
+    else:
+        payload = pair.marker.read_bytes()
+        if change == "bytes":
+            payload += b"\n"
+        else:
+            document = json.loads(payload)
+            document["signature" if change == "signature" else "unexpected"] = "0" * 64
+            payload = json.dumps(document).encode()
+        pair.marker.chmod(0o600)
+        pair.marker.write_bytes(payload)
+    preserved = pair.marker.read_bytes()
+    for mode in ("verify", "apply", "proof"):
+        with pytest.raises((ValueError, OSError)):
+            _held_guard_call(pair) if mode == "proof" else _held_guard_release(pair, mode=mode, **extra)
+    assert pair.marker.read_bytes() == preserved
+    _assert_unpacked_survivors(pair)
+
+
+def test_held_guard_marker_integrates_with_original_and_independently_restored_reader_routes(tmp_path, monkeypatch):
+    from airfoilfoam import held_raw_restore
+
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+    restored_root = tmp_path / "restored-jobs" / pair.expected[2]
+    restored_evidence = restored_root / pair.scope["source"]["evidencePath"]
+    restored_evidence.mkdir(parents=True)
+    (restored_evidence / pair.module.ARCHIVE).write_bytes(pair.restored_archive.read_bytes())
+    (restored_evidence / pair.module.MANIFEST).write_bytes(pair.manifest_bytes)
+    for path in pair.payloads:
+        (restored_evidence / path).parent.mkdir(parents=True, exist_ok=True)
+    temporary_directory = held_raw_restore.tempfile.TemporaryDirectory
+    monkeypatch.setattr(held_raw_restore, "tempfile", SimpleNamespace(
+        TemporaryDirectory=lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs),
+    ))
+    checks = []
+
+    def probe(phase, witness):
+        assert pair.probe(phase, witness) is True
+        restored_marker = restored_root / pair.guard.MARKER
+        if not restored_marker.exists():
+            with restored_marker.open("xb") as marker:
+                marker.write(pair.marker.read_bytes())
+        for root in (pair.job_root, restored_root):
+            for preflight in (True, False):
+                for row in witness:
+                    member = held_raw_restore.read_held_raw_member(
+                        job_root=root, job_id=pair.expected[2], requested_path=row["path"],
+                        target=root / row["path"], settings=SimpleNamespace(control_plane_token=pair.control_token),
+                        preflight=preflight,
+                    )
+                    assert member is not None
+                    try:
+                        payload = b"".join(member.iter_bytes())
+                        assert len(payload) == row["byteSize"] and _sha(payload) == row["sha256"]
+                        assert member.plan_sha256 == pair.intent["planSha256"]
+                        checks.append((phase, root, preflight, row["path"]))
+                    finally:
+                        member.close()
+        return True
+
+    assert _held_guard_release(pair, probe=probe)["state"] == "removed"
+    assert _held_guard_release(pair, mode="verify", probe=probe)["state"] == "verified"
+    assert len(checks) == 3 * 2 * 2 * len(pair.intent["witness"])
+    _assert_unpacked_survivors(pair)
+
+
+def test_held_guard_preexisting_matching_marker_never_authorizes_a_full_or_partial_retry(tmp_path, monkeypatch):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+    raw = pair.guard._marker(pair.scope, pair.digest, pair.intent["planSha256"], pair.control_token)
+    pair.marker.write_bytes(raw)
+    for mode in ("apply", "verify", "proof"):
+        with pytest.raises(ValueError):
+            _held_guard_call(pair) if mode == "proof" else _held_guard_release(pair, mode=mode)
+    assert not pair.authorizations and not pair.probes
+    assert pair.marker.read_bytes() == raw
+    assert all((pair.evidence / path).read_bytes() == data for path, data in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("kind", ["stored", "tar", "manifest"])
+def test_held_guard_keeps_native_archive_limits_before_opening_the_job(tmp_path, monkeypatch, kind):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    scope = deepcopy(pair.scope)
+    if kind == "stored":
+        scope["archive"]["byteSize"] = evidence_store._MAX_REMOTE_EVIDENCE_STORED_BYTES + 1
+    elif kind == "tar":
+        scope["archive"]["tarByteSize"] = evidence_store._MAX_LOCAL_EVIDENCE_TAR_BYTES + 1
+    else:
+        scope["manifest"]["byteSize"] = evidence_store.MAX_EVIDENCE_MANIFEST_BYTES + 1
+    pair.raw = pair.module._json_bytes(scope)
+    pair.digest = _sha(pair.raw)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("out-of-bounds scope must refuse before opening the job")
+
+    monkeypatch.setattr(pair.guard.held.os, "open", forbidden)
+    with pytest.raises((ValueError, evidence_store.EvidenceIntegrityError), match="limit"):
+        _held_guard_call(pair)
+    assert not pair.marker.exists()
+    _assert_unpacked_survivors(pair)
+
+
+def test_held_guard_witness_size_ties_use_lexicographically_first_declared_member(tmp_path, monkeypatch):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    source = tmp_path / "original"
+    manifest = json.loads(pair.manifest_bytes)
+    additions = {"openfoam/a": b"x", "openfoam/z": b"x",
+                 "time_directories/141/A": b"y", "time_directories/141/Z": b"y"}
+    for path, data in additions.items():
+        (source / path).write_bytes(data)
+        (pair.evidence / path).write_bytes(data)
+        manifest["files"].append({"path": path, "byteSize": len(data), "sha256": _sha(data)})
+    pair.payloads.update(additions)
+    pair.manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (source / pair.module.MANIFEST).write_bytes(pair.manifest_bytes)
+    record = create_tar_zst(source, tmp_path / "tied-witnesses.tar.zst")
+    pair.archive_bytes = record.path.read_bytes()
+    scope = deepcopy(pair.scope)
+    scope["archive"] = {"sha256": record.stored_sha256, "byteSize": record.stored_size,
+                        "tarSha256": record.tar_sha256, "tarByteSize": record.tar_size}
+    count, digest = manifest_bundle_member_set_sha256(pair.manifest_bytes)
+    scope["manifest"] = {"sha256": _sha(pair.manifest_bytes), "byteSize": len(pair.manifest_bytes),
+                         "closedMemberCount": count, "closedMemberSetSha256": digest}
+    _stage_held_hz_scope(pair, scope)
+    for name, data in ((pair.module.ARCHIVE, pair.archive_bytes), (pair.module.MANIFEST, pair.manifest_bytes)):
+        path = pair.evidence / name
+        path.chmod(0o600)
+        path.write_bytes(data)
+        path.chmod(0o400)
+        pair.original_identities[name] = path.stat()
+    proof = _held_guard_proof(pair)
+    assert [row["path"] for row in proof["witness"]] == [
+        pair.scope["source"]["evidencePath"] + "/" + name
+        for name in ("openfoam/a", "time_directories/141/A")
+    ]
+    assert all(row["byteSize"] == 1 for row in proof["witness"])
+    _assert_unpacked_survivors(pair)
+
+
+@pytest.mark.parametrize("failure", ["write", "fsync", "competing-marker"])
+def test_held_guard_marker_install_failure_removes_only_its_own_new_marker(tmp_path, monkeypatch, failure):
+    pair = _held_guard_pair(tmp_path, monkeypatch)
+    _held_guard_proof(pair)
+    if failure == "competing-marker":
+        original_open = os.open
+
+        def create(name, flags, *args, **kwargs):
+            if name == pair.guard.MARKER and flags & os.O_CREAT:
+                pair.marker.write_bytes(b"retain competing marker")
+            return original_open(name, flags, *args, **kwargs)
+
+        monkeypatch.setattr(pair.guard.os, "open", create)
+    else:
+        original = getattr(os, failure)
+
+        def fail(descriptor, *args):
+            if pair.marker.exists() and os.fstat(descriptor).st_ino == pair.marker.stat().st_ino:
+                if failure == "write":
+                    original(descriptor, args[0][:7])
+                raise OSError("marker installation interrupted")
+            return original(descriptor, *args)
+
+        monkeypatch.setattr(pair.guard.os, failure, fail)
+    with pytest.raises(OSError):
+        _held_guard_release(pair)
+    if failure == "competing-marker":
+        assert pair.marker.read_bytes() == b"retain competing marker"
+    else:
+        assert not pair.marker.exists()
+    assert all((pair.evidence / path).read_bytes() == data for path, data in pair.payloads.items())
+    _assert_unpacked_survivors(pair)
+
+
+def _held_restore_pair(tmp_path, monkeypatch):
+    # Extend the real held-HZ backup journey, including OpenFOAM, time fields,
+    # logs and VTK. Only GCS transport is fake; packing and every read are native.
+    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    for name, payload in (("job.json", b'{"status":"cancelled"}\n'), ("result.json", b'{"status":"cancelled"}\n')):
+        path = pair.job_root / name
+        path.write_bytes(payload)
+        pair.protected[path] = payload
+    pair.client.next_generation = 2**53 + 101
+    result = _held_hz_call(pair)
+    pair.local_receipt = Path(result["localProof"])
+    receipt_raw = pair.local_receipt.read_bytes()
+    pair.proof = json.loads(receipt_raw)
+    path = Path(__file__).resolve().parents[1] / "scripts/deploy/hz_held_restore.py"
+    spec = importlib.util.spec_from_file_location("held_hz_restoration_test", path)
+    pair.restorer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pair.restorer)
+    monkeypatch.setattr(pair.restorer._contract, "_configured_store", lambda work: EvidenceObjectStore(
+        "test-bucket", work / "cache", client=pair.client, object_prefix=pair.module.FORENSIC_PREFIX,
+    ))
+    temporary_directory = pair.restorer.tempfile.TemporaryDirectory
+    monkeypatch.setattr(pair.restorer, "tempfile", SimpleNamespace(
+        TemporaryDirectory=lambda **kwargs: temporary_directory(dir=pair.root / "work", **kwargs),
+    ))
+    pair.restore_scope = pair.raw
+    pair.restore_pins = {
+        "scope_sha256": pair.digest, "expected_instance_id": pair.expected[0],
+        "expected_solver_id": pair.expected[1], "expected_engine_job_id": pair.expected[2],
+        "generation": pair.proof["archive"]["generation"],
+        "proof_generation": pair.proof["proofObject"]["generation"], "receipt_sha256": _sha(receipt_raw),
+    }
+    pair.upload_attempts = pair.client.upload_attempts
+    paths = [pair.scope_path, pair.local_receipt,
+             *(pair.stage / name for name in (pair.module.ARCHIVE, pair.module.MANIFEST)),
+             *(pair.evidence / name for name in (pair.module.ARCHIVE, pair.module.MANIFEST)),
+             *(pair.evidence / name for name in pair.payloads), *pair.protected]
+    pair.retained = {path: (path.read_bytes(), pair.unpacked._identity(path.stat())) for path in paths}
+    pair.write_attempts = []
+
+    def forbidden(*args, **kwargs):
+        pair.write_attempts.append(True)
+        pytest.fail("restoration must never attempt a cloud write, backup or proof publication, including hits")
+
+    monkeypatch.setattr(EvidenceObjectStore, "upload_archive", forbidden)
+    for name in ("upload_from_filename", "upload_from_file", "upload_from_string", "patch", "update", "delete", "compose", "rewrite"):
+        monkeypatch.setattr(_FakeBlob, name, forbidden, raising=False)
+    for contract in (pair.module, pair.restorer._contract):
+        for name in ("_put_json", "_publish_proof", "backup_pair"):
+            monkeypatch.setattr(contract, name, forbidden)
+    return pair
+
+
+def _held_restore_call(pair, **overrides):
+    raw = overrides.pop("scope_bytes", pair.restore_scope)
+    return pair.restorer.restore(raw, **{**pair.restore_pins, **overrides})
+
+
+def _assert_held_restore_retained(pair, objects):
+    assert pair.client.objects == objects
+    assert pair.client.upload_attempts == pair.upload_attempts and not pair.write_attempts
+    for path, (raw, identity) in pair.retained.items():
+        assert path.read_bytes() == raw
+        assert pair.unpacked._identity(path.stat()) == identity
+    assert not list((pair.root / "work").iterdir())
+
+
+def _held_restore_object(pair, name):
+    ref = {"proof": pair.proof["proofObject"], "scope": pair.proof["scopeObject"],
+           "manifest": pair.proof["manifest"], "archive": pair.proof["archive"]}[name]
+    return pair.client.objects[(ref["bucket"], ref["objectKey"])]
+
+
+def _replace_held_restore_proof(pair, proof):
+    # Deliberately repin a test-owned malformed proof so refusal must come from
+    # the structural/content contract, rather than only the outer receipt SHA.
+    obj = _held_restore_object(pair, "proof")
+    obj.data = pair.module._json_bytes(proof)
+    obj.metadata = {"purpose": pair.module.PURPOSE, "scope-sha256": pair.restore_pins["scope_sha256"],
+                    "sha256": _sha(obj.data), "byte-size": str(len(obj.data))}
+    obj.crc32c = base64.b64encode(google_crc32c.Checksum(obj.data).digest()).decode("ascii")
+    ref = {**pair.proof["proofObject"], "sha256": _sha(obj.data), "byteSize": len(obj.data), "crc32c": obj.crc32c}
+    pair.restore_pins["receipt_sha256"] = _sha(pair.module._json_bytes({**proof, "proofObject": ref}))
+
+
+def test_held_restore_returns_exact_fresh_receipt_and_replays_without_any_write(tmp_path, monkeypatch):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    objects = deepcopy(pair.client.objects)
+    downloads = pair.client.downloads
+    native_verify = EvidenceObjectStore.verify_all_manifest_members
+    native_pointer = EvidenceObjectStore.verify_remote_pointer
+    verifications, pointers, json_reads = [], [], []
+    download = _FakeBlob.download_to_file
+
+    def verify(store, pointer, *, expected_manifest=None, fresh_download=False):
+        verifications.append((pointer, expected_manifest, fresh_download))
+        return native_verify(store, pointer, expected_manifest=expected_manifest, fresh_download=fresh_download)
+
+    def verify_pointer(store, pointer):
+        pointers.append(pointer)
+        return native_pointer(store, pointer)
+
+    def read(blob, file, **kwargs):
+        json_reads.append((blob.name, blob._pinned_generation, kwargs["if_generation_match"], kwargs["if_etag_match"]))
+        return download(blob, file, **kwargs)
+
+    monkeypatch.setattr(EvidenceObjectStore, "verify_all_manifest_members", verify)
+    monkeypatch.setattr(EvidenceObjectStore, "verify_remote_pointer", verify_pointer)
+    monkeypatch.setattr(_FakeBlob, "download_to_file", read)
+    before = datetime.now(timezone.utc)
+    for _ in range(2):
+        receipt = _held_restore_call(pair)
+        after = datetime.now(timezone.utc)
+        assert receipt == {
+            "scopeSha256": pair.digest, "archiveSha256": pair.scope["archive"]["sha256"],
+            "archiveBytes": pair.scope["archive"]["byteSize"], "manifestSha256": pair.scope["manifest"]["sha256"],
+            "manifestBytes": pair.scope["manifest"]["byteSize"], "generation": pair.restore_pins["generation"],
+            "proofGeneration": pair.restore_pins["proof_generation"], "receiptSha256": pair.restore_pins["receipt_sha256"],
+            "restoredAt": receipt["restoredAt"],
+        }
+        timestamp = receipt["restoredAt"]
+        assert len(timestamp) == 24 and timestamp.endswith("Z") and len(timestamp.split(".")[1]) == 4
+        observed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        assert before.replace(microsecond=before.microsecond // 1000 * 1000) <= observed <= after
+    assert pair.client.downloads - downloads == 8  # proof, exact scope, exact sidecar, full archive, twice
+    assert len(verifications) == len(pointers) == 2
+    assert all(raw == pair.manifest_bytes and fresh is True for _, raw, fresh in verifications)
+    assert all(before <= datetime.fromisoformat(pointer.created_at) <= after for pointer in pointers)
+    assert all(bound == requested and bound > 2**53 and etag for _, bound, requested, etag in json_reads)
+    assert [name.rsplit("/", 1)[1] for name, *_ in json_reads] == ["proof.json", "scope.json", pair.module.MANIFEST] * 2
+    _assert_held_restore_retained(pair, objects)
+
+
+@pytest.mark.parametrize("fault", [
+    "scope-type", "scope-digest", "scope-empty", "scope-too-large", "scope-duplicate", "scope-typed-size",
+    "scope-unsafe-path", "scope-unknown-field", "instance", "solver", "engine-job", "receipt-type",
+    "receipt-format", "generation-type", "generation-zero", "generation-leading-zero", "generation-overflow",
+    "proof-generation-type", "proof-generation-overflow", "stored-cap", "tar-cap", "manifest-cap",
+])
+def test_held_restore_requires_strict_scope_identity_and_pins_before_storage(tmp_path, monkeypatch, fault):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    objects = deepcopy(pair.client.objects)
+    overrides = {}
+    if fault == "scope-type":
+        overrides["scope_bytes"] = bytearray(pair.raw)
+    elif fault == "scope-digest":
+        overrides["scope_sha256"] = "0" * 64
+    elif fault in {"scope-empty", "scope-too-large", "scope-duplicate"}:
+        raw = {"scope-empty": b"", "scope-too-large": b" " * (pair.module.MAX_SCOPE_BYTES + 1),
+               "scope-duplicate": pair.raw.replace(b'"schemaVersion":1', b'"schemaVersion":1,"schemaVersion":1')}[fault]
+        overrides.update(scope_bytes=raw, scope_sha256=_sha(raw))
+    elif fault in {"scope-typed-size", "scope-unsafe-path", "scope-unknown-field"}:
+        scope = deepcopy(pair.scope)
+        if fault == "scope-typed-size":
+            scope["archive"]["byteSize"] = True
+        elif fault == "scope-unsafe-path":
+            scope["source"]["evidencePath"] = "cases/c23_u17/../a0/evidence"
+        else:
+            scope["unexpected"] = "private-untrusted-input"
+        raw = pair.module._json_bytes(scope)
+        overrides.update(scope_bytes=raw, scope_sha256=_sha(raw))
+    elif fault in {"instance", "solver", "engine-job"}:
+        key = {"instance": "expected_instance_id", "solver": "expected_solver_id", "engine-job": "expected_engine_job_id"}[fault]
+        overrides[key] = "different-instance" if fault == "instance" else "99999999-1111-4111-8111-111111111111"
+    elif fault.startswith("receipt"):
+        overrides["receipt_sha256"] = True if fault == "receipt-type" else "A" * 64
+    elif fault.endswith("-cap"):
+        limit = {"stored-cap": "_MAX_REMOTE_EVIDENCE_STORED_BYTES", "tar-cap": "_MAX_LOCAL_EVIDENCE_TAR_BYTES",
+                 "manifest-cap": "MAX_EVIDENCE_MANIFEST_BYTES"}[fault]
+        monkeypatch.setattr(evidence_store, limit, 1)
+    else:
+        key = "proof_generation" if fault.startswith("proof-") else "generation"
+        overrides[key] = True if fault.endswith("type") else ("0" if fault.endswith("zero") and "leading" not in fault
+                                                             else "01" if "leading" in fault else str(2**64))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid pins/native limits must be refused before ADC or GCS")
+
+    monkeypatch.setattr(pair.restorer._contract, "_configured_store", forbidden)
+    with pytest.raises(pair.restorer.HeldRestorationRefused):
+        _held_restore_call(pair, **overrides)
+    _assert_held_restore_retained(pair, objects)
+
+
+@pytest.mark.parametrize("target", ["proof", "scope", "manifest", "archive"])
+@pytest.mark.parametrize("fault", ["bytes", "size", "crc", "generation", "metadata", "content-type", "etag", "encoding"])
+def test_held_restore_refuses_tampered_remote_objects_without_repair_writes(tmp_path, monkeypatch, target, fault):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    obj = _held_restore_object(pair, target)
+    if fault == "bytes":
+        obj.data = bytes([obj.data[0] ^ 1]) + obj.data[1:]
+    elif fault == "size":
+        obj.data += b"unapproved bytes"
+    elif fault == "crc":
+        obj.crc32c = "AAAAAA=="
+    elif fault == "generation":
+        obj.generation += 1
+    elif fault == "metadata":
+        obj.metadata["unexpected-private-metadata"] = "must-not-escape"
+    elif fault == "content-type":
+        obj.content_type = "application/octet-stream"
+    elif fault == "etag":
+        obj.etag = ""
+    else:
+        obj.content_encoding = "gzip"
+    objects = deepcopy(pair.client.objects)
+    with pytest.raises(pair.restorer.HeldRestorationRefused) as refused:
+        _held_restore_call(pair)
+    assert str(refused.value) == "held evidence restoration refused; source remains held"
+    _assert_held_restore_retained(pair, objects)
+
+
+@pytest.mark.parametrize("fault", [
+    "schema-bool", "unknown-field", "cleanup", "registration", "foreign-scope", "scope-digest",
+    "archive-bucket", "archive-prefix", "archive-generation", "archive-created-at", "archive-size-type",
+    "archive-zstd", "manifest-bucket", "manifest-association", "manifest-generation-type", "manifest-crc",
+    "scope-association", "scope-digest-pin", "count", "member-set", "verification-type", "self-reference",
+])
+def test_held_restore_refuses_wrong_proof_contract_even_with_matching_receipt_hash(tmp_path, monkeypatch, fault):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    proof = {key: deepcopy(value) for key, value in pair.proof.items() if key != "proofObject"}
+    if fault == "schema-bool":
+        proof["schemaVersion"] = True
+    elif fault == "unknown-field":
+        proof["unexpected"] = "untrusted-private-value"
+    elif fault in {"cleanup", "registration"}:
+        proof["authorizesCleanup" if fault == "cleanup" else "authorizesRegistration"] = True
+    elif fault == "foreign-scope":
+        proof["scope"]["source"]["evidencePath"] = "cases/c23_u18/a0/evidence"
+    elif fault == "scope-digest":
+        proof["scopeSha256"] = "0" * 64
+    elif fault.startswith("archive-"):
+        field, value = {
+            "archive-bucket": ("bucket", "different-bucket"), "archive-prefix": ("objectKey", "solver-evidence/v1/foreign.tar.zst"),
+            "archive-generation": ("generation", str(int(pair.restore_pins["generation"]) + 1)),
+            "archive-created-at": ("createdAt", "1970-01-01T00:00:00+00:00"),
+            "archive-size-type": ("storedSize", str(proof["archive"]["storedSize"])), "archive-zstd": ("zstdLevel", 3),
+        }[fault]
+        proof["archive"][field] = value
+    elif fault.startswith("manifest-"):
+        field, value = {
+            "manifest-bucket": ("bucket", "different-bucket"), "manifest-association": ("objectKey", proof["scopeObject"]["objectKey"]),
+            "manifest-generation-type": ("generation", int(proof["manifest"]["generation"])), "manifest-crc": ("crc32c", "AAAAAB=="),
+        }[fault]
+        proof["manifest"][field] = value
+    elif fault == "scope-association":
+        proof["scopeObject"]["objectKey"] = proof["scopeObject"]["objectKey"].replace(pair.digest, "0" * 64)
+    elif fault == "scope-digest-pin":
+        proof["scopeObject"]["sha256"] = "0" * 64
+    elif fault == "count":
+        proof["verification"]["closedMemberCount"] += 1
+    elif fault == "member-set":
+        proof["verification"]["closedMemberSetSha256"] = "0" * 64
+    elif fault == "verification-type":
+        proof["verification"]["freshGenerationPinnedDownload"] = 1
+    else:
+        proof["proofObject"] = pair.proof["proofObject"]
+    _replace_held_restore_proof(pair, proof)
+    objects = deepcopy(pair.client.objects)
+    with pytest.raises(pair.restorer.HeldRestorationRefused):
+        _held_restore_call(pair)
+    _assert_held_restore_retained(pair, objects)
+
+
+@pytest.mark.parametrize("pin", ["proof_generation", "generation", "receipt_sha256"])
+def test_held_restore_never_discovers_or_falls_back_from_independent_receipt_pins(tmp_path, monkeypatch, pin):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    objects = deepcopy(pair.client.objects)
+    downloads = pair.client.downloads
+    requested = []
+    get_blob = _FakeBucket.blob
+    wrong = "0" * 64 if pin == "receipt_sha256" else str(int(pair.restore_pins[pin]) + 100)
+    expected_proof_generation = int(wrong if pin == "proof_generation" else pair.restore_pins["proof_generation"])
+
+    def blob(bucket, name, *, generation=None):
+        requested.append((name, generation))
+        return get_blob(bucket, name, generation=generation)
+
+    monkeypatch.setattr(_FakeBucket, "blob", blob)
+    with pytest.raises(pair.restorer.HeldRestorationRefused):
+        _held_restore_call(pair, **{pin: wrong})
+    assert requested == [(pair.proof["proofObject"]["objectKey"], expected_proof_generation)]
+    assert pair.client.downloads - downloads == (0 if pin == "proof_generation" else 1)
+    _assert_held_restore_retained(pair, objects)
+
+
+@pytest.mark.parametrize("target", ["proof", "scope", "manifest", "archive"])
+@pytest.mark.parametrize("fault", ["generation", "etag", "metadata"])
+def test_held_restore_rechecks_all_remote_identities_after_real_full_verification(tmp_path, monkeypatch, target, fault):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    original = EvidenceObjectStore.verify_all_manifest_members
+    verified = []
+
+    def drift(store, pointer, **kwargs):
+        count = original(store, pointer, **kwargs)
+        verified.append(count)
+        obj = _held_restore_object(pair, target)
+        if fault == "generation":
+            obj.generation += 1
+        elif fault == "etag":
+            obj.etag = '"changed-after-full-download"'
+        else:
+            obj.metadata["unexpected"] = "private-untrusted-value"
+        return count
+
+    monkeypatch.setattr(EvidenceObjectStore, "verify_all_manifest_members", drift)
+    before = deepcopy(pair.client.objects)
+    with pytest.raises(pair.restorer.HeldRestorationRefused):
+        _held_restore_call(pair)
+    assert verified == [pair.scope["manifest"]["closedMemberCount"] - 1]
+    after = deepcopy(pair.client.objects)
+    assert after != before
+    _assert_held_restore_retained(pair, after)
+
+
+@pytest.mark.parametrize("target", ["proof", "scope", "manifest"])
+def test_held_restore_refuses_etag_change_between_pinned_read_and_recheck(tmp_path, monkeypatch, target):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    obj = _held_restore_object(pair, target)
+    original = _FakeBlob.download_to_file
+    reads = []
+
+    def change(blob, file, **kwargs):
+        original(blob, file, **kwargs)
+        if pair.client.objects[blob._identity] is obj:
+            reads.append(blob.name)
+            obj.etag = '"changed-during-download"'
+
+    monkeypatch.setattr(_FakeBlob, "download_to_file", change)
+    with pytest.raises(pair.restorer.HeldRestorationRefused):
+        _held_restore_call(pair)
+    assert len(reads) == 1
+    _assert_held_restore_retained(pair, deepcopy(pair.client.objects))
+
+
+@pytest.mark.parametrize("wrong_count", [0, True, "8", None])
+def test_held_restore_refuses_incomplete_or_untyped_native_member_count(tmp_path, monkeypatch, wrong_count):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    objects = deepcopy(pair.client.objects)
+    original = EvidenceObjectStore.verify_all_manifest_members
+    calls = []
+
+    def incomplete(store, pointer, **kwargs):
+        calls.append(original(store, pointer, **kwargs))
+        return wrong_count
+
+    monkeypatch.setattr(EvidenceObjectStore, "verify_all_manifest_members", incomplete)
+    with pytest.raises(pair.restorer.HeldRestorationRefused):
+        _held_restore_call(pair)
+    assert calls == [pair.scope["manifest"]["closedMemberCount"] - 1]
+    _assert_held_restore_retained(pair, objects)
+
+
+@pytest.mark.parametrize("stage", ["configuration", "metadata", "download", "full-verification", "remote-pointer"])
+def test_held_restore_suppresses_private_failure_details_and_never_returns_a_receipt(tmp_path, monkeypatch, capsys, stage):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    objects = deepcopy(pair.client.objects)
+    secret = "private-provider-authentication-path-metadata\nINJECTED"
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(secret)
+
+    if stage == "configuration":
+        monkeypatch.setattr(pair.restorer._contract, "_configured_store", fail)
+    elif stage == "metadata":
+        monkeypatch.setattr(_FakeBlob, "reload", fail)
+    elif stage == "download":
+        monkeypatch.setattr(_FakeBlob, "download_to_file", fail)
+    else:
+        monkeypatch.setattr(EvidenceObjectStore, "verify_all_manifest_members" if stage == "full-verification"
+                            else "verify_remote_pointer", fail)
+    with pytest.raises(pair.restorer.HeldRestorationRefused) as refused:
+        _held_restore_call(pair)
+    assert str(refused.value) == "held evidence restoration refused; source remains held"
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__ is True
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+    _assert_held_restore_retained(pair, objects)
+
+
+@pytest.mark.parametrize("fault", ["member-hash", "missing-member", "inner-sidecar", "tar-digest", "trailing-frame"])
+def test_held_restore_rejects_bad_native_archive_even_when_outer_custody_is_consistent(tmp_path, monkeypatch, fault):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    files = {path.relative_to(tmp_path / "original").as_posix(): path.read_bytes()
+             for path in (tmp_path / "original").rglob("*") if path.is_file()}
+    log = "openfoam/logs/log.simpleFoam"
+    if fault == "member-hash":
+        files[log] = b"wrong immutable solver log\n"
+    elif fault == "missing-member":
+        del files[log]
+    elif fault == "inner-sidecar":
+        files[pair.module.MANIFEST] += b"\n"
+    tar_bytes = _tar_with_members([(tarfile.TarInfo(name), raw) for name, raw in sorted(files.items())])
+    stored = zstandard.ZstdCompressor(level=10).compress(tar_bytes)
+    if fault == "trailing-frame":
+        stored += zstandard.ZstdCompressor().compress(b"unapproved trailing bytes")
+    scope = deepcopy(pair.scope)
+    scope["archive"] = {"sha256": _sha(stored), "byteSize": len(stored),
+                        "tarSha256": "0" * 64 if fault == "tar-digest" else _sha(tar_bytes),
+                        "tarByteSize": len(tar_bytes)}
+    scope_raw = pair.module._json_bytes(scope)
+    digest = _sha(scope_raw)
+    pair.restore_scope = scope_raw
+    pair.restore_pins["scope_sha256"] = digest
+    archive = deepcopy(pair.proof["archive"])
+    archive.update(storedSha256=_sha(stored), storedSize=len(stored),
+                   tarSha256=scope["archive"]["tarSha256"], tarSize=len(tar_bytes),
+                   crc32c=base64.b64encode(google_crc32c.Checksum(stored).digest()).decode("ascii"),
+                   objectKey=f"{pair.module.FORENSIC_PREFIX}/sha256/{_sha(stored)[:2]}/{_sha(stored)}.tar.zst")
+    record = ArchiveRecord(Path("unused-fixture-path"), _sha(stored), len(stored), archive["tarSha256"], len(tar_bytes), 10)
+    pair.client.objects[(archive["bucket"], archive["objectKey"])] = _StoredObject(
+        stored, evidence_store._archive_metadata(record), evidence_store.ARCHIVE_MIME_TYPE,
+        archive["crc32c"], int(archive["generation"]),
+    )
+
+    def association(name, raw, generation):
+        key = f"{pair.module.FORENSIC_PREFIX}/associations/{digest}/{name}"
+        crc = base64.b64encode(google_crc32c.Checksum(raw).digest()).decode("ascii")
+        pair.client.objects[("test-bucket", key)] = _StoredObject(
+            raw, {"purpose": pair.module.PURPOSE, "scope-sha256": digest,
+                  "sha256": _sha(raw), "byte-size": str(len(raw))}, "application/json", crc, int(generation),
+        )
+        return {"bucket": "test-bucket", "objectKey": key, "generation": generation,
+                "sha256": _sha(raw), "byteSize": len(raw), "crc32c": crc}
+
+    proof = {key: deepcopy(value) for key, value in pair.proof.items() if key != "proofObject"}
+    proof.update(scopeSha256=digest, scope=scope, archive=archive,
+                 scopeObject=association("scope.json", scope_raw, proof["scopeObject"]["generation"]),
+                 manifest=association(pair.module.MANIFEST, pair.manifest_bytes, proof["manifest"]["generation"]))
+    ref = association("proof.json", pair.module._json_bytes(proof), pair.restore_pins["proof_generation"])
+    pair.restore_pins["receipt_sha256"] = _sha(pair.module._json_bytes({**proof, "proofObject": ref}))
+    objects = deepcopy(pair.client.objects)
+    original = EvidenceObjectStore.verify_all_manifest_members
+    calls, native_failures = [], []
+
+    def verify(store, pointer, **kwargs):
+        calls.append((pointer, kwargs))
+        try:
+            return original(store, pointer, **kwargs)
+        except EvidenceHydrationError as exc:
+            native_failures.append(str(exc))
+            raise
+
+    monkeypatch.setattr(EvidenceObjectStore, "verify_all_manifest_members", verify)
+    with pytest.raises(pair.restorer.HeldRestorationRefused):
+        _held_restore_call(pair)
+    assert len(calls) == 1
+    assert calls[0][1] == {"expected_manifest": pair.manifest_bytes, "fresh_download": True}
+    expected_error = {
+        "member-hash": "archive member failed manifest verification",
+        "missing-member": "manifest member missing from archive",
+        "inner-sidecar": "restored evidence manifest does not match local manifest",
+        "tar-digest": "uncompressed tar size or SHA-256 does not match pointer",
+        "trailing-frame": "uncompressed tar exceeds the size recorded in its pointer",
+    }[fault]
+    assert len(native_failures) == 1 and expected_error in native_failures[0]
+    _assert_held_restore_retained(pair, objects)
