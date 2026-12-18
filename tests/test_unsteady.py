@@ -17,6 +17,7 @@ from airfoilfoam.postprocess.unsteady import (
     audit_period_cycles,
     clean_cycle_recovery_exhausted,
     clean_periodic_tail,
+    coefficient_series,
     required_clean_cycle_count,
     dominant_frequency,
     estimate_period,
@@ -270,6 +271,61 @@ def test_force_history_from_coefficient_dat(tmp_path):
     # measured Strouhal: f c / U = 2 * 1 / 20 = 0.1
     assert abs(hist.strouhal - 0.1) < 0.03
     assert hist.shedding_freq_hz > 0
+
+
+@pytest.mark.parametrize("time_origin", [0.0, 600.0])
+@pytest.mark.parametrize("samples_per_period", [40, 160])
+@pytest.mark.parametrize(("observed_cycles", "retained_cycles"), [(6.75, 6), (12.0, 7)])
+def test_force_history_keeps_corroborated_seven_period_cadence(
+    tmp_path, time_origin, samples_per_period, observed_cycles, retained_cycles,
+):
+    """FFT remeasurement must not crop seven clean cycles to six."""
+    period = 0.02
+    elapsed = np.linspace(
+        0.0, observed_cycles * period, int(observed_cycles * samples_per_period) + 1,
+    )
+    phase = 2.0 * math.pi * elapsed / period
+    coeff = tmp_path / "coefficient.dat"
+    coeff.write_text("# Time Cd Cl CmPitch\n" + "".join(
+        f"{time_origin + t:.12g} {cd:.12g} {cl:.12g} {cm:.12g}\n"
+        for t, cd, cl, cm in zip(
+            elapsed,
+            0.03 + 0.003 * np.sin(phase),
+            0.47 + 0.06 * np.sin(phase),
+            -0.02 + 0.002 * np.sin(phase),
+        )
+    ))
+    original = coeff.read_bytes()
+    source = coefficient_series(coeff)
+    tail = clean_periodic_tail(
+        *source, speed=25.0, chord=0.1, required_cycles=7,
+    )
+
+    history = force_history(
+        coeff, speed=25.0, chord=0.1, discard_fraction=0.0, target_cycles=7,
+    )
+
+    assert history.retained_cycles == retained_cycles
+    assert history.period_s == pytest.approx(period, rel=0.01)
+    assert history.shedding_freq_hz == pytest.approx(1.0 / history.period_s, rel=1e-14)
+    assert history.strouhal == pytest.approx(history.shedding_freq_hz * 0.1 / 25.0, rel=1e-14)
+    assert history.window_start == history.t[0] >= source[0][0]
+    assert history.window_end == history.t[-1] == source[0][-1]
+    assert history.t[-1] - history.t[0] == pytest.approx(
+        retained_cycles * history.period_s, rel=1e-11, abs=1e-13,
+    )
+    if retained_cycles == 7:
+        assert tail is not None and tail.audit.certified
+        assert history.period_s == tail.estimate.period_s
+        assert history.window_start == tail.series[0][0]
+    else:
+        # A genuinely incomplete seven-period observation still uses the
+        # physical-band FFT fallback and may publish only six whole periods.
+        assert tail is None
+        assert history.shedding_freq_hz == dominant_frequency(
+            source[0], source[1], freq_band=shedding_frequency_band(25.0, 0.1),
+        )
+    assert coeff.read_bytes() == original
 
 
 def test_force_history_publishes_only_clean_periods_after_late_startup_burst(
@@ -792,6 +848,23 @@ def test_integer_period_window_uses_final_whole_periods():
     assert window.cycles == 4
     assert window.end == pytest.approx(4.0)
     assert window.start == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("time_origin", [0.0, 600.0])
+@pytest.mark.parametrize("observed_cycles", [6.75, 7.0 - 1e-7])
+def test_integer_period_window_does_not_round_up_incomplete_seven_periods(
+    time_origin, observed_cycles,
+):
+    period = 0.02
+    end = time_origin + observed_cycles * period
+    window = integer_period_window(
+        [time_origin, end], period, discard_fraction=0.0, target_cycles=7,
+    )
+
+    assert window is not None
+    assert window.cycles == 6
+    assert time_origin <= window.start < window.end == end
+    assert window.end - window.start == pytest.approx(6.0 * period, rel=1e-11)
 
 
 def test_stable_two_period_window_accepts_two_matching_periods_with_frames(tmp_path: Path):

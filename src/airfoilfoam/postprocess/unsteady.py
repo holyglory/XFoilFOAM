@@ -3149,6 +3149,7 @@ def force_history(
     # clean cycles.  Preserve the complete observation for genuinely flat
     # wakes: their physical no-shedding horizon must never be shortened by a
     # tiny, spectrally credible numerical ripple.
+    clean_tail = None
     if not amplitude_flat and not preserve_observation_window:
         clean_tail = clean_periodic_tail(
             t_a,
@@ -3179,28 +3180,32 @@ def force_history(
         cd_mean, cd_rms = full_cd_mean, full_cd_rms
         cm_mean, cm_rms = full_cm_mean, full_cm_rms
     else:
-        # Physical band constraint: the FFT peak search is restricted to the
-        # plausible shedding window for this flow (St in
-        # SHEDDING_STROUHAL_BAND), so history.strouhal / period_s — the
-        # quality-evaluation period chain — can never lock onto a low-frequency
-        # sub-harmonic of a broadband post-stall signal. Without speed/chord the
-        # band is None (legacy search).
-        freq = dominant_frequency(
-            t_a,
-            cl_a,
-            freq_band=shedding_frequency_band(
-                speed,
-                chord,
-                alpha_deg=alpha_deg,
-                section_thickness_ratio=section_thickness_ratio,
-            ),
-        )
-        st = strouhal(freq, chord, speed)
-        period = (
-            chord / (st * speed)
-            if st > 0 and speed > 0 and chord > 0
-            else None
-        )
+        if clean_tail is not None:
+            # The exact tail was selected with this independently corroborated,
+            # spectrally gated cadence. Remeasuring its shortened series with
+            # FFT bins can lengthen the period and discard a whole clean cycle.
+            period = clean_tail.estimate.period_s
+            freq = 1.0 / period
+            st = strouhal(freq, chord, speed)
+        else:
+            # Without a certified tail, retain the physical-band FFT fallback.
+            # Missing speed/chord keeps the legacy unconstrained search.
+            freq = dominant_frequency(
+                t_a,
+                cl_a,
+                freq_band=shedding_frequency_band(
+                    speed,
+                    chord,
+                    alpha_deg=alpha_deg,
+                    section_thickness_ratio=section_thickness_ratio,
+                ),
+            )
+            st = strouhal(freq, chord, speed)
+            period = (
+                chord / (st * speed)
+                if st > 0 and speed > 0 and chord > 0
+                else None
+            )
         if preserve_observation_window:
             window = None
             wt, wcl, wcd, wcm = t_a, cl_a, cd_a, cm_a

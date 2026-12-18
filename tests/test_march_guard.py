@@ -487,7 +487,7 @@ def test_pipeline_march_marker_uses_remaining_physical_case_budget(
 
     monkeypatch.setattr(pipeline, "_make_urans_monitor", make_monitor)
 
-    class InnerRunner:
+    class InnerRunner(Runner):
         external_paths_visible = False
         settings = SimpleNamespace(
             engine_identity=lambda: OPENCFD_2606_IDENTITY,
@@ -694,7 +694,7 @@ def test_short_mpi_march_stop_before_first_scheduled_write_requires_real_checkpo
                 (root / "processor2/0.003/omega").unlink()
         return True
 
-    class InnerRunner:
+    class InnerRunner(Runner):
         external_paths_visible = False
         settings = SimpleNamespace(
             engine_identity=lambda: OPENCFD_2606_IDENTITY,

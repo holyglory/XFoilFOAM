@@ -597,9 +597,15 @@ def _precalc_march_journey(
                     self.initializers.append((directory.name, iterations))
                     assert iterations == (start_iteration + 50 if outer else 600)
                     shutil.copytree(directory / "0", directory / str(iterations))
-                    seed_coeff = _case_coeff_path(directory)
+                    # OpenFOAM starts a new force-output segment at each
+                    # solver restart. A warm angle must retain the previous
+                    # segment instead of trying to create its 0/ directory again.
+                    seed_coeff = (
+                        directory / "postProcessing/forceCoeffs1"
+                        / str(start_iteration) / "coefficient.dat"
+                    )
                     seed_coeff.parent.mkdir(parents=True)
-                    seed_coeff.write_text(HEADER + f"\n1 9 0 0 99 0 0 -9 0 0 0 0 0\n{iterations} 9 0 0 99 0 0 -9 0 0 0 0 0\n")
+                    seed_coeff.write_text(HEADER + f"\n{start_iteration + 1} 9 0 0 99 0 0 -9 0 0 0 0 0\n{iterations} 9 0 0 99 0 0 -9 0 0 0 0 0\n")
                     failure = outer_failure if outer and self.angle == 0 else (
                         init_failure if directory.name == "transient_a0" else None
                     )
