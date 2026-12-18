@@ -21,6 +21,7 @@ import {
   terminalRankReferenceIndexes,
 } from "./terminal-rank-reference-contracts";
 import { configuredControlPlaneToken } from "./config";
+import { affirmClosedWorkingFileEpoch } from "./closed-working-file-epoch";
 import {
   openProgressiveArchive,
   preflightProgressiveArchive,
@@ -3120,6 +3121,156 @@ export async function registerClosedWorkingFileRead(
     RETURNING id`);
   if (changed.length !== 1) throw Error("Completed working-file authority changed during verification");
   return verified.workingRead;
+}
+
+export type ClosedWorkingFileReverification = {
+  version: 1;
+  kind: "closed-working-file-reverification";
+  ordinaryReceiptSha256: string;
+  planSha256: string;
+  scientificSha256: string;
+  files: number;
+  bytes: number;
+  verifiedArchives: number;
+  owner: ClosedProgressiveNativeOwner;
+  restoreSha256: string;
+  workingReadSha256: string;
+  hub: Awaited<ReturnType<typeof affirmClosedWorkingFileEpoch>>;
+  verifiedAt: string;
+};
+
+/** Historical manual removal is never relabelled automatic. Reopen every exact
+ * remote generation, then atomically register only a separate read receipt.
+ * This operation grants no unlink, retirement, continuation or CFD acceptance. */
+export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgressiveBackend,
+  job: string, expected: {plan:string;epochId:string;campaignId:string}, signal: AbortSignal,
+  preview = false, timeoutMs = 4500,
+) {
+  const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver" || !uuid.test(job) ||
+      !uuid.test(expected.epochId) || !uuid.test(expected.campaignId) || !isSha256(expected.plan) ||
+      !engine.restoreArchive || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000)
+    throw Error("Invalid completed working-file re-verification scope");
+  signal = AbortSignal.any([signal,AbortSignal.timeout(20 * 60_000)]);
+  const hash = (value: unknown) => createHash("sha256").update(canonicalAnalysisJson(value)).digest("hex");
+  const same = (a: unknown,b: unknown) => canonicalAnalysisJson(a) === canonicalAnalysisJson(b);
+  const readState = async (tx: DB, lock = false) => {
+    signal.throwIfAborted();
+    await setClosedRetentionPlanningLimits(tx,timeoutMs);
+    if (lock) {
+      // Fence inserted claims/references too. No cloud I/O is performed while
+      // these locks are held; contention leaves all previous receipts intact.
+      const tables = ["sim_jobs","sync_api_settings","sync_sweep_promises","result_attempts","results",
+        "progressive_cfd_attempts","progressive_cfd_budget_extensions","progressive_cfd_evidence",
+        "progressive_worker_reports","progressive_worker_evidence_attempts","progressive_worker_hub_receipts",
+        "progressive_worker_archive_receipts","progressive_worker_archive_reclaims","progressive_worker_evidence_delivery_claims",
+        "sim_urans_requests","sim_precalc_obligation_attempts","sim_precalc_obligations","sim_urans_verify_queue",
+        "result_media","solver_evidence_artifacts","remote_asset_references","field_render_cache",
+        "solver_evidence_incomplete_quarantines","solver_evidence_orphan_quarantines","progressive_historical_raw_archives",
+        "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+        "progressive_cfd_recovery_plans"].sort();
+      await tx.execute(sql`LOCK TABLE ${sql.join(tables.map(table => sql.identifier(table)),sql`, `)} IN SHARE MODE NOWAIT`);
+    }
+    const [row] = await tx.execute(sql`SELECT j.request_payload,j.strip_report->'closedProgressiveFiles' AS saved,
+      j.strip_report->'closedWorkingFileRead' AS indexed,
+      j.strip_report->'closedWorkingFileReverification' AS reverification
+      FROM sim_jobs j JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+      JOIN sync_api_settings s ON s.id=1 AND p.registered_solver_id=s.remote_solver_registered_id
+        AND p.source_base_url=s.upstream_base_url AND j.request_payload->>'upstreamBaseUrl'=s.upstream_base_url
+      WHERE j.id=${job}::uuid AND ${eligible(new Date(),0,expected.plan)}
+        AND j.status='cancelled' AND j.engine_state='failed' AND j."ingestedAt" IS NOT NULL
+        AND j.request_payload->>'remoteSolver'='true' AND p.status IN ('cancelled','expired')
+        AND NOT s.remote_solver_transfer_paused
+        AND NOT (j.strip_report ?| ARRAY['closedProgressiveSiblingFiles','closedProcessorFileRead',
+          'historicalRawFiles','terminalRanks','postCloseRanks','workerRetirement'])
+        AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c
+          WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
+        AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives h WHERE h.sim_job_id=j.id)
+        AND NOT EXISTS(SELECT FROM result_attempts a WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id)
+          AND (a.sim_job_id IS DISTINCT FROM j.id OR a.engine_job_id IS DISTINCT FROM j.engine_job_id
+            OR a.status IS DISTINCT FROM 'failed' OR a.regime IS DISTINCT FROM 'urans' OR a.valid_for_polar IS DISTINCT FROM false))
+        AND EXISTS(SELECT FROM result_attempts a WHERE a.sim_job_id=j.id)
+        AND NOT EXISTS(SELECT FROM results r JOIN result_attempts a ON a.id=r.current_result_attempt_id WHERE a.sim_job_id=j.id)
+        AND NOT EXISTS(SELECT FROM result_media m WHERE m.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          OR m.storage_key LIKE ${`jobs/${job}/%`})
+        AND NOT EXISTS(SELECT FROM sim_urans_verify_queue q WHERE q.latest_result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND q.state IN ('pending','running'))
+        AND NOT EXISTS(SELECT FROM result_media_repairs r WHERE r.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND
+          (r.state IN ('pending','running','retry_wait') OR r.claim_expires_at>clock_timestamp()))
+        AND NOT EXISTS(SELECT FROM result_interpretation_recovery_actions r WHERE r.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND r.requested_action='continue_exact_case'
+          AND r.state IN ('pending','routing','routed','waiting','blocked'))
+        AND NOT EXISTS(SELECT FROM legacy_urans_archive_gap_recovery_actions r WHERE r.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND r.state IN ('pending','routing'))
+        AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans r WHERE r.parent_job_id=j.id)`);
+    const saved = row?.saved as AppliedFileReceipt & {outcome:string;files:number;bytes:number;verifiedArchives:number};
+    if (!row || !saved || saved.complete !== true || saved.outcome !== "duplicate-files" ||
+        !validOrdinaryFilePins(saved) || saved.planSha256 !== expected.plan ||
+        Object.hasOwn(saved,"automaticVerification") || Object.hasOwn(saved,"mediaSha256") ||
+        ![saved.files,saved.bytes,saved.verifiedArchives].every(n => Number.isSafeInteger(n) && n > 0) || saved.verifiedArchives > 256)
+      throw Error("No eligible historical completed working-file receipt");
+    const source = await proofs(tx,job);
+    if (source.archives.length !== saved.verifiedArchives || source.archives.some(a =>
+        a.point.regime !== "urans" || a.point.status !== "failed" || a.manifest.historicalRaw) ||
+        createHash("sha256").update(JSON.stringify(source.archives.map(a => a.point))).digest("hex") !== saved.scientificSha256)
+      throw Error("Historical working-file scientific or signed archive identity changed");
+    return {saved,source,request:row.request_payload,indexed:row.indexed ?? null,reverification:row.reverification ?? null};
+  };
+  const initial = await db.transaction(raw => readState(raw as unknown as DB));
+  const beforeHub = await affirmClosedWorkingFileEpoch(db,job,expected,signal);
+  const replay = await closedProgressiveJob(db,engine,job,{now:new Date(),ageMs:0,timeoutMs,signal,
+    inspect:true,verifyCompleted:true,registerCompletedRead:true,expectedPlan:expected.plan,
+    expectedScientificSha256:initial.saved.scientificSha256});
+  const read = "workingRead" in replay ? replay.workingRead : undefined;
+  if (!read || !replay.plan.replayed || replay.plan.plan !== expected.plan ||
+      replay.plan.files !== initial.saved.files || replay.plan.bytes !== initial.saved.bytes ||
+      !isClosedProgressiveNativeOwner(replay.plan.nativeOwner) ||
+      replay.readbacks.length !== initial.saved.verifiedArchives || replay.readbacks.some(r => !r.restored) ||
+      replay.scientificSha256 !== initial.saved.scientificSha256 || replay.mediaSha256 !== undefined ||
+      read.assignment !== beforeHub.assignmentSignature || read.workerInstance !== beforeHub.workerInstance)
+    throw Error("Historical completed working-file replay is incomplete or changed");
+  const restored = replay.readbacks.map(({verifiedAt: _at,...identity}) => identity);
+  const native = await engine.reclaimClosedProgressiveFiles(job,initial.source.archives.map(a => a.manifest),undefined,undefined,signal);
+  if (!native.replayed || native.plan !== replay.plan.plan || native.files !== replay.plan.files || native.bytes !== replay.plan.bytes ||
+      !same(native.nativeOwner,replay.plan.nativeOwner) || !same(native.workingPaths,replay.plan.workingPaths) ||
+      native.workingFilesSha256 !== replay.plan.workingFilesSha256)
+    throw Error("Native completed working-file owner or inventory changed during restore");
+  const afterHub = await affirmClosedWorkingFileEpoch(db,job,expected,signal);
+  const hubIdentity = ({checkedAt: _at,...identity}: typeof beforeHub) => identity;
+  if (!same(hubIdentity(beforeHub),hubIdentity(afterHub)))
+    throw Error("Registered current epoch changed during working-file restore");
+  const receipt: ClosedWorkingFileReverification = {version:1,kind:"closed-working-file-reverification",
+    ordinaryReceiptSha256:hash(initial.saved),planSha256:expected.plan,scientificSha256:initial.saved.scientificSha256,
+    files:initial.saved.files,bytes:initial.saved.bytes,verifiedArchives:initial.saved.verifiedArchives,
+    owner:replay.plan.nativeOwner,restoreSha256:hash(restored),workingReadSha256:hash(read),
+    hub:afterHub,verifiedAt:new Date().toISOString()};
+  return db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    const fresh = await readState(tx,!preview);
+    if (!same(fresh,initial)) throw Error("Historical working-file custody changed during re-verification");
+    await assertWorkingPathsUnreferenced(tx,job,replay.plan.workingPaths ?? []);
+    if (fresh.indexed !== null && !same(fresh.indexed,read)) throw Error("Existing working-file read changed");
+    if (fresh.reverification !== null) {
+      if (fresh.indexed === null) throw Error("Existing working-file re-verification lost its read index");
+      const prior = fresh.reverification as ClosedWorkingFileReverification;
+      const identity = ({verifiedAt: _at,hub,...rest}: ClosedWorkingFileReverification) => ({...rest,hub:hubIdentity(hub)});
+      if (!same(identity(prior),identity(receipt))) throw Error("Existing working-file re-verification changed");
+      return {read,receipt:prior,registered:!preview};
+    }
+    if (!preview) {
+      signal.throwIfAborted();
+      const changed = await tx.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
+        jsonb_build_object('closedWorkingFileRead',${JSON.stringify(read)}::jsonb,
+          'closedWorkingFileReverification',${JSON.stringify(receipt)}::jsonb)
+        WHERE id=${job}::uuid AND stripped_at IS NULL AND strip_report->'closedProgressiveFiles'=${JSON.stringify(initial.saved)}::jsonb
+          AND NOT strip_report ? 'closedWorkingFileReverification'
+        RETURNING id`);
+      if (changed.length !== 1) throw Error("Historical working-file registration lost its authority");
+    }
+    return {read,receipt,registered:!preview};
+  });
 }
 
 function holdReason(error: unknown) {
