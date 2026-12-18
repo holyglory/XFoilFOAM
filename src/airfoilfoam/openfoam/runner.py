@@ -12,12 +12,14 @@ import subprocess
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
 from ..config import Settings, get_settings
 from ..material_warning import MATERIAL_DOMAIN_WARNING
+from ._native_rank import NativeMpiCapture
 
 
 class OpenFOAMError(RuntimeError):
@@ -95,6 +97,40 @@ class RunResult:
         return self
 
 
+# Deliberately outside RunResult's public/serialized fields. A copied result,
+# stdout, or user-supplied attribute cannot replay an observation on another run.
+_RANK_SIGFPE: dict[int, tuple[weakref.ReferenceType[RunResult], str, int]] = {}
+_RANK_SIGFPE_LOCK = threading.Lock()
+
+
+def solver_rank_sigfpe(result: RunResult) -> bool:
+    """Whether this exact native MPI launch reaped a solver rank as SIGFPE.
+
+    This says nothing about scientific acceptance. Direct serial negative
+    return codes retain their existing meaning in the solver's callers.
+    """
+    with _RANK_SIGFPE_LOCK:
+        proof = _RANK_SIGFPE.get(id(result))
+        return bool(
+            proof is not None and proof[0]() is result
+            and result.command == proof[1] and result.returncode == proof[2]
+            and not result.timed_out
+        )
+
+
+def _retain_rank_sigfpe(result: RunResult) -> None:
+    key = id(result)
+
+    def discard(reference: weakref.ReferenceType[RunResult]) -> None:
+        with _RANK_SIGFPE_LOCK:
+            current = _RANK_SIGFPE.get(key)
+            if current is not None and current[0] is reference:
+                _RANK_SIGFPE.pop(key, None)
+
+    with _RANK_SIGFPE_LOCK:
+        _RANK_SIGFPE[key] = (weakref.ref(result, discard), result.command, result.returncode)
+
+
 _ACTIVE_PROCESS_GROUPS: set[int] = set()
 _ACTIVE_PROCESS_GROUPS_LOCK = threading.Lock()
 _SIGNAL_HANDLERS_INSTALLED = False
@@ -154,6 +190,7 @@ def _run_subprocess(
     monitor: RunMonitor | None = None,
     monitor_interval: float = 10.0,
     abort_on_material_domain: bool = False,
+    _native_capture: NativeMpiCapture | None = None,
 ) -> RunResult:
     proc = subprocess.Popen(
         args,
@@ -167,11 +204,15 @@ def _run_subprocess(
     with _ACTIVE_PROCESS_GROUPS_LOCK:
         _ACTIVE_PROCESS_GROUPS.add(pgid)
     try:
+        if _native_capture is not None:
+            _native_capture.start(proc.pid)
         if monitor is None and not abort_on_material_domain:
             try:
                 stdout, _ = proc.communicate(timeout=timeout)
                 return RunResult(command=command, returncode=proc.returncode, stdout=stdout or "")
             except subprocess.TimeoutExpired:
+                if _native_capture is not None:
+                    _native_capture.invalidate()
                 _terminate_process_group(pgid, signal.SIGTERM)
                 try:
                     stdout, _ = proc.communicate(timeout=10)
@@ -203,6 +244,8 @@ def _run_subprocess(
         while proc.poll() is None:
             now = time.monotonic()
             if material_failure.is_set():
+                if _native_capture is not None:
+                    _native_capture.invalidate()
                 _terminate_process_group(pgid, signal.SIGTERM)
                 try:
                     proc.wait(timeout=10)
@@ -222,6 +265,8 @@ def _run_subprocess(
                 next_monitor = now + max(0.5, monitor_interval)
             material_failure.wait(0.1)
         if timed_out:
+            if _native_capture is not None:
+                _native_capture.invalidate()
             _terminate_process_group(pgid, signal.SIGTERM)
             try:
                 proc.wait(timeout=10)
@@ -232,10 +277,14 @@ def _run_subprocess(
             msg = f"\nCommand timed out after {timeout}s"
             return RunResult(command=command, returncode=124, stdout="".join(chunks) + msg, timed_out=True)
         reader.join(timeout=2)
+        if _native_capture is not None and (material_failure.is_set() or reader.is_alive()):
+            _native_capture.invalidate()
         return RunResult(command=command, returncode=proc.returncode or 0, stdout="".join(chunks))
     finally:
         try:
             if proc.poll() is None:
+                if _native_capture is not None:
+                    _native_capture.invalidate()
                 _terminate_process_group(pgid, signal.SIGTERM)
                 try:
                     proc.wait(timeout=10)
@@ -308,8 +357,22 @@ class Runner:
             if n_proc > available:
                 raise InsufficientMpiSlotsError(requested=n_proc, available=available)
         decompose = "decomposePar -latestTime -force" if restart else "decomposePar -force"
+        return self._parallel_solver(
+            case_dir, app, n_proc, timeout=timeout, monitor=monitor,
+            preparation=decompose, reconstruct=True,
+        )
+
+    def _parallel_solver(
+        self, case_dir: Path, app: str, n_proc: int, timeout: int = 7200,
+        monitor: RunMonitor | None = None, *, preparation: str | None = None,
+        reconstruct: bool = False,
+    ) -> RunResult:
+        command = self._parallel_command(app, n_proc, preparation, reconstruct)
+        return self.run(case_dir, command, timeout=timeout, monitor=monitor)
+
+    @staticmethod
+    def _parallel_command(app: str, n_proc: int, preparation: str | None, reconstruct: bool) -> str:
         steps = (
-            f"{decompose} && "
             # Resource planning counts the logical CPUs exposed by the worker
             # cgroup (the same units reported by os.cpu_count/nproc). OpenMPI
             # defaults its local slot count to physical cores, so an 8-vCPU
@@ -317,13 +380,47 @@ class Runner:
             # eight schedulable hardware threads. Use those real threads as
             # slots; do not use --oversubscribe, which could launch more solver
             # ranks than the worker's bounded CPU budget.
-            f"mpirun --allow-run-as-root --bind-to none --use-hwthread-cpus -np {n_proc} {app} -parallel && "
-            f"reconstructPar -latestTime"
+            f"mpirun --allow-run-as-root --bind-to none --use-hwthread-cpus -np {n_proc} {app} -parallel"
         )
-        return self.run(case_dir, steps, timeout=timeout, monitor=monitor)
+        if preparation:
+            steps = f"{preparation} && {steps}"
+        if reconstruct:
+            steps += " && reconstructPar -latestTime"
+        return steps
 
 
 class LocalRunner(Runner):
+    def _parallel_solver(
+        self, case_dir: Path, app: str, n_proc: int, timeout: int = 7200,
+        monitor: RunMonitor | None = None, *, preparation: str | None = None,
+        reconstruct: bool = False,
+    ) -> RunResult:
+        command = self._parallel_command(app, n_proc, preparation, reconstruct)
+        if not NativeMpiCapture.supports(app):
+            return self.run(case_dir, command, timeout=timeout, monitor=monitor)
+        try:
+            capture = NativeMpiCapture(case_dir, app, n_proc)
+        except OSError:
+            # Missing local observation facilities must never fabricate signal
+            # evidence or prevent an otherwise executable solver request.
+            return self.run(case_dir, command, timeout=timeout, monitor=monitor)
+        with capture:
+            native = capture.command
+            if preparation:
+                native = f"{preparation} && {native}"
+            if reconstruct:
+                native += " && reconstructPar -latestTime"
+            full = f"source {shlex.quote(self.settings.openfoam_bashrc)} >/dev/null 2>&1; {native}"
+            result = _run_subprocess(
+                ["bash", "-lc", full], cwd=case_dir, timeout=timeout,
+                command=command, monitor=monitor,
+                abort_on_material_domain=getattr(self, "flow_execution", None) is not None,
+                _native_capture=capture,
+            )
+            if not result.timed_out and capture.observed_sigfpe(result.returncode):
+                _retain_rank_sigfpe(result)
+            return result
+
     def run(
         self,
         case_dir: Path,

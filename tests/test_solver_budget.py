@@ -211,6 +211,49 @@ def test_mpi_preparation_failure_and_capacity_guard_do_not_charge_solver(budget,
     assert len(inner.commands) == 1
 
 
+def test_mpi_native_launch_hook_keeps_exact_result_and_case_budget(budget, tmp_path, monkeypatch):
+    from airfoilfoam.openfoam.runner import solver_rank_sigfpe
+    runner, inner = budget
+    runner.begin_case(case())
+    monitor = object()
+    original = RunResult("native MPI launch", 136, "real launcher diagnostics")
+    calls = []
+
+    def native_launch(case_dir, app, ranks, timeout=7200, monitor=None):
+        calls.append((case_dir, app, ranks, timeout, monitor))
+        assert runner.snapshot()[0]["solver_running"]
+        inner.clock.advance(2)
+        return original
+
+    monkeypatch.setattr(inner, "_parallel_solver", native_launch)
+    result = runner.solver(tmp_path, "rhoPimpleFoam", 4, monitor=monitor)
+    assert result is original  # Private native evidence must not be copied away.
+    assert result.returncode == 136 and not result.timed_out
+    assert result.stdout == "decomposePar -force\nreal launcher diagnostics"
+    assert calls == [(tmp_path, "rhoPimpleFoam", 4, 10, monitor)]
+    assert inner.commands == [("decomposePar -force", 7200, None)]
+    assert runner.consumed(case()) == 2
+    assert not runner.snapshot()[0]["solver_running"]
+    # A fake launch status still cannot manufacture a directly observed signal.
+    assert not solver_rank_sigfpe(result)
+
+
+def test_mpi_native_launch_exception_still_charges_only_active_solver(budget, tmp_path, monkeypatch):
+    runner, inner = budget
+    runner.begin_case(case())
+
+    def native_launch(*_args, **_kwargs):
+        inner.clock.advance(3)
+        raise InfrastructureError("native launcher disconnected")
+
+    monkeypatch.setattr(inner, "_parallel_solver", native_launch)
+    with pytest.raises(InfrastructureError, match="native launcher disconnected"):
+        runner.solver(tmp_path, "rhoPimpleFoam", 2)
+    assert runner.consumed(case()) == 3
+    assert not runner.snapshot()[0]["solver_running"]
+    assert inner.commands == [("decomposePar -force", 7200, None)]
+
+
 def test_parallel_case_threads_keep_distinct_case_ownership(budget, tmp_path):
     runner, inner = budget
     barrier = threading.Barrier(2)

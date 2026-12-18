@@ -433,9 +433,82 @@ def test_steady_controldict_endtime_follows_uncapped_profile(tmp_path):
     assert steady.n_iterations == 3000  # -> controlDict endTime 3000
 
 
+def _native_solver_exit(case_dir, app, *, monitored=False, disposition="sigfpe"):
+    """Produce real OS wait evidence using tiny test executables, never CFD.
+
+    Shared by the pipeline regressions so the real rank classifier is exercised
+    without manufacturing a proof, mutating RunResult, or mocking its authority.
+    All launches happen only when the owner runs these tests.
+    """
+    import shlex
+    import sys
+    import textwrap
+
+    from airfoilfoam.config import Settings
+    from airfoilfoam.openfoam.runner import LocalRunner, solver_rank_sigfpe
+
+    tools_dir = case_dir.parent / f"native-tools-{case_dir.name}-{app}"
+    tools_dir.mkdir(exist_ok=True)
+
+    def executable(name, body):
+        path = tools_dir / name
+        path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+        path.chmod(0o700)
+
+    executable("mpirun", f"""
+        import os, subprocess, sys
+        if {disposition!r} == "launcher136":
+            sys.exit(136)
+        position = sys.argv.index("-np")
+        count = int(sys.argv[position + 1])
+        command = sys.argv[position + 2:]
+        children = [
+            subprocess.Popen(command, env={{**os.environ, "OMPI_COMM_WORLD_RANK": str(rank),
+                                           "OMPI_COMM_WORLD_SIZE": str(count)}})
+            for rank in range(count)
+        ]
+        codes = [child.wait() for child in children]
+        code = next((value for value in codes if value), 0)
+        sys.exit(code if code >= 0 else 128 - code)
+    """)
+    executable("decomposePar", f"import sys\nsys.exit({136 if disposition == 'decompose136' else 0})\n")
+    executable("reconstructPar", f"import sys\nsys.exit({136 if disposition == 'reconstruct136' else 0})\n")
+    executable(app, f"""
+        import os, resource, signal, sys, time
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        # Allow the launch supervisor to authenticate this live child first.
+        time.sleep(0.25)
+        mode = {disposition!r}
+        if mode == "timeout":
+            time.sleep(5)
+        if mode == "material":
+            print("attempt to use janafThermo<EquationOfState> out of temperature range 200 -> 6000; T = -1", flush=True)
+        if os.environ["OMPI_COMM_WORLD_RANK"] == "1":
+            if mode == "exit136":
+                sys.exit(136)
+            if mode in {{"sigfpe", "material", "caught"}}:
+                if mode == "caught":
+                    signal.signal(signal.SIGFPE, lambda *_: None)
+                os.kill(os.getpid(), signal.SIGFPE)
+        print("Floating point exception (8): diagnostic text only", flush=True)
+    """)
+    startup = tools_dir / "fixture-startup.sh"
+    startup.write_text(f"export PATH={shlex.quote(str(tools_dir))}:\"$PATH\"\n")
+    case_dir.mkdir(parents=True, exist_ok=True)
+    runner = LocalRunner(Settings(
+        _env_file=None, worker_cpu_budget=2, openfoam_bashrc=str(startup),
+    ))
+    result = runner.solver(
+        case_dir, app, 2, timeout=1 if disposition == "timeout" else 10,
+        monitor=(lambda: None) if monitored else None,
+    )
+    assert solver_rank_sigfpe(result) is (disposition in {"sigfpe", "material"})
+    return result
+
+
 def _precalc_march_journey(
     tmp_path, monkeypatch, airfoil_text, *, init_failure=None, sparse_frames=False,
-    retained_collision=False,
+    retained_collision=False, fidelity="precalc", outer_failure=None,
 ):
     """Real march/preparation/transient/grading/archive; only OpenFOAM commands are fixtures.
 
@@ -466,7 +539,7 @@ def _precalc_march_journey(
         (shared / name).write_bytes(mesh_bytes[name])
     profile = SolverParams(
         n_iterations=3000, force_transient=True, transient_fallback=True,
-        urans_fidelity="precalc", rans_failure_policy="continue",
+        urans_fidelity=fidelity, rans_failure_policy="continue",
         flow_solver_family="pimpleFoam", write_images=[], frame_fields=[],
     )
     original = profile.model_dump(mode="json")
@@ -481,10 +554,18 @@ def _precalc_march_journey(
             super().__init__(settings)
             self.commands, self.solves, self.initializers, self.restarts = [], [], [], []
             self.failed_bytes = {}
+            self.failed_outer_passes = []
+            self.angle = 0
+            self.solve_angles = []
 
         def run(self, case_dir, command, timeout=7200, monitor=None):
             directory = Path(case_dir)
             self.commands.append((directory.name, command))
+            if command.startswith("foamDictionary -entry endTime -set "):
+                path = directory / "system/controlDict"
+                path.write_text(re.sub(r"\bendTime\s+[^;]+;", f"endTime {command.split()[4]};", path.read_text()))
+            if command.startswith("foamDictionary") and ".type -value " in command:
+                return RunResult(command, 0, "freestream\n")
             if command.startswith("decomposePar"):
                 # This check occurs BEFORE decomposePar can replace a failed
                 # partition and hide the fact it was still in the live path.
@@ -501,44 +582,74 @@ def _precalc_march_journey(
                 with (directory / "0/U").open("a") as stream:
                     stream.write(f"\n// POTENTIAL_{directory.name}\n")
             elif command.startswith("mpirun"):
-                assert directory.name in ("transient_a0", "transient_a1"), "unused outer solver launched"
+                outer = directory == polar_dir
+                assert directory.name in ("transient_a0", "transient_a1") or (
+                    outer and fidelity == "full"
+                ), "unused outer solver launched"
                 app = "pimpleFoam" if " pimpleFoam -parallel" in command else "simpleFoam"
-                duration = 3.0 if app == "pimpleFoam" else 2.0
+                duration = min(3.0 if app == "pimpleFoam" else 2.0, float(timeout))
                 clock["now"] += duration
                 self.solves.append((directory.name, app, duration, timeout))
+                self.solve_angles.append(self.angle)
                 if app == "simpleFoam":
                     iterations = int(entry(directory, "endTime"))
+                    start_iteration = int(pipeline._latest_time(directory))
                     self.initializers.append((directory.name, iterations))
-                    assert iterations == 600  # The worker's outer cap is 50; inner init is unchanged.
+                    assert iterations == (start_iteration + 50 if outer else 600)
                     shutil.copytree(directory / "0", directory / str(iterations))
                     seed_coeff = _case_coeff_path(directory)
                     seed_coeff.parent.mkdir(parents=True)
-                    seed_coeff.write_text(HEADER + "\n1 9 0 0 99 0 0 -9 0 0 0 0 0\n600 9 0 0 99 0 0 -9 0 0 0 0 0\n")
-                    failed = directory.name == "transient_a0" and init_failure is not None
+                    seed_coeff.write_text(HEADER + f"\n1 9 0 0 99 0 0 -9 0 0 0 0 0\n{iterations} 9 0 0 99 0 0 -9 0 0 0 0 0\n")
+                    failure = outer_failure if outer and self.angle == 0 else (
+                        init_failure if directory.name == "transient_a0" else None
+                    )
+                    if failure is not None and failure.startswith("recovered-"):
+                        failure = failure.removeprefix("recovered-") if not self.failed_outer_passes else None
                     for rank in range(2):
                         shutil.copytree(directory / str(iterations), directory / f"processor{rank}" / str(iterations))
-                    if failed:
-                        for path in [directory / "0/U", directory / "600/U", *directory.glob("processor*/**/U")]:
+                    if failure is not None:
+                        collated = directory / f"processors2_0-1/{iterations}/U"
+                        collated.parent.mkdir(parents=True)
+                        collated.write_bytes(b"collated failed initializer field")
+                        failed_bytes = {}
+                        for path in [directory / "0/U", directory / f"{iterations}/U", *directory.glob("processor*/**/U")]:
                             with path.open("a") as stream:
                                 stream.write("\n// FAILED_INIT\n")
-                            self.failed_bytes[path.relative_to(directory)] = path.read_bytes()
-                        self.failed_bytes[seed_coeff.relative_to(directory)] = seed_coeff.read_bytes()
+                            failed_bytes[path.relative_to(directory)] = path.read_bytes()
+                        failed_bytes[seed_coeff.relative_to(directory)] = seed_coeff.read_bytes()
+                        for processor in directory.glob("processor*"):
+                            coeff = processor / "postProcessing/forceCoeffs1/0/coefficient.dat"
+                            coeff.parent.mkdir(parents=True)
+                            coeff.write_bytes(b"failed rank-local force history")
+                            failed_bytes[coeff.relative_to(directory)] = coeff.read_bytes()
+                        if outer:
+                            self.failed_outer_passes.append(failed_bytes)
+                        else:
+                            self.failed_bytes = failed_bytes
                         if retained_collision:
                             retained = directory / pipeline.STEADY_INITIALIZATION_EVIDENCE_DIR / "processor0"
                             retained.mkdir(parents=True)
                             (retained / "original").write_bytes(b"earlier retained evidence")
-                        if init_failure == "watchdog":
+                        if failure == "watchdog":
                             pipeline.write_divergence_condemnation(directory, "fixture watchdog divergence")
                             return RunResult(command, 143, "typed watchdog stop\n")
-                        code = -signal.SIGFPE if init_failure == "sigfpe" else 136
+                        if failure == "rank-sigfpe":
+                            return _native_solver_exit(directory, app, monitored=monitor is not None)
+                        if failure == "material":
+                            return RunResult(command, -signal.SIGFPE,
+                                             "attempt to use janafThermo<EquationOfState> out of temperature range 200 -> 6000; T = -1")
+                        if failure == "timeout":
+                            pipeline.write_divergence_condemnation(directory, "stale watchdog")
+                            return RunResult(command, 124, "initializer timed out", timed_out=True)
+                        code = -signal.SIGFPE if failure == "sigfpe" else 136
                         return RunResult(command, code, "initializer exited\n")
-                    return RunResult(command, 0, "SIMPLE solution converged in 600 iterations\n")
+                    return RunResult(command, 0, f"SIMPLE solution converged in {iterations - start_iteration} iterations\n")
 
                 assert entry(directory, "application") == "pimpleFoam"
                 start = pipeline._latest_time(directory)
                 first_pass = not pipeline._coeff_files(directory)
                 if first_pass:
-                    expected_start = 0.0 if directory.name == "transient_a0" and init_failure else 600.0
+                    expected_start = 0.0 if directory.name == "transient_a0" and (init_failure or outer_failure) else 600.0
                     assert start == expected_start
                     assert b"POTENTIAL_" in (pipeline._latest_time_dir(directory) / "U").read_bytes()
                     assert not pipeline._coeff_files(directory), "SIMPLE force history leaked into URANS"
@@ -570,10 +681,18 @@ def _precalc_march_journey(
     runner = BudgetedRunner(inner, 5 if sparse_frames else 60)
 
     def run(**kwargs):
+        observer = kwargs.pop("phase_progress", None)
+
+        def phase(phase, aoa, *args, **details):
+            inner.angle = 0 if aoa == 6.0 else 1
+            if observer is not None:
+                observer(phase, aoa, *args, **details)
+
         return solve_polar_marched(
             polar_dir, mesh_dir, airfoil, 0.1, 25.0, FluidProperties(), RoughnessParams(),
             MeshParams(), profile, pipeline.get_mesher("blockmesh-cgrid"), runner,
-            [6.0, 7.0], n_proc=2, render_images=False, rans_max_iterations=50, **kwargs,
+            [6.0, 7.0], n_proc=2, render_images=False, rans_max_iterations=50,
+            phase_progress=phase, **kwargs,
         )
 
     return SimpleNamespace(
@@ -586,35 +705,46 @@ def _precalc_march_journey(
     pytest.param(None, id="successful-initializers"),
     pytest.param("watchdog", id="watchdog-fallback"),
     pytest.param("sigfpe", id="sigfpe-fallback"),
+    pytest.param("rank-sigfpe", id="native-rank-sigfpe-fallback"),
 ])
+@pytest.mark.parametrize("fidelity", ["precalc", "full"])
 def test_default_precalc_march_launches_real_per_angle_transients_and_archives(
-    tmp_path, monkeypatch, naca0012_selig_text, init_failure,
+    tmp_path, monkeypatch, naca0012_selig_text, init_failure, fidelity,
 ):
     from airfoilfoam.evidence_store import verify_local_archive_manifest_members
 
-    journey = _precalc_march_journey(tmp_path, monkeypatch, naca0012_selig_text, init_failure=init_failure)
+    journey = _precalc_march_journey(
+        tmp_path, monkeypatch, naca0012_selig_text, init_failure=init_failure, fidelity=fidelity,
+    )
     result = journey.run()
-    assert journey.inner.initializers == [("transient_a0", 600), ("transient_a1", 600)]
+    assert journey.inner.initializers == (
+        [("transient_a0", 600), ("transient_a1", 600)] if fidelity == "precalc"
+        else [("polar", 50), ("transient_a0", 600), ("polar", 100), ("transient_a1", 600)]
+    )
     assert len(result.points) == len(result.attempts) == 2
     assert journey.profile.model_dump(mode="json") == journey.original
     for index, item in enumerate(result.attempts):
         outcome = item.outcome
         assert outcome.error is None, outcome.error
-        assert outcome.converged and outcome.unsteady and outcome.fidelity == "urans_precalc"
+        assert outcome.converged and outcome.unsteady and outcome.fidelity == f"urans_{fidelity}"
         assert outcome.cl == pytest.approx(0.47 + 0.02 * index, abs=0.01)
         assert outcome.steady_history is None
         assert outcome.frame_track is not None
-        # The raw time-span/period ratio can round just below three; the
-        # integer certificate and per-cycle evidence checks below stay strict.
-        assert outcome.frame_track.periods_retained >= 3 - 1e-10
+        # Preserve the distinct full-tier seven-period integration target and
+        # its existing five-clean-cycle publication certificate.
+        assert pipeline.apply_urans_fidelity(journey.profile).urans_min_periods == (3 if fidelity == "precalc" else 7)
+        # The floating time-span/period ratio may round just below the floor;
+        # the integer certificate and per-cycle evidence checks stay strict.
+        required_cycles = 3 if fidelity == "precalc" else 5
+        assert outcome.frame_track.periods_retained >= required_cycles - 1e-10
         certificate = outcome.urans_cycle_certificate
         assert certificate is not None and certificate.certified
-        assert certificate.required_clean_cycles == 3 and certificate.terminal_clean_cycles >= 3
+        assert certificate.required_clean_cycles == required_cycles and certificate.terminal_clean_cycles >= required_cycles
         selected = [cycle for cycle in certificate.cycles if cycle.disposition.value == "selected"]
-        assert len(selected) >= 3
+        assert len(selected) >= required_cycles
         assert all(cycle.coefficient_samples >= 20 and cycle.field_frames >= 20 for cycle in selected)
         slug = f"transient_a{index}"
-        calls = [call for call in journey.inner.solves if call[0] == slug]
+        calls = [call for angle, call in zip(journey.inner.solve_angles, journey.inner.solves) if angle == index]
         assert any(call[1] == "pimpleFoam" for call in calls)
         assert outcome.solver_active_seconds == sum(call[2] for call in calls)
         assert outcome.solver_budget.limit_seconds == 60 and not outcome.solver_budget.exhausted
@@ -649,6 +779,109 @@ def test_default_precalc_march_launches_real_per_angle_transients_and_archives(
         assert (journey.mesh_dir / "constant/polyMesh" / name).read_bytes() == content
 
 
+@pytest.mark.parametrize("failure", [
+    "sigfpe", "rank-sigfpe", "watchdog", "recovered-sigfpe", "recovered-rank-sigfpe",
+])
+def test_precise_march_outer_numerical_failure_reaches_urans_without_repeating_seed(
+    tmp_path, monkeypatch, naca0012_selig_text, failure,
+):
+    """Run the real precise marcher through fallback, grading and nested archives."""
+    from airfoilfoam.evidence_store import extract_verified_evidence_archive
+
+    journey = _precalc_march_journey(
+        tmp_path, monkeypatch, naca0012_selig_text,
+        fidelity="full", outer_failure=failure,
+    )
+    result = journey.run()
+    recovered = failure.startswith("recovered-")
+    assert journey.inner.initializers == [
+        ("polar", 50), ("polar", 50),  # Existing single upwind retry.
+        ("polar", 100 if recovered else 50), ("transient_a1", 600),
+    ]
+    assert not any(slug == "transient_a0" and app == "simpleFoam"
+                   for slug, app, *_ in journey.inner.solves)
+    assert journey.profile.model_dump(mode="json") == journey.original
+    assert not result.promoted_to_urans and result.precalc_promotion is None
+    assert len(result.points) == len(result.attempts) == 2
+    for index, item in enumerate(result.attempts):
+        outcome = item.outcome
+        assert outcome.error is None, outcome.error
+        assert outcome.converged and outcome.unsteady and outcome.fidelity == "urans_full"
+        assert outcome.cl == pytest.approx(0.47 + 0.02 * index, abs=0.01)
+        assert outcome.steady_history is None
+        certificate = outcome.urans_cycle_certificate
+        assert certificate is not None and certificate.certified
+        assert pipeline.apply_urans_fidelity(journey.profile).urans_min_periods == 7
+        assert certificate.required_clean_cycles == 5 and certificate.terminal_clean_cycles >= 5
+        selected = [cycle for cycle in certificate.cycles if cycle.disposition.value == "selected"]
+        assert len(selected) >= 5
+        assert all(cycle.coefficient_samples >= 20 and cycle.field_frames >= 20 for cycle in selected)
+        assert outcome.solver_budget.limit_seconds == 60 and not outcome.solver_budget.exhausted
+        calls = [call for angle, call in zip(journey.inner.solve_angles, journey.inner.solves) if angle == index]
+        assert outcome.solver_active_seconds == sum(call[2] for call in calls)
+    assert result.attempts[0].outcome.first_order_fallback
+    assert any("potential-flow seed" in note for note in result.attempts[0].outcome.quality_warnings)
+    evidence = journey.polar_dir / "a0/evidence"
+    outer_manifest = (evidence / "evidence_manifest.json").read_bytes()
+    restored = tmp_path / "restored-precise"
+    extract_verified_evidence_archive(
+        evidence / "engine_evidence.tar.zst", restored,
+        compression="zstd", expected_manifest=outer_manifest,
+    )
+    manifests = list(restored.rglob("failed-pass.manifest.json"))
+    assert len(manifests) == len(journey.inner.failed_outer_passes) == (1 if recovered else 2)
+    for number, (path, expected) in enumerate(zip(manifests, journey.inner.failed_outer_passes)):
+        manifest_bytes = path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+        assert manifest["failedPass"]["accepted"] is False
+        kind = failure.removeprefix("recovered-")
+        assert manifest["failedPass"]["returnCode"] == (-signal.SIGFPE if kind == "sigfpe" else 143 if kind == "watchdog" else 136)
+        failed = tmp_path / f"restored-outer-{number}"
+        extract_verified_evidence_archive(
+            path.with_name("failed-pass.archive.tar.zst"), failed,
+            compression="zstd", expected_manifest=manifest_bytes,
+        )
+        for relative, content in expected.items():
+            assert (failed / "openfoam" / relative).read_bytes() == content
+    for name, content in journey.mesh_bytes.items():
+        assert (journey.mesh_dir / "constant/polyMesh" / name).read_bytes() == content
+
+
+@pytest.mark.parametrize("failure,disposition", [
+    ("mpi136", "infrastructure"), ("timeout", "infrastructure"), ("material", "material_domain"),
+])
+def test_precise_march_outer_non_numerical_failure_cannot_start_transient(
+    tmp_path, monkeypatch, naca0012_selig_text, failure, disposition,
+):
+    journey = _precalc_march_journey(
+        tmp_path, monkeypatch, naca0012_selig_text,
+        fidelity="full", outer_failure=failure,
+    )
+    result = journey.run()
+    rejected = result.attempts[0].outcome
+    assert rejected.error is not None and not rejected.converged
+    assert rejected.failure_disposition.value == disposition
+    assert not rejected.first_order_fallback
+    assert rejected.solver_active_seconds == 2
+    assert not any(slug == "transient_a0" for slug, *_ in journey.inner.solves)
+    assert result.attempts[1].outcome.error is None
+    assert not result.promoted_to_urans and result.precalc_promotion is None
+    assert journey.profile.model_dump(mode="json") == journey.original
+    # A later angle can proceed only after the first angle's raw seed has been
+    # authenticated; inspect that standalone diagnostic archive as well.
+    retained = list((journey.polar_dir / "steady_retry_evidence").glob("*/evidence_manifest.json"))
+    assert len(retained) == 1
+    from airfoilfoam.evidence_store import extract_verified_evidence_archive
+
+    failed = tmp_path / "refused-outer"
+    extract_verified_evidence_archive(
+        retained[0].with_name("engine_evidence.tar.zst"), failed,
+        compression="zstd", expected_manifest=retained[0].read_bytes(),
+    )
+    for relative, content in journey.inner.failed_outer_passes[0].items():
+        assert (failed / "openfoam" / relative).read_bytes() == content
+
+
 @pytest.mark.parametrize("contaminant", [
     pytest.param("600/U", id="root-time"),
     pytest.param("processor0/600/U", id="rank-time"),
@@ -657,12 +890,13 @@ def test_default_precalc_march_launches_real_per_angle_transients_and_archives(
     pytest.param("transient_a0/600/U", id="transient-time"),
     pytest.param("a1/evidence/evidence_manifest.json", id="angle-evidence"),
 ])
+@pytest.mark.parametrize("fidelity", ["precalc", "full"])
 def test_default_precalc_march_refuses_prior_generations_without_mutation(
-    tmp_path, monkeypatch, naca0012_selig_text, contaminant,
+    tmp_path, monkeypatch, naca0012_selig_text, contaminant, fidelity,
 ):
     from airfoilfoam.openfoam.runner import InfrastructureError
 
-    journey = _precalc_march_journey(tmp_path, monkeypatch, naca0012_selig_text)
+    journey = _precalc_march_journey(tmp_path, monkeypatch, naca0012_selig_text, fidelity=fidelity)
     path = journey.polar_dir / contaminant
     path.parent.mkdir(parents=True)
     path.write_bytes(b"prior generation must remain immutable")
@@ -710,13 +944,15 @@ def test_default_precalc_march_refuses_contamination_before_next_angle(
     pytest.param("isolation-collision", id="isolation-collision"),
     pytest.param("sparse-frames", id="sparse-frames"),
 ])
+@pytest.mark.parametrize("fidelity", ["precalc", "full"])
 def test_default_precalc_march_keeps_failed_evidence_ineligible(
-    tmp_path, monkeypatch, naca0012_selig_text, failure,
+    tmp_path, monkeypatch, naca0012_selig_text, failure, fidelity,
 ):
     journey = _precalc_march_journey(
         tmp_path, monkeypatch, naca0012_selig_text,
         init_failure="watchdog" if failure == "isolation-collision" else ("mpi136" if failure == "mpi136" else None),
         retained_collision=failure == "isolation-collision", sparse_frames=failure == "sparse-frames",
+        fidelity=fidelity,
     )
     result = journey.run()
     rejected = result.attempts[0].outcome
@@ -725,10 +961,13 @@ def test_default_precalc_march_keeps_failed_evidence_ineligible(
     if failure != "sparse-frames":
         assert rejected.failure_disposition.value == "infrastructure"
         assert not any(slug == "transient_a0" and app == "pimpleFoam" for slug, app, *_ in journey.inner.solves)
-        assert rejected.solver_active_seconds == 2
+        assert rejected.solver_active_seconds == (2 if fidelity == "precalc" else 4)
         assert result.attempts[1].outcome.error is None  # Next angle has its own initializer.
         for relative, content in journey.inner.failed_bytes.items():
             assert (journey.polar_dir / "transient_a0" / relative).read_bytes() == content
+            if relative.parts[0].startswith("processor"):
+                archived = journey.polar_dir / "a0/evidence/openfoam/transient" / relative
+                assert archived.read_bytes() == content
         if failure == "isolation-collision":
             retained = journey.polar_dir / "transient_a0" / pipeline.STEADY_INITIALIZATION_EVIDENCE_DIR
             assert (retained / "processor0/original").read_bytes() == b"earlier retained evidence"

@@ -141,8 +141,8 @@ class BudgetedRunner(Runner):
                 if n_proc <= 1:
                     result = self.inner.solver(case_dir, app, n_proc, timeout=min(timeout, remaining), restart=restart, monitor=monitor)
                 else:
-                    result = self.inner.run(case_dir, f"mpirun --allow-run-as-root --bind-to none --use-hwthread-cpus -np {n_proc} {app} -parallel",
-                                            timeout=min(timeout, remaining), monitor=monitor)
+                    result = self.inner._parallel_solver(case_dir, app, n_proc,
+                                                         timeout=min(timeout, remaining), monitor=monitor)
             finally:
                 with budget.lock:
                     budget.consumed += max(0.0, time.monotonic() - started)
