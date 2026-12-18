@@ -5678,6 +5678,7 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
 
 
 def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
+    import gzip
     import runpy
 
     module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-obsolete-hz-generation.py"))
@@ -5719,6 +5720,33 @@ def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
     assert "DROP FUNCTION public.hz_retire_90327c7b_report()" in rehearsal
     assert module["OLD"] in rehearsal and module["GENERATION"] in rehearsal
     assert "NOT EXISTS (SELECT FROM progressive_worker_hub_report_links" in rehearsal
+    points = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-obsolete-hz-results.py"))
+    attempt = "12340000-1234-1234-1234-000000000001"
+    other = "12340000-1234-1234-1234-000000000002"
+    shared = "12340000-1234-1234-1234-000000000003"
+    old = "12340000-1234-1234-1234-000000000004"
+    bindings = {job: sample[0]}
+    rows = [(attempt, job, old, job, "t"), (other, job, shared, job, "f")]
+    groups, protected = points["families"](rows, bindings)
+    assert set(groups) == {old} and protected == {shared}
+    for changed in ((other, job, old, job, "f"), (other, fresh, old, job, "t"),
+                    (other, job, old, fresh, "t"), (attempt, job, shared, job, "f")):
+        with pytest.raises(ValueError):
+            points["families"]([rows[0], changed], bindings)
+    args = ([old], groups, bindings, {}, {old: "3" * 64})
+    checked = points["protected_delete"](*args, False)
+    assert checked.endswith("ROLLBACK;\n")
+    assert checked.removesuffix("ROLLBACK;\n") + "COMMIT;\n" == points["protected_delete"](*args, True)
+    assert old in checked and shared not in checked and "DISABLE TRIGGER" not in checked
+    assert "another campaign contributed an attempt" in checked
+    assert "another campaign contributed an artifact" in checked
+    assert "FOR UPDATE OF r SKIP LOCKED" in checked
+    assert "DELETE FROM public.results WHERE id IN (SELECT id FROM pg_temp.removed_points)" in checked
+    assert "DELETE FROM public.sim_jobs" not in checked
+    with pytest.raises(ValueError, match="wrong or incomplete inventory"):
+        manifest = tmp_path / "altered.gz"
+        manifest.write_bytes(gzip.compress(b"incomplete"))
+        points["read"](manifest, points["POINTS"])
     root = tmp_path / "jobs" / job
     current = _write(tmp_path / "jobs" / fresh / "original", b"live calculation")
     fence = tmp_path / "submissions" / job
