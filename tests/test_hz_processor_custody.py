@@ -3170,6 +3170,16 @@ def _post_close_refused(state, expected=None, **kwargs):
     assert state.client.objects == objects
 
 
+def _rank_scratch_call(state, expected=None, **kwargs):
+    call = _post_close_call if state.post_close else _terminal_rank_call
+    return call(state, expected, **kwargs)
+
+
+def _rank_scratch_refused(state, expected=None, **kwargs):
+    refused = _post_close_refused if state.post_close else _terminal_rank_refused
+    return refused(state, expected, **kwargs)
+
+
 def _assert_terminal_rank_effect(state, before, removed):
     after = _inventory_snapshot(state.root)
     assert set(before) - set(after) == set(removed)
@@ -3183,7 +3193,7 @@ def _assert_terminal_rank_effect(state, before, removed):
         else:
             assert current == original, name
     added = set(after) - set(before)
-    assert added == {state.module._INTENT, state.module._DONE, state.module._JOURNAL}
+    assert added == (state.module._POST_MARKERS if state.post_close else state.module._MARKERS)
     assert all(stat.S_ISREG(after[name][0][2]) for name in added)
 
 
@@ -3260,8 +3270,12 @@ def test_post_close_rank_scratch_releases_old_fields_after_ordinary_plan_and_rep
     assert (state.root / state.module._POST_INTENT).is_file()
     assert (state.root / state.module._POST_DONE).is_file()
     assert (state.root / state.module._POST_JOURNAL).is_file()
+    journal = (state.root / state.module._POST_JOURNAL).read_bytes()
+    assert journal[:36] == state.module._POST_JOURNAL_TAG + bytes.fromhex(preview["plan"])
     assert not (state.root / state.module._INTENT).exists()
     assert not (state.root / state.module._DONE).exists()
+    assert not (state.root / state.module._JOURNAL).exists()
+    _assert_terminal_rank_effect(state, before, state.selected)
 
     after = _inventory_snapshot(state.root)
     replay = _post_close_call(state, preview["plan"], readbacks=state.readbacks())
@@ -3269,6 +3283,7 @@ def test_post_close_rank_scratch_releases_old_fields_after_ordinary_plan_and_rep
     assert replay["ordinaryPlanSha256"] == state.ordinary_plan
     assert _inventory_snapshot(state.root) == after
     assert set(before) - set(after) == set(state.selected)
+    assert state.signed()["replayed"] is True
 
 
 @pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
@@ -3287,9 +3302,15 @@ def test_post_close_rank_scratch_keeps_an_only_latest_rank_scratch(terminal_rank
     assert (state.case / "transient_a0/processor0/3/U").is_file()
     result = _post_close_call(state, preview["plan"], readbacks=state.readbacks())
     assert result["state"] == "reclaimed" and result["remainingFiles"] == 0
-    assert _inventory_snapshot(state.root) != before
+    _assert_terminal_rank_effect(state, before, ())
+    assert (state.root / state.module._POST_JOURNAL).read_bytes() == (
+        state.module._POST_JOURNAL_TAG + bytes.fromhex(preview["plan"]))
     assert (state.case / "transient_a0/3/U").is_file()
     assert (state.case / "transient_a0/processor0/3/U").is_file()
+    after = _inventory_snapshot(state.root)
+    replay = _post_close_call(state, preview["plan"], readbacks=state.readbacks())
+    assert replay["replayed"] is True and replay["files"] == replay["remainingFiles"] == 0
+    assert _inventory_snapshot(state.root) == after
 
 
 @pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
@@ -3305,13 +3326,15 @@ def test_post_close_rank_scratch_refuses_an_altered_completed_ordinary_marker(te
     _post_close_refused(state)
 
 
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
 def test_terminal_rank_scratch_requires_the_exact_preview_plan(terminal_rank_pilot):
     state = terminal_rank_pilot
-    preview = _terminal_rank_call(state)
+    preview = _rank_scratch_call(state)
     restored = state.readbacks()
     for expected in (True, 1, "", "0" * 64, preview["plan"].upper(), "../" + preview["plan"]):
-        _terminal_rank_refused(state, expected, readbacks=restored)
-    assert _terminal_rank_call(state)["plan"] == preview["plan"]
+        _rank_scratch_refused(state, expected, readbacks=restored)
+    assert _rank_scratch_call(state)["plan"] == preview["plan"]
 
 
 @pytest.mark.parametrize("terminal_rank_pilot", [{"ranks": 16}], indirect=True)
@@ -3333,13 +3356,15 @@ def test_terminal_rank_scratch_large_selection_keeps_exact_sql_projection_in_bou
     _assert_terminal_rank_effect(state, before, state.selected)
 
 
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
 @pytest.mark.parametrize("fault", ["missing", "empty", "last-missing", "duplicate", "foreign-upload",
                                   "generation", "hash", "size", "boolean-size", "stale", "future", "timestamp"])
 def test_terminal_rank_scratch_requires_exhaustive_fresh_exact_canonical_readback(terminal_rank_pilot, fault):
     from datetime import datetime, timedelta, timezone
 
     state = terminal_rank_pilot
-    plan = _terminal_rank_call(state)
+    plan = _rank_scratch_call(state)
     restored = state.readbacks()
     if fault == "missing":
         restored = None
@@ -3364,7 +3389,7 @@ def test_terminal_rank_scratch_requires_exhaustive_fresh_exact_canonical_readbac
         restored[-1]["verifiedAt"] = (datetime.now(timezone.utc) + delta).isoformat()
     else:
         restored[-1]["verifiedAt"] = "untrusted timestamp"
-    _terminal_rank_refused(state, plan["plan"], readbacks=restored)
+    _rank_scratch_refused(state, plan["plan"], readbacks=restored)
 
 
 @pytest.mark.parametrize("fault", ["missing-intent", "missing-complete", "wrong-plan", "wrong-count",
@@ -3627,10 +3652,21 @@ def test_terminal_rank_scratch_rechecks_protected_testimony_after_final_leaf_rea
 def _interrupted_terminal_rank(state, monkeypatch, when):
     from airfoilfoam.retention import JobRetentionRefused
 
-    plan = _terminal_rank_call(state)
+    plan = _rank_scratch_call(state)
     restored = state.readbacks()
     before = _inventory_snapshot(state.root)
     real_unlink, attempted, removed = os.unlink, [], []
+    real_publish, publications = state.module._publish, []
+    journal_name = state.module._POST_JOURNAL if state.post_close else state.module._JOURNAL
+    done_name = state.module._POST_DONE if state.post_close else state.module._DONE
+
+    def interrupt_publication(descriptor, name, *args, **kwargs):
+        created = real_publish(descriptor, name, *args, **kwargs)
+        if created and ((when == "after-journal" and name == journal_name)
+                        or (when == "after-completion" and name == done_name)):
+            publications.append(name)
+            raise OSError("isolated lost worker after durable scratch publication")
+        return created
 
     def interrupt(name, *args, **kwargs):
         path = Path(os.fsdecode(name))
@@ -3654,10 +3690,15 @@ def _interrupted_terminal_rank(state, monkeypatch, when):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "unlink", interrupt)
+        patch.setattr(state.module, "_publish", interrupt_publication)
         with pytest.raises((ValueError, OSError, JobRetentionRefused)):
-            _terminal_rank_call(state, plan["plan"], readbacks=restored)
-    assert len(attempted) == (2 if when == "before-second" else 1)
-    assert len(removed) == (0 if when == "before-first" else 1)
+            _rank_scratch_call(state, plan["plan"], readbacks=restored)
+    assert len(attempted) == {"before-first": 1, "before-second": 2, "after-first": 1,
+                              "after-journal": 0, "after-completion": len(state.selected)}[when]
+    assert len(removed) == {"before-first": 0, "before-second": 1, "after-first": 1,
+                            "after-journal": 0, "after-completion": len(state.selected)}[when]
+    assert publications == ([journal_name] if when == "after-journal" else
+                            [done_name] if when == "after-completion" else [])
     partial = _inventory_snapshot(state.root)
     assert set(before) - set(partial) == set(removed)
     for name in set(before) & set(partial):
@@ -3666,38 +3707,63 @@ def _interrupted_terminal_rank(state, monkeypatch, when):
     return plan, before, removed
 
 
-@pytest.mark.parametrize("when", ["before-first", "before-second", "after-first"])
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
+@pytest.mark.parametrize("when", ["before-first", "before-second", "after-first", "after-journal", "after-completion"])
 def test_terminal_rank_scratch_interruption_requires_original_intent_and_fresh_replay(terminal_rank_pilot, monkeypatch, when):
     state = terminal_rank_pilot
     plan, before, _ = _interrupted_terminal_rank(state, monkeypatch, when)
-    _terminal_rank_refused(state, plan["plan"], readbacks=None)
-    _terminal_rank_refused(state, "0" * 64, readbacks=state.readbacks())
-    result = _terminal_rank_call(state, plan["plan"], readbacks=state.readbacks())
+    _rank_scratch_refused(state, plan["plan"], readbacks=None)
+    _rank_scratch_refused(state, "0" * 64, readbacks=state.readbacks())
+    result = _rank_scratch_call(state, plan["plan"], readbacks=state.readbacks())
     assert result["plan"] == plan["plan"]
+    assert result["state"] == "reclaimed" and result["replayed"] is True
+    assert result["remainingFiles"] == 0 and result["files"] == len(state.selected)
     _assert_terminal_rank_effect(state, before, state.selected)
     after = _inventory_snapshot(state.root)
-    assert _terminal_rank_call(state, plan["plan"], readbacks=state.readbacks())["plan"] == plan["plan"]
+    assert _rank_scratch_call(state, plan["plan"], readbacks=state.readbacks())["plan"] == plan["plan"]
     assert _inventory_snapshot(state.root) == after
 
 
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
 @pytest.mark.parametrize("fault", ["rehashed-intent", "noncanonical-intent", "torn-journal", "reappeared",
-                                  "remaining-bytes", "manifest"])
+                                  "remaining-bytes", "manifest", "missing-journal", "crossed-journal",
+                                  "journal-suffix", "journal-name-bound", "journal-tag"])
 def test_terminal_rank_scratch_interrupted_replay_cannot_absorb_changed_or_unowned_state(terminal_rank_pilot, monkeypatch, fault):
     state = terminal_rank_pilot
     preview, before, removed = _interrupted_terminal_rank(state, monkeypatch, "before-second")
     expected = preview["plan"]
+    intent_name = state.module._POST_INTENT if state.post_close else state.module._INTENT
+    journal_name = state.module._POST_JOURNAL if state.post_close else state.module._JOURNAL
+    done_name = state.module._POST_DONE if state.post_close else state.module._DONE
     if fault == "rehashed-intent":
-        path = state.root / state.module._INTENT
+        path = state.root / intent_name
         value = json.loads(path.read_bytes())
         value["payload"]["files"][-1]["sha256"] = "0" * 64
         expected = value["plan"] = _sha(json.dumps(value["payload"], sort_keys=True, separators=(",", ":")).encode())
         state.record(path, value)
     elif fault == "noncanonical-intent":
-        path = state.root / state.module._INTENT
+        path = state.root / intent_name
         path.write_bytes(path.read_bytes() + b"\n")
     elif fault == "torn-journal":
-        path = state.root / state.module._JOURNAL
+        path = state.root / journal_name
         path.write_bytes(path.read_bytes()[:-1])
+    elif fault == "missing-journal":
+        (state.root / journal_name).unlink()
+    elif fault in {"crossed-journal", "journal-suffix", "journal-name-bound"}:
+        if fault == "crossed-journal":
+            destination = state.module._JOURNAL if state.post_close else state.module._POST_JOURNAL
+        elif fault == "journal-suffix":
+            destination = journal_name.removesuffix(".bin") + ".json"
+        else:
+            destination = journal_name.removesuffix(".bin") + "." + "x" * (254 - len(journal_name)) + ".bin"
+            assert len(destination) == 255
+        (state.root / journal_name).rename(state.root / destination)
+    elif fault == "journal-tag":
+        path = state.root / journal_name
+        other_tag = b"HTS1" if state.post_close else state.module._POST_JOURNAL_TAG
+        path.write_bytes(other_tag + path.read_bytes()[4:])
     elif fault == "reappeared":
         state.write(state.root / removed[0], state.selected[removed[0]])
     else:
@@ -3705,6 +3771,6 @@ def test_terminal_rank_scratch_interrupted_replay_cannot_absorb_changed_or_unown
                 state.root / state.proofs[-1]["directory"] / "evidence_manifest.json")
         raw = path.read_bytes()
         path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
-    _terminal_rank_refused(state, expected, readbacks=state.readbacks())
-    assert not (state.root / state.module._DONE).exists()
+    _rank_scratch_refused(state, expected, readbacks=state.readbacks())
+    assert not (state.root / done_name).exists()
     assert set(before) - set(_inventory_snapshot(state.root)) == (set() if fault == "reappeared" else set(removed))

@@ -773,6 +773,9 @@ class _Journal:
 
     def __init__(self, descriptor, plan, rows, apply, path_check, *, journal_name=_JOURNAL,
                  journal_tag=b"HTS1"):
+        _require((journal_name, journal_tag) in ((_JOURNAL, b"HTS1"),
+                                                (_POST_JOURNAL, _POST_JOURNAL_TAG)),
+                 "invalid terminal scratch journal scope")
         self.root, self.rows, self.apply = descriptor, rows, apply
         self.name = journal_name
         self.done, self.pending, self.descriptor = 0, False, None
@@ -781,7 +784,9 @@ class _Journal:
         maximum = _HEADER + 2 * len(rows) * _RECORD.size
         raw, row = _read_metadata(descriptor, self.name, maximum)
         if raw is None and apply:
-            self.created = _publish(descriptor, self.name, header, path_check)
+            # Keep each format bound to its exact filename. The post-close
+            # journal must not inherit the sibling operation's marker set.
+            self.created = _publish(descriptor, self.name, header, path_check, {self.name})
             raw, row = _read_metadata(descriptor, self.name, maximum)
         self.chain = hashlib.sha256(header).digest()
         if raw is None:

@@ -22,6 +22,7 @@ import {
 } from "@aerodb/db";
 import { EngineError, OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
 import {
   type ClosedProgressiveBackend,
@@ -72,6 +73,30 @@ const tableDefinitions = [
   "sync_api_settings(id int,remote_solver_registered_id uuid,remote_solver_auth_token text,upstream_base_url text,instance_id uuid NOT NULL)",
   "sync_sweep_promises(id uuid,source_base_url text,registered_solver_id uuid)",
 ];
+
+/** The rank proof reads typed ownership columns. Keep this isolated fixture's
+ * old compact tables compatible with the real schema without changing the
+ * positional INSERTs used by the ordinary-retention fixtures above. */
+async function prepareRankReferenceTables(db: DB) {
+  for (const [table, columns] of Object.entries({
+    results: "engine_job_id text,engine_case_slug text,frame_track jsonb,steady_history jsonb,frame_track_archive_id uuid,steady_history_archive_id uuid,frame_track_subtree_id uuid,steady_history_subtree_id uuid",
+    result_attempts: "evidence_archive_id uuid,evidence_storage_event_id uuid",
+    solver_evidence_artifacts: "sim_job_id uuid,engine_case_slug text,engine_url text",
+    field_render_cache: "id uuid,result_id uuid,engine_url text,params jsonb",
+    remote_asset_references: "id uuid,remote_render_url text",
+    result_media_blobs: "object_key text",
+    progressive_worker_reports: "sequence bigint,report jsonb",
+    sim_urans_requests: "id uuid,sim_job_id uuid,continue_from_result_attempt_id uuid",
+    sim_urans_verify_queue: "id uuid,sim_job_id uuid,precalc_result_id uuid,verify_result_id uuid,precalc_result_attempt_id uuid",
+    sim_precalc_obligation_attempts: "id uuid,sim_job_id uuid",
+  })) {
+    await db.execute(sql`ALTER TABLE ${sql.identifier(table)} ${sql.join(columns.split(",").map(column =>
+      sql`ADD COLUMN IF NOT EXISTS ${sql.raw(column)}`),sql`, `)}`);
+  }
+  for (const table of ["progressive_worker_archive_deliveries","progressive_worker_delivery_failures",
+    "progressive_worker_delivery_points","progressive_worker_delivery_order"])
+    await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)}) ON COMMIT DROP`);
+}
 
 async function insertWorkerSettings(db: DB, upstreamBaseUrl = root) {
   await db.execute(sql`INSERT INTO sync_api_settings
@@ -1322,6 +1347,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
       expect(routes).toHaveLength(readsBeforePause);
       await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
       const stalePreview=await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      if ("terminalRanks" in stalePreview || "postCloseRanks" in stalePreview)
+        throw new Error("Expected an ordinary retention preview");
       expect(stalePreview.registeredTerminalPromiseSha256).toMatch(/^[a-f0-9]{64}$/);
       const bound={...pinned,expectedRegisteredStopSha256:stalePreview.registeredTerminalPromiseSha256!};
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/pinned read-only proof/);
@@ -1354,6 +1381,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         expect(applied).toBe(0);
       }
       const settled=await closedProgressiveJob(db,backend,id,bound);
+      if ("terminalRanks" in settled || "postCloseRanks" in settled)
+        throw new Error("Expected an ordinary retention result");
       expect(settled.settled).toBe(true);
       expect(settled.registeredTerminalPromise).toMatchObject({promiseId,executionId:id,solverId:solver,receivedSequence:1,
         assignmentSignature:envelope.contentSignature,stoppedReportSignature:sha("report"),promiseState:"cancelled"});
@@ -1364,6 +1393,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
       await expect(closedProgressiveJob(db,backend,id,{...bound,inspect:true,verifyCompleted:true})).rejects.toThrow(/active ownership/);
       hubSequence=1;
       const after = await closedProgressiveJob(db,backend,id,{...bound,inspect:true,verifyCompleted:true});
+      if ("terminalRanks" in after || "postCloseRanks" in after)
+        throw new Error("Expected an ordinary completed retention replay");
       expect(after.registeredTerminalPromiseSha256).toBe(stalePreview.registeredTerminalPromiseSha256);
       expect(after.plan.preservedSolver).toEqual(kept);
       expect(after).not.toHaveProperty("terminalRanks");
@@ -1395,6 +1426,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)}) ON COMMIT DROP`);
         await db.execute(sql`ALTER TABLE result_attempts ADD evidence_archive_id uuid,ADD evidence_storage_event_id uuid`);
         await db.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD sequence bigint`);
+        await prepareRankReferenceTables(db);
         await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
           SELECT e.id,e.result_attempt_id,e.archive_id,e.action,e.completed,e.app_readback_at,e.created_at,
             attempt_evidence_expand_receipt(e.verification,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS verification
@@ -1468,6 +1500,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         const completedSiblingOptions = {...bound,inspect:true,verifyCompleted:true};
         const checkpointReadsBefore = checkpointReads.length, downloadsBeforeReplay = downloads;
         const siblingReplay = await closedProgressiveJob(db,backend,id,completedSiblingOptions);
+        if ("terminalRanks" in siblingReplay || "postCloseRanks" in siblingReplay)
+          throw new Error("Expected an ordinary completed sibling replay");
         expect(siblingReplay).toMatchObject({points:after.points,scientificSha256:after.scientificSha256,
           mediaSha256:after.mediaSha256,registeredTerminalPromise:after.registeredTerminalPromise,
           registeredTerminalPromiseSha256:after.registeredTerminalPromiseSha256,settled:false});
@@ -1590,6 +1624,120 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
           await db.execute(storage.remove);
         }
+        // Absolute paths retain their directory owner even when every typed
+        // result/attempt pointer is foreign or dangling. URLs and /files/
+        // aliases are read contracts too; they cannot be scoped by those FKs.
+        const foreignOwner = randomUUID(), foreignResult = randomUUID(), foreignAttempt = randomUUID();
+        const foreignPath = `jobs/${foreignOwner}/cases/foil/a0/evidence/manifest.json`;
+        const absoluteRank = `jobs/${id}/files/${rankPrefixes[0]}999/U`;
+        const foreignMedia = randomUUID();
+        await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key)
+          VALUES(${foreignMedia},${foreignResult},${foreignAttempt},${absoluteRank})`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/Keep-set|unbound path-owned media|references/i);
+        await db.execute(sql`DELETE FROM result_media WHERE id=${foreignMedia}`);
+        for (const reference of [
+          {insert:sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,engine_url)
+              VALUES(${randomUUID()},${foreignResult},${foreignAttempt},${foreignPath},${"https://engine.example/"+absoluteRank})`,
+            remove:sql`DELETE FROM result_media WHERE storage_key=${foreignPath}`},
+          {insert:sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,sim_job_id,engine_job_id,storage_key,metadata)
+              VALUES(${randomUUID()},'manifest',${foreignResult},${foreignAttempt},${foreignOwner},${foreignOwner},${absoluteRank},'{}'::jsonb)`,
+            remove:sql`DELETE FROM solver_evidence_artifacts WHERE storage_key=${absoluteRank}`},
+          {insert:sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,engine_job_id,storage_key,metadata)
+              VALUES(${randomUUID()},'manifest',${foreignResult},${foreignAttempt},${foreignOwner},${foreignPath},
+                ${JSON.stringify({evidenceBase:absoluteRank})}::jsonb)`,
+            remove:sql`DELETE FROM solver_evidence_artifacts WHERE storage_key=${foreignPath}`},
+          {insert:sql`INSERT INTO field_render_cache(storage_key,engine_url)
+              VALUES(${foreignPath},${"https://engine.example/"+absoluteRank})`,
+            remove:sql`DELETE FROM field_render_cache WHERE storage_key=${foreignPath}`},
+          {insert:sql`INSERT INTO remote_asset_references(local_row_id,local_storage_key)
+              VALUES(${randomUUID()},${`jobs/${foreignOwner}/../${id}/${rankPrefixes[0]}999/U`})`,
+            remove:sql`DELETE FROM remote_asset_references WHERE local_storage_key=${`jobs/${foreignOwner}/../${id}/${rankPrefixes[0]}999/U`}`},
+        ]) {
+          await db.execute(reference.insert);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+          await db.execute(reference.remove);
+        }
+        // A relative file in another job is not a reference to this directory.
+        // It must not be assigned to this job merely because the slugs agree.
+        const relativeArtifact = randomUUID();
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,sim_job_id,engine_job_id,storage_key,metadata)
+          VALUES(${relativeArtifact},'manifest',${foreignResult},${foreignAttempt},${foreignOwner},${foreignOwner},${rankPrefixes[0]+"999/U"},'{}'::jsonb)`);
+        expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true})).toMatchObject({terminalRanks:true,settled:false});
+        expect(rankApplied).toBe(0);
+        await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE id=${relativeArtifact}`);
+
+        for (const request of [
+          {parent_job_id:id,request_payload:{}},
+          {parent_job_id:null,request_payload:{engineRequest:{continue_from:{engine_job_id:id,case_slug:"foil"}}}},
+          {parent_job_id:null,request_payload:{remoteProgressiveExecution:{request:{continue_from:{engine_job_id:id,case_slug:"foil"}}}}},
+        ]) {
+          const shared = randomUUID();
+          await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id,parent_job_id,request_payload)
+            VALUES(${shared},'cancelled',${shared},${request.parent_job_id}::uuid,${JSON.stringify(request.request_payload)}::jsonb)`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/shared|continuation|ownership/i);
+          await db.execute(sql`DELETE FROM sim_jobs WHERE id=${shared}`);
+        }
+        const sharedEngine = randomUUID();
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id) VALUES(${sharedEngine},'cancelled',${id})`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/shared|ownership/i);
+        await db.execute(sql`DELETE FROM sim_jobs WHERE id=${sharedEngine}`);
+
+        // A newly registered FK owner is not silently omitted when it is not
+        // one of the source-owned read contracts enumerated by retention.
+        await db.execute(sql`CREATE TEMP TABLE rank_extra_reader(source_job_id uuid REFERENCES sim_jobs(id)) ON COMMIT DROP`);
+        await db.execute(sql`INSERT INTO rank_extra_reader VALUES(${id})`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM rank_extra_reader WHERE source_job_id=${id}`);
+
+        const readerCatalogue = "rank-catalogue:"+randomUUID(), downloadsBeforeBoundedRefusal = downloads;
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id)
+          SELECT gen_random_uuid(),'cancelled',${readerCatalogue} FROM generate_series(1,4097)`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeBoundedRefusal);
+        await db.execute(sql`DELETE FROM sim_jobs WHERE engine_job_id=${readerCatalogue}`);
+
+        // Missing reverse indexes must stop before unrelated report payloads
+        // are fetched; LIMIT after a JSON predicate would not bound that work.
+        const reportOwner = randomUUID();
+        await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,report)
+          SELECT ${reportOwner}::uuid,sequence,'{}'::jsonb FROM generate_series(1,4097) sequence`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/progressive_worker_reports needs a reverse index/i);
+        await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${reportOwner}`);
+
+        duringRankPreview = async () => {
+          duringRankPreview = undefined;
+          await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,storage_key,metadata)
+            VALUES(${randomUUID()},'manifest',${absoluteRank},'{}'::jsonb)`);
+        };
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+        await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE storage_key=${absoluteRank}`);
+
+        // Change an exact dependency after discovery but before its row lock.
+        // Updating the row changes its tuple identity; a partial lock/read must
+        // fail, even though the earlier ordinary and rank previews passed.
+        const raceArtifact = randomUUID();
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,engine_job_id,storage_key,metadata)
+          VALUES(${raceArtifact},'diagnostic',${id},${`jobs/${id}/cases/foil/a0/lock-probe.json`},'{}'::jsonb)`);
+        const executor = Object.getPrototypeOf(db) as {execute: DB["execute"]};
+        const originalExecute = executor.execute;
+        const dialect = new PgDialect();
+        let changedAtLock = false;
+        const executeSpy = vi.spyOn(executor,"execute");
+        executeSpy.mockImplementation((async function(this: DB, query: Parameters<DB["execute"]>[0]) {
+          const text = typeof query === "string" ? query : dialect.sqlToQuery(query.getSQL()).sql;
+          if (!changedAtLock && text.includes('FROM "solver_evidence_artifacts" r WHERE r.ctid IN') && text.includes("FOR UPDATE OF r")) {
+            changedAtLock = true;
+            await originalExecute.call(this,sql`UPDATE solver_evidence_artifacts SET storage_key=${absoluteRank} WHERE id=${raceArtifact}`);
+          }
+          return originalExecute.call(this,query);
+        }) as DB["execute"]);
+        try {
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references changed during readback|references changed during lock recheck/i);
+          expect(changedAtLock).toBe(true);
+        } finally {
+          executeSpy.mockRestore();
+          await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE id=${raceArtifact}`);
+        }
         // A newly registered reader after native preview still fences apply.
         duringRankPreview = async () => {
           duringRankPreview = undefined;
@@ -1682,6 +1830,7 @@ it("releases post-close ranks only after the completed ordinary receipt and inde
     await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver},'cancelled')`);
     const id = randomUUID();
     const [point] = await fixture(db, id, 1);
+    await prepareRankReferenceTables(db);
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
     await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
       evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE id=${point!.attempt}`);
