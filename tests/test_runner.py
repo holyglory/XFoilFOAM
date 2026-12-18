@@ -233,11 +233,19 @@ def native_rank_runner(tmp_path, monkeypatch):
                 peer.settimeout(1)
                 rank_index = command.index("rank")
                 peer.connect(command[rank_index + 1])
-                peer.send(b'{"launch":"' + command[rank_index + 2].encode() + b'","rank":1}')
+                (root / "spoof-peer-connected").touch()
+                stage = "send"
                 try:
-                    peer.recv(4096)
-                except OSError:
-                    pass
+                    hello = b'{"launch":"' + command[rank_index + 2].encode() + b'","rank":1}'
+                    assert peer.send(hello) == len(hello)
+                    stage = "receive"
+                    assert peer.recv(4096) == b"", "Spoof peer received an authorization response"
+                    rejection = "receive:eof"
+                except (BrokenPipeError, ConnectionResetError) as error:
+                    # Identity rejection may close the socket before send or recv.
+                    # Timeouts and unrelated socket errors must still fail.
+                    rejection = f"{stage}:{type(error).__name__}"
+                (root / "spoof-peer-rejected").write_text(rejection)
             sys.exit(136)
         children = []
         try:
@@ -377,6 +385,13 @@ def test_native_mpi_rejects_text_status_spoofing_and_interruption(native_rank_ru
     assert "Floating point exception" in result.stdout  # Same tempting diagnostic in every case.
     assert result.returncode == (0 if mode in {"healthy", "caught"} and launcher == "normal" else
                                  128 + signal.SIGTERM if launcher == "interrupted" else 136)
+    if launcher == "spoof-peer":
+        assert not result.timed_out
+        assert (tmp_path / "spoof-peer-connected").exists()
+        assert (tmp_path / "spoof-peer-rejected").read_text() in {
+            "send:BrokenPipeError", "send:ConnectionResetError",
+            "receive:BrokenPipeError", "receive:ConnectionResetError", "receive:eof",
+        }
     if result.ok:
         assert "inert reconstructPar" in result.stdout
 
