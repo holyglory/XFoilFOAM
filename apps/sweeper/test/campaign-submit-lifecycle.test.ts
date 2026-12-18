@@ -41,6 +41,9 @@ import {
   onResultIngestedWithAutomaticPrecalcHandoff,
   outputProfiles,
   pauseCampaign,
+  progressiveCfdAttempts,
+  progressiveCfdExecutionStops,
+  progressiveCfdUnits,
   probeCampaignCompletion,
   recordPrecalcObligationSubmission,
   recomputeProgressForCampaign,
@@ -92,6 +95,7 @@ import {
 import { ensureSimulationPresetRevision } from "@aerodb/db/simulation-setup";
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../src/build-request";
 import { composeProgressiveCfdJob } from "../src/progressive-cfd-jobs";
+import { claimAoas } from "../src/claim";
 import { recoverProgressiveSubmissions } from "../src/progressive-submission";
 import { progressivePredictionFixture } from "../../../packages/db/test-support/progressive-prediction";
 import {
@@ -315,11 +319,12 @@ async function progressiveSubmissionFixture(campaignId: string) {
   });
   expect(leases.length).toBeGreaterThan(0);
   expect(leases.every((lease) => lease.campaignId === campaignId)).toBe(true);
-  return composeProgressiveCfdJob(db, leases, {
+  const composed = await composeProgressiveCfdJob(db, leases, {
     cpuSlots: 1,
     meshRecoveryVersion: 2,
     solverBudgetVersion: 2,
   });
+  return { ...composed, leases };
 }
 
 let readySweeperState: typeof sweeperState.$inferSelect | null = null;
@@ -706,6 +711,169 @@ describe("campaign compose→submit lifecycle boundary", () => {
     expect(
       claims.every((row) => row.status === "pending" && row.simJobId === null),
     ).toBe(true);
+  }, 120000);
+
+  it("keeps progressive batch retry claims tied to each exact live unit and token", async () => {
+    const campaignId = await launch("bulk-progressive-retry", 18.1371);
+    const original = await progressiveSubmissionFixture(campaignId);
+    expect(original.leases.length).toBeGreaterThan(1);
+    const before = await db
+      .select()
+      .from(results)
+      .where(eq(results.simJobId, original.jobId));
+    const [previousJob] = await db
+      .select()
+      .from(simJobs)
+      .where(eq(simJobs.id, original.jobId));
+    await db
+      .update(simJobs)
+      .set({
+        status: "failed",
+        engineState: "failed",
+        engineJobId: original.jobId,
+        ingestedAt: new Date(),
+        finishedAt: new Date(),
+      })
+      .where(eq(simJobs.id, original.jobId));
+    await db.insert(progressiveCfdExecutionStops).values({
+      simJobId: original.jobId,
+      engineJobId: original.jobId,
+      epochId: original.leases[0].epochId,
+      proof: { execution_stopped: true, fixture: "batch claim ownership" },
+      proofSignature: "d".repeat(64),
+      observedAt: new Date(),
+    });
+    await db
+      .update(progressiveCfdAttempts)
+      .set({
+        outcome: "failed",
+        finishedAt: new Date(),
+      })
+      .where(eq(progressiveCfdAttempts.simJobId, original.jobId));
+    await db
+      .update(progressiveCfdUnits)
+      .set({
+        state: "pending",
+        leaseToken: null,
+        leaseOwner: null,
+        leaseUntil: null,
+      })
+      .where(
+        inArray(
+          progressiveCfdUnits.id,
+          original.leases.map((lease) => lease.id),
+        ),
+      );
+    await db
+      .update(results)
+      .set({ status: "failed" })
+      .where(eq(results.simJobId, original.jobId));
+    const leases = await claimProgressiveCfdBatch(db, {
+      owner: PREFIX,
+      leaseSeconds: 120,
+      solverBudgetVersion: 2,
+    });
+    expect(leases.map((lease) => lease.id).sort()).toEqual(
+      original.leases.map((lease) => lease.id).sort(),
+    );
+    const [probe] = await db
+      .insert(simJobs)
+      .values({
+        airfoilId,
+        bcIds: previousJob.bcIds,
+        simulationPresetRevisionId: previousJob.simulationPresetRevisionId,
+        campaignId,
+        referenceChordM: previousJob.referenceChordM,
+        wave: 1,
+        status: "pending",
+      })
+      .returning({ id: simJobs.id });
+    for (const invalid of [
+      "missing",
+      "wrong-token",
+      "wrong-unit",
+      "expired",
+      "cancelled",
+    ] as const) {
+      const rollback = new Error(`rollback ${invalid} claim probe`);
+      await expect(
+        db.transaction(async (tx) => {
+          const claimedUnits = leases.map((lease) => ({ ...lease }));
+          if (invalid === "missing") claimedUnits.shift();
+          if (invalid === "wrong-token")
+            claimedUnits[0].token = leases[1].token;
+          if (invalid === "wrong-unit") claimedUnits[0].id = leases[1].id;
+          if (invalid === "expired")
+            await tx
+              .update(progressiveCfdUnits)
+              .set({
+                leaseUntil: new Date(Date.now() - 1000),
+              })
+              .where(eq(progressiveCfdUnits.id, leases[0].id));
+          if (invalid === "cancelled")
+            await tx
+              .update(progressiveCfdUnits)
+              .set({
+                state: "cancelled",
+                leaseToken: null,
+                leaseOwner: null,
+                leaseUntil: null,
+              })
+              .where(eq(progressiveCfdUnits.id, leases[0].id));
+          expect(
+            await claimAoas(
+              tx,
+              airfoilId,
+              previousJob.bcIds![0],
+              previousJob.simulationPresetRevisionId!,
+              leases.map((lease) => lease.alpha),
+              probe.id,
+              claimedUnits,
+            ),
+          ).toEqual(leases.slice(1).map((lease) => lease.alpha));
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+    }
+    await db.delete(simJobs).where(eq(simJobs.id, probe.id));
+    const successor = await composeProgressiveCfdJob(db, leases, {
+      cpuSlots: 1,
+      meshRecoveryVersion: 2,
+      solverBudgetVersion: 2,
+    });
+    const after = await db
+      .select()
+      .from(results)
+      .where(eq(results.simJobId, successor.jobId));
+    expect(after.map((row) => row.id).sort()).toEqual(
+      before.map((row) => row.id).sort(),
+    );
+    expect(after.every((row) => row.status === "queued")).toBe(true);
+    const attempts = await db
+      .select()
+      .from(progressiveCfdAttempts)
+      .where(
+        inArray(
+          progressiveCfdAttempts.token,
+          leases.map((lease) => lease.token),
+        ),
+      );
+    expect(attempts).toHaveLength(leases.length);
+    expect(
+      attempts.every(
+        (attempt) =>
+          attempt.simJobId === successor.jobId &&
+          attempt.executionRecipeId != null,
+      ),
+    ).toBe(true);
+    const previous = await db
+      .select()
+      .from(progressiveCfdAttempts)
+      .where(eq(progressiveCfdAttempts.simJobId, original.jobId));
+    expect(previous).toHaveLength(original.leases.length);
+    expect(previous.every((attempt) => attempt.outcome === "failed")).toBe(
+      true,
+    );
   }, 120000);
 
   it("persists progressive RANS compensation and holds execution ownership when pause commits during submit", async () => {

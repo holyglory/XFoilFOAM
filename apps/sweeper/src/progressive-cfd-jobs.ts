@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { progressiveSolverIsTransient } from "@aerodb/core";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import {
   airfoils,
   canonicalAnalysisJson,
@@ -396,11 +396,15 @@ export async function composeProgressiveCfdJob(
     );
     if (unclaimedLeases.length)
       throw new ProgressiveEvidenceCellOwned(unclaimedLeases);
-    for (const lease of leases)
-      await connection
-        .update(progressiveCfdAttempts)
-        .set({ executionRecipeId: execution.recipeId, simJobId: jobId })
-        .where(eq(progressiveCfdAttempts.token, lease.token));
+    await connection
+      .update(progressiveCfdAttempts)
+      .set({ executionRecipeId: execution.recipeId, simJobId: jobId })
+      .where(
+        inArray(
+          progressiveCfdAttempts.token,
+          leases.map((lease) => lease.token),
+        ),
+      );
     return { jobId, request, replayed: false };
   });
 }

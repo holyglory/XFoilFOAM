@@ -38,6 +38,7 @@ import {
   simPrecalcObligations,
   simRansPolarPromotionPoints,
   simRansPolarPromotions,
+  simResultSubmitRetries,
   simUransRequests,
   simUransVerifyQueue,
   simUransVerifyQueueRequests,
@@ -68,11 +69,11 @@ import {
 import { URANS_CONTINUATION_REQUIRED_MARKER } from "@aerodb/core";
 import { ensureSimulationPresetRevision } from "@aerodb/db/simulation-setup";
 import { createVerifiedRestartArchiveFixture } from "@aerodb/db/test-fixtures";
-import { and, asc, eq, inArray, isNotNull, notIlike } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, notIlike, sql as querySql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { buildPolarRequest } from "../src/build-request";
 import { claimAoas } from "../src/claim";
@@ -1142,6 +1143,336 @@ describe("sweeper: gap → claim → ingest", () => {
         ),
       );
   }, 60000);
+
+  describe("guarded batch result claims", () => {
+    const fixtureAirfoilIds = new Set<string>();
+    afterEach(async () => {
+      if (!fixtureAirfoilIds.size) return;
+      const ids = [...fixtureAirfoilIds];
+      await db
+        .delete(syncSweepPromises)
+        .where(inArray(syncSweepPromises.airfoilId, ids));
+      await db.delete(results).where(inArray(results.airfoilId, ids));
+      await db.delete(simJobs).where(inArray(simJobs.airfoilId, ids));
+      fixtureAirfoilIds.clear();
+    });
+
+    it("claims a large unordered batch without per-angle database waits", async () => {
+      const airfoil = await createTestAirfoil("bulk-claim");
+      fixtureAirfoilIds.add(airfoil.id);
+      const [job] = await db
+        .insert(simJobs)
+        .values({
+          airfoilId: airfoil.id,
+          bcIds: [testBcId()],
+          simulationPresetRevisionId: testPresetRevisionId,
+          referenceChordM: 1,
+          wave: 1,
+          status: "pending",
+        })
+        .returning({ id: simJobs.id });
+      cleanupJobIds.add(job.id);
+      const angles = Array.from({ length: 64 }, (_, index) => 16 - index * 0.5);
+      const requested = [...angles, angles[0], angles[32]];
+      let roundTrips = 0;
+      const claimed = await db.transaction((tx) =>
+        claimAoas(
+          {
+            execute: (statement) => {
+              roundTrips += 1;
+              return tx.execute(statement);
+            },
+          },
+          airfoil.id,
+          testBcId(),
+          testPresetRevisionId,
+          requested,
+          job.id,
+        ),
+      );
+      expect(claimed).toEqual(angles);
+      const stored = await db
+        .select()
+        .from(results)
+        .where(
+          and(
+            eq(results.airfoilId, airfoil.id),
+            eq(results.simulationPresetRevisionId, testPresetRevisionId),
+          ),
+        );
+      stored.forEach((row) => cleanupResultIds.add(row.id));
+      expect(stored).toHaveLength(angles.length);
+      expect(
+        stored.every(
+          (row) => row.simJobId === job.id && row.status === "queued",
+        ),
+      ).toBe(true);
+      // One lock handoff and one guarded write, independent of the polar size.
+      expect(roundTrips).toBeLessThanOrEqual(2);
+      expect(
+        await claimAoas(
+          db,
+          airfoil.id,
+          testBcId(),
+          testPresetRevisionId,
+          [],
+          job.id,
+        ),
+      ).toEqual([]);
+    }, 60000);
+
+    it("claims a mixed batch without taking busy, terminal, URANS or delayed-retry points", async () => {
+      const airfoil = await createTestAirfoil("mixed-bulk-claim");
+      fixtureAirfoilIds.add(airfoil.id);
+      const jobs = await db
+        .insert(simJobs)
+        .values(
+          [0, 1].map(() => ({
+            airfoilId: airfoil.id,
+            bcIds: [testBcId()],
+            simulationPresetRevisionId: testPresetRevisionId,
+            referenceChordM: 1,
+            wave: 1,
+            status: "pending" as const,
+          })),
+        )
+        .returning({ id: simJobs.id });
+      jobs.forEach((job) => cleanupJobIds.add(job.id));
+      const states: Array<Partial<typeof results.$inferInsert>> = [
+        { status: "pending" },
+        { status: "stale" },
+        { status: "queued" },
+        { status: "running" },
+        { status: "done" },
+        { status: "failed" },
+        { status: "pending", regime: "urans" },
+        { status: "pending", fidelity: "urans_precalc" },
+        { status: "pending" },
+        { status: "pending" },
+      ];
+      const before = await db
+        .insert(results)
+        .values(
+          states.map((state, index) => ({
+            airfoilId: airfoil.id,
+            bcId: testBcId(),
+            simulationPresetRevisionId: testPresetRevisionId,
+            aoaDeg: index + 1,
+            source: "queued" as const,
+            simJobId: jobs[0].id,
+            error: "retained fixture state",
+            ...state,
+          })),
+        )
+        .returning();
+      before.forEach((row) => cleanupResultIds.add(row.id));
+      await db.insert(simResultSubmitRetries).values(
+        [8, 9].map((index) => ({
+          resultId: before[index].id,
+          state: "retry_wait",
+          attemptCount: 1,
+          nextAttemptAt: new Date(
+            Date.now() + (index === 8 ? 3600000 : -3600000),
+          ),
+          lastError: "fixture submission backoff",
+        })),
+      );
+      const angles = [10, 1, 7, 9, 2, 4, 3, 6, 8, 5];
+      const claimed = await claimAoas(
+        db,
+        airfoil.id,
+        testBcId(),
+        testPresetRevisionId,
+        angles,
+        jobs[1].id,
+      );
+      expect(claimed).toEqual([10, 1, 2]);
+      const after = await db
+        .select()
+        .from(results)
+        .where(eq(results.airfoilId, airfoil.id));
+      expect(after).toHaveLength(before.length);
+      for (const previous of before) {
+        const row = after.find((candidate) => candidate.id === previous.id);
+        expect(row).toBeDefined();
+        if (claimed.includes(previous.aoaDeg))
+          expect(row).toMatchObject({
+            status: "queued",
+            simJobId: jobs[1].id,
+            error: null,
+          });
+        else expect(row).toEqual(previous);
+      }
+    }, 60000);
+
+    it.each(["commit", "rollback", "new-promise"] as const)(
+      "serializes competing batch claims through %s with exact point ownership",
+      async (finish) => {
+        const airfoil = await createTestAirfoil(`claim-race-${finish}`);
+        fixtureAirfoilIds.add(airfoil.id);
+        const jobs = await db
+          .insert(simJobs)
+          .values(
+            [0, 1].map(() => ({
+              airfoilId: airfoil.id,
+              bcIds: [testBcId()],
+              simulationPresetRevisionId: testPresetRevisionId,
+              referenceChordM: 1,
+              wave: 1,
+              status: "pending" as const,
+            })),
+          )
+          .returning({ id: simJobs.id });
+        jobs.forEach((job) => cleanupJobIds.add(job.id));
+        const angles = [5.125, -3.125, 0.125];
+        const [existing] = await db
+          .insert(results)
+          .values({
+            airfoilId: airfoil.id,
+            bcId: testBcId(),
+            simulationPresetRevisionId: testPresetRevisionId,
+            aoaDeg: angles[0],
+            status: "stale",
+            source: "queued",
+          })
+          .returning({ id: results.id });
+        cleanupResultIds.add(existing.id);
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let locked!: () => void;
+        const ready = new Promise<void>((resolve) => {
+          locked = resolve;
+        });
+        let started!: (pid: number) => void;
+        const waitingPid = new Promise<number>((resolve) => {
+          started = resolve;
+        });
+        const rollback = new Error("fixture rolls back its claim");
+        const first = db
+          .transaction(async (tx) => {
+            if (finish === "new-promise") {
+              await lockPrecalcCells(
+                tx,
+                angles.map((aoaDeg) => ({
+                  airfoilId: airfoil.id,
+                  revisionId: testPresetRevisionId,
+                  aoaDeg,
+                })),
+              );
+              const [promise] = await tx
+                .insert(syncSweepPromises)
+                .values({
+                  sourceInstanceId: `${testRunSlug}-claim-race`,
+                  sourceInstanceName: "claim race fixture",
+                  airfoilId: airfoil.id,
+                  simulationPresetRevisionId: testPresetRevisionId,
+                  aoaCount: 1,
+                  expiresAt: new Date(Date.now() + 3600000),
+                })
+                .returning({ id: syncSweepPromises.id });
+              cleanupSyncPromiseIds.add(promise.id);
+              await tx.insert(syncSweepPromisePoints).values({
+                promiseId: promise.id,
+                airfoilId: airfoil.id,
+                simulationPresetRevisionId: testPresetRevisionId,
+                aoaDeg: angles[0],
+              });
+            } else {
+              expect(
+                await claimAoas(
+                  tx,
+                  airfoil.id,
+                  testBcId(),
+                  testPresetRevisionId,
+                  angles,
+                  jobs[0].id,
+                ),
+              ).toEqual(angles);
+            }
+            locked();
+            await released;
+            if (finish === "rollback") throw rollback;
+          })
+          .catch((error: unknown) => {
+            if (error !== rollback) throw error;
+          });
+        await Promise.race([
+          ready,
+          first.then(() => {
+            throw new Error("claim holder exited before its barrier");
+          }),
+        ]);
+        const second = db.transaction(async (tx) => {
+          const [backend] = await tx.execute(
+            querySql`SELECT pg_backend_pid() AS pid`,
+          );
+          started(Number(backend.pid));
+          return claimAoas(
+            tx,
+            airfoil.id,
+            testBcId(),
+            testPresetRevisionId,
+            [...angles].reverse(),
+            jobs[1].id,
+          );
+        });
+        try {
+          const pid = await waitingPid;
+          await vi.waitFor(
+            async () => {
+              const [backend] =
+                await sql`SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = ${pid}`;
+              expect(backend).toMatchObject({
+                wait_event_type: "Lock",
+                wait_event: "advisory",
+              });
+            },
+            { timeout: 10000, interval: 25 },
+          );
+        } finally {
+          release();
+          await Promise.allSettled([first, second]);
+        }
+        await first;
+        expect(await second).toEqual(
+          finish === "commit"
+            ? []
+            : [...angles]
+                .reverse()
+                .filter((aoa) => finish !== "new-promise" || aoa !== angles[0]),
+        );
+        const stored = await db
+          .select()
+          .from(results)
+          .where(
+            and(
+              eq(results.airfoilId, airfoil.id),
+              eq(results.simulationPresetRevisionId, testPresetRevisionId),
+            ),
+          );
+        stored.forEach((row) => cleanupResultIds.add(row.id));
+        expect(stored).toHaveLength(angles.length);
+        const owner = jobs[finish === "commit" ? 0 : 1].id;
+        const promised =
+          finish === "new-promise"
+            ? stored.find((row) => row.id === existing.id)
+            : null;
+        if (finish === "new-promise")
+          expect(promised).toMatchObject({ status: "stale", simJobId: null });
+        expect(
+          stored
+            .filter((row) => row !== promised)
+            .every((row) => row.simJobId === owner && row.status === "queued"),
+        ).toBe(true);
+        expect(stored.find((row) => row.aoaDeg === angles[0])?.id).toBe(
+          existing.id,
+        );
+      },
+      60000,
+    );
+  });
 
   it("claims a revision-scoped cell beside legacy unpinned evidence", async () => {
     const aoaDeg = 90.777;
