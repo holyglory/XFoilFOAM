@@ -1,4 +1,6 @@
 import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
+import { withWorkerReportDeliveryReads } from "@aerodb/db/progressive-report-reader";
+import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attempt-evidence-consumer-reader";
 import { installProgressiveRetentionReader } from "@aerodb/db/progressive-remote-retention";
 import { runRemoteTransferSteps } from "./remote-transfer-steps";
@@ -6,7 +8,6 @@ import { reconcileTerminalProgressiveMirror } from "./progressive-terminal-mirro
 import { retainedCompletedWorkerResult } from "./progressive-terminal-result";
 import { activeReconcileConcurrency, runWithConcurrency } from "./reconcile";
 import { promiseRenewalRetries, remotePromiseRenewalConcurrency, renewIndependentPromises } from "./remote-promise-renewal";
-import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import {
   airfoils,
   boundaryConditions,
@@ -102,6 +103,7 @@ import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { ownReadable } from "./owned-readable";
 
 import {
@@ -117,7 +119,13 @@ import {
   configuredBuildVersion,
   configuredControlPlaneToken,
   configuredEngineIdentity,
+  configuredDeploymentRole,
 } from "./config";
+import {
+  refreshDiskAdmission,
+  remoteDiskCandidateAttempted,
+  withRemoteDiskAdmissionPass,
+} from "./disk-admission";
 import {
   clearEngineUnreachable,
   engineBackoffActive,
@@ -357,6 +365,8 @@ export type RemoteEngineAdmissionDecision =
       kind: "allow";
       meshRecoveryVersion: number;
       uransRecoveryVersion?: number | null;
+      /** Loop-level hint only; the submit permit refreshes the complete proof. */
+      diskCandidateFallback?: boolean;
     }
   | { kind: "hold"; reason: RemoteEngineAdmissionHoldReason };
 
@@ -2543,6 +2553,7 @@ async function composeRemotePromiseJob(
       meshRecoveryVersion,
       resources: request.resources,
       setupSnapshot: setup,
+      ...(configuredDeploymentRole() === "remote-solver" ? { engineRequest: request } : {}),
     };
     const [job] = await tx
       .insert(simJobs)
@@ -2582,17 +2593,19 @@ async function composeRemotePromiseJob(
         .where(eq(simJobs.id, job.id));
       return { kind: "busy" as const, state };
     }
+    request.aoa = { angles: claimed };
     if (claimed.length !== state.dueAoas.length) {
       await tx
         .update(simJobs)
         .set({
           totalCases: claimed.length,
           jobKind: claimed.length <= 3 ? "targeted" : "sweep",
-          requestPayload: { ...payload, aoas: claimed },
+          requestPayload: { ...payload, aoas: claimed,
+            ...(configuredDeploymentRole() === "remote-solver" ? { engineRequest: request } : {}),
+          },
         })
         .where(eq(simJobs.id, job.id));
     }
-    request.aoa = { angles: claimed };
     return { kind: "composed" as const, jobId: job.id, request };
   });
 }
@@ -3467,31 +3480,32 @@ export async function uploadBrokeredEvidenceFile(
         lastQueryOutcome = `http-${query.status}`;
         rejectUploadRedirect(query);
       } catch (queryError) {
+        transferSignal?.throwIfAborted();
         if (
           queryError instanceof TerminalEvidenceUploadError ||
           rejectedRedirect(queryError)
         )
           throw queryError;
         lastQueryOutcome = transportFailure(queryError);
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(4_000, 250 * 2 ** transientFailures)),
-        );
+        await delay(Math.min(4_000, 250 * 2 ** transientFailures), undefined, { signal: transferSignal })
+          .catch(error => { transferSignal?.throwIfAborted(); throw error; });
         continue;
       }
+      transferSignal?.throwIfAborted();
       if (query.status === 308) {
         offset = resumableOffset(query);
         continue;
       }
       const payload = await query.json().catch(() => null);
+      transferSignal?.throwIfAborted();
       if (query.ok) {
         const generation = completedUploadGeneration(query, payload);
         if (generation) return generation;
       }
       if (query.status === 404 || query.status === 410)
         throw new Error("GCS resumable evidence upload capability expired");
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.min(4_000, 250 * 2 ** transientFailures)),
-      );
+      await delay(Math.min(4_000, 250 * 2 ** transientFailures), undefined, { signal: transferSignal })
+        .catch(error => { transferSignal?.throwIfAborted(); throw error; });
     }
   }
   throw new Error("GCS resumable upload ended without a generation");
@@ -4970,14 +4984,28 @@ export async function processRestartableRemotePrecalcCheckpoint(
   return false;
 }
 
-export async function deliverNextProgressiveWorkerArchive(
+export function deliverNextProgressiveWorkerArchive(
   db: DB,
   engine: EngineClient,
+  options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
+  return withWorkerReportDeliveryReads(db, () => deliverProgressiveWorkerArchive(db, engine, options.signal), {
+    ...options,
+    observe: measureRemoteReconciliationStep,
+  });
+}
+
+async function deliverProgressiveWorkerArchive(
+  db: DB,
+  engine: EngineClient,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
   const claim = await claimProgressiveWorkerArchive(db);
   if (!claim) return false;
   let transferLease: RemotePromiseTransferLease | null = null;
   try {
+    signal?.throwIfAborted();
     const [settings] = await db
       .select()
       .from(syncApiSettings)
@@ -5089,6 +5117,7 @@ export async function deliverNextProgressiveWorkerArchive(
       },
     ];
     await preflightMultipartUploads(uploads);
+    signal?.throwIfAborted();
     transferLease = await startRemotePromiseTransferLease(
       db,
       engine,
@@ -5098,19 +5127,21 @@ export async function deliverNextProgressiveWorkerArchive(
       { renewUpstreamPromise: false },
     );
     const lease = transferLease;
-    const admitted = archiveAdmissionRetry(lease);
+    const transferSignal = signal ? AbortSignal.any([lease.signal, signal]) : lease.signal;
+    const admitted = archiveAdmissionRetry({ signal: transferSignal, throwIfFailed: () => lease.throwIfFailed() });
     const request = async (step: "issue" | "verify" | "custody", path: string, payload: unknown, timeout: number) => {
-      const signal = AbortSignal.any([lease.signal, AbortSignal.timeout(timeout)]);
+      const requestSignal = AbortSignal.any([transferSignal, AbortSignal.timeout(timeout)]);
       const body = JSON.stringify(payload);
       return admitted(async () => {
         const response = await fetch(`${syncBase(settings)}${path}`, {
           method: "POST",
           headers: headers(settings),
           body,
-          signal,
+          signal: requestSignal,
         });
         await checkArchiveAdmission(response, step);
         const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+        requestSignal.throwIfAborted();
         if (!response.ok || !data) {
           throw new Error(`Progressive archive broker ${step} failed (${response.status})`);
         }
@@ -5141,9 +5172,10 @@ export async function deliverNextProgressiveWorkerArchive(
         bundle.storageKey,
         bundle.byteSize,
         async () => {
+          transferSignal.throwIfAborted();
           transferLease!.throwIfFailed();
         },
-        transferLease.signal,
+        transferSignal,
       );
       broker = await request(
         "verify",
@@ -5226,6 +5258,7 @@ export async function deliverNextProgressiveWorkerArchive(
       const requestBody = ownReadable(Readable.from(
         multipartPolarBody(boundary, manifestJson, uploads, async () => {
           uploadAbort.progress();
+          transferSignal.throwIfAborted();
           lease.throwIfFailed();
         }),
       ));
@@ -5233,7 +5266,7 @@ export async function deliverNextProgressiveWorkerArchive(
         const response = await fetch(`${syncBase(settings)}/polars`, {
           method: "POST",
           duplex: "half",
-          signal: AbortSignal.any([lease.signal, uploadAbort.signal]),
+          signal: AbortSignal.any([transferSignal, uploadAbort.signal]),
           headers: {
             ...headers(settings),
             "content-type": `multipart/form-data; boundary=${boundary}`,
@@ -5247,6 +5280,7 @@ export async function deliverNextProgressiveWorkerArchive(
         const data = (await response.json().catch(() => null)) as {
           progressiveArchiveReceipts?: unknown[];
         } | null;
+        transferSignal.throwIfAborted();
         if (!response.ok)
           throw new Error(
             `Progressive archive import failed (${response.status})`,
@@ -5279,12 +5313,12 @@ export async function deliverNextProgressiveWorkerArchive(
         "Progressive archive import did not return exact custody",
       );
     transferLease.throwIfFailed();
+    transferSignal.throwIfAborted();
     await recordProgressiveWorkerArchiveCustody(db, custodyReceipt, {
       source,
       brokeredUploadId: broker.id,
       remote,
-    });
-    await settleProgressiveWorkerArchiveClaim(db, claim);
+    }, { signal: transferSignal, claim });
     return true;
   } catch (error) {
     await settleProgressiveWorkerArchiveClaim(db, claim, error);
@@ -7788,214 +7822,232 @@ async function admitRemoteSolverTickRun(
       return false;
     }
 
-    // A node cap is a weighted token budget, not a singleton-job switch. One
-    // polar remains serial internally (the promise composer guards that
-    // promise), while independent promises fill every available token.
-    const maxAdmissionsPerTick = remoteAdmissionsPerTick();
-    const MAX_ASSIGNMENT_INSPECTIONS_PER_TICK = Math.max(
-      maxAdmissionsPerTick,
-      Math.min(remoteCap, 96),
-    );
-    let admitted = false;
-    let assignedCount = 0;
-    let submittedCount = 0;
-    let lastOutcome: string | null = null;
-    const attemptedAssignments = new Set<string>();
-    for (
-      let attempt = 0;
-      attempt < MAX_ASSIGNMENT_INSPECTIONS_PER_TICK;
-      attempt++
-    ) {
-      let availableSlots =
-        remoteCap - (await remoteReservedCpuSlots(db, settings));
-      if (availableSlots <= 0) break;
-      if (submittedCount >= maxAdmissionsPerTick) break;
-      if (engineBackoffActive()) {
-        await setStatus(
-          db,
-          "error",
-          "remote solver is waiting for the shared engine connection backoff",
-        );
-        break;
-      }
-      if (
-        await submitRemotePromisePrecalcRecoveries(
-          db,
-          engine,
-          meshRecoveryVersion,
-          decision.uransRecoveryVersion,
-        )
-      ) {
-        admitted = true;
-        submittedCount += 1;
-        await setStatus(db, "solving", null, {
-          remoteSolverLastPromiseAt: new Date(),
-        });
-        break;
-      }
-      const concurrency = Math.min(
-        activeReconcileConcurrency(),
-        MAX_PROGRESSIVE_START_CONCURRENCY,
-        maxAdmissionsPerTick - submittedCount,
-        MAX_ASSIGNMENT_INSPECTIONS_PER_TICK - attempt,
-        availableSlots,
+    const remoteOnly = configuredDeploymentRole() === "remote-solver";
+    const disk = remoteOnly ? await refreshDiskAdmission(db, engine) : null;
+    if (disk && !disk.allowed && !disk.candidateFallbackEligible) {
+      await setStatus(db, "idle", remoteAdmissionHoldMessage("storage_pressure"));
+      return false;
+    }
+    const singleCandidate = remoteOnly &&
+      (decision.diskCandidateFallback === true || disk?.allowed === false);
+    return await withRemoteDiskAdmissionPass(singleCandidate, async () => {
+
+      // A node cap is a weighted token budget, not a singleton-job switch. One
+      // polar remains serial internally (the promise composer guards that
+      // promise), while independent promises fill every available token.
+      const maxAdmissionsPerTick = singleCandidate ? 1 : remoteAdmissionsPerTick();
+      const MAX_ASSIGNMENT_INSPECTIONS_PER_TICK = singleCandidate ? 1 : Math.max(
+        maxAdmissionsPerTick,
+        Math.min(remoteCap, 96),
       );
-      const assigned = await db.execute(sql`
-        SELECT job.id, job.admission_cpu_slots FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
-        WHERE job.status = 'pending' AND job.engine_state IS NULL AND job.engine_job_id IS NULL
-          AND job.request_payload->>'remoteSolver' = 'true' AND job.request_payload ? 'remoteProgressiveExecution'
-          AND promise.registered_solver_id = ${settings.remoteSolverRegisteredId}::uuid
-          AND promise.source_base_url = ${syncBase(settings)} AND job.request_payload->>'upstreamBaseUrl' = ${syncBase(settings)}
-          AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp()
-          AND NOT EXISTS (SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id)
-          ${
-            attemptedAssignments.size
-              ? sql`AND job.id NOT IN (${sql.join(
-                  [...attemptedAssignments].map((id) => sql`${id}::uuid`),
-                  sql`, `,
-                )})`
-              : sql``
-          }
-        ORDER BY job."createdAt" ASC, job.id ASC LIMIT ${concurrency}
-      `);
-      if (assigned.length) {
-        assignedCount += assigned.length;
-        for (const job of assigned) attemptedAssignments.add(String(job.id));
-        // Shape the whole parallel batch before any authorization request.
-        // Oversized/invalid rows consume only this bounded inspection; later
-        // affordable siblings can still fill the exact remaining headroom.
-        const affordable = assigned.filter((job) => {
-          const slots = Number(job.admission_cpu_slots);
-          if (
-            !Number.isSafeInteger(slots) ||
-            slots < 1 ||
-            slots > availableSlots
+      let admitted = false;
+      let assignedCount = 0;
+      let submittedCount = 0;
+      let lastOutcome: string | null = null;
+      const attemptedAssignments = new Set<string>();
+      for (
+        let attempt = 0;
+        attempt < MAX_ASSIGNMENT_INSPECTIONS_PER_TICK;
+        attempt++
+      ) {
+        let availableSlots =
+          remoteCap - (await remoteReservedCpuSlots(db, settings));
+        if (availableSlots <= 0) break;
+        if (submittedCount >= maxAdmissionsPerTick) break;
+        if (engineBackoffActive()) {
+          await setStatus(
+            db,
+            "error",
+            "remote solver is waiting for the shared engine connection backoff",
+          );
+          break;
+        }
+        if (
+          await submitRemotePromisePrecalcRecoveries(
+            db,
+            engine,
+            meshRecoveryVersion,
+            decision.uransRecoveryVersion,
           )
-            return false;
-          availableSlots -= slots;
-          return true;
-        });
-        await runWithConcurrency(affordable, concurrency, async (job) => {
-          const jobId = String(job.id);
-          try {
-            const submitted = await submitProgressiveRemoteJob(
-              db,
-              engine,
-              jobId,
-            );
-            if (submitted.kind === "submitted") {
-              admitted = true;
-              submittedCount += 1;
-            } else lastOutcome = `${submitted.kind}: ${submitted.reason}`;
-            if (submitted.kind === "stop_required") {
+        ) {
+          admitted = true;
+          submittedCount += 1;
+          await setStatus(db, "solving", null, {
+            remoteSolverLastPromiseAt: new Date(),
+          });
+          break;
+        }
+        if (remoteDiskCandidateAttempted()) break;
+        const concurrency = Math.min(
+          activeReconcileConcurrency(),
+          MAX_PROGRESSIVE_START_CONCURRENCY,
+          maxAdmissionsPerTick - submittedCount,
+          MAX_ASSIGNMENT_INSPECTIONS_PER_TICK - attempt,
+          availableSlots,
+        );
+        const assigned = await db.execute(sql`
+          SELECT job.id, job.admission_cpu_slots FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
+          WHERE job.status = 'pending' AND job.engine_state IS NULL AND job.engine_job_id IS NULL
+            AND job.request_payload->>'remoteSolver' = 'true' AND job.request_payload ? 'remoteProgressiveExecution'
+            AND promise.registered_solver_id = ${settings.remoteSolverRegisteredId}::uuid
+            AND promise.source_base_url = ${syncBase(settings)} AND job.request_payload->>'upstreamBaseUrl' = ${syncBase(settings)}
+            AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp()
+            AND NOT EXISTS (SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id)
+            ${
+              attemptedAssignments.size
+                ? sql`AND job.id NOT IN (${sql.join(
+                    [...attemptedAssignments].map((id) => sql`${id}::uuid`),
+                    sql`, `,
+                  )})`
+                : sql``
+            }
+          ORDER BY job."createdAt" ASC, job.id ASC LIMIT ${concurrency}
+        `);
+        if (assigned.length) {
+          assignedCount += assigned.length;
+          for (const job of assigned) attemptedAssignments.add(String(job.id));
+          // Shape the whole parallel batch before any authorization request.
+          // Oversized/invalid rows consume only this bounded inspection; later
+          // affordable siblings can still fill the exact remaining headroom.
+          const affordable = assigned.filter((job) => {
+            const slots = Number(job.admission_cpu_slots);
+            if (
+              !Number.isSafeInteger(slots) ||
+              slots < 1 ||
+              slots > availableSlots
+            )
+              return false;
+            availableSlots -= slots;
+            return true;
+          });
+          await runWithConcurrency(affordable, concurrency, async (job) => {
+            const jobId = String(job.id);
+            try {
+              const submitted = await submitProgressiveRemoteJob(
+                db,
+                engine,
+                jobId,
+              );
+              if (submitted.kind === "submitted") {
+                admitted = true;
+                submittedCount += 1;
+              } else lastOutcome = `${submitted.kind}: ${submitted.reason}`;
+              if (submitted.kind === "stop_required") {
+                await db
+                  .update(simJobs)
+                  .set({
+                    status: "cancelled",
+                    engineState: "cancel_pending",
+                    error: submitted.reason,
+                  })
+                  .where(eq(simJobs.id, jobId));
+              }
+            } catch (error) {
               await db
                 .update(simJobs)
                 .set({
-                  status: "cancelled",
-                  engineState: "cancel_pending",
-                  error: submitted.reason,
+                  error: error instanceof Error ? error.message : String(error),
                 })
                 .where(eq(simJobs.id, jobId));
             }
-          } catch (error) {
             await db
               .update(simJobs)
-              .set({
-                error: error instanceof Error ? error.message : String(error),
-              })
+              .set({ updatedAt: new Date() })
               .where(eq(simJobs.id, jobId));
+          });
+          attempt += assigned.length - 1;
+          if (singleCandidate) break;
+          continue;
+        }
+        const mirrored = await mirroredRemotePromiseIds(db, settings);
+        let outcome: RemotePromiseSubmitResult | null = null;
+        let occupiedOutcome: RemotePromiseSubmitResult | null = null;
+        // A running polar is intentionally serial, but it must not become a
+        // node-wide head-of-line block. Walk every already-mirrored promise and
+        // admit the first independently runnable polar before asking the hub for
+        // another lease. Busy/waiting work still owns this admission cycle when
+        // no sibling is runnable; it must not cause an unnecessary upstream
+        // claim or bypass a pending corrective PRECALC owner.
+        for (const promiseId of mirrored) {
+          const candidate = await submitMirroredRemotePromise(
+            db,
+            engine,
+            settings,
+            promiseId,
+            meshRecoveryVersion,
+          );
+          if (candidate.kind === "submitted") {
+            outcome = candidate;
+            break;
           }
-          await db
-            .update(simJobs)
-            .set({ updatedAt: new Date() })
-            .where(eq(simJobs.id, jobId));
-        });
-        attempt += assigned.length - 1;
-        continue;
-      }
-      const mirrored = await mirroredRemotePromiseIds(db, settings);
-      let outcome: RemotePromiseSubmitResult | null = null;
-      let occupiedOutcome: RemotePromiseSubmitResult | null = null;
-      // A running polar is intentionally serial, but it must not become a
-      // node-wide head-of-line block. Walk every already-mirrored promise and
-      // admit the first independently runnable polar before asking the hub for
-      // another lease. Busy/waiting work still owns this admission cycle when
-      // no sibling is runnable; it must not cause an unnecessary upstream
-      // claim or bypass a pending corrective PRECALC owner.
-      for (const promiseId of mirrored) {
-        const candidate = await submitMirroredRemotePromise(
-          db,
-          engine,
-          settings,
-          promiseId,
-          meshRecoveryVersion,
-        );
-        if (candidate.kind === "submitted") {
-          outcome = candidate;
+          if (singleCandidate && remoteDiskCandidateAttempted()) {
+            outcome = candidate;
+            break;
+          }
+          if (candidate.kind === "busy") {
+            occupiedOutcome = candidate;
+          } else if (
+            candidate.kind === "waiting" &&
+            occupiedOutcome?.kind !== "busy"
+          ) {
+            occupiedOutcome = candidate;
+          } else if (!occupiedOutcome) {
+            outcome = candidate;
+          }
+        }
+        // A previously busy serial polar is useful only when no independent
+        // promise was submitted. Never let that stale observation overwrite a
+        // real admission and prematurely stop the multi-slot refill loop.
+        outcome =
+          outcome?.kind === "submitted" ? outcome : (occupiedOutcome ?? outcome);
+        if (
+          outcome?.kind !== "submitted" &&
+          !remoteDiskCandidateAttempted() &&
+          !engineBackoffActive() &&
+          outcome?.kind !== "waiting" &&
+          (await remoteReservedCpuSlots(db, settings)) < remoteCap
+        ) {
+          // Busy mirrored polars are serial only within their own promise. They
+          // must not stop a node-wide refill while the hub can lease another
+          // independent polar. The authoritative per-solver promise cap still
+          // decides whether another lease is available.
+          const claimed = await claimRemoteWork(
+            db,
+            engine,
+            settings,
+            meshRecoveryVersion,
+          );
+          if (claimed && (claimed.kind === "submitted" || !outcome))
+            outcome = claimed;
+        }
+        if (outcome?.kind === "submitted") {
+          admitted = true;
+          submittedCount += 1;
+          continue;
+        }
+        // `busy` is an idempotent race on an already-composed promise. It does
+        // not justify admitting a second job for that same promise, but another
+        // tick can safely retry it once the owner advances.
+        if (outcome?.kind === "busy") {
+          admitted = true;
           break;
         }
-        if (candidate.kind === "busy") {
-          occupiedOutcome = candidate;
-        } else if (
-          candidate.kind === "waiting" &&
-          occupiedOutcome?.kind !== "busy"
-        ) {
-          occupiedOutcome = candidate;
-        } else if (!occupiedOutcome) {
-          outcome = candidate;
-        }
-      }
-      // A previously busy serial polar is useful only when no independent
-      // promise was submitted. Never let that stale observation overwrite a
-      // real admission and prematurely stop the multi-slot refill loop.
-      outcome =
-        outcome?.kind === "submitted" ? outcome : (occupiedOutcome ?? outcome);
-      if (
-        outcome?.kind !== "submitted" &&
-        !engineBackoffActive() &&
-        outcome?.kind !== "waiting" &&
-        (await remoteReservedCpuSlots(db, settings)) < remoteCap
-      ) {
-        // Busy mirrored polars are serial only within their own promise. They
-        // must not stop a node-wide refill while the hub can lease another
-        // independent polar. The authoritative per-solver promise cap still
-        // decides whether another lease is available.
-        const claimed = await claimRemoteWork(
-          db,
-          engine,
-          settings,
-          meshRecoveryVersion,
-        );
-        if (claimed && (claimed.kind === "submitted" || !outcome))
-          outcome = claimed;
-      }
-      if (outcome?.kind === "submitted") {
-        admitted = true;
-        submittedCount += 1;
-        continue;
-      }
-      // `busy` is an idempotent race on an already-composed promise. It does
-      // not justify admitting a second job for that same promise, but another
-      // tick can safely retry it once the owner advances.
-      if (outcome?.kind === "busy") {
-        admitted = true;
+        if (outcome && "reason" in outcome)
+          lastOutcome = `${outcome.kind}: ${outcome.reason}`;
         break;
       }
-      if (outcome && "reason" in outcome)
-        lastOutcome = `${outcome.kind}: ${outcome.reason}`;
-      break;
-    }
-    if (admitted) await setStatus(db, "solving", null);
-    if (assignedCount || submittedCount || lastOutcome)
-      console.log(
-        JSON.stringify({
-          component: "progressive-remote-admission",
-          assigned: assignedCount,
-          submitted: submittedCount,
-          lastOutcome,
-        }),
-      );
-    return admitted;
+      if (admitted) await setStatus(db, "solving", null);
+      if (assignedCount || submittedCount || lastOutcome)
+        console.log(
+          JSON.stringify({
+            component: "progressive-remote-admission",
+            assigned: assignedCount,
+            submitted: submittedCount,
+            lastOutcome,
+          }),
+        );
+      return admitted;
+    });
   } catch (e) {
     await setStatus(db, "error", e instanceof Error ? e.message : String(e));
     return false;

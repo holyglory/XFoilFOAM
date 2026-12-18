@@ -1657,11 +1657,13 @@ def _assert_startup_only_sibling_retention(root, proofs, readbacks, duplicates, 
     refused(plan["plan"], match="reclaim intent changed")
 
 
-@pytest.mark.parametrize("mode", ["no-media", "rans-images", "urans-images", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-preserve-standalone", "urans-foreign-method", "urans-foreign-solver", "urans-preserve-startup", "urans-preserve-startup-markers", "urans-preserve-startup-case", "urans-preserve-startup-during-reclaim", "urans-preserve-startup-case-during-reclaim"])
+@pytest.mark.parametrize("mode", ["no-media", "rans-images", "rans-original-images", "urans-images", "urans-all-media", "urans-all-media-typed", "urans-empty", "urans-preserve-next", "urans-preserve-linked", "urans-preserve-standalone", "urans-foreign-method", "urans-foreign-solver", "urans-preserve-startup", "urans-preserve-startup-markers", "urans-preserve-startup-case", "urans-preserve-startup-during-reclaim", "urans-preserve-startup-case-during-reclaim"])
 def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, monkeypatch, mode, closed_standalone_package):
     keep_media = mode != "no-media"
     urans = mode.startswith("urans-")
     standalone = mode == "urans-preserve-standalone"
+    mixed_media = mode.startswith("urans-all-media")
+    extended_media = mixed_media or mode == "rans-original-images"
     from datetime import datetime, timezone
     import runpy
     peer = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-engine.py"))
@@ -1683,6 +1685,14 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     members.append({"path": "time_directories/1/p", "byteSize": len(mismatch.read_bytes()), "sha256": sha(b"other")})
     members.append({"path": "openfoam/postProcessing/forceCoeffs/0/coefficient.dat", "byteSize": len(archived), "sha256": sha(archived)})
     members.append({"path": "openfoam/mesh_evidence/log.blockMesh", "byteSize": 3, "sha256": sha(b"log")})
+    archive_members = {
+        **{f"time_directories/{t}/U": archived for t in ("1", "2")},
+        "time_directories/1/p": b"other",
+        "openfoam/postProcessing/forceCoeffs/0/coefficient.dat": archived,
+        "openfoam/mesh_evidence/log.blockMesh": b"log",
+    }
+    if extended_media:
+        members[2]["byteSize"] = len(archive_members["time_directories/1/p"])
     duplicates = [copies[0], force]
     protected = {}
     if urans:
@@ -1696,7 +1706,10 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         ):
             source = _write(post / rel, rel.encode())
             if item:
+                if extended_media and item == "time_directories/1/excluded":
+                    item = "frames/excluded"
                 members.append({"path": item, "byteSize": len(rel), "sha256": sha(rel.encode())})
+                archive_members[item] = rel.encode()
             if deletable:
                 duplicates.append(source)
             else:
@@ -1711,8 +1724,9 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     cache_bytes = b"local-only cache data"
     members.append({"path":"openfoam/postProcessing/historical_cache/member.bin","byteSize":len(cache_bytes),
                     "sha256":sha(cache_bytes)})
+    archive_members["openfoam/postProcessing/historical_cache/member.bin"] = cache_bytes
     proofs, points = [], []
-    retained = {}
+    retained, archives = {}, {}
     for index in (0, 1):
         base = f"a{index}/evidence"
         directory = f"cases/foil/{base}"
@@ -1721,26 +1735,80 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         scaled = folder / "scaled_media/default_v1_zoom2/v8/pressure.png"
         has_images = keep_media and mode != "urans-empty" and (not urans or index == 0)
         pictures = [(original, b"engine image"), (scaled, b"scaled image")]
-        if urans:
+        if urans or mode == "rans-original-images":
             pictures.append((folder / "scaled_media/default_v1_zoom2/v7/pressure.png", b"previous scale"))
+        media = {"instantaneous": {"pressure": f"a{index}/images/pressure.png"} if has_images else {}}
+        media_rows = []
+        if mixed_media and has_images:
+            from airfoilfoam.models import ALL_IMAGE_FIELDS
+            pictures = []
+            media = {key: {} for key in ("instantaneous", "mean", "video")}
+            for field_index, field in enumerate(ALL_IMAGE_FIELDS):
+                for key, kind, role, suffix, mime in (
+                    ("instantaneous", "image", "instantaneous", ".png", "image/png"),
+                    ("mean", "image", "mean", "_mean.png", "image/png"),
+                    ("video", "video", "instantaneous", ".mp4", "video/mp4"),
+                ):
+                    name = field.value + suffix
+                    media[key][field.value] = f"a{index}/images/{name}"
+                    paths = [case / media[key][field.value], *(
+                        folder / f"scaled_media/default_v1_zoom2/{version}/{name}" for version in ("v8", "v7")
+                    )]
+                    for version, path in enumerate(paths):
+                        header = b"\x00\x00\x00\x18ftypmp42" if kind == "video" else b"\x89PNG\r\n\x1a\n"
+                        pictures.append((path, header + f"saved {field.value} {role} {version}".encode()))
+                    # The registered selection can be original or scaled; both
+                    # versions and all original stills/movies must remain local.
+                    registered = paths[field_index % 2]
+                    media_rows.append({
+                        "path": registered.relative_to(root).as_posix(), "field": field.value,
+                        **({"kind": kind, "role": role, "mimeType": mime}
+                           if key != "instantaneous" or mode.endswith("-typed") else {}),
+                        "id": f"00000000-0000-4000-8000-{len(media_rows) + 1:012d}",
+                        "legend": {"mode": "track", "vmin": -1.25, "vmax": 2.75,
+                                   "policy": "default_v1_zoom2", "version": 8, "status": "ready"},
+                    })
         for picture, data in pictures if has_images else ():
             _write(picture, data + str(index).encode())
             retained[picture] = picture.read_bytes()
-        native_images = {"pressure": f"a{index}/images/pressure.png"} if has_images else {}
         solver = case / f"transient_a{index}" if urans else post
         if mode == "urans-foreign-solver" and index == 0:
             solver = case / "transient_a1"
         solver.mkdir(exist_ok=True)
         mf = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
                           "methodKey": "openfoam.urans" if urans and mode != "urans-foreign-method" else "openfoam.rans",
-                          "unsteady": urans and index == 1, "bundleExcludes": ["frames", "time_directories/1/excluded"],
-                          "files": members if not index else [], "media": {"instantaneous": native_images}})
+                          "unsteady": urans and index == 1,
+                          "bundleExcludes": ["frames"] if extended_media else ["frames", "time_directories/1/excluded"],
+                          "files": members if not index else [], "media": media})
         mf_sha = sha(mf.read_bytes())
         upload = f"upload-{index}"
+        bundle = b"gzip"
+        if extended_media:
+            from airfoilfoam.evidence_store import create_tar_zst, verify_local_archive_manifest_members
+            source = tmp_path / "archive-source" / str(index)
+            _write(source / "evidence_manifest.json", mf.read_bytes())
+            bundled = {name: data for name, data in archive_members.items()
+                       if not name.startswith("frames/")} if not index else {}
+            for name, data in bundled.items():
+                _write(source / name, data)
+            archive = tmp_path / f"authenticated-{index}.tar.zst"
+            record = create_tar_zst(source, archive, level=10)
+            verified, count = verify_local_archive_manifest_members(archive, expected_manifest=mf.read_bytes())
+            assert verified == record and count == len(bundled)
+            restored = tmp_path / "archive-restored" / str(index)
+            assert extract_verified_evidence_archive(
+                archive, restored, compression="zstd", expected_manifest=mf.read_bytes(),
+            ) == len(bundled)
+            assert (restored / "evidence_manifest.json").read_bytes() == mf.read_bytes()
+            assert {p.relative_to(restored).as_posix(): p.read_bytes() for p in restored.rglob("*") if p.is_file()} == {
+                "evidence_manifest.json": mf.read_bytes(), **bundled,
+            }
+            bundle = archive.read_bytes()
+        archives[upload] = bundle
         proof = {"directory": directory, "manifestSha256": mf_sha, "manifestByteSize": mf.stat().st_size,
                  "brokeredUploadId": upload, "generation": "18446744073709551614", "receiptHmac": "f" * 64}
         auth = {"jobId": job, "caseSlug": "foil", "evidenceBase": base, "receiptHmac": proof["receiptHmac"],
-                "receipt": {"brokeredUploadId": upload, "remote": {"generation": proof["generation"], "manifestSha256": mf_sha, "storedSha256": sha(b"gzip"), "storedByteSize": 4}}}
+                "receipt": {"brokeredUploadId": upload, "remote": {"generation": proof["generation"], "manifestSha256": mf_sha, "storedSha256": sha(bundle), "storedByteSize": len(bundle)}}}
         _write_json(folder / "brokered_hub_binding.database.json", {"authorization": auth, "schemaVersion": 1, "state": "hub_progressive_custody"})
         intent = {"authorization": auth, "schemaVersion": 1, "kind": "brokered-local-evidence-reclaim-intent",
                   "paths": [], "plannedPathCount": 0, "plannedBytes": 0}
@@ -1748,7 +1816,7 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         _write_json(folder / "brokered_local_reclaim.json", {"authorization": auth, "state": "complete", "schemaVersion": 1, "bytesDeleted": 0, "deletedPaths": [],
                     "intentSha256": sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode())})
         artifacts = [{"path": f"{base}/evidence_manifest.json", "kind": "manifest", "sha256": mf_sha, "byte_size": mf.stat().st_size},
-                     {"path": f"{base}/engine_evidence.tar.zst", "kind": "engine_bundle", "sha256": sha(b"gzip"), "byte_size": 4}]
+                     {"path": f"{base}/engine_evidence.tar.zst", "kind": "engine_bundle", "sha256": sha(bundle), "byte_size": len(bundle)}]
         if not index:
             artifacts.append({"path": f"{base}/{members[0]['path']}", "kind": "time_directory", "sha256": sha(archived), "byte_size": len(archived)})
             artifacts.append({"path": f"{base}/openfoam/mesh_evidence/log.blockMesh", "kind": "mesh_evidence", "sha256": sha(b"log"), "byte_size": 3})
@@ -1758,18 +1826,26 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         if keep_media:
             if urans:
                 proof["regime"] = "urans"
-            registered = original if urans else scaled
-            proof["keepMedia"] = [{"path": registered.relative_to(root).as_posix(), "sha256": sha(retained[registered]),
+            registered = original if urans or mode == "rans-original-images" else scaled
+            proof["keepMedia"] = media_rows if mixed_media else [{"path": registered.relative_to(root).as_posix(), "sha256": sha(retained[registered]),
                                    "byteSize": len(retained[registered]), "field": "pressure"}] if has_images else []
+            for row in media_rows:
+                data = retained[root / row["path"]]
+                row.update(sha256=sha(data), byteSize=len(data), evidenceSha256=mf_sha,
+                           engineUrl=f"/jobs/{job}/files/{row['path']}")
             points[-1]["images"] = {"pressure": "/jobs/" + job + "/files/" + original.relative_to(root).as_posix()} if has_images else {}
+            if mixed_media:
+                points[-1].update({result_key: {field: f"/jobs/{job}/files/cases/foil/{name}"
+                                               for field, name in media.get(manifest_key, {}).items()}
+                                  for manifest_key, result_key in (("instantaneous", "images"), ("mean", "mean_images"), ("video", "video"))})
         proofs.append(proof)
     _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
     status = _write_json(root / "status.json", {"job_id": job, "state": "completed"})
     lockpath = _write(root / ".execute.lock", b"")
     scope = {"keepMedia": keep_media, "nonce": "test-session", "id": job, "helper": sha(native.encode()), "jobsInode": peer["inode"](root.parent),
              "jobInode": peer["inode"](root), "lockInode": peer["inode"](lockpath)}
-    readbacks = [dict(brokeredUploadId=p["brokeredUploadId"], generation=p["generation"], storedSha256=sha(b"gzip"),
-                      storedByteSize=4, verifiedAt=datetime.now(timezone.utc).isoformat()) for p in proofs]
+    readbacks = [dict(brokeredUploadId=p["brokeredUploadId"], generation=p["generation"], storedSha256=sha(archives[p["brokeredUploadId"]]),
+                      storedByteSize=len(archives[p["brokeredUploadId"]]), verifiedAt=datetime.now(timezone.utc).isoformat()) for p in proofs]
     preserve_directory = "cases/foil/transient_a2" if mode in {"urans-preserve-next", "urans-preserve-linked", "urans-preserve-standalone"} else None
     child_id = "adf10a20-1b23-463c-8027-000000000041"
     linked_owner = child_id + "/foil_a12" if mode == "urans-preserve-linked" else None
@@ -2056,6 +2132,22 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         assert complete["state"] == "reclaimed" and not coefficient.exists() and unique.is_file()
         assert (root / "closed_progressive_sibling_files.complete.json").is_file()
         return
+    # Pin the original working files before any interruption or removal. Only
+    # replays of a completed ordinary cleanup include their separate digest.
+    working_rows = [[p.relative_to(root).as_posix(), sha(p.read_bytes()), p.stat().st_size]
+                    for p in sorted(duplicates)]
+    working_sha = sha(json.dumps(working_rows, separators=(",", ":")).encode())
+
+    def assert_completed_replays(plan, measured):
+        assert "workingFilesSha256" not in plan
+        expected = {**plan, "replayed": True, "workingFilesSha256": working_sha}
+        replay = request()
+        assert replay.pop("allocation")["fileAllocatedBytes"] == measured["fileAllocatedBytes"]
+        assert replay == expected
+        retry = request(plan=plan["plan"])
+        assert retry.pop("allocation")["fileAllocatedBytes"] == measured["fileAllocatedBytes"]
+        assert retry == {**expected, "state": "reclaimed"}
+
     if mode == "urans-empty":
         plan = request()
         assert plan["mediaFiles"] == [] and set(plan["workingPaths"]) == {p.relative_to(root).as_posix() for p in duplicates}
@@ -2070,7 +2162,8 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
         done = request(plan=plan["plan"])
         assert done["state"] == "reclaimed" and not any(p.exists() for p in duplicates)
-        assert request()["replayed"] and all(p.read_bytes() == data for p, data in protected.items())
+        assert_completed_replays(plan, done["allocation"])
+        assert all(p.read_bytes() == data for p, data in protected.items())
         return
     if mode in {"urans-foreign-method", "urans-foreign-solver"}:
         assert "does not own this transient solver" in refused()
@@ -2086,7 +2179,7 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
         with pytest.raises(ValueError, match="explicitly named"):
             request(peer_scope={"keepMedia":False})
         bad = [{**proofs[0], "keepMedia": [{**proofs[0]["keepMedia"][0], "path":
-                proofs[0]["keepMedia"][0]["path"].replace("pressure.png", "vorticity.png")}]}, proofs[1]]
+                proofs[0]["keepMedia"][0]["path"].rsplit("/", 1)[0] + "/unowned.png"}, *proofs[0]["keepMedia"][1:]]}, proofs[1]]
         assert "owner" in refused(bad)
         symlink = next(iter(retained)).parent / "other.png"
         symlink.symlink_to(next(iter(retained)))
@@ -2145,6 +2238,152 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     assert plan["state"] == "planned" and plan["files"] == len(duplicates)
     assert plan["bytes"] == sum(p.stat().st_size for p in duplicates)
     assert all(p.is_file() for p in copies)
+    # Compute the old fingerprint independently, including its original absent
+    # kind/role/MIME keys. Adding support must not rewrite historical receipts.
+    media_rows = [{"path": p.relative_to(root).as_posix(), "sha256": sha(data), "byteSize": len(data)}
+                  for p, data in sorted(retained.items())]
+    fingerprint = [proofs, working_rows, media_rows] if keep_media else [proofs, working_rows]
+    assert plan["plan"] == sha(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode())
+    if keep_media and not mixed_media:
+        assert all(set(row) == {"path", "sha256", "byteSize", "field"} for p in proofs for row in p["keepMedia"])
+    protected_bytes = {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+                       and p not in duplicates and p != lockpath}
+    signed_proofs = json.dumps(proofs, sort_keys=True)
+    http_before = {}
+    if extended_media:
+        from airfoilfoam.api import main as api_main
+        monkeypatch.setattr(api_main, "get_settings", lambda: settings)
+        client = TestClient(api_main.create_app())
+        before_reads = _retention_snapshot(root)
+        for path, data in retained.items():
+            url = f"/jobs/{job}/files/{path.relative_to(root).as_posix()}"
+            response = client.get(url)
+            mime = "video/mp4" if path.suffix == ".mp4" else "image/png"
+            assert response.status_code == 200 and response.content == data
+            assert response.headers["content-type"] == mime
+            assert int(response.headers["content-length"]) == len(data)
+            http_before[url] = (response.content, mime)
+        assert _retention_snapshot(root) == before_reads
+        for row in proofs[0]["keepMedia"]:
+            url = f"/jobs/{job}/files/{row['path']}"
+            assert (len(http_before[url][0]), sha(http_before[url][0])) == (row["byteSize"], row["sha256"])
+    if mixed_media:
+        assert len(proofs[0]["keepMedia"]) == 24 and len(retained) == 72
+        assert len(points[0]["images"]) == len(points[0]["mean_images"]) == len(points[0]["video"]) == 8
+        assert plan["mediaFiles"] == media_rows
+
+        def untouched_refusal(proof_list=proofs, **kwargs):
+            before = _retention_snapshot(root)
+            detail = refused(proof_list, plan=plan["plan"], **kwargs)
+            assert _retention_snapshot(root) == before
+            assert all(p.is_file() for p in duplicates)
+            return detail
+
+        mean = next(i for i, row in enumerate(proofs[0]["keepMedia"]) if row.get("role") == "mean")
+        video = next(i for i, row in enumerate(proofs[0]["keepMedia"]) if row.get("kind") == "video")
+        for target, key, value, message in (
+            (mean, "kind", "video", "unknown or incomplete"),
+            (mean, "role", "instantaneous", "registered media roles differ"),
+            (mean, "mimeType", "video/mp4", "unknown or incomplete"),
+            (video, "role", "mean", "unknown or incomplete"),
+            (video, "mimeType", "image/png", "unknown or incomplete"),
+            (video, "kind", "unknown", "unknown or incomplete"),
+            (video, "currentImage", {"id": "another-attempt"}, "not the exact current attempt"),
+            (video, "byteSize", True, "invalid retained media content identity"),
+            (video, "byteSize", 0, "invalid retained media content identity"),
+            (video, "byteSize", proofs[0]["keepMedia"][video]["byteSize"] + 1, "retained media bytes"),
+            (video, "sha256", "0" * 64, "retained media bytes"),
+            (mean, "path", proofs[0]["keepMedia"][video]["path"], "different or duplicate owner"),
+        ):
+            bad = json.loads(json.dumps(proofs))
+            bad[0]["keepMedia"][target][key] = value
+            assert message in untouched_refusal(bad), (target, key)
+        for key in ("kind", "role", "mimeType"):
+            bad = json.loads(json.dumps(proofs))
+            del bad[0]["keepMedia"][mean][key]
+            assert "unknown or incomplete" in untouched_refusal(bad)
+        for target in (mean, video):
+            bad = json.loads(json.dumps(proofs))
+            for key in ("kind", "role", "mimeType"):
+                del bad[0]["keepMedia"][target][key]
+            assert "registered media roles differ" in untouched_refusal(bad)
+        bad = json.loads(json.dumps(proofs))
+        bad[0]["keepMedia"][-1] = dict(bad[0]["keepMedia"][0])
+        assert "duplicate owner" in untouched_refusal(bad)
+        bad = json.loads(json.dumps(proofs))
+        bad[0]["keepMedia"].pop(video)
+        assert "registered image fields differ" in untouched_refusal(bad)
+        bad = json.loads(json.dumps(proofs))
+        bad[0]["keepMedia"][video]["id"] = "00000000-0000-4000-8000-000000000099"
+        assert "job changed after preflight" in untouched_refusal(bad)
+        for key in ("mode", "vmin", "vmax", "version", "policy", "status"):
+            bad = json.loads(json.dumps(proofs))
+            bad[0]["keepMedia"][mean]["legend"][key] = "changed"
+            assert "job changed after preflight" in untouched_refusal(bad)
+        for key in ("mean_images", "video"):
+            saved = points[0].pop(key)
+            _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
+            assert "registered image fields differ" in untouched_refusal()
+            points[0][key] = saved
+        _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
+        for path in (case / "a0/images/velocity_magnitude_mean.png",
+                     case / "a0/images/velocity_magnitude.mp4",
+                     case / "a0/evidence/scaled_media/default_v1_zoom2/v8/velocity_magnitude.mp4",
+                     case / "a0/evidence/scaled_media/default_v1_zoom2/v7/velocity_magnitude_mean.png"):
+            data = retained[path]
+            for replacement in (None, b"", b"X" + data[1:]):
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                untouched_refusal()
+                path.write_bytes(data)
+        alias = case / "a0/images/unregistered-hardlink.mp4"
+        os.link(case / "a0/images/velocity_magnitude.mp4", alias)
+        assert "not a distinct regular file" in untouched_refusal()
+        alias.unlink()
+        for name in ("unregistered.mp4", "pressure_mean.mp4", "velocity_magnitude_mean.png"):
+            extra = _write(case / "a1/images" / name, b"unregistered saved media")
+            assert "unaccounted local media" in untouched_refusal()
+            extra.unlink()
+            extra.parent.rmdir()
+        for key, value in (("storedSha256", "0" * 64), ("storedByteSize", readbacks[0]["storedByteSize"] + 1),
+                           ("verifiedAt", "2000-01-01T00:00:00+00:00")):
+            assert "fresh complete object readback differs" in untouched_refusal(objects=[{**readbacks[0], key: value}, readbacks[1]])
+        manifest_path = case / "a0/evidence/evidence_manifest.json"
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_path.write_bytes(manifest_bytes + b" ")
+        assert "manifest size differs" in untouched_refusal()
+        manifest_path.write_bytes(manifest_bytes)
+        if mode == "urans-all-media":
+            # Sparse allocation reaches the existing byte cap without reading
+            # or allocating a 128 MiB media fixture.
+            large = root / proofs[0]["keepMedia"][video]["path"]
+            with large.open("wb") as stream:
+                stream.truncate(128 * 1024**2 + 1)
+            assert "bounded byte budget" in refused(plan=plan["plan"])
+            assert all(p.is_file() for p in duplicates)
+            large.write_bytes(retained[large])
+            extra_versions = []
+            for version in range(9, 28):
+                for row in proofs[0]["keepMedia"]:
+                    extra_versions.append(_write(case / f"a0/evidence/scaled_media/default_v1_zoom2/v{version}" / Path(row["path"]).name))
+            assert "media inventory exceeds the bounded job proof" in untouched_refusal()
+            for extra in extra_versions:
+                extra.unlink()
+            for directory in {p.parent for p in extra_versions}:
+                directory.rmdir()
+            # Registered rows are bounded independently of physical variants.
+            too_many, too_many_points = [], []
+            for index in range(11):
+                too_many.append(json.loads(json.dumps(proofs[0]).replace("a0/", f"a{index}/")))
+                too_many_points.append(json.loads(json.dumps(points[0]).replace("a0/", f"a{index}/")))
+            _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": too_many_points}]})
+            assert "registered media inventory exceeds the bounded job proof" in refused(too_many)
+            assert all(p.is_file() for p in duplicates)
+            _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
+        # Restore the original serialization too, not just equivalent maps.
+        _write(root / "result.json", protected_bytes[root / "result.json"])
     if keep_media:
         assert {f["path"] for f in plan["mediaFiles"]} == {p.relative_to(root).as_posix() for p in retained}
         assert set(plan["workingPaths"]) == {p.relative_to(root).as_posix() for p in duplicates}
@@ -2195,12 +2434,28 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
             measured["receiptAllocatedBytes"] - measured["directoryAllocatedDelta"])
     assert not copies[0].exists() and copies[1].read_bytes() == archived
     assert other.is_file() and mismatch.is_file() and (root / "result.json").is_file()
-    replay = request()
-    assert replay.pop("allocation")["fileAllocatedBytes"] == measured["fileAllocatedBytes"]
-    assert replay == {**plan, "replayed": True}
-    retry = request(plan=plan["plan"])
-    retry.pop("allocation")
-    assert retry == {**plan, "state": "reclaimed", "replayed": True}
+    assert all(p.read_bytes() == data for p, data in protected_bytes.items())
+    receipt_file = root / "closed_progressive_duplicate_files.complete.json"
+    receipt_bytes = receipt_file.read_bytes()
+    expected_receipt = {"job_id": job, "plan": plan["plan"], "bytes": plan["bytes"], "files": plan["files"]}
+    assert json.loads(receipt_bytes) == expected_receipt
+    assert json.loads((root / "closed_progressive_duplicate_files.intent.json").read_bytes())["files"] == working_rows
+    assert_completed_replays(plan, measured)
+    assert receipt_file.read_bytes() == receipt_bytes
+    assert json.dumps(proofs, sort_keys=True) == signed_proofs
+    if extended_media:
+        before_reads = _retention_snapshot(root)
+        for url, (data, mime) in http_before.items():
+            response = client.get(url)
+            assert response.status_code == 200 and response.content == data, url
+            assert response.headers["content-type"] == mime
+            assert int(response.headers["content-length"]) == len(data)
+            assert sha(response.content) == sha(data)
+        # Reading any original/mean/movie/old-scale URL must only read stored
+        # bytes; it must not render or repair evidence while the user opens it.
+        assert _retention_snapshot(root) == before_reads
+        assert all((tmp_path / f"authenticated-{index}.tar.zst").read_bytes() == archives[f"upload-{index}"]
+                   for index in (0, 1))
     if keep_media:
         assert all(p.read_bytes()==data for p,data in retained.items())
         assert (case / "constant/polyMesh").is_symlink()
@@ -2279,6 +2534,16 @@ def test_closed_standalone_package_pins_two_complete_independent_source_profiles
         assert digest == hashlib.sha256((repo / path).read_bytes()).hexdigest()
         assert (revision, path) in reads
     fingerprint = operator["validate_sources"](package)
+    # These imported ownership guards must come from the current candidate,
+    # never the legacy Node profile, including when a helper did not exist then.
+    for path in operator["NODE_CANDIDATE_FILES"]:
+        assert package["nodeHashes"][path] == [hashlib.sha256((repo / path).read_bytes()).hexdigest()]
+        assert (revision, path) in reads and (operator["RUNTIME_BASE"], path) not in reads
+        changed = {**package["nodeHashes"], path: ["0" * 64]}
+        assert operator["validate_sources"]({**package, "nodeHashes": changed}) != fingerprint
+        partial = {key: value for key, value in package["nodeHashes"].items() if key != path}
+        with pytest.raises(ValueError, match="incomplete runtime dependency identity"):
+            operator["validate_sources"]({**package, "nodeHashes": partial})
     assert fingerprint != operator["validate_sources"]({k: v for k, v in package.items() if k != "standaloneRuntime"})
     for group in ("witnessHashes", "moduleHashes", "buildHashes", "dependencyVersions"):
         for name in runtime[group]:
@@ -2667,6 +2932,65 @@ def test_closed_standalone_sibling_cli_refuses_incomplete_or_historical_scope(mo
     monkeypatch.setitem(main.__globals__, "run_remote", unexpected_remote)
     monkeypatch.setattr(sys, "argv", ["hz-closed-job-maintenance.py", "proof",
                                     "00000000-0000-4000-8000-000000000057", "--standalone-sibling", *options])
+    with pytest.raises(ValueError):
+        main()
+
+
+@pytest.mark.parametrize("mode", ["proof", "verify"])
+def test_closed_post_close_rank_cli_dispatches_only_the_named_ordinary_scope(monkeypatch, capsys, mode):
+    import runpy
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    operator = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-maintenance.py"))
+    main = operator["main"]
+    job = "00000000-0000-4000-8000-000000000057"
+    ordinary_plan = "a" * 64
+    dispatched = []
+
+    def source_package(selected_repo, standalone_sibling=False, terminal_ranks=False, post_close_ranks=False):
+        assert selected_repo == repo and standalone_sibling is True
+        assert terminal_ranks is False and post_close_ranks is True
+        return {"postCloseRanks": True}
+
+    def remote(package, target):
+        assert package["postCloseRanks"] is True
+        dispatched.append(target)
+        return {"status": "refused", "job": job, "reason": "isolated CLI boundary"}
+
+    monkeypatch.setitem(main.__globals__, "source_package", source_package)
+    monkeypatch.setitem(main.__globals__, "run_remote", remote)
+    argv = ["hz-closed-job-maintenance.py", mode, job]
+    if mode == "verify":
+        argv.append("b" * 64)
+    argv.extend(["--post-close-ranks", "--keep-media", "--ordinary-plan", ordinary_plan])
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 1
+    target = dispatched[0]
+    assert target["postCloseRanks"] is True and target["ordinaryPlan"] == ordinary_plan
+    assert target["keepMedia"] is True and "standaloneSibling" not in target
+    assert "terminalRanks" not in target and "preserveSolver" not in target and "linkedContinuation" not in target
+    assert json.loads(capsys.readouterr().out)["reason"] == "isolated CLI boundary"
+
+
+@pytest.mark.parametrize("extra", [
+    ["--standalone-sibling"],
+    ["--terminal-ranks"],
+    ["--preserve-solver", "cases/foil/transient_a2"],
+    ["--linked-continuation", "00000000-0000-4000-8000-000000000058/foil_a12"],
+    ["--historical-raw"],
+])
+def test_closed_post_close_rank_cli_refuses_prior_or_sibling_scope_flags(monkeypatch, extra):
+    import runpy
+    import sys
+
+    operator = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-closed-job-maintenance.py"))
+    main = operator["main"]
+    monkeypatch.setitem(main.__globals__, "source_package", lambda *a, **k: pytest.fail("invalid post-close scope reached source packaging"))
+    monkeypatch.setitem(main.__globals__, "run_remote", lambda *a, **k: pytest.fail("invalid post-close scope reached remote IO"))
+    monkeypatch.setattr(sys, "argv", ["hz-closed-job-maintenance.py", "proof",
+                                    "00000000-0000-4000-8000-000000000057", "--post-close-ranks",
+                                    "--keep-media", "--ordinary-plan", "a" * 64, *extra])
     with pytest.raises(ValueError):
         main()
 
@@ -3211,7 +3535,7 @@ def closed_terminal_rank_engine(terminal_rank_pilot, closed_standalone_package, 
              **identity, **helper_binding, "helper": peer["fingerprint"](helper_binding)}
     token = "isolated-rank-sweeper-token-0123456789"
     settings = Settings(_env_file=None, data_dir=pilot.root.parent.parent,
-                        control_plane_token="isolated-api-token-0123456789")
+                        control_plane_token="synthetic-test-only-isolated-rank-api-token-0123456789")
     monkeypatch.setattr(config, "get_settings", lambda: settings)
     monkeypatch.setenv("ENGINE_CONTROL_PLANE_TOKEN", token)
 
@@ -3281,6 +3605,599 @@ def closed_terminal_rank_engine(terminal_rank_pilot, closed_standalone_package, 
 
     state.call, state.assert_locked = call, assert_locked
     return state
+
+
+@pytest.fixture
+def closed_post_close_rank_engine(terminal_rank_pilot, closed_standalone_package, monkeypatch):
+    """Run the signed post-close native peer against a fully reported ordinary job."""
+    from contextlib import redirect_stdout
+    from copy import deepcopy
+    import runpy
+    import sys
+    from types import SimpleNamespace
+    import airfoilfoam.config as config
+
+    pilot = terminal_rank_pilot
+    operator, ordinary_package, _, _ = closed_standalone_package
+    repo = Path(__file__).resolve().parents[1]
+    package = operator["source_package"](repo, standalone_sibling=True, post_close_ranks=True)
+    peer = runpy.run_path(str(repo / "scripts/deploy/hz-closed-job-engine.py"))
+    binding = _closed_standalone_proof(operator, package)["standaloneRuntime"]
+    identity = {"jobsInode": peer["inode"](pilot.root.parent), "jobInode": peer["inode"](pilot.root),
+                "lockInode": peer["inode"](pilot.root / ".execute.lock")}
+    for probe in binding["probes"].values():
+        probe.update(identity)
+    runtime_sha = peer["fingerprint"](binding)
+    helper_binding = {"sourceHelper": operator["validate_sources"](package), "standaloneSibling": True,
+                      "standaloneRuntimeSha256": runtime_sha, "postCloseRanks": True,
+                      "ordinaryPlan": pilot.ordinary_plan,
+                      "terminalRanksNativeSha256": package["hashes"]["terminalRanksNative"]}
+    scope = {"id": pilot.root.name, "nonce": "isolated-post-close-rank-operation", "keepMedia": True,
+             "postCloseRanks": True, "ordinaryPlan": pilot.ordinary_plan,
+             "standaloneRuntime": binding, "terminalRanksNativeSha256": package["hashes"]["terminalRanksNative"],
+             **identity, "sourceHelper": helper_binding["sourceHelper"], "standaloneRuntimeSha256": runtime_sha,
+             "helper": peer["fingerprint"](helper_binding)}
+    token = "isolated-post-close-rank-sweeper-token-0123456789"
+    settings = Settings(_env_file=None, data_dir=pilot.root.parent.parent,
+                        control_plane_token="isolated-post-close-api-token-0123456789")
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    monkeypatch.setenv("ENGINE_CONTROL_PLANE_TOKEN", token)
+
+    def installed_runtime(runtime, job):
+        assert runtime == package["standaloneRuntime"] and job == pilot.root.name
+        return deepcopy(binding["probes"]["sweeper"])
+
+    monkeypatch.setitem(peer["standalone_binding"].__globals__, "standalone_probe", installed_runtime)
+    state = SimpleNamespace(pilot=pilot, peer=peer, package=package, scope=scope, settings=settings,
+                            operator=operator, ordinary_package=ordinary_package, locked_steps=set(),
+                            requests=[], step=None)
+
+    def assert_locked():
+        with (pilot.root / ".execute.lock").open("rb") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    signature = peer["signature"]
+
+    def signed_reply(key, kind, nonce, body):
+        if kind == "response":
+            assert_locked()
+            state.locked_steps.add(state.step)
+        return signature(key, kind, nonce, body)
+
+    monkeypatch.setitem(peer["run_engine"].__globals__, "signature", signed_reply)
+
+    def call(mode="proof", step=1, plan=None, *, readbacks=None, scope_updates=None, scope_drop=(),
+             request_updates=None, request_drop=(), packet_token=token, boot_updates=None):
+        ctx = {**deepcopy(scope), "mode": mode, "plan": plan, **(scope_updates or {})}
+        for key in scope_drop:
+            ctx.pop(key, None)
+        request = {"id": ctx["id"], "step": step, "helper": ctx["helper"], "mode": ctx["mode"],
+                   "keepMedia": True, "manifests": deepcopy(pilot.proofs)}
+        if step > 1:
+            request.update(postCloseRanks=True, ordinaryPlan=pilot.ordinary_plan)
+        if step == 3:
+            request.update(expectedPlan=plan, readbacks=[] if readbacks is None else deepcopy(readbacks))
+        request.update(request_updates or {})
+        for key in request_drop:
+            request.pop(key, None)
+        state.requests.append(deepcopy(request))
+        body = json.dumps(request, separators=(",", ":"))
+        boot = {"scope": ctx, "packet": {"body": body, "mac": signature(packet_token, "request", ctx["nonce"], body)},
+                "native": package["sources"]["native"], "nativeSha": package["hashes"]["native"],
+                "terminalRanksNative": package["sources"]["terminalRanksNative"],
+                "terminalRanksNativeSha": package["hashes"]["terminalRanksNative"],
+                "standaloneRuntime": package["standaloneRuntime"]}
+        boot.update(boot_updates or {})
+        output = io.StringIO()
+        state.step = step
+        try:
+            with monkeypatch.context() as invocation, redirect_stdout(output):
+                invocation.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(boot).encode())))
+                invocation.setattr(peer["signal"], "signal", lambda *_: None)
+                invocation.setattr(peer["signal"], "alarm", lambda *_: 0)
+                peer["main"]()
+        finally:
+            state.step = None
+            assert all(secret not in output.getvalue() for secret in (token, settings.control_plane_token, packet_token))
+        answer = json.loads(output.getvalue())
+        if "refused" in answer:
+            raise JobRetentionRefused(answer["refused"])
+        assert answer["mac"] == signature(token, "response", ctx["nonce"], answer["body"])
+        result = json.loads(answer["body"])
+        assert result["id"] == ctx["id"] and result["step"] == step
+        return result["result"]
+
+    state.call, state.assert_locked = call, assert_locked
+    return state
+
+
+@pytest.fixture
+def closed_rank_node_backend(monkeypatch):
+    """The operator's real Node backend, signed native peer and streamed reader.
+
+    Only installed-runtime discovery and the local HTTP object transport are
+    fixtures. No owner, file digest, restore result or native method is supplied
+    by the Node driver.
+    """
+    from contextlib import contextmanager, redirect_stdout
+    from copy import deepcopy
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import select
+    import subprocess
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    repo = Path(__file__).resolve().parents[1]
+    node = shutil.which("node")
+    assert node, "The signed Node adapter acceptance path requires Node"
+    objects, gets = {}, []
+
+    class Objects(BaseHTTPRequestHandler):
+        def do_GET(self):
+            gets.append(self.path)
+            payload = objects[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zstd")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    driver = r'''
+import { createInterface } from "node:readline";
+const { createNativeBackend } = await import(process.argv[1]);
+const lines = createInterface({input:process.stdin,crlfDelay:Infinity});
+const frames = lines[Symbol.asyncIterator]();
+const next = async () => {
+  const frame = await frames.next();
+  if (frame.done || Buffer.byteLength(frame.value) > 2 * 1024 ** 2) throw Error("fixture frame ended");
+  return JSON.parse(frame.value);
+};
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+const boot = await next();
+const backend = createNativeBackend(boot.scope,boot.token,next,send,boot.runtime);
+try {
+  for (;;) {
+    const command = await next();
+    if (command.op === "stop") break;
+    try {
+      let value;
+      if (command.op === "ordinary") {
+        value = await backend.reclaimClosedProgressiveFiles(boot.scope.id,boot.manifests);
+      } else if (command.op === "rank") {
+        const method = boot.scope.postCloseRanks ? "reclaimClosedPostCloseRankScratch" : "reclaimClosedTerminalRankScratch";
+        value = await backend[method](boot.scope.id,boot.manifests,command.plan,command.readbacks);
+      } else if (command.op === "restore") {
+        const signal = AbortSignal.timeout(20000);
+        const response = await fetch(command.url,{redirect:"error",signal});
+        try {
+          value = await backend.restoreArchive(boot.scope.id,command.manifest,command.archive,response.body,signal);
+        } finally {
+          await response.body.cancel().catch(() => undefined);
+        }
+      } else throw Error("unknown fixture action");
+      send({type:"reply",value});
+    } catch (error) {
+      send({type:"refused",reason:String(error.message)});
+    }
+  }
+} finally { lines.close(); process.stdin.destroy(); }
+'''
+
+    @contextmanager
+    def session(state, mode="proof", plan=None):
+        scope = {**deepcopy(state.scope), "mode": mode, "plan": plan}
+        token = os.environ["ENGINE_CONTROL_PLANE_TOKEN"]
+        with subprocess.Popen([node, "--input-type=module", "-e", driver,
+                               (repo / "scripts/deploy/hz-closed-job-node.mjs").as_uri()],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={"PATH": os.environ.get("PATH", "")}, cwd=repo, bufsize=0) as proc:
+            def send(value):
+                proc.stdin.write(json.dumps(value).encode() + b"\n")
+                proc.stdin.flush()
+
+            send({"scope": scope, "token": token, "manifests": state.pilot.proofs,
+                  "runtime": {"python": sys.executable, "sourceRoot": str(repo / "src"),
+                              "volume": str(state.pilot.root.parent.parent)}})
+
+            def call(op, **kwargs):
+                send({"op": op, **kwargs})
+                while True:
+                    assert select.select([proc.stdout], [], [], 25)[0], "Node adapter response timed out"
+                    line = proc.stdout.readline(2 * 1024**2 + 1)
+                    assert line.endswith(b"\n") and len(line) <= 2 * 1024**2
+                    assert token.encode() not in line
+                    frame = json.loads(line)
+                    if frame["type"] != "engine":
+                        if frame["type"] == "refused":
+                            raise JobRetentionRefused(frame["reason"])
+                        assert frame["type"] == "reply"
+                        return frame["value"]
+                    packet = frame["packet"]
+                    request = json.loads(packet["body"])
+                    assert request["step"] == frame["step"]
+                    if hasattr(state, "requests"):
+                        state.requests.append(deepcopy(request))
+                    boot = {"scope": scope, "packet": packet,
+                            "native": state.package["sources"]["native"], "nativeSha": state.package["hashes"]["native"],
+                            "terminalRanksNative": state.package["sources"]["terminalRanksNative"],
+                            "terminalRanksNativeSha": state.package["hashes"]["terminalRanksNative"],
+                            "standaloneRuntime": state.package["standaloneRuntime"]}
+                    output = io.StringIO()
+                    state.step = frame["step"]
+                    try:
+                        with monkeypatch.context() as invocation, redirect_stdout(output):
+                            invocation.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(boot).encode())))
+                            invocation.setattr(state.peer["signal"], "signal", lambda *_: None)
+                            invocation.setattr(state.peer["signal"], "alarm", lambda *_: 0)
+                            state.peer["main"]()
+                        answer = json.loads(output.getvalue())
+                    except (ValueError, JobRetentionRefused) as exc:
+                        answer = {"refused": str(exc)[:350]}
+                    finally:
+                        state.step = None
+                    assert token not in json.dumps(answer)
+                    send(answer)
+
+            try:
+                yield call
+            finally:
+                if proc.poll() is None:
+                    send({"op": "stop"})
+                proc.stdin.close()
+                try:
+                    code = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    raise AssertionError("Node adapter did not release its native child")
+                errors = proc.stderr.read()
+                assert token.encode() not in errors
+                assert code == 0, errors.decode(errors="replace")[:500]
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Objects)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield SimpleNamespace(session=session, objects=objects, gets=gets,
+                              base=f"http://127.0.0.1:{server.server_port}")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+def test_closed_post_close_rank_signed_protocol_replays_ordinary_then_reclaims_exact_scope(
+    closed_post_close_rank_engine,
+):
+    state = closed_post_close_rank_engine
+    pilot = state.pilot
+    before = _inventory_snapshot(pilot.root)
+    ordinary_markers = {name: (pilot.root / name).read_bytes() for name in
+                        ("closed_progressive_duplicate_files.intent.json",
+                         "closed_progressive_duplicate_files.complete.json")}
+    ordinary = state.call()
+    assert ordinary["replayed"] is True and ordinary["state"] == "planned"
+    assert ordinary["nativeOwner"] == {
+        key: [str(info.st_dev), str(info.st_ino)] for key, path in
+        (("jobs", pilot.root.parent), ("job", pilot.root), ("lock", pilot.root / ".execute.lock"))
+        for info in (path.lstat(),)
+    }
+    original_rows = json.loads(ordinary_markers["closed_progressive_duplicate_files.intent.json"])["files"]
+    assert ordinary["workingFilesSha256"] == hashlib.sha256(
+        json.dumps(original_rows, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert _inventory_snapshot(pilot.root) == before
+    assert state.requests[-1]["step"] == 1 and all(key not in state.requests[-1]
+                                                     for key in ("postCloseRanks", "ordinaryPlan", "expectedPlan", "readbacks"))
+    preview = state.call(step=2)
+    assert preview["ordinaryPlanSha256"] == pilot.ordinary_plan
+    assert "preservedSolver" not in preview
+    assert preview["state"] == "planned" and preview["replayed"] is False
+    assert state.requests[-1]["postCloseRanks"] is True and state.requests[-1]["ordinaryPlan"] == pilot.ordinary_plan
+    assert "expectedPlan" not in state.requests[-1] and "readbacks" not in state.requests[-1]
+    rank = preview["plan"]
+    assert state.call("reclaim", 1, rank)["plan"] == ordinary["plan"]
+    assert state.call("reclaim", 2, rank) == preview
+    result = state.call("reclaim", 3, rank, readbacks=pilot.readbacks())
+    assert result["plan"] == rank and result["state"] == "reclaimed" and result["remainingFiles"] == 0
+    assert result["ordinaryPlanSha256"] == pilot.ordinary_plan and "preservedSolver" not in result
+    assert all((pilot.root / name).read_bytes() == raw for name, raw in ordinary_markers.items())
+    assert not any((pilot.root / name).exists() for name in pilot.selected)
+    assert _inventory_snapshot(pilot.root) != before
+    assert state.call("verify", 1, rank)["plan"] == ordinary["plan"]
+    verified = state.call("verify", 2, rank)
+    assert verified["plan"] == rank and verified["replayed"] is True and verified["remainingFiles"] == 0
+    assert state.locked_steps == {1, 2, 3}
+
+
+def _closed_rank_archive_remote(entry):
+    proof, pointer, _, count, _ = entry
+    return {"bucket": pointer.bucket, "objectKey": pointer.object_key, "generation": str(pointer.generation),
+            "storedSha256": pointer.stored_sha256, "storedByteSize": pointer.stored_size,
+            "tarSha256": pointer.tar_sha256, "tarByteSize": pointer.tar_size, "crc32c": pointer.crc32c,
+            "zstdLevel": pointer.zstd_level, "bundledFileCount": count,
+            "manifestSha256": proof["manifestSha256"], "manifestByteSize": proof["manifestByteSize"]}
+
+
+def _closed_rank_node_restores(state, transport, call):
+    from datetime import datetime, timezone
+    from airfoilfoam.evidence_store import manifest_bundle_member_set_sha256
+
+    reads = []
+    for entry in state.pilot.archives:
+        proof, _, raw, _, path = entry
+        remote = _closed_rank_archive_remote(entry)
+        url = "/" + proof["brokeredUploadId"]
+        transport.objects[url] = path.read_bytes()
+        result = call("restore", manifest=proof, archive=remote, url=transport.base + url)
+        manifest = json.loads(raw)
+        bundled = [m for m in manifest["files"] if m["path"].split("/", 1)[0] not in manifest.get("bundleExcludes", [])]
+        sample = min(bundled, key=lambda member: (member["byteSize"], member["path"]))
+        count, digest = manifest_bundle_member_set_sha256(raw)
+        assert result == {"manifestSha256": proof["manifestSha256"], "memberSetSha256": digest,
+                          "memberCount": count, "sample": sample}
+        reads.append({"brokeredUploadId": proof["brokeredUploadId"], "generation": remote["generation"],
+                      "storedSha256": remote["storedSha256"], "storedByteSize": remote["storedByteSize"],
+                      "verifiedAt": datetime.now(timezone.utc).isoformat(), "restored": result})
+    return reads
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["completed-sibling", "ordinary-native-restore"])
+def test_closed_rank_signed_node_adapter_replays_streams_and_reclaims_only_scratch(
+    terminal_rank_pilot, closed_rank_node_backend, request,
+):
+    from copy import deepcopy
+    import stat
+
+    pilot = terminal_rank_pilot
+    state = request.getfixturevalue("closed_post_close_rank_engine" if pilot.post_close else "closed_terminal_rank_engine")
+    transport = closed_rank_node_backend
+    before = _inventory_snapshot(pilot.root)
+    objects = deepcopy(pilot.client.objects)
+    with transport.session(state) as call:
+        ordinary = call("ordinary")
+        assert ordinary["replayed"] is True and ordinary["plan"] == pilot.ordinary_plan
+        assert ordinary["nativeOwner"] == {
+            key: [str(info.st_dev), str(info.st_ino)] for key, path in
+            (("jobs", pilot.root.parent), ("job", pilot.root), ("lock", pilot.root / ".execute.lock"))
+            for info in (path.lstat(),)
+        }
+        if pilot.post_close:
+            intent = json.loads((pilot.root / "closed_progressive_duplicate_files.intent.json").read_bytes())
+            assert ordinary["workingFilesSha256"] == hashlib.sha256(
+                json.dumps(intent["files"], separators=(",", ":")).encode()).hexdigest()
+            proof_reads = _closed_rank_node_restores(state, transport, call)
+        preview = call("rank")
+        assert preview["workingPaths"] == sorted(pilot.selected)
+        assert preview["files"] == preview["remainingFiles"] == len(pilot.selected)
+    assert _inventory_snapshot(pilot.root) == before
+    rank = preview["plan"]
+    with transport.session(state, "reclaim", rank) as call:
+        replay = call("ordinary")
+        # Free-space observations are live counters, outside the immutable plan.
+        assert {k: v for k, v in replay.items() if k != "allocation"} == {
+            k: v for k, v in ordinary.items() if k != "allocation"}
+        reads = _closed_rank_node_restores(state, transport, call) if pilot.post_close else pilot.readbacks()
+        if pilot.post_close:
+            assert [{k: v for k, v in row.items() if k != "verifiedAt"} for row in reads] == [
+                {k: v for k, v in row.items() if k != "verifiedAt"} for row in proof_reads]
+        assert call("rank") == preview
+        assert _inventory_snapshot(pilot.root) == before
+        result = call("rank", plan=rank, readbacks=reads)
+        assert result["state"] == "reclaimed" and result["remainingFiles"] == 0
+    after = _inventory_snapshot(pilot.root)
+    assert set(before) - set(after) == set(pilot.selected)
+    markers = (pilot.module._POST_INTENT, pilot.module._POST_DONE, pilot.module._POST_JOURNAL) if pilot.post_close else (
+        pilot.module._INTENT, pilot.module._DONE, pilot.module._JOURNAL)
+    assert set(after) - set(before) == set(markers)
+    changed_directories = {".", *(str(Path(name).parent) for name in pilot.selected)}
+    for name in set(before) & set(after):
+        original, original_bytes = before[name]
+        current, current_bytes = after[name]
+        assert current_bytes == original_bytes, name
+        if stat.S_ISDIR(original[2]) and name in changed_directories:
+            assert current[:6] == original[:6], name
+        else:
+            assert current == original, name
+    with transport.session(state, "verify", rank) as call:
+        replay = call("ordinary")
+        assert {k: v for k, v in replay.items() if k != "allocation"} == {
+            k: v for k, v in ordinary.items() if k != "allocation"}
+        if pilot.post_close:
+            _closed_rank_node_restores(state, transport, call)
+        verified = call("rank")
+        assert verified["replayed"] is True and verified["remainingFiles"] == 0
+    assert _inventory_snapshot(pilot.root) == after
+    assert pilot.client.objects == objects
+    assert transport.gets == (["/" + proof["brokeredUploadId"] for proof in pilot.proofs] * 3
+                              if pilot.post_close else [])
+    assert state.locked_steps == {1, 2, 3}
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["lock-owner", "generation", "manifest", "member-count", "truncated",
+                                   "trailing-bytes", "sample-member", "last-member"])
+def test_closed_post_close_rank_node_restore_refuses_changed_identity_or_incomplete_archive(
+    closed_post_close_rank_engine, closed_rank_node_backend, tmp_path, fault,
+):
+    from copy import deepcopy
+    import google_crc32c
+    from airfoilfoam.evidence_store import create_tar_zst
+
+    state, transport = closed_post_close_rank_engine, closed_rank_node_backend
+    entry = state.pilot.archives[0]
+    proof, _, raw, _, path = entry
+    remote = _closed_rank_archive_remote(entry)
+    original_objects = deepcopy(state.pilot.client.objects)
+    payload = path.read_bytes()
+    if fault in ("sample-member", "last-member"):
+        restored = tmp_path / "tampered-archive-payload"
+        extract_verified_evidence_archive(path, restored, compression="zstd", expected_manifest=raw)
+        members = json.loads(raw)["files"]
+        member = min(members, key=lambda item: (item["byteSize"], item["path"])) if fault == "sample-member" else members[-1]
+        target = restored / member["path"]
+        original = target.read_bytes()
+        target.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        packed = create_tar_zst(restored, tmp_path / "tampered-archive.tar.zst", level=10)
+        payload = packed.path.read_bytes()
+        checksum = google_crc32c.Checksum(payload)
+        # Authenticate the outer envelope so only actual manifest-member checks
+        # can detect this corrupt sample/non-sample near the end of the archive.
+        remote.update(storedSha256=packed.stored_sha256, storedByteSize=packed.stored_size,
+                      tarSha256=packed.tar_sha256, tarByteSize=packed.tar_size,
+                      crc32c=base64.b64encode(checksum.digest()).decode())
+    elif fault == "generation":
+        remote["generation"] = str(int(remote["generation"]) + 1)
+    elif fault == "member-count":
+        remote["bundledFileCount"] += 1
+    elif fault == "truncated":
+        payload = payload[:-19]
+    elif fault == "trailing-bytes":
+        payload += b"unauthenticated trailing bytes"
+    url = "/" + proof["brokeredUploadId"]
+    transport.objects[url] = payload
+    with transport.session(state) as call:
+        call("ordinary")
+        if fault == "lock-owner":
+            lock = state.pilot.root / ".execute.lock"
+            lock.rename(lock.with_name("saved-lock"))
+            _write(lock, b"different witnessed owner")
+        elif fault == "manifest":
+            manifest = state.pilot.root / proof["directory"] / "evidence_manifest.json"
+            manifest.write_bytes(raw + b"\n")
+        before = _inventory_snapshot(state.pilot.root)
+        with pytest.raises(JobRetentionRefused):
+            call("restore", manifest=proof, archive=remote, url=transport.base + url)
+        assert _inventory_snapshot(state.pilot.root) == before
+    assert state.pilot.client.objects == original_objects
+    assert not (state.pilot.root / state.pilot.module._POST_INTENT).exists()
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["ordinary-intent", "ordinary-complete", "manifest", "scientific-catalog"])
+def test_closed_post_close_rank_node_replay_preserves_changed_completion_or_science(
+    closed_post_close_rank_engine, closed_rank_node_backend, fault,
+):
+    state = closed_post_close_rank_engine
+    root = state.pilot.root
+    if fault == "manifest":
+        path = root / state.pilot.proofs[-1]["directory"] / "evidence_manifest.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+    else:
+        filename = {"ordinary-intent": "closed_progressive_duplicate_files.intent.json",
+                    "ordinary-complete": "closed_progressive_duplicate_files.complete.json",
+                    "scientific-catalog": "result.json"}[fault]
+        path = root / filename
+        data = json.loads(path.read_bytes())
+        if fault == "ordinary-intent":
+            data["files"][-1][1] = "0" * 64
+        elif fault == "ordinary-complete":
+            data["bytes"] += 1
+        else:
+            data["polars"][0]["attempts"][-1]["evidence_artifacts"][0]["sha256"] = "0" * 64
+        path.write_text(json.dumps(data))
+    before = _inventory_snapshot(root)
+    with closed_rank_node_backend.session(state) as call:
+        with pytest.raises(JobRetentionRefused):
+            call("ordinary")
+    assert _inventory_snapshot(root) == before
+    assert not (root / state.pilot.module._POST_INTENT).exists()
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("owner", ["jobs", "job", "lock"])
+def test_closed_post_close_rank_native_revalidates_each_witness_before_signing(
+    closed_post_close_rank_engine, monkeypatch, owner,
+):
+    import airfoilfoam.closed_progressive_retention as native
+
+    state = closed_post_close_rank_engine
+    original = native.reclaim_closed_progressive_files
+    path = {"jobs": state.pilot.root.parent, "job": state.pilot.root,
+            "lock": state.pilot.root / ".execute.lock"}[owner]
+
+    def replace_after_replay(*args, **kwargs):
+        result = original(*args, **kwargs)
+        path.rename(path.with_name(path.name + ".observed-original"))
+        if owner == "lock":
+            path.write_bytes(b"new lock inode")
+        else:
+            path.mkdir()
+        return result
+
+    monkeypatch.setattr(native, "reclaim_closed_progressive_files", replace_after_replay)
+    with pytest.raises(ValueError, match="native filesystem owner changed"):
+        state.call()
+    assert state.locked_steps == set(), "A changed owner must never receive a signed replay"
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["crossed-token", "ordinary-helper", "runtime-signature", "native-source",
+                                    "native-digest", "lock-inode", "prior-sibling", "ordinary-plan-request",
+                                    "terminal-request"])
+def test_closed_post_close_rank_engine_refuses_tampered_or_prior_sibling_scope(
+    closed_post_close_rank_engine, fault,
+):
+    state = closed_post_close_rank_engine
+    kwargs = {}
+    if fault == "crossed-token":
+        kwargs["packet_token"] = state.settings.control_plane_token
+    elif fault == "ordinary-helper":
+        binding = {key: state.scope[key] for key in ("sourceHelper", "standaloneRuntimeSha256")}
+        kwargs["scope_updates"] = {"helper": state.peer["fingerprint"](binding)}
+    elif fault == "runtime-signature":
+        kwargs["scope_updates"] = {"standaloneRuntimeSha256": "0" * 64}
+    elif fault == "native-source":
+        kwargs["boot_updates"] = {"terminalRanksNative": state.package["sources"]["terminalRanksNative"] + "\n"}
+    elif fault == "native-digest":
+        kwargs["boot_updates"] = {"terminalRanksNativeSha": "0" * 64}
+    elif fault == "lock-inode":
+        kwargs["scope_updates"] = {"lockInode": [99, 99]}
+    elif fault == "prior-sibling":
+        kwargs["scope_updates"] = {"preserveSolver": "cases/foil/transient_a2"}
+    elif fault == "ordinary-plan-request":
+        kwargs["step"] = 2
+        kwargs["request_updates"] = {"postCloseRanks": True, "ordinaryPlan": "0" * 64}
+    else:
+        kwargs["step"] = 2
+        kwargs["request_updates"] = {"terminalRanks": True}
+    before = _inventory_snapshot(state.pilot.root)
+    with pytest.raises((ValueError, JobRetentionRefused)):
+        state.call(**kwargs)
+    assert _inventory_snapshot(state.pilot.root) == before
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["changed-plan", "empty-readback", "partial-readback", "stale-readback"])
+def test_closed_post_close_rank_apply_requires_exact_rank_and_fresh_original_readbacks(
+    closed_post_close_rank_engine, fault,
+):
+    from datetime import datetime, timedelta, timezone
+
+    state = closed_post_close_rank_engine
+    state.call()
+    preview = state.call(step=2)
+    rank = preview["plan"]
+    restored = state.pilot.readbacks()
+    if fault == "changed-plan":
+        rank = "0" * 64
+    elif fault == "empty-readback":
+        restored = []
+    elif fault == "partial-readback":
+        restored = restored[:1]
+    else:
+        restored[-1]["verifiedAt"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    before = _inventory_snapshot(state.pilot.root)
+    with pytest.raises((ValueError, JobRetentionRefused)):
+        state.call("reclaim", 3, rank, readbacks=restored)
+    assert _inventory_snapshot(state.pilot.root) == before
 
 
 def test_closed_terminal_rank_signed_proof_reclaim_and_verification_preserve_exact_scope(closed_terminal_rank_engine):

@@ -698,12 +698,14 @@ describe("archived unused cross-host checkpoint recovery", () => {
       WHERE id=${id.raw}::uuid`);
   }
 
-  async function archivedFixture(alpha = 0) {
+  async function archivedFixture(alpha = 0, emptyPolar = false) {
     const db = isolatedCatalogDb(client.db);
     // Reproduce GOE184's eight-angle hub-source / one-angle wrong-host shape.
     // These are isolated test cells and UUIDs, not imported production evidence.
-    const angles = [-5, -4, -3, -2, -1, 0, 5, 7];
+    const angles = emptyPolar ? [-5, -4, -3, -2, -1, 0, 1, 2] : [-5, -4, -3, -2, -1, 0, 5, 7];
     const sourceRequest = request(id.sourceJob, 43200);
+    const fluid = { kinematic_viscosity: 90 / 6136793.691486922 };
+    if (emptyPolar) sourceRequest.fluid = fluid;
     sourceRequest.aoa = { angles };
     sourceRequest.resources!.case_solver_allocations = angles.map(aoa_deg => ({ chord: 1, speed: 90, aoa_deg, limit_seconds: 43200 }));
     const sourceScope = scope(id.sourceJob, id.source, 43200);
@@ -715,6 +717,7 @@ describe("archived unused cross-host checkpoint recovery", () => {
     await db.execute(sql`UPDATE progressive_cfd_units SET aoa_deg=${alpha} WHERE id=${id.unit}::uuid`);
     await db.execute(sql`UPDATE result_attempts SET aoa_deg=${alpha} WHERE id=${id.raw}::uuid`);
     const childRequest = request(id.failedJob, 43198, true), childScope = scope(id.failedJob, id.failed, 43198, true);
+    if (emptyPolar) childRequest.fluid = fluid;
     childRequest.aoa = { angles: [alpha] };
     childRequest.resources!.case_solver_allocations![0].aoa_deg = alpha;
     childScope.units[0].alpha = alpha;
@@ -729,7 +732,10 @@ describe("archived unused cross-host checkpoint recovery", () => {
         continuation_failure_kind: "permanent", message: error,
         solver_budget_progress: { version: 1, job_id: id.failedJob, observed_at: "2026-01-07T00:00:00Z",
           cases: [{ chord: 1, speed: 90, aoa_deg: alpha, solver_active_seconds: 0, limit_seconds: 43198, solver_running: false }] } },
-      result: { job_id: id.failedJob, state: "failed", polars: [] }, stopProof: stop(id.failedJob) };
+      result: { job_id: id.failedJob, state: "failed", ...(emptyPolar ? {
+        engine: { ...OPENCFD_2606_ENGINE, build_id: "isolated-cross-host", application_source_sha256: "a".repeat(64) },
+      } : {}), polars: emptyPolar ? [{ attempts: [], points: [], chord: 1, mach: null,
+        rans_precalc_promotion: null, reynolds: 90 / fluid.kinematic_viscosity, speed: 90 }] : [] }, stopProof: stop(id.failedJob) };
     const archived = (await archiveReport(db, report))!;
     const objects = new Map([[archived.key, archived.bytes]]);
     await compactSource(db);
@@ -759,8 +765,11 @@ describe("archived unused cross-host checkpoint recovery", () => {
       .map(table => client.db.execute(sql`SELECT to_jsonb(fixture_row) AS row FROM ${sql.identifier(table)} fixture_row ORDER BY to_jsonb(fixture_row)::text`)))];
   }
 
-  it.each([-5, 0, 5])("authenticates the cold zero-work child for only the selected %s-degree hub cell, without changing history or allowance", async alpha => {
-    const f = await archivedFixture(alpha);
+  it.each([
+    ...[-5, 0, 5].map(alpha => ({ alpha, emptyPolar: false })),
+    ...[0, 1, 2].map(alpha => ({ alpha, emptyPolar: true })),
+  ])("authenticates the cold zero-work child for only the selected $alpha-degree hub cell, without changing history or allowance (empty polar=$emptyPolar)", async ({ alpha, emptyPolar }) => {
+    const f = await archivedFixture(alpha, emptyPolar);
     const [{ report, archive_bundle_id, result_payload_hash, bytes }] = await f.db.execute<Row>(sql`
       SELECT report,archive_bundle_id,result_payload_hash,octet_length(report::text) AS bytes FROM progressive_remote_reports`);
     expect(archive_bundle_id).toBe(f.archived.bundleId);
@@ -815,6 +824,76 @@ describe("archived unused cross-host checkpoint recovery", () => {
     for (const [identity] of f.read.mock.calls) expect(identity).toMatchObject({ sourceKind: "remote", memberKind: "report",
       executionId: id.failedJob, sequence: 1, generation: "12345678901234567",
       reportSha256: f.archived.proof.sha256, reportByteSize: f.archived.proof.byteSize });
+  });
+
+  const shellRefusals: Array<[string, (report: Row) => void, RegExp]> = [
+    ["unknown polar field", r => { r.result.polars[0].unknown = []; }, /history contains work/],
+    ["missing points", r => { delete r.result.polars[0].points; }, /assigned polar scope/],
+    ["missing attempts", r => { delete r.result.polars[0].attempts; }, /history contains work/],
+    ["null attempts", r => { r.result.polars[0].attempts = null; }, /history contains work/],
+    ["mismatched chord", r => { r.result.polars[0].chord = 2; }, /assigned polar scope/],
+    ["mismatched speed", r => { r.result.polars[0].speed = 91; }, /assigned polar scope/],
+    ["mismatched Reynolds", r => { r.result.polars[0].reynolds += 1; }, /history contains work/],
+    ["unknown Reynolds", r => { r.result.polars[0].reynolds = null; }, /history contains work/],
+    ["nonempty Mach", r => { r.result.polars[0].mach = 0.2; }, /history contains work/],
+    ["promotion evidence", r => { r.result.polars[0].rans_precalc_promotion = {
+      trigger_aoa_deg: 0, failure_disposition: "hard_solver", attempted_aoas: [0], intentionally_omitted_aoas: [],
+    }; }, /history contains work/],
+    ...(["points", "attempts"] as const).map(field => [
+      `stored ${field}`, (r: Row) => { r.result.polars[0][field] = [{ aoa_deg: 0, cl: null, cd: null, cm: null,
+        converged: false, unsteady: true, solver_active_seconds: 0, engine: r.result.engine }]; }, /history contains work/,
+    ] as [string, (report: Row) => void, RegExp]),
+    ["missing measured accounting", r => { delete r.status.solver_budget_progress; }, /history contains work/],
+    ["empty measured accounting", r => { r.status.solver_budget_progress.cases = []; }, /history contains work/],
+    ["different accounted angle", r => { r.status.solver_budget_progress.cases[0].aoa_deg = 1; }, /owned physical case/],
+    ["paid solver work", r => { r.status.solver_budget_progress.cases[0].solver_active_seconds = 1; }, /history contains work/],
+    ["running solver", r => { r.status.solver_budget_progress.cases[0].solver_running = true; }, /history contains work/],
+    ["completed case", r => { r.status.completed_cases = 1; }, /history contains work/],
+    ["completed result", r => { r.result.state = "completed"; }, /history contains work/],
+    ["missing runtime provenance", r => { delete r.result.engine; }, /runtime provenance/],
+  ];
+  it.each(shellRefusals)("refuses an authenticated empty polar shell with %s in preview and apply", async (_name, mutate, reason) => {
+    const f = await archivedFixture(0, true);
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    const report = structuredClone(f.report);
+    mutate(report);
+    await f.save(report);
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow(reason);
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen,
+      { apply: true, manifest, checkpoint: f.checkpoint })).rejects.toThrow(reason);
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it.each(["inline shell", "additional signed report"] as const)(
+    "keeps the empty-shell exception confined to one archived original (%s)", async fault => {
+    const f = await archivedFixture(0, true);
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    if (fault === "inline shell") await f.save(f.report, false);
+    else await f.save({ ...f.report, sequence: 2 });
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow(/history contains work/);
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen,
+      { apply: true, manifest, checkpoint: f.checkpoint })).rejects.toThrow(/history contains work/);
+    expect(await coldRecoverySnapshot()).toEqual(before);
+  });
+
+  it.each([
+    ["active promise", sql`UPDATE sync_sweep_promises SET status='active'`, /settled cross-host/],
+    ["billed attempt", sql`UPDATE progressive_cfd_attempts SET active_seconds=1 WHERE token=${id.failed}::uuid`, /latest stopped zero-work/],
+    ["accepted source", sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${id.raw}::uuid`, /scientific identity/],
+    ["missing terminal stop", sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${id.failedJob}::uuid`, /terminal stop/],
+    ["ambiguous native owner", sql`UPDATE sim_jobs SET request_payload=request_payload||'{"remoteProgressiveExecution":{}}'::jsonb
+      WHERE id=${id.sourceJob}::uuid`, /authority is ambiguous/],
+  ] as Array<[string, SQL, RegExp]>)("retains downstream %s rejection for the archived empty shell", async (_name, mutation, reason) => {
+    const f = await archivedFixture(0, true);
+    const { manifest } = await rearmUnusedProgressiveCheckpoint(f.db, chosen);
+    await f.db.execute(mutation);
+    const before = await coldRecoverySnapshot();
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen)).rejects.toThrow(reason);
+    await expect(rearmUnusedProgressiveCheckpoint(f.db, chosen,
+      { apply: true, manifest, checkpoint: f.checkpoint })).rejects.toThrow(reason);
+    expect(await coldRecoverySnapshot()).toEqual(before);
   });
 
   it("refuses cold preparation in a caller transaction before any storage access", async () => {

@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { DB } from "./client";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
-import { readProgressiveFailedRenderSetSignature } from "./progressive-render-receipts";
+import { readProgressiveFailedContinuationSetSignature, readProgressiveFailedRenderSetSignature } from "./progressive-render-receipts";
 
 export async function listProgressiveRemoteAssignments(
   db: DB,
@@ -83,8 +83,10 @@ export async function listProgressiveRemoteAssignments(
 
 export async function readProgressiveRemoteAssignment(
   db: DB,
-  input: { solverId: string; executionId: string; failedRenderReceipts?: boolean },
+  input: { solverId: string; executionId: string; failedRenderReceipts?: boolean; failedContinuationReceipts?: boolean },
 ) {
+  if (input.failedRenderReceipts && input.failedContinuationReceipts)
+    throw new Error("Failed receipt custody modes cannot be combined");
   const [row] = await db.execute(sql`
     SELECT dispatch.promise_id, dispatch.content_signature, dispatch.envelope, dispatch.cpu_slots,
       promise.status AS promise_status, promise."expiresAt" AS expires_at,
@@ -131,6 +133,18 @@ export async function readProgressiveRemoteAssignment(
           : {}),
       })
     : undefined;
+  const failedContinuationSetSignature = input.failedContinuationReceipts === true &&
+    row.promise_status === "cancelled" && row.stop_signature && row.received_signature
+    ? await readProgressiveFailedContinuationSetSignature(db, {
+        envelope,
+        sequence: Number(row.received_sequence),
+        reportSignature: String(row.received_signature),
+        stopProofSignature: String(row.stop_signature),
+        ...(row.diagnostic_receipt_signature
+          ? { diagnosticReceiptSetSignature: String(row.diagnostic_receipt_signature) }
+          : {}),
+      })
+    : undefined;
   return {
     envelope,
     cpuSlots: Number(row.cpu_slots),
@@ -141,6 +155,7 @@ export async function readProgressiveRemoteAssignment(
             reportSignature: String(row.received_signature),
             stopProofSignature: String(row.stop_signature),
             ...(failedRenderSetSignature ? { failedRenderSetSignature } : {}),
+            ...(failedContinuationSetSignature ? { failedContinuationSetSignature } : {}),
             ...(row.diagnostic_receipt_signature
               ? {
                   diagnosticReceiptSetSignature: String(

@@ -44,7 +44,25 @@ def _case_path(job_id, value, case):
     return path
 
 
-def _images(job, directory, images, allow_empty=False):
+def _media_name(field, kind, role):
+    _require(isinstance(field, str) and re.fullmatch(r"[a-z][a-z0-9_]*", field), "invalid retained media field")
+    return field + (".mp4" if kind == "video" else "_mean.png" if role == "mean" else ".png")
+
+
+def _kept_media_identity(row):
+    # Missing all three keys is the original instantaneous-PNG contract. Do not
+    # insert defaults into proofs: their exact spelling is part of old receipts.
+    keys = ("kind", "role", "mimeType")
+    kind, role, mime = ("image", "instantaneous", "image/png") if not any(k in row for k in keys) else tuple(row.get(k) for k in keys)
+    _require((kind, role, mime) in (("image", "instantaneous", "image/png"),
+                                  ("image", "mean", "image/png"),
+                                  ("video", "instantaneous", "video/mp4")),
+             "unknown or incomplete retained media kind, role or MIME type")
+    _media_name(row["field"], kind, role)
+    return row["field"], kind, role
+
+
+def _images(job, directory, images, allow_empty=False, *, kind="image", role="instantaneous"):
     """Normalize the two actual spellings used by engine results and manifests."""
     _require(isinstance(images, dict) and (images or allow_empty), "point has no instantaneous image inventory")
     case = PurePosixPath(*directory.parts[:2])
@@ -53,43 +71,67 @@ def _images(job, directory, images, allow_empty=False):
     for field, name in images.items():
         _require(isinstance(field, str) and isinstance(name, str), "invalid image declaration")
         path = _relative(name[len(prefix):]) if name.startswith(prefix) else case / _relative(name)
-        _require(path.parent == directory.parent / "images" and path.name == field + ".png",
+        _require(path.parent == directory.parent / "images" and path.name == _media_name(field, kind, role),
                  "image declaration escapes its exact point")
         paths[field] = path.as_posix()
     _require(len(set(paths.values())) == len(paths), "ambiguous image declaration")
     return paths
 
 
+def _point_media(job, directory, instantaneous, mean, video, allow_empty=False):
+    declared = {}
+    for fields, kind, role in ((instantaneous, "image", "instantaneous"),
+                               ({} if mean is None else mean, "image", "mean"),
+                               ({} if video is None else video, "video", "instantaneous")):
+        paths = _images(job, directory, fields, allow_empty if role == "instantaneous" and kind == "image" else True,
+                        kind=kind, role=role)
+        declared.update({(field, kind, role): path for field, path in paths.items()})
+    _require(len(set(declared.values())) == len(declared), "ambiguous point media paths")
+    return declared
+
+
 def _kept_images(root, proofs, declared):
     expected = {}
+    registered_count = 0
     for proof in proofs:
         directory = _relative(proof["directory"])
         images = declared[directory.as_posix()]
         rows = proof["keepMedia"]
-        _require(isinstance(rows, list) and len(rows) == len(images) and
-                 {row["field"] for row in rows} == set(images), "registered image fields differ from engine result")
+        _require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows) and len(rows) == len(images),
+                 "registered image fields differ from engine result")
+        registered_count += len(rows)
+        _require(registered_count <= 256, "registered media inventory exceeds the bounded job proof")
+        identities = [_kept_media_identity(row) for row in rows]
+        _require(len(set(identities)) == len(identities) and set(identities) == set(images),
+                 "registered media roles differ from engine result or have a duplicate owner")
+        if any(any(key in row for key in ("kind", "role", "mimeType")) for row in rows):
+            _require(not any(row.get("currentImage") is not None for row in rows),
+                     "playback media is not the exact current attempt")
         for name in images.values():
             _require(name not in expected, "image overlaps another owner")
             expected[name] = None
-        for row in rows:
+        for row, identity in zip(rows, identities):
             path = _relative(row["path"])
-            native = proof.get("regime") == "urans" and path.as_posix() == images[row["field"]]
-            _require(native or (path.is_relative_to(directory / "scaled_media") and path.name == row["field"] + ".png" and
+            native = path.as_posix() == images[identity]
+            _require(native or (path.is_relative_to(directory / "scaled_media") and path.name == PurePosixPath(images[identity]).name and
                                 path.as_posix() not in expected), "scaled image has a different or duplicate owner")
+            _require(type(row["byteSize"]) is int and row["byteSize"] > 0 and isinstance(row["sha256"], str) and
+                     re.fullmatch(r"[0-9a-f]{64}", row["sha256"]), "invalid retained media content identity")
             expected[path.as_posix()] = (row["byteSize"], row["sha256"])
-        if proof.get("regime") == "urans":
-            # Prior scale versions can remain visible by their original path.
-            # Retain them only under this signed point and declared image field.
-            cache = root / directory / "scaled_media" / "default_v1_zoom2"
-            if cache.exists():
-                _require(cache.resolve(strict=True) == cache and cache.is_dir(), "unsafe scaled-media root")
-                for version in cache.iterdir():
-                    _require(re.fullmatch(r"v[0-9]+", version.name) and not version.is_symlink() and version.is_dir(),
-                             "unknown scaled-media version")
-                    for image in version.iterdir():
-                        _require(image.name == image.stem + ".png" and image.stem in images, "unknown scaled-media field")
-                        expected.setdefault(image.relative_to(root).as_posix(), None)
-                        _require(len(expected) <= 512, "media inventory exceeds the bounded job proof")
+        # Prior scale versions can remain visible by their original path. Every
+        # retained name must belong to a declared field and media role of this
+        # signed point, including original RANS contours and URANS mean/movies.
+        cache = root / directory / "scaled_media" / "default_v1_zoom2"
+        if cache.exists() or cache.is_symlink():
+            _require(cache.resolve(strict=True) == cache and cache.is_dir(), "unsafe scaled-media root")
+            media_names = {PurePosixPath(name).name for name in images.values()}
+            for version in cache.iterdir():
+                _require(re.fullmatch(r"v[0-9]+", version.name) and not version.is_symlink() and version.is_dir(),
+                         "unknown scaled-media version")
+                for image in version.iterdir():
+                    _require(image.name in media_names, "unknown scaled-media field or role")
+                    expected.setdefault(image.relative_to(root).as_posix(), None)
+                    _require(len(expected) <= 512, "media inventory exceeds the bounded job proof")
     _require(len(expected) <= 512 and (expected or all(p.get("regime") == "urans" for p in proofs)),
              "invalid bounded job image inventory")
     kept = {}
@@ -116,8 +158,8 @@ def _result_manifests(root, declared=None, urans_directories=()):
     inventory = {}
     for polar in result["polars"]:
         for point in (polar.get("points") or []) + (polar.get("attempts") or []):
-            _require(not any(point.get(k) for k in ("mean_images", "video")), "result declares separate local media")
-            _require(declared is not None or not point.get("images"), "result declares separate local media")
+            _require(declared is not None or not any(point.get(k) for k in ("images", "mean_images", "video")),
+                     "result declares separate local media")
             artifacts = point.get("evidence_artifacts") or []
             items = [a for a in artifacts if a.get("kind") == "manifest"]
             _require(len(items) == 1 and sum(a.get("kind") == "engine_bundle" for a in artifacts) == 1,
@@ -126,7 +168,8 @@ def _result_manifests(root, declared=None, urans_directories=()):
             _require(path.name == "evidence_manifest.json", "invalid result manifest path")
             directory = path.parent
             if declared is not None:
-                images = _images(root.name, directory, point.get("images"), directory.as_posix() in urans_directories)
+                images = _point_media(root.name, directory, point.get("images"), point.get("mean_images"), point.get("video"),
+                                      directory.as_posix() in urans_directories)
                 _require(declared.setdefault(directory.as_posix(), images) == images, "point image declarations differ")
             members = set()
             for item in artifacts:
@@ -257,11 +300,12 @@ def _checked_point_manifest(root, rel, proof, reported, declared, data, stored_s
     case = PurePosixPath(*rel.parts[:2])
     manifest = json.loads(data)
     media = manifest.get("media") or {}
-    _require(not any(media.get(k) for k in ("mean", "video")), "manifest declares separate media")
+    _require(isinstance(media, dict), "invalid manifest media inventory")
     if declared is None:
-        _require(not media.get("instantaneous"), "manifest declares separate media")
+        _require(not any(media.get(k) for k in ("instantaneous", "mean", "video")), "manifest declares separate media")
     else:
-        _require(_images(root.name, rel, media.get("instantaneous"), proof.get("regime") == "urans") == declared,
+        _require(_point_media(root.name, rel, media.get("instantaneous"), media.get("mean"), media.get("video"),
+                              proof.get("regime") == "urans") == declared,
                  "manifest and result image paths differ")
     # Sweeper ingestion registers mesh_evidence as mesh and retains its original engine kind in metadata.
     catalog = sorted(f"{'mesh' if kind == 'mesh_evidence' else kind}\tjobs/{root.name}/{rel.as_posix()}/{name}\t{size}\t{sha}"

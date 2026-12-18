@@ -113,10 +113,30 @@ function ownedRequest(job: Record<string, any>, dispatch: Record<string, any> | 
   return scope;
 }
 
-function unusedReport(report: ReturnType<typeof validateProgressiveRemoteReport>["report"]) {
+function unusedReport(report: ReturnType<typeof validateProgressiveRemoteReport>["report"],
+  assignment: ReturnType<typeof verifyProgressiveRemoteExecution>, singleArchivedReport = false): boolean {
+  const polar = report.result?.polars[0];
+  const progress = report.status.solver_budget_progress;
+  // jobs.build_polars emits a condition shell even before the first case runs.
+  // Admit only that exact archived terminal shape, never omitted evidence arrays
+  // or unknown fields. FluidProperties.nu gives kinematic viscosity precedence.
+  const fluid = assignment.request.fluid;
+  const nu = fluid?.kinematic_viscosity ?? (fluid?.dynamic_viscosity ?? 1.81e-5) / (fluid?.density ?? 1.225);
+  const emptyArchivedShell = singleArchivedReport && report.sequence === 1 &&
+    assignment.scope.units.length === 1 && report.status.total_cases === 1 && report.status.state === "failed" &&
+    report.status.continuation_failure_kind === "permanent" && report.result?.state === "failed" &&
+    report.result.polars.length === 1 && polar !== undefined && Object.keys(polar).length === 7 &&
+    ["attempts", "points", "chord", "mach", "rans_precalc_promotion", "reynolds", "speed"]
+      .every(key => Object.hasOwn(polar, key)) &&
+    Array.isArray(polar.points) && polar.points.length === 0 &&
+    Array.isArray(polar.attempts) && polar.attempts.length === 0 &&
+    polar.chord === assignment.request.chord_lengths![0] && polar.speed === assignment.request.speeds![0] &&
+    Number.isFinite(nu) && nu > 0 && Number.isFinite(polar.reynolds) && polar.reynolds > 0 &&
+    polar.reynolds === polar.speed * polar.chord / nu && polar.mach === null && polar.rans_precalc_promotion === null &&
+    progress?.cases.length === 1;
   return report.status.completed_cases === 0 &&
-    (report.result === null || report.result.polars.length === 0) &&
-    (report.status.solver_budget_progress == null || report.status.solver_budget_progress.cases.every(
+    (report.result === null || report.result.polars.length === 0 || emptyArchivedShell) &&
+    (progress == null || progress.cases.every(
       c => c.solver_active_seconds === 0 && c.solver_running === false));
 }
 
@@ -179,7 +199,8 @@ async function prepareUnusedCrossHostReports(db: DB, chosen: UnusedCheckpointSel
     "Original signed zero-work report lacks exact verified archive custody");
     const verified = validateProgressiveRemoteReport(restored, envelope);
     requireProof(verified.contentSignature === pin.content_signature &&
-      verified.report.sequence === Number(pin.sequence) && unusedReport(verified.report),
+      verified.report.sequence === Number(pin.sequence) && unusedReport(verified.report, envelope,
+        history.length === 1 && pin.archive_bundle_id !== null && Boolean(member)),
     "Signed report history contains work, missing sequences or changed evidence");
     reports.push({ pin, verified, member });
   }
@@ -348,7 +369,8 @@ export async function rearmUnusedProgressiveCheckpoint(
       const verified = verifiedReports.at(-1)!;
       requireProof(verified.report.status.state === "failed" &&
         verified.report.status.continuation_failure_kind === "permanent" && verified.report.status.completed_cases === 0 &&
-        verified.report.result?.state === "failed" && verified.report.result.polars.length === 0 &&
+        verified.report.result?.state === "failed" && unusedReport(verified.report, sealed,
+          preparedReports.reports.length === 1 && Boolean(preparedReports.reports[0].member)) &&
         analysisContentHash(verified.report.stopProof) === stops.find(s => s.sim_job_id === failedJob.id)?.proof_signature,
       "Signed terminal report does not prove the exact unused failed continuation");
     }

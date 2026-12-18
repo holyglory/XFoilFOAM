@@ -2929,6 +2929,20 @@ requires = ["dependencies", "types", "remote-standalone-claims"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/remote-solver-validation.test.ts","-t","reports fleet liveness while a promise renewal holds|a running serial polar does not block"]
 
 [[test.progressive.check]]
+name = "remote-job-storage"
+tier = "development"
+requires = ["ingest-seed", "types", "fixture-ownership"]
+# These suites share global admission state with the focused remote/submission checks.
+after = [
+  "remote-transfer-integration", "progressive-promise-reuse", "stale-progressive-mirror",
+  "remote-cancellation-transfer", "remote-fleet-payload",
+  "independent-manual", "current-submission", "submission-legacy",
+]
+timeout_seconds = 1200
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/remote-solver-validation.test.ts","test/ladder-submit-retry.test.ts","--no-file-parallelism"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[[test.progressive.check]]
 name = "stages"
 tier = "development"
 requires = ["dependencies","workspace"]
@@ -5169,7 +5183,7 @@ name="recorded-diagnostics"
 tier="development"
 requires=["seed"]
 timeout_seconds=900
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","--no-file-parallelism","test/recorded-diagnostic-proof.test.ts","test/recorded-diagnostic-registration.test.ts"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","--no-file-parallelism","test/recorded-diagnostic-proof.test.ts","test/recorded-diagnostic-registration.test.ts","test/retained-attempt-contours.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [[test.stored-media-recovery.check]]
@@ -5206,6 +5220,16 @@ requires=["seed"]
 after=["recorded-diagnostics"]
 timeout_seconds=900
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","--no-file-parallelism","test/solver-work.test.ts","test/catalog.test.ts","-t","simulation media evidence|solverWorkStateForPoint|GET /api/airfoils/:slug/solver-work"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[[test.stored-media-recovery.check]]
+name="retained-original-contours"
+tier="development"
+requires=["seed"]
+# Wait for every suite that holds the shared evidence lease.
+after=["recorded-diagnostics","media-recovery","saved-points"]
+timeout_seconds=900
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","retained original contours"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.solver-tail-acceptance.postgres]

@@ -15,6 +15,7 @@ import {
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
 import { prepareProgressiveRemoteEvidence, resolveProgressiveRemoteEvidence } from "@aerodb/db/progressive-remote-evidence";
+import { releaseResultClaimsForJob } from "@aerodb/db/result-claim-lifecycle";
 import { acknowledgeLatestProgressiveRemoteStop } from "../../sweeper/src/progressive-remote-stop-receipt";
 import { readProgressiveRemoteSourceClassifications, readProgressiveRemoteRetention } from "@aerodb/db/progressive-remote-retention";
 import { resolveProgressiveReportedPoint } from "@aerodb/db/progressive-remote-report";
@@ -152,8 +153,41 @@ export async function verifyCancelledReportCopyReplay(
       headers: { "x-xfoilfoam-solver-token": token },
       payload: { ...payload, results: [item] },
     });
+  // This sibling is a new delivery, rather than a replay of the anchor receipt.
+  const polar = gap.result!.polars[0];
+  const gapSource = resolveProgressiveReportedPoint(gap.result!, {
+    alpha: point.aoa_deg,
+    caseSlug: point.case_slug,
+    speed: polar.speed,
+    chord: polar.chord,
+  });
+  const lateSequence = repeat.sequence;
+  const lateSignature = repeatReceipt.contentSignature;
+  const incoming = {
+    ...latePoint,
+    aoaDeg: point.aoa_deg,
+    remoteResultId: randomUUID(),
+    remoteResultAttemptId: randomUUID(),
+    engineCaseSlug: point.case_slug,
+    evidenceArtifacts: [],
+    media: [],
+    progressiveEvidence: {
+      sequence: lateSequence,
+      reportContentSignature: lateSignature,
+      pointContentSignature: gapSource.contentSignature,
+    },
+  };
+  const deliver = () =>
+    app.inject({
+      method: "POST",
+      url: "/api/sync/v1/retained-progressive-evidence",
+      headers: { "x-xfoilfoam-solver-token": token },
+      payload: { ...payload, results: [incoming] },
+    });
   const state = () =>
     db.execute(sql`SELECT j.status,j."ingestedAt",p.status AS promise,
+    (SELECT count(*)::int FROM results WHERE sim_job_id=j.id
+       AND status IN ('pending','queued','running','stale')) AS live_claims,
     (SELECT count(*)::int FROM progressive_remote_evidence_receipts WHERE sim_job_id=j.id) AS receipts,
     (SELECT count(*)::int FROM result_attempts WHERE engine_job_id=j.id::text) AS attempts,
     (SELECT count(*)::int FROM results cell JOIN result_attempts selected ON selected.id=cell.current_result_attempt_id
@@ -161,11 +195,29 @@ export async function verifyCancelledReportCopyReplay(
     (SELECT count(*)::int FROM sync_sweep_promise_points WHERE promise_id=p.id AND status='fulfilled') AS fulfilled
     FROM sim_jobs j JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id
     JOIN sync_sweep_promises p ON p.id=d.promise_id WHERE j.id=${id}::uuid`);
+  // Cancelling attempts alone leaves live result ownership. Existing exact
+  // receipts still replay, but a new stopped-source delivery must be refused.
+  const owned = await state();
+  expect(owned[0].live_claims).toBeGreaterThan(0);
+  const ownedReplay = await post();
+  expect(ownedReplay.statusCode, ownedReplay.body).toBe(200);
+  expect(ownedReplay.json().fulfilledAoas).toEqual([]);
+  const blocked = await deliver();
+  expect(blocked.statusCode, blocked.body).toBe(409);
+  expect(blocked.json()).toEqual({
+    error: "Stopped storage requires closed ownership and its exact stop acknowledgement",
+  });
+  expect(await state()).toEqual(owned);
+  // Complete cancellation through the production lifecycle before taking the
+  // closed-source baseline; retain completed results and release live claims.
+  expect(await releaseResultClaimsForJob(db, id, ["pending", "queued", "running", "stale", "failed"]))
+    .toBeGreaterThan(0);
   const before = await state();
   expect(before[0]).toMatchObject({
     status: "cancelled",
     ingestedAt: null,
     promise: "cancelled",
+    live_claims: 0,
     receipts: 1,
     attempts: 1,
     published: 0,
@@ -180,6 +232,8 @@ export async function verifyCancelledReportCopyReplay(
   const warm = await post();
   expect(warm.statusCode, warm.body).toBe(200);
   const warmBody = warm.json();
+  expect(warmBody.progressiveEvidenceReceipts).toEqual(ownedReplay.json().progressiveEvidenceReceipts);
+  expect(warmBody.progressiveArchiveReceipts).toEqual(ownedReplay.json().progressiveArchiveReceipts);
   expect(warmBody.fulfilledAoas).toEqual([]);
   expect(warmBody.progressiveEvidenceReceipts[0].sequence).toBe(anchorSequence);
   const cursor = {
@@ -472,38 +526,6 @@ export async function verifyCancelledReportCopyReplay(
     expect((await post()).statusCode).toBeGreaterThanOrEqual(400);
     expect(await state()).toEqual(before);
 
-    // A real later delivery may account for the missing attempt. Its declared
-    // raw manifest still has no bound upload and the cancelled work stays closed.
-    const polar = gap.result!.polars[0];
-    const gapSource = resolveProgressiveReportedPoint(gap.result!, {
-      alpha: point.aoa_deg,
-      caseSlug: point.case_slug,
-      speed: polar.speed,
-      chord: polar.chord,
-    });
-    const lateSequence = repeat.sequence;
-    const lateSignature = repeatReceipt.contentSignature;
-    const incoming = {
-      ...latePoint,
-      aoaDeg: point.aoa_deg,
-      remoteResultId: randomUUID(),
-      remoteResultAttemptId: randomUUID(),
-      engineCaseSlug: point.case_slug,
-      evidenceArtifacts: [],
-      media: [],
-      progressiveEvidence: {
-        sequence: lateSequence,
-        reportContentSignature: lateSignature,
-        pointContentSignature: gapSource.contentSignature,
-      },
-    };
-    const deliver = () =>
-      app.inject({
-        method: "POST",
-        url: "/api/sync/v1/retained-progressive-evidence",
-        headers: { "x-xfoilfoam-solver-token": token },
-        payload: { ...payload, results: [incoming] },
-      });
     {
       const [original] = await db.execute(sql`SELECT public.resolve_progressive_report(report,result_payload_hash)::text AS body
         FROM progressive_remote_reports WHERE sim_job_id=${id}::uuid AND sequence=${repeat.sequence}`);
@@ -653,6 +675,8 @@ export async function verifyCancelledReportCopyReplay(
 
       expect(await state()).toEqual(before);
     }
+    // The later delivery may account for the missing attempt. Its declared raw
+    // manifest still has no bound upload and the cancelled work stays closed.
     const late = await deliver();
     expect(late.statusCode, late.body).toBe(200);
     const received = late.json();
@@ -672,6 +696,7 @@ export async function verifyCancelledReportCopyReplay(
       status: "cancelled",
       ingestedAt: null,
       promise: "cancelled",
+      live_claims: 0,
       receipts: 2,
       attempts: 2,
       published: 0,

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DB } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
 
@@ -117,6 +117,7 @@ function fixture(enabled = true) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   hooks.slots = 0;
   hooks.fence.mockResolvedValue({
     active: false,
@@ -154,8 +155,46 @@ beforeEach(() => {
     };
   });
 });
+afterEach(() => vi.unstubAllEnvs());
 
 describe("progressive controller tick", () => {
+  it("considers one guarded remote candidate while reconciliation and ingestion remain live", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    hooks.remoteReconcile.mockResolvedValue(true);
+    hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: true });
+    const scope = fixture();
+    await tick(scope.db, scope.engine);
+    expect(hooks.reconcile).toHaveBeenCalledTimes(1);
+    expect(hooks.remoteReconcile).toHaveBeenCalledTimes(1);
+    expect(hooks.transfer).toHaveBeenCalledTimes(1);
+    expect(hooks.remoteAdmit).toHaveBeenCalledTimes(1);
+    expect(hooks.remoteAdmit).toHaveBeenCalledWith(scope.db, scope.engine, {
+      kind: "allow", meshRecoveryVersion: 1, uransRecoveryVersion: 14, diskCandidateFallback: true,
+    });
+    expect(hooks.remotePrepare).not.toHaveBeenCalled();
+    expect(hooks.admission).not.toHaveBeenCalled();
+    expect(hooks.correction).not.toHaveBeenCalled();
+    expect(hooks.tickCompleted).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["hub", "unknown", "unsafe-disk", "safety", "capacity", "paused"])(
+    "does not turn a standby refusal into a remote start for %s",
+    async (reason) => {
+      vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", reason === "hub" ? "hub" : "remote-solver");
+      hooks.remoteReconcile.mockResolvedValue(reason !== "unknown");
+      hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: reason !== "unsafe-disk" });
+      if (reason === "safety") hooks.fence.mockResolvedValue({ active: true, hazardPresent: false });
+      if (reason === "capacity") hooks.slots = 3;
+      const scope = fixture(reason !== "paused");
+      await tick(scope.db, scope.engine);
+      expect(hooks.reconcile).toHaveBeenCalledTimes(1);
+      expect(hooks.transfer).toHaveBeenCalledTimes(1);
+      expect(hooks.remoteAdmit).not.toHaveBeenCalled();
+      expect(hooks.admission).not.toHaveBeenCalled();
+      expect(hooks.tickCompleted).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("prepares remote assignments even when all local CPU slots are occupied", async () => {
     hooks.slots = 3;
     const scope = fixture();

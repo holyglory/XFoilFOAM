@@ -8,11 +8,12 @@ if (
     diagnosticMode !== "--long-diagnostic-chain" &&
     diagnosticMode !== "--extended-diagnostic-chain" &&
     diagnosticMode !== "--complete-diagnostic-chain" &&
-    diagnosticMode !== "--failed-render-receipts") ||
+    diagnosticMode !== "--failed-render-receipts" &&
+    diagnosticMode !== "--failed-continuation-receipts") ||
   rest.length
 ) {
   throw new Error(
-    "Usage: reconcile-terminal-mirror <promise-uuid> --preview|--apply [--long-diagnostic-chain|--extended-diagnostic-chain|--complete-diagnostic-chain|--failed-render-receipts]",
+    "Usage: reconcile-terminal-mirror <promise-uuid> --preview|--apply [--long-diagnostic-chain|--extended-diagnostic-chain|--complete-diagnostic-chain|--failed-render-receipts|--failed-continuation-receipts]",
   );
 }
 const { db, sql } = createClient({
@@ -35,6 +36,7 @@ try {
         extendedDiagnosticChain: diagnosticMode === "--extended-diagnostic-chain",
         completeDiagnosticChain: diagnosticMode === "--complete-diagnostic-chain",
         failedRenderReceipts: diagnosticMode === "--failed-render-receipts",
+        failedContinuationReceipts: diagnosticMode === "--failed-continuation-receipts",
       }),
     ),
   );

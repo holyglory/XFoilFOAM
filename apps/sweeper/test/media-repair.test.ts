@@ -143,6 +143,8 @@ import { buildPolarRequest } from "../src/build-request";
 import { bindResultMediaObject, processResultMediaLocalReclaims,
   type ResultMediaObjectInput, type StoredResultMediaObject, type ResultMediaObjectStore } from "../src/media-object-store";
 import * as mediaObjectStorage from "../src/media-object-store";
+import * as rejectedMediaCallback from "@aerodb/db/rejected-media-callback";
+import { settleRejectedMedia } from "../src/settle-rejected-media";
 import { manifestMemberSetSha256, parseEvidenceManifest } from "../src/evidence-manifest";
 import {
   recoverUnselectedAttemptMedia,
@@ -8512,6 +8514,145 @@ describe("durable result media repair", () => {
         ),
       );
     expect(videos).toHaveLength(0);
+  });
+});
+
+describe("rejected callback nonmutating storage verification", () => {
+  type ByteItem = rejectedMediaCallback.RejectedMediaCallbackByteItem;
+  type StorageReader = Parameters<typeof settleRejectedMedia>[0]["mediaStore"];
+
+  async function storageProbe() {
+    const fixture = await createSolvedResult(`rejected-callback-bytes-${randomUUID()}`, {
+      unsteady: false, fidelity: "rans", regime: "rans", classify: false,
+    });
+    const bytes = Buffer.from("isolated preserved rejected-attempt image bytes", "utf8");
+    const item: ByteItem = { id: randomUUID(), storageKey: `jobs/${randomUUID()}/scaled/pressure.png`,
+      sha256: createHash("sha256").update(bytes).digest("hex"), byteSize: bytes.byteLength, mimeType: "image/png" };
+    await db.insert(resultMedia).values({ id: item.id, resultId: fixture.resultId, resultAttemptId: fixture.resultAttemptId,
+      kind: "image", field: "pressure", role: "instantaneous", storageKey: item.storageKey, mimeType: item.mimeType,
+      sha256: item.sha256, byteSize: item.byteSize });
+    const snapshot = () => db.execute(querySql`SELECT to_jsonb(cell) AS cell,to_jsonb(raw) AS raw,
+      (SELECT jsonb_agg(to_jsonb(media) ORDER BY media.id) FROM result_media media WHERE media.result_id=cell.id) AS media,
+      (SELECT jsonb_agg(to_jsonb(quality) ORDER BY quality.id) FROM result_classifications quality
+        WHERE quality.result_id=cell.id OR quality.result_attempt_id=raw.id) AS classifications
+      FROM results cell JOIN result_attempts raw ON raw.result_id=cell.id
+      WHERE cell.id=${fixture.resultId}::uuid AND raw.id=${fixture.resultAttemptId}::uuid`);
+    const before = await snapshot();
+    const unchanged = async () => { expect(await snapshot()).toEqual(before); };
+    const target = { repairId: randomUUID(), resultId: fixture.resultId, resultAttemptId: fixture.resultAttemptId,
+      unitId: randomUUID(), jobId: randomUUID(), mode: "dry-run" as const };
+    const response = () => ({ stream: Readable.from([bytes.subarray(0, 7), bytes.subarray(7)]),
+      size: bytes.byteLength, mime: "image/png" });
+    const mediaStore = {
+      stream: vi.fn(async (_key: string) => response()),
+      streamStoredMedia: vi.fn(async (_identity: Parameters<StorageReader["streamStoredMedia"]>[0]) => response()),
+    };
+    const binding = vi.spyOn(mediaObjectStorage, "loadResultMediaObjectBinding").mockResolvedValue(null);
+    const boundary = new Error("isolated byte verification boundary complete");
+    let measured: ReadonlyArray<rejectedMediaCallback.RejectedMediaCallbackByteProof> | undefined;
+    // The full persisted operation is covered in campaign-profile-enrollment.
+    // Stop this supporting storage test exactly at the byte-proof boundary;
+    // no fabricated settlement receipt or scientific result is returned.
+    const callback = vi.spyOn(rejectedMediaCallback, "settleRejectedMediaCallback")
+      .mockImplementation(async (connection, options) => {
+        expect(connection).toBe(db);
+        measured = await options.verifyBytes([item]);
+        throw boundary;
+      });
+    const blob: StoredResultMediaObject = { backend: "gcs", bucket: "isolated-callback-fixture",
+      objectKey: `media/${item.sha256}.png`, generation: "314159", mimeType: item.mimeType,
+      sha256: item.sha256, byteSize: item.byteSize, crc32c: "ImIEBA==", verifiedAt: new Date() };
+    const pin = () => binding.mockResolvedValue({ localStorageKey: item.storageKey, state: "reclaimed", blob });
+    const run = () => settleRejectedMedia({ db, mediaStore }, target);
+    return { bytes, item, target, mediaStore, binding, boundary, callback, blob, pin, run, unchanged, measured: () => measured };
+  }
+
+  it.each([false, true])("measures actual bytes and uses the exact pinned object generation when present (pinned: %s)", async pinned => {
+    const probe = await storageProbe();
+    if (pinned) probe.pin();
+    await expect(probe.run()).rejects.toBe(probe.boundary);
+    expect(probe.measured()).toEqual([{ id: probe.item.id, sha256: probe.item.sha256, byteSize: probe.bytes.byteLength }]);
+    expect(probe.callback).toHaveBeenCalledTimes(1);
+    if (pinned) {
+      expect(probe.mediaStore.streamStoredMedia).toHaveBeenCalledTimes(1);
+      expect(probe.mediaStore.streamStoredMedia).toHaveBeenCalledWith(probe.blob);
+      expect(probe.mediaStore.stream).not.toHaveBeenCalled();
+    } else {
+      expect(probe.mediaStore.stream).toHaveBeenCalledTimes(1);
+      expect(probe.mediaStore.stream).toHaveBeenCalledWith(probe.item.storageKey);
+      expect(probe.mediaStore.streamStoredMedia).not.toHaveBeenCalled();
+    }
+    await probe.unchanged();
+  });
+
+  it.each(["missing", "wrong-checksum", "truncated", "too-long", "wrong-size", "wrong-mime", "interrupted", "non-byte-chunk"] as const)(
+    "refuses %s preserved bytes without returning a successful attestation or falling back to local bytes", async fault => {
+    const probe = await storageProbe();
+    probe.pin();
+    const reader = probe.mediaStore.streamStoredMedia;
+    if (fault === "missing") reader.mockRejectedValue(new Error("synthetic provider failure ?signature=must-stay-private"));
+    else {
+      let stream = Readable.from([probe.bytes]);
+      if (fault === "wrong-checksum") stream = Readable.from([Buffer.alloc(probe.bytes.byteLength, 0x78)]);
+      if (fault === "truncated") stream = Readable.from([probe.bytes.subarray(1)]);
+      if (fault === "too-long") stream = Readable.from([probe.bytes, Buffer.from("extra")]);
+      if (fault === "non-byte-chunk") stream = Readable.from([probe.bytes.toString("utf8")], { objectMode: true });
+      if (fault === "interrupted") stream = Readable.from((async function* () {
+        yield probe.bytes.subarray(0, 7);
+        throw new Error("synthetic interrupted object stream ?signature=must-stay-private");
+      })());
+      reader.mockResolvedValue({ stream, size: fault === "wrong-size" ? probe.bytes.byteLength + 1 : probe.bytes.byteLength,
+        mime: fault === "wrong-mime" ? "application/octet-stream" : "image/png" });
+    }
+    await expect(probe.run()).rejects.toThrow(/^Rejected media settlement refused: stored bytes are unavailable or could not be authenticated$/);
+    expect(probe.measured()).toBeUndefined();
+    expect(reader).toHaveBeenCalledTimes(1);
+    expect(reader).toHaveBeenCalledWith(probe.blob);
+    expect(probe.mediaStore.stream).not.toHaveBeenCalled();
+    await probe.unchanged();
+  });
+
+  it.each(["local-key", "checksum", "size", "mime", "generation", "crc32c"] as const)(
+    "refuses a changed pinned storage %s before opening any bytes", async fault => {
+    const probe = await storageProbe();
+    const blob = { ...probe.blob };
+    if (fault === "checksum") blob.sha256 = "f".repeat(64);
+    if (fault === "size") blob.byteSize += 1;
+    if (fault === "mime") blob.mimeType = "image/jpeg";
+    if (fault === "generation") blob.generation = "";
+    if (fault === "crc32c") blob.crc32c = "";
+    probe.binding.mockResolvedValue({ localStorageKey: fault === "local-key" ? `${probe.item.storageKey}.different` : probe.item.storageKey,
+      state: "reclaimed", blob });
+    await expect(probe.run()).rejects.toThrow(/^Rejected media settlement refused: stored bytes are unavailable or could not be authenticated$/);
+    expect(probe.measured()).toBeUndefined();
+    expect(probe.mediaStore.stream).not.toHaveBeenCalled();
+    expect(probe.mediaStore.streamStoredMedia).not.toHaveBeenCalled();
+    await probe.unchanged();
+  });
+
+  it.each(["jobs/../outside.png", "jobs//empty.png", "/jobs/absolute.png", "jobs/encoded%2fpath.png", "jobs/file.png?signature=private"])(
+    "refuses noncanonical storage keys before reading (%s)", async storageKey => {
+    const probe = await storageProbe();
+    probe.item.storageKey = storageKey;
+    await expect(probe.run()).rejects.toThrow("canonical managed storage key");
+    expect(probe.binding).not.toHaveBeenCalled();
+    expect(probe.mediaStore.stream).not.toHaveBeenCalled();
+    expect(probe.mediaStore.streamStoredMedia).not.toHaveBeenCalled();
+    await probe.unchanged();
+  });
+
+  it("requires a reviewed apply hash before delegating or reading bytes", async () => {
+    const probe = await storageProbe();
+    for (const expectedProofHash of [undefined, "", "not-a-hash"]) {
+      await expect(settleRejectedMedia({ db, mediaStore: probe.mediaStore }, {
+        ...probe.target, mode: "apply", expectedProofHash,
+      })).rejects.toThrow("reviewed preview's proof hash");
+    }
+    expect(probe.callback).not.toHaveBeenCalled();
+    expect(probe.binding).not.toHaveBeenCalled();
+    expect(probe.mediaStore.stream).not.toHaveBeenCalled();
+    expect(probe.mediaStore.streamStoredMedia).not.toHaveBeenCalled();
+    await probe.unchanged();
   });
 });
 

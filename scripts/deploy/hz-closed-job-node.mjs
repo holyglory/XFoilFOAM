@@ -1,10 +1,13 @@
 // Private stdin peer. The SSH supervisor forwards signed native calls while the job transaction is open.
+import { spawn } from "node:child_process";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 
@@ -100,15 +103,198 @@ export async function withReadbackTransport(undici, verify, onBusy = () => {}) {
   }
 }
 
+// Reuse the normal native verifier, including its whole-archive/member/sample
+// checks. Only the small control packet and reply are JSON; bytes use stdin.
+const restoreMain = `import hashlib,json,stat,sys
+from pathlib import Path
+pins=json.loads(sys.argv.pop(1))
+source=Path(sys.argv.pop(1))
+root=source/"airfoilfoam"
+if root.resolve(strict=True)!=root or not pins:raise SystemExit("native restore source root differs")
+for name,sha in pins.items():
+ p=root/(name+".py")
+ if p.resolve(strict=True)!=p or not stat.S_ISREG(p.lstat().st_mode) or hashlib.sha256(p.read_bytes()).hexdigest()!=sha:raise SystemExit("native restore source differs")
+sys.path.insert(0,str(source))
+from airfoilfoam.automatic_retention import main
+main()
+`;
+
+async function restoreClosedJobArchive(scope, owner, job, manifest, archive, body, signal,
+  { python = "/opt/airfoilfoam-retention/bin/python", sourceRoot = "/app/src", volume = "/data/airfoilfoam" } = {}) {
+  signal.throwIfAborted();
+  const pins = scope.standaloneRuntime?.sources;
+  if (!pins || pins.python !== "/opt/airfoilfoam-retention/bin/python" ||
+      !pins.moduleHashes?.automatic_retention || !pins.moduleHashes?.evidence_store ||
+      !Number.isSafeInteger(archive.storedByteSize) || archive.storedByteSize <= 0)
+    throw Error("Archive restore requires the pinned standalone verifier");
+  const packet = Buffer.from(JSON.stringify({ action: "restore", job, manifest, archive, owner }) + "\n");
+  const bound = 2 * 1024 ** 2;
+  if (packet.length > bound) throw Error("Native archive control packet exceeded its bound");
+  const child = spawn(python, ["-IB", "-c", restoreMain, JSON.stringify(pins.moduleHashes), sourceRoot, volume], {
+    stdio: ["pipe", "pipe", "ignore"], env: { PATH: process.env.PATH }, signal,
+  });
+  const exit = new Promise((done, fail) => {
+    child.once("error", fail);
+    child.once("close", code => code === 0 ? done() : fail(Error("Native archive verifier did not complete")));
+  });
+  async function* input() {
+    yield packet;
+    let size = 0;
+    for await (const chunk of body) {
+      size += chunk.byteLength;
+      if (size > archive.storedByteSize) throw Error("Registered archive stream exceeds signed size");
+      yield chunk;
+    }
+    if (size !== archive.storedByteSize) throw Error("Registered archive stream ended before signed size");
+  }
+  const receive = async () => {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of child.stdout) {
+      size += chunk.length;
+      if (size > bound) {
+        child.kill();
+        throw Error("Native archive reply exceeded its bound");
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, size);
+  };
+  const [finished, output, sent] = await Promise.allSettled([
+    exit, receive(), pipeline(Readable.from(input()), child.stdin, { signal }),
+  ]);
+  if (finished.status === "rejected") throw finished.reason;
+  if (output.status === "rejected") throw output.reason;
+  const reply = JSON.parse(output.value.toString("utf8"));
+  if (reply.refused) throw Error("Native archive restore refused: " + String(reply.refused).slice(0, 350));
+  if (sent.status === "rejected") throw sent.reason;
+  const result = reply.result;
+  if (!result || result.manifestSha256 !== manifest.manifestSha256 ||
+      result.memberCount !== archive.bundledFileCount + 1 ||
+      !/^[0-9a-f]{64}$/.test(result.memberSetSha256) ||
+      !result.sample || typeof result.sample.path !== "string" ||
+      !Number.isSafeInteger(result.sample.byteSize) || result.sample.byteSize < 0 ||
+      !/^[0-9a-f]{64}$/.test(result.sample.sha256))
+    throw Error("Native restored member inventory differs from signed custody");
+  return result;
+}
+
+/** The same signed backend is used by the operator and isolated protocol coverage. */
+export function createNativeBackend(scope, token, next, send = emit, runtime) {
+  const terminalRanks = scope.terminalRanks === true;
+  const postCloseRanks = scope.postCloseRanks === true;
+  const startupOnly = scope.startupOnly === true;
+  const inspect = scope.mode === "proof" || scope.mode === "verify";
+  let step = 0, owner, replayManifests = [];
+  async function nativeCall(
+    id,
+    manifests,
+    expectedPlan,
+    readbacks = [],
+    ranks = false,
+  ) {
+    ++step;
+    if (
+      id !== scope.id ||
+      !((terminalRanks || postCloseRanks) ? (
+        (step === 1 && !ranks && expectedPlan === undefined && readbacks.length === 0) ||
+        (step === 2 && ranks && expectedPlan === undefined && readbacks.length === 0) ||
+        (step === 3 && ranks && !inspect && expectedPlan === scope.plan &&
+          readbacks.length === manifests.length && readbacks.length > 0)
+      ) : !ranks && (
+        (step === 1 && expectedPlan === undefined) ||
+        (step === 2 && !inspect && expectedPlan === scope.plan)
+      ))
+    )
+      throw Error("Unexpected maintenance step");
+    const body = JSON.stringify({
+      id,
+      step,
+      helper: scope.helper,
+      ...(scope.keepMedia ? { keepMedia: true } : {}),
+      ...(startupOnly ? {startupOnly:true}:{}),
+      mode: scope.mode,
+      ...(scope.historicalRaw ? {historicalRaw:true} : {}),
+      ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
+      ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
+      ...(terminalRanks && ranks ? {terminalRanks:true}:{}),
+      ...(postCloseRanks && ranks ? {postCloseRanks:true, ordinaryPlan:scope.ordinaryPlan}:{}),
+      manifests,
+      expectedPlan,
+      ...((terminalRanks || postCloseRanks) && step === 1 ? {} : {readbacks}),
+    });
+    send({
+      type: "engine",
+      step,
+      packet: { body, mac: mac(token, "request", scope.nonce, body) },
+    });
+    const reply = await next();
+    if (reply.refused)
+      throw Error("Engine refused: " + String(reply.refused).slice(0, 400));
+    const signed = mac(token, "response", scope.nonce, reply.body);
+    if (
+      !/^[0-9a-f]{64}$/.test(reply.mac) ||
+      !timingSafeEqual(
+        Buffer.from(signed, "hex"),
+        Buffer.from(reply.mac, "hex"),
+      )
+    )
+      throw Error("Maintenance response authentication failed");
+    const response = JSON.parse(reply.body);
+    if (response.id !== id || response.step !== step)
+      throw Error("Maintenance response belongs to another request");
+    if (startupOnly ? response.result.startupOnly !== true : "startupOnly" in response.result)
+      throw Error("Maintenance response belongs to another startup-only scope");
+    if (scope.plan && !postCloseRanks && (!response.result.files || !response.result.bytes))
+      throw Error("Pinned plan has no positive exact duplicates");
+    if (step === 1 && postCloseRanks) {
+      const witnessed = response.result.nativeOwner;
+      if (!witnessed || Object.keys(witnessed).sort().join() !== "job,jobs,lock" ||
+          !Object.values(witnessed).every(pair => Array.isArray(pair) && pair.length === 2 &&
+            pair.every(n => typeof n === "string" && /^(0|[1-9][0-9]*)$/.test(n))))
+        throw Error("Native replay omitted its witnessed filesystem owner");
+      owner = structuredClone(witnessed);
+      replayManifests = manifests.map(manifest => JSON.stringify(manifest));
+    }
+    return response.result;
+  }
+  const backend = {
+    reclaimClosedProgressiveFiles(id, manifests, expectedPlan, readbacks = [], _signal, nativeScope) {
+      if (startupOnly ? nativeScope?.startupOnly !== true || Object.keys(nativeScope).join(",") !== "startupOnly" : nativeScope !== undefined)
+        throw Error("Unexpected maintenance startup-only transport scope");
+      return nativeCall(id, manifests, expectedPlan, readbacks);
+    },
+    ...(terminalRanks ? {
+      reclaimClosedTerminalRankScratch(id, manifests, expectedPlan, readbacks = []) {
+        return nativeCall(id, manifests, expectedPlan, readbacks, true);
+      },
+    } : {}),
+    ...(postCloseRanks ? {
+      async restoreArchive(id, manifest, archive, body, signal) {
+        if (id !== scope.id || step !== 1 || !owner || !replayManifests.includes(JSON.stringify(manifest)))
+          throw Error("Archive restore has no matching witnessed ordinary replay");
+        return restoreClosedJobArchive(scope, owner, id, manifest, archive, body, signal, runtime);
+      },
+      reclaimClosedPostCloseRankScratch(id, manifests, expectedPlan, readbacks = []) {
+        return nativeCall(id, manifests, expectedPlan, readbacks, true);
+      },
+    } : {}),
+  };
+  return backend;
+}
+
 async function run(next) {
   const boot = await next(),
     scope = boot.scope;
   const terminalRanks = scope.terminalRanks === true;
+  const postCloseRanks = scope.postCloseRanks === true;
+  const has = (key) => Object.prototype.hasOwnProperty.call(scope, key);
   const startupOnly = scope.startupOnly === true;
   if (
     Object.prototype.hasOwnProperty.call(scope, "startupOnly") &&
     (!startupOnly || scope.standaloneSibling !== true || scope.keepMedia !== true ||
-      "terminalRanks" in scope || scope.historicalRaw || scope.linkedContinuation !== undefined || scope.automatic ||
+      "terminalRanks" in scope || "postCloseRanks" in scope || "ordinaryPlan" in scope ||
+      scope.historicalRaw || scope.linkedContinuation !== undefined || scope.automatic ||
       !["proof", "reclaim", "verify"].includes(scope.mode) ||
       (scope.mode === "proof" ? scope.plan != null : !/^[0-9a-f]{64}$/.test(scope.plan)) ||
       typeof scope.id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(scope.id) ||
@@ -118,7 +304,10 @@ async function run(next) {
   )
     throw Error("Invalid explicit standalone startup-only maintenance scope");
   if (
-    (Object.prototype.hasOwnProperty.call(scope, "terminalRanks") && !terminalRanks) ||
+    (has("terminalRanks") && !terminalRanks) ||
+    (has("postCloseRanks") && !postCloseRanks) ||
+    (!postCloseRanks && has("ordinaryPlan")) ||
+    (!(terminalRanks || postCloseRanks) && has("terminalRanksNativeSha256")) ||
     (terminalRanks &&
       (scope.standaloneSibling !== true || scope.keepMedia !== true ||
         scope.historicalRaw || scope.linkedContinuation !== undefined ||
@@ -133,6 +322,21 @@ async function run(next) {
         scope.preserveSolver.split("/").some(p => p === "." || p === "..")))
   )
     throw Error("Invalid explicit terminal-rank maintenance scope");
+  if (
+    postCloseRanks &&
+    (terminalRanks || has("standaloneSibling") || has("preserveSolver") || has("linkedContinuation") ||
+      has("historicalRaw") || has("automatic") || has("registerCompletedRead") || has("expectedTerminalStop") ||
+      has("autoselection") || has("autoSelection") || has("autoSelect") ||
+      scope.keepMedia !== true ||
+      !["proof", "reclaim", "verify"].includes(scope.mode) ||
+      (scope.mode === "proof" ? scope.plan != null : !/^[0-9a-f]{64}$/.test(scope.plan)) ||
+      typeof scope.ordinaryPlan !== "string" ||
+      !/^[0-9a-f]{64}$/.test(scope.ordinaryPlan) ||
+      typeof scope.terminalRanksNativeSha256 !== "string" ||
+      !/^[0-9a-f]{64}$/.test(scope.terminalRanksNativeSha256) ||
+      typeof scope.id !== "string" ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(scope.id)))
+    throw Error("Invalid explicit post-close-rank maintenance scope");
   if (
     process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver" ||
     process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim()
@@ -234,12 +438,11 @@ async function run(next) {
       application_name: "closed-progressive-operator",
     },
   });
-  let step = 0;
   try {
     const [mode] = await client.sql.unsafe("SHOW transaction_read_only");
     if ((mode.transaction_read_only === "on") !== inspect)
       throw Error("Unexpected database transaction mode");
-    if (!inspect && !terminalRanks) {
+    if (!inspect && !terminalRanks && !postCloseRanks) {
       // A lost operator response after commit is an observation of the recorded outcome.
       // It neither authorizes a second unlink nor fabricates a new cloud readback.
       const [prior] = await client.sql.unsafe(
@@ -256,6 +459,11 @@ async function run(next) {
           (startupOnly ? prior.receipt.startupOnly !== true : "startupOnly" in prior.receipt) ||
           (startupOnly ? !prior.receipt.preservedSolver?.startupWitness || "sample" in prior.receipt.preservedSolver :
             prior.receipt.preservedSolver && ("startupWitness" in prior.receipt.preservedSolver || "startupCase" in prior.receipt.preservedSolver)) ||
+          typeof prior.receipt.scientificSha256 !== "string" ||
+          !/^[0-9a-f]{64}$/.test(prior.receipt.scientificSha256) ||
+          (scope.expectedScience !== undefined &&
+            scope.expectedScience !== prior.receipt.scientificSha256) ||
+          (scope.preserveSolver && (!scope.expectedScience || !scope.expectedMedia)) ||
           (scope.preserveSolver && prior.receipt.preservedSolver?.directory !== scope.preserveSolver) ||
           linkedOwner !== scope.linkedContinuation ||
           (prior.receipt.registeredTerminalPromiseSha256 != null && oldStop !== prior.receipt.registeredTerminalPromiseSha256) ||
@@ -279,80 +487,7 @@ async function run(next) {
         };
       }
     }
-    async function nativeCall(
-        id,
-        manifests,
-        expectedPlan,
-        readbacks = [],
-        ranks = false,
-      ) {
-        ++step;
-        if (
-          id !== scope.id ||
-          !(terminalRanks ? (
-            (step === 1 && !ranks && expectedPlan === undefined && readbacks.length === 0) ||
-            (step === 2 && ranks && expectedPlan === undefined && readbacks.length === 0) ||
-            (step === 3 && ranks && !inspect && expectedPlan === scope.plan &&
-              readbacks.length === manifests.length && readbacks.length > 0)
-          ) : !ranks && (
-            (step === 1 && expectedPlan === undefined) ||
-            (step === 2 && !inspect && expectedPlan === scope.plan)
-          ))
-        )
-          throw Error("Unexpected maintenance step");
-        const body = JSON.stringify({
-          id,
-          step,
-          helper: scope.helper,
-          ...(scope.keepMedia ? { keepMedia: true } : {}),
-          ...(startupOnly ? {startupOnly:true}:{}),
-          mode: scope.mode,
-          ...(scope.historicalRaw ? {historicalRaw:true} : {}),
-          ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
-          ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
-          ...(ranks ? {terminalRanks:true}:{}),
-          manifests,
-          expectedPlan,
-          ...(terminalRanks && step === 1 ? {} : {readbacks}),
-        });
-        emit({
-          type: "engine",
-          step,
-          packet: { body, mac: mac(token, "request", scope.nonce, body) },
-        });
-        const reply = await next();
-        if (reply.refused)
-          throw Error("Engine refused: " + String(reply.refused).slice(0, 400));
-        const signed = mac(token, "response", scope.nonce, reply.body);
-        if (
-          !/^[0-9a-f]{64}$/.test(reply.mac) ||
-          !timingSafeEqual(
-            Buffer.from(signed, "hex"),
-            Buffer.from(reply.mac, "hex"),
-          )
-        )
-          throw Error("Maintenance response authentication failed");
-        const response = JSON.parse(reply.body);
-        if (response.id !== id || response.step !== step)
-          throw Error("Maintenance response belongs to another request");
-        if (startupOnly ? response.result.startupOnly !== true : "startupOnly" in response.result)
-          throw Error("Maintenance response belongs to another startup-only scope");
-        if (scope.plan && (!response.result.files || !response.result.bytes))
-          throw Error("Pinned plan has no positive exact duplicates");
-        return response.result;
-    }
-    const backend = {
-      reclaimClosedProgressiveFiles(id, manifests, expectedPlan, readbacks = [], _signal, nativeScope) {
-        if (startupOnly ? nativeScope?.startupOnly !== true || Object.keys(nativeScope).join(",") !== "startupOnly" : nativeScope !== undefined)
-          throw Error("Unexpected maintenance startup-only transport scope");
-        return nativeCall(id, manifests, expectedPlan, readbacks);
-      },
-      ...(terminalRanks ? {
-        reclaimClosedTerminalRankScratch(id, manifests, expectedPlan, readbacks = []) {
-          return nativeCall(id, manifests, expectedPlan, readbacks, true);
-        },
-      } : {}),
-    };
+    const backend = createNativeBackend(scope, token, next);
     let admissionRetries = 0;
     const result = await withReadbackTransport(
       engineRequire("undici"),
@@ -366,12 +501,15 @@ async function run(next) {
           verifyCompleted: scope.mode === "verify",
           expectedScientificSha256: scope.expectedScience ?? undefined,
           keepMedia: scope.keepMedia === true,
-          historicalRaw: scope.historicalRaw === true,
-          preserveSolver: scope.preserveSolver,
-          ...(startupOnly ? {startupOnly:true, standaloneSibling:true}:{}),
+          ...(postCloseRanks ? {} : {
+            historicalRaw: scope.historicalRaw === true,
+            preserveSolver: scope.preserveSolver,
+            ...(startupOnly ? {startupOnly:true, standaloneSibling:true}:{}),
+            expectedRegisteredStopSha256: scope.expectedTerminalStop,
+            linkedContinuation: scope.linkedContinuation,
+          }),
           ...(terminalRanks ? {terminalRanks:true, standaloneSibling:true}:{}),
-          expectedRegisteredStopSha256: scope.expectedTerminalStop,
-          linkedContinuation: scope.linkedContinuation,
+          ...(postCloseRanks ? {postCloseRanks:true, ordinaryPlan:scope.ordinaryPlan}:{}),
           expectedMediaSha256: scope.expectedMedia ?? undefined,
           signal: AbortSignal.timeout(20 * 60_000),
         }),
@@ -393,6 +531,7 @@ async function run(next) {
       ...(scope.historicalRaw?{historicalRaw:true}:{}),
       ...(scope.preserveSolver ? {preserveSolver:scope.preserveSolver}:{}),
           ...(scope.linkedContinuation ? {linkedContinuation:scope.linkedContinuation}:{}),
+      ...(postCloseRanks ? {postCloseRanks:true, ordinaryPlanSha256:result.ordinaryPlanSha256}:{}),
     };
   } finally {
     await client.sql.end({ timeout: 2 });
