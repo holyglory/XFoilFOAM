@@ -175,11 +175,16 @@ def test_worker_compose_raises_nofile_limit_for_both_engine_pools():
                 compose,
             )
             assert service_match is not None, f"{service} missing from {compose_name}"
+            ulimits_match = re.search(
+                r"(?ms)^    ulimits:\n(?P<body>.*?)(?=^    \S|\Z)",
+                service_match.group("body"),
+            )
+            assert ulimits_match is not None, f"{service} has no ulimits in {compose_name}"
             assert re.search(
                 r"(?m)^      nofile:\n"
                 r"        soft: 65536\n"
                 r"        hard: 524288$",
-                service_match.group("body"),
+                ulimits_match.group("body"),
             ), f"{service} has no durable nofile limit in {compose_name}"
 
 

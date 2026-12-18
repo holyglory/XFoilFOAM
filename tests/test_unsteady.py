@@ -17,14 +17,17 @@ from airfoilfoam.postprocess.unsteady import (
     audit_period_cycles,
     clean_cycle_recovery_exhausted,
     clean_periodic_tail,
+    coefficient_series,
     required_clean_cycle_count,
     dominant_frequency,
     estimate_period,
     force_history,
     integer_period_window,
+    measure_period,
     shedding_frequency_band,
     stable_two_period_window,
     strouhal,
+    terminal_period_estimate,
     with_clean_cycle_recovery_progress,
 )
 from airfoilfoam.postprocess.images import find_all_vtus, select_vtus
@@ -165,7 +168,39 @@ def test_thick_section_wake_scale_corroborates_high_frequency_period():
     )
 
 
-def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path):
+@pytest.mark.parametrize("with_flow_context", [False, True])
+def test_period_tracking_keeps_overlap_correction_opt_in(with_flow_context):
+    """Clean-tail accuracy must not change ordinary continuation estimates.
+
+    A short cosine observation exposes the legacy finite-overlap attenuation.
+    General tracking must keep that cadence; only explicit terminal-evidence
+    refinement removes it.  The continuation suites separately pin the
+    three-period resume boundary and projected wall-budget decisions.
+    """
+    period = 0.5
+    times = np.linspace(0.0, 4.5 * period, 901)
+    lift = 0.7 + 0.05 * np.cos(2.0 * math.pi * times / period)
+    band = (0.2, 2.0) if with_flow_context else None
+    context = dict(speed=10.0, chord=1.0) if with_flow_context else {}
+
+    tracked = measure_period(times, lift, period_band=band)
+    explicit_raw = measure_period(
+        times, lift, period_band=band, refine_overlap=False,
+    )
+    refined = measure_period(
+        times, lift, period_band=band, refine_overlap=True,
+    )
+    estimate = estimate_period(times, lift, **context)
+
+    assert tracked is not None and tracked == explicit_raw
+    assert 0.97 * period < tracked < 0.995 * period
+    assert refined == pytest.approx(period, rel=0.001)
+    assert estimate is not None and not estimate.ambiguous
+    assert estimate.period_s == tracked
+
+
+@pytest.mark.parametrize("phase_shift", [0.0, math.pi / 2.0])
+def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path, phase_shift):
     """A geometry-scale wake still uses the strict clean-suffix contract."""
     speed = 30.0
     chord = 0.05
@@ -182,15 +217,17 @@ def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path):
             cl = -0.25 + 0.18 * math.sin(2.0 * math.pi * 71.0 * t)
             cd = 0.06 + 0.025 * math.cos(2.0 * math.pi * 47.0 * t)
         else:
-            cl = -0.448 + 0.0042 * math.sin(2.0 * math.pi * frequency * t)
+            phase = 2.0 * math.pi * frequency * t + phase_shift
+            cl = -0.448 + 0.0042 * math.sin(phase)
             cd = 0.0327 + 0.00018 * math.cos(
-                2.0 * math.pi * frequency * t + 0.2
+                phase + 0.2
             )
         lines.append(
             f"{t:.12g} {cd:.12g} 0 0 {cl:.12g} 0 0 "
             "0.099 0 0 0 0 0"
         )
     path.write_text("\n".join(lines) + "\n")
+    original = path.read_bytes()
 
     history = force_history(
         path,
@@ -208,6 +245,37 @@ def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path):
     assert history.window_start > 0.045
     assert min(history.cl) > -0.46
     assert max(history.cl) < -0.43
+
+    # Publication and terminal recovery explicitly refine overlap.  Short clean
+    # suffixes and their independent halves must measure the physical cadence
+    # accurately, whatever phase the final sample happens to have.
+    source = coefficient_series(path)
+    tail = clean_periodic_tail(
+        *source,
+        speed=speed,
+        chord=chord,
+        required_cycles=4.5,
+        alpha_deg=0.0,
+        section_thickness_ratio=0.22,
+    )
+    recovery = terminal_period_estimate(
+        *source,
+        speed=speed,
+        chord=chord,
+        required_cycles=4.5,
+        alpha_deg=0.0,
+        section_thickness_ratio=0.22,
+    )
+    assert tail is not None and tail.audit.certified
+    assert recovery is not None and not recovery.ambiguous
+    for estimate in (tail.estimate, recovery):
+        assert estimate.period_s == pytest.approx(1.0 / frequency, rel=0.01)
+        assert estimate.first_half_s == pytest.approx(1.0 / frequency, rel=0.01)
+        assert estimate.second_half_s == pytest.approx(1.0 / frequency, rel=0.01)
+    assert tail.series[0][0] > 0.045
+    assert min(tail.series[1]) > -0.46
+    assert max(tail.series[1]) < -0.43
+    assert path.read_bytes() == original
 
 
 def _write_coeff(path, f, n=600, dt=0.01, cl0=0.75, cd0=0.30):
@@ -270,6 +338,63 @@ def test_force_history_from_coefficient_dat(tmp_path):
     # measured Strouhal: f c / U = 2 * 1 / 20 = 0.1
     assert abs(hist.strouhal - 0.1) < 0.03
     assert hist.shedding_freq_hz > 0
+
+
+@pytest.mark.parametrize("time_origin", [0.0, 600.0])
+@pytest.mark.parametrize("samples_per_period", [40, 160])
+@pytest.mark.parametrize(
+    ("observed_cycles", "retained_cycles"), [(6.75, 6), (6.95, 6), (12.0, 7)],
+)
+def test_force_history_keeps_corroborated_seven_period_cadence(
+    tmp_path, time_origin, samples_per_period, observed_cycles, retained_cycles,
+):
+    """FFT remeasurement must not crop seven clean cycles to six."""
+    period = 0.02
+    elapsed = np.linspace(
+        0.0, observed_cycles * period, int(observed_cycles * samples_per_period) + 1,
+    )
+    phase = 2.0 * math.pi * elapsed / period
+    coeff = tmp_path / "coefficient.dat"
+    coeff.write_text("# Time Cd Cl CmPitch\n" + "".join(
+        f"{time_origin + t:.12g} {cd:.12g} {cl:.12g} {cm:.12g}\n"
+        for t, cd, cl, cm in zip(
+            elapsed,
+            0.03 + 0.003 * np.sin(phase),
+            0.47 + 0.06 * np.sin(phase),
+            -0.02 + 0.002 * np.sin(phase),
+        )
+    ))
+    original = coeff.read_bytes()
+    source = coefficient_series(coeff)
+    tail = clean_periodic_tail(
+        *source, speed=25.0, chord=0.1, required_cycles=7,
+    )
+
+    history = force_history(
+        coeff, speed=25.0, chord=0.1, discard_fraction=0.0, target_cycles=7,
+    )
+
+    assert history.retained_cycles == retained_cycles
+    assert history.period_s == pytest.approx(period, rel=0.01)
+    assert history.shedding_freq_hz == pytest.approx(1.0 / history.period_s, rel=1e-14)
+    assert history.strouhal == pytest.approx(history.shedding_freq_hz * 0.1 / 25.0, rel=1e-14)
+    assert history.window_start == history.t[0] >= source[0][0]
+    assert history.window_end == history.t[-1] == source[0][-1]
+    assert history.t[-1] - history.t[0] == pytest.approx(
+        retained_cycles * history.period_s, rel=1e-11, abs=1e-13,
+    )
+    if retained_cycles == 7:
+        assert tail is not None and tail.audit.certified
+        assert history.period_s == tail.estimate.period_s
+        assert history.window_start == tail.series[0][0]
+    else:
+        # A genuinely incomplete seven-period observation still uses the
+        # physical-band FFT fallback and may publish only six whole periods.
+        assert tail is None
+        assert history.shedding_freq_hz == dominant_frequency(
+            source[0], source[1], freq_band=shedding_frequency_band(25.0, 0.1),
+        )
+    assert coeff.read_bytes() == original
 
 
 def test_force_history_publishes_only_clean_periods_after_late_startup_burst(
@@ -792,6 +917,23 @@ def test_integer_period_window_uses_final_whole_periods():
     assert window.cycles == 4
     assert window.end == pytest.approx(4.0)
     assert window.start == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("time_origin", [0.0, 600.0])
+@pytest.mark.parametrize("observed_cycles", [6.75, 7.0 - 1e-7])
+def test_integer_period_window_does_not_round_up_incomplete_seven_periods(
+    time_origin, observed_cycles,
+):
+    period = 0.02
+    end = time_origin + observed_cycles * period
+    window = integer_period_window(
+        [time_origin, end], period, discard_fraction=0.0, target_cycles=7,
+    )
+
+    assert window is not None
+    assert window.cycles == 6
+    assert time_origin <= window.start < window.end == end
+    assert window.end - window.start == pytest.approx(6.0 * period, rel=1e-11)
 
 
 def test_stable_two_period_window_accepts_two_matching_periods_with_frames(tmp_path: Path):
@@ -1504,13 +1646,23 @@ def test_marched_execution_or_mesh_failure_is_retained_but_never_promoted(
     assert first.failure_disposition == expected
 
 
-def test_marched_watchdog_divergence_is_hard_solver_failure_and_promotes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("evidence", ["watchdog", "direct-sigfpe", "rank-sigfpe"])
+@pytest.mark.parametrize("aoa,promotes", [(0.0, True), (5.0, True), (-1.0, False), (6.0, False)])
+def test_marched_watchdog_divergence_is_hard_solver_failure_and_promotes(
+    tmp_path, monkeypatch, evidence, aoa, promotes,
+):
     """MUST-CATCH: a numerical divergence condemnation is aerodynamic/numerical
     solver evidence, unlike a timeout or launcher failure, so it promotes when
     it occurs in the inclusive 0..5 degree range."""
     from airfoilfoam.models import FluidProperties, MeshParams, RoughnessParams, SolverParams
 
     def fake_cold(polar_dir, *_args, **_kwargs):
+        if evidence == "rank-sigfpe":
+            from test_ladder_gate_regression import _native_solver_exit
+
+            return _native_solver_exit(polar_dir, "simpleFoam")
+        if evidence == "direct-sigfpe":
+            return RunResult("simpleFoam", -signal.SIGFPE, "direct solver signal")
         pipeline.write_divergence_condemnation(
             polar_dir,
             "simpleFoam residuals and force coefficients diverged monotonically",
@@ -1537,27 +1689,38 @@ def test_marched_watchdog_divergence_is_hard_solver_failure_and_promotes(tmp_pat
         solver_params=SolverParams(),
         mesher=SimpleNamespace(patches=lambda _resolved: {}),
         runner=None,
-        aoas=[2.0, 6.0],
+        aoas=[aoa, 10.0],
         render_images=False,
     )
 
-    assert result.promoted_to_urans
-    assert len(result.attempts) == 1
+    assert result.promoted_to_urans is promotes
+    assert len(result.attempts) == (1 if promotes else 2)
     assert result.attempts[0].outcome.failure_disposition == FailureDisposition.hard_solver
 
 
-def test_sigfpe_is_hard_solver_evidence_but_other_signals_remain_infrastructure(tmp_path):
+@pytest.mark.parametrize("source", ["direct", "rank"])
+@pytest.mark.parametrize("monitored", [False, True])
+def test_sigfpe_is_hard_solver_evidence_but_other_signals_remain_infrastructure(
+    tmp_path, source, monitored,
+):
     """MUST-CATCH: the production-shaped simpleFoam SIGFPE is numerical
     evidence; a generic process signal with the same log wording is not."""
+    from test_ladder_gate_regression import _native_solver_exit
+
+    result = (
+        _native_solver_exit(tmp_path, "simpleFoam", monitored=monitored)
+        if source == "rank" else RunResult(
+            command="simpleFoam", returncode=-signal.SIGFPE,
+            stdout="FOAM FATAL ERROR: Floating point exception",
+        )
+    )
+    original_code = result.returncode
     with pytest.raises(HardSolverError, match="SIGFPE"):
         pipeline._checked_solver_result(
-            tmp_path,
-            RunResult(
-                command="simpleFoam",
-                returncode=-signal.SIGFPE,
-                stdout="FOAM FATAL ERROR: Floating point exception",
-            ),
+            tmp_path, result,
         )
+    assert isinstance(pipeline._transient_process_failure(tmp_path, result, march_stop=None), HardSolverError)
+    assert result.returncode == original_code
 
     with pytest.raises(InfrastructureError):
         pipeline._checked_solver_result(
@@ -1568,6 +1731,63 @@ def test_sigfpe_is_hard_solver_evidence_but_other_signals_remain_infrastructure(
                 stdout="FOAM FATAL ERROR: Floating point exception",
             ),
         )
+
+
+@pytest.mark.parametrize("monitored", [False, True])
+@pytest.mark.parametrize("disposition", [
+    "exit136", "launcher136", "decompose136", "reconstruct136", "caught", "stdout", "timeout",
+])
+def test_pipeline_never_infers_rank_signal_from_launcher_stage_or_log(
+    tmp_path, monitored, disposition,
+):
+    """Run real stage/launcher exits; neither classifier may fabricate a rank wait."""
+    from test_ladder_gate_regression import _native_solver_exit
+
+    from airfoilfoam.openfoam.runner import CommandTimeoutError
+
+    result = _native_solver_exit(tmp_path, "pimpleFoam", monitored=monitored, disposition=disposition)
+    transient_failure = pipeline._transient_process_failure(tmp_path, result, march_stop=None)
+    if result.ok:
+        assert pipeline._checked_solver_result(tmp_path, result) is result
+        assert transient_failure is None
+    elif result.timed_out:
+        with pytest.raises(CommandTimeoutError):
+            pipeline._checked_solver_result(tmp_path, result)
+        assert transient_failure is None
+    else:
+        with pytest.raises(InfrastructureError):
+            pipeline._checked_solver_result(tmp_path, result)
+        assert isinstance(transient_failure, InfrastructureError)
+
+
+@pytest.mark.parametrize("monitored", [False, True])
+def test_rank_signal_cannot_override_material_timeout_stop_or_be_replayed(tmp_path, monitored):
+    from dataclasses import replace
+    from test_ladder_gate_regression import _native_solver_exit
+
+    from airfoilfoam.openfoam.runner import CommandTimeoutError, MaterialDomainError, solver_rank_sigfpe
+
+    result = _native_solver_exit(tmp_path, "pimpleFoam", monitored=monitored)
+    for copied in (
+        replace(result),
+        RunResult(result.command, result.returncode, result.stdout),
+    ):
+        assert not solver_rank_sigfpe(copied)
+        with pytest.raises(InfrastructureError):
+            pipeline._checked_solver_result(tmp_path, copied)
+        assert isinstance(pipeline._transient_process_failure(tmp_path, copied, march_stop=None), InfrastructureError)
+    assert pipeline._transient_process_failure(tmp_path, result, march_stop="march-rate budget") is None
+    timed_out = replace(result, returncode=124, timed_out=True)
+    pipeline.write_divergence_condemnation(tmp_path, "stale condemnation")
+    with pytest.raises(CommandTimeoutError):
+        pipeline._checked_solver_result(tmp_path, timed_out)
+    assert pipeline._transient_process_failure(tmp_path, timed_out, march_stop=None) is None
+    pipeline.clear_divergence_condemnation(tmp_path)
+
+    material = _native_solver_exit(tmp_path, "pimpleFoam", monitored=monitored, disposition="material")
+    with pytest.raises(MaterialDomainError):
+        pipeline._checked_solver_result(tmp_path, material)
+    assert isinstance(pipeline._transient_process_failure(tmp_path, material, march_stop=None), MaterialDomainError)
 
 
 def test_marched_sweep_cancellation_is_not_promoted_to_urans(tmp_path, monkeypatch):
@@ -1814,11 +2034,40 @@ def test_diagnostic_clean_cycles_are_not_serialized_as_certified():
     )
 
 
-def test_transient_attempt_accepts_force_coefficients_under_zero_folder(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [None, "direct-sigfpe", "rank-sigfpe"])
+@pytest.mark.parametrize("processor", [None, "processor0", "processors2_0-1"])
+def test_transient_attempt_accepts_force_coefficients_under_zero_folder(
+    tmp_path, monkeypatch, failure, processor,
+):
     from airfoilfoam import pipeline
     from airfoilfoam.models import FluidProperties, RoughnessParams, SolverParams
 
     written_solver_params = []
+    written_clocks = []
+    failed_bytes = {}
+    failed_archive_snapshot = {}
+    tcase = tmp_path / "transient"
+    retained = (
+        tcase
+        / pipeline.URANS_NUMERICAL_RECOVERY_DIR
+        / f"v{pipeline.URANS_RECOVERY_VERSION}"
+        / "event_001"
+        / "pass_1_numerical"
+    )
+    processor_roots = (
+        ("processor0", "processor1") if processor == "processor0"
+        else (processor,) if processor is not None else ()
+    )
+
+    def assert_failed_originals():
+        for relative, content in failed_bytes.items():
+            if relative.parts[0] == "0.1":
+                destination = retained / "last_time" / relative
+            elif relative.parts[0] in {"0", "0.05"}:
+                destination = retained / "time" / relative
+            else:
+                destination = retained / relative
+            assert destination.read_bytes() == content
 
     class FakeCaseBuilder:
         def __init__(self, *args, **_kwargs):
@@ -1826,9 +2075,53 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(tmp_path
 
         def write_transient(self, *_args, **_kwargs):
             written_solver_params.append(self.solver_params)
+            written_clocks.append(_args[1:4])
 
     class FakeRunner:
+        calls = 0
+
+        def application(self, _case_dir, command, **_kwargs):
+            return RunResult(command, 0, "reconstructed fixture")
+
         def solver(self, case_dir, *_args, **_kwargs):
+            self.calls += 1
+            if failure is not None and self.calls == 1:
+                output = {
+                    "0/U": b"failed root seed",
+                    "0.05/U": b"failed intermediate field",
+                    "0.1/U": b"failed latest field",
+                    "postProcessing/forceCoeffs1/0/coefficient.dat": b"# Time Cd Cl CmPitch\n0.1 9 99 -9\n",
+                }
+                for rank_root in processor_roots:
+                    for time_name in ("0", "0.05", "0.1"):
+                        output[f"{rank_root}/{time_name}/U"] = (
+                            f"failed {rank_root} field at {time_name}".encode()
+                        )
+                    output[f"{rank_root}/postProcessing/forceCoeffs1/0/coefficient.dat"] = (
+                        f"failed {rank_root} history".encode()
+                    )
+                for name, content in output.items():
+                    path = case_dir / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(content)
+                    failed_bytes[Path(name)] = content
+                if failure == "rank-sigfpe":
+                    from test_ladder_gate_regression import _native_solver_exit
+
+                    return _native_solver_exit(case_dir, "pimpleFoam", monitored=True)
+                return RunResult("pimpleFoam", -signal.SIGFPE, "direct floating point signal")
+            if failure is not None:
+                # Every original must already be retained before the retry
+                # writes new output into the restored serial/MPI case.
+                assert_failed_originals()
+                failed_archive_snapshot.update({
+                    path.relative_to(retained): path.read_bytes()
+                    for path in retained.rglob("*") if path.is_file()
+                })
+                assert (case_dir / "0/U").read_bytes() == b"safe initial field"
+                assert not (case_dir / "0.05").exists() and not (case_dir / "0.1").exists()
+                assert not any(case_dir.glob("processor*"))
+                assert not pipeline._coeff_files(case_dir)
             coeff = case_dir / "postProcessing" / "forceCoeffs1" / "0" / "coefficient.dat"
             coeff.parent.mkdir(parents=True, exist_ok=True)
             rows = ["# Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw Cs Cs(f) Cs(r)"]
@@ -1839,8 +2132,9 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(tmp_path
             return SimpleNamespace(ok=True, stdout="pimple ok")
 
     monkeypatch.setattr(pipeline, "CaseBuilder", FakeCaseBuilder)
-    tcase = tmp_path / "transient"
     (tcase / "0").mkdir(parents=True)
+    (tcase / "0/U").write_bytes(b"safe initial field")
+    runner = FakeRunner()
 
     result = _run_transient_attempt(
         tcase,
@@ -1851,8 +2145,8 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(tmp_path
         fluid=FluidProperties(density=1.225, kinematic_viscosity=1.5e-5),
         roughness=RoughnessParams(),
         solver_params=SolverParams(),
-        runner=FakeRunner(),
-        n_proc=1,
+        runner=runner,
+        n_proc=2 if processor_roots or failure == "rank-sigfpe" else 1,
         timeout=120,
         run_time=0.2,
         delta_t=0.001,
@@ -1865,6 +2159,22 @@ def test_transient_attempt_accepts_force_coefficients_under_zero_folder(tmp_path
     assert written_solver_params[0].transient_max_courant == pytest.approx(
         pipeline.URANS_STARTUP_MAX_COURANT
     )
+    assert runner.calls == len(written_solver_params) == (2 if failure else 1)
+    if failure:
+        import json
+
+        assert written_solver_params[1].momentum_scheme == "upwind"
+        assert written_solver_params[1].transient_max_courant <= 1
+        assert written_clocks[1][:2] == written_clocks[0][:2]
+        assert written_clocks[1][2] == written_clocks[0][2] * pipeline.URANS_NUMERICAL_RECOVERY_DELTA_T_FACTOR
+        assert_failed_originals()
+        assert {
+            path.relative_to(retained): path.read_bytes()
+            for path in retained.rglob("*") if path.is_file()
+        } == failed_archive_snapshot
+        metadata = json.loads((retained / "failure.json").read_bytes())
+        assert metadata["classification"] == "numerical"
+        assert metadata["returnCode"] == (136 if failure == "rank-sigfpe" else -signal.SIGFPE)
 
 
 def test_finalizer_archives_first_pass_failure_before_propagating(

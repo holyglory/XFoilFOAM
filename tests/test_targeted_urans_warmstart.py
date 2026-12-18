@@ -30,8 +30,10 @@ from airfoilfoam.models import (
     SolverParams,
 )
 from airfoilfoam.openfoam.runner import (
+    CommandTimeoutError,
     DeterministicMeshError,
     InfrastructureError,
+    MaterialDomainError,
     OpenFOAMError,
     RunResult,
     _run_subprocess,
@@ -624,11 +626,15 @@ def test_prepare_transient_case_urans_only_falls_back_to_unconditional_steady_in
     ).is_file()
 
 
+@pytest.mark.parametrize("fidelity", ["precalc", "full"])
+@pytest.mark.parametrize("processor", [None, "processor0", "processors2_0-1"])
+@pytest.mark.parametrize("failure", ["sigfpe", "rank-sigfpe", "watchdog"])
 def test_prepare_transient_case_numerical_steady_failure_restarts_from_potential_seed(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, fidelity, processor, failure,
 ):
-    """A SIGFPE in the optional SIMPLE seed must not poison pimpleFoam."""
+    """Neither fidelity may carry failed root/rank fields or SIMPLE histories."""
     calls: list[str] = []
+    failed_bytes = {}
 
     class FakeRunner:
         def application(self, case_dir, cmd, *args, **kwargs):
@@ -640,9 +646,30 @@ def test_prepare_transient_case_numerical_steady_failure_restarts_from_potential
         def solver(self, case_dir, app, *_args, **_kwargs):
             calls.append(app)
             assert app == "simpleFoam"
-            (Path(case_dir) / "0" / "U").write_text("condemned steady field")
-            (Path(case_dir) / "1").mkdir()
-            (Path(case_dir) / "1" / "U").write_text("partial failed field")
+            directory = Path(case_dir)
+            output = {
+                "0/U": b"condemned steady field",
+                "1/U": b"partial failed field",
+                "postProcessing/forceCoeffs1/0/coefficient.dat": b"# Time Cd Cl CmPitch\n1 9 99 -9\n",
+            }
+            if processor is not None:
+                output.update({
+                    f"{processor}/0/U": b"condemned rank seed",
+                    f"{processor}/1/U": b"partial failed rank field",
+                    f"{processor}/postProcessing/forceCoeffs1/0/coefficient.dat": b"rank-local failed force history",
+                })
+            for name, content in output.items():
+                path = directory / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                failed_bytes[Path(name)] = content
+            if failure == "watchdog":
+                pipeline.write_divergence_condemnation(directory, "failed SIMPLE fixture watchdog")
+                return RunResult(app, 143, "watchdog terminated initializer")
+            if failure == "rank-sigfpe":
+                from test_ladder_gate_regression import _native_solver_exit
+
+                return _native_solver_exit(directory, app)
             return RunResult(app, -signal.SIGFPE, "SIGFPE in simpleFoam")
 
     monkeypatch.setattr(pipeline, "CaseBuilder", FakeCaseBuilder)
@@ -658,9 +685,9 @@ def test_prepare_transient_case_numerical_steady_failure_restarts_from_potential
         spec=CaseSpec(chord=0.25, speed=15.0, aoa_deg=4.0),
         fluid=FLUID,
         roughness=RoughnessParams(),
-        solver_params=SolverParams(force_transient=True),
+        solver_params=SolverParams(force_transient=True, urans_fidelity=fidelity),
         runner=FakeRunner(),
-        n_proc=1,
+        n_proc=1 if processor is None and failure != "rank-sigfpe" else 2,
         timeout=60,
         shared_mesh_dir=tmp_path / "mesh",
         quality_warnings=warnings,
@@ -669,20 +696,29 @@ def test_prepare_transient_case_numerical_steady_failure_restarts_from_potential
     assert calls == ["potentialFoam", "simpleFoam"]
     assert (tcase / "0" / "U").read_text() == "potential seed"
     assert (tcase / "log.simpleFoam.init").is_file()
-    assert (
-        tcase
-        / pipeline.STEADY_INITIALIZATION_EVIDENCE_DIR
-        / "time"
-        / "1"
-        / "U"
-    ).read_text() == "partial failed field"
+    retained = tcase / pipeline.STEADY_INITIALIZATION_EVIDENCE_DIR
+    for relative, content in failed_bytes.items():
+        destination = retained / (Path("time") / relative if relative.parts[0] in {"0", "1"} else relative)
+        assert destination.read_bytes() == content
+    assert not (tcase / "1").exists()
+    assert not pipeline._coeff_files(tcase)
+    assert processor is None or not (tcase / processor).exists()
+    assert (retained / "log.simpleFoam.init").read_bytes() == (tcase / "log.simpleFoam.init").read_bytes()
     assert any("steady numerical initialization failed" in item for item in warnings)
 
 
+@pytest.mark.parametrize("fidelity", ["precalc", "full"])
+@pytest.mark.parametrize("failure,expected,match", [
+    pytest.param("launch", InfrastructureError, "Command could not be launched", id="unavailable-solver"),
+    pytest.param("launcher136", InfrastructureError, "Command failed", id="bare-launcher-136"),
+    pytest.param("timeout", CommandTimeoutError, "timed out", id="solver-timeout"),
+    pytest.param("material", MaterialDomainError, "material domain", id="material-before-signal"),
+    pytest.param("cancel", pipeline.JobCancelled, "cancelled", id="cancellation"),
+])
 def test_prepare_transient_case_non_numerical_steady_failure_stays_infrastructure(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, fidelity, failure, expected, match,
 ):
-    """A launch failure must stop before transient execution."""
+    """Non-numerical exits cannot become permission for a potential fallback."""
     calls: list[str] = []
 
     class FailedRunner:
@@ -690,15 +726,30 @@ def test_prepare_transient_case_non_numerical_steady_failure_stays_infrastructur
             calls.append(cmd.split()[0])
             return SimpleNamespace(ok=True, stdout="", check=lambda: None)
 
-        def solver(self, _case_dir, app, *_args, **_kwargs):
+        def solver(self, case_dir, app, *_args, **_kwargs):
             calls.append(app)
+            path = Path(case_dir) / "1/U"
+            path.parent.mkdir()
+            path.write_bytes(b"real failed seed retained on refusal")
+            if failure == "cancel":
+                raise pipeline.JobCancelled("cancelled initializer")
+            if failure == "timeout":
+                pipeline.write_divergence_condemnation(Path(case_dir), "stale watchdog must lose to timeout")
+                return RunResult(app, 124, "timed out", timed_out=True)
+            if failure == "material":
+                return RunResult(
+                    app, -signal.SIGFPE,
+                    "attempt to use janafThermo<EquationOfState> out of temperature range 200 -> 6000; T = -1",
+                )
+            if failure == "launcher136":
+                return RunResult(app, 136, "Floating point exception (8)")
             return RunResult(app, 127, "simpleFoam executable unavailable")
 
     monkeypatch.setattr(pipeline, "CaseBuilder", FakeCaseBuilder)
     monkeypatch.setattr(pipeline, "_link_mesh", lambda *a, **k: None)
     monkeypatch.setattr(pipeline, "shared_mesh_qa_verified", lambda _: True)
 
-    with pytest.raises(InfrastructureError, match="Command could not be launched"):
+    with pytest.raises(expected, match=match):
         pipeline._prepare_transient_case(
             tmp_path / "case" / "transient",
             airfoil=None,
@@ -706,7 +757,7 @@ def test_prepare_transient_case_non_numerical_steady_failure_stays_infrastructur
             spec=CaseSpec(chord=0.25, speed=15.0, aoa_deg=4.0),
             fluid=FLUID,
             roughness=RoughnessParams(),
-            solver_params=SolverParams(force_transient=True),
+            solver_params=SolverParams(force_transient=True, urans_fidelity=fidelity),
             runner=FailedRunner(),
             n_proc=1,
             timeout=60,
@@ -714,6 +765,75 @@ def test_prepare_transient_case_non_numerical_steady_failure_stays_infrastructur
         )
 
     assert calls == ["potentialFoam", "simpleFoam"]
+    tcase = tmp_path / "case/transient"
+    assert (tcase / "1/U").read_bytes() == b"real failed seed retained on refusal"
+    assert not (tcase / pipeline.STEADY_INITIALIZATION_EVIDENCE_DIR).exists()
+
+
+@pytest.mark.parametrize("fidelity", ["precalc", "full"])
+@pytest.mark.parametrize("collision", [
+    "time/0/U", "time/1/U", "processor0/original", "processors2_0-1/original",
+    "postProcessing/forceCoeffs1/0/coefficient.dat", "system/controlDict",
+])
+def test_failed_initializer_refuses_conflicting_evidence_before_isolation(
+    tmp_path, monkeypatch, fidelity, collision,
+):
+    """Every destination is preflighted before moving any failed output."""
+    raw = {}
+    retained = {}
+
+    class FailedRunner:
+        def application(self, case_dir, *_args, **_kwargs):
+            (Path(case_dir) / "0/U").write_bytes(b"clean potential seed")
+            return RunResult("potentialFoam", 0, "")
+
+        def solver(self, case_dir, app, *_args, **_kwargs):
+            directory = Path(case_dir)
+            for name in (
+                "0/U", "1/U", "processor0/1/U", "processors2_0-1/1/U",
+                "postProcessing/forceCoeffs1/0/coefficient.dat",
+            ):
+                path = directory / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(f"failed initializer bytes: {name}".encode())
+                raw[Path(name)] = path.read_bytes()
+            path = directory / pipeline.STEADY_INITIALIZATION_EVIDENCE_DIR / collision
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"earlier immutable evidence")
+            retained["path"] = path
+            return RunResult(app, -signal.SIGFPE, "failed initialization")
+
+    monkeypatch.setattr(pipeline, "CaseBuilder", FakeCaseBuilder)
+    monkeypatch.setattr(pipeline, "_link_mesh", lambda *a, **k: None)
+    monkeypatch.setattr(pipeline, "shared_mesh_qa_verified", lambda _: True)
+    tcase = tmp_path / "transient"
+    with pytest.raises(InfrastructureError, match="isolation refused"):
+        pipeline._prepare_transient_case(
+            tcase, None, MeshParams(), CaseSpec(chord=0.25, speed=15, aoa_deg=4),
+            FLUID, RoughnessParams(), SolverParams(force_transient=True, urans_fidelity=fidelity),
+            FailedRunner(), 2, 60, shared_mesh_dir=tmp_path / "mesh",
+        )
+    assert retained["path"].read_bytes() == b"earlier immutable evidence"
+    for relative, content in raw.items():
+        assert (tcase / relative).read_bytes() == content
+
+
+@pytest.mark.parametrize("fidelity", ["precalc", "full"])
+@pytest.mark.parametrize("prior", ["1/U", "processor0/1/U", "processors2_0-1/1/U", "steady_initialization/time/1/U"])
+def test_forced_transient_preparation_preserves_preexisting_generation(
+    tmp_path, monkeypatch, fidelity, prior,
+):
+    tcase = tmp_path / "transient"
+    path = tcase / prior
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"previous generation")
+    with pytest.raises(InfrastructureError, match="requires a fresh transient directory"):
+        pipeline._prepare_transient_case(
+            tcase, None, MeshParams(), CaseSpec(chord=0.25, speed=15, aoa_deg=4),
+            FLUID, RoughnessParams(), SolverParams(force_transient=True, urans_fidelity=fidelity),
+            SimpleNamespace(), 2, 60, shared_mesh_dir=tmp_path / "mesh",
+        )
+    assert path.read_bytes() == b"previous generation"
 
 
 @pytest.mark.parametrize("initialization_iterations,expected", [(None, 600), (1200, 1200)])
