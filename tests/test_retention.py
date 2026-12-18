@@ -6760,6 +6760,7 @@ def test_retire_before_registration_checks_proof_and_preserves_cancellation(tmp_
     from uuid import uuid4
 
     import airfoilfoam.worker_retirement as retirement
+    from airfoilfoam.models import JobPhase, JobState, JobStatus
     from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
     from airfoilfoam.storage import JobStore
     from airfoilfoam.submission import SubmissionError, fence_stable_submission
@@ -6768,12 +6769,20 @@ def test_retire_before_registration_checks_proof_and_preserves_cancellation(tmp_
     store = JobStore(Settings(data_dir=tmp_path))
     engine = OPENCFD_2606_IDENTITY
     packet = {"job": job, "engine": engine.model_dump(mode="json")}
-    fence_stable_submission(store, job, engine)
     root = store.job_dir(job)
     submission = store.submission_dir(job)
-    (root / ".execute.lock").touch()
-    (root / ".publication.lock").touch()
+    # Historical cancellations created these files before registration. New
+    # cancellation fences deliberately leave the execution directory absent.
+    _write(root / ".execute.lock", b"")
+    _write(root / ".publication.lock", b"")
+    _write(root / "cancelled", b"cancelled")
+    _write_json(root / ".execution-not-started.json", {"version": 1, "job_id": job})
+    store.write_status(JobStatus(job_id=job, state=JobState.cancelled, phase=JobPhase.cancelled,
+                                requested_engine=engine, message="cancelled before registration"))
+    _write(submission / ".submission.lock", b"")
     receipt = submission / ".submission-cancelled.json"
+    _write_json(receipt, {"version": 1, "job_id": job, "state": "cancelled",
+                          "requested_engine": packet["engine"], "recorded_at": "2026-12-01T00:00:00+00:00"})
     original = receipt.read_bytes()
     batch = {"preview": False, "owners": [packet]}
     def run():
@@ -6830,6 +6839,47 @@ def test_retire_before_registration_checks_proof_and_preserves_cancellation(tmp_
         fence_stable_submission(store, job, engine)
     assert error.value.code == "execution_retired" and error.value.status_code == 410
     assert not root.exists()
+
+
+def test_retire_before_registration_preserves_absent_root_cancellation(tmp_path):
+    from uuid import uuid4
+
+    import airfoilfoam.worker_retirement as retirement
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
+    from airfoilfoam.storage import JobStore
+    from airfoilfoam.submission import SubmissionError, fence_stable_submission
+
+    # Retirement operates on an initialized jobs volume, even when this exact
+    # execution has never had a directory or any solver artifacts.
+    (tmp_path / "jobs").mkdir()
+    store = JobStore(Settings(data_dir=tmp_path))
+    job = str(uuid4())
+    engine = OPENCFD_2606_IDENTITY
+    assert fence_stable_submission(store, job, engine) == engine
+    root = store.job_dir(job)
+    submission = store.submission_dir(job)
+    receipt = submission / ".submission-cancelled.json"
+    original = receipt.read_bytes()
+    assert json.loads(original)["never_started"] is True
+    assert not root.exists() and store.read_status(job) is None
+    assert store.read_request(job) is None and store.read_result(job) is None
+    owner = {"job": job, "engine": engine.model_dump(mode="json")}
+    batch = {"preview": False, "owners": [owner]}
+    with (submission / ".submission.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert retirement._cancelled_batch(tmp_path, batch)[0]["status"] == "held"
+    wrong_engine = {**owner, "engine": {**owner["engine"], "version": "another"}}
+    assert retirement._cancelled_batch(tmp_path, {**batch, "owners": [wrong_engine]})[0]["status"] == "held"
+    for preview in (True, False, False):
+        assert retirement._cancelled_batch(tmp_path, {"preview": preview, "owners": [owner]}) == [
+            {"job": job, "status": "absent", "files": 0, "allocatedBytes": 0}]
+        assert not root.exists() and not (submission / ".retiring-cancellation").exists()
+        assert receipt.read_bytes() == original and store.is_cancelled(job)
+    assert fence_stable_submission(store, job, engine) == engine
+    with pytest.raises(SubmissionError) as error:
+        fence_stable_submission(store, job, engine.model_copy(update={"version": "another"}))
+    assert error.value.code == "execution_identity_conflict"
+    assert receipt.read_bytes() == original and not root.exists()
 
 
 def _fast_v2_scratch_job(module, volume, job, *, marker=None, create_root=True):

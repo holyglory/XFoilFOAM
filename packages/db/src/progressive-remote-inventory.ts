@@ -49,10 +49,7 @@ export async function indexProgressiveRemoteReport(
     reportContentSignature: string;
   },
 ) {
-  const inventory = progressiveRemoteReportInventory(
-    input.report,
-    input.reportContentSignature,
-  );
+  const inventory = progressiveRemoteReportInventory(input.report);
   if (inventory.reportContentSignature !== input.reportContentSignature)
     throw new Error("Remote inventory differs from its immutable report");
   return writeInventory(db, input.report, inventory);

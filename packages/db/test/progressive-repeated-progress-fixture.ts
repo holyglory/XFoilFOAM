@@ -14,6 +14,16 @@ import {
 } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { pinsMatch, prepareProgressPage } from "../../../apps/sweeper/src/progressive-repeated-progress";
 
+async function expectFixtureRollback(transaction: Promise<unknown>, sentinel: Error) {
+  try {
+    await transaction;
+  } catch (error) {
+    if (error !== sentinel) throw error;
+    return;
+  }
+  throw new Error(`Fixture committed instead of rolling back: ${sentinel.message}`);
+}
+
 // Same assigned physical units and v1 writer for the sequential and paged paths.
 // Each run is rolled back to the same original job, observations and receipts.
 export async function verifyRepeatedProgress(
@@ -26,7 +36,7 @@ export async function verifyRepeatedProgress(
   const baseline = new Error("restore independent repeated-progress fixture");
   const compare = async (shared: DB, paged: boolean) => {
     let snapshot: unknown;
-    await expect(
+    await expectFixtureRollback(
       shared.transaction(async (tx) => {
         const connection = tx as unknown as DB;
         await connection.execute(
@@ -92,14 +102,14 @@ export async function verifyRepeatedProgress(
         await expect(prepareProgressPage(corrupt, job, 8)).rejects.toThrow("immutable receipt");
         const runtimeWrites: string[] = [];
         const originalDebug = driver.options.debug;
-        let originalReads = 0,
-          ordinaryReads = 0;
+        const originalReads: number[] = [];
+        let ordinaryReads = 0;
         driver.options.debug = (id, query, params, types) => {
           if (typeof originalDebug === "function") originalDebug(id, query, params, types);
           if (query.includes("INSERT INTO progressive_cfd_runtime_progress("))
             runtimeWrites.push(analysisContentHash(params));
           if (query.includes("resolve_progressive_report(r.report,r.result_payload_hash) AS original"))
-            originalReads++;
+            originalReads.push(Number(params[1]));
           if (query.includes("resolve_progressive_report(to_jsonb(report.*)) AS report")) ordinaryReads++;
         };
         try {
@@ -118,10 +128,12 @@ export async function verifyRepeatedProgress(
         }
         expect(runtimeWrites.length).toBeGreaterThan(1);
         if (paged) {
-          expect(originalReads).toBe(1);
+          // Sequence 14 changes the immutable force history. Authenticate both
+          // payloads once; the intervening null results need no payload read.
+          expect(originalReads).toEqual([2, 14]);
           expect(ordinaryReads).toBeLessThan(16);
         } else {
-          expect(originalReads).toBe(0);
+          expect(originalReads).toEqual([]);
           expect(ordinaryReads).toBeGreaterThanOrEqual(16);
         }
         expect(await pinsMatch(connection, job, page!, envelope)).toBe(false);
@@ -129,7 +141,7 @@ export async function verifyRepeatedProgress(
         // The two oldest rows fall outside the four-threshold recent prefix.
         // One is missing both markers and the other only its inventory.
         const holes = new Error("restore old receipt and inventory holes");
-        await expect(
+        await expectFixtureRollback(
           connection.transaction(async (inner) => {
             await inner.execute(
               sql`DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id=${job}::uuid AND sequence=1`,
@@ -145,7 +157,8 @@ export async function verifyRepeatedProgress(
             ).toBe(false);
             throw holes;
           }),
-        ).rejects.toBe(holes);
+          holes,
+        );
         const [result] = await connection.execute(sql`SELECT jsonb_build_object(
         'job',jsonb_build_array(j.status,j.engine_state,j.completed_cases,j.engine_job_id,j.solver_runtime_build_id),
         'receipts',(SELECT jsonb_agg(p.content_signature ORDER BY p.sequence) FROM progressive_remote_progress_receipts p
@@ -162,10 +175,11 @@ export async function verifyRepeatedProgress(
         expect(result.state).toMatchObject({ receipts: signatures });
         throw baseline;
       }),
-    ).rejects.toBe(baseline);
+      baseline,
+    );
     return snapshot;
   };
-  await expect(
+  await expectFixtureRollback(
     db.transaction(async (tx) => {
       const shared = tx as unknown as DB;
       // Allocate the actual runtime provenance once, so rolling back one
@@ -174,5 +188,6 @@ export async function verifyRepeatedProgress(
       expect(await compare(shared, true)).toEqual(await compare(shared, false));
       throw baseline;
     }),
-  ).rejects.toBe(baseline);
+    baseline,
+  );
 }

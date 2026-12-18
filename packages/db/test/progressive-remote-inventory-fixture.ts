@@ -407,12 +407,48 @@ export async function verifyProgressiveRemoteReportInventory(
           WHERE sim_job_id = ${executionId}::uuid AND sequence = 2`);
         }),
       ).rejects.toThrow();
+      const readInventory = async () => ({
+        inventory: [...await connection.execute(sql`SELECT report_content_signature, inventory_signature, source_count
+          FROM progressive_remote_report_inventories
+          WHERE sim_job_id=${executionId}::uuid AND sequence=${terminal.sequence}`)],
+        sources: [...await connection.execute(sql`SELECT point_content_signature, aoa_deg, case_slug
+          FROM progressive_remote_report_sources
+          WHERE sim_job_id=${executionId}::uuid AND sequence=${terminal.sequence} ORDER BY point_content_signature`)],
+      });
+      const originalInventory = await readInventory();
+      expect(originalInventory.inventory).toHaveLength(1);
+      expect(originalInventory.sources).toHaveLength(1);
+      // Reusing a real stored signature cannot authenticate changed report
+      // bytes, even when the changed status leaves the source set identical.
+      const alteredStatus = structuredClone(terminal);
+      alteredStatus.status.message = "isolated changed immutable report status";
+      await expect(indexProgressiveRemoteReport(connection, {
+        report: alteredStatus,
+        reportContentSignature: inventory.reportContentSignature,
+      })).rejects.toThrow("immutable report");
+      expect(await readInventory()).toEqual(originalInventory);
       await expect(
         indexProgressiveRemoteReport(connection, {
           report: terminal,
           reportContentSignature: "0".repeat(64),
         }),
       ).rejects.toThrow("immutable report");
+      // A missing projection must not permit changed source coefficients to
+      // be indexed under the original report's otherwise valid signature.
+      await connection.execute(sql`DELETE FROM progressive_remote_report_inventories
+        WHERE sim_job_id=${executionId}::uuid AND sequence=${terminal.sequence}`);
+      const alteredSource = structuredClone(terminal);
+      alteredSource.result!.polars[0].attempts![0].cl = terminal.result!.polars[0].attempts![0].cl! + 0.125;
+      await expect(indexProgressiveRemoteReport(connection, {
+        report: alteredSource,
+        reportContentSignature: inventory.reportContentSignature,
+      })).rejects.toThrow("immutable report");
+      expect(await readInventory()).toEqual({ inventory: [], sources: [] });
+      expect(await indexProgressiveRemoteReport(connection, {
+        report: terminal,
+        reportContentSignature: inventory.reportContentSignature,
+      })).toEqual({ executionId, sequence: terminal.sequence, sourceCount: 1 });
+      expect(await readInventory()).toEqual(originalInventory);
 
       const stoppedStatus = structuredClone(terminal.status);
       for (const progress of stoppedStatus.solver_budget_progress?.cases ?? [])
@@ -559,8 +595,10 @@ export async function verifyProgressiveRemoteReportInventory(
       const failedDrain = await reconcileProgressiveRemoteProgress(autocommitBoundary, {
         jobIds: [executionId],
       });
+      // Each authenticated report commits independently. The later corrupt
+      // terminal report and polling failure cannot undo the valid prefix.
       expect(failedDrain).toMatchObject({
-        applied: 0,
+        applied: 2,
         indexed: 0,
         stopped: 0,
       });
@@ -585,7 +623,9 @@ export async function verifyProgressiveRemoteReportInventory(
           await connection.execute(sql`SELECT sequence FROM progressive_remote_progress_receipts
             WHERE sim_job_id=${executionId}::uuid ORDER BY sequence`)
         ).map((row) => Number(row.sequence)),
-      ).toEqual([1, 2]);
+      ).toEqual([1, 2, 3, 4]);
+      expect((await connection.execute(sql`SELECT engine_state FROM sim_jobs
+        WHERE id=${executionId}::uuid`))[0].engine_state).toBe("running");
       await connection.execute(sql`SET LOCAL progressive_test.fail_poll = '0'`);
       await connection.execute(sql`DELETE FROM progressive_remote_reports
         WHERE sim_job_id=${executionId}::uuid AND sequence=${final.sequence}`);
@@ -601,7 +641,7 @@ export async function verifyProgressiveRemoteReportInventory(
         },
       );
       expect(retriedDrain).toMatchObject({
-        applied: 3,
+        applied: 1,
         indexed: 0,
         stopped: 1,
         errors: [],
