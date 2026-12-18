@@ -805,7 +805,8 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },90000);
 
-it.each(["read","release","automatic"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+it.each(["read","release","automatic","first-read-legacy","first-read-automatic"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+  const firstRead = mode.startsWith("first-read-");
   const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
   const schema = "reverification_" + randomUUID().replaceAll("-","");
   const connection = createClient({max:1,connection:{search_path:schema+",public"}});
@@ -874,7 +875,7 @@ it.each(["read","release","automatic"] as const)("reverifies historical working-
     const generate = (action: string,signed?: unknown) => JSON.parse(execFileSync(python,["-B",
       fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url)),volume,id,action],
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:signed?JSON.stringify(signed):""}).toString());
-    const remote = generate(mode === "release" ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const remote = generate(mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
     // The historical non-media plan predates the named-URANS uniform-link
     // contract. Keep that legacy fixture representable without weakening the
     // native reader's refusal of unaccounted links. Both rank trees remain.
@@ -905,8 +906,107 @@ p=json.load(sys.stdin)
 print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["job"],p["manifests"],p.get("plan"),p.get("readbacks"),include_working_paths=True)))`,volume],
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:JSON.stringify({job,manifests,plan,readbacks})}).toString());
     }};
-    await closedProgressiveJob(db,nativePilot,id,{now:new Date(),ageMs:0,timeoutMs:10000});
+    const automatic = mode === "first-read-automatic";
+    await closedProgressiveJob(db,automatic ? new RetentionFiles(volume,AbortSignal.timeout(150_000)) : nativePilot,id,
+      {now:new Date(),ageMs:0,timeoutMs:10000,...(firstRead ? {keepMedia:true,automatic} : {})});
     const report = async () => (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report;
+    if (firstRead) {
+      if (automatic) {
+        await db.execute(sql`INSERT INTO sweeper_state(id) VALUES(1)`);
+        expect(await stripClosedProgressiveJobs(db,new RetentionFiles(volume,AbortSignal.timeout(150_000)),new Date(),0,1,10000)).toBe(1);
+      }
+      // Reproduce the historical gap after a genuine completed ordinary proof.
+      await db.execute(sql`UPDATE sim_jobs SET engine_state='completed',strip_report=strip_report-'closedWorkingFileRead' WHERE id=${id}`);
+      const original = await report() as {closedProgressiveFiles:{planSha256:string;automaticVerification?:unknown}};
+      expect(original.closedProgressiveFiles).toMatchObject({complete:true,outcome:"duplicate-files",mediaSha256:expect.stringMatching(/^[a-f0-9]{64}$/)});
+      if (automatic) expect(original.closedProgressiveFiles.automaticVerification).toMatchObject({state:"verified"});
+      else expect(original.closedProgressiveFiles).not.toHaveProperty("automaticVerification");
+      const stateFile = join(volume,"jobs",id,"status.json");
+      const filesBefore = await readFile(stateFile);
+      const science = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
+      const request = (await db.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${id}`))[0]!.request_payload;
+      // Cheaply rejected ownership must not spend an archive read or create retry metadata.
+      const before = archiveReads;
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${id}`);
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+      expect(archiveReads).toBe(before);
+      expect(await report()).toEqual(original);
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=now() WHERE sim_job_id=${id}`);
+      // An old plan's cooldown must not postpone a new exact receipt.
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || ${JSON.stringify({closedWorkingFileReadRetry:{
+        plan:sha("old plan"),attempts:6,after:"2099-01-01T00:00:00Z"}})}::jsonb WHERE id=${id}`);
+      await db.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
+        '{remoteProgressiveExecution,contentSignature}',${JSON.stringify(sha("changed assignment"))}::jsonb) WHERE id=${id}`);
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+      expect(await report()).toMatchObject({closedWorkingFileReadRetry:{phase:"proof",attempts:1}});
+      expect(archiveReads).toBe(before);
+      await db.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify(request)}::jsonb WHERE id=${id}`);
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+      expect(archiveReads).toBe(before);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+        '{closedWorkingFileReadRetry,after}','"2001-01-01T00:00:00Z"') WHERE id=${id}`);
+      fault = "generation";
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+      expect(await report()).toMatchObject({closedWorkingFileReadRetry:{phase:"read",attempts:2}});
+      expect(archiveReads).toBe(before+1);
+      const [cooldown] = await db.execute(sql`SELECT
+        (strip_report#>>'{closedWorkingFileReadRetry,after}')::timestamptz-
+        (strip_report#>>'{closedWorkingFileReadRetry,attemptedAt}')::timestamptz BETWEEN interval '59 minutes' AND interval '61 minutes' AS bounded
+        FROM sim_jobs WHERE id=${id}`);
+      expect(cooldown!.bounded).toBe(true);
+      // Saturated retry history still has a finite delay and counter.
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(jsonb_set(strip_report,
+        '{closedWorkingFileReadRetry,after}','"2001-01-01T00:00:00Z"'),'{closedWorkingFileReadRetry,attempts}','999') WHERE id=${id}`);
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+      expect(await report()).toMatchObject({closedWorkingFileReadRetry:{phase:"read",attempts:6}});
+      const [capped] = await db.execute(sql`SELECT
+        (strip_report#>>'{closedWorkingFileReadRetry,after}')::timestamptz-
+        (strip_report#>>'{closedWorkingFileReadRetry,attemptedAt}')::timestamptz BETWEEN interval '959 minutes' AND interval '961 minutes' AS bounded
+        FROM sim_jobs WHERE id=${id}`);
+      expect(capped!.bounded).toBe(true);
+      fault = null;
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+        '{closedWorkingFileReadRetry,after}','"2001-01-01T00:00:00Z"') WHERE id=${id}`);
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toMatchObject({
+        kind:"closed-working-file-read",job:id,status:"registered",plan:original.closedProgressiveFiles.planSha256,sources:1});
+      expect(archiveReads).toBe(before+3);
+      const registered = await report() as Record<string,unknown>;
+      expect(registered.closedProgressiveFiles).toEqual(original.closedProgressiveFiles);
+      expect(registered.closedWorkingFileRead).toMatchObject({plan:original.closedProgressiveFiles.planSha256,sources:expect.any(Array)});
+      expect(registered).not.toHaveProperty("closedWorkingFileReadRetry");
+      expect(registered).not.toHaveProperty("closedWorkingFileReverification");
+      expect(registered).not.toHaveProperty("workerRetirement");
+      expect(await readFile(stateFile)).toEqual(filesBefore);
+      expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+      if (automatic) {
+        // Keep another unread job pending while retirement is ready. This
+        // deliberately lacks its local tree; a failed read must get its own
+        // turn without starving retirement or running a parallel exchange.
+        const queued = randomUUID();
+        const [waiting] = await fixture(db,queued,1,{remote,base});
+        await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='completed',"ingestedAt"=clock_timestamp(),
+          campaign_id=${campaign}::uuid,strip_report=${JSON.stringify(original)}::jsonb,
+          request_payload=request_payload || ${JSON.stringify({progressive:waiting!.assignment!.scope,engineRequest:waiting!.assignment!.request})}::jsonb
+          WHERE id=${queued}`);
+        const outcomes = await Promise.all([
+          retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume),
+          retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume),
+        ]);
+        expect(outcomes).toEqual([expect.objectContaining({job:id,status:"removed"}),null]);
+        expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${queued}`))[0]!.strip_report)
+          .toMatchObject({closedWorkingFileReadRetry:{attempts:1}});
+        // Retirement independently restores the original once more; the held
+        // queued proof spends no archive download of its own.
+        expect(archiveReads).toBe(before+4);
+        expect(existsSync(join(volume,"jobs",id))).toBe(false);
+      } else {
+        // An empty legacy media proof does not grant historical retirement.
+        expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+        expect(await report()).toMatchObject({workerRetirementRetry:{reason:"custody or checkpoint"}});
+        expect(existsSync(join(volume,"jobs",id))).toBe(true);
+      }
+      return;
+    }
     const old = await report() as {closedProgressiveFiles:{planSha256:string}};
     expect(old.closedProgressiveFiles).toMatchObject({complete:true,outcome:"duplicate-files"});
     expect(old.closedProgressiveFiles).not.toHaveProperty("automaticVerification");

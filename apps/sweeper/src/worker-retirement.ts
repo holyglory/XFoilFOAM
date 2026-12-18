@@ -39,6 +39,10 @@ import {
   reverifyClosedWorkingFileCandidate,
   type ClosedWorkingFileReverificationReceipt,
 } from "./closed-working-file-reverification-lane";
+import {
+  registerClosedWorkingFileCandidate,
+  type ClosedWorkingFileReadReceipt,
+} from "./closed-working-file-read-lane";
 import { configuredDeploymentRole } from "./config";
 import { assertRegisteredCheckpointReleased } from "./registered-retention-owner";
 import { FileRetentionHold, RetentionFiles } from "./retention-files";
@@ -174,7 +178,7 @@ async function native(options: Options, packet: Packet): Promise<Receipt> {
   return result;
 }
 
-const eligible = sql`((j.status='cancelled' AND j.engine_state='failed') OR
+const ordinaryEligible = sql`((j.status='cancelled' AND j.engine_state='failed') OR
     (j.status IN ('done','failed','cancelled') AND j.engine_state='completed'
       AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$')) AND j.engine_job_id=j.id::text
     AND j."ingestedAt" IS NOT NULL AND j.stripped_at IS NULL
@@ -188,10 +192,10 @@ const eligible = sql`((j.status='cancelled' AND j.engine_state='failed') OR
         AND j.strip_report#>>'{closedWorkingFileReverification,kind}'='closed-working-file-reverification')
       OR (NOT (j.strip_report->'closedProgressiveFiles' ? 'automaticVerification')
         AND j.engine_state='completed' AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$'))
-    AND j.strip_report ? 'closedWorkingFileRead'
     AND NOT (j.strip_report ?| ARRAY['closedProgressiveSiblingFiles','closedProcessorFileRead',
         'historicalRawFiles','terminalRanks','postCloseRanks'])
     AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())`;
+const eligible = sql`${ordinaryEligible} AND j.strip_report ? 'closedWorkingFileRead'`;
 
 // Use exact engine ids and signatures. A queue state, a count of points or an old disk receipt cannot
 // grant authority. The outer job lock and attempt locks protect the final compare-and-swap.
@@ -745,7 +749,7 @@ async function retireClosedWorkerJobInternal(
 
 let workerRetentionTail: Promise<void> = Promise.resolve();
 
-/** Serialize archive/native exchanges across the normal and legacy lanes. */
+/** Serialize archive/native exchanges across every automatic and manual lane. */
 async function withWorkerRetentionSlot<T>(
   signal: AbortSignal,
   task: () => Promise<T>,
@@ -775,9 +779,51 @@ export async function retireClosedWorkerJob(
   );
 }
 
-type WorkerRetentionReceipt = Receipt | ClosedWorkingFileReverificationReceipt;
-type WorkerRetentionLane = "reverify" | "retire";
+type WorkerRetentionReceipt = Receipt | ClosedWorkingFileReverificationReceipt | ClosedWorkingFileReadReceipt;
+type WorkerRetentionLane = "reverify" | "retire" | "read";
 let nextWorkerRetentionLane: WorkerRetentionLane = "reverify";
+
+/** Cheap ownership/settlement filters precede the registrar's full signed read. */
+async function findNextClosedWorkingFileRead(db: DB) {
+  const [candidate] = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('statement_timeout','8000',true),set_config('jit','off',true)`);
+    return tx.execute<{job: string; plan: string}>(sql`SELECT j.id::text AS job,
+        j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS plan
+      FROM sim_jobs j
+      JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+      JOIN sync_api_settings s ON s.id=1 AND p.registered_solver_id=s.remote_solver_registered_id
+        AND p.source_base_url=s.upstream_base_url AND j.request_payload->>'upstreamBaseUrl'=s.upstream_base_url
+      WHERE ${ordinaryEligible} AND j.engine_state='completed'
+        AND j.strip_report#>>'{closedProgressiveFiles,planSha256}' ~ '^[a-f0-9]{64}$'
+        AND j.strip_report#>>'{closedProgressiveFiles,scientificSha256}' ~ '^[a-f0-9]{64}$'
+        AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$'
+        AND NOT (j.strip_report ? 'closedWorkingFileRead')
+        AND NOT (j.strip_report ? 'workerRetirement')
+        AND p.status IN ('cancelled','expired') AND NOT s.remote_solver_transfer_paused
+        AND (j.strip_report#>>'{closedWorkingFileReadRetry,plan}' IS DISTINCT FROM
+          j.strip_report#>>'{closedProgressiveFiles,planSha256}'
+          OR coalesce((j.strip_report#>>'{closedWorkingFileReadRetry,after}')::timestamptz,'-infinity')<=clock_timestamp())
+        AND coalesce((j.strip_report#>>'{closedProgressiveFiles,retryAfter}')::timestamptz,'-infinity')<=clock_timestamp()
+        AND NOT EXISTS(SELECT FROM sim_jobs child WHERE child.status IN ${live} AND
+          (child.parent_job_id=j.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.engine_job_id))
+        AND NOT ${progressiveCheckpointRetentionHoldSql(sql`j.id`, sql`j.engine_job_id`)}
+        AND NOT EXISTS(SELECT FROM progressive_cfd_attempts a WHERE a.sim_job_id=j.id AND a.outcome='running')
+        AND NOT EXISTS(SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=j.id AND w.acknowledged_at IS NULL)
+        AND EXISTS(SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=j.id AND w.stopped_engine_job_id=j.engine_job_id)
+        AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
+        AND EXISTS(SELECT FROM progressive_worker_archive_receipts a WHERE a.sim_job_id=j.id)
+        AND NOT EXISTS(SELECT FROM progressive_worker_archive_receipts a
+          LEFT JOIN progressive_worker_hub_receipts h USING(sim_job_id,point_content_signature)
+          LEFT JOIN progressive_worker_archive_reclaims r USING(sim_job_id,point_content_signature)
+          WHERE a.sim_job_id=j.id AND (h.sim_job_id IS NULL OR r.completed_at IS NULL))
+      ORDER BY CASE WHEN j.strip_report#>>'{closedWorkingFileReadRetry,plan}'=
+          j.strip_report#>>'{closedProgressiveFiles,planSha256}'
+        THEN coalesce((j.strip_report#>>'{closedWorkingFileReadRetry,attemptedAt}')::timestamptz,'-infinity')
+        ELSE '-infinity'::timestamptz END,
+        coalesce(j."finishedAt",j."ingestedAt",j."updatedAt",j."createdAt") NULLS FIRST,j.id LIMIT 1`);
+  });
+  return candidate && uuid.test(candidate.job) && sha.test(candidate.plan) ? candidate : null;
+}
 
 async function findNextWorkerRetirement(db: DB) {
   return db.transaction(async (tx) => {
@@ -830,7 +876,7 @@ export async function retireNextWorkerJob(
     const chooseRetirement = async (): Promise<LaneAttempt> => {
       const [candidate] = await findNextWorkerRetirement(db);
       if (!candidate) return { selected: false, receipt: null };
-      nextWorkerRetentionLane = "reverify";
+      nextWorkerRetentionLane = "read";
       const job = candidate.id;
       const deadline = AbortSignal.any([
         signal,
@@ -875,16 +921,21 @@ export async function retireNextWorkerJob(
       }
       return { selected: true, receipt };
     };
-    const first =
-      nextWorkerRetentionLane === "reverify"
-        ? chooseReverification
-        : chooseRetirement;
-    const second =
-      nextWorkerRetentionLane === "reverify"
-        ? chooseRetirement
-        : chooseReverification;
-    const selected = await first();
-    return selected.selected ? selected.receipt : (await second()).receipt;
+    const chooseRead = async (): Promise<LaneAttempt> => {
+      const candidate = await findNextClosedWorkingFileRead(db);
+      if (!candidate) return { selected: false, receipt: null };
+      nextWorkerRetentionLane = "reverify";
+      return { selected: true, receipt: await registerClosedWorkingFileCandidate(db, candidate, signal, volume) };
+    };
+    const lanes = { reverify: chooseReverification, retire: chooseRetirement, read: chooseRead };
+    const order: WorkerRetentionLane[] = ["reverify", "retire", "read"];
+    const start = order.indexOf(nextWorkerRetentionLane);
+    for (let offset = 0; offset < order.length; offset++) {
+      signal.throwIfAborted();
+      const selected = await lanes[order[(start + offset) % order.length]!]();
+      if (selected.selected) return selected.receipt;
+    }
+    return null;
   });
 }
 
