@@ -36,6 +36,7 @@ import {
 import {
   knownTerminalRankForeignOwner,
   normalizedTerminalRankIndexExpression,
+  terminalRankInventoryIndexes,
   terminalRankReferenceIndexes,
 } from "../src/terminal-rank-reference-contracts";
 import {
@@ -125,28 +126,36 @@ async function prepareRankReferenceTables(db: DB) {
     FROM result_attempts a WHERE a.id=r.current_result_attempt_id AND a.result_id=r.id AND a.sim_job_id=r.sim_job_id`);
 }
 
-/** Prepare the same scalar read contracts on the isolated PG fixtures. The
- * absent-index refusal cases run before this helper; no production DDL or
- * migration state is changed by the retention scenarios. */
-async function prepareRankReferenceIndexes(db: DB) {
-  for (const spec of terminalRankReferenceIndexes)
-    await db.execute(sql`CREATE INDEX ${sql.identifier(spec.name)} ON ${sql.identifier(spec.table)}
+/** Build indexes before updating these temp rows. A new index built over a
+ * HOT chain can have indcheckxmin set and be unusable by this transaction
+ * even when valid, ready and live. The other tables get their full shape later. */
+async function prepareRankReferenceIndexes(db: DB, phase: "beforeUpdates" | "remaining") {
+  const include = (table: string) => ["sim_jobs","progressive_worker_reports","results","result_attempts"]
+    .includes(table) === (phase === "beforeUpdates");
+  for (const spec of terminalRankReferenceIndexes.filter(spec => include(spec.table)))
+    await db.execute(sql`CREATE INDEX ${sql.identifier(spec.name)} ON pg_temp.${sql.identifier(spec.table)}
       ((${sql.raw(spec.key)})) ${spec.predicate ? sql`WHERE ${sql.raw(spec.predicate)}` : sql``}`);
-  for (const spec of preexistingRankReferenceIndexes)
-    await db.execute(sql`CREATE UNIQUE INDEX ${sql.identifier(spec.name)} ON ${sql.identifier(spec.table)}
-      (${sql.raw(spec.key)})`);
   for (const [table, columns] of Object.entries({
     sim_jobs: ["engine_job_id", "parent_job_id"],
     results: ["id", "sim_job_id", "engine_job_id", "current_result_attempt_id"],
     result_attempts: ["id", "result_id", "sim_job_id"],
     result_media: ["id", "result_id", "result_attempt_id"],
     solver_evidence_artifacts: ["id", "sim_job_id", "engine_job_id", "result_id", "result_attempt_id"],
-    field_render_cache: ["result_id"],
-    remote_asset_references: ["result_id", "result_attempt_id"],
+    field_render_cache: ["id", "result_id"],
+    remote_asset_references: ["id", "result_id", "result_attempt_id"],
+    solver_evidence_orphan_quarantines: ["id"],
+    solver_evidence_incomplete_quarantines: ["id"],
     progressive_worker_reports: ["sim_job_id"],
-  })) for (const column of columns)
-    await db.execute(sql`CREATE INDEX ${sql.identifier(`rank_fixture_${table}_${column}_idx`)}
-      ON ${sql.identifier(table)} (${sql.identifier(column)})`);
+  })) {
+    if (!include(table)) continue;
+    for (const column of columns)
+      await db.execute(sql`CREATE INDEX ${sql.identifier(`rank_fixture_${table}_${column}_idx`)}
+        ON pg_temp.${sql.identifier(table)} (${sql.identifier(column)})`);
+  }
+  if (phase === "beforeUpdates") return;
+  for (const spec of preexistingRankReferenceIndexes)
+    await db.execute(sql`CREATE UNIQUE INDEX ${sql.identifier(spec.name)} ON pg_temp.${sql.identifier(spec.table)}
+      (${sql.raw(spec.key)})`);
   for (const [table, column, disagreeingOwner] of [
     ["result_media", "storage_key", false],
     ["solver_evidence_artifacts", "storage_key", true],
@@ -155,7 +164,7 @@ async function prepareRankReferenceIndexes(db: DB) {
     ["remote_asset_references", "cached_storage_key", false],
   ] as const)
     await db.execute(sql`CREATE INDEX ${sql.identifier(`rank_fixture_${table}_${column}_path_idx`)}
-      ON ${sql.identifier(table)} (split_part(${sql.identifier(column)},'/',2))
+      ON pg_temp.${sql.identifier(table)} (split_part(${sql.identifier(column)},'/',2))
       WHERE starts_with(${sql.identifier(column)},'jobs/') ${disagreeingOwner
         ? sql`AND engine_job_id IS DISTINCT FROM split_part(${sql.identifier(column)},'/',2)` : sql``}`);
 }
@@ -1902,6 +1911,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     const db = tx as unknown as DB;
     for (const definition of tableDefinitions)
       await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+    if (!linked) await prepareRankReferenceIndexes(db,"beforeUpdates");
     await db.execute(sql`ALTER TABLE sync_sweep_promises ADD status text`);
     await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
     await insertWorkerSettings(db);
@@ -2511,9 +2521,21 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
         await db.execute(sql`DELETE FROM rank_extra_reader`);
 
+        // Remove the real reverse indexes only for these refusal cases. Restore
+        // the original indexes (and their snapshot visibility) by rollback.
+        await db.execute(sql`SAVEPOINT rank_missing_indexes`);
+        await db.execute(sql`DROP INDEX pg_temp.sim_jobs_rank_registrations_idx,
+          pg_temp.rank_fixture_progressive_worker_reports_sim_job_id_idx`);
         const readerCatalogue = "rank-catalogue:"+randomUUID(), downloadsBeforeBoundedRefusal = downloads;
         await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id)
           SELECT gen_random_uuid(),'cancelled',${readerCatalogue} FROM generate_series(1,4097)`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeBoundedRefusal);
+        const registrations = terminalRankInventoryIndexes.find(spec => spec.table === "sim_jobs")!;
+        // The old id key has the right name and membership but competes with
+        // the unfiltered primary key. It cannot prove the expression order.
+        await db.execute(sql`CREATE INDEX sim_jobs_rank_registrations_idx ON pg_temp.sim_jobs(id)
+          WHERE ${sql.raw(registrations.predicate)}`);
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
         expect(downloads).toBe(downloadsBeforeBoundedRefusal);
         await db.execute(sql`DELETE FROM sim_jobs WHERE engine_job_id=${readerCatalogue}`);
@@ -2526,7 +2548,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         const downloadsBeforeUnindexedReport = downloads;
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/progressive_worker_reports needs a reverse index/i);
         expect(downloads).toBe(downloadsBeforeUnindexedReport);
-        await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${reportOwner}`);
+        await db.execute(sql`ROLLBACK TO SAVEPOINT rank_missing_indexes`);
+        await db.execute(sql`RELEASE SAVEPOINT rank_missing_indexes`);
 
         // Even all-NULL values cannot prove absence for an over-budget,
         // unclassified FK owner. No speculative association index is trusted.
@@ -2541,7 +2564,7 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         // loading whole jobs/reports or a JSON document to discover a path.
         // Keep the earlier missing-index refusals intact, then exercise the
         // actual PostgreSQL plans with the same 4097 unrelated owners.
-        await prepareRankReferenceIndexes(db);
+        await prepareRankReferenceIndexes(db,"remaining");
         await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id,request_payload)
           SELECT gen_random_uuid(),'cancelled',${readerCatalogue},jsonb_build_object('provenance',${absoluteRank}::text)
           FROM generate_series(1,4097)`);
@@ -2560,9 +2583,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         const boundedExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
         const boundedExecute = boundedExecutor.execute, boundedDialect = new PgDialect();
         const rankQueries: Array<{text:string;params:unknown[]}> = [];
-        type RankReadPlan = {"Node Type":string;"Index Name"?:string;"Index Cond"?:string;Filter?:string;Plans?:RankReadPlan[]};
+        type RankReadPlan = {"Node Type":string;"Relation Name"?:string;"Index Name"?:string;"Index Cond"?:string;Filter?:string;Plans?:RankReadPlan[]};
         const rankPlans: Array<{text:string;plan:RankReadPlan | undefined}> = [];
         let refusedPlan: {Plan?:RankReadPlan} | undefined;
+        let targetPredicate = "";
         const boundedSpy = vi.spyOn(boundedExecutor,"execute");
         boundedSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
           const compiled = typeof query === "string" ? {sql:query,params:[]} : boundedDialect.sqlToQuery(query.getSQL());
@@ -2571,38 +2595,39 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           if (compiled.sql.startsWith("EXPLAIN (FORMAT JSON)")) {
             const [explained] = result as unknown as Array<{"QUERY PLAN":Array<{Plan?:RankReadPlan}>}>;
             rankPlans.push({text:compiled.sql,plan:explained?.["QUERY PLAN"]?.[0]?.Plan});
-            if (refusedPlan) return [{"QUERY PLAN":[refusedPlan]}];
+            if (refusedPlan && compiled.sql.includes(targetPredicate)) return [{"QUERY PLAN":[refusedPlan]}];
           }
           return result;
         }) as DB["execute"]);
         try {
           const downloadsBeforeIndexedRead = downloads;
           expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true}).catch(error => {
-            throw new Error(`${error.message}; PostgreSQL rank plans: ${JSON.stringify(rankPlans)}`,{cause:error});
+            throw new Error(`${error.message}; last PostgreSQL rank plan: ${JSON.stringify(rankPlans.at(-1))}`,{cause:error});
           }))
             .toMatchObject({terminalRanks:true,settled:false,scientificSha256:rankProof.scientificSha256,mediaSha256:rankProof.mediaSha256});
           expect(downloads).toBe(downloadsBeforeIndexedRead + 1);
           expect(rankPlans.length).toBeGreaterThan(0);
-          const largePlans = rankPlans.filter(plan => ["sim_jobs","progressive_worker_reports","field_render_cache"]
-            .some(table => plan.text.includes(`FROM "${table}" r`)));
-          for (const observed of largePlans) {
-            const scan = observed.plan?.["Node Type"] === "Limit" ? observed.plan.Plans?.[0] : observed.plan;
-            if (observed.plan?.["Node Type"] === "Limit") expect(observed.plan.Plans,observed.text).toHaveLength(1);
+          const inventories = new Set<string>();
+          for (const observed of rankPlans) {
+            const inventory = terminalRankInventoryIndexes.find(spec =>
+              observed.text.includes(`FROM "${spec.table}" r WHERE ${spec.predicate}`));
+            const table = inventory?.table ?? ["sim_jobs","progressive_worker_reports","field_render_cache"]
+              .find(table => observed.text.includes(`FROM "${table}" r`));
+            if (!table) continue;
+            expect(observed.plan?.["Node Type"],observed.text).toBe("Limit");
+            expect(observed.plan?.Plans,observed.text).toHaveLength(1);
+            const scan = observed.plan?.Plans?.[0];
             expect(["Index Scan","Index Only Scan"],JSON.stringify(observed)).toContain(scan?.["Node Type"]);
+            expect(scan?.["Relation Name"],observed.text).toBe(table);
             expect(scan?.Filter,observed.text).toBeUndefined();
             expect(scan?.Plans ?? [],observed.text).toEqual([]);
+            if (inventory) {
+              expect(observed.text).toContain(`ORDER BY ${inventory.key} LIMIT`);
+              expect(scan?.["Index Name"],JSON.stringify(observed)).toBe(inventory.name);
+              inventories.add(inventory.name);
+            } else expect(scan?.["Index Cond"],observed.text).toMatch(/\S/);
           }
-          // Whole partial inventories need their exact reviewed index, even
-          // when a full primary-key index could return the requested order.
-          for (const spec of terminalRankReferenceIndexes.filter(spec => spec.key === "id" && spec.predicate &&
-            ["sim_jobs","field_render_cache"].includes(spec.table))) {
-            const observed = rankPlans.filter(plan => plan.text.includes(`FROM "${spec.table}" r WHERE ${spec.predicate}`));
-            expect(observed.length,spec.name).toBeGreaterThan(0);
-            for (const entry of observed) {
-              const scan = entry.plan?.["Node Type"] === "Limit" ? entry.plan.Plans?.[0] : entry.plan;
-              expect(scan?.["Index Name"],JSON.stringify(entry)).toBe(spec.name);
-            }
-          }
+          expect(inventories).toEqual(new Set(terminalRankInventoryIndexes.map(spec => spec.name)));
           expect(rankQueries.some(query => query.text.includes('FROM "sim_jobs" r') && query.params.includes(4097))).toBe(true);
           expect(rankQueries.some(query => query.text.includes('FROM "progressive_worker_reports" r') && query.params.includes(4097))).toBe(true);
           expect(rankQueries.some(query => query.text.includes('FROM "field_render_cache" r') && query.params.includes(4097))).toBe(true);
@@ -2611,15 +2636,20 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           // A real prepared catalogue cannot excuse an incomplete, filtered,
           // wrong-index or bitmap plan. All must refuse in preflight, before
           // cold evidence is downloaded or native removal can be attempted.
+          const limited = (scan: RankReadPlan) => ({Plan:{"Node Type":"Limit",Plans:[scan]}});
+          const primary = {"Node Type":"Index Scan","Relation Name":"sim_jobs","Index Name":"sim_jobs_pkey"};
+          const keyed = {...primary,"Index Cond":"id = $1"};
           const refusedPlans: Array<{Plan?:RankReadPlan}> = [
             {},
             {Plan:{"Node Type":"Limit",Plans:[]}},
-            {Plan:{"Node Type":"Seq Scan"}},
-            {Plan:{"Node Type":"Index Scan","Index Name":"sim_jobs_pkey","Index Cond":"id = $1",Filter:"strip_report IS NOT NULL"}},
-            {Plan:{"Node Type":"Index Scan","Index Name":"sim_jobs_pkey"}},
-            {Plan:{"Node Type":"Index Scan","Index Name":"unreviewed_index","Index Cond":"id = $1"}},
-            {Plan:{"Node Type":"Bitmap Heap Scan",Plans:[{"Node Type":"Bitmap Index Scan","Index Name":"sim_jobs_pkey","Index Cond":"id = $1"}]}},
-            {Plan:{"Node Type":"Sort",Plans:[{"Node Type":"Index Scan","Index Name":"sim_jobs_pkey","Index Cond":"id = $1"}]}},
+            {Plan:keyed},
+            limited({...keyed,"Node Type":"Seq Scan"}),
+            limited({...keyed,Filter:"strip_report IS NOT NULL"}),
+            limited(primary),
+            limited({...keyed,"Index Name":"unreviewed_index"}),
+            limited({...keyed,"Relation Name":"other_jobs"}),
+            limited({"Node Type":"Bitmap Heap Scan",Plans:[{...keyed,"Node Type":"Bitmap Index Scan"}]}),
+            limited({"Node Type":"Sort",Plans:[keyed]}),
           ];
           for (const candidate of refusedPlans) {
             refusedPlan = candidate;
@@ -2630,6 +2660,15 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
             expect(rankQueries.slice(queriesBeforeRefusal).map(query => query.text.startsWith("EXPLAIN (FORMAT JSON)")))
               .toEqual([true]);
           }
+          // Let the real single-job lookup through, then replay the filtered
+          // primary-key plan from the registration query with a large heap.
+          targetPredicate = registrations.predicate;
+          refusedPlan = limited({...primary,Filter:targetPredicate});
+          const beforeFiltered = downloads, queriesBeforeFiltered = rankQueries.length;
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+          expect(downloads).toBe(beforeFiltered);
+          expect(rankQueries.slice(queriesBeforeFiltered).filter(query => query.text.includes(targetPredicate))
+            .map(query => query.text.startsWith("EXPLAIN (FORMAT JSON)"))).toEqual([true]);
           refusedPlan = undefined;
         } finally {
           boundedSpy.mockRestore();
@@ -2642,8 +2681,9 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
 
         // A valid but differently filtered index cannot borrow the reviewed
         // partial-index proof. Stale statistics cannot make a large heap small.
-        await db.execute(sql`DROP INDEX field_render_cache_rank_read_path_idx`);
-        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON field_render_cache(id)
+        const renderIndex = terminalRankInventoryIndexes.find(spec => spec.table === "field_render_cache")!;
+        await db.execute(sql`DROP INDEX pg_temp.field_render_cache_rank_read_path_idx`);
+        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON pg_temp.field_render_cache ((${sql.raw(renderIndex.key)}))
           WHERE storage_key ~ 'processor'`);
         await db.execute(sql`INSERT INTO field_render_cache(id,storage_key)
           SELECT gen_random_uuid(),${foreignPath} FROM generate_series(1,4097)`);
@@ -2651,10 +2691,9 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/field_render_cache needs a reverse index/i);
         expect(downloads).toBe(downloadsBeforeWrongIndex);
         await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${foreignPath}`);
-        await db.execute(sql`DROP INDEX field_render_cache_rank_read_path_idx`);
-        const renderIndex = terminalRankReferenceIndexes.find(spec => spec.name === "field_render_cache_rank_read_path_idx")!;
-        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON field_render_cache(id)
-          WHERE ${sql.raw(renderIndex.predicate!)}`);
+        await db.execute(sql`DROP INDEX pg_temp.field_render_cache_rank_read_path_idx`);
+        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON pg_temp.field_render_cache ((${sql.raw(renderIndex.key)}))
+          WHERE ${sql.raw(renderIndex.predicate)}`);
 
         const budgetPath = `jobs/${foreignOwner}/cases/foil/transient_a0/processor7/0/U`;
         await db.execute(sql`INSERT INTO field_render_cache(id,storage_key)

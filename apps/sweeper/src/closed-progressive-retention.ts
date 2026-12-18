@@ -16,9 +16,9 @@ import { sql, type SQL } from "drizzle-orm";
 import {
   knownTerminalRankForeignOwner,
   normalizedTerminalRankIndexExpression,
+  terminalRankInventoryIndexes,
   terminalRankPathReaders,
   terminalRankReferenceIndexes,
-  terminalRankRegistrationPredicate,
 } from "./terminal-rank-reference-contracts";
 import { configuredControlPlaneToken } from "./config";
 import {
@@ -1553,7 +1553,7 @@ function checkPostCloseRankPlan(plan: ClosedPostCloseRankScratchResponse, id: st
     throw Error("Post-close rank removal is incomplete");
 }
 
-type RankReferenceArm = { where: SQL; index?: string; predicate?: string; partialInventory?: boolean };
+type RankReferenceArm = { where: SQL; index?: string; predicate?: string; wholeInventory?: boolean };
 type RankReferenceRow = Record<string, unknown>;
 
 /** These are proof budgets, never truncation/acceptance limits. A missing
@@ -1591,10 +1591,9 @@ function terminalRankReferenceReader(db: DB, lock: boolean) {
     }
     const matches = (arm: RankReferenceArm) => indexes!.filter(index => arm.index &&
       normalized(index.key) === normalized(arm.index) &&
-      (arm.partialInventory
-        ? index.predicate !== null && normalized(index.predicate) === normalized(arm.predicate ?? "")
-        : index.predicate === null || normalized(index.predicate) === normalized(arm.predicate ?? "") ||
-          normalized(index.predicate) === normalized(arm.index + " IS NOT NULL")));
+      (arm.predicate !== undefined
+        ? index.predicate !== null && normalized(index.predicate) === normalized(arm.predicate)
+        : index.predicate === null || normalized(index.predicate) === normalized(arm.index + " IS NOT NULL")));
     let boundedRelation = arms.some(arm => !matches(arm).length);
     if (boundedRelation) await small(table);
     const identify = async () => {
@@ -1615,15 +1614,14 @@ function terminalRankReferenceReader(db: DB, lock: boolean) {
           const [planned] = await db.execute(sql`EXPLAIN (FORMAT JSON) ${query}`);
           const plan = (planned?.["QUERY PLAN"] as Array<{Plan?: Record<string,unknown>}> | undefined)?.[0]?.Plan;
           const allowed = new Set(matches(arm).map(index => index.name));
-          const boundedPlan = (node: Record<string,unknown> | undefined): boolean => {
-            if (!node) return false;
-            const children = node.Plans as Array<Record<string,unknown>> | undefined;
-            if (node["Node Type"] === "Limit" && children?.length === 1) return boundedPlan(children[0]);
-            return (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
-              allowed.has(String(node["Index Name"])) && node.Filter === undefined && !children?.length &&
-              (arm.partialInventory || node["Index Cond"] !== undefined);
-          };
-          if (!boundedPlan(plan)) {
+          // Only a whole, exact partial inventory can stream without a search
+          // condition. Even a partial jobs/ path index needs the job equality.
+          const scan = plan?.["Node Type"] === "Limit" && Array.isArray(plan.Plans) && plan.Plans.length === 1
+            ? plan.Plans[0] as Record<string,unknown> | undefined : undefined;
+          if (!scan || (scan["Node Type"] !== "Index Scan" && scan["Node Type"] !== "Index Only Scan") ||
+              scan["Relation Name"] !== table || !allowed.has(String(scan["Index Name"])) ||
+              scan.Filter !== undefined || scan.Plans !== undefined ||
+              (!arm.wholeInventory && (typeof scan["Index Cond"] !== "string" || !scan["Index Cond"].trim()))) {
             await small(table);
             boundedRelation = true;
           }
@@ -1712,12 +1710,16 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
     ? [{where:sql`r.${sql.identifier(column)} IN (${sql.join([...new Set(items)].map(value => sql`${value}::uuid`),sql`, `)})`,index:column}] : [];
   const job = (column = "sim_job_id") => by(column, [id]);
   const engine = (column = "engine_job_id"): RankReferenceArm => ({where:sql`r.${sql.identifier(column)}=${id}`,index:column});
+  const inventory = (table: string): RankReferenceArm => {
+    const spec = terminalRankInventoryIndexes.find(index => index.table === table);
+    if (!spec) throw Error(`Missing terminal-rank inventory contract for ${table}`);
+    return {where:sql.raw(spec.predicate),index:spec.key,predicate:spec.predicate,wholeInventory:true};
+  };
   const absolute = (column: string, disagreeingOwner = false): RankReferenceArm => ({
     where:sql`starts_with(r.${sql.identifier(column)},'jobs/') AND split_part(r.${sql.identifier(column)},'/',2)=${id}
       ${disagreeingOwner ? sql`AND r.engine_job_id IS DISTINCT FROM split_part(r.${sql.identifier(column)},'/',2)` : sql``}`,
     index:`split_part(${column},'/',2)`,
     predicate:`starts_with(${column},'jobs/')${disagreeingOwner ? ` AND engine_job_id IS DISTINCT FROM split_part(${column},'/',2)` : ""}`,
-    partialInventory:true,
   });
   const root = `jobs/${id}/`;
   let visited = 0;
@@ -1787,7 +1789,7 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
   const readers = await scopedRead("sim_jobs", {
     ...fields("id"), processor:sql`r.strip_report->'closedProcessorFileRead'`,
     working:sql`r.strip_report->'closedWorkingFileRead'`, registered:sql`r.strip_report->'processorRegistered'`,
-  }, [...job("id"), {where:sql.raw(terminalRankRegistrationPredicate),index:"id",predicate:terminalRankRegistrationPredicate,partialInventory:true}]);
+  }, [...job("id"), inventory("sim_jobs")]);
   const nonempty = (value: unknown) => value != null && canonicalAnalysisJson(value) !== "{}";
   for (const row of readers) {
     const own = row.id === id;
@@ -1988,7 +1990,6 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
   // contain 'processor' or '%'. The exact partial predicate is checked against
   // a valid/ready/live index before inspecting its bounded candidate tuples.
   for (const contract of terminalRankPathReaders) {
-    const index = terminalRankReferenceIndexes.find(index => index.table === contract.table && index.predicate)!;
     const ownership = contract.table === "solver_evidence_artifacts"
       ? fields("id","result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug")
       : contract.table === "result_media" || contract.table === "remote_asset_references"
@@ -1996,9 +1997,7 @@ async function inspectTerminalRankReferences(db: DB, id: string, prefixes: strin
         : contract.table === "field_render_cache" ? fields("id","result_id")
             : fields("id","sim_job_id","engine_job_id","engine_case_slug");
     const paths = Object.fromEntries(Object.entries(contract.paths).map(([name, expression]) => [name,sql.raw(expression)]));
-    const rows = await scopedRead(contract.table,{...ownership,...paths},[
-      {where:sql.raw(index.predicate!),index:index.key,predicate:index.predicate,partialInventory:true},
-    ]);
+    const rows = await scopedRead(contract.table,{...ownership,...paths},[inventory(contract.table)]);
     check(rows,Object.keys(paths),row => relativeOwner(row) || row.engine_job_id === id || exact(row));
   }
 }

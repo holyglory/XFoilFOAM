@@ -6,17 +6,17 @@
  * They do not independently authorize a local file read.
  */
 export const terminalRankPathReaders = [
-  { table: "result_media", key: "id", paths: { storage_key: "storage_key", engine_url: "engine_url" } },
-  { table: "solver_evidence_artifacts", key: "id", paths: {
+  { table: "result_media", paths: { storage_key: "storage_key", engine_url: "engine_url" } },
+  { table: "solver_evidence_artifacts", paths: {
     storage_key: "storage_key", engine_url: "engine_url", evidence_base: "metadata ->> 'evidenceBase'",
   } },
-  { table: "field_render_cache", key: "id", paths: { storage_key: "storage_key", engine_url: "engine_url" } },
-  { table: "remote_asset_references", key: "id", paths: {
+  { table: "field_render_cache", paths: { storage_key: "storage_key", engine_url: "engine_url" } },
+  { table: "remote_asset_references", paths: {
     local_storage_key: "local_storage_key", cached_storage_key: "cached_storage_key",
     remote_download_url: "remote_download_url", remote_render_url: "remote_render_url",
   } },
-  { table: "solver_evidence_orphan_quarantines", key: "id", paths: { evidence_path: "evidence_path" } },
-  { table: "solver_evidence_incomplete_quarantines", key: "id", paths: { evidence_path: "evidence_path" } },
+  { table: "solver_evidence_orphan_quarantines", paths: { evidence_path: "evidence_path" } },
+  { table: "solver_evidence_incomplete_quarantines", paths: { evidence_path: "evidence_path" } },
 ] as const;
 
 export const terminalRankRegistrationPredicate =
@@ -33,17 +33,26 @@ export const normalizedTerminalRankIndexExpression = (value: string) => value.sp
     ? /^"[a-z_][a-z0-9_]*"$/.test(part) ? part.slice(1,-1) : part
     : part.replace(/::text\[\]|::text\b|[\s()]/g, "")).join("");
 
+// The immutable 16-byte UUID representation gives these partial inventories
+// an order that a full primary-key scan with a residual filter cannot supply.
+// The predicate alone decides membership, including rows with a null id.
+const inventoryKey = "uuid_send(id)";
+
 /** A path into a processor directory contains the literal processor component
  * or an escape. Index only those scalar path fields, including foreign and
  * dangling owners. Never serialize a payload/metadata document to find paths.
  * Canonical jobs/<id>/ lookups additionally retain migration 0252's indexes.
  */
-export const terminalRankReferenceIndexes: readonly TerminalRankIndex[] = [
-  ...terminalRankPathReaders.map(({ table, key, paths }) => ({
-    table, key, name: `${table}_rank_read_path_idx`,
+export const terminalRankInventoryIndexes = [
+  ...terminalRankPathReaders.map(({ table, paths }) => ({
+    table, key: inventoryKey, name: `${table}_rank_read_path_idx`,
     predicate: Object.values(paths).map(path => `(${path}) ~ '(processor|%)'::text`).join(" OR "),
   })),
-  { table: "sim_jobs", name: "sim_jobs_rank_registrations_idx", key: "id", predicate: terminalRankRegistrationPredicate },
+  { table: "sim_jobs", name: "sim_jobs_rank_registrations_idx", key: inventoryKey, predicate: terminalRankRegistrationPredicate },
+] as const;
+
+export const terminalRankReferenceIndexes: readonly TerminalRankIndex[] = [
+  ...terminalRankInventoryIndexes,
   ...["engineRequest", "remoteProgressiveExecution"].map((kind, i) => {
     const source = `request_payload #>> '{${kind === "engineRequest" ? "engineRequest" : "remoteProgressiveExecution,request"},continue_from,engine_job_id}'::text[]`;
     // Both terminal-rank entry points require a canonical 36-byte UUID. This

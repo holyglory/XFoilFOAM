@@ -27,21 +27,23 @@ BEGIN
     set_config('lock_timeout',CASE WHEN prior_lock_timeout::interval > interval '0'
       AND prior_lock_timeout::interval < interval '5 seconds' THEN prior_lock_timeout ELSE '5s' END,true);
   -- Preflight every contract before creating any public index.
+  -- Whole inventories order by uuid_send(id) so only the partial indexes
+  -- provide that order directly. Keep their exact membership predicates.
   FOR spec IN SELECT * FROM (VALUES
-      ('result_media_rank_read_path_idx','result_media',$ddl$CREATE INDEX result_media_rank_read_path_idx ON public.result_media USING btree (id)
+      ('result_media_rank_read_path_idx','result_media',$ddl$CREATE INDEX result_media_rank_read_path_idx ON public.result_media USING btree ((uuid_send(id)))
   WHERE (storage_key) ~ '(processor|%)'::text OR (engine_url) ~ '(processor|%)'::text$ddl$),
-      ('solver_evidence_artifacts_rank_read_path_idx','solver_evidence_artifacts',$ddl$CREATE INDEX solver_evidence_artifacts_rank_read_path_idx ON public.solver_evidence_artifacts USING btree (id)
+      ('solver_evidence_artifacts_rank_read_path_idx','solver_evidence_artifacts',$ddl$CREATE INDEX solver_evidence_artifacts_rank_read_path_idx ON public.solver_evidence_artifacts USING btree ((uuid_send(id)))
   WHERE (storage_key) ~ '(processor|%)'::text OR (engine_url) ~ '(processor|%)'::text OR (metadata ->> 'evidenceBase') ~ '(processor|%)'::text$ddl$),
-      ('field_render_cache_rank_read_path_idx','field_render_cache',$ddl$CREATE INDEX field_render_cache_rank_read_path_idx ON public.field_render_cache USING btree (id)
+      ('field_render_cache_rank_read_path_idx','field_render_cache',$ddl$CREATE INDEX field_render_cache_rank_read_path_idx ON public.field_render_cache USING btree ((uuid_send(id)))
   WHERE (storage_key) ~ '(processor|%)'::text OR (engine_url) ~ '(processor|%)'::text$ddl$),
-      ('remote_asset_references_rank_read_path_idx','remote_asset_references',$ddl$CREATE INDEX remote_asset_references_rank_read_path_idx ON public.remote_asset_references USING btree (id)
+      ('remote_asset_references_rank_read_path_idx','remote_asset_references',$ddl$CREATE INDEX remote_asset_references_rank_read_path_idx ON public.remote_asset_references USING btree ((uuid_send(id)))
   WHERE (local_storage_key) ~ '(processor|%)'::text OR (cached_storage_key) ~ '(processor|%)'::text
     OR (remote_download_url) ~ '(processor|%)'::text OR (remote_render_url) ~ '(processor|%)'::text$ddl$),
-      ('solver_evidence_orphan_quarantines_rank_read_path_idx','solver_evidence_orphan_quarantines',$ddl$CREATE INDEX solver_evidence_orphan_quarantines_rank_read_path_idx ON public.solver_evidence_orphan_quarantines USING btree (id)
+      ('solver_evidence_orphan_quarantines_rank_read_path_idx','solver_evidence_orphan_quarantines',$ddl$CREATE INDEX solver_evidence_orphan_quarantines_rank_read_path_idx ON public.solver_evidence_orphan_quarantines USING btree ((uuid_send(id)))
   WHERE (evidence_path) ~ '(processor|%)'::text$ddl$),
-      ('solver_evidence_incomplete_quarantines_rank_read_path_idx','solver_evidence_incomplete_quarantines',$ddl$CREATE INDEX solver_evidence_incomplete_quarantines_rank_read_path_idx ON public.solver_evidence_incomplete_quarantines USING btree (id)
+      ('solver_evidence_incomplete_quarantines_rank_read_path_idx','solver_evidence_incomplete_quarantines',$ddl$CREATE INDEX solver_evidence_incomplete_quarantines_rank_read_path_idx ON public.solver_evidence_incomplete_quarantines USING btree ((uuid_send(id)))
   WHERE (evidence_path) ~ '(processor|%)'::text$ddl$),
-      ('sim_jobs_rank_registrations_idx','sim_jobs',$ddl$CREATE INDEX sim_jobs_rank_registrations_idx ON public.sim_jobs USING btree (id)
+      ('sim_jobs_rank_registrations_idx','sim_jobs',$ddl$CREATE INDEX sim_jobs_rank_registrations_idx ON public.sim_jobs USING btree ((uuid_send(id)))
   WHERE strip_report ?| ARRAY['closedProcessorFileRead'::text, 'closedWorkingFileRead'::text, 'processorRegistered'::text]$ddl$),
       ('sim_jobs_rank_continuation_0_idx','sim_jobs',$ddl$CREATE INDEX sim_jobs_rank_continuation_0_idx ON public.sim_jobs USING btree ((CASE WHEN octet_length(request_payload #>> '{engineRequest,continue_from,engine_job_id}'::text[]) <= 36 THEN request_payload #>> '{engineRequest,continue_from,engine_job_id}'::text[] ELSE NULL::text END))
   WHERE (CASE WHEN octet_length(request_payload #>> '{engineRequest,continue_from,engine_job_id}'::text[]) <= 36 THEN request_payload #>> '{engineRequest,continue_from,engine_job_id}'::text[] ELSE NULL::text END) IS NOT NULL$ddl$),
