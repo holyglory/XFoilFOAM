@@ -6514,7 +6514,6 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
         _write_json(fence / f".submission-{name}.json", {"state": name, "execution_id": job})
     _write(fence / ".submission.lock", b"")
     _write(root / ".execute.lock", b"")
-    _write(root / ".publication.lock", b"")
     _write_json(root / "request.json", {"execution_id": job})
     _write_json(root / "status.json", {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 1})
     mesh = root / "meshes" / "real" / "constant" / "polyMesh"
@@ -6558,6 +6557,7 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
         m["retire"](*args, False, None, dict(sibling, files=5))
     marker.unlink()
     plan = check()
+    assert not (root / ".publication.lock").exists()
     original = manifest.read_bytes()
     manifest.write_bytes(b"{}")
     with pytest.raises(ValueError, match="match cloud"):
@@ -6568,6 +6568,18 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
         check(True, plan["plan"])
     assert extra.is_file() and manifest.is_file()
     extra.unlink()
+    with pytest.raises(ValueError, match="workspace changed"):
+        check(True, plan["plan"])
+    publication = _write(root / ".publication.lock", b"")
+    with publication.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            check(True, plan["plan"])
+    publication.unlink()
+    (root / ".execute.lock").unlink()
+    with pytest.raises(FileNotFoundError):
+        check(True, plan["plan"])
+    _write(root / ".execute.lock", b"")
     with pytest.raises(ValueError, match="workspace changed"):
         check(True, plan["plan"])
     current = check()

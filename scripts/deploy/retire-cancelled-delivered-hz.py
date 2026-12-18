@@ -522,6 +522,15 @@ def save_journal(journal, receipt):
     N["sync_directory"](journal.parent)
 
 
+def lock_stat(path):
+    try:
+        value = path.lstat()
+    except FileNotFoundError:
+        require(False, "lock changed")
+    require(stat.S_ISREG(value.st_mode) and value.st_nlink == 1, "lock changed")
+    return value
+
+
 def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None):
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
@@ -542,8 +551,17 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             owner = root.lstat()
             require(not os.path.lexists(stage) and root.resolve(strict=True) == root and root.is_dir()
                     and owner.st_dev == sub.stat().st_dev, "unsafe owner")
-            for name in (".execute.lock", ".publication.lock"):
-                locks.enter_context(N["locked"](root / name))
+            owned_locks = {}
+            def own_lock(name):
+                path = root / name
+                locks.enter_context(N["locked"](path))
+                owned_locks[name] = lock_stat(path)
+
+            own_lock(".execute.lock")
+            publication = root / ".publication.lock"
+            publication_absent = not os.path.lexists(publication)
+            if not publication_absent:
+                own_lock(".publication.lock")
             state = read(root / "status.json", job)
             require(state["state"] == engine and state["active_pids"] == [] and state["completed_cases"] == len(points),
                     "unsettled engine")
@@ -563,16 +581,31 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             plan = inventory(root, folders)
             info = {"version": 1, "basis": RELEASE, "job": job, "authority": source, **plan}
             info["plan"] = digest(info)
+            if publication_absent:
+                require(not os.path.lexists(publication), "workspace changed")
             require(current is None or current == info, "changed workspace")
             current = info
+            def verify_locks(directory):
+                for name, before in owned_locks.items():
+                    require(os.path.samestat(before, lock_stat(directory / name)), "lock changed")
+
+            verify_locks(root)
             require(os.path.samestat(owner, root.lstat()) and lease(), "lost worker ownership")
             if not apply:
                 return current
             require(current["plan"] == expected, "workspace changed since preview")
+            if publication_absent:
+                fd = os.open(publication, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                os.close(fd)
+                own_lock(".publication.lock")
+                verify_locks(root)
+                require(os.path.samestat(owner, root.lstat()) and lease(), "lost worker ownership")
             if not os.path.lexists(journal):
                 save_journal(journal, current)
+            verify_locks(root)
             N["detach"](root, stage)
             require(os.path.samestat(owner, stage.lstat()), "detached owner")
+            verify_locks(stage)
         require(current is not None, "absent or previously retired")
         if not apply:
             return current
