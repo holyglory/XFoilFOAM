@@ -248,7 +248,7 @@ def test_obsolete_shared_attempt_cli_rolls_back_then_removes_only_the_old_leaf(
     "cascade", "set-null", "restrict", "composite", "metadata-child", "accepted", "writer", "job-scope",
     "wrong-digest", "wrong-seal", "authentication", "concurrent-selection", "hub-attempt", "hub-selection",
     "substituted-roster", "forged-parent", "forged-source", "duplicate-attempt", "noncanonical-json",
-    "historical-archive", "historical-parent"])
+    "historical-archive", "historical-parent", "point-current", "point-prior"])
 def test_obsolete_shared_attempt_cli_refuses_changed_or_referenced_rows(
     obsolete_attempt_peer, monkeypatch, capsys, fault,
 ):
@@ -305,6 +305,14 @@ def test_obsolete_shared_attempt_cli_refuses_changed_or_referenced_rows(
     elif fault in ("historical-archive", "historical-parent"):
         p["historical"].append(["attempt", "f", p["sibling"], rid,
             aid if fault == "historical-archive" else "", p["job"], *([""] * 11)])
+    elif fault in ("point-current", "point-prior"):
+        p["historical"].append(["point", "f", p["sibling"], rid,
+            aid if fault == "point-prior" else p["sibling"], p["job"], *([""] * 11)])
+        # Never let a point archive on one parent block an unrelated parent.
+        others = dict(p["roster"])
+        others[p["job"]] = (p["job"], p["job"], rid, p["job"])
+        others[p["fresh"]] = (p["fresh"], p["job"], p["fresh"], p["job"])
+        assert set(p["module"]["unarchived_stale_rows"](others, p["historical"])) == {p["fresh"]}
     elif fault == "hub-attempt":
         sql(f"INSERT INTO hz_retirement_test_hub.result_attempts SELECT * FROM result_attempts WHERE id='{aid}'")
     elif fault == "hub-selection":

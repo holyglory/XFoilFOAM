@@ -59,9 +59,11 @@ def unarchived_stale_rows(roster, history):
         if row[1] == "t":
             continue
         kind, exclusive, archive, result, attempt, job = row[:6]
-        require(exclusive == "f" and kind in ("force", "attempt") and uuid(archive)
+        require(exclusive == "f" and kind in ("force", "attempt", "point") and uuid(archive)
                 and result in parents, "unknown shared archive provenance")
-        if attempt in roster and roster[attempt][1:3] == (job, result):
+        # A point history was joined through results.sim_job_id. It can name
+        # a later attempt, so it only proves ownership at the parent level.
+        if kind != "point" and attempt in roster and roster[attempt][1:3] == (job, result):
             archived.add(attempt)
         else:
             ambiguous.add(result)
