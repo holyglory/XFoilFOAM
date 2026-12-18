@@ -175,9 +175,10 @@ def run_session(reader: BinaryIO, writer: BinaryIO) -> dict:
             _require(_exact(ack, local_peer._ACK_FIELDS) and type(ack["plan"]) is dict)
             arguments = _arguments(settings, ack["scope"], ack["scopeSha256"])
             calls = 0
+            authorized_result = None
 
             def authorize(acknowledgement: dict, summary: dict) -> bool:
-                nonlocal calls
+                nonlocal calls, authorized_result
                 _require(calls == 0)
                 calls += 1
                 challenge = secrets.token_hex(32)
@@ -189,6 +190,14 @@ def run_session(reader: BinaryIO, writer: BinaryIO) -> dict:
                 reply = _receive(reader, key, nonce=nonce, method="authorized")
                 _require(_exact(reply["body"], "acknowledgement summary challenge")
                          and _canonical(reply["body"]) == expected)
+                # Verify authorizes the current empty-set digest while retaining
+                # the completed removal's digest in originalPlanSha256. Apply
+                # alone changes the authorized plan into a removal result.
+                authorized_result = _canonical(
+                    {**details["summary"], "state": "removed",
+                     "removedBytes": details["summary"]["duplicateBytes"]}
+                    if method == "apply" else details["summary"]
+                )
                 return True
 
             result = local_peer.held_local_peer(
@@ -196,7 +205,8 @@ def run_session(reader: BinaryIO, writer: BinaryIO) -> dict:
                 acknowledgement=ack, callback=authorize,
             )
             _require(calls == 1 and _exact(result, local_peer._PLAN_FIELDS + " witness"
-                                          + (" originalPlanSha256" if method == "verify" else "")))
+                                          + (" originalPlanSha256" if method == "verify" else ""))
+                     and _canonical(result) == authorized_result)
             _send(writer, key, nonce, "applied" if method == "apply" else "verified", {"result": result})
         return result
     except Exception:

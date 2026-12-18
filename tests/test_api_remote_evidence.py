@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import json
+import base64
 import hashlib
 import hmac
 import importlib.util
 import io
+import json
 import shutil
+import time
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
@@ -101,10 +103,16 @@ def _expected_pointer_params(pointer: dict[str, object]) -> dict[str, object]:
 
 
 @pytest.fixture
-def held_client(monkeypatch) -> tuple[TestClient, object]:
+def held_client(monkeypatch, tmp_path) -> tuple[TestClient, object]:
+    from airfoilfoam import held_raw_restore
+
     settings = api_main.get_settings().model_copy(
-        update={"control_plane_token": HELD_CONTROL_TOKEN}
+        update={"control_plane_token": HELD_CONTROL_TOKEN, "data_dir": tmp_path / "data"}
     )
+    temporary_directory = held_raw_restore.tempfile.TemporaryDirectory
+    monkeypatch.setattr(held_raw_restore, "tempfile", SimpleNamespace(
+        TemporaryDirectory=lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs),
+    ))
     monkeypatch.setattr(api_main, "get_settings", lambda: settings)
     with TestClient(api_main.create_app()) as local_client:
         yield local_client, settings
@@ -722,7 +730,10 @@ def held_session_case(held_peer_case, held_client, monkeypatch):
             if frame["method"] == "authorize":
                 self.input = io.BytesIO(self.answer(frame))
 
-    return {**held_peer_case, "session": session, "pipe": Pipe}
+    # The HTTP connection closes over this exact mapping. Keep later readback
+    # faults and operator extensions attached to the real reader fixture.
+    held_peer_case.update(session=session, pipe=Pipe)
+    return held_peer_case
 
 
 def _held_session_plan(case, *, nonce="c" * 64):
@@ -751,14 +762,12 @@ def test_held_session_proof_apply_and_saved_complete_verify_use_exact_locked_pee
     _held_peer_survivors(case)
     ack = _held_peer_ack(case, proof)
     challenges = []
+    expected_verification = None
 
     def authorize(frame):
         assert frame["body"]["acknowledgement"] == ack
         summary = frame["body"]["summary"]
-        assert summary == (proof if not ack["complete"] else {
-            **proof, "state": "verified", "duplicateBytes": 0, "duplicateCount": 0,
-            "removedBytes": 0, "originalPlanSha256": proof["planSha256"],
-        })
+        assert summary == (expected_verification if ack["complete"] else proof)
         challenge = frame["body"]["challenge"]
         assert len(challenge) == 64 and all(character in "0123456789abcdef" for character in challenge)
         assert challenge not in challenges and challenge != frame["nonce"]
@@ -780,12 +789,18 @@ def test_held_session_proof_apply_and_saved_complete_verify_use_exact_locked_pee
     marker = case["marker_path"].read_bytes()
     ack.update(state="complete", complete=True,
                result={key: value for key, value in removed.items() if key != "witness"})
+    # Authenticate the remaining empty set independently; its digest describes
+    # current filesystem identities, not the original nonempty removal plan.
+    empty = case["peer"].guard.held.held_unpacked(**case["arguments"], verify_only=True)
+    assert empty["state"] == "verified" and empty["scopeSha256"] == proof["scopeSha256"]
+    assert empty["duplicateBytes"] == empty["duplicateCount"] == empty["removedBytes"] == 0
+    assert empty["planSha256"] != proof["planSha256"]
+    expected_verification = {**empty, "witness": proof["witness"], "originalPlanSha256": proof["planSha256"]}
     paths = [case["root"], *case["root"].rglob("*")]
     snapshot = {path: case["peer"].guard.held._identity(path.lstat()) for path in paths}
     verifying = case["pipe"]("verify", {"acknowledgement": ack}, nonce="e" * 64, answer=authorize)
     verified = case["session"].run_session(verifying, verifying)
-    assert verified == {**proof, "state": "verified", "duplicateBytes": 0, "duplicateCount": 0,
-                        "removedBytes": 0, "originalPlanSha256": proof["planSha256"]}
+    assert verified == expected_verification
     assert [frame["method"] for frame in verifying.frames] == ["authorize", "verified"]
     assert verifying.frames[-1]["body"] == {"result": verified}
     assert all(frame["nonce"] == "e" * 64 for frame in verifying.frames)
@@ -800,6 +815,41 @@ def test_held_session_proof_apply_and_saved_complete_verify_use_exact_locked_pee
         assert case["scope"]["source"]["token"] not in json.dumps(result)
     output = capsys.readouterr()
     assert not output.out and not output.err
+    _held_peer_survivors(case, expanded=False)
+
+
+@pytest.mark.parametrize("mode", ["apply", "verify"])
+@pytest.mark.parametrize("fault", ["state", "current-plan", "removed-type", "witness"])
+def test_held_session_refuses_result_drift_after_exact_authorization(held_session_case, mode, fault, monkeypatch):
+    case = held_session_case
+    proof, _ = _held_session_plan(case)
+    ack = _held_peer_ack(case, proof)
+    if mode == "verify":
+        applying = case["pipe"]("apply", {"acknowledgement": ack})
+        removed = case["session"].run_session(applying, applying)
+        ack.update(state="complete", complete=True,
+                   result={key: value for key, value in removed.items() if key != "witness"})
+    native = case["peer"].held_local_peer
+
+    def changed(**arguments):
+        result = native(**arguments)
+        if fault == "state":
+            result["state"] = "verified" if mode == "apply" else "removed"
+        elif fault == "current-plan":
+            result["planSha256"] = proof["planSha256"] if mode == "verify" else "0" * 64
+        elif fault == "removed-type":
+            result["removedBytes"] = True if mode == "apply" else False
+        else:
+            result["witness"][0]["sha256"] = "0" * 64
+        return result
+
+    monkeypatch.setattr(case["peer"], "held_local_peer", changed)
+    pipe = case["pipe"](mode, {"acknowledgement": ack})
+    with pytest.raises(case["session"].HeldSessionRefused):
+        case["session"].run_session(pipe, pipe)
+    assert [frame["method"] for frame in pipe.frames] == ["authorize"]
+    assert case["marker_path"].exists()
+    assert ack["complete"] is (mode == "verify")
     _held_peer_survivors(case, expanded=False)
 
 
@@ -992,9 +1042,11 @@ def test_held_session_interruption_cannot_replay_or_verify_incomplete_custody(he
     case = held_session_case
     proof, _ = _held_session_plan(case)
     ack = _held_peer_ack(case, proof)
+    corrupted = []
 
     def tamper(phase, packet):
         if phase == "after":
+            corrupted.append(phase)
             packet["body"] = b"x" * len(packet["body"])
 
     case["tamper"] = tamper if fault == "readback" else None
@@ -1010,17 +1062,71 @@ def test_held_session_interruption_cannot_replay_or_verify_incomplete_custody(he
         monkeypatch.setattr(pipe, "write", write)
     with pytest.raises(case["session"].HeldSessionRefused):
         case["session"].run_session(pipe, pipe)
+    assert corrupted == (["after"] if fault == "readback" else [])
+    assert [phase for phase, _ in case["requests"]] == (
+        ["original"] * 4 + ["before"] * 2 + ["after"] * (1 if fault == "readback" else 2))
     assert [frame["method"] for frame in pipe.frames] == ["authorize"]
     assert case["marker_path"].exists()
     marker = case["marker_path"].read_bytes()
     _held_peer_survivors(case, expanded=False)
+    requests = list(case["requests"])
     for method in ("apply", "verify"):
         retry = case["pipe"](method, {"acknowledgement": ack}, nonce="f" * 64)
         with pytest.raises(case["session"].HeldSessionRefused):
             case["session"].run_session(retry, retry)
         assert not retry.frames
+        assert case["requests"] == requests
         assert case["marker_path"].read_bytes() == marker
         _held_peer_survivors(case, expanded=False)
+
+
+@pytest.mark.parametrize("fault", ["readback", "terminal-write"])
+def test_held_session_interrupted_verify_preserves_saved_complete_custody(held_session_case, fault, monkeypatch):
+    case = held_session_case
+    proof, _ = _held_session_plan(case)
+    ack = _held_peer_ack(case, proof)
+    applying = case["pipe"]("apply", {"acknowledgement": ack})
+    removed = case["session"].run_session(applying, applying)
+    ack.update(state="complete", complete=True,
+               result={key: value for key, value in removed.items() if key != "witness"})
+    saved = deepcopy(ack)
+    marker = case["marker_path"].read_bytes()
+    paths = [case["root"], *case["root"].rglob("*")]
+    snapshot = {path: case["peer"].guard.held._identity(path.lstat()) for path in paths}
+    corrupted = []
+
+    def tamper(phase, packet):
+        assert phase == "after"
+        corrupted.append(phase)
+        packet["body"] = b"x" * len(packet["body"])
+
+    case["tamper"] = tamper if fault == "readback" else None
+    verifying = case["pipe"]("verify", {"acknowledgement": ack})
+    if fault == "terminal-write":
+        original_write = verifying.write
+
+        def write(line):
+            if verifying.frames:
+                raise BrokenPipeError("private terminal verification details")
+            return original_write(line)
+
+        monkeypatch.setattr(verifying, "write", write)
+    with pytest.raises(case["session"].HeldSessionRefused):
+        case["session"].run_session(verifying, verifying)
+    assert [frame["method"] for frame in verifying.frames] == ["authorize"]
+    assert corrupted == (["after"] if fault == "readback" else [])
+    assert ack == saved and case["marker_path"].read_bytes() == marker
+    case["tamper"] = None
+    retry = case["pipe"]("verify", {"acknowledgement": ack}, nonce="f" * 64)
+    verified = case["session"].run_session(retry, retry)
+    assert [frame["method"] for frame in retry.frames] == ["authorize", "verified"]
+    assert verified["state"] == "verified" and verified["originalPlanSha256"] == proof["planSha256"]
+    assert verified["planSha256"] != proof["planSha256"] and verified["witness"] == proof["witness"]
+    assert all(type(verified[key]) is int and verified[key] == 0
+               for key in ("duplicateBytes", "duplicateCount", "removedBytes"))
+    assert ack == saved and case["marker_path"].read_bytes() == marker
+    assert snapshot == {path: case["peer"].guard.held._identity(path.lstat()) for path in paths}
+    _held_peer_survivors(case, expanded=False)
 
 
 @pytest.mark.parametrize("alpha", [0, 1, 1.25, -0.5, 0.00001])
@@ -1064,6 +1170,542 @@ def test_held_session_requires_worker_key_before_reading_any_input(held_session_
     _held_peer_survivors(case)
     output = capsys.readouterr()
     assert not output.out and not output.err
+
+
+@pytest.fixture
+def held_operator_case(held_session_case, tmp_path, monkeypatch):
+    """Real host execute -> signed native session -> archive and API readers.
+
+    Only the remote transport/source package and DB/cloud acknowledgements are
+    fixtures. This does not claim live database ownership or cloud custody.
+    """
+    case = held_session_case
+    spec = importlib.util.spec_from_file_location(
+        "held_maintenance_test",
+        Path(__file__).resolve().parents[1] / "scripts/deploy/hz-held-maintenance.py",
+    )
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    private = tmp_path / "operator-receipts"
+    private.mkdir(mode=0o700)
+    scope_file = private / "scope.json"
+    scope_file.write_bytes(case["arguments"]["scope_bytes"])
+    scope_file.chmod(0o600)
+    clock = [time.time()]
+
+    class ClockDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock[0], tz=tz)
+
+    monkeypatch.setattr(host, "datetime", ClockDateTime)
+    monkeypatch.setattr(host, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
+    sources = {name: ("isolated source fixture " + name).encode() for name in host.FILES}
+    package = {
+        "revision": "e" * 40,
+        "sources": {name: base64.b64encode(raw).decode() for name, raw in sources.items()},
+        "hashes": {name: host.digest(raw) for name, raw in sources.items()},
+        "engineHashes": dict.fromkeys(host.ENGINE_MODULES, "1" * 64),
+        "apiNodeHashes": dict.fromkeys(host.API_NODE_FILES, "2" * 64),
+        "nodeHashes": dict.fromkeys(host.NODE_BASE_FILES, "3" * 64),
+    }
+    monkeypatch.setattr(host, "source_package", lambda *_: deepcopy(package))
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("operator fixtures must never launch SSH, Docker, git or another live command")
+
+    monkeypatch.setattr(host, "child", forbidden)
+    monkeypatch.setattr(host, "command", forbidden)
+    case.update(host=host, private=private, scope_file=scope_file, clock=clock,
+                receipts={}, remote_calls=[], acknowledgement=None, remote_fault=None,
+                interrupt_native=False, native_pipes=[])
+
+    def remote(packet, role, alias, deadline):
+        assert alias == packet["selection"][role + "Host"]
+        assert deadline.remaining() > 0
+        case["remote_calls"].append((role, deepcopy(packet)))
+        if role == "hub":
+            scope, selection = packet["scope"], packet["selection"]
+            answer = {"type": "held-restoration-v1", "receipt": {
+                "scopeSha256": selection["scopeSha256"],
+                "archiveSha256": scope["archive"]["sha256"], "archiveBytes": scope["archive"]["byteSize"],
+                "manifestSha256": scope["manifest"]["sha256"], "manifestBytes": scope["manifest"]["byteSize"],
+                "generation": selection["archiveGeneration"], "proofGeneration": selection["proofGeneration"],
+                "receiptSha256": selection["receiptSha256"],
+                "restoredAt": ClockDateTime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            }}
+        else:
+            assert role == "hz"
+            mode = packet["mode"]
+            if mode in ("proof", "intent"):
+                native, pipe = _held_session_plan(case)
+                plan = {key: value for key, value in native.items() if key != "witness"}
+                if case["acknowledgement"] is None:
+                    ack = _held_peer_ack(case, native)
+                    ack["receipt"] = deepcopy(packet["pinnedRestoration"])
+                    _held_peer_owner(ack)
+                    case["acknowledgement"] = ack
+            else:
+                ack = case["acknowledgement"]
+                # The DB transport stand-in preserves the real peer's one-shot fence.
+                host.require(ack is not None and (not ack["complete"] if mode == "apply" else ack["complete"]))
+                plan = ack["plan"]
+                pipe = case["pipe"](mode, {"acknowledgement": deepcopy(ack)})
+                if case["interrupt_native"]:
+                    original_write = pipe.write
+
+                    def interrupted_write(line):
+                        if pipe.frames:
+                            raise BrokenPipeError("private terminal details " + HELD_CONTROL_TOKEN)
+                        return original_write(line)
+
+                    pipe.write = interrupted_write
+                native = case["session"].run_session(pipe, pipe)
+                if mode == "apply":
+                    ack.update(state="complete", complete=True,
+                               result={key: value for key, value in native.items() if key != "witness"})
+            case["native_pipes"].append(pipe)
+            answer = {"type": "held-phase-v1", "runtimeSha256": "a" * 64, "result": {
+                "plan": plan, "ownerSha256": case["acknowledgement"]["ownerSha256"],
+                "complete": mode in ("apply", "verify"),
+                "witnessSha256": host.digest(host.canonical(native["witness"])),
+                "readerWitnesses": len(native["witness"]), "nodeRuntimeSha256": "b" * 64,
+                "databaseReadOnly": mode in ("proof", "verify"),
+                "peerRequests": 1 if mode in ("proof", "intent") else 2,
+            }}
+        if case["remote_fault"] is not None:
+            case["remote_fault"](role, answer)
+        return deepcopy(answer)
+
+    monkeypatch.setattr(host, "run_remote", remote)
+
+    def arguments(mode, *, label=None):
+        source = case["scope"]["source"]
+        argv = [mode, "--repo", str(tmp_path), "--source-revision", package["revision"],
+                "--scope-file", str(scope_file), "--scope-sha256", case["arguments"]["scope_sha256"],
+                "--expected-instance-id", source["instanceId"], "--expected-solver-id", source["solverId"],
+                "--expected-engine-job-id", source["engineJobId"], "--archive-generation", "18446744073709551615",
+                "--proof-generation", "7", "--receipt-sha256", "5" * 64,
+                "--hub-host", "fixture-hub", "--hz-host", "fixture-hz",
+                "--output", str(private / ((label or mode) + ".json"))]
+        for name in ("proof", "intent", "apply")[:("proof", "intent", "apply", "verify").index(mode)]:
+            path, sha = case["receipts"][name]
+            argv += ["--" + name + "-receipt", str(path), "--" + name + "-sha256", sha]
+        return argv
+
+    def execute(mode, *, label=None):
+        args = host.parser().parse_args(arguments(mode, label=label))
+        result = host.execute(args)
+        case["receipts"][mode] = (args.output, result["phaseSha256"])
+        return result, json.loads(args.output.read_bytes())
+
+    case.update(argv=arguments, execute=execute)
+    return case
+
+
+def test_held_operator_four_commands_pin_receipts_and_preserve_real_reader_access(held_operator_case, capsys):
+    case = held_operator_case
+    predecessors, original = {}, None
+    saved = {}
+    for mode, status in zip(("proof", "intent", "apply", "verify"),
+                            ("proved", "intent-recorded", "applied", "verified")):
+        # A saved complete apply may be verified after the original restore ages out.
+        if mode == "verify":
+            case["clock"][0] += 601
+        result, phase = case["execute"](mode)
+        assert result["status"] == status and phase["mode"] == mode
+        assert phase["predecessors"] == predecessors
+        path, digest = case["receipts"][mode]
+        raw = path.read_bytes()
+        assert case["host"].digest(raw) == digest
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert case["host"].parse_frame(raw) == phase
+        assert phase["complete"] is (mode in ("apply", "verify"))
+        original = phase["restoration"] if original is None else original
+        assert phase["restoration"] == original
+        assert phase["counters"]["removedBytesThisRun"] == (
+            phase["plan"]["duplicateBytes"] if mode == "apply" else 0)
+        assert phase["counters"]["duplicateFiles"] == len(case["payloads"])
+        predecessors[mode] = digest
+        saved[path] = raw
+        assert all(previous.read_bytes() == contents for previous, contents in saved.items())
+        _held_peer_survivors(case, expanded=mode in ("proof", "intent"))
+        public = json.dumps(result)
+        for private in (HELD_CONTROL_TOKEN, case["scope"]["source"]["token"], str(case["root"]), "held duplicate"):
+            assert private not in public
+    assert [role for role, _ in case["remote_calls"]] == ["hub", "hz"] * 4
+    assert [len(pipe.frames) for pipe in case["native_pipes"]] == [1, 1, 2, 2]
+    assert [phase for phase, _ in case["requests"]] == ["original"] * 4 + ["before"] * 2 + ["after"] * 4
+    assert phase["freshRestorationSha256"] != case["host"].digest(case["host"].canonical(original))
+    assert not list(case["private"].glob(".held-phase-*"))
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+
+
+@pytest.fixture
+def held_operator_relay(held_operator_case, monkeypatch):
+    """Exercise the actual HZ relay with private pipe/container observations only.
+
+    Signed bodies are opaque at this boundary; native-session tests above own
+    authentication. No subprocess, service, lock or deployed path is opened.
+    """
+    case = held_operator_case
+    _, phase = case["execute"]("proof")
+    host = case["host"]
+    packet = deepcopy(case["remote_calls"][-1][1])
+    topology = {name: {"id": "fixture-" + name} for name in ("sweeper", "worker", "api", "node-api")}
+    volume = {"fixture": "same-volume"}
+    worker = {"volume": volume, "nativeSha256": "1" * 64}
+    api = {"volume": volume, "nativeSha256": "2" * 64}
+    marker = case["private"] / "deployed-source.json"
+    marker.write_bytes(host.canonical({"sourceRevision": "e" * 40}))
+    monkeypatch.setattr(host, "DEPLOY_MARKER", marker)
+    relay = SimpleNamespace(packet=packet, sent=[], exited=[], finished=[], topology_reads=0,
+                            api_checks=[], rechecks=[], fault=None, queues={})
+
+    @contextmanager
+    def lock():
+        def recheck():
+            relay.rechecks.append(True)
+        yield "fixture-lock-identity", recheck
+
+    def containers(*_args):
+        relay.topology_reads += 1
+        if relay.fault == "topology" and relay.topology_reads == 2:
+            return {**topology, "worker": {"id": "changed-fixture-worker"}}
+        if relay.fault == "marker" and relay.topology_reads == 2:
+            marker.write_bytes(host.canonical({"sourceRevision": "f" * 40}))
+        if relay.fault == "final-drift" and relay.topology_reads == 4:
+            return {**topology, "worker": {"id": "changed-fixture-worker"}}
+        return deepcopy(topology)
+
+    def engine_call(_container, _packet, role, _deadline):
+        value = deepcopy(worker if role == "probe-worker" else api)
+        if relay.fault == "volume" and role == "probe-api":
+            value["volume"] = {"fixture": "different-volume"}
+        return value
+
+    @contextmanager
+    def child(argv):
+        name = "node" if argv[0] == "docker" else "native"
+        try:
+            yield SimpleNamespace(stdin=name + "-in", stdout=name)
+        finally:
+            relay.exited.append(name)
+
+    def read_frame(pipe, _deadline, limit=128 * 1024):
+        if relay.fault == "interruption" and pipe == "native":
+            raise BrokenPipeError("synthetic private interrupted pipe details")
+        raw = relay.queues[pipe].pop(0)
+        return host.parse_frame(raw, limit)
+
+    monkeypatch.setattr(host, "deployment_lock", lock)
+    monkeypatch.setattr(host, "containers", containers)
+    monkeypatch.setattr(host, "engine_call", engine_call)
+    monkeypatch.setattr(host, "check_api_node", lambda *_: relay.api_checks.append(True))
+    monkeypatch.setattr(host, "_container_argv", lambda *_: (["fixture-native"], b"fixture-boot\n"))
+    monkeypatch.setattr(host, "child", child)
+    monkeypatch.setattr(host, "read_frame", read_frame)
+    monkeypatch.setattr(host, "send_frame", lambda pipe, value, *_: relay.sent.append((pipe, deepcopy(value))))
+    monkeypatch.setattr(host, "write_bytes", lambda *_: None)
+    monkeypatch.setattr(host, "finish", lambda process, _: relay.finished.append(process.stdout))
+    runtime = host.digest(host.canonical({
+        "containers": topology, "deployLock": "fixture-lock-identity", "deployMarkerSha256": host.digest(marker.read_bytes()),
+        "nativeSha256": {"worker": worker["nativeSha256"], "api": api["nativeSha256"]}, "volume": volume,
+    }))
+
+    def call(mode="apply"):
+        packet["mode"] = mode
+        packet["prior"] = None if mode == "proof" else {**phase, "runtimeSha256": runtime}
+        if relay.fault == "runtime":
+            packet["prior"]["runtimeSha256"] = "f" * 64
+        result = {"plan": phase["plan"], "ownerSha256": phase["ownerSha256"],
+                  "nodeRuntimeSha256": phase["nodeRuntimeSha256"], "witnessSha256": phase["witnessSha256"],
+                  "complete": mode in ("apply", "verify"), "databaseReadOnly": mode in ("proof", "verify"),
+                  "peerRequests": 1 if mode in ("proof", "intent") else 2, "readerWitnesses": 2}
+        sequence = [("plan", "planned")] if mode in ("proof", "intent") else [
+            (mode, "authorize"), ("authorized", "applied" if mode == "apply" else "verified")]
+
+        def frame(method):
+            return {"nonce": "c" * 64, "method": method, "body": {"opaque": "fixture-only"}, "mac": "d" * 64}
+
+        relay.requests = [frame(request) for request, _ in sequence]
+        relay.responses = [frame(response) for _, response in sequence]
+        if relay.fault == "nonce":
+            relay.responses[0]["nonce"] = "e" * 64
+        if relay.fault == "method":
+            relay.requests[0]["method"] = "verify"
+        relay.queues = {
+            "node": [host.canonical(value) + b"\n" for value in [*relay.requests, {"type": "held-result-v1", "result": result}]],
+            "native": [host.canonical(value) + b"\n" for value in relay.responses],
+        }
+        if relay.fault == "malformed":
+            relay.queues["node"][0] = b'{"nonce":0,"nonce":1}\n'
+        return host.hz_phase(packet, host.Deadline())
+
+    relay.call, relay.case, relay.runtime = call, case, runtime
+    return relay
+
+
+@pytest.mark.parametrize("mode", ["proof", "intent", "apply", "verify"])
+def test_held_operator_hz_relay_preserves_exact_frames_and_rechecks_runtime(held_operator_relay, mode):
+    relay = held_operator_relay
+    answer = relay.call(mode)
+    assert answer["type"] == "held-phase-v1" and answer["runtimeSha256"] == relay.runtime
+    assert answer["result"]["complete"] is (mode in ("apply", "verify"))
+    assert [value for pipe, value in relay.sent if pipe == "native-in"] == relay.requests
+    assert [value for pipe, value in relay.sent[1:] if pipe == "node-in"] == relay.responses
+    count = 1 if mode in ("proof", "intent") else 2
+    assert relay.topology_reads == count + 2 and len(relay.rechecks) == count + 1
+    assert relay.finished == ["native", "node"] and sorted(relay.exited) == ["native", "node"]
+    assert len(relay.api_checks) == 2 and all(not queue for queue in relay.queues.values())
+    _held_peer_survivors(relay.case)
+
+
+@pytest.mark.parametrize("fault", ["runtime", "volume", "topology", "marker", "nonce", "method", "malformed", "interruption", "final-drift"])
+def test_held_operator_hz_relay_refuses_drift_or_interruption_without_replaying_frames(held_operator_relay, fault):
+    relay = held_operator_relay
+    relay.fault = fault
+    with pytest.raises((relay.case["host"].HeldOperatorRefused, BrokenPipeError)):
+        relay.call()
+    native = [value for pipe, value in relay.sent if pipe == "native-in"]
+    assert len(native) <= 2
+    if fault != "final-drift":
+        assert all(frame["method"] != "authorized" for frame in native)
+    if fault in ("runtime", "volume"):
+        assert not relay.sent and not relay.exited
+    else:
+        assert sorted(relay.exited) == ["native", "node"]
+    _held_peer_survivors(relay.case)
+
+
+@pytest.mark.parametrize("fault", [
+    "byte-pin", "extra-field", "predecessor", "source", "selection", "complete", "counter-bool",
+    "generation", "created-future", "runtime-chain", "owner-chain", "node-chain", "plan-chain",
+])
+def test_held_operator_refuses_wrong_predecessor_before_remote_or_native_work(held_operator_case, fault):
+    case = held_operator_case
+    case["execute"]("proof")
+    case["execute"]("intent")
+    args = case["host"].parser().parse_args(case["argv"]("apply"))
+    path = args.intent_receipt
+    phase = json.loads(path.read_bytes())
+    if fault == "byte-pin":
+        args.intent_sha256 = "f" * 64
+    else:
+        if fault == "extra-field":
+            phase["private"] = "untrusted input must remain private"
+        elif fault == "predecessor":
+            phase["predecessors"]["proof"] = "f" * 64
+        elif fault in ("source", "selection"):
+            phase[fault + "Sha256"] = "f" * 64
+        elif fault == "complete":
+            phase["complete"] = True
+        elif fault == "counter-bool":
+            phase["counters"]["readerWitnesses"] = True
+        elif fault == "generation":
+            phase["restoration"]["proofGeneration"] = "8"
+        elif fault == "created-future":
+            phase["createdAt"] = "2099-01-01T00:00:00.000Z"
+        elif fault == "plan-chain":
+            phase["plan"]["planSha256"] = "f" * 64
+        else:
+            phase[{"runtime-chain": "runtimeSha256", "owner-chain": "ownerSha256",
+                   "node-chain": "nodeRuntimeSha256"}[fault]] = "f" * 64
+        raw = case["host"].canonical(phase) + b"\n"
+        path.write_bytes(raw)
+        args.intent_sha256 = case["host"].digest(raw)
+    before = len(case["remote_calls"])
+    with pytest.raises(case["host"].HeldOperatorRefused):
+        case["host"].execute(args)
+    assert len(case["remote_calls"]) == before and not args.output.exists()
+    _held_peer_survivors(case)
+
+
+@pytest.mark.parametrize("mode", ["intent", "apply"])
+def test_held_operator_fresh_restore_never_renews_an_expired_original_proof(held_operator_case, mode):
+    case = held_operator_case
+    case["execute"]("proof")
+    if mode == "apply":
+        case["execute"]("intent")
+    case["clock"][0] += 601
+    before = len(case["remote_calls"])
+    with pytest.raises(case["host"].HeldOperatorRefused):
+        case["execute"](mode)
+    assert len(case["remote_calls"]) == before
+    assert not (case["private"] / (mode + ".json")).exists()
+    _held_peer_survivors(case)
+
+
+@pytest.mark.parametrize("fault", ["generation", "proofGeneration", "receiptSha256", "scopeSha256",
+                                      "archiveBytes", "extra", "stale", "future", "type"])
+def test_held_operator_refuses_wrong_or_stale_fresh_restore_before_native_session(held_operator_case, fault):
+    case = held_operator_case
+
+    def tamper(role, answer):
+        assert role == "hub"
+        receipt = answer["receipt"]
+        if fault == "extra":
+            receipt["provider"] = "private raw provider response"
+        elif fault in ("stale", "future"):
+            stamp = case["clock"][0] + (-601 if fault == "stale" else 60)
+            receipt["restoredAt"] = datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        elif fault == "type":
+            answer["type"] = "held-phase-v1"
+        else:
+            receipt[fault] = {"generation": "2", "proofGeneration": "8", "archiveBytes": True}.get(fault, "f" * 64)
+
+    case["remote_fault"] = tamper
+    with pytest.raises(case["host"].HeldOperatorRefused):
+        case["execute"]("proof")
+    assert [role for role, _ in case["remote_calls"]] == ["hub"]
+    assert not case["requests"] and not (case["private"] / "proof.json").exists()
+    _held_peer_survivors(case)
+
+
+@pytest.mark.parametrize("fault", ["runtime", "node", "owner", "plan", "read-only", "requests", "witnesses", "complete"])
+def test_held_operator_rejects_runtime_or_native_result_drift_without_publishing_intent(held_operator_case, fault):
+    case = held_operator_case
+    case["execute"]("proof")
+
+    def tamper(role, answer):
+        if role != "hz":
+            return
+        if fault == "runtime":
+            answer["runtimeSha256"] = "f" * 64
+        elif fault == "plan":
+            answer["result"]["plan"]["planSha256"] = "f" * 64
+        else:
+            key, value = {"node": ("nodeRuntimeSha256", "f" * 64), "owner": ("ownerSha256", "f" * 64),
+                          "read-only": ("databaseReadOnly", True), "requests": ("peerRequests", 2),
+                          "witnesses": ("readerWitnesses", 0), "complete": ("complete", True)}[fault]
+            answer["result"][key] = value
+
+    case["remote_fault"] = tamper
+    with pytest.raises(case["host"].HeldOperatorRefused):
+        case["execute"]("intent")
+    assert not (case["private"] / "intent.json").exists()
+    _held_peer_survivors(case)
+
+
+def test_held_operator_interrupted_native_apply_cannot_be_replayed_or_reproved(held_operator_case, capsys):
+    case = held_operator_case
+    case["execute"]("proof")
+    case["execute"]("intent")
+    saved = {path: path.read_bytes() for path, _ in case["receipts"].values()}
+    case["interrupt_native"] = True
+    with pytest.raises(case["session"].HeldSessionRefused):
+        case["execute"]("apply")
+    assert not (case["private"] / "apply.json").exists()
+    marker = case["marker_path"].read_bytes()
+    case["interrupt_native"] = False
+    for mode in ("proof", "intent", "apply"):
+        with pytest.raises(case["session"].HeldSessionRefused):
+            case["execute"](mode, label="retry-" + mode)
+        assert not (case["private"] / ("retry-" + mode + ".json")).exists()
+        assert case["marker_path"].read_bytes() == marker
+        assert all(path.read_bytes() == raw for path, raw in saved.items())
+        _held_peer_survivors(case, expanded=False)
+    # Verify also requires the actual saved complete apply receipt; an interrupted
+    # invocation cannot substitute its earlier intent or recover through replay.
+    argv = case["argv"]("apply", label="verify-without-apply")
+    argv[0] = "verify"
+    with pytest.raises(SystemExit) as refused:
+        case["host"].parser().parse_args(argv)
+    assert refused.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out and output.err == case["host"].REFUSAL + "\n"
+    assert not (case["private"] / "verify-without-apply.json").exists()
+
+
+def test_held_operator_complete_apply_requires_verify_and_never_replays_native_removal(held_operator_case):
+    case = held_operator_case
+    for mode in ("proof", "intent", "apply"):
+        case["execute"](mode)
+    marker = case["marker_path"].read_bytes()
+    before = len(case["native_pipes"])
+    with pytest.raises(case["host"].HeldOperatorRefused):
+        case["execute"]("apply", label="replayed-apply")
+    assert len(case["native_pipes"]) == before
+    assert not (case["private"] / "replayed-apply.json").exists()
+    assert case["marker_path"].read_bytes() == marker
+    for label in ("verify", "verify-again"):
+        result, _ = case["execute"]("verify", label=label)
+        assert result["counters"]["removedBytesThisRun"] == 0
+        assert case["marker_path"].read_bytes() == marker
+        _held_peer_survivors(case, expanded=False)
+
+
+@pytest.mark.parametrize("fault", ["existing", "symlink", "public-parent", "public-scope", "scope-hardlink"])
+def test_held_operator_requires_private_exclusive_paths_before_any_remote_work(held_operator_case, fault):
+    case = held_operator_case
+    args = case["host"].parser().parse_args(case["argv"]("proof"))
+    if fault == "existing":
+        args.output.write_bytes(b"retain existing receipt")
+    elif fault == "symlink":
+        args.output.symlink_to(case["scope_file"])
+    elif fault == "public-parent":
+        case["private"].chmod(0o755)
+    elif fault == "public-scope":
+        case["scope_file"].chmod(0o644)
+    else:
+        case["host"].os.link(case["scope_file"], case["private"] / "scope-copy.json")
+    before = case["scope_file"].read_bytes()
+    with pytest.raises(case["host"].HeldOperatorRefused):
+        case["host"].execute(args)
+    assert not case["remote_calls"] and case["scope_file"].read_bytes() == before
+    if fault == "existing":
+        assert args.output.read_bytes() == b"retain existing receipt"
+    _held_peer_survivors(case)
+
+
+@pytest.mark.parametrize("fsync_call", [1, 2], ids=["file", "directory"])
+def test_held_operator_interrupted_receipt_publication_never_leaves_a_success_receipt(held_operator_case, monkeypatch, fsync_call):
+    case = held_operator_case
+    _, phase = case["execute"]("proof")
+    host = case["host"]
+    output = case["private"] / "interrupted-publication.json"
+    saved = {path: path.read_bytes() for path, _ in case["receipts"].values()}
+    native_fsync = host.os.fsync
+    calls = []
+
+    def interrupted(fd):
+        calls.append(("directory" if host.stat.S_ISDIR(host.os.fstat(fd).st_mode) else "file", output.exists()))
+        if len(calls) == fsync_call:
+            raise OSError("synthetic private receipt-sync failure")
+        return native_fsync(fd)
+
+    # Keep fault injection local to this imported wrapper, not Python's shared os.
+    monkeypatch.setattr(host, "os", SimpleNamespace(**{**vars(host.os), "fsync": interrupted}))
+    with pytest.raises(OSError):
+        host.write_phase(output, phase)
+    assert calls == ([("file", False)] if fsync_call == 1 else [
+        ("file", False), ("directory", True), ("directory", False),
+    ])
+    assert not output.exists(), "a refused publication must not leave a usable success receipt"
+    assert not list(case["private"].glob(".held-phase-*"))
+    assert all(path.read_bytes() == raw for path, raw in saved.items())
+    _held_peer_survivors(case)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt, BrokenPipeError])
+def test_held_operator_main_suppresses_private_failures_without_a_success_receipt(held_operator_case, monkeypatch, capsys, failure):
+    case = held_operator_case
+    alarms = []
+    monkeypatch.setattr(case["host"], "signal", SimpleNamespace(
+        SIGALRM=14, signal=lambda *_: None, alarm=alarms.append,
+    ))
+
+    def refuse(*_args):
+        raise failure(HELD_CONTROL_TOKEN + " private SQL/provider/raw evidence " + str(case["root"]))
+
+    monkeypatch.setattr(case["host"], "run_remote", refuse)
+    assert case["host"].main(case["argv"]("proof")) == 1
+    output = capsys.readouterr()
+    assert output.out == "" and output.err == case["host"].REFUSAL + "\n"
+    assert alarms == [case["host"].TOTAL_SECONDS, 0]
+    assert not (case["private"] / "proof.json").exists()
+    _held_peer_survivors(case)
 
 
 def test_remote_only_render_endpoints_hold_hydration_lease(

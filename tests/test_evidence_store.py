@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tarfile
 import threading
 import time
@@ -3673,3 +3674,423 @@ def test_held_restore_rejects_bad_native_archive_even_when_outer_custody_is_cons
     }[fault]
     assert len(native_failures) == 1 and expected_error in native_failures[0]
     _assert_held_restore_retained(pair, objects)
+
+
+def _held_operator_module():
+    spec = importlib.util.spec_from_file_location(
+        "held_operator_store_test",
+        Path(__file__).resolve().parents[1] / "scripts/deploy/hz-held-maintenance.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("fault", ["after-link", "competing-link", "replaced-before-sync", "persistent-sync"])
+def test_held_operator_receipt_rollback_removes_only_its_own_inode(tmp_path, monkeypatch, fault):
+    # The API-reader journey covers the full phase. Isolate publication here to
+    # inject OS failures and replacement names without changing solver custody.
+    host = _held_operator_module()
+    private = tmp_path / "private-receipts"
+    private.mkdir(mode=0o700)
+    output = private / "phase.json"
+    saved = private / "previous.json"
+    saved.write_bytes(b"retain previous receipt")
+    competitor = b"retain competing receipt"
+    native_link, native_fsync = host.os.link, host.os.fsync
+    links, syncs = [], []
+
+    def link(source, target, **kwargs):
+        links.append((source, target))
+        if fault == "competing-link":
+            output.write_bytes(competitor)
+        native_link(source, target, **kwargs)
+        if fault == "after-link":
+            raise KeyboardInterrupt("interrupted after exclusive receipt link")
+
+    def fsync(fd):
+        if host.stat.S_ISDIR(host.os.fstat(fd).st_mode):
+            syncs.append(output.exists())
+            if fault == "replaced-before-sync":
+                output.unlink()
+                output.write_bytes(competitor)
+                raise OSError("private directory sync failed after replacement")
+            if fault == "persistent-sync":
+                raise OSError("private directory sync remains unavailable")
+        return native_fsync(fd)
+
+    monkeypatch.setattr(host, "os", SimpleNamespace(**{**vars(host.os), "link": link, "fsync": fsync}))
+    with pytest.raises(KeyboardInterrupt if fault == "after-link" else OSError):
+        host.write_phase(output, {"testFixture": "isolated publication ownership"})
+    assert len(links) == 1
+    if fault in ("competing-link", "replaced-before-sync"):
+        assert output.read_bytes() == competitor
+        assert syncs == ([] if fault == "competing-link" else [True])
+    else:
+        assert not output.exists()
+        assert syncs == ([False] if fault == "after-link" else [True, False])
+    assert saved.read_bytes() == b"retain previous receipt"
+    assert not list(private.glob(".held-phase-*"))
+
+
+def test_held_operator_accepts_only_the_real_generation_pinned_full_restore_receipt(tmp_path, monkeypatch):
+    pair = _held_restore_pair(tmp_path, monkeypatch)
+    objects = deepcopy(pair.client.objects)
+    host = _held_operator_module()
+    selection = {
+        "scopeSha256": pair.digest, "archiveGeneration": pair.restore_pins["generation"],
+        "proofGeneration": pair.restore_pins["proof_generation"],
+        "receiptSha256": pair.restore_pins["receipt_sha256"],
+    }
+    scope = host.validate_scope(pair.restore_scope, pair.digest, *pair.expected)
+    receipt = _held_restore_call(pair)
+    assert host.validate_restoration(receipt, selection, scope) == receipt
+    assert int(receipt["generation"]) > 2**53 and type(receipt["generation"]) is str
+    for key in ("generation", "proofGeneration", "receiptSha256", "archiveSha256", "manifestSha256"):
+        changed = {**receipt, key: "2" if key.endswith("Generation") or key == "generation" else "f" * 64}
+        with pytest.raises(host.HeldOperatorRefused):
+            host.validate_restoration(changed, selection, scope)
+    _assert_held_restore_retained(pair, objects)
+
+
+_HELD_OPERATOR_BAD_FRAMES = [
+    b"", b"\n", b"{}", b"{}\r\n", b"{}\n{}\n", b"{}\nprivate trailing data",
+    b'{"a":1,"a":1}\n', b'{"b":1,"a":2}\n', b'{"a": 1}\n', b'{"a":1.0}\n',
+    b'{"a":-0}\n', b'{"a":-0.0}\n', b'{"a":NaN}\n', b'{"a":Infinity}\n',
+    b'{"a":9007199254740992}\n', b'{"a":1e999}\n', b'{"a":"\\u0061"}\n',
+    b'{"a":"\\n"}\n', b'{"a":"\xc3\xa9"}\n', b'{"a":}\n',
+    b"[" * 34 + b"0" + b"]" * 34 + b"\n", b'"' + b"x" * (128 * 1024) + b'"\n',
+]
+
+
+@pytest.mark.parametrize("raw", _HELD_OPERATOR_BAD_FRAMES, ids=lambda raw: _sha(raw)[:10])
+def test_held_operator_parse_frame_refuses_ambiguous_unbounded_or_noncanonical_input(raw):
+    host = _held_operator_module()
+    with pytest.raises(ValueError):
+        host.parse_frame(raw)
+
+
+def _held_node_probe(tmp_path, program, payload, *, vm=False):
+    """Import the actual adapter in a credential-free, socket-free subprocess.
+
+    VM-only runtime tests replace fixed installed filesystem/module boundaries;
+    they do not prove DB ownership, signatures or a deployed Node installation.
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("optional Node interop requires the node command")
+    script = tmp_path / "held-node-probe.mjs"
+    script.write_text(
+        'import assert from "node:assert/strict";\n'
+        'import { readFileSync } from "node:fs";\n'
+        'import { pathToFileURL } from "node:url";\n'
+        'import { PassThrough } from "node:stream";\n'
+        'const adapterPath = process.argv[2];\n'
+        'const adapter = await import(pathToFileURL(adapterPath).href);\n'
+        'const request = JSON.parse(readFileSync(0, "utf8"));\n' + program,
+        encoding="utf-8",
+    )
+    adapter = Path(__file__).resolve().parents[1] / "scripts/deploy/hz-held-node.mjs"
+    result = subprocess.run(
+        [node, "--no-warnings", *(["--experimental-vm-modules"] if vm else []), str(script), str(adapter)],
+        input=json.dumps(payload).encode(), cwd=tmp_path,
+        env={"PATH": os.defpath, "TZ": "UTC"}, capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.stderr == b""
+    return json.loads(result.stdout)
+
+
+def test_held_operator_python_and_node_parse_the_same_strict_canonical_frames(tmp_path):
+    host = _held_operator_module()
+    values = [{"alpha": alpha, "generation": "18446744073709551615", "nested": [True, None, {"a": "ASCII"}]}
+              for alpha in (0, 1, 1.25, -0.5, 0.00001, -0.00001, 0.0001, 9007199254740991)]
+    good = [host.canonical(value) + b"\n" for value in values]
+    for raw, value in zip(good, values):
+        assert host.parse_frame(raw) == value
+    result = _held_node_probe(tmp_path, r"""
+const good = request.good.map(encoded => {
+  const raw = Buffer.from(encoded, "base64");
+  const value = adapter.parseFrame(raw);
+  assert.equal(adapter.canonical(value) + "\n", raw.toString("ascii"));
+  return (adapter.canonical(value) + "\n");
+});
+for (const encoded of request.bad)
+  assert.throws(() => adapter.parseFrame(Buffer.from(encoded, "base64")));
+const boundary = Buffer.from('"' + 'x'.repeat(14) + '"\n');
+assert.equal(adapter.parseFrame(boundary, 16), 'x'.repeat(14));
+assert.throws(() => adapter.parseFrame(boundary, 15));
+process.stdout.write(JSON.stringify(good));
+""", {
+        "good": [base64.b64encode(raw).decode() for raw in good],
+        "bad": [base64.b64encode(raw).decode() for raw in _HELD_OPERATOR_BAD_FRAMES],
+    })
+    assert [raw.encode() for raw in result] == good
+    for raw in result:
+        assert host.parse_frame(raw.encode()) in values
+    assert host.parse_frame(b'"' + b"x" * 14 + b'"\n', 16) == "x" * 14
+    with pytest.raises(host.HeldOperatorRefused):
+        host.parse_frame(b'"' + b"x" * 14 + b'"\n', 15)
+
+
+@pytest.mark.parametrize("fault", ["split", "unsolicited", "double", "trailing", "oversized", "eof",
+                                      "input-error", "output-error", "timeout", "expired", "reentrant", "replay"])
+def test_held_operator_private_frames_bound_reads_and_never_queue_replays(tmp_path, fault):
+    result = _held_node_probe(tmp_path, r"""
+const input = new PassThrough(), output = new PassThrough();
+const frames = new adapter.PrivateFrames(input, output, Date.now() + 2000);
+const refusal = "Held operator peer refused; source custody remains required";
+const secret = "synthetic private provider/raw bytes";
+const raw = Buffer.from('{"ok":true}\n');
+try {
+  if (request === "unsolicited") {
+    input.write(raw);
+    assert.throws(() => frames.next(), { message: refusal });
+  } else if (request === "expired") {
+    frames.deadlineAt = Date.now() - 1;
+    assert.throws(() => frames.next(), { message: refusal });
+  } else if (["split", "reentrant", "replay"].includes(request)) {
+    const pending = frames.next();
+    if (request === "reentrant") assert.throws(() => frames.next(), { message: refusal });
+    for (const byte of raw) input.write(Buffer.from([byte]));
+    assert.deepEqual(await pending, { ok: true });
+    if (request === "replay") {
+      input.write(raw);
+      assert.throws(() => frames.next(), { message: refusal });
+      await assert.rejects(frames.send({ ok: true }), { message: refusal });
+    } else {
+      let written = "";
+      output.on("data", chunk => { written += chunk.toString("ascii"); });
+      await frames.send({ ok: true });
+      assert.equal(written, raw.toString("ascii"));
+    }
+  } else {
+    if (request === "timeout") frames.deadlineAt = Date.now() + 200;
+    const rejected = assert.rejects(frames.next(request === "oversized" ? 16 : undefined), { message: refusal });
+    if (request === "double") input.write(Buffer.concat([raw, raw]));
+    if (request === "trailing") input.write(Buffer.concat([raw, Buffer.from(secret)]));
+    if (request === "oversized") input.write(Buffer.alloc(18, 120));
+    if (request === "eof") input.end('{"unfinished":');
+    if (request === "input-error") input.emit("error", Error(secret));
+    if (request === "output-error") output.emit("error", Error(secret));
+    await rejected;
+    assert.throws(() => frames.next(), { message: refusal });
+    await assert.rejects(frames.send({ ok: true }), { message: refusal });
+  }
+} finally {
+  frames.close();
+  for (const event of ["data", "end", "error"]) assert.equal(input.listenerCount(event), 0);
+  assert.equal(output.listenerCount("error"), 0);
+  input.destroy(); output.destroy();
+}
+process.stdout.write(JSON.stringify({ checked: request }));
+""", fault)
+    assert result == {"checked": fault}
+
+
+@pytest.mark.parametrize("raw", [b'{"secret":"synthetic-private-provider-response",}\n', b"{}\n", b"{}\n{}\n", b"partial private raw bytes"])
+def test_held_operator_node_cli_suppresses_malformed_input_and_private_diagnostics(tmp_path, raw):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("optional Node interop requires the node command")
+    result = subprocess.run(
+        [node, str(Path(__file__).resolve().parents[1] / "scripts/deploy/hz-held-node.mjs")],
+        input=raw, cwd=tmp_path, env={"PATH": os.defpath, "TZ": "UTC"},
+        capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 1
+    assert result.stdout == result.stderr == b""
+
+
+_HELD_OPERATOR_NODE_RUNTIME_PROBE = r"""
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import { SourceTextModule, SyntheticModule, createContext, compileFunction, runInContext } from "node:vm";
+
+// Run the unmodified adapter with virtual installed files and module transport.
+// No /app, /data, database, network, installed packages or real env is consulted.
+const state = { fault: request.fault, connections: [], exchanges: [], peerCalls: 0,
+  volumeDrift: request.fault === "volume-before", privateText: "synthetic private SQL/raw/provider details" };
+const context = createContext({ Buffer, setTimeout, clearTimeout, fixture: state });
+runInContext(`globalThis.process = { env: { DATABASE_URL: "fixture-db",
+  ENGINE_CONTROL_PLANE_TOKEN: "synthetic-unused-control-token-with-32-bytes" },
+  execPath: "/fixture/node", versions: { node: "fixture-version" }, argv: [], exitCode: 0 };`, context);
+context.process.exit = () => assert.fail("fixture must never exit the test process");
+const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+const peer = "apps/sweeper/src/held-unpacked-peer.ts";
+const custody = "apps/sweeper/src/held-unpacked-custody.ts";
+const owner = "apps/sweeper/src/registered-retention-owner.ts";
+const files = new Map([
+  ["/app/" + owner, Buffer.from("exports.fixtureOwner = true;")],
+  ["/app/pnpm-lock.yaml", Buffer.from("fixture-lock")],
+  ["/fixture/node", Buffer.from("fixture executable identity")],
+]);
+const job = "/data/airfoilfoam/jobs/00000000-0000-4000-8000-000000000001";
+const volume = {};
+for (const [index, [name, path]] of Object.entries({ data: "/data/airfoilfoam", jobs: "/data/airfoilfoam/jobs",
+  job, execute: job + "/.execute.lock", publication: job + "/.publication.lock" }).entries())
+  volume[name] = { path, device: 17, inode: index + 10 };
+const virtualFs = {
+  readFileSync(path) {
+    assert(files.has(path), "unexpected virtual file read"); return files.get(path);
+  },
+  realpathSync(path) {
+    assert(files.has(path) || Object.values(volume).some(pin => pin.path === path), "unexpected realpath");
+    return path;
+  },
+  lstatSync(path) {
+    const entry = Object.entries(volume).find(([, pin]) => pin.path === path);
+    assert(entry, "unexpected volume stat");
+    const [name, pin] = entry;
+    return { dev: pin.device, ino: pin.inode + (state.volumeDrift && name === "job" ? 1 : 0), nlink: 1,
+      isFile: () => ["execute", "publication"].includes(name),
+      isDirectory: () => !["execute", "publication"].includes(name) };
+  },
+};
+// safeFile also stats the fixed installed source files.
+const volumeStat = virtualFs.lstatSync;
+virtualFs.lstatSync = path => files.has(path) ? { isFile: () => true } : volumeStat(path);
+const postgres = (url, options) => {
+  assert.equal(url, "fixture-db");
+  const record = { options, queries: [], ends: [] }; state.connections.push(record);
+  return {
+    async unsafe(query) {
+      record.queries.push(query);
+      if (state.fault === "sql-error") throw Error(state.privateText);
+      let mode = options.connection.default_transaction_read_only;
+      if (state.fault === "read-only") mode = mode === "on" ? "off" : "on";
+      return [{ transaction_read_only: mode }];
+    },
+    async end(options) { record.ends.push(options); },
+  };
+};
+const modules = {
+  typescript: { transpileModule: source => ({ outputText: source }), ScriptTarget: { ES2022: 1 }, ModuleKind: { CommonJS: 1 } },
+  postgres, "drizzle-orm/postgres-js": { drizzle: () => ({ fixtureDb: true }) }, "./src/schema.ts": {},
+  "@aerodb/db/registered-worker-archive-owner": { registeredWorkerArchiveOwner() {} },
+  "@aerodb/db/progressive-evidence-custody": { verifyProgressiveEvidenceCustodyReceipt() {} },
+};
+const createRequire = path => {
+  assert(["/app/package.json", "/app/apps/sweeper/package.json", "/app/packages/db/package.json",
+    "/app/" + peer, "/app/" + custody].includes(path), "unexpected module root");
+  const require = name => { assert(Object.hasOwn(modules, name), "unexpected module import"); return modules[name]; };
+  require.resolve = name => {
+    assert(["typescript", "tsx", "postgres", "drizzle-orm", "drizzle-orm/postgres-js"].includes(name));
+    const path = "/fixture/modules/" + name; files.set(path, Buffer.from("fixture module " + name)); return path;
+  };
+  return require;
+};
+const builtins = {
+  "node:crypto": { createHash }, "node:fs": virtualFs, "node:module": { createRequire },
+  "node:path": { resolve }, "node:url": { pathToFileURL },
+  "node:vm": { compileFunction: (source, parameters, options) =>
+    compileFunction(source, parameters, { ...options, parsingContext: context }) },
+};
+const source = readFileSync(adapterPath, "utf8");
+const wrapped = new SourceTextModule(source, { context, identifier: pathToFileURL(adapterPath).href,
+  initializeImportMeta(meta) { meta.main = false; meta.url = pathToFileURL(adapterPath).href; } });
+await wrapped.link(async name => {
+  assert(Object.hasOwn(builtins, name), "unexpected builtin import");
+  const values = builtins[name];
+  return new SyntheticModule(Object.keys(values), function () {
+    for (const [key, value] of Object.entries(values)) this.setExport(key, value);
+  }, { context });
+});
+await wrapped.evaluate();
+const operator = wrapped.namespace;
+const helper = `exports.runHeldUnpackedPeer = async (db, input, exchange, token) => {
+  fixture.peerCalls++;
+  if (token !== process.env.ENGINE_CONTROL_PLANE_TOKEN) throw Error("fixture token not forwarded");
+  if (fixture.fault === "peer-error") throw Error(fixture.privateText);
+  const methods = ["proof", "intent"].includes(input.mode) ? ["plan"] : [input.mode, "authorized"];
+  if (fixture.fault === "extra-request") methods.push("forbidden-replay");
+  for (const method of methods) await exchange({ method });
+  if (fixture.fault === "volume-after") fixture.volumeDrift = true;
+  return { plan: { state: "planned" }, ownerSha256: "c".repeat(64),
+    witness: [{ path: "openfoam/logs/fixture.log", byteSize: 1, sha256: "d".repeat(64) }],
+    complete: fixture.fault === "complete" ? false : ["apply", "verify"].includes(input.mode) };
+};`;
+const helpers = { [peer]: Buffer.from(helper).toString("base64"), [custody]: Buffer.from("exports.fixture = true;").toString("base64") };
+const helperHashes = Object.fromEntries(Object.entries(helpers).map(([path, raw]) => [path, sha(Buffer.from(raw, "base64"))]));
+const nodeHashes = { [owner]: sha(files.get("/app/" + owner)), "pnpm-lock.yaml": sha(files.get("/app/pnpm-lock.yaml")) };
+const now = Date.now();
+const receipt = { scopeSha256: "1".repeat(64), archiveSha256: "2".repeat(64), archiveBytes: 123,
+  manifestSha256: "3".repeat(64), manifestBytes: 456, generation: "18446744073709551615",
+  proofGeneration: "9007199254741093", receiptSha256: "4".repeat(64), restoredAt: new Date(now - 1000).toISOString() };
+const boot = { input: { mode: request.mode, scopeSha256: receipt.scopeSha256, receipt: { ...receipt },
+  scope: { source: { engineJobId: job.split("/").at(-1) },
+    archive: { sha256: receipt.archiveSha256, byteSize: receipt.archiveBytes },
+    manifest: { sha256: receipt.manifestSha256, byteSize: receipt.manifestBytes } } },
+  freshReceipt: { ...receipt }, helpers, helperHashes, nodeHashes, expectedNodeRuntimeSha256: null,
+  volume, deadlineAt: now + 10000 };
+if (request.mode === "verify") boot.input.receipt.restoredAt = new Date(now - 660000).toISOString();
+if (request.fault === "node-pin") boot.expectedNodeRuntimeSha256 = "f".repeat(64);
+if (request.fault === "source-drift") files.set("/app/" + owner, Buffer.from("changed installed source"));
+if (request.fault === "helper-drift") boot.helperHashes[peer] = "f".repeat(64);
+if (request.fault === "restoration") boot.freshReceipt.generation = "2";
+if (request.fault === "stale") boot.freshReceipt.restoredAt = new Date(now - 601000).toISOString();
+if (request.fault === "expired") boot.deadlineAt = now - 1;
+context.bootText = JSON.stringify(boot);
+const input = runInContext("JSON.parse(bootText)", context);
+const exchange = async frame => { state.exchanges.push(frame.method); return {}; };
+if (["sql-error", "peer-error"].includes(request.fault)) {
+  const incoming = new PassThrough(), outgoing = new PassThrough(), output = [];
+  outgoing.on("data", bytes => output.push(bytes));
+  const running = operator.main(incoming, outgoing);
+  incoming.write(operator.canonical(input, operator.BOOT_BYTES) + "\n");
+  await running;
+  assert.equal(context.process.exitCode, 1);
+  assert.equal(Buffer.concat(output).length, 0);
+  assert.equal(incoming.listenerCount("data"), 0);
+  outgoing.destroy();
+} else if (request.fault) {
+  await assert.rejects(operator.runHeldOperator(input, exchange), {
+    message: "Held operator peer refused; source custody remains required" });
+} else {
+  const result = await operator.runHeldOperator(input, exchange);
+  assert.equal(result.complete, ["apply", "verify"].includes(request.mode));
+  assert.equal(result.databaseReadOnly, ["proof", "verify"].includes(request.mode));
+  assert.equal(result.readerWitnesses, 1);
+  assert.equal(result.peerRequests, ["proof", "intent"].includes(request.mode) ? 1 : 2);
+  assert.equal(result.witnessSha256, sha(operator.canonical(runInContext(
+    '[{path:"openfoam/logs/fixture.log",byteSize:1,sha256:"d".repeat(64)}]', context))));
+  assert(!JSON.stringify(result).includes(context.process.env.ENGINE_CONTROL_PLANE_TOKEN));
+  assert(!JSON.stringify(result).includes(state.privateText));
+  // A correct saved runtime pin must remain usable on the next invocation.
+  boot.expectedNodeRuntimeSha256 = result.nodeRuntimeSha256;
+  context.bootText = JSON.stringify(boot);
+  const pinned = await operator.runHeldOperator(runInContext("JSON.parse(bootText)", context), exchange);
+  assert.equal(pinned.nodeRuntimeSha256, result.nodeRuntimeSha256);
+  assert.equal(pinned.peerRequests, result.peerRequests);
+}
+const beforeConnect = ["node-pin", "source-drift", "helper-drift", "restoration", "stale", "expired", "volume-before"];
+assert.equal(state.connections.length, beforeConnect.includes(request.fault) ? 0 : request.fault ? 1 : 2);
+for (const connection of state.connections) {
+  assert.deepEqual(connection.queries, ["SHOW transaction_read_only"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(connection.ends)), [{ timeout: 2 }]);
+  assert.equal(connection.options.max, 1);
+  assert.equal(connection.options.connect_timeout, 10);
+  assert.equal(connection.options.connection.statement_timeout, "30s");
+  assert.equal(connection.options.connection.lock_timeout, "500ms");
+  assert.equal(connection.options.connection.default_transaction_read_only, ["proof", "verify"].includes(request.mode) ? "on" : "off");
+}
+if (request.fault === "extra-request") assert.equal(state.exchanges.length, 2);
+if (beforeConnect.includes(request.fault) || request.fault === "read-only") assert.equal(state.peerCalls, 0);
+process.stdout.write(JSON.stringify({ checked: request.mode, fault: request.fault }));
+"""
+
+
+@pytest.mark.parametrize("mode", ["proof", "intent", "apply", "verify"])
+def test_held_operator_node_runs_all_modes_with_bounded_database_policy_and_cleanup(tmp_path, mode):
+    payload = {"mode": mode, "fault": None}
+    result = _held_node_probe(tmp_path, _HELD_OPERATOR_NODE_RUNTIME_PROBE, payload, vm=True)
+    assert result == {"checked": mode, "fault": None}
+
+
+@pytest.mark.parametrize("fault", ["node-pin", "source-drift", "helper-drift", "restoration", "stale", "expired",
+                                      "volume-before", "volume-after", "read-only", "extra-request", "complete",
+                                      "sql-error", "peer-error"])
+def test_held_operator_node_refuses_drift_and_interruption_without_replay_or_private_output(tmp_path, fault):
+    payload = {"mode": "apply", "fault": fault}
+    result = _held_node_probe(tmp_path, _HELD_OPERATOR_NODE_RUNTIME_PROBE, payload, vm=True)
+    assert result == {"checked": "apply", "fault": fault}
