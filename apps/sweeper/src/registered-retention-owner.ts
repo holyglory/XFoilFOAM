@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { registeredWorkerArchiveOwner, type DB } from "@aerodb/db";
-import { readRegisteredArchive, registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
+import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import { sql } from "drizzle-orm";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
@@ -11,6 +11,10 @@ export class ArchiveAdmissionBusy extends Error {
   }
 }
 
+type RetentionOwnerContext = {
+  baseUrl: string; authToken: string; solverId: string; promiseId: string; assignmentSignature?: string;
+};
+
 // The historical catalogue lives on the registered hub. Both point-level and
 // job-level removal must defer to it until the original native reader changes ownership.
 async function readRetentionOwner(
@@ -18,8 +22,17 @@ async function readRetentionOwner(
     solverId: string; promiseId: string; assignmentSignature?: string;
   }, signal: AbortSignal, requireCheckpointCheck: boolean,
 ) {
-  const res = await readRegisteredArchive(`${baseUrl}/progressive-executions/${id}/historical-raw-archives/retention-owner${requireCheckpointCheck ? `?checkpoint=${CHECKPOINT_RETENTION_CAPABILITY}` : ""}`,
-    authToken,requireCheckpointCheck ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),"application/json");
+  // The native release/restore operation has its own longer deadline. Keep the
+  // ordinary HTTP request bounded independently of admission retry waits.
+  const res = await fetch(`${baseUrl}/progressive-executions/${id}/historical-raw-archives/retention-owner${requireCheckpointCheck ? `?checkpoint=${CHECKPOINT_RETENTION_CAPABILITY}` : ""}`, {
+    redirect: "error",
+    signal: requireCheckpointCheck ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    headers: {
+      accept: "application/json",
+      "accept-encoding": "identity",
+      "x-xfoilfoam-solver-token": authToken,
+    },
+  });
   const busy = await registeredArchiveAdmissionDelay(res);
   if (busy !== null) {
     await res.body?.cancel();
@@ -49,9 +62,36 @@ async function readRetentionOwner(
   return owner as { assignmentSignature: string; historicalRaw: boolean };
 }
 
+/** Both owner probes guard native release/restore, never a generic download.
+ * Retry only validated capacity refusals, without replaying the expensive
+ * archive read. Keep the checkpoint policy's three four-request passes and
+ * their existing backoff under one deadline; a shorter caller still wins. */
+async function readRetentionOwnerWithBusyRetry(
+  id: string, context: RetentionOwnerContext, signal: AbortSignal, requireCheckpointCheck: boolean,
+) {
+  const releaseSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+  for (let attempt = 0; ; attempt++) {
+    releaseSignal.throwIfAborted();
+    try {
+      const owner = await readRetentionOwner(id, context.baseUrl, context.authToken, context, releaseSignal, requireCheckpointCheck);
+      releaseSignal.throwIfAborted();
+      return owner;
+    } catch (error) {
+      if (!(error instanceof ArchiveAdmissionBusy) || attempt >= 11) throw error;
+      // Preserve the reader's exponential waits within each four-request pass
+      // and the checkpoint policy's exact Retry-After between passes.
+      const passAttempt = attempt % 4;
+      const retryAfterMs = passAttempt === 3 ? error.retryAfterMs :
+        Math.max(error.retryAfterMs, 1000 * 2 ** passAttempt);
+      await delay(retryAfterMs, undefined, { signal: releaseSignal });
+    }
+  }
+}
+
 export async function assertOrdinaryRegisteredCustody(db: DB, id: string, signal: AbortSignal) {
+  signal.throwIfAborted();
   const {baseUrl,authToken,envelope} = await registeredWorkerArchiveOwner(db,id);
-  const owner = await readRetentionOwner(id, baseUrl, authToken, {
+  const owner = await readRetentionOwnerWithBusyRetry(id, { baseUrl, authToken,
     solverId: envelope.solverId, promiseId: envelope.promiseId, assignmentSignature: envelope.contentSignature,
   }, signal, false);
   if (owner.historicalRaw) throw Error("Historical raw gateway owns this execution");
@@ -66,7 +106,7 @@ export async function assertRegisteredCheckpointReleased(
   options: { legacyAssignment?: boolean; historical?: boolean } = {},
 ) {
   signal.throwIfAborted();
-  let context: { baseUrl: string; authToken: string; solverId: string; promiseId: string; assignmentSignature?: string };
+  let context: RetentionOwnerContext;
   if (options.legacyAssignment) {
     // The historical cleanup path already proves signed per-point custody.
     // Retain that compatibility without inventing a missing legacy envelope.
@@ -85,23 +125,7 @@ export async function assertRegisteredCheckpointReleased(
     context = { baseUrl, authToken, solverId: envelope.solverId, promiseId: envelope.promiseId,
       assignmentSignature: envelope.contentSignature };
   }
-  // Only retry this read-only authorization probe, never the restore/download
-  // that preceded it. One deadline covers all archive-reader retries, waits and
-  // response validation; a shorter caller deadline still wins. The archive
-  // reader makes at most four requests per pass, so three passes cap this at 12.
-  const releaseSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
-  let owner: Awaited<ReturnType<typeof readRetentionOwner>>;
-  for (let attempt = 0; ; attempt++) {
-    releaseSignal.throwIfAborted();
-    try {
-      owner = await readRetentionOwner(id, context.baseUrl, context.authToken, context, releaseSignal, true);
-      break;
-    } catch (error) {
-      if (!(error instanceof ArchiveAdmissionBusy) || attempt >= 2) throw error;
-      await delay(error.retryAfterMs, undefined, { signal: releaseSignal });
-    }
-  }
-  releaseSignal.throwIfAborted();
+  const owner = await readRetentionOwnerWithBusyRetry(id, context, signal, true);
   if (!options.historical && owner.historicalRaw) throw Error("Historical raw gateway owns this execution");
   return owner.assignmentSignature;
 }

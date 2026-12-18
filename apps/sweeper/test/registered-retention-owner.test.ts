@@ -56,6 +56,11 @@ function fixture() {
   return { id, db, row, execute, body, fetcher, response, base };
 }
 
+const ownerChecks = [
+  { kind: "checkpoint", check: assertRegisteredCheckpointReleased },
+  { kind: "ordinary", check: assertOrdinaryRegisteredCustody },
+] as const;
+
 it("keeps old v1 archive custody readable while refusing saved-case deletion against an older hub", async () => {
   const f = fixture();
   f.fetcher.mockImplementation(async () => f.response(false));
@@ -83,13 +88,14 @@ it.each([{}, { legacyAssignment: true }])("defers on a hub checkpoint hold in as
   await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(1000), options)).rejects.toThrow("HTTP 409");
 });
 
-it.each([
+it.each(ownerChecks.flatMap(owner => [
   { executionId: randomUUID() }, { solverId: randomUUID() }, { promiseId: randomUUID() },
   { assignmentSignature: "c".repeat(64) }, { assignmentSignature: "invalid" }, { historicalRaw: "false" },
-])("refuses an ambiguous or changed owner %j", async override => {
+].map(override => ({ ...owner, override }))))("refuses an ambiguous or changed owner ($kind): $override", async ({ check, override }) => {
   const f = fixture();
   f.fetcher.mockImplementation(async () => f.response(true, override));
-  await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(1000))).rejects.toThrow("changed or was ambiguous");
+  await expect(check(f.db, f.id, AbortSignal.timeout(1000))).rejects.toThrow("changed or was ambiguous");
+  expect(f.fetcher).toHaveBeenCalledTimes(1);
 });
 
 it("retains historical custody unless its existing explicit path was selected", async () => {
@@ -100,18 +106,19 @@ it("retains historical custody unless its existing explicit path was selected", 
     .toBe(f.body.assignmentSignature);
 });
 
-it("bounds the owner response before decoding", async () => {
+it.each(ownerChecks)("bounds the owner response before decoding ($kind)", async ({ check }) => {
   const f = fixture();
   f.fetcher.mockImplementation(async () => new Response(" ".repeat(1025), { headers: {
     "content-type": "application/json", [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY,
   } }));
-  await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(1000))).rejects.toThrow("byte bound");
+  await expect(check(f.db, f.id, AbortSignal.timeout(1000))).rejects.toThrow("byte bound");
+  expect(f.fetcher).toHaveBeenCalledTimes(1);
 });
 
-it("does not contact the hub after the stored assignment or upstream has changed", async () => {
+it.each(ownerChecks)("does not contact the hub after the stored assignment or upstream has changed ($kind)", async ({ check }) => {
   const f = fixture();
   f.row.request_payload.upstreamBaseUrl = "https://foreign.example/api/sync/v1";
-  await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(1000))).rejects.toThrow("matching authenticated upstream");
+  await expect(check(f.db, f.id, AbortSignal.timeout(1000))).rejects.toThrow("matching authenticated upstream");
   expect(f.fetcher).not.toHaveBeenCalled();
 });
 
@@ -153,14 +160,15 @@ function capacityBusy(seconds = 1) {
   } });
 }
 
-it("finishes the checkpoint check after capacity contention outlasts the old ten-second window, without downloading again", async () => {
-  await withHub((request, f) => request <= 4 ? capacityBusy(2) : f.response(), async f => {
-    expect(await assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(20_000))).toBe(f.body.assignmentSignature);
+it.each(ownerChecks)("finishes the $kind check after capacity contention outlasts the old ten-second window, without downloading again", async ({ kind, check }) => {
+  const seconds = kind === "ordinary" ? 4 : 2;
+  await withHub((request, f) => request <= 4 ? capacityBusy(seconds) : f.response(), async f => {
+    expect(await check(f.db, f.id, AbortSignal.timeout(20 * 60_000))).toBe(f.body.assignmentSignature);
     expect(f.execute).toHaveBeenCalledTimes(1);
     expect(f.requests).toEqual(Array.from({ length: 5 }, () => ({ method: "GET",
-      url: `/api/sync/v1/progressive-executions/${f.id}/historical-raw-archives/retention-owner?checkpoint=v1`,
+      url: `/api/sync/v1/progressive-executions/${f.id}/historical-raw-archives/retention-owner${kind === "checkpoint" ? "?checkpoint=v1" : ""}`,
       token: "fixture-token" })));
-    expect(vi.mocked(delay).mock.calls.map(call => call[0])).toEqual([2000, 2000, 4000, 2000]);
+    expect(vi.mocked(delay).mock.calls.map(call => call[0])).toEqual(kind === "checkpoint" ? [2000, 2000, 4000, 2000] : [4000, 4000, 4000, 4000]);
   });
 }, 25_000);
 
@@ -177,55 +185,65 @@ it.each([{}, { legacyAssignment: true }, { historical: true }])("bounds capacity
   });
 });
 
-it("keeps ordinary archive custody on its existing retry policy", async () => {
+it("bounds ordinary owner busy retries during a long-running native archive operation", async () => {
   vi.mocked(delay).mockResolvedValue(undefined);
   await withHub(() => capacityBusy(), async f => {
-    await expect(assertOrdinaryRegisteredCustody(f.db, f.id, AbortSignal.timeout(5000))).rejects.toBeInstanceOf(ArchiveAdmissionBusy);
-    expect(f.requests).toHaveLength(4);
-    expect(delay).toHaveBeenCalledTimes(3);
+    await expect(assertOrdinaryRegisteredCustody(f.db, f.id, AbortSignal.timeout(20 * 60_000))).rejects.toBeInstanceOf(ArchiveAdmissionBusy);
+    expect(f.requests).toHaveLength(12);
+    expect(delay).toHaveBeenCalledTimes(11);
+    expect(f.execute).toHaveBeenCalledTimes(1);
     expect(f.requests.every(request => !request.url?.includes("?checkpoint="))).toBe(true);
   });
 });
 
-it.each([401, 403, 404, 409, 500, 502, 503])("never sleeps or retries a permanent/unrecognized HTTP %i refusal", async status => {
+it.each(ownerChecks.flatMap(owner => [401, 403, 404, 409, 500, 502, 503].map(status => ({ ...owner, status }))))("never sleeps or retries a permanent/unrecognized HTTP $status refusal ($kind)", async ({ check, status }) => {
   await withHub(() => Response.json({ code: "not_capacity", error: "refused" }, { status }), async f => {
-    await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(5000))).rejects.toThrow(`HTTP ${status}`);
+    await expect(check(f.db, f.id, AbortSignal.timeout(20 * 60_000))).rejects.toThrow(`HTTP ${status}`);
     expect(f.requests).toHaveLength(1);
     expect(delay).not.toHaveBeenCalled();
   });
 });
 
-it.each([
+it.each(ownerChecks.flatMap(owner => [
   { body: '{"code":"sync_capacity_busy","retryAfterMs":2000}', retry: "1" },
   { body: '{"code":"sync_capacity_busy","retryAfterMs":1000}', retry: "0" },
   { body: '{"code":"sync_capacity_busy","retryAfterMs":61000}', retry: "61" },
   { body: '{"code":"sync_capacity_busy","retryAfterMs":1000}', retry: "" },
   { body: "invalid JSON", retry: "1" },
-])("does not retry a malformed capacity response %j", async ({ body, retry }) => {
+].map(response => ({ ...owner, ...response }))))("does not retry a malformed capacity response ($kind): $body / $retry", async ({ check, body, retry }) => {
   await withHub(() => new Response(body, { status: 503, headers: {
     "content-type": "application/json", "content-length": String(Buffer.byteLength(body)), "retry-after": retry,
   } }), async f => {
-    await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(5000))).rejects.toThrow("HTTP 503");
+    await expect(check(f.db, f.id, AbortSignal.timeout(20 * 60_000))).rejects.toThrow("HTTP 503");
     expect(f.requests).toHaveLength(1);
     expect(delay).not.toHaveBeenCalled();
   });
 });
 
-it.each([
-  { capability: false, override: {}, error: "has not enabled checkpoint checks" },
-  { capability: true, override: { assignmentSignature: "c".repeat(64) }, error: "changed or was ambiguous" },
-  { capability: true, override: { solverId: randomUUID() }, error: "changed or was ambiguous" },
-  { capability: true, override: { historicalRaw: true }, error: "Historical raw gateway" },
-])("still requires affirmative exact authority after capacity recovery: %j", async ({ capability, override, error }) => {
+it.each(ownerChecks.flatMap(owner => [
+  { override: { assignmentSignature: "c".repeat(64) }, error: "changed or was ambiguous" },
+  { override: { solverId: randomUUID() }, error: "changed or was ambiguous" },
+  { override: { historicalRaw: true }, error: "Historical raw gateway" },
+].map(refusal => ({ ...owner, ...refusal }))))("still requires affirmative exact authority after capacity recovery ($kind): $override", async ({ check, override, error }) => {
   vi.mocked(delay).mockResolvedValue(undefined);
-  await withHub((request, f) => request <= 4 ? capacityBusy() : f.response(capability, override), async f => {
-    await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(5000))).rejects.toThrow(error);
+  await withHub((request, f) => request <= 4 ? capacityBusy() : f.response(true, override), async f => {
+    await expect(check(f.db, f.id, AbortSignal.timeout(20 * 60_000))).rejects.toThrow(error);
     expect(f.requests).toHaveLength(5);
     expect(delay).toHaveBeenCalledTimes(4);
   });
 });
 
-it("honors cancellation during the checkpoint retry wait", async () => {
+it("does not authorize checkpoint deletion when a recovered older hub omits the capability", async () => {
+  vi.mocked(delay).mockResolvedValue(undefined);
+  await withHub((request, f) => request <= 4 ? capacityBusy() : f.response(false), async f => {
+    await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(5000)))
+      .rejects.toThrow("has not enabled checkpoint checks");
+    expect(f.requests).toHaveLength(5);
+    expect(delay).toHaveBeenCalledTimes(4);
+  });
+});
+
+it.each(ownerChecks)("honors cancellation during the $kind retry wait", async ({ check }) => {
   const controller = new AbortController();
   vi.mocked(delay).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
     .mockImplementationOnce((ms, value, options) => {
@@ -233,43 +251,69 @@ it("honors cancellation during the checkpoint retry wait", async () => {
       return timers.setTimeout(ms, value, options);
     });
   await withHub(() => capacityBusy(), async f => {
-    await expect(assertRegisteredCheckpointReleased(f.db, f.id, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(check(f.db, f.id, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
     expect(f.requests).toHaveLength(4);
     expect(delay).toHaveBeenCalledTimes(4);
   });
 });
 
-it("uses one overall deadline even when capacity keeps deferring the checkpoint probe", async () => {
+it.each(ownerChecks)("uses one overall deadline even when capacity keeps deferring the $kind probe", async ({ kind, check }) => {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => timeout(ms === 60_000 ? 1000 : ms));
   await withHub(() => capacityBusy(60), async f => {
-    await expect(assertRegisteredCheckpointReleased(f.db, f.id, new AbortController().signal))
+    await expect(check(f.db, f.id, new AbortController().signal))
       .rejects.toMatchObject({ name: "AbortError" });
     expect(deadline).toHaveBeenCalledWith(60_000);
-    expect(deadline).toHaveBeenCalledTimes(1);
+    expect(deadline).toHaveBeenCalledTimes(kind === "checkpoint" ? 1 : 2);
     expect(f.requests).toHaveLength(1);
     expect(delay).toHaveBeenCalledTimes(1);
   });
 });
 
-it("honors a shorter caller deadline during capacity backoff", async () => {
+it("keeps the ordinary HTTP request deadline when its native caller has a long restore budget", async () => {
+  const nativeSignal = AbortSignal.timeout(20 * 60_000);
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => timeout(ms === 10_000 ? 200 : ms));
+  const completed: Promise<void>[] = [];
+  await withHub((_request, f) => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      completed.push(timers.setTimeout(500).then(() => {
+        controller.enqueue(Buffer.from(JSON.stringify(f.body)));
+        controller.close();
+      }));
+    },
+  }), { headers: { "content-type": "application/json" } }), async f => {
+    try {
+      await expect(assertOrdinaryRegisteredCustody(f.db, f.id, nativeSignal))
+        .rejects.toMatchObject({ name: "TimeoutError" });
+      expect(deadlines).toHaveBeenCalledWith(10_000);
+      expect(f.requests).toHaveLength(1);
+      expect(f.execute).toHaveBeenCalledTimes(1);
+      expect(delay).not.toHaveBeenCalled();
+    } finally {
+      await Promise.all(completed);
+    }
+  });
+});
+
+it.each(ownerChecks)("honors a shorter caller deadline during capacity backoff ($kind)", async ({ check }) => {
   await withHub(() => capacityBusy(60), async f => {
-    await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(1000)))
+    await expect(check(f.db, f.id, AbortSignal.timeout(1000)))
       .rejects.toMatchObject({ name: "AbortError" });
     expect(f.requests).toHaveLength(1);
     expect(delay).toHaveBeenCalledTimes(1);
   });
 });
 
-it("does not retry transport errors or an already aborted check", async () => {
+it.each(ownerChecks)("does not retry transport errors or an already aborted check ($kind)", async ({ check }) => {
   const f = fixture();
   f.fetcher.mockRejectedValue(new TypeError("network unavailable"));
-  await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.timeout(5000))).rejects.toThrow("network unavailable");
+  await expect(check(f.db, f.id, AbortSignal.timeout(5000))).rejects.toThrow("network unavailable");
   expect(f.fetcher).toHaveBeenCalledTimes(1);
   expect(delay).not.toHaveBeenCalled();
   f.execute.mockClear();
   f.fetcher.mockClear();
-  await expect(assertRegisteredCheckpointReleased(f.db, f.id, AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+  await expect(check(f.db, f.id, AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
   expect(f.execute).not.toHaveBeenCalled();
   expect(f.fetcher).not.toHaveBeenCalled();
 });
