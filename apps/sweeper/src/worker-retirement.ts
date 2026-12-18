@@ -33,6 +33,11 @@ import {
   readWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
 import { affirmClosedWorkingFileEpoch } from "./closed-working-file-epoch";
+import {
+  findNextClosedWorkingFileReverification,
+  reverifyClosedWorkingFileCandidate,
+  type ClosedWorkingFileReverificationReceipt,
+} from "./closed-working-file-reverification-lane";
 import { configuredDeploymentRole } from "./config";
 import { assertRegisteredCheckpointReleased } from "./registered-retention-owner";
 import { FileRetentionHold, RetentionFiles } from "./retention-files";
@@ -426,7 +431,7 @@ async function persist(tx: DB, job: string, value: NonNullable<RecordState["reti
  * Commit the exact authority before the filesystem change. Recoveries can finish
  * an interrupted unlink, but cannot start another one without a fresh replay.
  */
-export async function retireClosedWorkerJob(
+async function retireClosedWorkerJobInternal(
   db: DB,
   job: string,
   options: Options,
@@ -695,16 +700,44 @@ export async function retireClosedWorkerJob(
   );
 }
 
-/** One authenticated transfer at a time. Avoid head-of-line blocking behind a held checkpoint.
- * Incomplete native removals are always reconciled before new work. */
-export async function retireNextWorkerJob(
-  db: DB,
+let workerRetentionTail: Promise<void> = Promise.resolve();
+
+/** Serialize archive/native exchanges across the normal and legacy lanes. */
+async function withWorkerRetentionSlot<T>(
   signal: AbortSignal,
-  volume = process.env.MEDIA_DIR ?? "/data/airfoilfoam",
-): Promise<Receipt | null> {
-  if (configuredDeploymentRole() !== "remote-solver" || signal.aborted)
-    return null;
-  const [candidate] = await db.transaction(async (tx) => {
+  task: () => Promise<T>,
+): Promise<T> {
+  const previous = workerRetentionTail;
+  let release!: () => void;
+  const turn = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  workerRetentionTail = previous.then(() => turn);
+  await previous;
+  try {
+    signal.throwIfAborted();
+    return await task();
+  } finally {
+    release();
+  }
+}
+
+export async function retireClosedWorkerJob(
+  db: DB,
+  job: string,
+  options: Options,
+): Promise<Receipt> {
+  return withWorkerRetentionSlot(options.signal, () =>
+    retireClosedWorkerJobInternal(db, job, options),
+  );
+}
+
+type WorkerRetentionReceipt = Receipt | ClosedWorkingFileReverificationReceipt;
+type WorkerRetentionLane = "reverify" | "retire";
+let nextWorkerRetentionLane: WorkerRetentionLane = "reverify";
+
+async function findNextWorkerRetirement(db: DB) {
+  return db.transaction(async (tx) => {
     await tx.execute(
       sql`SELECT set_config('statement_timeout','8000',true),set_config('jit','off',true)`,
     );
@@ -721,46 +754,85 @@ export async function retireNextWorkerJob(
       ORDER BY (j.strip_report ? 'workerRetirement') DESC,
         (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint DESC NULLS LAST,j.id LIMIT 1`);
   });
-  if (!candidate || signal.aborted) return null;
-  const job = candidate.id;
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
-  try {
-    if (!uuid.test(job) || !sha.test(candidate.ordinary))
-      throw Error("Invalid retirement candidate");
-    const resume =
-      candidate.authorization && !existsSync(resolve(volume, "jobs", job));
-    return await retireClosedWorkerJob(db, job, {
-      action: resume ? "recover" : "apply",
-      plan: candidate.authorization ?? undefined,
-      ordinaryPlan: candidate.ordinary,
-      volume,
-      signal: deadline,
-      timeoutMs: 30_000,
-    });
-  } catch (error) {
-    if (signal.aborted) return null;
-    const message = error instanceof Error ? error.message : "";
-    const reason = deadline.aborted
-      ? "timeout"
-      : error instanceof FileRetentionHold
-        ? "local ownership or content"
-        : /checkpoint|continuation|custody|authority/i.test(message)
-          ? "custody or checkpoint"
-          : "archive or database";
-    await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
-      jsonb_build_object('workerRetirementRetry',jsonb_build_object('reason',${reason}::text,
-        'after',clock_timestamp()+interval '30 minutes'))
-      WHERE id=${job}::uuid AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${candidate.ordinary}
-        AND strip_report#>>'{workerRetirement,state}' IS DISTINCT FROM 'removed'`);
-    console.warn(
-      JSON.stringify({
-        component: "remote-workspace-retention",
-        job,
-        held: reason,
-      }),
-    );
+}
+
+/** One authenticated transfer at a time. Alternate lanes when both have work;
+ * a held candidate records its own retry and the next tick can choose another. */
+export async function retireNextWorkerJob(
+  db: DB,
+  signal: AbortSignal,
+  volume = process.env.MEDIA_DIR ?? "/data/airfoilfoam",
+): Promise<WorkerRetentionReceipt | null> {
+  if (configuredDeploymentRole() !== "remote-solver" || signal.aborted)
     return null;
-  }
+  return withWorkerRetentionSlot(signal, async () => {
+    type LaneAttempt = {
+      selected: boolean;
+      receipt: WorkerRetentionReceipt | null;
+    };
+    const chooseReverification = async (): Promise<LaneAttempt> => {
+      const candidate = await findNextClosedWorkingFileReverification(db);
+      if (!candidate) return { selected: false, receipt: null };
+      nextWorkerRetentionLane = "retire";
+      return {
+        selected: true,
+        receipt: await reverifyClosedWorkingFileCandidate(db, candidate, signal, volume),
+      };
+    };
+    const chooseRetirement = async (): Promise<LaneAttempt> => {
+      const [candidate] = await findNextWorkerRetirement(db);
+      if (!candidate) return { selected: false, receipt: null };
+      nextWorkerRetentionLane = "reverify";
+      const job = candidate.id;
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
+      let receipt: Receipt | null = null;
+      try {
+        if (!uuid.test(job) || !sha.test(candidate.ordinary))
+          throw Error("Invalid retirement candidate");
+        const resume =
+          candidate.authorization && !existsSync(resolve(volume, "jobs", job));
+        receipt = await retireClosedWorkerJobInternal(db, job, {
+          action: resume ? "recover" : "apply",
+          plan: candidate.authorization ?? undefined,
+          ordinaryPlan: candidate.ordinary,
+          volume,
+          signal: deadline,
+          timeoutMs: 30_000,
+        });
+      } catch (error) {
+        if (signal.aborted) return { selected: true, receipt: null };
+        const message = error instanceof Error ? error.message : "";
+        const reason = deadline.aborted
+          ? "timeout"
+          : error instanceof FileRetentionHold
+            ? "local ownership or content"
+            : /checkpoint|continuation|custody|authority/i.test(message)
+              ? "custody or checkpoint"
+              : "archive or database";
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
+          jsonb_build_object('workerRetirementRetry',jsonb_build_object('reason',${reason}::text,
+            'after',clock_timestamp()+interval '30 minutes'))
+          WHERE id=${job}::uuid AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${candidate.ordinary}
+            AND strip_report#>>'{workerRetirement,state}' IS DISTINCT FROM 'removed'`);
+        console.warn(
+          JSON.stringify({
+            component: "remote-workspace-retention",
+            job,
+            held: reason,
+          }),
+        );
+      }
+      return { selected: true, receipt };
+    };
+    const first = nextWorkerRetentionLane === "reverify"
+      ? chooseReverification
+      : chooseRetirement;
+    const second = nextWorkerRetentionLane === "reverify"
+      ? chooseRetirement
+      : chooseReverification;
+    const selected = await first();
+    return selected.selected ? selected.receipt : (await second()).receipt;
+  });
 }
 
 type CancelledRow = {
