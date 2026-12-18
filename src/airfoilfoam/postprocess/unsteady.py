@@ -1432,9 +1432,51 @@ TREND_DOMINANT_SIGNIFICANCE = 4.0
 TREND_NET_MIN_FRACTION = 0.02
 
 
-def _refined_lag_period(ac: np.ndarray, k: int, dt: float) -> float:
-    """Parabolic interpolation of the autocorrelation maximum around lag k."""
-    y0, y1, y2 = float(ac[k - 1]), float(ac[k]), float(ac[k + 1])
+def _refined_lag_period(
+    ac: np.ndarray,
+    k: int,
+    dt: float,
+    values: np.ndarray,
+    *,
+    minimum_correlation: float,
+    lag_bounds: tuple[int, int] | None = None,
+) -> float:
+    """Refine an eligible peak without the finite-overlap attenuation bias.
+
+    Raw autocorrelation still selects the credible peak.  Its shrinking
+    overlap pulls a short observation's maximum toward shorter lags, even
+    for an exactly periodic waveform.  Normalise by the two overlapping
+    vectors' energies only inside that peak's existing lobe, retaining the
+    original correlation floor and physical lag bounds.
+    """
+    lower, upper = lag_bounds if lag_bounds is not None else (1, ac.size - 2)
+    left = right = k
+    while left > lower and ac[left - 1] < ac[left]:
+        left -= 1
+    while right < upper and ac[right + 1] < ac[right]:
+        right += 1
+    lags = np.arange(left, right + 1)
+    energy = np.concatenate(([0.0], np.cumsum(values * values)))
+    overlap_energy = np.sqrt(
+        energy[values.size - lags] * (energy[-1] - energy[lags])
+    )
+    if np.all(np.isfinite(overlap_energy)) and np.all(overlap_energy > 0):
+        correlation = ac[lags] * energy[-1] / overlap_energy
+        peak = int(np.argmax(correlation))
+        if (
+            0 < peak < correlation.size - 1
+            and ac[lags[peak]] >= minimum_correlation
+        ):
+            k = int(lags[peak])
+            ac = correlation
+            centre = peak
+        else:
+            centre = k
+    else:
+        centre = k
+    y0, y1, y2 = (
+        float(ac[centre - 1]), float(ac[centre]), float(ac[centre + 1])
+    )
     denom = y0 - 2.0 * y1 + y2
     shift = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
     shift = min(0.5, max(-0.5, shift))
@@ -1515,7 +1557,14 @@ def measure_period(
                     best = float(ac[peak_lags].max())
                     eligible = peak_lags[ac[peak_lags] >= peak_tolerance * best]
                     k = int(eligible.min())  # shortest lag = highest frequency
-                    period = _refined_lag_period(ac, k, dt)
+                    period = _refined_lag_period(
+                        ac,
+                        k,
+                        dt,
+                        vu,
+                        minimum_correlation=max(corr_threshold, peak_tolerance * best),
+                        lag_bounds=(k_lo, k_hi),
+                    )
                     if (
                         math.isfinite(period)
                         and period > 0
@@ -1557,7 +1606,9 @@ def measure_period(
     k = first_negative + int(np.argmax(ac[first_negative:]))
     if k <= 0 or k >= n - 1 or float(ac[k]) < corr_threshold:
         return None
-    period = _refined_lag_period(ac, k, dt)
+    period = _refined_lag_period(
+        ac, k, dt, vu, minimum_correlation=corr_threshold
+    )
     if not math.isfinite(period) or period <= 0 or span < min_cycles * period:
         return None
     return float(period)

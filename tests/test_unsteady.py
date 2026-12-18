@@ -26,6 +26,7 @@ from airfoilfoam.postprocess.unsteady import (
     shedding_frequency_band,
     stable_two_period_window,
     strouhal,
+    terminal_period_estimate,
     with_clean_cycle_recovery_progress,
 )
 from airfoilfoam.postprocess.images import find_all_vtus, select_vtus
@@ -166,7 +167,8 @@ def test_thick_section_wake_scale_corroborates_high_frequency_period():
     )
 
 
-def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path):
+@pytest.mark.parametrize("phase_shift", [0.0, math.pi / 2.0])
+def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path, phase_shift):
     """A geometry-scale wake still uses the strict clean-suffix contract."""
     speed = 30.0
     chord = 0.05
@@ -183,15 +185,17 @@ def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path):
             cl = -0.25 + 0.18 * math.sin(2.0 * math.pi * 71.0 * t)
             cd = 0.06 + 0.025 * math.cos(2.0 * math.pi * 47.0 * t)
         else:
-            cl = -0.448 + 0.0042 * math.sin(2.0 * math.pi * frequency * t)
+            phase = 2.0 * math.pi * frequency * t + phase_shift
+            cl = -0.448 + 0.0042 * math.sin(phase)
             cd = 0.0327 + 0.00018 * math.cos(
-                2.0 * math.pi * frequency * t + 0.2
+                phase + 0.2
             )
         lines.append(
             f"{t:.12g} {cd:.12g} 0 0 {cl:.12g} 0 0 "
             "0.099 0 0 0 0 0"
         )
     path.write_text("\n".join(lines) + "\n")
+    original = path.read_bytes()
 
     history = force_history(
         path,
@@ -209,6 +213,37 @@ def test_thick_section_clean_tail_excludes_late_corrupt_prefix(tmp_path):
     assert history.window_start > 0.045
     assert min(history.cl) > -0.46
     assert max(history.cl) < -0.43
+
+    # Publication and recovery both inherit the shared estimator.  Short
+    # clean suffixes and their independent halves must measure the physical
+    # cadence accurately, whatever phase the final sample happens to have.
+    source = coefficient_series(path)
+    tail = clean_periodic_tail(
+        *source,
+        speed=speed,
+        chord=chord,
+        required_cycles=4.5,
+        alpha_deg=0.0,
+        section_thickness_ratio=0.22,
+    )
+    recovery = terminal_period_estimate(
+        *source,
+        speed=speed,
+        chord=chord,
+        required_cycles=4.5,
+        alpha_deg=0.0,
+        section_thickness_ratio=0.22,
+    )
+    assert tail is not None and tail.audit.certified
+    assert recovery is not None and not recovery.ambiguous
+    for estimate in (tail.estimate, recovery):
+        assert estimate.period_s == pytest.approx(1.0 / frequency, rel=0.01)
+        assert estimate.first_half_s == pytest.approx(1.0 / frequency, rel=0.01)
+        assert estimate.second_half_s == pytest.approx(1.0 / frequency, rel=0.01)
+    assert tail.series[0][0] > 0.045
+    assert min(tail.series[1]) > -0.46
+    assert max(tail.series[1]) < -0.43
+    assert path.read_bytes() == original
 
 
 def _write_coeff(path, f, n=600, dt=0.01, cl0=0.75, cd0=0.30):
@@ -275,7 +310,9 @@ def test_force_history_from_coefficient_dat(tmp_path):
 
 @pytest.mark.parametrize("time_origin", [0.0, 600.0])
 @pytest.mark.parametrize("samples_per_period", [40, 160])
-@pytest.mark.parametrize(("observed_cycles", "retained_cycles"), [(6.75, 6), (12.0, 7)])
+@pytest.mark.parametrize(
+    ("observed_cycles", "retained_cycles"), [(6.75, 6), (6.95, 6), (12.0, 7)],
+)
 def test_force_history_keeps_corroborated_seven_period_cadence(
     tmp_path, time_origin, samples_per_period, observed_cycles, retained_cycles,
 ):
