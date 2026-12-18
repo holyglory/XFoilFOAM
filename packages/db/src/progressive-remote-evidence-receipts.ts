@@ -18,6 +18,7 @@ import { recordProgressiveCfdEvidence } from "./progressive-cfd-evidence";
 import type { ProgressiveStorageEvidenceRecoveryScope } from "./progressive-cfd-evidence";
 import {
   ProgressiveRemoteEvidenceConflict,
+  preparedProgressiveRemoteEvidenceApplicationSha256,
   resolveProgressiveRemoteEvidence,
   prepareProgressiveRemoteEvidence,
   type ProgressiveRemoteEvidenceReference,
@@ -105,9 +106,8 @@ async function sourceAndReceipt(
       Number(receipt.sequence) !== prepared.receiptSequence ||
       receipt.anchor_signature !== prepared.receiptSignature ||
       receipt.storage_only !== prepared.storageOnly ||
-      analysisContentHash(
-        progressiveRemotePointProjection(source).evidencePayload,
-      ) !== pin.applicationSha256
+      (preparedProgressiveRemoteEvidenceApplicationSha256(input.progressiveEvidence) ??
+        analysisContentHash(progressiveRemotePointProjection(source).evidencePayload)) !== pin.applicationSha256
     )
       throw new ProgressiveRemoteEvidenceConflict(
         "Progressive replay changed its original receipt or scientific source",
@@ -254,6 +254,8 @@ export async function prepareProgressiveRemoteReceiptReplay(
     })
   ).get(receipt.resultAttemptId)!;
   const pin = original.pin;
+  const sourceApplicationSha256 =
+    preparedProgressiveRemoteEvidenceApplicationSha256(input.progressiveEvidence);
   await assertSignedStorageBinding(
     db,
     input,
@@ -279,9 +281,8 @@ export async function prepareProgressiveRemoteReceiptReplay(
     analysisContentHash(
       progressiveRemotePointProjection(originalReport).evidencePayload,
     ) !== pin.applicationSha256 ||
-    analysisContentHash(
-      progressiveRemotePointProjection(source).evidencePayload,
-    ) !== pin.applicationSha256
+    (sourceApplicationSha256 ??
+      analysisContentHash(progressiveRemotePointProjection(source).evidencePayload)) !== pin.applicationSha256
   )
     throw new ProgressiveRemoteEvidenceConflict(
       "Archived attempt differs from its original signed report point",

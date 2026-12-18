@@ -7,6 +7,7 @@ import {
 import { sql } from "drizzle-orm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DB } from "./client";
+import { analysisContentHash } from "./analysis-target";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import {
   resolveProgressiveReportedPoint,
@@ -15,6 +16,7 @@ import {
   validateStoredProgressiveReport,
   type ProgressiveRemoteReport,
 } from "./progressive-remote-report";
+import { progressiveRemotePointProjection } from "./progressive-remote-point-projection";
 
 export interface ProgressiveRemoteEvidenceReference {
   sequence: number;
@@ -45,6 +47,7 @@ type VerifiedMember = NonNullable<
 interface PreparedSource {
   source: PointSource;
   signature: string;
+  applicationSha256: string;
   storage: { member?: VerifiedMember; version: string };
 }
 const preparedReports = new WeakMap<
@@ -97,6 +100,12 @@ export function withPreparedProgressiveRemoteEvidenceReports<T>(read: PreparedRe
 export function recheckPreparedEvidenceReport(db: DB, reference: ProgressiveRemoteEvidenceReference) {
   const prepared = preparedReports.get(reference);
   return prepared ? stillStored(db, prepared) : Promise.resolve(false);
+}
+
+export function preparedProgressiveRemoteEvidenceApplicationSha256(
+  reference: ProgressiveRemoteEvidenceReference | undefined,
+) {
+  return reference ? preparedReports.get(reference)?.applicationSha256 : undefined;
 }
 
 export function prepareProgressiveRemoteEvidence(db: DB, input: EvidenceInput) {
@@ -246,6 +255,9 @@ async function resolveEvidence(
     const candidate: PreparedSource = {
       source: { ...selected },
       signature: validated.contentSignature,
+      applicationSha256: analysisContentHash(
+        progressiveRemotePointProjection(selected).evidencePayload,
+      ),
       storage: { member, version: String(stored.source_version) },
     };
     if (!(await stillStored(db, candidate)))

@@ -4,7 +4,7 @@ import { PgTransaction } from "drizzle-orm/pg-core";
 import type { DB } from "./client";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import { readProgressiveEvidenceCustodyReceipt } from "./progressive-evidence-custody";
-import { pinPreparedProgressiveRemoteReport, withPreparedProgressiveRemoteEvidenceReports, recheckPreparedEvidenceReport, prepareProgressiveRemoteEvidence, resolveProgressiveRemoteEvidence, ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
+import { pinPreparedProgressiveRemoteReport, withPreparedProgressiveRemoteEvidenceReports, recheckPreparedEvidenceReport, prepareProgressiveRemoteEvidence, preparedProgressiveRemoteEvidenceApplicationSha256, resolveProgressiveRemoteEvidence, ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
 import { prepareProgressiveRemoteReceiptReplay, readProgressiveRemoteEvidenceReceipt, type ProgressiveRemoteEvidenceDelivery } from "./progressive-remote-evidence-receipts";
 import type { AttemptEvidenceArchiveReader } from "./attempt-evidence-reader";
 import { hasAttemptEvidenceStoragePointer } from "./attempt-evidence-storage";
@@ -12,6 +12,7 @@ import { progressiveRemotePointProjection } from "./progressive-remote-point-pro
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   isFinalProgressiveRemoteReport,
+  progressiveReportedPointSourceSets,
   progressiveReportedPointSources,
   validateProgressiveRemoteReport,
 } from "./progressive-remote-report";
@@ -160,15 +161,16 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     freezeProgressiveReport(report);
     freezeProgressiveReport(validated.report);
     Object.freeze(validated);
+    const sourceSets = validated.report.result
+      ? progressiveReportedPointSourceSets(validated.report.result)
+      : undefined;
     prepared.reports.set(key, { report, validated,
       assignment: canonicalAnalysisJson(assignment), current,
-      inventory: progressiveRemoteReportInventory(validated.report),
-      sources: validated.report.result ? progressiveReportedPointSources(validated.report.result) : [],
-      finalPointSignatures: new Set(validated.report.result ? progressiveReportedPointSources({
-        ...validated.report.result, polars: validated.report.result.polars.map(polar => ({ ...polar, attempts: [] })),
-      }).map(source => source.contentSignature) : []),
-      noPhysicalEvidenceSignatures: terminalReportNoPhysicalEvidenceSignatures(validated.report),
-      diagnostics: diagnosticSignatures(validated.report),
+      inventory: progressiveRemoteReportInventory(validated.report, validated.contentSignature),
+      sources: sourceSets?.all ?? [],
+      finalPointSignatures: new Set(sourceSets?.points.map(source => source.contentSignature) ?? []),
+      noPhysicalEvidenceSignatures: terminalReportNoPhysicalEvidenceSignatures(validated.report, sourceSets),
+      diagnostics: diagnosticSignatures(validated.report, sourceSets?.attempts),
     });
   };
   for (const row of rows) {
@@ -325,14 +327,15 @@ export function progressiveReportedDiagnosticFailureKind(
   return point.failure_disposition as ProgressiveDiagnosticFailureKind;
 }
 
-function diagnosticSignatures(report: ProgressiveRemoteReport) {
+function diagnosticSignatures(
+  report: ProgressiveRemoteReport,
+  attempts?: ReturnType<typeof progressiveReportedPointSources>,
+) {
   const prepared = preparedReportEntry(report);
   if (prepared) return new Set(prepared.diagnostics);
   if (!report.result) return new Set<string>();
-  return new Set(progressiveReportedPointSources({
-    ...report.result,
-    polars: report.result.polars.map((polar) => ({ ...polar, points: [] })),
-  }).filter(({ point }) => progressiveReportedDiagnosticFailureKind(point) !== null)
+  const reportAttempts = attempts ?? progressiveReportedPointSourceSets(report.result).attempts;
+  return new Set(reportAttempts.filter(({ point }) => progressiveReportedDiagnosticFailureKind(point) !== null)
     .map((source) => source.contentSignature));
 }
 
@@ -404,7 +407,10 @@ export async function readProgressiveRemoteSourceClassifications(
   for (const entry of reports) {
     const validated = validatePreparedProgressiveRemoteReport(await retentionReport(db, entry, executionId), envelope);
     const prepared = preparedReportEntry(validated.report);
-    const inventory = prepared?.inventory ?? progressiveRemoteReportInventory(validated.report);
+    const sourceSets = validated.report.result
+      ? progressiveReportedPointSourceSets(validated.report.result)
+      : undefined;
+    const inventory = prepared?.inventory ?? progressiveRemoteReportInventory(validated.report, validated.contentSignature);
     if (validated.contentSignature !== entry.content_signature ||
       inventory.inventorySignature !== entry.inventory_signature ||
       inventory.sources.length !== Number(entry.source_count) ||
@@ -413,8 +419,8 @@ export async function readProgressiveRemoteSourceClassifications(
     verified.set(validated.report.sequence, {
       signature: validated.contentSignature,
       inventory,
-      diagnostics: diagnosticSignatures(validated.report),
-      failureKinds: new Map(validated.report.result ? (prepared?.sources ?? progressiveReportedPointSources(validated.report.result))
+      diagnostics: diagnosticSignatures(validated.report, sourceSets?.attempts),
+      failureKinds: new Map(validated.report.result ? (prepared?.sources ?? sourceSets?.all ?? [])
         .map((source) => [source.contentSignature, progressiveReportedDiagnosticFailureKind(source.point)]) : []),
     });
   }
@@ -472,15 +478,19 @@ export function terminalReportHasNoPhysicalEvidence(
 
 export function terminalReportNoPhysicalEvidenceSignatures(
   report: ProgressiveRemoteReport,
+  sourceSets?: ReturnType<typeof progressiveReportedPointSourceSets>,
 ) {
   const prepared = preparedReportEntry(report);
   if (prepared) return new Set(prepared.noPhysicalEvidenceSignatures);
+  const reportSourceSets = sourceSets ?? (report.result
+    ? progressiveReportedPointSourceSets(report.result)
+    : undefined);
   if (report.result?.state === "completed" && isFinalProgressiveRemoteReport(report))
-    return diagnosticSignatures(report);
+    return diagnosticSignatures(report, reportSourceSets?.attempts);
   if (!report.result || !["failed", "cancelled"].includes(report.result.state))
     return new Set<string>();
   return new Set(
-    progressiveReportedPointSources(report.result)
+    (reportSourceSets?.all ?? progressiveReportedPointSources(report.result))
       .filter(({ point }) => {
         const coefficients = [point.cl, point.cd, point.cm];
         return (
@@ -626,15 +636,6 @@ async function inspectRemoteSources(db: DB, executionId: string, allowMissingSib
   let pendingArchives = 0;
   for (const source of sources) {
     if (source.result_attempt_id == null) continue;
-    if (
-      source.archive_id == null && source.storage_only !== true &&
-      (!source.evidence_signature ||
-        analysisContentHash(source.evidence_payload) !==
-          source.evidence_signature)
-    )
-      throw new Error(
-        "Remote retention differs from its immutable CFD evidence receipt",
-      );
     const delivery: ProgressiveRemoteEvidenceDelivery = {
       solverId: report.solverId,
       promiseId: report.promiseId,
@@ -651,6 +652,11 @@ async function inspectRemoteSources(db: DB, executionId: string, allowMissingSib
       },
     };
     const prepared = retentionContext.getStore()?.deliveries.get(String(source.result_attempt_id));
+    if (source.archive_id == null && source.storage_only !== true &&
+      (!source.evidence_signature || analysisContentHash(source.evidence_payload) !== source.evidence_signature))
+      throw new Error(
+        "Remote retention differs from its immutable CFD evidence receipt",
+      );
     if (source.archive_id || prepared) {
       if (!prepared || canonicalAnalysisJson(prepared) !== canonicalAnalysisJson(delivery))
         throw new Error("Cold remote retention requires its current original delivery to be prepared before locking");
@@ -662,7 +668,8 @@ async function inspectRemoteSources(db: DB, executionId: string, allowMissingSib
     if (!reported)
       throw new Error("Remote retention has no exact source report");
     if (source.archive_id && source.storage_only !== true &&
-      analysisContentHash(progressiveRemotePointProjection(reported).evidencePayload) !== source.evidence_signature)
+      (preparedProgressiveRemoteEvidenceApplicationSha256(delivery.progressiveEvidence) ??
+        analysisContentHash(progressiveRemotePointProjection(reported).evidencePayload)) !== source.evidence_signature)
       throw new Error("Remote retention differs from its original CFD evidence receipt");
     const hasManifest =
       reported.point.evidence_artifacts?.some(

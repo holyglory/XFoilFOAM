@@ -57,6 +57,24 @@ export function normalizeProgressiveRemoteReportJson<T>(value: T): T {
 
 type ReportPolar = JobResult["polars"][number];
 type ReportPoint = ReportPolar["points"][number];
+type ReportedPointSource = {
+  point: ReportPoint;
+  polar: ReportPolar;
+  contentSignature: string;
+};
+
+type ReportedPointSourceSets = {
+  all: ReportedPointSource[];
+  points: ReportedPointSource[];
+  attempts: ReportedPointSource[];
+};
+
+// Validated reports are frozen before retention and publication consume them.
+// Their point signatures are expensive to derive, so keep the derived sets
+// weakly keyed to the immutable result object. Mutable fixture and caller
+// objects deliberately bypass this cache so mutation remains observable.
+const frozenPointSourceSets = new WeakMap<object, ReportedPointSourceSets>();
+
 function pointIdentity(
   result: JobResult,
   polar: ReportPolar,
@@ -77,19 +95,52 @@ export function progressiveReportedPointSignature(result: JobResult, polar: Repo
   return analysisContentHash(pointIdentity(result, polar, point));
 }
 
+function buildPointSourceSets(result: JobResult): ReportedPointSourceSets {
+  const all = new Map<string, ReportedPointSource>();
+  const points = new Map<string, ReportedPointSource>();
+  const attempts = new Map<string, ReportedPointSource>();
+  for (const polar of result.polars) {
+    for (const point of polar.points) {
+      const source = {
+        point,
+        polar,
+        contentSignature: progressiveReportedPointSignature(result, polar, point),
+      };
+      if (!all.has(source.contentSignature)) all.set(source.contentSignature, source);
+      if (!points.has(source.contentSignature)) points.set(source.contentSignature, source);
+    }
+    for (const point of polar.attempts ?? []) {
+      const source = {
+        point,
+        polar,
+        contentSignature: progressiveReportedPointSignature(result, polar, point),
+      };
+      if (!all.has(source.contentSignature)) all.set(source.contentSignature, source);
+      if (!attempts.has(source.contentSignature)) attempts.set(source.contentSignature, source);
+    }
+  }
+  return {
+    all: [...all.values()],
+    points: [...points.values()],
+    attempts: [...attempts.values()],
+  };
+}
+
+function pointSourceSets(result: JobResult): ReportedPointSourceSets {
+  if (!Object.isFrozen(result)) return buildPointSourceSets(result);
+  const cached = frozenPointSourceSets.get(result);
+  if (cached) return cached;
+  const built = buildPointSourceSets(result);
+  frozenPointSourceSets.set(result, built);
+  return built;
+}
+
+export function progressiveReportedPointSourceSets(result: JobResult) {
+  return pointSourceSets(result);
+}
+
 export function progressiveReportedPointSources(result: JobResult) {
-  const candidates = result.polars.flatMap((polar) =>
-    [...polar.points, ...(polar.attempts ?? [])].map((point) => ({
-      point,
-      polar,
-      contentSignature: progressiveReportedPointSignature(result, polar, point),
-    })),
-  );
-  return [
-    ...new Map(
-      candidates.map((source) => [source.contentSignature, source]),
-    ).values(),
-  ];
+  return pointSourceSets(result).all;
 }
 
 type PointSelector = {
