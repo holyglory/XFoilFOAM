@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { execFile, execFileSync } from "node:child_process";
@@ -76,7 +76,10 @@ vi.mock("../../api/src/db", async original => ({
 }));
 
 const client = createClient({ max: 1 });
-afterAll(() => client.sql.end());
+afterAll(async () => {
+  try { await failedRenderRun; }
+  finally { await client.sql.end(); }
+});
 const url = "https://registered.invalid/api/sync/v1",
   token = "registered-worker-test-token";
 
@@ -4201,6 +4204,7 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
   // Vitest's test deadline does not cancel the callback. Drain its fixture and
   // database/server teardown before any sibling can borrow process-wide state.
   // A deadline remains a failure even if the late callback eventually passes.
+  beforeEach(async () => { await failedRenderRun; }, 300_000);
   afterEach(async () => { await failedRenderRun; }, 300_000);
 
   it("keeps bounded scenario labels, causes, scalar checks and source frames without private error data", () => {
@@ -4275,64 +4279,106 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
     }
   });
 
-  it("preserves warm GOE29B and cold mixed GOE369 failures, enforces both independent proofs and all bounded maintenance controls", async () => {
-    failedRenderRun = withFailedRenderDatabases(async (hub, worker, base) => {
-      const [database] = await worker.sql`SELECT current_database() AS name`;
-      const workerUrl = new URL(databaseUrl());
-      workerUrl.pathname = "/" + String(database.name);
-      const hosts = { hub: hub.db, worker: worker.db, base, workerUrl: workerUrl.href };
-      const failures: Error[] = [];
-      const scenario = async (label: string, operation: () => Promise<void>) => {
-        const previousRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
-        const started = Date.now();
-        console.info(JSON.stringify({ fixture: "rejected-render", scenario: label, phase: "started" }));
-        try { await operation(); }
-        catch (cause) { failures.push(failedRenderFailure(label, cause)); }
-        finally {
-          try { expect(process.env.AIRFOILFOAM_DEPLOYMENT_ROLE).toBe(previousRole); }
-          catch (cause) { failures.push(failedRenderFailure(`${label} role restoration`, cause)); }
-          console.info(JSON.stringify({ fixture: "rejected-render", scenario: label, phase: "finished", elapsedMs: Date.now() - started }));
-        }
-      };
-      await scenario("warm GOE29B custody", () => withFailedRenderMirror(hosts, { mixed: false }, fixture => verifyFailedRenderJourney(fixture, false)));
-      await scenario("cold mixed GOE369 custody", () => withFailedRenderMirror(hosts, { mixed: true, cold: true }, fixture => verifyFailedRenderJourney(fixture, true)));
-      await scenario("ordinary warm render receipts with hub-only progressive evidence", () =>
-        withFailedRenderMirror(hosts, { mixed: false, ordinaryReceipt: true }, fixture => verifyOrdinaryFailedReceiptJourney(fixture, true, false)));
-      await scenario("ordinary render receipts with archived hub histories", () =>
-        withFailedRenderMirror(hosts, { mixed: true, cold: true, ordinaryReceipt: true }, fixture => verifyOrdinaryFailedReceiptJourney(fixture, true, true)));
-      for (const shape of [
+  describe.sequential("preserves warm GOE29B and cold mixed GOE369 failures, enforces both independent proofs and all bounded maintenance controls", () => {
+    let hosts: Parameters<typeof withFailedRenderMirror>[0];
+    let databaseRun: Promise<void> | undefined;
+    let releaseDatabases!: () => void;
+    const released = new Promise<void>(resolve => { releaseDatabases = resolve; });
+
+    // Keep the existing three database copies (isolated source, hub, worker)
+    // once for all ten cases, rather than copying the same source per test.
+    beforeAll(async () => {
+      let markReady!: () => void;
+      const ready = new Promise<void>(resolve => { markReady = resolve; });
+      databaseRun = withFailedRenderDatabases(async (hub, worker, base) => {
+        const [database] = await worker.sql`SELECT current_database() AS name`;
+        const workerUrl = new URL(databaseUrl());
+        workerUrl.pathname = "/" + String(database.name);
+        hosts = { hub: hub.db, worker: worker.db, base, workerUrl: workerUrl.href };
+        markReady();
+        await released;
+      });
+      // Fixture setup failures reject the hook instead of leaving it waiting
+      // for readiness. The original promise also stays owned by afterAll.
+      await Promise.race([ready, databaseRun]);
+    }, 300_000);
+
+    afterAll(async () => {
+      try { await failedRenderRun; }
+      finally {
+        releaseDatabases();
+        await databaseRun;
+      }
+    }, 300_000);
+
+    const scenarios: Array<{
+      label: string;
+      shape: FailedRenderShape;
+      verify: (fixture: FailedRenderFixture) => Promise<void>;
+    }> = [
+      { label: "warm GOE29B custody", shape: { mixed: false },
+        verify: fixture => verifyFailedRenderJourney(fixture, false) },
+      { label: "cold mixed GOE369 custody", shape: { mixed: true, cold: true },
+        verify: fixture => verifyFailedRenderJourney(fixture, true) },
+      { label: "ordinary warm render receipts with hub-only progressive evidence", shape: { mixed: false, ordinaryReceipt: true },
+        verify: fixture => verifyOrdinaryFailedReceiptJourney(fixture, true, false) },
+      { label: "ordinary render receipts with archived hub histories", shape: { mixed: true, cold: true, ordinaryReceipt: true },
+        verify: fixture => verifyOrdinaryFailedReceiptJourney(fixture, true, true) },
+      ...[
         { mixed: true, diagnosticOnly: true },
         { mixed: true, extraPosition: true },
         { mixed: true, first: 66, reports: 129 },
         { mixed: true, first: 66, reports: 129, ordinaryReceipt: true },
         { mixed: true, reports: 82 },
-      ]) await scenario(`proof cap ${JSON.stringify(shape)}`, () => withFailedRenderMirror(hosts, shape, async fixture => {
-        expect(fixture.assignment.terminalReceipt).not.toHaveProperty("failedRenderSetSignature");
-        const before = await fixture.snapshot();
-        const unexpected = async () => { throw new Error("Over-cap proof must refuse before the hub fetch"); };
-        expect((await reconcileTerminalProgressiveMirror(fixture.db, { promiseId: fixture.envelope.promiseId,
-          failedRenderReceipts: true, preview: true, fetcher: unexpected })).outcome).toBe("unsettled-reports");
-        expect(await fixture.snapshot()).toEqual(before);
-      }));
+      ].map(shape => ({
+        label: `proof cap ${JSON.stringify(shape)}`, shape,
+        verify: async (fixture: FailedRenderFixture) => {
+          expect(fixture.assignment.terminalReceipt).not.toHaveProperty("failedRenderSetSignature");
+          const before = await fixture.snapshot();
+          const unexpected = async () => { throw new Error("Over-cap proof must refuse before the hub fetch"); };
+          expect((await reconcileTerminalProgressiveMirror(fixture.db, { promiseId: fixture.envelope.promiseId,
+            failedRenderReceipts: true, preview: true, fetcher: unexpected })).outcome).toBe("unsettled-reports");
+          expect(await fixture.snapshot()).toEqual(before);
+        },
+      })),
       // Both independent limits are inclusive: 128 headers with exactly 64
       // post-source originals remain valid without reading the 64 empty prefix.
-      await scenario("inclusive 128-header / 64-original boundary", () => withFailedRenderMirror(hosts, { mixed: true, first: 65, reports: 128 }, async fixture => {
-        const before = await fixture.snapshot();
-        expect(fixture.assignment.terminalReceipt?.failedRenderSetSignature).toMatch(/^[a-f0-9]{64}$/);
-        const preview = await reconcileTerminalProgressiveMirror(fixture.db, { promiseId: fixture.envelope.promiseId,
-          failedRenderReceipts: true, preview: true, fetcher: fixture.fetcher });
-        expect(preview).toMatchObject({ outcome: "eligible", reports: 128, failedRenderReceipts: 3,
-          failedRenderSetSignature: fixture.assignment.terminalReceipt?.failedRenderSetSignature });
-        expect(await fixture.snapshot()).toEqual(before);
-      }));
-      if (failures.length) throw failedRenderAggregate(failures);
-    });
-    try { await failedRenderRun; }
-    finally { failedRenderRun = undefined; }
-    // This includes three bounded database copies, both receipt kinds, warm
-    // and archived histories and all proof boundaries. The governed suite retains
-    // its 1200-second outer deadline; no scientific/proof limit changes.
-  }, 600_000);
+      { label: "inclusive 128-header / 64-original boundary", shape: { mixed: true, first: 65, reports: 128 },
+        verify: async fixture => {
+          const before = await fixture.snapshot();
+          expect(fixture.assignment.terminalReceipt?.failedRenderSetSignature).toMatch(/^[a-f0-9]{64}$/);
+          const preview = await reconcileTerminalProgressiveMirror(fixture.db, { promiseId: fixture.envelope.promiseId,
+            failedRenderReceipts: true, preview: true, fetcher: fixture.fetcher });
+          expect(preview).toMatchObject({ outcome: "eligible", reports: 128, failedRenderReceipts: 3,
+            failedRenderSetSignature: fixture.assignment.terminalReceipt?.failedRenderSetSignature });
+          expect(await fixture.snapshot()).toEqual(before);
+        },
+      },
+    ];
+
+    // Each original scenario gets its own unchanged 600-second test bound.
+    // The governed suite still owns the same 1200-second outer deadline.
+    for (const { label, shape, verify } of scenarios) {
+      it(label, async () => {
+        failedRenderRun = (async () => {
+          const failures: Error[] = [];
+          const previousRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+          const started = Date.now();
+          console.info(JSON.stringify({ fixture: "rejected-render", scenario: label, phase: "started" }));
+          try { await withFailedRenderMirror(hosts, shape, verify); }
+          catch (cause) { failures.push(failedRenderFailure(label, cause)); }
+          finally {
+            try { expect(process.env.AIRFOILFOAM_DEPLOYMENT_ROLE).toBe(previousRole); }
+            catch (cause) { failures.push(failedRenderFailure(`${label} role restoration`, cause)); }
+            console.info(JSON.stringify({ fixture: "rejected-render", scenario: label, phase: "finished", elapsedMs: Date.now() - started }));
+          }
+          if (failures.length) throw failedRenderAggregate(failures);
+        })();
+        try { await failedRenderRun; }
+        finally { failedRenderRun = undefined; }
+      }, 600_000);
+    }
+  });
 
   it("closes only the four exact stopped continuation startup mirrors with independent authenticated retained receipts", async () => {
     failedRenderRun = withFailedRenderDatabases(async (hub, worker, base) => {
