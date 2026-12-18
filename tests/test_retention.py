@@ -5662,6 +5662,367 @@ def test_worker_retirement_log_ownership_uses_exact_restored_angle_and_content(t
                                  else raw + b"x" if fault == "size" else raw)
 
 
+@pytest.fixture
+def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
+    """The native stdin/controller boundary with eight real, fully restored archives.
+
+    Extend the existing retirement/replay acceptance surface. Only the broker's
+    authenticated authority is a fixture; archive bytes, member verification,
+    original/scaled PNGs, ordinary reclaim, locks, detach and unlink are real.
+    """
+    from copy import deepcopy
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import struct
+    import zlib
+    import google_crc32c
+    import airfoilfoam.worker_retirement as retirement
+    from airfoilfoam.automatic_retention import restore_archive
+    from airfoilfoam.closed_progressive_retention import reclaim_closed_progressive_files
+    from airfoilfoam.evidence_store import create_tar_zst
+
+    options = getattr(request, "param", None)
+    empty = options == "failed-no-media"
+    job = "8810be0c-7dae-4539-9024-a738a4950e7b"
+    root = tmp_path / "jobs" / job
+    fence = tmp_path / "submissions" / job
+    sha = lambda raw: hashlib.sha256(raw).hexdigest()
+    crc = lambda raw: base64.b64encode(google_crc32c.Checksum(raw).digest()).decode()
+    uuid = lambda n: f"00000000-0000-4000-8000-{n:012d}"
+    now = lambda: datetime.now(timezone.utc).isoformat()
+
+    def png(width, height, color):
+        def chunk(name, raw):
+            body = name + raw
+            return struct.pack(">I", len(raw)) + body + struct.pack(">I", zlib.crc32(body))
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress((b"\x00" + bytes([color, 0, 0]) * width) * height)) + chunk(b"IEND", b""))
+
+    def source_hash(source):
+        # JS JSON.stringify treats an integral AoA as an integer, even if the
+        # engine originally serialized it as 2.0. All other numbers are ints.
+        angle = source["aoaDeg"]
+        value = {**source, "aoaDeg": int(angle) if angle == int(angle) else angle}
+        wire = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        if isinstance(options, dict):
+            # Explicit JavaScript wire literals exercise both sides of its 1e-6
+            # exponent boundary independently of the native source serializer.
+            wire = wire.replace('"aoaDeg":' + json.dumps(value["aoaDeg"]), '"aoaDeg":' + options["wireAngle"], 1)
+        return sha(wire.encode())
+
+    def refresh_source(row):
+        for key in ("receipt", "readback"):
+            row[key]["sourceSha256"] = source_hash(row[key]["source"])
+
+    _write(root / ".execute.lock", b"")
+    _write(root / ".publication.lock", b"")
+    _write(fence / ".submission.lock", b"")
+    for state in ("accepted", "dispatching"):
+        _write_json(fence / f".submission-{state}.json", {"version": 1, "job_id": job, "state": state,
+                    "recorded_at": "2026-01-01", "request_sha256": "1" * 64})
+    _write_json(root / "request.json", {"execution_id": job})
+    state = "failed" if empty else "completed"
+    _write_json(root / "status.json", {"job_id": job, "state": state, "phase": state,
+                "completed_cases": 8, "total_cases": 8, "active_pids": [], "cpu_tokens_held": 0,
+                "cpu_tokens_waiting": 0, "active_solver": None, "active_case_slug": None})
+    mesh = _write(root / "cases/c0p05_u166/constant/polyMesh/points", b"shared original mesh")
+    other = _write(root.parent / "unrelated/keep", b"another execution")
+    proofs, reads, attempts, media = [], [], [], []
+    originals, scaled = [], []
+    archive_paths = []
+    fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
+              "pressure", "pressure_coefficient", "velocity_magnitude")
+    for index, angle in enumerate(range(-5, 3)):
+        if index == 7 and isinstance(options, dict):
+            angle = options["angle"]
+        case = root / "cases/c0p05_u166"
+        solver = case / f"transient_a{index}"
+        directory = f"cases/c0p05_u166/a{index}/evidence"
+        folder = root / directory
+        images = {}
+        kept = []
+        success = index == 7 and not empty
+        if success:
+            for number, field in enumerate(fields):
+                original = _write(case / f"a{index}/images/{field}.png", png(32, 24, number + 1))
+                thumb = _write(folder / f"scaled_media/default_v1_zoom2/v8/{field}.png", png(8, 6, number + 1))
+                originals.append(original)
+                scaled.append(thumb)
+                images[field] = f"a{index}/images/{field}.png"
+                kept.append({"path": thumb.relative_to(root).as_posix(), "field": field,
+                             "sha256": sha(thumb.read_bytes()), "byteSize": thumb.stat().st_size})
+        members = {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
+        for name, raw in members.items():
+            _write(solver / Path(name).relative_to("time_directories"), raw)
+        manifest_path = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
+            "aoaDeg": float(angle), "methodKey": "openfoam.urans", "unsteady": not success,
+            "media": {"instantaneous": images}, "files": [
+                {"path": name, "sha256": sha(raw), "byteSize": len(raw)} for name, raw in sorted(members.items())]})
+        manifest_raw = manifest_path.read_bytes()
+        source = tmp_path / "canonical-payloads" / str(index)
+        _write(source / "evidence_manifest.json", manifest_raw)
+        for name, raw in members.items():
+            _write(source / name, raw)
+        record = create_tar_zst(source, tmp_path / f"canonical-{index}.tar.zst")
+        archive_paths.append(record.path)
+        archive = {"bucket": "isolated-fixture", "objectKey": f"sha256/{record.stored_sha256}.tar.zst",
+                   "generation": "18446744073709551614", "crc32c": crc(record.path.read_bytes()),
+                   "storedSha256": record.stored_sha256, "storedByteSize": record.stored_size,
+                   "tarSha256": record.tar_sha256, "tarByteSize": record.tar_size,
+                   "manifestSha256": sha(manifest_raw), "manifestByteSize": len(manifest_raw),
+                   "zstdLevel": record.zstd_level, "bundledFileCount": len(members)}
+        upload = uuid(100 + index)
+        proof = {"directory": directory, "manifestSha256": sha(manifest_raw), "manifestByteSize": len(manifest_raw),
+                 "brokeredUploadId": upload, "generation": archive["generation"], "receiptHmac": "f" * 64}
+        if not empty:
+            proof.update(regime="urans", keepMedia=kept)
+        signed_source = {"solverId": uuid(1), "promiseId": uuid(2), "engineJobId": job, "aoaDeg": float(angle),
+                         "engineCaseSlug": case.name, "remoteResultId": uuid(200 + index),
+                         "remoteResultAttemptId": uuid(300 + index), "progressiveEvidence": {"sequence": index + 1,
+                         "reportContentSignature": str(index + 1) * 64, "pointContentSignature": str(index + 1) * 64}}
+        auth = {"jobId": job, "caseSlug": case.name, "evidenceBase": f"a{index}/evidence", "receiptHmac": "f" * 64,
+                "receipt": {"schemaVersion": 1, "kind": "hub-progressive-evidence-custody", "source": signed_source,
+                            "brokeredUploadId": upload, "remote": archive}}
+        _write_json(folder / "brokered_hub_binding.database.json", {"schemaVersion": 1,
+                    "state": "hub_progressive_custody", "authorization": auth})
+        intent = {"schemaVersion": 1, "kind": "brokered-local-evidence-reclaim-intent", "authorization": auth,
+                  "paths": [], "plannedPathCount": 0, "plannedBytes": 0}
+        _write_json(folder / "brokered_local_reclaim.intent.json", intent)
+        _write_json(folder / "brokered_local_reclaim.json", {"schemaVersion": 1, "state": "complete", "authorization": auth,
+                    "deletedPaths": [], "bytesDeleted": 0,
+                    "intentSha256": sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode())})
+        artifacts = [{"kind": "manifest", "path": f"a{index}/evidence/evidence_manifest.json",
+                      "sha256": sha(manifest_raw), "byte_size": len(manifest_raw)},
+                     {"kind": "engine_bundle", "path": f"a{index}/evidence/engine_evidence.tar.zst",
+                      "sha256": record.stored_sha256, "byte_size": record.stored_size}]
+        proof["catalogSha256"] = sha("\n".join(sorted(f"{a['kind']}\tjobs/{job}/cases/{case.name}/{a['path']}\t{a['byte_size']}\t{a['sha256']}"
+                                                      for a in artifacts)).encode())
+        attempts.append({"case_slug": case.name, "aoa_deg": float(angle), "method_key": "openfoam.urans",
+                         "unsteady": not success, "converged": success, "error": None if success else "retained failed attempt",
+                         "images": images, "mean_images": {}, "video": {}, "evidence_artifacts": artifacts})
+        restored = restore_archive(root, {"archive": archive, "manifest": proof}, io.BytesIO(record.path.read_bytes()))
+        reads.append({"brokeredUploadId": upload, "generation": archive["generation"], "storedSha256": record.stored_sha256,
+                      "storedByteSize": record.stored_size, "verifiedAt": now(), "restored": restored})
+        proofs.append(proof)
+        if success:
+            for number, original in enumerate(originals):
+                raw = original.read_bytes()
+                source = {"version": 1, "solverId": signed_source["solverId"], "sourceInstanceId": "fixture-worker",
+                          "promiseId": signed_source["promiseId"], "executionId": job, "assignmentSignature": "a" * 64,
+                          "sequence": 8, "reportSignature": "8" * 64, "pointSignature": "8" * 64,
+                          "remoteResultId": signed_source["remoteResultId"], "remoteAttemptId": signed_source["remoteResultAttemptId"],
+                          "mediaId": uuid(400 + number), "caseSlug": case.name, "aoaDeg": float(angle),
+                          "path": f"jobs/{job}/{original.relative_to(root).as_posix()}", "mimeType": "image/png",
+                          "sha256": sha(raw), "byteSize": len(raw)}
+                obj = {"backend": "gcs", "bucket": "isolated-originals", "objectKey": f"worker-original-media/v1/sha256/{sha(raw)[:2]}/{sha(raw)}",
+                       "generation": "18446744073709551614", "mimeType": "image/png", "sha256": sha(raw),
+                       "byteSize": len(raw), "crc32c": crc(raw), "verifiedAt": "2025-01-01T00:00:00Z"}
+                receipt = {"version": 1, "sourceSha256": source_hash(source), "source": source, "object": obj}
+                challenge = uuid(500 + number)
+                fresh = {**deepcopy(receipt), "challengeId": challenge}
+                fresh["object"]["verifiedAt"] = now()
+                media.append({"receipt": receipt, "challengeId": challenge, "readback": fresh})
+    _write_json(root / "result.json", {"job_id": job, "state": state, "polars": [{"points": attempts, "attempts": attempts}]})
+    ordinary = reclaim_closed_progressive_files(root, proofs)
+    reclaim_closed_progressive_files(root, proofs, ordinary["plan"], reads)
+    assert reclaim_closed_progressive_files(root, proofs)["replayed"] is True
+    packet = {"action": "preview", "job": job, "ordinaryPlan": ordinary["plan"], "manifests": proofs, "readbacks": reads,
+              "owner": {"jobs": retirement.inode(root.parent), "job": retirement.inode(root),
+                        "lock": retirement.inode(root / ".execute.lock")}}
+    if not empty:
+        packet["originalMedia"] = media
+
+    def call(value=None):
+        with monkeypatch.context() as invocation:
+            invocation.setattr(retirement.sys, "argv", ["worker-retirement", str(tmp_path)])
+            invocation.setattr(retirement.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(value or packet).encode())))
+            retirement.main()
+        return json.loads(capsys.readouterr().out)
+
+    return SimpleNamespace(root=root, fence=fence, mesh=mesh, other=other, packet=packet, call=call,
+                           originals=originals, scaled=scaled, archive_paths=archive_paths, refresh_source=refresh_source,
+                           retirement=retirement, volume=tmp_path)
+
+
+@pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media",
+    pytest.param({"angle": 0.125, "wireAngle": "0.125"}, id="fractional-angle"),
+    pytest.param({"angle": 1e-6, "wireAngle": "0.000001"}, id="decimal-angle"),
+    pytest.param({"angle": 1e-7, "wireAngle": "1e-7"}, id="exponent-angle"),
+], indirect=True)
+def test_worker_retirement_stdin_rechecks_all_archives_and_originals(worker_retirement_job):
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    fence = _retention_snapshot(state.fence)
+    preview = state.call()["result"]
+    assert preview["status"] == "planned" and preview["files"] > 0 and preview["allocatedBytes"] > 0
+    assert _retention_snapshot(state.root) == before
+    for original, scaled in zip(state.originals, state.scaled):
+        assert original.read_bytes()[16:24] != scaled.read_bytes()[16:24]
+        assert hashlib.sha256(original.read_bytes()).digest() != hashlib.sha256(scaled.read_bytes()).digest()
+    applied = {**state.packet, **preview, "action": "apply"}
+    result = state.call(applied)["result"]
+    assert result == {**preview, "status": "removed"}
+    assert not state.root.exists() and not (state.fence / ".retiring").exists()
+    assert _retention_snapshot(state.fence) == fence and state.other.read_bytes() == b"another execution"
+    assert all(path.is_file() for path in state.archive_paths)
+    assert state.call({**applied, "action": "recover"})["result"] == result
+
+
+def test_worker_retirement_original_challenges_refresh_without_changing_plan(worker_retirement_job):
+    from copy import deepcopy
+    from datetime import datetime, timezone
+    state = worker_retirement_job
+    preview = state.call()["result"]
+    packet = deepcopy(state.packet)
+    packet["originalMedia"].reverse()
+    for index, row in enumerate(packet["originalMedia"]):
+        row["challengeId"] = f"00000000-0000-4000-8000-{600 + index:012d}"
+        row["readback"]["challengeId"] = row["challengeId"]
+        row["readback"]["object"]["verifiedAt"] = datetime.now(timezone.utc).isoformat()
+        row["receipt"]["object"]["verifiedAt"] = "2024-01-01T00:00:00Z"
+    assert state.call(packet)["result"] == preview
+    applied = {**packet, **preview, "action": "apply"}
+    before, fence = _retention_snapshot(state.root), _retention_snapshot(state.fence)
+    for path in (state.root / ".execute.lock", state.root / ".publication.lock", state.fence / ".submission.lock"):
+        with path.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert "refused" in state.call(applied)
+        assert _retention_snapshot(state.root) == before and _retention_snapshot(state.fence) == fence
+    assert state.call(applied)["result"] == {**preview, "status": "removed"}
+
+
+@pytest.mark.parametrize("pin", ["generation", "bucket", "mediaId", "assignmentSignature", "sourceInstanceId"])
+def test_worker_retirement_plan_pins_immutable_original_custody(worker_retirement_job, pin):
+    from copy import deepcopy
+    state = worker_retirement_job
+    preview = state.call()["result"]
+    packet = deepcopy(state.packet)
+    rows = packet["originalMedia"] if pin in ("assignmentSignature", "sourceInstanceId") else packet["originalMedia"][:1]
+    for row in rows:
+        for which in ("receipt", "readback"):
+            if pin in ("generation", "bucket"):
+                row[which]["object"][pin] = "2" if pin == "generation" else "new-custody-bucket"
+            else:
+                row[which]["source"][pin] = ("b" * 64 if pin == "assignmentSignature" else
+                    "new-worker-instance" if pin == "sourceInstanceId" else "00000000-0000-4000-8000-000000000999")
+        state.refresh_source(row)
+    before, fence = _retention_snapshot(state.root), _retention_snapshot(state.fence)
+    assert "refused" in state.call({**packet, **preview, "action": "apply"})
+    assert _retention_snapshot(state.root) == before and _retention_snapshot(state.fence) == fence
+    changed = state.call(packet)["result"]
+    assert changed["plan"] != preview["plan"] and changed["files"] == preview["files"]
+
+
+@pytest.mark.parametrize("fault", [
+    "missing-media", "duplicate-media", "wrong-challenge", "duplicate-challenge", "stale-media", "future-media",
+    "changed-generation", "numeric-generation", "oversized-generation", "wrong-crc", "source-digest", "changed-source",
+    "signed-attempt", "signed-result", "signed-point", "signed-report", "signed-sequence", "signed-solver", "signed-promise",
+    "origin-instance", "origin-assignment", "scaled-substitution", "thumbnail-as-original", "wrong-mime",
+    "missing-archive", "duplicate-archive", "wrong-members", "wrong-member-set", "archive-generation", "archive-content", "stale-archive",
+    "unknown-media", "changed-original", "hardlinked-original", "symlinked-original", "running", "active-child", "cpu-owner",
+    "incomplete-count", "driver-mismatch", "non-urans", "failed-without-error", "new-recovery", "oversized-angle", "non-finite-angle",
+])
+def test_worker_retirement_original_custody_refuses_before_writing(worker_retirement_job, fault):
+    from copy import deepcopy
+    state = worker_retirement_job
+    packet = deepcopy(state.packet)
+    row = packet["originalMedia"][0]
+    if fault == "missing-media":
+        packet["originalMedia"].pop()
+    elif fault == "duplicate-media":
+        packet["originalMedia"][-1] = deepcopy(row)
+    elif fault == "wrong-challenge":
+        row["readback"]["challengeId"] = "00000000-0000-4000-8000-000000000999"
+    elif fault == "duplicate-challenge":
+        packet["originalMedia"][1]["challengeId"] = row["challengeId"]
+        packet["originalMedia"][1]["readback"]["challengeId"] = row["challengeId"]
+    elif fault in {"stale-media", "future-media"}:
+        row["readback"]["object"]["verifiedAt"] = "2000-01-01T00:00:00Z" if fault == "stale-media" else "2100-01-01T00:00:00Z"
+    elif fault in {"changed-generation", "numeric-generation", "oversized-generation", "wrong-crc"}:
+        key, value = {"changed-generation": ("generation", "2"), "numeric-generation": ("generation", 2**64 - 2),
+                      "oversized-generation": ("generation", str(2**64)), "wrong-crc": ("crc32c", "AAAAAA==")}[fault]
+        row["readback"]["object"][key] = value
+    elif fault == "source-digest":
+        row["readback"]["sourceSha256"] = "0" * 64
+    elif fault == "changed-source":
+        row["readback"]["source"]["sourceInstanceId"] = "different-origin"
+    elif fault in {"oversized-angle", "non-finite-angle"}:
+        row["receipt"]["source"]["aoaDeg"] = 10**400 if fault == "oversized-angle" else float("nan")
+    elif fault.startswith("signed-") or fault.startswith("origin-") or fault == "wrong-mime":
+        key = {"signed-attempt": "remoteAttemptId", "signed-result": "remoteResultId", "signed-point": "pointSignature",
+               "signed-report": "reportSignature", "signed-sequence": "sequence", "signed-solver": "solverId",
+               "signed-promise": "promiseId", "origin-instance": "sourceInstanceId", "origin-assignment": "assignmentSignature",
+               "wrong-mime": "mimeType"}[fault]
+        old = row["receipt"]["source"][key]
+        value = (99 if key == "sequence" else "video/mp4" if key == "mimeType" else
+                 "b" * 64 if len(str(old)) == 64 else "00000000-0000-4000-8000-000000000999")
+        for which in ("receipt", "readback"):
+            row[which]["source"][key] = value
+            if key == "mimeType":
+                row[which]["object"][key] = value
+        state.refresh_source(row)
+    elif fault in {"scaled-substitution", "thumbnail-as-original"}:
+        raw = state.scaled[0].read_bytes()
+        for which in ("receipt", "readback"):
+            source, obj = row[which]["source"], row[which]["object"]
+            source.update(sha256=hashlib.sha256(raw).hexdigest(), byteSize=len(raw))
+            if fault == "scaled-substitution":
+                source["path"] = f"jobs/{state.root.name}/{state.scaled[0].relative_to(state.root).as_posix()}"
+            obj.update(sha256=source["sha256"], byteSize=len(raw),
+                       objectKey=f"worker-original-media/v1/sha256/{source['sha256'][:2]}/{source['sha256']}")
+        state.refresh_source(row)
+    elif fault == "missing-archive":
+        packet["readbacks"].pop()
+    elif fault == "duplicate-archive":
+        packet["readbacks"][-1] = deepcopy(packet["readbacks"][0])
+    elif fault == "wrong-members":
+        packet["readbacks"][0]["restored"]["memberCount"] -= 1
+    elif fault == "wrong-member-set":
+        packet["readbacks"][0]["restored"]["memberSetSha256"] = "0" * 64
+    elif fault == "archive-generation":
+        packet["readbacks"][0]["generation"] = "2"
+    elif fault == "archive-content":
+        packet["readbacks"][0]["storedSha256"] = "0" * 64
+    elif fault == "stale-archive":
+        packet["readbacks"][0]["verifiedAt"] = "2000-01-01T00:00:00Z"
+    elif fault == "unknown-media":
+        _write(state.originals[0].parent / "unowned.png", b"unique original")
+    elif fault == "changed-original":
+        state.originals[0].write_bytes(b"changed original")
+    elif fault == "hardlinked-original":
+        os.link(state.originals[0], state.volume / "another-owner.png")
+    elif fault == "symlinked-original":
+        state.originals[0].unlink()
+        state.originals[0].symlink_to(state.scaled[0])
+    elif fault in {"running", "active-child", "cpu-owner", "incomplete-count"}:
+        path = state.root / "status.json"
+        status = json.loads(path.read_bytes())
+        key, value = {"running": ("state", "running"), "active-child": ("active_pids", [12345]),
+                      "cpu-owner": ("cpu_tokens_held", 1), "incomplete-count": ("completed_cases", 7)}[fault]
+        _write_json(path, {**status, key: value})
+    elif fault in {"driver-mismatch", "non-urans", "failed-without-error"}:
+        path = state.root / "result.json"
+        result = json.loads(path.read_bytes())
+        polar = result["polars"][0]
+        if fault == "driver-mismatch":
+            polar["points"][-1]["converged"] = False
+        else:
+            key, value = ("method_key", "openfoam.rans") if fault == "non-urans" else ("error", None)
+            for collection in ("points", "attempts"):
+                polar[collection][0][key] = value
+        _write_json(path, result)
+    elif fault == "new-recovery":
+        packet.update(action="recover", plan="a" * 64, files=1, allocatedBytes=1)
+    else:
+        raise AssertionError(fault)
+    before, fence = _retention_snapshot(state.root), _retention_snapshot(state.fence)
+    result = state.call(packet)
+    assert "refused" in result and "result" not in result, fault
+    assert _retention_snapshot(state.root) == before and _retention_snapshot(state.fence) == fence
+    assert state.mesh.read_bytes() == b"shared original mesh" and all(path.is_file() for path in state.archive_paths)
+    assert state.other.read_bytes() == b"another execution"
+
+
 @pytest.mark.parametrize("interrupt", ["before-detach", "after-detach", "during-unlink", "after-unlink"])
 def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, interrupt):
     """The DB/HTTP suite exercises archive custody. Here interrupt each filesystem boundary."""
