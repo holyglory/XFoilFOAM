@@ -1,11 +1,29 @@
 /** Manual entry point. Production uses the same safety checks as the remote sweeper. */
 import { createClient } from "@aerodb/db";
-import { retireClosedWorkerJob } from "./worker-retirement";
+import { retireClosedWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
 import { FileRetentionHold } from "./retention-files";
 import { channel } from "node:diagnostics_channel";
 import { ArchiveAdmissionBusy } from "./registered-retention-owner";
 
 const [mode, job, plan, ...other] = process.argv.slice(2);
+const empty = mode === "--unstarted-preview" || mode === "--unstarted-apply";
+if (empty) {
+  if (other.length || plan !== undefined || !job || (job !== "batch" && !/^[a-f0-9-]{36}$/.test(job)))
+    throw Error("Usage: retire-worker-job --unstarted-preview|--unstarted-apply UUID|batch");
+  const preview = mode === "--unstarted-preview";
+  const client = createClient({ max: 1, connection: { application_name: "unstarted-worker-retirement",
+    ...(preview ? { default_transaction_read_only: "on" } : {}) } });
+  try {
+    const receipts = await retireUnstartedWorkers(client.db, AbortSignal.timeout(45_000),
+      { preview, limit: 32, ...(job === "batch" ? {} : { job }) });
+    console.log(JSON.stringify({ job, receipts }));
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
+    console.error(JSON.stringify({ job, status:"held", reason:"Cancellation verification failed",
+      ...(cause?.code && /^[0-9A-Z]{5}$/.test(cause.code) ? { database: cause.code } : {}) }));
+    process.exitCode = 1;
+  } finally { await client.sql.end(); }
+} else {
 if (!job || !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "") ||
     other.length || (mode === "--preview" ? plan !== undefined : !/^[0-9a-f]{64}$/.test(plan ?? ""))) {
   throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN");
@@ -54,4 +72,5 @@ try {
   requestChannel.unsubscribe(onRequest);
   headerChannel.unsubscribe(onResponse);
   await client.sql.end();
+}
 }

@@ -15,7 +15,7 @@ import re
 import shutil
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .automatic_retention import inode, manifest_identity, named_owner, regular_json, require
@@ -359,11 +359,107 @@ def retire(volume, packet):
             return _finish(root, staged, journal, {**packet, "files": files, "allocatedBytes": size}, fence)
 
 
+_CANCELLED = {".execute.lock", ".publication.lock", "cancelled", ".execution-not-started.json", "status.json"}
+
+
+def _cancelled_contents(directory, job, engine, *, partial):
+    require(directory.resolve(strict=True) == directory and directory.is_dir(), "invalid cancellation directory")
+    names = set(os.listdir(directory))
+    require(names <= _CANCELLED and (partial or names == _CANCELLED), "not an empty cancellation")
+    leaves = {}
+    for name in sorted(names):
+        path = directory / name
+        st = path.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "invalid cancellation metadata")
+        if name == "status.json":
+            _, status = regular_json(path, 16384)
+            require(status["job_id"] == job and status["state"] == status["phase"] == "cancelled" and
+                    status["requested_engine"] == engine and status["message"] in ("cancelled", "cancelled before registration") and
+                    status["total_cases"] == status["completed_cases"] == 0 and status["active_pids"] == [] and
+                    status["cpu_tokens_held"] == status["cpu_tokens_waiting"] == 0 and
+                    all(status[k] is None for k in ("active_case_slug", "active_solver", "active_aoa_deg", "task_id",
+                        "started_at", "queued_at", "engine", "solver_budget_progress", "solver_budget_error")),
+                    "cancellation has execution state")
+        elif name == ".execution-not-started.json":
+            _, proof = regular_json(path, 4096)
+            require(proof == {"version": 1, "job_id": job}, "unmatched never-started marker")
+        elif name == "cancelled":
+            require(st.st_size == 9 and path.read_bytes() == b"cancelled", "invalid cancellation marker")
+        else:
+            require(st.st_size == 0, "unknown cancellation lock")
+        leaves[name] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_blocks)
+    return leaves
+
+
+def discard_cancellation(volume, packet, preview):
+    # This route accepts no solver content at all. It is disjoint from ordinary
+    # (including failed) result retirement, and never opens a request or a case.
+    job = packet["job"]
+    engine = packet["engine"]
+    require(isinstance(engine, dict) and engine.get("family") == "openfoam" and _UUID.fullmatch(job)
+            and volume.is_absolute(), "invalid cancellation owner")
+    root = volume / "jobs" / job
+    submission = volume / "submissions" / job
+    staged = submission / ".retiring-cancellation"
+    require(root.parent.resolve(strict=True) == root.parent and submission.resolve(strict=True) == submission and
+            submission.is_dir() and submission.stat().st_dev == root.parent.stat().st_dev, "unsafe registration")
+    with _lock(submission / ".submission.lock"):
+        require(set(os.listdir(submission)) - {staged.name} == {".submission.lock", ".submission-cancelled.json"},
+                "submission is not a cancellation-only fence")
+        fence = submission / ".submission-cancelled.json"
+        raw, value = regular_json(fence, 4096)
+        require(value["state"] == "cancelled" and value["version"] == 1 and value["job_id"] == job and
+                value["requested_engine"] == engine and fence.lstat().st_nlink == 1, "wrong cancellation fence")
+        fresh = os.path.lexists(root)
+        require(not (fresh and os.path.lexists(staged)), "both cancellation directories exist")
+        if not fresh and not os.path.lexists(staged):
+            return {"job": job, "status": "absent", "files": 0, "allocatedBytes": 0}
+        source = root if fresh else staged
+        original = _cancelled_contents(source, job, engine, partial=not fresh)
+        owner = inode(source)
+        # A previous process may have crashed at any unlink after the atomic
+        # rename. Only the exact remaining cancellation markers can be resumed.
+        with ExitStack() as locks:
+            for name in (".execute.lock", ".publication.lock"):
+                if name in original:
+                    locks.enter_context(_lock(source / name))
+            require(owner == inode(source) and _cancelled_contents(source, job, engine, partial=not fresh) == original,
+                    "changed cancellation markers")
+            if not preview:
+                if fresh:
+                    _detach(source, staged)
+                require(not os.path.lexists(root) and inode(staged) == owner and
+                        regular_json(fence, 4096)[0] == raw and
+                        _cancelled_contents(staged, job, engine, partial=not fresh) == original,
+                        "cancellation changed after detach")
+                for name in original:
+                    (staged / name).unlink()
+                staged.rmdir()
+                _sync(submission)
+                require(not os.path.lexists(root) and not os.path.lexists(staged) and
+                        regular_json(fence, 4096)[0] == raw, "cancellation was not retired")
+        return {"job": job, "status": "planned" if preview else "removed", "files": len(original),
+                "allocatedBytes": sum(entry[-1] * 512 for entry in original.values())}
+
+
+def _cancelled_batch(volume, packet):
+    require(type(packet["preview"]) is bool and 0 < len(packet["owners"]) <= 32, "invalid cancellation batch")
+    result = []
+    for owner in packet["owners"]:
+        try:
+            result.append(discard_cancellation(volume, owner, packet["preview"]))
+        except (JobRetentionRefused, OSError, KeyError, TypeError, ValueError, AttributeError):
+            result.append({"job": owner["job"], "status": "held", "files": 0, "allocatedBytes": 0})
+    return result
+
+
 def main():
     try:
         raw = sys.stdin.buffer.read(4 * 1024**2 + 1)
         require(len(raw) <= 4 * 1024**2, "oversized retirement packet")
-        response = {"result": retire(Path(sys.argv[1]), json.loads(raw))}
+        packet = json.loads(raw)
+        operation = _cancelled_batch if packet["action"] == "cancelled-before-start" else retire
+        response = {"result": operation(Path(sys.argv[1]), packet)}
     except JobRetentionRefused as exc:
         response = {"refused": str(exc)[:180]}
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:

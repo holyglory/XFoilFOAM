@@ -47,7 +47,7 @@ import {
 } from "../src/held-unpacked-custody";
 import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
-import { retireClosedWorkerJob } from "../src/worker-retirement";
+import { retireClosedWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -4010,3 +4010,75 @@ it("rechecks restoration freshness and genuine checkpoint eligibility after held
     expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
   });
 }, 30000);
+
+it("retires an unregistered cancellation only after the hub acknowledged the signed zero-work stop", async () => {
+  const role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+  const volume = await mkdtemp(join(tmpdir(), "unstarted-retirement-"));
+  const id = randomUUID(), units = [{ unitId: randomUUID(), token: randomUUID(), alpha: 0, activeBudgetSeconds: 900 }];
+  const envelope = sealProgressiveRemoteExecution({ solverId: solver, promiseId,
+    scope: { executionContract: "progressive-cfd-v1", executionId: id, epochId: randomUUID(), generationId: randomUUID(),
+      targetId: sha("cancelled target"), recipeId: sha("cancelled recipe"), stage: 3, units, tokens: units.map(unit => unit.token) },
+    request: { execution_id: id, expected_engine: { ...OPENCFD_2606_ENGINE }, expected_execution_pool: "test-pool",
+      expected_solver_budget_version: 2, expected_mesh_recovery_version: 1, airfoil: { name: "cancelled-fixture" },
+      chord_lengths: [1], speeds: [30], aoa: { angles: [0] }, solver: { warm_start: true },
+      resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+  const payload = { remoteSolver:true, upstreamBaseUrl:root, syncPromiseId:promiseId, solverId:solver,
+    remoteProgressiveExecution:envelope, engineRequest:envelope.request };
+  const status = { job_id:id, state:"cancelled", total_cases:0, completed_cases:0, requested_engine:envelope.request.expected_engine,
+    engine:null, started_at:null, updated_at:"2026-09-09T00:00:00Z" };
+  const report = { version:1, solverId:solver, promiseId, executionId:id, assignmentSignature:envelope.contentSignature,
+    sequence:1, status, result:null, stopProof:{ version:1, job_id:id, execution_stopped:true, producer_stopped:true,
+      namespace_verified:true, remaining:[], observed_at:"2026-09-09T00:00:00Z", error:null, fence:"cancel_marker",
+      ownership_basis:"never_started_cancellation_fence" } };
+  const directory=join(volume,"jobs",id), lock=join(volume,"submissions",id);
+  try {
+    process.env.AIRFOILFOAM_DEPLOYMENT_ROLE="remote-solver";
+    await mkdir(directory,{recursive:true});
+    await mkdir(lock,{recursive:true});
+    const marker=join(lock,".submission-cancelled.json");
+    const cancellation=JSON.stringify({ version:1,job_id:id,state:"cancelled",requested_engine:status.requested_engine });
+    await writeFile(marker,cancellation);
+    await writeFile(join(lock,".submission.lock"),"");
+    for (const name of [".execute.lock",".publication.lock"]) await writeFile(join(directory,name),"");
+    await writeFile(join(directory,".execution-not-started.json"),JSON.stringify({version:1,job_id:id}));
+    await writeFile(join(directory,"cancelled"),"cancelled");
+    await writeFile(join(directory,"status.json"),JSON.stringify({...status,message:"cancelled",phase:"cancelled",active_pids:[],
+      active_solver:null,active_case_slug:null,active_aoa_deg:null,cpu_tokens_held:0,cpu_tokens_waiting:0,task_id:null,
+      queued_at:null,solver_budget_progress:null,solver_budget_error:null}));
+    await client.db.transaction(async transaction => {
+      const db = transaction as unknown as DB;
+      for (const table of ["sim_jobs","sync_sweep_promises","sync_api_settings","progressive_worker_reports",
+        "progressive_worker_report_conflicts","progressive_worker_submission_intents","progressive_worker_delivery_points",
+        "results","result_attempts"]) {
+        await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} ON COMMIT DROP AS
+          SELECT * FROM public.${sql.identifier(table)} WITH NO DATA`);
+      }
+      await insertWorkerSettings(db);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+        VALUES(${promiseId},${root},${solver},'cancelled')`);
+      await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,total_cases,completed_cases,request_payload,"ingestedAt")
+        VALUES(${id},'cancelled','cancelled',0,0,${JSON.stringify(payload)}::jsonb,now())`);
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,assignment_signature,stopped_engine_job_id,
+        content_signature,report) VALUES(${id},1,${envelope.contentSignature},${id},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb)`);
+      const check=(preview=false)=>retireUnstartedWorkers(db,AbortSignal.timeout(20000),{volume,preview});
+      expect(await check()).toEqual([]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=now()`);
+      expect(await check(true)).toMatchObject([{job:id,status:"planned",files:5}]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=repeat('0',64)`);
+      expect(await check(true)).toMatchObject([{job:id,status:"held"}]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=${analysisContentHash(report)}`);
+      await db.execute(sql`INSERT INTO result_attempts(sim_job_id) VALUES(${id})`);
+      expect(await check()).toEqual([]);
+      await db.execute(sql`DELETE FROM result_attempts WHERE sim_job_id=${id}`);
+      expect(await check()).toMatchObject([{job:id,status:"removed",files:5}]);
+      expect(await check()).toEqual([]);
+      await expect(readFile(join(directory,"status.json"))).rejects.toMatchObject({code:"ENOENT"});
+      expect(await readFile(marker,"utf8")).toBe(cancellation);
+      const [row]=await db.execute(sql`SELECT strip_report#>>'{unstartedRetirement,status}' AS receipt FROM sim_jobs`);
+      expect(row?.receipt).toBe("removed");
+    });
+  } finally {
+    if(role===undefined)delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=role;
+    await rm(volume,{recursive:true,force:true});
+  }
+}, 60000);

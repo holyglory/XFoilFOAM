@@ -5747,3 +5747,79 @@ def test_obsolete_generation_excludes_live_jobs_and_unrelated_paths(tmp_path):
     assert discard(tmp_path, job, "cancelled", True, set(), lambda: True) == "absent"
     assert not root.exists() and current.read_bytes() == b"live calculation"
     assert sorted(p.name for p in fence.iterdir()) == [".submission-accepted.json", ".submission.lock"]
+
+
+def test_retire_before_registration_checks_proof_and_preserves_cancellation(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    import airfoilfoam.worker_retirement as retirement
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
+    from airfoilfoam.storage import JobStore
+    from airfoilfoam.submission import SubmissionError, fence_stable_submission
+
+    job = str(uuid4())
+    store = JobStore(Settings(data_dir=tmp_path))
+    engine = OPENCFD_2606_IDENTITY
+    packet = {"job": job, "engine": engine.model_dump(mode="json")}
+    fence_stable_submission(store, job, engine)
+    root = store.job_dir(job)
+    submission = store.submission_dir(job)
+    (root / ".execute.lock").touch()
+    (root / ".publication.lock").touch()
+    receipt = submission / ".submission-cancelled.json"
+    original = receipt.read_bytes()
+    batch = {"preview": False, "owners": [packet]}
+    def run():
+        return retirement._cancelled_batch(tmp_path, batch)[0]["status"]
+
+    assert retirement.discard_cancellation(tmp_path, packet, True)["status"] == "planned"
+    assert root.exists()
+    for name in ("request.json", "result.json", "unknown"):
+        leaf = _write(root / name)
+        assert run() == "held" and leaf.is_file()
+        leaf.unlink()
+    for lock in (root / ".execute.lock", root / ".publication.lock", submission / ".submission.lock"):
+        with lock.open("a") as out:
+            fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert run() == "held" and root.exists()
+    marker = root / ".execution-not-started.json"
+    saved = marker.read_bytes()
+    marker.write_text(json.dumps({"job_id": str(uuid4()), "version": 1}))
+    assert run() == "held" and root.exists()
+    marker.write_bytes(saved)
+    external = tmp_path / "do-not-remove"
+    os.link(marker, external)
+    assert run() == "held"
+    marker.unlink()
+    marker.symlink_to(external)
+    assert run() == "held"
+    marker.unlink()
+    marker.write_bytes(saved)
+    work = root / "status.json"
+    state = work.read_bytes()
+    work.write_text(json.dumps({**json.loads(state), "completed_cases": 1}))
+    assert run() == "held" and root.exists()
+    work.write_bytes(state)
+    assert retirement._cancelled_batch(tmp_path, {"preview": False, "owners": [
+        {"job": job, "engine": {**packet["engine"], "version": "another"}}]})[0]["status"] == "held"
+
+    # Interrupt the ordinary path between the atomic detach and last unlink.
+    staged = submission / ".retiring-cancellation"
+    unlink = Path.unlink
+    def interrupt(path, *args, **kwargs):
+        if path == staged / "cancelled":
+            raise OSError("interrupted")
+        return unlink(path, *args, **kwargs)
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, "unlink", interrupt)
+        assert run() == "held" and not root.exists() and staged.exists()
+    foreign = _write(staged / "status.txt")
+    assert run() == "held" and foreign.exists()
+    foreign.unlink()
+    assert run() == "removed"
+    assert not root.exists() and not staged.exists() and receipt.read_bytes() == original
+    assert external.read_bytes() == saved and run() == "absent"
+    with pytest.raises(SubmissionError) as error:
+        fence_stable_submission(store, job, engine)
+    assert error.value.code == "execution_retired" and error.value.status_code == 410
+    assert not root.exists()

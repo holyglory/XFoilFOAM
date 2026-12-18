@@ -8,7 +8,7 @@ import { sql } from "drizzle-orm";
 import { retentionConfigFromEnv, retentionTick } from "./retention";
 import { reclaimProgressiveRestartState } from "./progressive-restart-retention";
 import { configuredDeploymentRole } from "./config";
-import { retireNextWorkerJob } from "./worker-retirement";
+import { retireNextWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
 
 export async function runRetentionService(
   db: DB,
@@ -16,7 +16,29 @@ export async function runRetentionService(
   signal: AbortSignal,
 ): Promise<void> {
   // Large archive restores must never delay cleanup of ordinary completed files.
-  await Promise.all([runFileRetention(db, engine, signal), runWorkerRetirement(db, signal)]);
+  await Promise.all([runFileRetention(db, engine, signal), runWorkerRetirement(db, signal), runCancellationRetirement(db, signal)]);
+}
+
+async function runCancellationRetirement(db: DB, signal: AbortSignal) {
+  if (configuredDeploymentRole() !== "remote-solver" || retentionConfigFromEnv().stripMaxPerTick < 1) return;
+  while (!signal.aborted) {
+    let wait = 30_000;
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+      const receipts = await retireUnstartedWorkers(db, deadline);
+      if (receipts.length) {
+        const held = receipts.filter(row => row.status === "held").length;
+        const removed = receipts.filter(row => row.status === "removed").length;
+        console.log(JSON.stringify({ component:"unstarted-workspace-retention", checked:receipts.length, removed, held }));
+        if (receipts.length === 16 && !held) wait = 2000;
+      }
+    } catch {
+      if (!signal.aborted) console.error("[sweeper] cancellation cleanup deferred");
+    }
+    if (!signal.aborted) await delay(wait, undefined, {signal}).catch(error => {
+      if (!signal.aborted) throw error;
+    });
+  }
 }
 
 async function runWorkerRetirement(db: DB, signal: AbortSignal) {

@@ -4,7 +4,8 @@ import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { canonicalAnalysisJson, type DB } from "@aerodb/db";
+import { canonicalAnalysisJson, type DB, verifyProgressiveRemoteExecution, validateProgressiveRemoteReport } from "@aerodb/db";
+import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
 import { sql } from "drizzle-orm";
 import {
@@ -73,7 +74,7 @@ function authentic(value: Receipt, job: string) {
 }
 
 // Never inherit the database URL, the registered hub token or cloud credentials in the remover.
-async function native(options: Options, packet: Packet): Promise<Receipt> {
+async function callNative(options: Pick<Options, "signal" | "volume">, packet: unknown): Promise<unknown> {
   const { signal, volume } = options;
   signal.throwIfAborted();
   const python = process.env.AIRFOILFOAM_RETENTION_PYTHON ||
@@ -101,6 +102,11 @@ async function native(options: Options, packet: Packet): Promise<Receipt> {
   signal.throwIfAborted();
   const { refused, result } = JSON.parse(message);
   if (refused) throw new FileRetentionHold(String(refused));
+  return result;
+}
+
+async function native(options: Options, packet: Packet): Promise<Receipt> {
+  const result = await callNative(options, packet) as Receipt;
   if (!authentic(result, packet.job) || result.status !== (packet.action === "preview" ? "planned" : "removed") ||
       (packet.plan && packet.plan !== result.plan)) throw Error("Invalid worker retirement receipt");
   return result;
@@ -330,4 +336,109 @@ export async function retireNextWorkerJob(db: DB, signal: AbortSignal,
     console.warn(JSON.stringify({component:"remote-workspace-retention", job, held:reason}));
     return null;
   }
+}
+
+type CancelledRow = {
+  id: string;
+  payload: Record<string, unknown>;
+  hub: string;
+  solver_id: string;
+  promise_id: string;
+  report: unknown;
+  assignment_signature: string;
+  content_signature: string;
+};
+type CancellationReceipt = {
+  job: string;
+  status: "absent" | "planned" | "removed" | "held";
+  files: number;
+  allocatedBytes: number;
+};
+
+function cancellationOwner(row: CancelledRow) {
+  const envelope = verifyProgressiveRemoteExecution(row.payload.remoteProgressiveExecution, {
+    executionId: row.id, solverId: row.solver_id, promiseId: row.promise_id, contentSignature: row.assignment_signature,
+  });
+  const { report, contentSignature } = validateProgressiveRemoteReport(row.report, envelope);
+  const proof = report.stopProof;
+  if (canonicalRemoteHubBaseUrl(row.hub) !== row.payload.upstreamBaseUrl ||
+      canonicalAnalysisJson(row.payload.engineRequest) !== canonicalAnalysisJson(envelope.request) ||
+      !envelope.request.expected_engine || contentSignature !== row.content_signature || report.sequence !== 1 ||
+      report.result !== null || report.status.state !== "cancelled" || report.status.completed_cases !== 0 ||
+      !proof || proof.ownership_basis !== "never_started_cancellation_fence" || proof.job_id !== row.id ||
+      proof.fence !== "cancel_marker" || proof.execution_stopped !== true || proof.producer_stopped !== true ||
+      proof.namespace_verified !== true || proof.remaining.length || proof.error !== null)
+    throw Error("Missing final never-started cancellation");
+  return { job: row.id, engine: envelope.request.expected_engine };
+}
+
+/** A cancellation may arrive before registration. There is deliberately no
+ * request file in that case. Authenticate the single acknowledged zero-work
+ * report, then check the surviving submission fence and both native locks. */
+export async function retireUnstartedWorkers(db: DB, signal: AbortSignal, options: {
+  preview?: boolean; volume?: string; limit?: number; job?: string;
+} = {}): Promise<CancellationReceipt[]> {
+  const { preview = false, volume = process.env.MEDIA_DIR ?? "/data/airfoilfoam", limit = 16, job } = options;
+  if (configuredDeploymentRole() !== "remote-solver" || !Number.isSafeInteger(limit) || limit < 1 || limit > 32 ||
+      (job !== undefined && !uuid.test(job))) throw Error("Invalid cancellation scope");
+  signal.throwIfAborted();
+  return db.transaction(async tx => {
+    await tx.execute(sql`SELECT set_config('statement_timeout','12000',true),set_config('lock_timeout','500ms',true),
+      set_config('jit','off',true)`);
+    const rows = await tx.execute<CancelledRow>(sql`SELECT j.id, j.request_payload AS payload, s.upstream_base_url AS hub,
+      p.registered_solver_id AS solver_id, p.id AS promise_id, r.report,
+      r.assignment_signature, r.content_signature
+    FROM sim_jobs j
+    JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+    JOIN sync_api_settings s ON s.id=1 AND p.registered_solver_id=s.remote_solver_registered_id
+    JOIN progressive_worker_reports r ON r.sim_job_id=j.id AND r.sequence=1
+    WHERE j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id IS NULL
+      AND j.completed_cases=0 AND j.total_cases=0 AND j."ingestedAt" IS NOT NULL
+      AND j.ingest_lease_token IS NULL AND j.request_payload->>'remoteSolver'='true'
+      AND p.status IN ('cancelled','expired') AND p.source_base_url=j.request_payload->>'upstreamBaseUrl'
+      AND r.assignment_signature=j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
+      AND r.stopped_engine_job_id=j.id::text AND r.acknowledged_at IS NOT NULL
+      AND r.result_payload_hash IS NULL AND r.report->'result'='null'::jsonb
+      AND r.report#>>'{status,state}'='cancelled' AND r.report#>>'{status,completed_cases}'='0'
+      AND r.report#>>'{stopProof,ownership_basis}'='never_started_cancellation_fence'
+      AND NOT EXISTS (SELECT FROM progressive_worker_reports other WHERE other.sim_job_id=j.id AND other.sequence<>1)
+      AND NOT EXISTS (SELECT FROM progressive_worker_report_conflicts dispute WHERE dispute.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM results actual WHERE actual.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_delivery_points pub WHERE pub.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_submission_intents i WHERE i.sim_job_id=j.id
+        AND i.assignment_signature IS DISTINCT FROM r.assignment_signature)
+      AND j.strip_report->'unstartedRetirement' IS NULL
+      AND COALESCE((j.strip_report#>>'{unstartedRetry,after}')::timestamptz,'-infinity') <= clock_timestamp()
+      ${job ? sql`AND j.id=${job}::uuid` : sql``}
+      ORDER BY j.id LIMIT ${limit}
+      ${preview ? sql`` : sql`FOR UPDATE OF j SKIP LOCKED FOR SHARE OF p,r SKIP LOCKED`}`);
+    const owners = [], receipts: CancellationReceipt[] = [];
+    for (const row of rows) {
+      try { owners.push(cancellationOwner(row)); }
+      catch { receipts.push({ job: row.id, status: "held", files: 0, allocatedBytes: 0 }); }
+    }
+    if (owners.length) {
+      const result = await callNative({ volume, signal }, { action: "cancelled-before-start", preview, owners });
+      if (!Array.isArray(result) || result.length !== owners.length || result.some((item, index) =>
+          item?.job !== owners[index]?.job || !["absent","held",preview ? "planned" : "removed"].includes(item.status) ||
+          !Number.isSafeInteger(item.files) || item.files < 0 || item.files > 5 ||
+          !Number.isSafeInteger(item.allocatedBytes) || item.allocatedBytes < 0))
+        throw Error("Unexpected native cancellation receipt");
+      receipts.push(...result);
+    }
+    if (!preview && receipts.length) {
+      signal.throwIfAborted();
+      const saved = await tx.execute(sql`
+        UPDATE sim_jobs j SET strip_report=(coalesce(j.strip_report,'{}'::jsonb)-'unstartedRetry') ||
+          CASE WHEN entry->>'status'='held' THEN jsonb_build_object('unstartedRetry',
+            jsonb_build_object('after',clock_timestamp()+interval '30 minutes'))
+          ELSE jsonb_build_object('unstartedRetirement',entry || jsonb_build_object('checkedAt',clock_timestamp())) END
+        FROM jsonb_array_elements(${JSON.stringify(receipts)}::jsonb) entry
+        WHERE j.id=(entry->>'job')::uuid AND j.status='cancelled' AND j.engine_job_id IS NULL
+          AND j.strip_report->'unstartedRetirement' IS NULL RETURNING j.id`);
+      if (saved.length !== receipts.length) throw Error("Cancellation changed during cleanup");
+    }
+    return receipts;
+  });
 }
