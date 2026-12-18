@@ -6487,6 +6487,83 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
     assert _retention_snapshot(fence) == before and other.read_bytes() == b"other job"
 
 
+def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path):
+    import runpy
+    m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job = "e07a1045-dfa6-4b93-b06a-67498a801328"
+    sig = "b" * 64
+    for hub in (True, False):
+        sql = m["locked_sql"]([[job, sig]], hub)
+        assert all(x in sql for x in ("engine_state", "FOR UPDATE OF j SKIP LOCKED", "sim_job_id",
+                   "progressive_cfd_budget_extensions", "progressive_historical_raw_archives", "continue_from",
+                   "solver_evidence_incomplete_quarantines", "result_media", "valid_for_polar IS NOT FALSE"))
+        proof = m["points_sql"]([[job, sig]], hub)
+        assert ("b.generation=u.generation" if hub else "w.assignment_signature=c.signature") in proof
+    with pytest.raises(ValueError):
+        m["roster"]([[job, sig], [job, sig]])
+    root = tmp_path / "jobs" / job
+    fence = tmp_path / "submissions" / job
+    for name in ("accepted", "cancelled"):
+        _write_json(fence / f".submission-{name}.json", {"state": name, "execution_id": job})
+    _write(fence / ".submission.lock", b"")
+    _write(root / ".execute.lock", b"")
+    _write(root / ".publication.lock", b"")
+    _write_json(root / "request.json", {"execution_id": job})
+    _write_json(root / "status.json", {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 1})
+    mesh = root / "meshes" / "real" / "constant" / "polyMesh"
+    _write(mesh / "faces", b"mesh faces")
+    case = root / "cases" / "c1"
+    constant = case / "constant"
+    constant.mkdir(parents=True)
+    (constant / "polyMesh").symlink_to(f"/data/airfoilfoam/jobs/{job}/meshes/real/constant/polyMesh")
+    evidence = case / "a0/evidence"
+    manifest = _write_json(evidence / "evidence_manifest.json", {
+        "aoaDeg": -2, "methodKey": "openfoam.urans", "files": [], "media": {}})
+    p = {"manifestSize": manifest.stat().st_size, "manifest": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+         "sha": "a" * 64, "size": 475, "hmac": "e" * 64, "receipt": {"version": 1},
+         "method": "openfoam.urans", "history": None}
+    auth = {"caseSlug": "c1", "jobId": job, "evidenceBase": "a0/evidence",
+            "receiptHmac": p["hmac"], "receipt": p["receipt"]}
+    _write_json(evidence / "brokered_hub_binding.database.json", {
+        "authorization": auth, "state": "hub_progressive_custody"})
+    intent = {"kind": "brokered-local-evidence-reclaim-intent", "authorization": auth,
+              "plannedBytes": 475, "paths": [{"name": "engine_evidence.tar.zst", "byteSize": 475}]}
+    _write_json(evidence / "brokered_local_reclaim.intent.json", intent)
+    _write_json(evidence / "brokered_local_reclaim.json", {
+        "authorization": auth, "intentSha256": m["digest"](intent), "state": "complete",
+        "deletedPaths": ["engine_evidence.tar.zst"], "bytesDeleted": 475})
+    attempt = {"case_slug": "c1", "aoa_deg": -2, "converged": False, "method_key": p["method"],
+               "evidence_artifacts": [
+                   {"path": "a0/evidence/evidence_manifest.json", "sha256": p["manifest"],
+                    "byte_size": p["manifestSize"], "kind": "manifest"},
+                   {"path": "a0/evidence/engine_evidence.tar.zst", "sha256": p["sha"],
+                    "byte_size": p["size"], "kind": "engine_bundle"}]}
+    _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": [
+        {"points": [attempt], "attempts": [attempt]}]})
+    args = (tmp_path, job, "cancelled", {("c1", -2): p}, sig, set(), lambda: True)
+    def check(apply=False, expected=None):
+        return m["retire"](*args, apply, expected)
+    plan = check()
+    original = manifest.read_bytes()
+    manifest.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="match cloud"):
+        check(True, plan["plan"])
+    manifest.write_bytes(original)
+    extra = _write(case / "a1/evidence/engine_evidence.tar.zst", b"unpublished")
+    with pytest.raises(ValueError, match="local archive"):
+        check(True, plan["plan"])
+    assert extra.is_file() and manifest.is_file()
+    extra.unlink()
+    with pytest.raises(ValueError, match="workspace changed"):
+        check(True, plan["plan"])
+    current = check()
+    assert check(True, current["plan"]) == current
+    assert not root.exists() and not (fence / m["STAGE"]).exists()
+    assert (fence / ".submission-cancelled.json").exists()
+    assert check(True, current["plan"]) == current
+    assert "workerRetirement" in m["record_sql"](job, current)
+
+
 def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_path):
     import runpy
 
