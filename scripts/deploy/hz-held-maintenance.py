@@ -309,6 +309,7 @@ def validate_scope(raw, expected_sha, instance, solver, job):
             and exact(stop, "simJobId assignmentSignature sequence contentSignature stoppedEngineJobId")
             and report["simJobId"] == job and stop == {**report, "stoppedEngineJobId": job}
             and type(report["sequence"]) is int and report["sequence"] > 0
+            and type(stop["sequence"]) is int
             and all(type(report[key]) is str and SHA.fullmatch(report[key]) for key in ("assignmentSignature", "contentSignature")))
     return scope
 

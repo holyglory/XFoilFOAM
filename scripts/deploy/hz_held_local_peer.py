@@ -211,8 +211,11 @@ def held_local_peer(
         scope = guard.held._contract.validate_scope(scope_bytes, scope_sha256, expected_instance_id,
                                                    expected_solver_id, expected_engine_job_id)
         _require(_json(scope) == scope_bytes, "scope must be canonical sweeper JSON")
-        _require(scope["report"]["simJobId"] == expected_engine_job_id
-                 and scope["stop"] == {**scope["report"], "stoppedEngineJobId": expected_engine_job_id},
+        report, stop = scope["report"], scope["stop"]
+        _require(report["simJobId"] == expected_engine_job_id
+                 and type(report["sequence"]) is int and report["sequence"] > 0
+                 and type(stop["sequence"]) is int
+                 and stop == {**report, "stoppedEngineJobId": expected_engine_job_id},
                  "report and stop must identify the same terminal source job")
         settings = get_settings()
         root = Path(job_root)

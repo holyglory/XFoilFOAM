@@ -1335,7 +1335,7 @@ def test_held_operator_four_commands_pin_receipts_and_preserve_real_reader_acces
             assert private not in public
     assert [role for role, _ in case["remote_calls"]] == ["hub", "hz"] * 4
     assert [len(pipe.frames) for pipe in case["native_pipes"]] == [1, 1, 2, 2]
-    assert [phase for phase, _ in case["requests"]] == ["original"] * 4 + ["before"] * 2 + ["after"] * 4
+    assert [phase for phase, _ in case["requests"]] == ["original"] * 6 + ["before"] * 2 + ["after"] * 4
     assert phase["freshRestorationSha256"] != case["host"].digest(case["host"].canonical(original))
     assert not list(case["private"].glob(".held-phase-*"))
     output = capsys.readouterr()

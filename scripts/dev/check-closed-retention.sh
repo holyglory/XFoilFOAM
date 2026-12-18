@@ -17,13 +17,15 @@ case "$1" in
     fi
     test -x "$python"
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
-    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py tests/test_evidence_store.py tests/test_api_remote_evidence.py -q; fi
+    # Dispose passing tmp_path fixtures per test to bound concurrent fixture inodes;
+    # keep failed fixtures through the run.
+    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py tests/test_evidence_store.py tests/test_api_remote_evidence.py -q; fi
     if [ "$1" = custody ]; then
       corepack pnpm --filter @aerodb/db migrate
       corepack pnpm --filter @aerodb/db seed
       # This graph's ordinary native suite is a separate registered check.
       # Run processor source/consumer suites once here, not again per workspace.
-      "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q
+      "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -o tmp_path_retention_policy=failed tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q
       "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- corepack pnpm --filter @aerodb/api exec vitest run --no-file-parallelism test/processor-working-file-source.test.ts test/processor-working-file-journey.test.ts
       exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/sweeper --no-file-parallelism test/retention.test.ts test/closed-progressive-retention.test.ts test/processor-working-file-probe.test.ts test/registered-retention-owner.test.ts
     fi

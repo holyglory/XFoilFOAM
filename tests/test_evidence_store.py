@@ -2115,7 +2115,7 @@ def test_held_hz_local_proof_is_never_overwritten_and_cli_hides_provider_details
     _assert_held_hz_sources(pair)
 
 
-def _held_unpacked_pair(tmp_path, monkeypatch):
+def _held_unpacked_pair(tmp_path, monkeypatch, *, same_stop=False):
     # Extend the nearest complete held-HZ fixture. The real native all-member
     # reader verifies VTK too, although only expanded OpenFOAM/time files are
     # present locally. No transport/database/lock/credential stand-ins confer
@@ -2143,6 +2143,8 @@ def _held_unpacked_pair(tmp_path, monkeypatch):
     count, digest = manifest_bundle_member_set_sha256(pair.manifest_bytes)
     scope["manifest"] = {"sha256": _sha(pair.manifest_bytes), "byteSize": len(pair.manifest_bytes),
                          "closedMemberCount": count, "closedMemberSetSha256": digest}
+    if same_stop:
+        scope["stop"] = {**scope["report"], "stoppedEngineJobId": pair.expected[2]}
     _stage_held_hz_scope(pair, scope)
     path = Path(__file__).resolve().parents[1] / "scripts/deploy/hz_held_unpacked.py"
     spec = importlib.util.spec_from_file_location("held_hz_unpacked_test", path)
@@ -3218,10 +3220,10 @@ def test_held_guard_marker_install_failure_removes_only_its_own_new_marker(tmp_p
     _assert_unpacked_survivors(pair)
 
 
-def _held_restore_pair(tmp_path, monkeypatch):
+def _held_restore_pair(tmp_path, monkeypatch, *, same_stop=False):
     # Extend the real held-HZ backup journey, including OpenFOAM, time fields,
     # logs and VTK. Only GCS transport is fake; packing and every read are native.
-    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+    pair = _held_unpacked_pair(tmp_path, monkeypatch, same_stop=same_stop)
     for name, payload in (("job.json", b'{"status":"cancelled"}\n'), ("result.json", b'{"status":"cancelled"}\n')):
         path = pair.job_root / name
         path.write_bytes(payload)
@@ -3734,7 +3736,7 @@ def test_held_operator_receipt_rollback_removes_only_its_own_inode(tmp_path, mon
 
 
 def test_held_operator_accepts_only_the_real_generation_pinned_full_restore_receipt(tmp_path, monkeypatch):
-    pair = _held_restore_pair(tmp_path, monkeypatch)
+    pair = _held_restore_pair(tmp_path, monkeypatch, same_stop=True)
     objects = deepcopy(pair.client.objects)
     host = _held_operator_module()
     selection = {
@@ -3743,6 +3745,21 @@ def test_held_operator_accepts_only_the_real_generation_pinned_full_restore_rece
         "receiptSha256": pair.restore_pins["receipt_sha256"],
     }
     scope = host.validate_scope(pair.restore_scope, pair.digest, *pair.expected)
+    # A backup can cover an earlier report. Removing a local copy requires
+    # the exact stopped report, including an integer sequence on both sides.
+    for report_change, stop_change in [
+        ({}, {"sequence": scope["report"]["sequence"] + 1}),
+        ({}, {"contentSignature": "c" * 64}),
+        ({}, {"assignmentSignature": "d" * 64}),
+        ({"sequence": 1}, {"sequence": True}),
+        ({"sequence": True}, {"sequence": 1}),
+    ]:
+        invalid = deepcopy(scope)
+        invalid["report"].update(report_change)
+        invalid["stop"].update(stop_change)
+        raw = host.canonical(invalid) + b"\n"
+        with pytest.raises(host.HeldOperatorRefused):
+            host.validate_scope(raw, _sha(raw), *pair.expected)
     receipt = _held_restore_call(pair)
     assert host.validate_restoration(receipt, selection, scope) == receipt
     assert int(receipt["generation"]) > 2**53 and type(receipt["generation"]) is str
