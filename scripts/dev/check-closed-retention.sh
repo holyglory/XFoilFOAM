@@ -17,13 +17,13 @@ case "$1" in
     fi
     test -x "$python"
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
-    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi
+    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi
     if [ "$1" = custody ]; then
       # Coordinator admits each workload separately with its own diagnostics.
       # Native proof needs no database; API and sweeper each get a case clone.
       case "${2:-sweeper}" in
         native)
-          exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;
+          exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -o tmp_path_retention_policy=failed tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;
         api|sweeper) ;;
         *) exit 2 ;;
       esac

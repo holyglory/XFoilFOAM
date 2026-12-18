@@ -1334,7 +1334,7 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     assert closed_driver.count("scripts/dev/run-test-scratch.py") == 6
     assert "scratch_name" not in closed_driver
     wrapper = '"$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- '
-    engine = 'if [ "$1" = engine ]; then exec ' + wrapper + '"$python" -m pytest tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi'
+    engine = 'if [ "$1" = engine ]; then exec ' + wrapper + '"$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi'
     assert engine in closed_driver
     custody_marker = '    if [ "$1" = custody ]; then\n'
     assert closed_driver.count(custody_marker) == 1
@@ -1347,7 +1347,7 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     assert custody_commands == [
         'case "${2:-sweeper}" in',
         'native)',
-        'exec ' + wrapper + '"$python" -m pytest tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;',
+        'exec ' + wrapper + '"$python" -m pytest -o tmp_path_retention_policy=failed tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;',
         'api|sweeper) ;;',
         '*) exit 2 ;;',
         'esac',

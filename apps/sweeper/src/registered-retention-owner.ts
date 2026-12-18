@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { registeredWorkerArchiveOwner, type DB } from "@aerodb/db";
 import { readRegisteredArchive, registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
@@ -18,7 +19,7 @@ async function readRetentionOwner(
   }, signal: AbortSignal, requireCheckpointCheck: boolean,
 ) {
   const res = await readRegisteredArchive(`${baseUrl}/progressive-executions/${id}/historical-raw-archives/retention-owner${requireCheckpointCheck ? `?checkpoint=${CHECKPOINT_RETENTION_CAPABILITY}` : ""}`,
-    authToken,AbortSignal.any([signal, AbortSignal.timeout(10_000)]),"application/json");
+    authToken,requireCheckpointCheck ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),"application/json");
   const busy = await registeredArchiveAdmissionDelay(res);
   if (busy !== null) {
     await res.body?.cancel();
@@ -64,6 +65,7 @@ export async function assertRegisteredCheckpointReleased(
   db: DB, id: string, signal: AbortSignal,
   options: { legacyAssignment?: boolean; historical?: boolean } = {},
 ) {
+  signal.throwIfAborted();
   let context: { baseUrl: string; authToken: string; solverId: string; promiseId: string; assignmentSignature?: string };
   if (options.legacyAssignment) {
     // The historical cleanup path already proves signed per-point custody.
@@ -83,7 +85,23 @@ export async function assertRegisteredCheckpointReleased(
     context = { baseUrl, authToken, solverId: envelope.solverId, promiseId: envelope.promiseId,
       assignmentSignature: envelope.contentSignature };
   }
-  const owner = await readRetentionOwner(id, context.baseUrl, context.authToken, context, signal, true);
+  // Only retry this read-only authorization probe, never the restore/download
+  // that preceded it. One deadline covers all archive-reader retries, waits and
+  // response validation; a shorter caller deadline still wins. The archive
+  // reader makes at most four requests per pass, so three passes cap this at 12.
+  const releaseSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+  let owner: Awaited<ReturnType<typeof readRetentionOwner>>;
+  for (let attempt = 0; ; attempt++) {
+    releaseSignal.throwIfAborted();
+    try {
+      owner = await readRetentionOwner(id, context.baseUrl, context.authToken, context, releaseSignal, true);
+      break;
+    } catch (error) {
+      if (!(error instanceof ArchiveAdmissionBusy) || attempt >= 2) throw error;
+      await delay(error.retryAfterMs, undefined, { signal: releaseSignal });
+    }
+  }
+  releaseSignal.throwIfAborted();
   if (!options.historical && owner.historicalRaw) throw Error("Historical raw gateway owns this execution");
   return owner.assignmentSignature;
 }

@@ -6775,3 +6775,27 @@ requires=["workspace"]
 timeout_seconds=180
 env={TSX_DISABLE_CACHE="1"}
 command=["/usr/bin/corepack","pnpm","exec","node","--import","tsx","scripts/dev/verify-recorded-replay.ts"]
+
+# The registered-owner fixture exercises the real loopback HTTP contract using
+# sealed local assignments; it does not open a database or read runtime config.
+[test.registered-retention-owner]
+timeout_seconds=900
+[[test.registered-retention-owner.check]]
+name="workspace"
+tier="development"
+timeout_seconds=600
+command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts","--offline"]
+[[test.registered-retention-owner.check]]
+name="owner-boundary"
+tier="development"
+requires=["workspace"]
+timeout_seconds=120
+env={NODE_ENV="test",VITEST_PURE_REDUCER_TEST="1"}
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/registered-retention-owner.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+[[test.registered-retention-owner.check]]
+name="types"
+tier="development"
+requires=["workspace"]
+timeout_seconds=600
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]

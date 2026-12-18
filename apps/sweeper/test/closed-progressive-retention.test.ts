@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
@@ -7,28 +7,47 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { compileFunction } from "node:vm";
 import { retentionTick, resetRetentionMemory } from "../src/retention";
 import { createRequire } from "node:module";
 import { preflightProgressiveArchive } from "../src/progressive-archive-reclaim";
 import { recheckDeferredProgressiveArchive } from "../src/progressive-archive-readback-retry";
 import { afterAll, expect, it, vi } from "vitest";
 import {
-  createClient,
   canonicalAnalysisJson,
+  createClient,
+  analysisContentHash,
   signProgressiveEvidenceCustodyReceipt,
   sealProgressiveRemoteExecution,
   type DB,
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
-import { EngineError, OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
+import { EngineError, OPENCFD_2606_ENGINE, type EngineClient, type JobResult, type Polar, type PolarPoint } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
 import {
   type ClosedProgressiveBackend,
+  type ClosedProgressiveReclaimResponse,
   closedProgressiveJob,
   registerClosedWorkingFileRead,
   stripClosedProgressiveJobs,
 } from "../src/closed-progressive-retention";
+import {
+  knownTerminalRankForeignOwner,
+  normalizedTerminalRankIndexExpression,
+  terminalRankInventoryIndexes,
+  terminalRankReferenceIndexes,
+} from "../src/terminal-rank-reference-contracts";
+import {
+  heldUnpackedCustody,
+  type HeldUnpackedCustodyInput,
+  type HeldUnpackedScope,
+  type HeldUnpackedRemoved,
+} from "../src/held-unpacked-custody";
+import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
+import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
+import { retireClosedWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -39,10 +58,10 @@ const promiseId = randomUUID(),
   token = "fixture-token";
 const clock = new Date("2031-01-01");
 const assignmentSignatures = new Map<string, string>();
-function checkpointOwnerResponse(input: unknown) {
+function checkpointOwnerResponse(input: unknown, checkpoint?: { assignmentSignature: string; historicalRaw: boolean }) {
   const id = new URL(String(input)).pathname.match(/^\/api\/sync\/v1\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
   return id ? Response.json({ version: 1, executionId: id, solverId: solver, promiseId,
-    assignmentSignature: assignmentSignatures.get(id), historicalRaw: false },
+    ...(checkpoint ?? { assignmentSignature: assignmentSignatures.get(id), historicalRaw: false }) },
   { headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } }) : undefined;
 }
 const tableDefinitions = [
@@ -50,7 +69,7 @@ const tableDefinitions = [
   "progressive_cfd_attempts(sim_job_id uuid,outcome text,token uuid,unit_id uuid,active_seconds float8,started_at timestamptz,finished_at timestamptz)",
   "progressive_worker_reports(sim_job_id uuid,acknowledged_at timestamptz,stopped_engine_job_id text)",
   "sim_urans_requests(continue_from_result_id uuid,state text)",
-  "results(id uuid,sim_job_id uuid,current_result_attempt_id uuid)",
+  "results(id uuid,sim_job_id uuid,current_result_attempt_id uuid,engine_job_id text,engine_case_slug text)",
   "sim_precalc_obligation_attempts(obligation_id uuid,result_attempt_id uuid)",
   "sim_precalc_obligations(id uuid,state text)",
   "sim_urans_verify_queue(latest_result_attempt_id uuid,state text,last_outcome text)",
@@ -72,6 +91,84 @@ const tableDefinitions = [
   "sync_api_settings(id int,remote_solver_registered_id uuid,remote_solver_auth_token text,upstream_base_url text,instance_id uuid NOT NULL)",
   "sync_sweep_promises(id uuid,source_base_url text,registered_solver_id uuid)",
 ];
+
+// Migration 0261 reuses these four complete leading-key indexes. LIKE fixtures
+// omit indexes, so recreate their original unique contracts for bounded reads.
+const preexistingRankReferenceIndexes = [
+  { table: "solver_evidence_orphan_quarantines", name: "solver_evidence_orphan_quarantines_job_evidence_uq", key: "engine_job_id,evidence_path" },
+  { table: "solver_evidence_orphan_quarantines", name: "solver_evidence_orphan_quarantines_source_artifact_uq", key: "source_artifact_id" },
+  { table: "solver_evidence_incomplete_quarantines", name: "solver_evidence_incomplete_quarantines_job_evidence_uq", key: "engine_job_id,evidence_path" },
+  { table: "solver_evidence_incomplete_quarantines", name: "solver_evidence_incomplete_quarantines_blob_uq", key: "blob_id" },
+] as const;
+
+/** The rank proof reads typed ownership columns. Keep this isolated fixture's
+ * old compact tables compatible with the real schema without changing the
+ * positional INSERTs used by the ordinary-retention fixtures above. */
+async function prepareRankReferenceTables(db: DB) {
+  for (const [table, columns] of Object.entries({
+    results: "engine_job_id text,engine_case_slug text,frame_track jsonb,steady_history jsonb,frame_track_archive_id uuid,steady_history_archive_id uuid,frame_track_subtree_id uuid,steady_history_subtree_id uuid",
+    result_attempts: "evidence_archive_id uuid,evidence_storage_event_id uuid",
+    solver_evidence_artifacts: "sim_job_id uuid,engine_case_slug text,engine_url text",
+    field_render_cache: "id uuid,result_id uuid,engine_url text,params jsonb",
+    remote_asset_references: "id uuid,remote_render_url text",
+    result_media_blobs: "object_key text",
+    progressive_worker_reports: "sequence bigint,report jsonb",
+    sim_urans_requests: "id uuid,sim_job_id uuid,continue_from_result_attempt_id uuid",
+    sim_urans_verify_queue: "id uuid,sim_job_id uuid,precalc_result_id uuid,verify_result_id uuid,precalc_result_attempt_id uuid",
+    sim_precalc_obligation_attempts: "id uuid,sim_job_id uuid",
+  })) {
+    await db.execute(sql`ALTER TABLE ${sql.identifier(table)} ${sql.join(columns.split(",").map(column =>
+      sql`ADD COLUMN IF NOT EXISTS ${sql.raw(column)}`),sql`, `)}`);
+  }
+  for (const table of ["progressive_worker_archive_deliveries","progressive_worker_delivery_failures",
+    "progressive_worker_delivery_points","progressive_worker_delivery_order"])
+    await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)}) ON COMMIT DROP`);
+  await db.execute(sql`UPDATE results r SET engine_job_id=a.engine_job_id,engine_case_slug=a.engine_case_slug
+    FROM result_attempts a WHERE a.id=r.current_result_attempt_id AND a.result_id=r.id AND a.sim_job_id=r.sim_job_id`);
+}
+
+/** Build indexes before updating these temp rows. A new index built over a
+ * HOT chain can have indcheckxmin set and be unusable by this transaction
+ * even when valid, ready and live. The other tables get their full shape later. */
+async function prepareRankReferenceIndexes(db: DB, phase: "beforeUpdates" | "remaining") {
+  const include = (table: string) => ["sim_jobs","progressive_worker_reports","results","result_attempts"]
+    .includes(table) === (phase === "beforeUpdates");
+  for (const spec of terminalRankReferenceIndexes.filter(spec => include(spec.table)))
+    await db.execute(sql`CREATE INDEX ${sql.identifier(spec.name)} ON pg_temp.${sql.identifier(spec.table)}
+      ((${sql.raw(spec.key)})) ${spec.predicate ? sql`WHERE ${sql.raw(spec.predicate)}` : sql``}`);
+  for (const [table, columns] of Object.entries({
+    sim_jobs: ["engine_job_id", "parent_job_id"],
+    results: ["id", "sim_job_id", "engine_job_id", "current_result_attempt_id"],
+    result_attempts: ["id", "result_id", "sim_job_id"],
+    result_media: ["id", "result_id", "result_attempt_id"],
+    solver_evidence_artifacts: ["id", "sim_job_id", "engine_job_id", "result_id", "result_attempt_id"],
+    field_render_cache: ["id", "result_id"],
+    remote_asset_references: ["id", "result_id", "result_attempt_id"],
+    solver_evidence_orphan_quarantines: ["id"],
+    solver_evidence_incomplete_quarantines: ["id"],
+    progressive_worker_reports: ["sim_job_id"],
+  })) {
+    if (!include(table)) continue;
+    for (const column of columns)
+      await db.execute(sql`CREATE INDEX ${sql.identifier(`rank_fixture_${table}_${column}_idx`)}
+        ON pg_temp.${sql.identifier(table)} (${sql.identifier(column)})`);
+  }
+  if (phase === "beforeUpdates") return;
+  for (const spec of preexistingRankReferenceIndexes)
+    await db.execute(sql`CREATE UNIQUE INDEX ${sql.identifier(spec.name)} ON pg_temp.${sql.identifier(spec.table)}
+      (${sql.raw(spec.key)})`);
+  for (const [table, column, disagreeingOwner] of [
+    ["result_media", "storage_key", false],
+    ["solver_evidence_artifacts", "storage_key", true],
+    ["field_render_cache", "storage_key", false],
+    ["remote_asset_references", "local_storage_key", false],
+    ["remote_asset_references", "cached_storage_key", false],
+  ] as const)
+    await db.execute(sql`CREATE INDEX ${sql.identifier(`rank_fixture_${table}_${column}_path_idx`)}
+      ON pg_temp.${sql.identifier(table)} (split_part(${sql.identifier(column)},'/',2))
+      WHERE starts_with(${sql.identifier(column)},'jobs/') ${disagreeingOwner
+        ? sql`AND engine_job_id IS DISTINCT FROM split_part(${sql.identifier(column)},'/',2)` : sql``}`);
+}
 
 async function insertWorkerSettings(db: DB, upstreamBaseUrl = root) {
   await db.execute(sql`INSERT INTO sync_api_settings
@@ -174,6 +271,105 @@ async function fixture(db: DB, id: string, points: number, opts: {
   }
   return objects;
 }
+
+it("uses prepared 0261 indexes and classifies only exact public foreign-key tuples from PostgreSQL", async () => {
+  const journal = JSON.parse(await readFile(new URL("../../../packages/db/migrations/meta/_journal.json",import.meta.url),"utf8"));
+  expect(journal.entries.filter((entry: {tag:string}) => entry.tag.endsWith("_terminal_rank_reader_indexes"))
+    .map((entry: {tag:string}) => entry.tag)).toEqual(["0261_terminal_rank_reader_indexes"]);
+  for (const spec of [
+    ...terminalRankReferenceIndexes.map(spec => ({ ...spec, unique: false })),
+    ...preexistingRankReferenceIndexes.map(spec => ({ ...spec, predicate: undefined, unique: true })),
+  ]) {
+    const [index] = await client.db.execute(sql`SELECT pg_get_indexdef(c.oid) AS definition,
+      i.indisvalid AND i.indisready AND i.indislive AS usable
+      FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid
+      WHERE c.relnamespace='public'::regnamespace AND c.relname=${spec.name}`);
+    expect(index, spec.name).toBeDefined();
+    expect(index!.usable, spec.name).toBe(true);
+    const expected = `CREATE ${spec.unique ? "UNIQUE " : ""}INDEX ${spec.name} ON public.${spec.table} USING btree ((${spec.key}))` +
+      (spec.predicate === undefined ? "" : ` WHERE ${spec.predicate}`);
+    expect(normalizedTerminalRankIndexExpression(String(index!.definition)),spec.name)
+      .toBe(normalizedTerminalRankIndexExpression(expected));
+  }
+  const foreignKeys = await client.db.execute<{
+    owner_schema:string;owner_table:string;target:string;local_keys:string[];target_keys:string[];
+  }>(sql`SELECT ns.nspname AS owner_schema,c.relname AS owner_table,target.relname AS target,
+      array_agg(local_attr.attname::text ORDER BY pair.ordinality) AS local_keys,
+      array_agg(remote_attr.attname::text ORDER BY pair.ordinality) AS target_keys
+    FROM pg_constraint fk JOIN pg_class c ON c.oid=fk.conrelid
+    JOIN pg_namespace ns ON ns.oid=c.relnamespace JOIN pg_class target ON target.oid=fk.confrelid
+    CROSS JOIN LATERAL unnest(fk.conkey,fk.confkey) WITH ORDINALITY pair(local_key,remote_key,ordinality)
+    JOIN pg_attribute local_attr ON local_attr.attrelid=fk.conrelid AND local_attr.attnum=pair.local_key
+    JOIN pg_attribute remote_attr ON remote_attr.attrelid=fk.confrelid AND remote_attr.attnum=pair.remote_key
+    WHERE fk.contype='f' AND ns.nspname='public' AND target.relnamespace='public'::regnamespace
+      AND c.relname IN ('result_media','force_history','polar_compatibility_fit_members','result_field_extents')
+      AND target.relname IN ('results','result_attempts')
+    GROUP BY fk.oid,ns.nspname,c.relname,target.relname`);
+  expect(foreignKeys.some(fk => fk.owner_table === "result_media" && fk.target === "result_attempts" &&
+    fk.local_keys.join(",") === "result_attempt_id,result_id" && fk.target_keys.join(",") === "id,result_id")).toBe(true);
+  expect(foreignKeys.some(fk => fk.owner_table === "force_history" && fk.target === "results")).toBe(true);
+  expect(foreignKeys.some(fk => fk.owner_table === "polar_compatibility_fit_members")).toBe(true);
+  for (const fk of foreignKeys) {
+    expect(knownTerminalRankForeignOwner(fk),JSON.stringify(fk)).toBe(true);
+    for (const changed of [
+      {...fk,owner_schema:"pg_temp_123"}, {...fk,owner_schema:"rank_foreign_schema"},
+      {...fk,owner_table:fk.owner_table+"_reader"}, {...fk,target:"sim_jobs"},
+      {...fk,local_keys:["unexpected_reader_id",...fk.local_keys.slice(1)]},
+      {...fk,local_keys:[...fk.local_keys,"extra_id"],target_keys:[...fk.target_keys,"id"]},
+      ...(fk.local_keys.length > 1 ? [
+        {...fk,local_keys:[...fk.local_keys].reverse()}, {...fk,target_keys:[...fk.target_keys].reverse()},
+        {...fk,local_keys:fk.local_keys.slice(0,1),target_keys:fk.target_keys.slice(0,1)},
+      ] : []),
+    ]) expect(knownTerminalRankForeignOwner(changed),JSON.stringify(changed)).toBe(false);
+  }
+});
+
+it("checks the original supplied science before returning an already-settled receipt without native removal", async () => {
+  // Exercise the executable shortcut itself with real PG receipts. The peer's
+  // boot checks and native transport have their own integration contracts;
+  // extracting this branch avoids inventing installed-package/secret state.
+  const source = await readFile(new URL("../../../scripts/deploy/hz-closed-job-node.mjs",import.meta.url),"utf8");
+  const start = source.indexOf("    if (!inspect && !terminalRanks && !postCloseRanks) {");
+  const end = source.indexOf("    const backend = createNativeBackend(scope, token, next);",start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const shortcut = compileFunction(`return (async () => {
+    const inspect=false,terminalRanks=false,postCloseRanks=false;
+    const startupOnly = scope.startupOnly === true;
+    ${source.slice(start,end)}
+    return nativeRemoval();
+  })();`,["scope","client","require","digest","dependenciesSha256","nodePackagesSha256","nativeRemoval"]);
+  await client.db.transaction(async transaction => {
+    const db = transaction as unknown as DB, id = randomUUID();
+    await db.execute(sql`CREATE TEMP TABLE sim_jobs(id uuid PRIMARY KEY,strip_report jsonb) ON COMMIT DROP`);
+    const receipt = {complete:true,planSha256:sha("settled plan"),scientificSha256:sha("original science"),mediaSha256:sha("kept media")};
+    await db.execute(sql`INSERT INTO sim_jobs VALUES(${id},${JSON.stringify({closedProgressiveFiles:receipt})}::jsonb)`);
+    const nativeRemoval = vi.fn(() => { throw Error("Unexpected native removal"); });
+    const query = vi.fn(async (_text:string,params:[string,string]) => db.execute(sql`SELECT strip_report->${params[1]}::text AS receipt
+      FROM sim_jobs WHERE id=${params[0]}::uuid`));
+    const scope = {id,plan:receipt.planSha256,keepMedia:true,expectedScience:receipt.scientificSha256,expectedMedia:receipt.mediaSha256};
+    const invoke = (input: Record<string,unknown>) => shortcut(input,{sql:{unsafe:query}},
+      createRequire(import.meta.url),sha,sha("dependencies"),sha("node packages"),nativeRemoval);
+    expect(await invoke(scope)).toMatchObject({status:"already-settled",record:receipt,bytesFreedThisRun:0});
+    for (const expectedScience of [sha("another generation"),"",null,17])
+      await expect(invoke({...scope,expectedScience})).rejects.toThrow("A different plan is already complete");
+    expect(scope.expectedScience).toBe(receipt.scientificSha256);
+    for (const science of [undefined,null,"",sha("mixed science")]) {
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify({closedProgressiveFiles:{...receipt,scientificSha256:science}})}::jsonb`);
+      await expect(invoke(scope)).rejects.toThrow("A different plan is already complete");
+    }
+    const preserveSolver = "cases/foil/transient_a1";
+    const sibling = {...receipt,preservedSolver:{directory:preserveSolver}};
+    await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify({closedProgressiveSiblingFiles:sibling})}::jsonb`);
+    expect(await invoke({...scope,preserveSolver})).toMatchObject({status:"already-settled",record:sibling,bytesFreedThisRun:0});
+    for (const missing of [{expectedScience:undefined},{expectedMedia:undefined}])
+      await expect(invoke({...scope,preserveSolver,...missing})).rejects.toThrow("A different plan is already complete");
+    expect(nativeRemoval).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalled();
+    expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report)
+      .toEqual({closedProgressiveSiblingFiles:sibling});
+  });
+});
 
 it("rotates blocked and 409 jobs, authenticates every object before reclaim and keeps a partial receipt distinct from a full strip", async () => {
   await client.db.transaction(async (transaction) => {
@@ -312,6 +508,11 @@ it("rotates blocked and 409 jobs, authenticates every object before reclaim and 
       });
       expect(before.settled).toBe(false);
       expect(before.readbacks).toHaveLength(2);
+      for (const expectedScientificSha256 of ["", sha("other science")])
+        await expect(closedProgressiveJob(db, api, id(12), { ...options, expectedScientificSha256 }))
+          .rejects.toThrow(/^Scientific point evidence differs from the pinned proof$/);
+      await expect(closedProgressiveJob(db, api, id(12), { ...options, expectedMediaSha256: sha("no keep set") }))
+        .rejects.toThrow(/^Kept media differ from the pinned proof$/);
       await expect(
         closedProgressiveJob(db, api, id(12), {
           ...options,
@@ -328,6 +529,7 @@ it("rotates blocked and 409 jobs, authenticates every object before reclaim and 
       });
       const retained = await closedProgressiveJob(db, api, id(12), options);
       expect(retained.settled).toBe(false);
+      expect(retained.plan.state).toBe("planned");
       expect(applied).toEqual([id(10)]);
       // One entire bounded page can be ineligible without hiding a later job.
       await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,"finishedAt")
@@ -494,7 +696,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
       assignment_signature=${assignments.get(good)!} WHERE sim_job_id=${good}::uuid`);
     await verifyClosedWorkingFileRead(connection.db,good,rootPath,volume,python,assignments.get(good)!,mode=>{readFault=mode;});
     // A future closed execution can sort before the current durable cursor.
-    const future=owned(0), remote=generate(future,"good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const future=owned(0), remote=generate(future,"retiring") as ProgressiveEvidenceCustodyReceipt["remote"];
     const [late]=await fixture(connection.db,future,1,{remote,base:upstream});
     assignments.set(future,late!.assignment!.contentSignature);generate(future,"bind",late!.signed);
     await connection.db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',valid_for_polar=false WHERE id=${late!.attempt}`);
@@ -504,6 +706,68 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     expect(existsSync(sourceFile(future))).toBe(false);
     expect((await connection.db.execute(sql`SELECT stripped_at,strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${future}`))[0])
       .toMatchObject({stripped_at:null,receipt:{complete:true,automaticVerification:{state:"verified"}}});
+    // The old partial strip left the processor tree indefinitely. Test the final
+    // disposition through real SQL, the registered HTTP peer and a process restart.
+    const directory=join(jobs,future), registration=join(volume,"submissions",future);
+    const rankFile=join(directory,"cases/foil/transient_a0/processor0/1/U");
+    const antiReplay=join(registration,".submission-accepted.json");
+    const fence=await readFile(antiReplay);
+    const options={signal:AbortSignal.timeout(90_000),volume,timeoutMs:10_000};
+    const inspect=()=>retireClosedWorkerJob(connection.db,future,{...options,action:"preview"});
+    await expect(inspect()).rejects.toThrow(/settled/);
+    await connection.db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='failed',"ingestedAt"=now()
+      WHERE id=${future}`);
+    await connection.db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false WHERE id=1`);
+    await connection.db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("stopped")},
+      assignment_signature=${assignments.get(future)!} WHERE sim_job_id=${future}::uuid`);
+    const saved=async()=>connection.db.execute(sql`SELECT status,regime,id,evidence_payload::text FROM result_attempts
+      WHERE sim_job_id=${future}::uuid`);
+    const recorded=await saved();
+    expect(recorded).toMatchObject([{status:"failed",regime:"urans"}]);
+    protectedJobs.add(future);
+    await expect(inspect()).rejects.toThrow(/Historical raw/);
+    protectedJobs.delete(future);
+    readFault="bad-bytes";
+    await expect(inspect()).rejects.toThrow();
+    readFault=null;
+    expect(existsSync(rankFile)).toBe(true);
+    const diagnostic=join(directory,"cases/foil/transient_a0/urans_impulse_recovery.json");
+    const diagnosticBytes=await readFile(diagnostic);
+    // Same size, different bytes. A familiar name cannot make this disposable.
+    await writeFile(diagnostic,Buffer.alloc(diagnosticBytes.length));
+    await expect(inspect()).rejects.toThrow();
+    expect(await readFile(rankFile,"utf8")).toBe("rank-local field");
+    await writeFile(diagnostic,diagnosticBytes);
+    // A partition with an identical filename outside the authenticated case
+    // must not be discarded along with the initial and transient partitions.
+    const unrelated=join(directory,"cases/other/processor0/constant/polyMesh");
+    await mkdir(unrelated,{recursive:true});
+    await writeFile(join(unrelated,"faceZones"),"partitioned initial mesh");
+    await expect(inspect()).rejects.toThrow();
+    expect(await readFile(join(unrelated,"faceZones"),"utf8")).toBe("partitioned initial mesh");
+    await rm(join(directory,"cases/other"),{recursive:true});
+    const planned=await inspect();
+    expect(planned).toMatchObject({job:future,status:"planned"});
+    expect(planned.allocatedBytes).toBeGreaterThan(0);
+    await connection.sql.end();connection=open();
+    const finish=(plan:string)=>retireClosedWorkerJob(connection.db,future,{...options,action:"apply",plan});
+    await expect(finish(sha("different plan"))).rejects.toThrow(/plan changed/);
+    await connection.db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${future}::uuid`);
+    await expect(finish(planned.plan)).rejects.toThrow(/settled/);
+    await connection.db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=now() WHERE sim_job_id=${future}::uuid`);
+    expect(await readFile(rankFile,"utf8")).toBe("rank-local field");
+    expect(await finish(planned.plan)).toEqual({...planned,status:"removed"});
+    expect(existsSync(directory)).toBe(false);
+    expect(existsSync(join(registration,".retiring"))).toBe(false);
+    expect(existsSync(join(registration,".retirement-intent"))).toBe(false);
+    expect(await readFile(antiReplay)).toEqual(fence);
+    expect(await saved()).toEqual(recorded);
+    expect(createHash("sha256").update(await readFile(join(volume,future+".tar.zst"))).digest("hex")).toBe(remote.storedSha256);
+    expect(existsSync(join(jobs,good))).toBe(true);
+    expect((await connection.db.execute(sql`SELECT strip_report#>>'{workerRetirement,state}' AS state,
+      strip_report#>>'{closedProgressiveFiles,complete}' AS earlier FROM sim_jobs WHERE id=${future}`))[0])
+      .toEqual({state:"removed",earlier:"true"});
+    await expect(finish(planned.plan)).rejects.toThrow(/settled/);
     expect(engine.deleteJob).not.toHaveBeenCalled();expect(engine.stripJob).not.toHaveBeenCalled();
     expect(captureErrors.mock.calls.flat().map(String).filter(v=>v.includes("Failed query")||v.includes("strip reaper failed"))).toEqual([]);
   } finally {
@@ -1156,6 +1420,15 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     // when this isolated fixture has no CFD receipts.
     for (const name of ["attempt_evidence_archives", "attempt_evidence_storage_events", "attempt_evidence_history_projections", "progressive_cfd_evidence"])
       await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
+    await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
+    for (const name of ["progressive_worker_evidence_delivery_claims","solver_evidence_blobs","solver_evidence_archives",
+      "solver_evidence_artifact_members","solver_evidence_orphan_quarantines","solver_evidence_incomplete_quarantines",
+      "force_history","solver_history_archives","result_history_archives","result_history_subtree_refs",
+      "result_media_recovery_receipts","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
+      "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+      "progressive_cfd_recovery_plans","progressive_cfd_units","progressive_work","progressive_generations",
+      "calculation_epochs","sim_campaigns"])
+      await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)} (LIKE ${sql.identifier("public")}.${sql.identifier(name)}) ON COMMIT DROP`);
     // Use the real native decoders, including packed proofs. Only this test's
     // isolated tables stand in for storage; no shared fixture rows are changed.
     await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
@@ -1163,15 +1436,16 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         attempt_evidence_expand_receipt(e.verification,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS verification
       FROM attempt_evidence_storage_events e JOIN attempt_evidence_archives ar ON ar.id=e.archive_id AND ar.result_attempt_id=e.result_attempt_id`);
     await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_projections AS
-      SELECT p.result_attempt_id,p.archive_id,
+      SELECT p.result_attempt_id,p.archive_id,p.created_at,
         attempt_evidence_expand_projection(p.projection,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS projection
       FROM attempt_evidence_history_projections p JOIN attempt_evidence_archives ar ON ar.id=p.archive_id AND ar.result_attempt_id=p.result_attempt_id`);
     await insertWorkerSettings(db);
     await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver})`);
     await db.execute(sql`INSERT INTO sweeper_state(id) VALUES(1)`);
     const id = randomUUID(), objects = await fixture(db, id, 4, {base: root});
-    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id)
-      SELECT result_id,sim_job_id,id FROM result_attempts WHERE sim_job_id=${id}::uuid`);
+    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug)
+      SELECT result_id,sim_job_id,id,engine_job_id,engine_case_slug FROM result_attempts WHERE sim_job_id=${id}::uuid`);
+    await prepareRankReferenceTables(db);
     await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
       evidence_payload=jsonb_build_object('point',id,'force_history',jsonb_build_object('t',jsonb_build_array(0.01,0.02),
         'cl',jsonb_build_array(0.42,0.43),'cd',jsonb_build_array(0.02,0.018))) WHERE sim_job_id=${id}::uuid`);
@@ -1230,20 +1504,24 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       return {archive,event};
     };
     const early = await compact(objects[0]!.attempt, false, false);
-    let removed = false, removes = 0, restores = 0, wrongGeneration = false, changedRestore = false;
+    let removed = false, removes = 0, restores = 0, wrongGeneration = false, changedRestore = false, postCloseApplied = 0;
+    let checkpointEnabled = true;
+    const ownerReads: boolean[] = [];
     let duringRestore: (() => Promise<void>) | undefined;
     const nativeOwner = { jobs:["1","2"] as [string,string], job:["1","3"] as [string,string], lock:["1","4"] as [string,string] };
+    const allocation = {fileAllocatedBytes:4096,netAttributedAllocatedBytes:-4096,filesystemFreeDelta:-8192};
     const backend: ClosedProgressiveBackend = {
       async reclaimClosedProgressiveFiles(job, manifests, expected, readbacks) {
         expect(manifests).toHaveLength(4);
+        const replayed = removed;
         if (expected) {
           expect(readbacks).toHaveLength(4);
           expect(readbacks!.every(r => r.restored && r.generation === "18446744073709551614")).toBe(true);
           removed = true; removes++;
         }
-        return {job_id:job,state:expected?"reclaimed":"planned",replayed:removed,plan:sha(id),files:1,bytes:64,
+        return {job_id:job,state:expected?"reclaimed":"planned",replayed,plan:sha(id),files:1,bytes:64,
           nativeOwner,workingPaths:["cases/foil/transient_a0/log.pimpleFoam"],workingFilesSha256:sha("files"),mediaFiles:[],
-          allocation:{fileAllocatedBytes:4096}};
+          plannedAllocatedBytes:4096,...(removed ? {allocation} : {})};
       },
       async restoreArchive(_job, manifest, remote, body) {
         const restored = await new Response(body).text();
@@ -1254,10 +1532,32 @@ it("reads an automatic removal's original science across mixed before/after HZ c
         return {manifestSha256:manifest.manifestSha256,memberSetSha256:sha(manifest.directory),memberCount:1,
           sample:{path:"openfoam/log.solver",sha256:sha(changedRestore ? "changed solver" : "solver"),byteSize:6}};
       },
+      async reclaimClosedPostCloseRankScratch(job, manifests, expected, readbacks) {
+        expect(manifests).toHaveLength(4);
+        expect(manifests.every(manifest => manifest.regime === "urans" && manifest.keepMedia !== undefined)).toBe(true);
+        const rankPrefix = "cases/foil/transient_a0/processor0/";
+        const rankPaths = [rankPrefix + "0.01/U"];
+        const replayed = postCloseApplied > 0;
+        if (expected !== undefined) {
+          expect(expected).toBe(sha("post-close " + id));
+          expect(readbacks).toHaveLength(4);
+          postCloseApplied++;
+        } else expect(readbacks ?? []).toEqual([]);
+        return {version:2,purpose:"closed-hz-post-close-rank-scratch-v1",job_id:job,
+          state:expected !== undefined ? "reclaimed" : "planned",status:expected !== undefined ? "reclaimed" : "planned",
+          replayed,plan:sha("post-close " + id),ordinaryPlanSha256:sha(id),files:1,bytes:32,
+          plannedAllocatedBytes:4096,remainingFiles:postCloseApplied > 0 ? 0 : 1,
+          ...(expected !== undefined && !replayed ? {unlinkedAllocatedBytesThisRun:4096} : {}),
+          rankScratchPaths:[rankPrefix],workingPaths:rankPaths,workingPathsSha256:sha(JSON.stringify(rankPaths))};
+      },
     };
     const fetcher = vi.spyOn(globalThis,"fetch").mockImplementation(async input => {
       const owner = checkpointOwnerResponse(input);
-      if (owner) return owner;
+      if (owner) {
+        ownerReads.push(new URL(String(input)).searchParams.has("checkpoint"));
+        if (!checkpointEnabled) owner.headers.delete(CHECKPOINT_RETENTION_HEADER);
+        return owner;
+      }
       const upload = new URL(String(input)).pathname.split("/").at(-2);
       const point = objects.find(p => p.upload === upload)!;
       expect(point).toBeDefined();
@@ -1273,10 +1573,12 @@ it("reads an automatic removal's original science across mixed before/after HZ c
     };
     try {
       const before = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      expect(before.plan).not.toHaveProperty("allocation");
       const applied = await closedProgressiveJob(db,backend,id,options);
-      expect(applied.settled).toBe(true);
+      expect(applied).toMatchObject({settled:true,allocation,
+        plan:{state:"reclaimed",replayed:false,plan:before.plan.plan,plannedAllocatedBytes:4096,allocation}});
       const saved = await savedReceipt();
-      expect(saved).toMatchObject({complete:false,scientificSha256:before.scientificSha256,automaticVerification:{state:"awaiting-readback"}});
+      expect(saved).toMatchObject({complete:false,allocation,scientificSha256:before.scientificSha256,automaticVerification:{state:"awaiting-readback"}});
       const late = await compact(objects[1]!.attempt, true, true);
       await compact(objects[2]!.attempt, true, false);
       const [timing] = await db.execute(sql`SELECT e.created_at-(j.strip_report#>>'{closedProgressiveFiles,checkedAt}')::timestamptz=interval '1 microsecond' AS exact
@@ -1384,6 +1686,21 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/membership or sample changed/);
       changedRestore = false;
       expect(await savedReceipt()).toEqual(saved);
+      const assignment = assignmentSignatures.get(id)!;
+      duringRestore = async () => {
+        duringRestore = undefined;
+        assignmentSignatures.set(id,sha("changed ordinary owner during restore"));
+      };
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/Registered retention owner changed/);
+      assignmentSignatures.set(id,assignment);
+      duringRestore = async () => {
+        duringRestore = undefined;
+        checkpointEnabled = false;
+      };
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/checkpoint checks/);
+      checkpointEnabled = true;
+      expect(await savedReceipt()).toEqual(saved);
+      expect(removes).toBe(1);
       // A writer or reference arriving while the full archives are restored must
       // invalidate the after-read, even though its initial hash was authentic.
       duringRestore = async () => {
@@ -1393,8 +1710,10 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/reference/);
       await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${`jobs/${id}/cases/foil/transient_a0/log.pimpleFoam`}`);
       const restoredBefore = restores;
+      const ownerReadsBefore = ownerReads.length;
       const after = await closedProgressiveJob(db,backend,id,pinned);
       expect(restores-restoredBefore).toBe(4);
+      expect(ownerReads.slice(ownerReadsBefore)).toEqual([false,true,false,true]);
       expect(after.points).toEqual(before.points);
       expect(after.scientificSha256).toBe(saved.scientificSha256);
       expect(after.points.find(p => p.attemptId === objects[1]!.attempt)!.payloadSha256).toBe(snapshot!.original);
@@ -1407,6 +1726,30 @@ it("reads an automatic removal's original science across mixed before/after HZ c
       expect(verified.checkedAt).toBe(saved.checkedAt);
       const read = await registerClosedWorkingFileRead(db,backend,id,saved.planSha256,AbortSignal.timeout(30000));
       expect(read.sources).toHaveLength(4);
+      await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
+      const postOptions = {now:clock,ageMs:1,timeoutMs:3000,keepMedia:true,postCloseRanks:true,ordinaryPlan:verified.planSha256};
+      const beforePostClose = (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report;
+      const postPreview = await closedProgressiveJob(db,backend,id,{...postOptions,inspect:true});
+      expect(postPreview).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:verified.planSha256,settled:false,
+        plan:{plan:sha("post-close " + id),ordinaryPlanSha256:verified.planSha256,remainingFiles:1}});
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(beforePostClose);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+        '{closedProgressiveFiles,automaticVerification,owner}','{"jobs":["tampered","owner"],"job":["tampered","job"],"lock":["tampered","lock"]}'::jsonb) WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,{...postOptions,inspect:true})).rejects.toThrow(/Native volume|intact exact|pinned proof/);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(beforePostClose)}::jsonb WHERE id=${id}`);
+      const postPinned = {...postOptions,expectedPlan:postPreview.plan.plan!,expectedScientificSha256:verified.scientificSha256,
+        expectedMediaSha256:verified.mediaSha256};
+      const restoresBeforeBadPin = restores;
+      await expect(closedProgressiveJob(db,backend,id,{...postPinned,expectedScientificSha256:sha("other automatic science")}))
+        .rejects.toThrow(/original ordinary receipt/);
+      expect(restores).toBe(restoresBeforeBadPin);
+      expect(postCloseApplied).toBe(0);
+      expect(await savedReceipt()).toEqual(verified);
+      const postDone = await closedProgressiveJob(db,backend,id,postPinned);
+      expect(postDone).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:verified.planSha256,settled:true,
+        plan:{state:"reclaimed",status:"reclaimed",replayed:false,plan:postPreview.plan.plan,remainingFiles:0,
+          plannedAllocatedBytes:4096,unlinkedAllocatedBytesThisRun:4096}});
+      expect(postCloseApplied).toBe(1);
       expect(await savedReceipt()).toEqual(verified);
       expect(removes).toBe(1);
       expect(await evidenceRows()).toEqual(unchangedEvidence);
@@ -1419,11 +1762,219 @@ it("reads an automatic removal's original science across mixed before/after HZ c
   });
 }, 30000);
 
+it.each([872, 882, 919])("preserves a pinned startup without inventing a force sample (%i witness bytes)", async (witnessBytes) => {
+  await client.db.transaction(async raw => {
+    const db = raw as unknown as DB;
+    for (const definition of tableDefinitions)
+      await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+    await db.execute(sql`ALTER TABLE sync_sweep_promises ADD status text`);
+    await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
+    await insertWorkerSettings(db);
+    await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver},'cancelled')`);
+    const id = randomUUID(), signed = await fixture(db, id, 2);
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
+    await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',cl=0.43,cd=0.018,cm=-0.03,
+      evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE sim_job_id=${id}`);
+    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id)
+      SELECT result_id,sim_job_id,id FROM result_attempts WHERE sim_job_id=${id}`);
+    const evidence = () => db.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r) AS results,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m) AS media`);
+    const originalEvidence = await evidence();
+    const directory = "cases/foil/transient_a2", adjacent = "cases/foil/a2";
+    const body = JSON.stringify({pressureInitialized:true}).padEnd(witnessBytes, " ");
+    const startupWitness = {path:directory + "/pressure-initialization.json",sha256:sha(body),byteSize:witnessBytes};
+    const preservedSolver = {directory,treeSha256:sha("startup tree"),entries:6,files:3,byteSize:witnessBytes + 100,
+      allocatedBytes:12288,startupWitness,
+      ...(witnessBytes === 872 ? {} : {startupCase:{directory:adjacent,treeSha256:sha("unreported archive, sidecar and raw"),
+        entries:8,files:4,byteSize:3_400_000,allocatedBytes:3_403_776}})};
+    const planSha256 = sha("startup-only " + id);
+    let removes = 0, calls = 0, corruptRoute: "engine" | "node" | undefined, failAfterApply = false;
+    let changeDuringDownload = false, expectStartupScope = true;
+    let mutatePlan: ((plan: ClosedProgressiveReclaimResponse) => void) | undefined;
+    let mutateApply: ((plan: ClosedProgressiveReclaimResponse) => void) | undefined;
+    const fileRoutes: string[] = [];
+    const backend: ClosedProgressiveBackend = {
+      async reclaimClosedProgressiveFiles(job, manifests, expected, readbacks, _signal, nativeScope) {
+        calls++;
+        expect(job).toBe(id);
+        expect(nativeScope).toEqual(expectStartupScope ? {startupOnly:true} : undefined);
+        expect(manifests.map(m => m.directory).sort()).toEqual(["cases/foil/a0/evidence","cases/foil/a1/evidence"]);
+        expect(manifests.every(m => m.regime === "urans" && Array.isArray(m.keepMedia) && !m.historicalRaw)).toBe(true);
+        if (expected !== undefined) {
+          expect(expected).toBe(planSha256);
+          expect(readbacks?.map(r => r.brokeredUploadId)).toEqual(manifests.map(m => m.brokeredUploadId));
+          expect(readbacks?.every(r => Date.now() - Date.parse(r.verifiedAt) < 60_000)).toBe(true);
+          removes = 1;
+        }
+        const plan: ClosedProgressiveReclaimResponse = {job_id:job,startupOnly:true,state:expected ? "reclaimed" : "planned",
+          replayed:removes > 0,plan:planSha256,files:2,bytes:60,plannedAllocatedBytes:8192,
+          mediaFiles:[],workingPaths:["cases/foil/transient_a0/log.pimpleFoam","cases/foil/transient_a1/log.pimpleFoam"],
+          preservedSolver:structuredClone(preservedSolver),...(expected ? {allocation:{fileAllocatedBytes:8192}} : {})};
+        mutatePlan?.(plan);
+        if (expected !== undefined) mutateApply?.(plan);
+        return plan;
+      },
+    };
+    const fetcher = vi.spyOn(globalThis,"fetch").mockImplementation(async (url, init) => {
+      const owner = checkpointOwnerResponse(url);
+      if (owner) return owner;
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/download")) {
+        expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+        const entry = signed.find(s => path.includes(s.upload));
+        expect(entry).toBeDefined();
+        if (changeDuringDownload) corruptRoute = "node";
+        return new Response(entry!.upload,{headers:{"content-type":"application/zstd","content-length":String(entry!.upload.length),
+          "x-content-sha256":entry!.remote.storedSha256,"x-gcs-generation":entry!.remote.generation}});
+      }
+      const route = path.startsWith("/api/media/") ? "node" : "engine";
+      expect(path).toBe(route === "node" ? `/api/media/jobs/${id}/${startupWitness.path}` : `/jobs/${id}/files/${startupWitness.path}`);
+      fileRoutes.push(path);
+      const broken = corruptRoute === route || failAfterApply && removes > 0;
+      return new Response(broken ? "x".repeat(witnessBytes) : body,{headers:{"content-length":String(witnessBytes)}});
+    });
+    const options = {now:clock,ageMs:1,timeoutMs:3000,startupOnly:true,standaloneSibling:true,keepMedia:true,preserveSolver:directory};
+    const saved = async () => (await db.execute(sql`SELECT stripped_at,strip_report FROM sim_jobs WHERE id=${id}`))[0]!;
+    try {
+      // These explicit combinations must fail before any native call or unlink.
+      for (const override of [{startupOnly:false},{standaloneSibling:false},{keepMedia:false},{preserveSolver:undefined},
+        {linkedContinuation:randomUUID() + "/foil"},{historicalRaw:true},{automatic:true},{terminalRanks:true},{terminalRanks:false},
+        {registerCompletedRead:true}]) {
+        const before = calls;
+        await expect(closedProgressiveJob(db,backend,id,{...options,...override,inspect:true})).rejects.toThrow(/Startup-only/);
+        expect(calls).toBe(before);
+      }
+      const preview = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      if (!("preservedSolver" in preview.plan))
+        throw new Error("Expected a startup-only preserved solver plan");
+      expect(preview).toMatchObject({startupOnly:true,settled:false,plan:{startupOnly:true,preservedSolver}});
+      expect(preview.plan.preservedSolver).not.toHaveProperty("sample");
+      expect(preview.points).toHaveLength(2);
+      expect(preview.points.every(p => p.status === "failed")).toBe(true);
+      expect(preview.readbacks).toHaveLength(2);
+      expect(fileRoutes).toContain(`/jobs/${id}/files/${startupWitness.path}`);
+      expect(fileRoutes).toContain(`/api/media/jobs/${id}/${startupWitness.path}`);
+      expect((await saved()).strip_report).toBeNull();
+      const {startupOnly: _startupOnly, ...ordinary} = options;
+      expectStartupScope = false;
+      await expect(closedProgressiveJob(db,backend,id,{...ordinary,inspect:true})).rejects.toThrow(/startup-only scope/);
+      mutatePlan = p => { delete p.startupOnly; };
+      await expect(closedProgressiveJob(db,backend,id,{...ordinary,inspect:true})).rejects.toThrow(/Unreported solver/);
+      mutatePlan = undefined; expectStartupScope = true;
+      const pinned = {...options,expectedPlan:planSha256,expectedScientificSha256:preview.scientificSha256,
+        expectedMediaSha256:preview.mediaSha256};
+      const badPlans: ((plan: ClosedProgressiveReclaimResponse) => void)[] = [
+        p => { delete p.startupOnly; },
+        p => Object.assign(p.preservedSolver!,{sample:startupWitness}),
+        p => { p.preservedSolver!.startupWitness!.path = directory + "/transient_start.json"; },
+        p => { p.preservedSolver!.startupWitness!.byteSize = 0; },
+        p => { p.preservedSolver!.startupWitness!.byteSize = 65537; },
+        p => { p.preservedSolver!.startupWitness!.sha256 = "invalid"; },
+        p => { p.preservedSolver!.treeSha256 = "invalid"; },
+        p => { p.preservedSolver!.allocatedBytes = -1; },
+        p => { p.plannedAllocatedBytes = -1; },
+        p => { p.workingPaths![0] = startupWitness.path; },
+        p => Object.assign(p.preservedSolver!,{startupCase:{directory:adjacent + "x",treeSha256:sha("case"),entries:1,files:1,byteSize:1,allocatedBytes:4096}}),
+      ];
+      if (preservedSolver.startupCase) badPlans.push(
+        p => { p.workingPaths![0] = adjacent + "/evidence/engine_evidence.tar.zst"; },
+        p => { p.preservedSolver!.startupCase!.treeSha256 = "invalid"; },
+        p => { p.preservedSolver!.startupCase!.allocatedBytes = -1; },
+      );
+      for (const mutation of badPlans) {
+        mutatePlan = mutation;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow();
+        expect(removes).toBe(0);
+      }
+      mutatePlan = undefined;
+      for (const route of ["engine","node"] as const) {
+        corruptRoute = route;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different bytes/);
+        expect(removes).toBe(0);
+      }
+      corruptRoute = undefined;
+      changeDuringDownload = true;
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different bytes/);
+      expect(removes).toBe(0);
+      changeDuringDownload = false; corruptRoute = undefined;
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/active ownership/);
+      expect(removes).toBe(0);
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=clock_timestamp() WHERE sim_job_id=${id}`);
+      // A read failure after native reclaim leaves the SQL receipt open for exact replay.
+      failAfterApply = true;
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different bytes/);
+      expect(removes).toBe(1);
+      expect((await saved()).strip_report).toBeNull();
+      failAfterApply = false;
+      const badApplies: ((plan: ClosedProgressiveReclaimResponse) => void)[] = [
+        p => { delete p.startupOnly; },
+        p => { p.preservedSolver!.allocatedBytes += 4096; },
+        p => { p.plannedAllocatedBytes! += 4096; },
+        p => { p.allocation!.fileAllocatedBytes += 4096; },
+      ];
+      if (preservedSolver.startupCase) badApplies.push(p => { p.preservedSolver!.startupCase!.treeSha256 = sha("changed unreported case"); });
+      for (const mutation of badApplies) {
+        mutateApply = mutation;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow();
+        expect(removes).toBe(1);
+        expect((await saved()).strip_report).toBeNull();
+      }
+      mutateApply = undefined;
+      const settled = await closedProgressiveJob(db,backend,id,pinned);
+      expect(settled).toMatchObject({startupOnly:true,settled:true,plan:{startupOnly:true,preservedSolver}});
+      const row = await saved();
+      expect(row.stripped_at).toBeNull();
+      const receipt = (row.strip_report as Record<string, unknown>).closedProgressiveSiblingFiles;
+      expect(receipt).toMatchObject({complete:true,startupOnly:true,preservedSolver,planSha256,
+        scientificSha256:preview.scientificSha256,mediaSha256:preview.mediaSha256});
+      const verify = {...pinned,inspect:true,verifyCompleted:true};
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report #- '{closedProgressiveSiblingFiles,startupOnly}' WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(/startup-only scope/);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+        '{closedProgressiveSiblingFiles,preservedSolver,treeSha256}',${JSON.stringify(sha("changed tree"))}::jsonb) WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(/preservation proof changed/);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
+      for (const [change,reason] of [
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,startupOnly}','false'::jsonb)`,
+          /^Native startup-only scope differs from the explicit operation$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,scientificSha256}',to_jsonb(${sha("changed science")}::text))`,
+          /^Completed scientific or media evidence differs from the pinned proof$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,mediaSha256}',to_jsonb(${sha("changed media")}::text))`,
+          /^Completed scientific or media evidence differs from the pinned proof$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,verifiedArchives}','3'::jsonb)`,
+          /^Completed startup sibling archive count changed$/],
+        [sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,allocation,fileAllocatedBytes}','12288'::jsonb)`,
+          /^Completed sibling preservation proof changed during replay$/],
+      ] as const) {
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
+        await expect(closedProgressiveJob(db,backend,id,verify)).rejects.toThrow(reason);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveSiblingFiles}',${JSON.stringify(receipt)}::jsonb) WHERE id=${id}`);
+      }
+      const beforeVerify = fileRoutes.length;
+      const verified = await closedProgressiveJob(db,backend,id,verify);
+      expect(verified).toMatchObject({startupOnly:true,settled:false,plan:{replayed:true,startupOnly:true,preservedSolver}});
+      expect(fileRoutes.slice(beforeVerify)).toEqual([
+        `/jobs/${id}/files/${startupWitness.path}`,`/api/media/jobs/${id}/${startupWitness.path}`,
+        `/jobs/${id}/files/${startupWitness.path}`,`/api/media/jobs/${id}/${startupWitness.path}`,
+      ]);
+      expect((await saved()).strip_report).toEqual(row.strip_report);
+      expect(await evidence()).toEqual(originalEvidence);
+      expect(removes).toBe(1);
+    } finally { fetcher.mockRestore(); }
+  });
+}, 30000);
+
 it.each([false,true])("keeps an unreported solver readable and records only its signed siblings as released (linked continuation %s)", async (linked) => {
   await client.db.transaction(async (tx) => {
     const db = tx as unknown as DB;
     for (const definition of tableDefinitions)
       await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+    if (!linked) await prepareRankReferenceIndexes(db,"beforeUpdates");
     await db.execute(sql`ALTER TABLE sync_sweep_promises ADD status text`);
     await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
     await insertWorkerSettings(db);
@@ -1431,7 +1982,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     const id = randomUUID();
     const [signed] = await fixture(db, id, 1);
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
-    await db.execute(sql`UPDATE result_attempts SET regime='urans' WHERE id=${signed!.attempt}`);
+    await db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
+      evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE id=${signed!.attempt}`);
+    await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug)
+      SELECT result_id,sim_job_id,id,engine_job_id,engine_case_slug FROM result_attempts WHERE id=${signed!.attempt}`);
     const child = randomUUID(), childCase = "foil_a12", childPromise = randomUUID();
     if (linked) {
       const foil = randomUUID(), revision = randomUUID();
@@ -1457,25 +2011,81 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
     let applied = 0, broken = false, overlap = false, childBusyAfterFetch = false;
     let hubState = "active", hubJob = "cancelled", stopped = true, hubSequence = 1, foreign = false, http = 200, resumeOnDownload = false;
     let changeAfterRead: "report" | "envelope" | null = null, sawDownload = false;
+    let rankMode = false, rankApplied = 0, ordinaryReplay = true, downloads = 0, commandStartedAt = 0;
+    let incompleteRankPlan = false, rankPostcheck = true;
+    const legacyCheckpointAssignment = assignmentSignatures.get(id)!;
+    let checkpointAssignment = legacyCheckpointAssignment, checkpointHistorical = false, checkpointEnabled = true;
+    let wrongArchiveGeneration = false, brokenServedSample = false;
+    const checkpointReads: boolean[] = [];
+    let rankDigest = sha("terminal ranks " + id);
+    let duringRankDownload: (() => Promise<void>) | undefined;
+    let duringRankPreview: (() => Promise<void>) | undefined;
+    let ordinaryManifests: Parameters<ClosedProgressiveBackend["reclaimClosedProgressiveFiles"]>[1] | undefined;
+    let proofReadbacks: Parameters<ClosedProgressiveBackend["reclaimClosedProgressiveFiles"]>[3];
+    const rankSteps: string[] = [];
+    const rankPrefixes = [0, 1].map(rank => `cases/foil/transient_a0/processor${rank}/`);
+    const rankPaths = rankPrefixes.flatMap(prefix => [prefix + "0.01/U", prefix + "0.01/p"]);
     const originalRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
     process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
     const backend: ClosedProgressiveBackend = {
       async reclaimClosedProgressiveFiles(job, manifests, expected, objects) {
+        ordinaryManifests = manifests;
+        if (rankMode) {
+          rankSteps.push("ordinary-replay");
+          expect(expected).toBeUndefined();
+          expect(objects ?? []).toEqual([]);
+        }
         expect(manifests).toHaveLength(1);
         expect(manifests[0]).toMatchObject({ directory: "cases/foil/a0/evidence", regime: "urans" });
+        const replayed = applied > 0 && ordinaryReplay;
         if (expected) {
           expect(objects?.map(o => o.brokeredUploadId)).toEqual([signed!.upload]);
           applied++;
         }
-        return { job_id: job, state: expected ? "reclaimed" : "planned", replayed: applied > 0,
+        return { job_id: job, state: expected ? "reclaimed" : "planned", replayed,
           plan: "5".repeat(64), files: 1, bytes: 30, mediaFiles: [],
           workingPaths: [overlap ? sample.path : "cases/foil/transient_a0/log.pimpleFoam"], preservedSolver: kept };
+      },
+      async reclaimClosedTerminalRankScratch(job, manifests, expected, readbacks) {
+        expect(rankMode).toBe(true);
+        expect(job).toBe(id);
+        expect(manifests).toBe(ordinaryManifests);
+        expect(manifests).toEqual([expect.objectContaining({directory:"cases/foil/a0/evidence",regime:"urans",
+          brokeredUploadId:signed!.upload,generation:signed!.remote.generation,receiptHmac:signed!.signed.receiptHmac,keepMedia:[]})]);
+        expect(manifests[0]).not.toHaveProperty("historicalRaw");
+        const replayed = rankApplied > 0 && rankPostcheck;
+        if (expected !== undefined) {
+          rankSteps.push("rank-apply");
+          expect(expected).toBe(rankDigest);
+          expect(expected).not.toBe("5".repeat(64));
+          expect(readbacks).not.toBe(proofReadbacks);
+          expect(readbacks).toEqual([expect.objectContaining({brokeredUploadId:signed!.upload,
+            generation:signed!.remote.generation,storedSha256:signed!.remote.storedSha256,storedByteSize:signed!.remote.storedByteSize})]);
+          expect(readbacks!.every(read => Date.parse(read.verifiedAt) >= commandStartedAt)).toBe(true);
+          rankApplied++;
+        } else {
+          rankSteps.push("rank-preview");
+          expect(readbacks ?? []).toEqual([]);
+          await duringRankPreview?.();
+        }
+        return {version:1,purpose:"closed-hz-terminal-rank-scratch-v1",job_id:job,
+          state:expected ? "reclaimed" : "planned",status:expected ? "reclaimed" : "planned",replayed,
+          plan:rankDigest,files:rankPaths.length,bytes:32,plannedAllocatedBytes:16384,
+          ...(expected !== undefined && !replayed ? {unlinkedAllocatedBytesThisRun:16384} : {}),
+          remainingFiles:rankApplied && rankPostcheck ? 0 : rankPaths.length,preservedSolver:{directory},
+          rankScratchPaths:rankPrefixes,workingPaths:incompleteRankPlan ? undefined : rankPaths,workingPathsSha256:sha(JSON.stringify(rankPaths))};
       },
     };
     const routes: string[] = [];
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url,init) => {
-      const owner = checkpointOwnerResponse(url);
-      if (owner) return owner;
+      const owner = checkpointOwnerResponse(url, {
+        assignmentSignature: checkpointAssignment, historicalRaw: checkpointHistorical,
+      });
+      if (owner) {
+        checkpointReads.push(new URL(String(url)).searchParams.has("checkpoint"));
+        if (!checkpointEnabled) owner.headers.delete(CHECKPOINT_RETENTION_HEADER);
+        return owner;
+      }
       const path = new URL(String(url)).pathname;
       routes.push(path);
       if (path === `/api/sync/v1/progressive-executions/${id}`) {
@@ -1492,14 +2102,17 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
           continuation:{kind:"stop"}});
       }
       if (path.endsWith("/download")) {
+        downloads++;
         sawDownload = true;
+        if (rankMode) await duringRankDownload?.();
         if (resumeOnDownload) hubState="active";
         if (childBusyAfterFetch) await db.execute(sql`UPDATE sim_jobs SET status='ingesting',ingest_lease_token=${randomUUID()},ingest_lease_expires_at=clock_timestamp()+interval '10 minutes' WHERE id=${child}`);
         return new Response(signed!.upload, {headers: {"content-type":"application/zstd","content-length":String(signed!.upload.length),
-          "x-content-sha256":signed!.remote.storedSha256,"x-gcs-generation":signed!.remote.generation}});
+          "x-content-sha256":signed!.remote.storedSha256,"x-gcs-generation":wrongArchiveGeneration ? "17" : signed!.remote.generation}});
       }
       expect(path.endsWith(sample.path)).toBe(true);
-      return new Response(broken ? "different" : "0.1 0.03", {headers:{"content-length":"8"}});
+      return new Response(broken ? "different" : brokenServedSample && path.startsWith("/api/media/") ? "badbytes" : "0.1 0.03",
+        {headers:{"content-length":"8"}});
     });
     const options = {now:clock,ageMs:1,timeoutMs:3000,keepMedia:true,preserveSolver:directory,...(linked?{linkedContinuation:child+"/"+childCase}:{})};
     try {
@@ -1538,6 +2151,8 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
       expect(routes).toHaveLength(readsBeforePause);
       await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
       const stalePreview=await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      if ("terminalRanks" in stalePreview || "postCloseRanks" in stalePreview)
+        throw new Error("Expected an ordinary retention preview");
       expect(stalePreview.registeredTerminalPromiseSha256).toMatch(/^[a-f0-9]{64}$/);
       const bound={...pinned,expectedRegisteredStopSha256:stalePreview.registeredTerminalPromiseSha256!};
       await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/pinned read-only proof/);
@@ -1570,7 +2185,10 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
         expect(applied).toBe(0);
       }
       const settled=await closedProgressiveJob(db,backend,id,bound);
+      if ("terminalRanks" in settled || "postCloseRanks" in settled)
+        throw new Error("Expected an ordinary retention result");
       expect(settled.settled).toBe(true);
+      expect(settled.plan).toMatchObject({state:"reclaimed",replayed:false,plan:preview.plan.plan,preservedSolver:kept});
       expect(settled.registeredTerminalPromise).toMatchObject({promiseId,executionId:id,solverId:solver,receivedSequence:1,
         assignmentSignature:envelope.contentSignature,stoppedReportSignature:sha("report"),promiseState:"cancelled"});
       const [unchanged]=await db.execute(sql`SELECT status FROM sync_sweep_promises WHERE id=${promiseId}`);
@@ -1580,17 +2198,1000 @@ it.each([false,true])("keeps an unreported solver readable and records only its 
       await expect(closedProgressiveJob(db,backend,id,{...bound,inspect:true,verifyCompleted:true})).rejects.toThrow(/active ownership/);
       hubSequence=1;
       const after = await closedProgressiveJob(db,backend,id,{...bound,inspect:true,verifyCompleted:true});
+      if ("terminalRanks" in after || "postCloseRanks" in after)
+        throw new Error("Expected an ordinary completed retention replay");
       expect(after.registeredTerminalPromiseSha256).toBe(stalePreview.registeredTerminalPromiseSha256);
       expect(after.plan.preservedSolver).toEqual(kept);
+      expect(after).not.toHaveProperty("terminalRanks");
+      expect(after).not.toHaveProperty("startupOnly");
+      expect(after.plan).not.toHaveProperty("startupOnly");
+      expect(after.plan.preservedSolver).not.toHaveProperty("startupWitness");
+      expect(after.plan.preservedSolver).not.toHaveProperty("startupCase");
       const [job] = await db.execute(sql`SELECT stripped_at,strip_report FROM sim_jobs WHERE id=${id}`);
       expect(job!.stripped_at).toBeNull();
       expect(job!.strip_report).toMatchObject({closedProgressiveSiblingFiles:{complete:true,outcome:"signed-sibling-working-files",preservedSolver:kept}});
       expect(job!.strip_report).not.toHaveProperty("closedProgressiveFiles");
       expect(applied).toBe(1);
+      expect(rankSteps).toEqual([]);
+      expect(rankApplied).toBe(0);
+      rankMode = true;
+      const rankOptions = {...options,terminalRanks:true,standaloneSibling:true,
+        expectedRegisteredStopSha256:bound.expectedRegisteredStopSha256};
+      if (linked) {
+        await expect(closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true})).rejects.toThrow(/standalone/);
+        expect(rankSteps).toEqual([]);
+        expect(rankApplied).toBe(0);
+      } else {
+        // Keep the production reference shapes, isolated from other suites.
+        for (const table of ["progressive_worker_evidence_delivery_claims","solver_evidence_blobs","solver_evidence_archives",
+          "solver_evidence_artifact_members","solver_evidence_orphan_quarantines","solver_evidence_incomplete_quarantines",
+          "force_history","solver_history_archives","result_history_archives","attempt_evidence_archives",
+          "attempt_evidence_storage_events","attempt_evidence_history_projections","result_history_subtree_refs",
+          "progressive_cfd_evidence",
+          "result_media_recovery_receipts","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
+          "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+          "progressive_cfd_recovery_plans","progressive_cfd_units","progressive_work","progressive_generations",
+          "calculation_epochs","sim_campaigns"])
+          await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)}) ON COMMIT DROP`);
+        await db.execute(sql`ALTER TABLE result_attempts ADD evidence_archive_id uuid,ADD evidence_storage_event_id uuid`);
+        await db.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD sequence bigint`);
+        await prepareRankReferenceTables(db);
+        await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_events AS
+          SELECT e.id,e.result_attempt_id,e.archive_id,e.action,e.completed,e.app_readback_at,e.created_at,
+            attempt_evidence_expand_receipt(e.verification,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS verification
+          FROM attempt_evidence_storage_events e JOIN attempt_evidence_archives ar ON ar.id=e.archive_id AND ar.result_attempt_id=e.result_attempt_id`);
+        await db.execute(sql`CREATE TEMP VIEW attempt_evidence_read_projections AS
+          SELECT p.result_attempt_id,p.archive_id,p.created_at,
+            attempt_evidence_expand_projection(p.projection,jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))) AS projection
+          FROM attempt_evidence_history_projections p JOIN attempt_evidence_archives ar ON ar.id=p.archive_id AND ar.result_attempt_id=p.result_attempt_id`);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt||'{"storageOnly":true}'::jsonb WHERE sim_job_id=${id}`);
+        const compactSignedPoint = async () => {
+          const archive = randomUUID(), event = randomUUID();
+          await db.execute(sql`INSERT INTO attempt_evidence_archives(id,result_attempt_id,result_id,sim_job_id,source_instance,
+            source_sha256,source_byte_size,history_series,history_byte_size,envelope_sha256,envelope_byte_size,
+            stored_sha256,stored_byte_size,bucket,object_key,generation,crc32c,verified_at)
+            SELECT ${archive}::uuid,a.id,a.result_id,a.sim_job_id,cfg.instance_id::text,
+              encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex'),octet_length(a.evidence_payload::text),
+              attempt_evidence_series_inventory(a.evidence_payload),1,${sha(archive)},512,${sha(event)},64,
+              'attempt-bucket',${"attempt/" + archive},'18446744073709551614','AAAAAA==',clock_timestamp()
+            FROM result_attempts a CROSS JOIN sync_api_settings cfg WHERE a.id=${signed!.attempt}::uuid AND cfg.id=1`);
+          await db.execute(sql`INSERT INTO attempt_evidence_history_projections(result_attempt_id,archive_id,projection,created_at)
+            SELECT a.id,ar.id,attempt_evidence_make_projection(a.evidence_payload,a.id,ar.id),clock_timestamp()
+            FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.result_attempt_id=a.id WHERE ar.id=${archive}::uuid`);
+          await db.execute(sql`INSERT INTO attempt_evidence_storage_events(id,result_attempt_id,archive_id,action,verification,
+            transaction_id,source_stored_bytes,completed,created_at,app_readback_at)
+            SELECT ${event}::uuid,a.id,ar.id,'shorten',jsonb_build_object(
+              'direct',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'bucket',ar.bucket,'objectKey',ar.object_key,
+                'generation',ar.generation,'storedSha256',ar.stored_sha256,'storedByteSize',ar.stored_byte_size,
+                'crc32c',ar.crc32c,'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
+              'app',jsonb_build_object('attemptId',a.id,'archiveId',ar.id,'forceArchive',true,'source','worker-volume',
+                'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,'verifiedAt',clock_timestamp()),
+              'dependencies',jsonb_build_object('contractVersion',1,'attemptId',a.id,'archiveId',ar.id,'sourceSha256',ar.source_sha256,
+                'verifier','server-consumers/hz-settled-receipt-v3','classificationEquivalent',true,'equalityEquivalent',true,
+                'scientificEquivalent',true,'readDependenciesSatisfied',true,'applicationSha256',${sha("application")}::text,
+                'jobDecisionsSha256',${sha("decisions")}::text,'workerScope',jsonb_build_object('contract','settled-receipt-v3',
+                  'job',a.sim_job_id,'attempt',a.id,'result',a.result_id,'archive',ar.id,'instance',ar.source_instance,
+                  'solver',cfg.remote_solver_registered_id,'promise',j.request_payload->>'syncPromiseId',
+                  'assignment',j.request_payload#>>'{remoteProgressiveExecution,contentSignature}',
+                  'point',h.point_content_signature,'hubAttempt',h.receipt->>'resultAttemptId','hubResult',h.receipt->>'resultId',
+                  'storageOnly',h.receipt->'storageOnly','sequence',1,'report',${sha("report")}::text,'stopSequence',1,'stopReport',${sha("report")}::text,
+                  'selectionSha256',${sha("selection")}::text))),
+              pg_current_xact_id()::text,pg_column_size(a.evidence_payload),true,clock_timestamp()+interval '1 second',clock_timestamp()+interval '2 seconds'
+            FROM result_attempts a JOIN attempt_evidence_archives ar ON ar.id=${archive}::uuid AND ar.result_attempt_id=a.id
+            JOIN sim_jobs j ON j.id=a.sim_job_id JOIN sync_api_settings cfg ON cfg.id=1
+            JOIN progressive_worker_hub_receipts h ON h.sim_job_id=j.id AND h.result_attempt_id=a.id`);
+          await db.execute(sql`UPDATE result_attempts SET evidence_payload=attempt_evidence_compact(evidence_payload),
+            evidence_archive_id=${archive}::uuid,evidence_storage_event_id=${event}::uuid WHERE id=${signed!.attempt}::uuid`);
+          return {archive,event};
+        };
+        const signedCompaction = await compactSignedPoint();
+        const scientificRows = () => db.execute(sql`SELECT
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r) AS results,
+          (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a) AS attempts,
+          (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a) AS artifacts,
+          (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m) AS media,
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.local_row_id) FROM remote_asset_references r) AS references,
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.result_attempt_id) FROM progressive_worker_evidence_attempts r) AS staged,
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.result_attempt_id) FROM progressive_worker_hub_receipts r) AS hub,
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_receipts r) AS custody,
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_reclaims r) AS reclaims,
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sim_job_id) FROM progressive_worker_reports r) AS reports`);
+        const scientificBefore = await scientificRows();
+        const [originalJob] = await db.execute(sql`SELECT to_jsonb(j)-'strip_report' AS job,strip_report FROM sim_jobs j WHERE id=${id}`);
+        const originalReport = originalJob!.strip_report;
+        const restoreReport = () => db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(originalReport)}::jsonb WHERE id=${id}`);
+        const noRemoval = async (action: Promise<unknown>, reason: RegExp) => {
+          await expect(action).rejects.toThrow(reason);
+          expect(rankApplied).toBe(0);
+          expect(applied).toBe(1);
+          expect((await db.execute(sql`SELECT strip_report ? 'closedTerminalRankScratch' AS present FROM sim_jobs WHERE id=${id}`))[0]!.present).toBe(false);
+        };
+        const completedSiblingOptions = {...bound,inspect:true,verifyCompleted:true};
+        for (const field of ["scientificSha256","mediaSha256"]) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report #- ARRAY['closedProgressiveSiblingFiles',${field}]::text[] WHERE id=${id}`);
+          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/Completed scientific or media evidence differs from the pinned proof/);
+          await restoreReport();
+        }
+        const checkpointReadsBefore = checkpointReads.length, downloadsBeforeReplay = downloads;
+        const siblingReplay = await closedProgressiveJob(db,backend,id,completedSiblingOptions);
+        if ("terminalRanks" in siblingReplay || "postCloseRanks" in siblingReplay)
+          throw new Error("Expected an ordinary completed sibling replay");
+        expect(siblingReplay).toMatchObject({points:after.points,scientificSha256:after.scientificSha256,
+          mediaSha256:after.mediaSha256,registeredTerminalPromise:after.registeredTerminalPromise,
+          registeredTerminalPromiseSha256:after.registeredTerminalPromiseSha256,settled:false});
+        expect(siblingReplay.plan.preservedSolver).toEqual(kept);
+        expect(siblingReplay.readbacks).toEqual(after.readbacks.map(read => expect.objectContaining({
+          brokeredUploadId:read.brokeredUploadId,generation:read.generation,
+          storedSha256:read.storedSha256,storedByteSize:read.storedByteSize})));
+        expect(downloads).toBe(downloadsBeforeReplay + 1);
+        // The legacy checkpoint signature remains exact and independent of the
+        // signed terminal envelope. An ordinary-only assertion cannot replace it.
+        expect(legacyCheckpointAssignment).not.toBe(envelope.contentSignature);
+        expect(checkpointReads.slice(checkpointReadsBefore)).toEqual([true,true]);
+        for (const [change,reason] of [
+          [() => { checkpointAssignment = sha("changed legacy checkpoint assignment"); },/checkpoint ownership/],
+          [() => { checkpointHistorical = true; },/Historical raw gateway/],
+          [() => { checkpointEnabled = false; },/checkpoint checks/],
+          [() => { hubState = "active"; },/active ownership/],
+          [() => { hubState = "expired"; },/terminal ownership changed/],
+        ] as const) {
+          duringRankDownload = async () => { duringRankDownload = undefined; change(); };
+          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),reason);
+          checkpointAssignment = legacyCheckpointAssignment; checkpointHistorical = false; checkpointEnabled = true;
+          hubState = "cancelled";
+        }
+        wrongArchiveGeneration = true;
+        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/immutable headers/);
+        wrongArchiveGeneration = false;
+        brokenServedSample = true;
+        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/File route/);
+        brokenServedSample = false;
+        const originalTree = kept.treeSha256;
+        kept.treeSha256 = sha("changed preserved solver tree");
+        await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),/^Completed sibling preservation proof changed during replay$/);
+        kept.treeSha256 = originalTree;
+        for (const [field,reason] of [
+          ["files",/^Completed sibling preservation proof changed during replay$/],
+          ["bytes",/^Completed sibling preservation proof changed during replay$/],
+          ["verifiedArchives",/^Scientific point evidence differs from the pinned proof$/],
+        ] as const) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+            ARRAY['closedProgressiveSiblingFiles',${field}]::text[],'99'::jsonb) WHERE id=${id}`);
+          await noRemoval(closedProgressiveJob(db,backend,id,completedSiblingOptions),reason);
+          await restoreReport();
+        }
+        expect(await scientificRows()).toEqual(scientificBefore);
+        expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(originalReport);
+        const [compactionSnapshot] = await db.execute(sql`SELECT verification FROM attempt_evidence_storage_events WHERE id=${signedCompaction.event}::uuid`);
+        await db.execute(sql`UPDATE attempt_evidence_storage_events SET verification=jsonb_set(
+          verification,'{direct,sourceSha256}',to_jsonb(${sha("tampered signed source")}::text)) WHERE id=${signedCompaction.event}::uuid`);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true}),/scientific point evidence|pinned proof/);
+        await db.execute(sql`UPDATE attempt_evidence_storage_events SET verification=${JSON.stringify(compactionSnapshot!.verification)}::jsonb WHERE id=${signedCompaction.event}::uuid`);
+        // An opt-in cannot manufacture or widen the earlier ordinary custody.
+        for (const change of [
+          sql`strip_report-'closedProgressiveSiblingFiles'`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,complete}','false'::jsonb)`,
+          sql`strip_report#-'{closedProgressiveSiblingFiles,planSha256}'`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,planSha256}',to_jsonb(${sha("foreign ordinary plan")}::text))`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,ordinaryPlanSha256}',to_jsonb(${sha("mixed ordinary plan")}::text))`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,scientificSha256}',to_jsonb(${sha("foreign ordinary science")}::text))`,
+          sql`strip_report#-'{closedProgressiveSiblingFiles,mediaSha256}'`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,registeredTerminalPromiseSha256}',to_jsonb(${sha("foreign ordinary stop")}::text))`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,verifiedArchives}','2'::jsonb)`,
+          sql`jsonb_set(strip_report,'{closedProgressiveSiblingFiles,preservedSolver,directory}','"cases/foil/transient_a2"'::jsonb)`,
+        ]) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
+          await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true}),/sibling|plan|scientific point evidence/i);
+          await restoreReport();
+        }
+        ordinaryReplay = false;
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true}),/native completion/i);
+        ordinaryReplay = true;
+        await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=jsonb_set(receipt,'{receiptHmac}',to_jsonb(${sha("changed signature")}::text)) WHERE sim_job_id=${id}`);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true}),/custody receipt signature/i);
+        await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=${JSON.stringify(signed!.signed)}::jsonb WHERE sim_job_id=${id}`);
+        for (const override of [{standaloneSibling:false},{keepMedia:false},{preserveSolver:undefined},
+          {historicalRaw:true},{linkedContinuation:child+"/"+childCase},{automatic:true},{expectedRestoreSha256:sha("other restore")}])
+          await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,...override,inspect:true}),/standalone/i);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankOptions,terminalRanks:false,inspect:true}),/invalid explicit terminal-rank/i);
+        rankSteps.length = 0;
+        const rankProof = await closedProgressiveJob(db,backend,id,{...rankOptions,inspect:true});
+        expect(rankSteps).toEqual(["ordinary-replay","rank-preview"]);
+        expect(rankProof).toMatchObject({terminalRanks:true,siblingPlanSha256:preview.plan.plan,settled:false,
+          plan:{plan:rankDigest,preservedSolver:{directory},remainingFiles:rankPaths.length},
+          points:after.points,readbacks:after.readbacks.map(read => expect.objectContaining({
+            brokeredUploadId:read.brokeredUploadId,generation:read.generation,storedSha256:read.storedSha256,storedByteSize:read.storedByteSize})),
+          scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256,
+          registeredTerminalPromise:after.registeredTerminalPromise,registeredTerminalPromiseSha256:after.registeredTerminalPromiseSha256});
+        expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(originalReport);
+        proofReadbacks = rankProof.readbacks;
+        const rankPinned = {...rankOptions,expectedPlan:rankProof.plan.plan!,expectedScientificSha256:rankProof.scientificSha256,
+          expectedMediaSha256:rankProof.mediaSha256};
+        incompleteRankPlan = true;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/omitted its exact paths/i);
+        incompleteRankPlan = false;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankOptions),/exact pinned proof/i);
+        for (const override of [{expectedPlan:undefined},{expectedScientificSha256:undefined},{expectedMediaSha256:undefined}])
+          await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,...override}),/exact pinned proof/i);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,ordinaryPlan:preview.plan.plan!}),/requires explicit post-close ranks/);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,expectedPlan:preview.plan.plan!}),/rank plan differs/i);
+        await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true,verifyCompleted:true}),/completion receipt|post-check/i);
+        for (const override of [{expectedScientificSha256:sha("changed science")},{expectedMediaSha256:sha("changed media")},
+          {expectedRegisteredStopSha256:sha("changed stop")}])
+          await noRemoval(closedProgressiveJob(db,backend,id,{...rankPinned,...override}),/original sibling receipt/i);
+        const exactRankDigest = rankDigest;
+        rankDigest = sha("rank scope changed");
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/rank plan differs/i);
+        rankDigest = exactRankDigest;
+        // Any processor reader or storage reference protects the whole rank
+        // prefix, including paths outside this small selected leaf projection.
+        for (const key of ["closedProcessorFileRead","closedWorkingFileRead","processorRegistered"]) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report||${JSON.stringify({[key]:key === "processorRegistered" ? true : {[rankPrefixes[0]!]:{engineJobId:id}}})}::jsonb WHERE id=${id}`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered processor|shared reader/i);
+          await restoreReport();
+        }
+        const readerJob = randomUUID();
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id,strip_report) VALUES(${readerJob},'cancelled',${readerJob},
+          ${JSON.stringify({closedProcessorFileRead:{[rankPrefixes[0]!]:{pins:{source:{engineJobId:id}}}}})}::jsonb)`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered processor|shared reader/i);
+        await db.execute(sql`DELETE FROM sim_jobs WHERE id=${readerJob}`);
+        const reference = `jobs/${id}/${rankPrefixes[0]}999/U`;
+        for (const storage of [
+          {insert:sql`INSERT INTO field_render_cache(storage_key) VALUES(${reference})`,remove:sql`DELETE FROM field_render_cache WHERE storage_key=${reference}`},
+          {insert:sql`INSERT INTO solver_evidence_artifacts(id,kind,storage_key,metadata) VALUES(${randomUUID()},'manifest',${reference},'{}'::jsonb)`,remove:sql`DELETE FROM solver_evidence_artifacts WHERE storage_key=${reference}`},
+          {insert:sql`INSERT INTO remote_asset_references(local_row_id,local_storage_key) VALUES(${randomUUID()},${reference})`,remove:sql`DELETE FROM remote_asset_references WHERE local_storage_key=${reference}`},
+          {insert:sql`INSERT INTO remote_asset_references(local_row_id,cached_storage_key) VALUES(${randomUUID()},${reference})`,remove:sql`DELETE FROM remote_asset_references WHERE cached_storage_key=${reference}`},
+        ]) {
+          await db.execute(storage.insert);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+          await db.execute(storage.remove);
+        }
+        // Absolute paths retain their directory owner even when every typed
+        // result/attempt pointer is foreign or dangling. URLs and /files/
+        // aliases are read contracts too; they cannot be scoped by those FKs.
+        const foreignOwner = randomUUID(), foreignResult = randomUUID(), foreignAttempt = randomUUID();
+        const foreignPath = `jobs/${foreignOwner}/cases/foil/a0/evidence/manifest.json`;
+        const absoluteRank = `jobs/${id}/files/${rankPrefixes[0]}999/U`;
+        const foreignMedia = randomUUID();
+        await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key)
+          VALUES(${foreignMedia},${foreignResult},${foreignAttempt},${absoluteRank})`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/Keep-set|unbound path-owned media|references/i);
+        await db.execute(sql`DELETE FROM result_media WHERE id=${foreignMedia}`);
+        for (const reference of [
+          {insert:sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,engine_url)
+              VALUES(${randomUUID()},${foreignResult},${foreignAttempt},${foreignPath},${"https://engine.example/"+absoluteRank})`,
+            remove:sql`DELETE FROM result_media WHERE storage_key=${foreignPath}`},
+          {insert:sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,sim_job_id,engine_job_id,storage_key,metadata)
+              VALUES(${randomUUID()},'manifest',${foreignResult},${foreignAttempt},${foreignOwner},${foreignOwner},${absoluteRank},'{}'::jsonb)`,
+            remove:sql`DELETE FROM solver_evidence_artifacts WHERE storage_key=${absoluteRank}`},
+          {insert:sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,engine_job_id,storage_key,metadata)
+              VALUES(${randomUUID()},'manifest',${foreignResult},${foreignAttempt},${foreignOwner},${foreignPath},
+                ${JSON.stringify({evidenceBase:absoluteRank})}::jsonb)`,
+            remove:sql`DELETE FROM solver_evidence_artifacts WHERE storage_key=${foreignPath}`},
+          {insert:sql`INSERT INTO field_render_cache(storage_key,engine_url)
+              VALUES(${foreignPath},${"https://engine.example/"+absoluteRank})`,
+            remove:sql`DELETE FROM field_render_cache WHERE storage_key=${foreignPath}`},
+          {insert:sql`INSERT INTO remote_asset_references(local_row_id,local_storage_key)
+              VALUES(${randomUUID()},${`jobs/${foreignOwner}/../${id}/${rankPrefixes[0]}999/U`})`,
+            remove:sql`DELETE FROM remote_asset_references WHERE local_storage_key=${`jobs/${foreignOwner}/../${id}/${rankPrefixes[0]}999/U`}`},
+        ]) {
+          await db.execute(reference.insert);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+          await db.execute(reference.remove);
+        }
+        // The real URL/volume readers decode escapes and normalize separators
+        // and dot segments. Foreign/dangling identities do not make those
+        // absolute aliases safe to remove.
+        for (const alias of [
+          `https://engine.example/jobs/${id}/files/${rankPrefixes[0]}999/U?download=1`,
+          `jobs/${foreignOwner}/../${id}/${rankPrefixes[0]}999/U`,
+          `jobs/${id}/cases/foil/transient_a0/unused/../processor0/999/U`,
+          `jobs/${id}/${rankPrefixes[0]!.replace("processor0","%70rocessor0")}999/U`,
+          `jobs%252F${id}%252F${rankPrefixes[0]!.replaceAll("/","%252F")}999%252FU`,
+          `https://engine.example/jobs/${id}/${rankPrefixes[0]}999/U`.replaceAll("/","\\"),
+          `jobs/${id}/${rankPrefixes[0]}bad%ZZ/U`,
+        ]) {
+          const aliasId = randomUUID();
+          await db.execute(sql`INSERT INTO field_render_cache(id,result_id,engine_url)
+            VALUES(${aliasId},${foreignResult},${alias})`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references|encoded path/i);
+          await db.execute(sql`DELETE FROM field_render_cache WHERE id=${aliasId}`);
+        }
+        for (const column of ["remote_download_url","remote_render_url"] as const) {
+          const aliasId = randomUUID();
+          await db.execute(sql`INSERT INTO remote_asset_references(id,local_row_id,${sql.identifier(column)})
+            VALUES(${aliasId},${randomUUID()},${"https://engine.example/"+absoluteRank})`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+          await db.execute(sql`DELETE FROM remote_asset_references WHERE id=${aliasId}`);
+        }
+        // Relative media is authoritative only through its actual result and
+        // attempt chain. A surviving generated renderer owns the same path.
+        const [signedOwner] = await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${signed!.attempt}`);
+        for (const relative of [rankPrefixes[0]+"999/U","transient_a0/processor0/999/U","processor0/999/U"]) {
+          const aliasId = randomUUID();
+          await db.execute(sql`INSERT INTO field_render_cache(id,result_id,storage_key)
+            VALUES(${aliasId},${signedOwner!.result_id}::uuid,${relative})`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+          await db.execute(sql`DELETE FROM field_render_cache WHERE id=${aliasId}`);
+        }
+        // A relative file in another job is not a reference to this directory.
+        // It must not be assigned to this job merely because the slugs agree.
+        const relativeArtifact = randomUUID();
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,sim_job_id,engine_job_id,storage_key,metadata)
+          VALUES(${relativeArtifact},'manifest',${foreignResult},${foreignAttempt},${foreignOwner},${foreignOwner},${rankPrefixes[0]+"999/U"},'{}'::jsonb)`);
+        expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true})).toMatchObject({terminalRanks:true,settled:false});
+        expect(rankApplied).toBe(0);
+        await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE id=${relativeArtifact}`);
+
+        for (const request of [
+          {parent_job_id:id,request_payload:{}},
+          {parent_job_id:null,request_payload:{engineRequest:{continue_from:{engine_job_id:id,case_slug:"foil"}}}},
+          {parent_job_id:null,request_payload:{remoteProgressiveExecution:{request:{continue_from:{engine_job_id:id,case_slug:"foil"}}}}},
+        ]) {
+          const shared = randomUUID();
+          await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id,parent_job_id,request_payload)
+            VALUES(${shared},'cancelled',${shared},${request.parent_job_id}::uuid,${JSON.stringify(request.request_payload)}::jsonb)`);
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/shared|continuation|ownership/i);
+          await db.execute(sql`DELETE FROM sim_jobs WHERE id=${shared}`);
+        }
+        const sharedEngine = randomUUID();
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id) VALUES(${sharedEngine},'cancelled',${id})`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/shared|ownership/i);
+        await db.execute(sql`DELETE FROM sim_jobs WHERE id=${sharedEngine}`);
+
+        // Normalized continuation queues keep the exact result/attempt pair;
+        // they are independent of text in an old report or archive manifest.
+        const continuation = randomUUID();
+        await db.execute(sql`INSERT INTO sim_urans_requests(id,sim_job_id,continue_from_result_id,continue_from_result_attempt_id,state)
+          VALUES(${continuation},${randomUUID()},${signedOwner!.result_id}::uuid,${signed!.attempt},'pending')`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/ownership|eligibility/i);
+        await db.execute(sql`DELETE FROM sim_urans_requests WHERE id=${continuation}`);
+        await db.execute(sql`INSERT INTO sim_urans_verify_queue(id,sim_job_id,precalc_result_id,precalc_result_attempt_id,latest_result_attempt_id,state,last_outcome)
+          VALUES(${continuation},${randomUUID()},${signedOwner!.result_id}::uuid,${signed!.attempt},${signed!.attempt},'pending','continuation_pending')`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/ownership|eligibility/i);
+        await db.execute(sql`DELETE FROM sim_urans_verify_queue WHERE id=${continuation}`);
+
+        // A newly registered FK owner is not silently omitted when it is not
+        // one of the source-owned read contracts enumerated by retention.
+        await db.execute(sql`CREATE TEMP TABLE rank_extra_reader(source_job_id uuid REFERENCES sim_jobs(id)) ON COMMIT DROP`);
+        await db.execute(sql`INSERT INTO rank_extra_reader VALUES(${id})`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM rank_extra_reader WHERE source_job_id=${id}`);
+
+        // Matching a known table name cannot turn a temporary/foreign schema
+        // or a new column tuple into a public scientific association.
+        // The compact temporary tables omit primary keys. Restore both unique
+        // identities before the shadow table declares its foreign keys.
+        await db.execute(sql`CREATE UNIQUE INDEX rank_result_identity ON results(id)`);
+        await db.execute(sql`CREATE UNIQUE INDEX rank_attempt_identity ON result_attempts(id)`);
+        // The checkpoint check also reads this shadow table before we reach
+        // the FK guard. Give it both ownership keys and the verdict column.
+        await db.execute(sql`CREATE TEMP TABLE result_classifications(
+          result_id uuid REFERENCES results(id),
+          result_attempt_id uuid REFERENCES result_attempts(id),
+          state text NOT NULL
+        ) ON COMMIT DROP`);
+        await db.execute(sql`INSERT INTO result_classifications(result_id,state)
+          VALUES(${signedOwner!.result_id}::uuid,'rejected')`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM result_classifications`);
+        await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,state)
+          VALUES(${signed!.attempt},'rejected')`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM result_classifications`);
+        await db.execute(sql`ALTER TABLE rank_extra_reader ADD unexpected_result_id uuid REFERENCES results(id)`);
+        await db.execute(sql`INSERT INTO rank_extra_reader(unexpected_result_id) VALUES(${signedOwner!.result_id}::uuid)`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered foreign owner references/i);
+        await db.execute(sql`DELETE FROM rank_extra_reader`);
+
+        // Remove the real reverse indexes only for these refusal cases. Restore
+        // the original indexes (and their snapshot visibility) by rollback.
+        await db.execute(sql`SAVEPOINT rank_missing_indexes`);
+        await db.execute(sql`DROP INDEX pg_temp.sim_jobs_rank_registrations_idx,
+          pg_temp.rank_fixture_progressive_worker_reports_sim_job_id_idx`);
+        const readerCatalogue = "rank-catalogue:"+randomUUID(), downloadsBeforeBoundedRefusal = downloads;
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id)
+          SELECT gen_random_uuid(),'cancelled',${readerCatalogue} FROM generate_series(1,4097)`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeBoundedRefusal);
+        const registrations = terminalRankInventoryIndexes.find(spec => spec.table === "sim_jobs")!;
+        // The old id key has the right name and membership but competes with
+        // the unfiltered primary key. It cannot prove the expression order.
+        await db.execute(sql`CREATE INDEX sim_jobs_rank_registrations_idx ON pg_temp.sim_jobs(id)
+          WHERE ${sql.raw(registrations.predicate)}`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeBoundedRefusal);
+        await db.execute(sql`DELETE FROM sim_jobs WHERE engine_job_id=${readerCatalogue}`);
+
+        // Missing reverse indexes must stop before unrelated report payloads
+        // are fetched; LIMIT after a JSON predicate would not bound that work.
+        const reportOwner = randomUUID();
+        await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,report)
+          SELECT ${reportOwner}::uuid,sequence,'{}'::jsonb FROM generate_series(1,4097) sequence`);
+        const downloadsBeforeUnindexedReport = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/progressive_worker_reports needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeUnindexedReport);
+        await db.execute(sql`ROLLBACK TO SAVEPOINT rank_missing_indexes`);
+        await db.execute(sql`RELEASE SAVEPOINT rank_missing_indexes`);
+
+        // Even all-NULL values cannot prove absence for an over-budget,
+        // unclassified FK owner. No speculative association index is trusted.
+        await db.execute(sql`INSERT INTO rank_extra_reader(source_job_id)
+          SELECT NULL::uuid FROM generate_series(1,4097)`);
+        const downloadsBeforeUnknownOwner = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/rank_extra_reader needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeUnknownOwner);
+        await db.execute(sql`DELETE FROM rank_extra_reader`);
+
+        // Prepared indexes must support a large unrelated catalogue without
+        // loading whole jobs/reports or a JSON document to discover a path.
+        // Keep the earlier missing-index refusals intact, then exercise the
+        // actual PostgreSQL plans with the same 4097 unrelated owners.
+        await prepareRankReferenceIndexes(db,"remaining");
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_job_id,request_payload)
+          SELECT gen_random_uuid(),'cancelled',${readerCatalogue},jsonb_build_object('provenance',${absoluteRank}::text)
+          FROM generate_series(1,4097)`);
+        await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,report)
+          SELECT ${reportOwner}::uuid,sequence,jsonb_build_object('originalPath',${absoluteRank}::text,'log',repeat('history ',256))
+          FROM generate_series(1,4097) sequence`);
+        await db.execute(sql`INSERT INTO field_render_cache(id,result_id,storage_key,params)
+          SELECT gen_random_uuid(),${foreignResult}::uuid,${foreignPath},jsonb_build_object('sourcePath',${absoluteRank}::text)
+          FROM generate_series(1,4097)`);
+        const provenanceArtifact = randomUUID(), provenanceBlob = randomUUID();
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,engine_job_id,storage_key,metadata)
+          VALUES(${provenanceArtifact},'diagnostic',${foreignOwner},${foreignPath},
+            jsonb_build_object('originalPath',${absoluteRank}::text,'archiveMember',${rankPrefixes[0]+"999/U"}::text))`);
+        await db.execute(sql`INSERT INTO result_media_blobs(id,backend,object_key)
+          VALUES(${provenanceBlob},'gcs',${absoluteRank})`);
+        const boundedExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
+        const boundedExecute = boundedExecutor.execute, boundedDialect = new PgDialect();
+        const rankQueries: Array<{text:string;params:unknown[]}> = [];
+        type RankReadPlan = {"Node Type":string;"Relation Name"?:string;"Index Name"?:string;"Index Cond"?:string;Filter?:string;Plans?:RankReadPlan[]};
+        const rankPlans: Array<{text:string;plan:RankReadPlan | undefined}> = [];
+        let refusedPlan: {Plan?:RankReadPlan} | undefined;
+        let targetPredicate = "";
+        const boundedSpy = vi.spyOn(boundedExecutor,"execute");
+        boundedSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
+          const compiled = typeof query === "string" ? {sql:query,params:[]} : boundedDialect.sqlToQuery(query.getSQL());
+          if (compiled.sql.includes("r.ctid::text")) rankQueries.push({text:compiled.sql,params:compiled.params});
+          const result = await boundedExecute.call(this,query);
+          if (compiled.sql.startsWith("EXPLAIN (FORMAT JSON)")) {
+            const [explained] = result as unknown as Array<{"QUERY PLAN":Array<{Plan?:RankReadPlan}>}>;
+            rankPlans.push({text:compiled.sql,plan:explained?.["QUERY PLAN"]?.[0]?.Plan});
+            if (refusedPlan && compiled.sql.includes(targetPredicate)) return [{"QUERY PLAN":[refusedPlan]}];
+          }
+          return result;
+        }) as DB["execute"]);
+        try {
+          const downloadsBeforeIndexedRead = downloads;
+          expect(await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true}).catch(error => {
+            throw new Error(`${error.message}; last PostgreSQL rank plan: ${JSON.stringify(rankPlans.at(-1))}`,{cause:error});
+          }))
+            .toMatchObject({terminalRanks:true,settled:false,scientificSha256:rankProof.scientificSha256,mediaSha256:rankProof.mediaSha256});
+          expect(downloads).toBe(downloadsBeforeIndexedRead + 1);
+          expect(rankPlans.length).toBeGreaterThan(0);
+          const inventories = new Set<string>();
+          for (const observed of rankPlans) {
+            const inventory = terminalRankInventoryIndexes.find(spec =>
+              observed.text.includes(`FROM "${spec.table}" r WHERE ${spec.predicate}`));
+            const table = inventory?.table ?? ["sim_jobs","progressive_worker_reports","field_render_cache"]
+              .find(table => observed.text.includes(`FROM "${table}" r`));
+            if (!table) continue;
+            expect(observed.plan?.["Node Type"],observed.text).toBe("Limit");
+            expect(observed.plan?.Plans,observed.text).toHaveLength(1);
+            const scan = observed.plan?.Plans?.[0];
+            expect(["Index Scan","Index Only Scan"],JSON.stringify(observed)).toContain(scan?.["Node Type"]);
+            expect(scan?.["Relation Name"],observed.text).toBe(table);
+            expect(scan?.Filter,observed.text).toBeUndefined();
+            expect(scan?.Plans ?? [],observed.text).toEqual([]);
+            if (inventory) {
+              expect(observed.text).toContain(`ORDER BY ${inventory.key} LIMIT`);
+              expect(scan?.["Index Name"],JSON.stringify(observed)).toBe(inventory.name);
+              inventories.add(inventory.name);
+            } else expect(scan?.["Index Cond"],observed.text).toMatch(/\S/);
+          }
+          expect(inventories).toEqual(new Set(terminalRankInventoryIndexes.map(spec => spec.name)));
+          expect(rankQueries.some(query => query.text.includes('FROM "sim_jobs" r') && query.params.includes(4097))).toBe(true);
+          expect(rankQueries.some(query => query.text.includes('FROM "progressive_worker_reports" r') && query.params.includes(4097))).toBe(true);
+          expect(rankQueries.some(query => query.text.includes('FROM "field_render_cache" r') && query.params.includes(4097))).toBe(true);
+          expect(rankQueries.every(query => !/to_jsonb\(r\)|r\.\*|r\."(?:request_payload|report|params)"/.test(query.text))).toBe(true);
+          expect(rankApplied).toBe(0);
+          // A real prepared catalogue cannot excuse an incomplete, filtered,
+          // wrong-index or bitmap plan. All must refuse in preflight, before
+          // cold evidence is downloaded or native removal can be attempted.
+          const limited = (scan: RankReadPlan) => ({Plan:{"Node Type":"Limit",Plans:[scan]}});
+          const primary = {"Node Type":"Index Scan","Relation Name":"sim_jobs","Index Name":"sim_jobs_pkey"};
+          const keyed = {...primary,"Index Cond":"id = $1"};
+          const refusedPlans: Array<{Plan?:RankReadPlan}> = [
+            {},
+            {Plan:{"Node Type":"Limit",Plans:[]}},
+            {Plan:keyed},
+            limited({...keyed,"Node Type":"Seq Scan"}),
+            limited({...keyed,Filter:"strip_report IS NOT NULL"}),
+            limited(primary),
+            limited({...keyed,"Index Name":"unreviewed_index"}),
+            limited({...keyed,"Relation Name":"other_jobs"}),
+            limited({"Node Type":"Bitmap Heap Scan",Plans:[{...keyed,"Node Type":"Bitmap Index Scan"}]}),
+            limited({"Node Type":"Sort",Plans:[keyed]}),
+          ];
+          for (const candidate of refusedPlans) {
+            refusedPlan = candidate;
+            const beforeRefusal = downloads;
+            const queriesBeforeRefusal = rankQueries.length;
+            await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+            expect(downloads,JSON.stringify(candidate)).toBe(beforeRefusal);
+            expect(rankQueries.slice(queriesBeforeRefusal).map(query => query.text.startsWith("EXPLAIN (FORMAT JSON)")))
+              .toEqual([true]);
+          }
+          // Let the real single-job lookup through, then replay the filtered
+          // primary-key plan from the registration query with a large heap.
+          targetPredicate = registrations.predicate;
+          refusedPlan = limited({...primary,Filter:targetPredicate});
+          const beforeFiltered = downloads, queriesBeforeFiltered = rankQueries.length;
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/sim_jobs needs a reverse index/i);
+          expect(downloads).toBe(beforeFiltered);
+          expect(rankQueries.slice(queriesBeforeFiltered).filter(query => query.text.includes(targetPredicate))
+            .map(query => query.text.startsWith("EXPLAIN (FORMAT JSON)"))).toEqual([true]);
+          refusedPlan = undefined;
+        } finally {
+          boundedSpy.mockRestore();
+          await db.execute(sql`DELETE FROM field_render_cache WHERE result_id=${foreignResult}::uuid`);
+          await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${reportOwner}`);
+          await db.execute(sql`DELETE FROM sim_jobs WHERE engine_job_id=${readerCatalogue}`);
+          await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE id=${provenanceArtifact}`);
+          await db.execute(sql`DELETE FROM result_media_blobs WHERE id=${provenanceBlob}`);
+        }
+
+        // A valid but differently filtered index cannot borrow the reviewed
+        // partial-index proof. Stale statistics cannot make a large heap small.
+        const renderIndex = terminalRankInventoryIndexes.find(spec => spec.table === "field_render_cache")!;
+        await db.execute(sql`DROP INDEX pg_temp.field_render_cache_rank_read_path_idx`);
+        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON pg_temp.field_render_cache ((${sql.raw(renderIndex.key)}))
+          WHERE storage_key ~ 'processor'`);
+        await db.execute(sql`INSERT INTO field_render_cache(id,storage_key)
+          SELECT gen_random_uuid(),${foreignPath} FROM generate_series(1,4097)`);
+        const downloadsBeforeWrongIndex = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/field_render_cache needs a reverse index/i);
+        expect(downloads).toBe(downloadsBeforeWrongIndex);
+        await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${foreignPath}`);
+        await db.execute(sql`DROP INDEX pg_temp.field_render_cache_rank_read_path_idx`);
+        await db.execute(sql`CREATE INDEX field_render_cache_rank_read_path_idx ON pg_temp.field_render_cache ((${sql.raw(renderIndex.key)}))
+          WHERE ${sql.raw(renderIndex.predicate)}`);
+
+        const budgetPath = `jobs/${foreignOwner}/cases/foil/transient_a0/processor7/0/U`;
+        await db.execute(sql`INSERT INTO field_render_cache(id,storage_key)
+          SELECT gen_random_uuid(),${budgetPath} FROM generate_series(1,4097)`);
+        const downloadsBeforeInventoryLimit = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/bounded field_render_cache inventory/i);
+        expect(downloads).toBe(downloadsBeforeInventoryLimit);
+        await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${budgetPath}`);
+        const hugeReader = randomUUID();
+        await db.execute(sql`INSERT INTO field_render_cache(id,engine_url)
+          VALUES(${hugeReader},'https://engine.example/processor/'||repeat('retained/',2*1024*1024))`);
+        const downloadsBeforeByteLimit = downloads;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/bounded field_render_cache path evidence budget/i);
+        expect(downloads).toBe(downloadsBeforeByteLimit);
+        await db.execute(sql`DELETE FROM field_render_cache WHERE id=${hugeReader}`);
+
+        // A FK discovered in the catalogue must still resolve to that exact
+        // relation when used. Renaming it between those steps is uncertainty,
+        // even though the newly named, empty relation has no matching rows.
+        await db.execute(sql`CREATE TEMP TABLE rank_stale_reader(source_job_id uuid REFERENCES sim_jobs(id)) ON COMMIT DROP`);
+        const staleExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
+        const staleExecute = staleExecutor.execute, staleDialect = new PgDialect();
+        let renamedForeignOwner = false;
+        const staleSpy = vi.spyOn(staleExecutor,"execute");
+        staleSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
+          const compiled = typeof query === "string" ? {sql:query,params:[]} : staleDialect.sqlToQuery(query.getSQL());
+          if (!renamedForeignOwner && compiled.sql.includes(" AS same") && compiled.params.includes("rank_stale_reader")) {
+            renamedForeignOwner = true;
+            await staleExecute.call(this,sql`ALTER TABLE rank_stale_reader RENAME TO rank_stale_reader_changed`);
+          }
+          return staleExecute.call(this,query);
+        }) as DB["execute"]);
+        try {
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/unresolved foreign owner relation/i);
+          expect(renamedForeignOwner).toBe(true);
+        } finally {
+          staleSpy.mockRestore();
+          if (renamedForeignOwner) {
+            // A failed ownership probe can roll the simulated rename back
+            // with its savepoint. Never mask that result with a second rename.
+            const [table] = await db.execute(sql`SELECT
+              to_regclass('pg_temp.rank_stale_reader') IS NOT NULL AS original,
+              to_regclass('pg_temp.rank_stale_reader_changed') IS NOT NULL AS changed`);
+            expect([table.original, table.changed].filter(Boolean)).toHaveLength(1);
+            if (table.changed)
+              await db.execute(sql`ALTER TABLE pg_temp.rank_stale_reader_changed RENAME TO rank_stale_reader`);
+          }
+        }
+
+        duringRankPreview = async () => {
+          duringRankPreview = undefined;
+          await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,storage_key,metadata)
+            VALUES(${randomUUID()},'manifest',${absoluteRank},'{}'::jsonb)`);
+        };
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references/i);
+        await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE storage_key=${absoluteRank}`);
+
+        // Change an exact dependency after discovery but before its row lock.
+        // Updating the row changes its tuple identity; a partial lock/read must
+        // fail, even though the earlier ordinary and rank previews passed.
+        const raceArtifact = randomUUID();
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,engine_job_id,storage_key,metadata)
+          VALUES(${raceArtifact},'diagnostic',${id},${`jobs/${id}/cases/foil/a0/lock-probe.json`},'{}'::jsonb)`);
+        const executor = Object.getPrototypeOf(db) as {execute: DB["execute"]};
+        const originalExecute = executor.execute;
+        const dialect = new PgDialect();
+        let changedAtLock = false;
+        const executeSpy = vi.spyOn(executor,"execute");
+        executeSpy.mockImplementation((async function(this: DB, query: Parameters<DB["execute"]>[0]) {
+          const text = typeof query === "string" ? query : dialect.sqlToQuery(query.getSQL()).sql;
+          if (!changedAtLock && text.includes('FROM "solver_evidence_artifacts" r WHERE r.ctid IN') && text.includes("FOR UPDATE OF r")) {
+            changedAtLock = true;
+            await originalExecute.call(this,sql`UPDATE solver_evidence_artifacts SET storage_key=${absoluteRank} WHERE id=${raceArtifact}`);
+          }
+          return originalExecute.call(this,query);
+        }) as DB["execute"]);
+        try {
+          await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/references changed during readback|references changed during lock recheck/i);
+          expect(changedAtLock).toBe(true);
+        } finally {
+          executeSpy.mockRestore();
+          await db.execute(sql`DELETE FROM solver_evidence_artifacts WHERE id=${raceArtifact}`);
+        }
+        // A newly registered reader after native preview still fences apply.
+        duringRankPreview = async () => {
+          duringRankPreview = undefined;
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report||'{"processorRegistered":true}'::jsonb WHERE id=${id}`);
+        };
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered processor|shared reader/i);
+        await restoreReport();
+        duringRankPreview = async () => {
+          duringRankPreview = undefined;
+          await db.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+            (sim_job_id,sequence,result_attempt_id,point_content_signature,claim_token,claim_expires_at)
+            VALUES(${id},1,${signed!.attempt},${sha(signed!.attempt)},${randomUUID()},clock_timestamp()+interval '10 minutes')`);
+        };
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/ownership.*eligibility changed/i);
+        await db.execute(sql`DELETE FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=${id}`);
+        await db.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${id}`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/active ownership/i);
+        await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
+        await db.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()},ingest_lease_expires_at=clock_timestamp()+interval '10 minutes' WHERE id=${id}`);
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/active ownership/i);
+        await db.execute(sql`UPDATE sim_jobs SET ingest_lease_token=NULL,ingest_lease_expires_at=NULL WHERE id=${id}`);
+        resumeOnDownload = true;
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/active ownership/i);
+        resumeOnDownload = false; hubState = "cancelled";
+        duringRankDownload = async () => {
+          duringRankDownload = undefined;
+          await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${randomUUID()}`);
+        };
+        await noRemoval(closedProgressiveJob(db,backend,id,rankPinned),/registered|owner/i);
+        await db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${solver}`);
+        expect(await scientificRows()).toEqual(scientificBefore);
+        const downloadsBeforeApply = downloads;
+        commandStartedAt = Date.now();
+        rankSteps.length = 0;
+        const finalExecutor = Object.getPrototypeOf(db) as {execute:DB["execute"]};
+        const finalExecute = finalExecutor.execute, finalDialect = new PgDialect();
+        const tableFences: string[] = [], rowFences: string[] = [];
+        const finalSpy = vi.spyOn(finalExecutor,"execute");
+        finalSpy.mockImplementation((async function(this:DB,query:Parameters<DB["execute"]>[0]) {
+          const text = typeof query === "string" ? query : finalDialect.sqlToQuery(query.getSQL()).sql;
+          if (text.startsWith("LOCK TABLE")) tableFences.push(text);
+          if (text.includes("FOR UPDATE OF r")) rowFences.push(text);
+          return finalExecute.call(this,query);
+        }) as DB["execute"]);
+        let rankDone: Awaited<ReturnType<typeof closedProgressiveJob>>;
+        try {
+          rankDone = await closedProgressiveJob(db,backend,id,rankPinned);
+        } finally { finalSpy.mockRestore(); }
+        expect(tableFences.length).toBeGreaterThan(0);
+        expect(tableFences.every(text => text.endsWith("IN SHARE MODE NOWAIT"))).toBe(true);
+        for (const inert of ["progressive_worker_reports","force_history","solver_history_archives",
+          "result_history_archives","solver_evidence_artifact_members","rank_extra_reader","result_classifications"])
+          expect(tableFences.every(text => !text.includes(`"${inert}"`)),inert).toBe(true);
+        expect(rowFences.length).toBeGreaterThan(0);
+        expect(rowFences.every(text => text.includes("r.ctid IN (") && text.includes("FOR UPDATE OF r NOWAIT"))).toBe(true);
+        expect(rowFences.every(text => !/FROM "(?:force_history|solver_history_archives|result_history_archives)"/.test(text))).toBe(true);
+        expect(rankDone).toMatchObject({terminalRanks:true,siblingPlanSha256:preview.plan.plan,settled:true,
+          plan:{plan:rankProof.plan.plan,state:"reclaimed",status:"reclaimed",replayed:false,remainingFiles:0,
+            plannedAllocatedBytes:16384,unlinkedAllocatedBytesThisRun:16384,preservedSolver:{directory}},
+          points:after.points,scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256});
+        expect(rankSteps).toEqual(["ordinary-replay","rank-preview","rank-apply"]);
+        expect(downloads).toBeGreaterThan(downloadsBeforeApply);
+        expect(rankApplied).toBe(1);
+        expect(applied).toBe(1);
+        const [rankJob] = await db.execute(sql`SELECT to_jsonb(j)-'strip_report' AS job,strip_report FROM sim_jobs j WHERE id=${id}`);
+        const report = rankJob!.strip_report as Record<string, unknown>;
+        const {closedTerminalRankScratch:rankReceipt,...unchangedReport} = report;
+        expect(rankJob!.job).toEqual(originalJob!.job);
+        expect(unchangedReport).toEqual(originalReport);
+        expect(rankReceipt).toMatchObject({complete:true,planSha256:rankProof.plan.plan,siblingPlanSha256:preview.plan.plan,
+          scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256,preservedSolver:{directory},
+          registeredTerminalPromise:after.registeredTerminalPromise,registeredTerminalPromiseSha256:after.registeredTerminalPromiseSha256});
+        expect((rankReceipt as Record<string, unknown>).preservedSolver).toEqual({directory});
+        rankPostcheck = false;
+        await expect(closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true,verifyCompleted:true})).rejects.toThrow(/completion receipt|post-check/i);
+        await expect(closedProgressiveJob(db,backend,id,rankPinned)).rejects.toThrow(/exact terminal-rank completion receipt/);
+        expect(rankApplied).toBe(1);
+        rankPostcheck = true;
+        rankSteps.length = 0;
+        const verifiedRanks = await closedProgressiveJob(db,backend,id,{...rankPinned,inspect:true,verifyCompleted:true});
+        expect(verifiedRanks).toMatchObject({terminalRanks:true,settled:false,
+          plan:{plan:rankProof.plan.plan,state:"planned",replayed:true,remainingFiles:0,plannedAllocatedBytes:16384},
+          points:after.points,scientificSha256:after.scientificSha256,mediaSha256:after.mediaSha256});
+        expect(verifiedRanks.plan).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
+        expect(rankSteps).toEqual(["ordinary-replay","rank-preview"]);
+        expect(rankApplied).toBe(1);
+        expect(applied).toBe(1);
+        expect(await scientificRows()).toEqual(scientificBefore);
+        expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(report);
+      }
     } finally {
       fetcher.mockRestore();
       if (originalRole === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
       else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = originalRole;
+    }
+  });
+},30000);
+
+it.each([
+  {status:"failed",title:"releases post-close ranks only after the completed ordinary receipt and indexed read stay unchanged"},
+  {status:"done",title:"rejects post-close ranks when the original signed URANS attempt was marked done"},
+])("$title", async ({status}) => {
+  await client.db.transaction(async (transaction: unknown) => {
+    const db = transaction as unknown as DB;
+    for (const definition of tableDefinitions)
+      await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+    await db.execute(sql`ALTER TABLE sync_sweep_promises ADD status text`);
+    await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
+    for (const table of ["progressive_worker_evidence_delivery_claims","solver_evidence_blobs","solver_evidence_archives",
+      "solver_evidence_artifact_members","solver_evidence_orphan_quarantines","solver_evidence_incomplete_quarantines",
+      "force_history","solver_history_archives","result_history_archives","attempt_evidence_archives",
+      "attempt_evidence_storage_events","attempt_evidence_history_projections","result_history_subtree_refs",
+      "result_media_recovery_receipts","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
+      "result_media_repairs","result_interpretation_recovery_actions","legacy_urans_archive_gap_recovery_actions",
+      "progressive_cfd_recovery_plans","progressive_cfd_units","progressive_work","progressive_generations",
+      "calculation_epochs","sim_campaigns"])
+      await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)}) ON COMMIT DROP`);
+    await insertWorkerSettings(db);
+    await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver},'cancelled')`);
+    const id = randomUUID();
+    const [point] = await fixture(db, id, 1);
+    await prepareRankReferenceTables(db);
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
+    await db.execute(sql`UPDATE result_attempts SET regime='urans',status=${status},aoa_deg=0,cl=0.43,cd=0.018,cm=-0.03,
+      evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE id=${point!.attempt}`);
+
+    const ordinaryPlan = sha("completed ordinary plan");
+    const rankPlan = sha("post-close rank plan");
+    const ordinaryPath = "cases/foil/a0/log.pimpleFoam";
+    const rankPrefix = "cases/foil/transient_a0/processor0/";
+    const rankPaths = [rankPrefix + "0.01/U",rankPrefix + "0.01/p"];
+    const rankAllocation = {fileAllocatedBytes:8192,netAttributedAllocatedBytes:4096,filesystemFreeDelta:-4096};
+    let interrupted = false;
+    let rankFault: "plan" | "mixed" | "missing-replay" | "stale-replay" | undefined;
+    let rankApplied = 0, ordinaryReads = 0;
+    const backend: ClosedProgressiveBackend = {
+      async reclaimClosedProgressiveFiles(job, manifests, expected, readbacks) {
+        ordinaryReads++;
+        expect(job).toBe(id);
+        expect(manifests).toHaveLength(1);
+        expect(manifests[0]).toMatchObject({directory:"cases/foil/a0/evidence",regime:"urans",keepMedia:[]});
+        expect(expected).toBeUndefined();
+        expect(readbacks ?? []).toEqual([]);
+        return {job_id:job,state:"planned",replayed:true,plan:ordinaryPlan,files:1,bytes:64,
+          mediaFiles:[],workingPaths:[ordinaryPath]};
+      },
+      async reclaimClosedPostCloseRankScratch(job, manifests, expected, readbacks) {
+        expect(job).toBe(id);
+        expect(manifests).toHaveLength(1);
+        expect(manifests[0]).toMatchObject({directory:"cases/foil/a0/evidence",regime:"urans",keepMedia:[]});
+        const complete = rankApplied > 0;
+        const replayed = rankFault !== "stale-replay" && (interrupted || complete);
+        const remaining = complete ? 0 : interrupted ? 1 : rankPaths.length;
+        if (expected !== undefined) {
+          expect(expected).toBe(rankPlan);
+          expect(readbacks).toHaveLength(1);
+          rankApplied++;
+        } else {
+          expect(readbacks ?? []).toEqual([]);
+        }
+        const plan = rankFault === "plan" ? sha("different post-close rank plan") : rankPlan;
+        return {version:2,purpose:"closed-hz-post-close-rank-scratch-v1",job_id:job,
+          state:expected !== undefined ? "reclaimed" : "planned",status:expected !== undefined ? "reclaimed" : "planned",
+          ...(rankFault === "missing-replay" ? {} : {replayed}),plan,ordinaryPlanSha256:ordinaryPlan,files:rankPaths.length,bytes:32,
+          plannedAllocatedBytes:8192,remainingFiles:expected !== undefined ? 0 : remaining,
+          ...(expected !== undefined && !complete ? {allocation:rankAllocation,unlinkedAllocatedBytesThisRun:4096 * remaining} : {}),
+          ...(rankFault === "mixed" ? {siblingPlanSha256:sha("other sibling")} : {}),
+          rankScratchPaths:[rankPrefix],workingPaths:rankPaths,workingPathsSha256:sha(JSON.stringify(rankPaths))};
+      },
+    };
+    const fetcher = vi.spyOn(globalThis,"fetch").mockImplementation(async (input: unknown) => {
+      const owner = checkpointOwnerResponse(input);
+      if (owner) return owner;
+      expect(new URL(String(input)).pathname).toBe(`/api/sync/v1/evidence-uploads/${point!.upload}/download`);
+      return new Response(point!.upload,{headers:{"content-type":"application/zstd",
+        "content-length":String(point!.upload.length),"x-content-sha256":point!.remote.storedSha256,
+        "x-gcs-generation":point!.remote.generation}});
+    });
+    try {
+      const base = {now:clock,ageMs:1,timeoutMs:3000,keepMedia:true};
+      const first = await closedProgressiveJob(db,backend,id,{...base,inspect:true});
+      expect(first.plan.plan).toBe(ordinaryPlan);
+      if (!first.mediaSha256) throw new Error("Missing ordinary keep-media proof");
+      expect(first.points).toEqual([expect.objectContaining({attemptId:point!.attempt,regime:"urans",status})]);
+      const indexed = {version:1,plan:ordinaryPlan,filesSha256:sha("indexed files"),workerInstance:randomUUID(),
+        assignment:sha("indexed assignment"),files:first.plan.files,bytes:first.plan.bytes,
+        sources:[{upload:point!.upload,directory:"cases/foil/a0/evidence",generation:point!.remote.generation,
+          manifest:point!.remote.manifestSha256}]};
+      const saved = {complete:true,outcome:"duplicate-files",planSha256:ordinaryPlan,scientificSha256:first.scientificSha256,
+        mediaSha256:first.mediaSha256,files:first.plan.files,bytes:first.plan.bytes,verifiedArchives:first.readbacks.length};
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify({closedProgressiveFiles:saved,closedWorkingFileRead:indexed})}::jsonb WHERE id=${id}`);
+      const options = {...base,postCloseRanks:true,ordinaryPlan};
+      const snapshot = async () => {
+        const [row] = await db.execute<{job: Record<string, unknown>; strip_report: {
+          closedProgressiveFiles: typeof saved; closedWorkingFileRead: typeof indexed; closedPostCloseRankScratch?: unknown;
+        }}>(sql`SELECT to_jsonb(j)-'strip_report' AS job,strip_report FROM sim_jobs j WHERE id=${id}`);
+        if (!row) throw new Error("Missing post-close fixture job");
+        return row;
+      };
+      const before = await snapshot();
+      expect(before.strip_report).toEqual({closedProgressiveFiles:saved,closedWorkingFileRead:indexed});
+      if (status === "done") {
+        // A matching ordinary proof must still fail the separate URANS eligibility check.
+        await expect(closedProgressiveJob(db,backend,id,{...options,inspect:true})).rejects.toThrow(
+          /^Post-close ranks require every signed ordinary point to be a failed URANS result$/);
+        expect(rankApplied).toBe(0);
+        expect(await snapshot()).toEqual(before);
+        return;
+      }
+      const proof = await closedProgressiveJob(db,backend,id,{...options,inspect:true});
+      expect(proof).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:ordinaryPlan,settled:false,
+        plan:{plan:rankPlan,ordinaryPlanSha256:ordinaryPlan,state:"planned",replayed:false,
+          plannedAllocatedBytes:8192,remainingFiles:rankPaths.length}});
+      expect(proof).not.toHaveProperty("siblingPlanSha256");
+      expect(proof.plan).not.toHaveProperty("preservedSolver");
+      expect(await snapshot()).toEqual(before);
+      const pinned = {...options,expectedPlan:rankPlan,expectedScientificSha256:first.scientificSha256,expectedMediaSha256:first.mediaSha256};
+      const readCount = ordinaryReads;
+      const wrongPins = [
+        {expectedScientificSha256:sha("foreign science")},
+        {expectedMediaSha256:sha("foreign media")},
+        {expectedScientificSha256:first.mediaSha256,expectedMediaSha256:first.scientificSha256},
+      ];
+      for (const override of wrongPins) {
+        for (const request of [{...options,inspect:true},pinned])
+          await expect(closedProgressiveJob(db,backend,id,{...request,...override}))
+            .rejects.toThrow(/^Post-close rank scientific or media proof differs from the original ordinary receipt$/);
+      }
+      for (const override of [{expectedPlan:undefined},{expectedScientificSha256:undefined},{expectedMediaSha256:undefined}])
+        await expect(closedProgressiveJob(db,backend,id,{...pinned,...override})).rejects.toThrow(/exact pinned proof/);
+      for (const override of [{ordinaryPlan:undefined},{keepMedia:false},{preserveSolver:"cases/foil/transient_a1"},
+        {expectedRestoreSha256:sha("other restore")},{expectedRegisteredStopSha256:sha("other stop")}])
+        await expect(closedProgressiveJob(db,backend,id,{...pinned,...override})).rejects.toThrow(/explicit keep-media ordinary plan scope/);
+      await expect(closedProgressiveJob(db,backend,id,{...pinned,terminalRanks:true})).rejects.toThrow(/Invalid explicit post-close-rank scope/);
+      await expect(closedProgressiveJob(db,backend,id,{...pinned,ordinaryPlan:rankPlan,expectedPlan:ordinaryPlan}))
+        .rejects.toThrow(/intact exact completed ordinary receipt/);
+      expect(ordinaryReads).toBe(readCount);
+      expect(rankApplied).toBe(0);
+      expect(await snapshot()).toEqual(before);
+
+      const ordinaryVerify = {...base,inspect:true,verifyCompleted:true,expectedPlan:ordinaryPlan,
+        expectedScientificSha256:first.scientificSha256,expectedMediaSha256:first.mediaSha256};
+      for (const field of ["scientificSha256","mediaSha256","planSha256"]) {
+        const path = sql`ARRAY['closedProgressiveFiles',${field}]::text[]`;
+        for (const missing of [true,false]) {
+          const change = missing ? sql`strip_report #- ${path}` :
+            sql`jsonb_set(strip_report,${path},to_jsonb(${sha("stale " + field)}::text))`;
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
+          const stale = await snapshot();
+          await expect(closedProgressiveJob(db,backend,id,ordinaryVerify)).rejects.toThrow(
+            field === "planSha256" ? /active ownership/ : /Completed scientific or media evidence differs from the pinned proof/);
+          await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(
+            missing || field === "planSha256" ? /intact exact completed ordinary receipt/ : /original ordinary receipt/);
+          if (missing && field === "scientificSha256")
+            await expect(registerClosedWorkingFileRead(db,backend,id,ordinaryPlan,AbortSignal.timeout(30000)))
+              .rejects.toThrow(/Incomplete ordinary working-file evidence identity/);
+          expect(ordinaryReads).toBe(readCount);
+          expect(rankApplied).toBe(0);
+          expect(await snapshot()).toEqual(stale);
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(before.strip_report)}::jsonb WHERE id=${id}`);
+        }
+      }
+      await expect(closedProgressiveJob(db,backend,id,{...pinned,expectedPlan:ordinaryPlan})).rejects.toThrow(/rank plan differs/);
+      for (const fault of ["mixed","missing-replay"] as const) {
+        rankFault = fault;
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/Invalid post-close rank scratch plan/);
+      }
+      rankFault = undefined;
+      expect(rankApplied).toBe(0);
+      expect(await snapshot()).toEqual(before);
+
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedWorkingFileRead,files}','999'::jsonb) WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,{...options,inspect:true})).rejects.toThrow(/indexed working-file read/);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(before.strip_report)}::jsonb WHERE id=${id}`);
+
+      // Changing either status or coefficients after the receipt was pinned
+      // must fail the science replay before rank eligibility is considered.
+      for (const change of [sql`status='done'`,sql`cl=1`]) {
+        await db.execute(sql`UPDATE result_attempts SET ${change} WHERE id=${point!.attempt}`);
+        await expect(closedProgressiveJob(db,backend,id,{...options,inspect:true})).rejects.toThrow(
+          /^Scientific point evidence differs from the pinned proof$/);
+        expect(rankApplied).toBe(0);
+        expect(await snapshot()).toEqual(before);
+        await db.execute(sql`UPDATE result_attempts SET status='failed',cl=0.43 WHERE id=${point!.attempt}`);
+      }
+
+      rankFault = "plan";
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/rank plan differs/);
+      expect(rankApplied).toBe(0);
+      rankFault = undefined;
+      await db.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${id}`);
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/ownership|eligibility/);
+      await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}`);
+      const reference = `jobs/${id}/${rankPrefix}foreign/U`;
+      await db.execute(sql`INSERT INTO field_render_cache(storage_key) VALUES(${reference})`);
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/references/);
+      await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${reference}`);
+
+      // The native journal already owns one unlink. Only the second file is removed this run.
+      interrupted = true;
+      const settled = await closedProgressiveJob(db,backend,id,pinned);
+      expect(settled).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:ordinaryPlan,settled:true,allocation:rankAllocation,
+        plan:{plan:rankPlan,ordinaryPlanSha256:ordinaryPlan,state:"reclaimed",status:"reclaimed",replayed:true,
+          remainingFiles:0,plannedAllocatedBytes:8192,unlinkedAllocatedBytesThisRun:4096,allocation:rankAllocation}});
+      expect(rankApplied).toBe(1);
+      const after = await snapshot();
+      expect(after.job).toEqual(before.job);
+      expect(after.strip_report.closedProgressiveFiles).toEqual(before.strip_report.closedProgressiveFiles);
+      expect(after.strip_report.closedWorkingFileRead).toEqual(before.strip_report.closedWorkingFileRead);
+      expect(after.strip_report.closedPostCloseRankScratch).toMatchObject({complete:true,outcome:"post-close-rank-scratch",
+        planSha256:rankPlan,ordinaryPlanSha256:ordinaryPlan,workingReadSha256:sha(canonicalAnalysisJson(indexed)),
+        scientificSha256:first.scientificSha256,mediaSha256:first.mediaSha256,plannedAllocatedBytes:8192});
+      expect(after.strip_report.closedPostCloseRankScratch).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
+
+      for (const override of wrongPins)
+        await expect(closedProgressiveJob(db,backend,id,{...pinned,...override,inspect:true,verifyCompleted:true}))
+          .rejects.toThrow(/original ordinary receipt/);
+      rankFault = "stale-replay";
+      await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/exact post-close rank completion receipt/);
+      rankFault = undefined;
+      expect(rankApplied).toBe(1);
+      expect(await snapshot()).toEqual(after);
+      for (const change of [
+        sql`jsonb_set(strip_report,'{closedPostCloseRankScratch,planSha256}',to_jsonb(${sha("stale rank plan")}::text))`,
+        sql`strip_report #- '{closedPostCloseRankScratch,ordinaryPlanSha256}'`,
+        sql`jsonb_set(strip_report,'{closedPostCloseRankScratch,siblingPlanSha256}',to_jsonb(${ordinaryPlan}::text))`,
+        sql`jsonb_set(strip_report,'{closedWorkingFileRead,filesSha256}',to_jsonb(${sha("another working read")}::text))`,
+      ]) {
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${change} WHERE id=${id}`);
+        const stale = await snapshot();
+        await expect(closedProgressiveJob(db,backend,id,pinned)).rejects.toThrow(/different post-close rank receipt/);
+        expect(rankApplied).toBe(1);
+        expect(await snapshot()).toEqual(stale);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(after.strip_report)}::jsonb WHERE id=${id}`);
+      }
+      const verified = await closedProgressiveJob(db,backend,id,{...pinned,inspect:true,verifyCompleted:true});
+      expect(verified).toMatchObject({postCloseRanks:true,ordinaryPlanSha256:ordinaryPlan,settled:false,
+        plan:{plan:rankPlan,state:"planned",replayed:true,remainingFiles:0,plannedAllocatedBytes:8192}});
+      expect(verified.plan).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
+      expect(verified).not.toHaveProperty("siblingPlanSha256");
+      const planOnly = await closedProgressiveJob(db,backend,id,{...options,expectedPlan:rankPlan,inspect:true,verifyCompleted:true});
+      expect(planOnly).toMatchObject({settled:false,plan:verified.plan,scientificSha256:first.scientificSha256,mediaSha256:first.mediaSha256});
+      expect(rankApplied).toBe(1);
+      const repeated = await closedProgressiveJob(db,backend,id,pinned);
+      expect(repeated).toMatchObject({settled:true,plan:{state:"reclaimed",status:"reclaimed",replayed:true,
+        plan:rankPlan,ordinaryPlanSha256:ordinaryPlan,remainingFiles:0,plannedAllocatedBytes:8192}});
+      expect(repeated.plan).not.toHaveProperty("unlinkedAllocatedBytesThisRun");
+      expect(repeated.plan).not.toHaveProperty("allocation");
+      expect(rankApplied).toBe(2);
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report).toEqual(after.strip_report);
+    } finally {
+      fetcher.mockRestore();
     }
   });
 },30000);
@@ -1778,3 +3379,711 @@ it("lets a delayed archive response finish inside the proof deadline and restore
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 15_000);
+
+// Separate connections are essential here: intent and the one-use apply fence
+// must really commit before the guarded native callback is allowed to run.
+async function heldUnpackedFixture(work: (fixture: {
+  db: DB; observer: DB;
+  make: (alpha?: number, speed?: number) => Promise<HeldUnpackedCustodyInput>;
+  checkpoint: { held: boolean; foreign: boolean; capability: boolean; probes: number };
+}) => Promise<void>) {
+  const schema = "held_unpacked_" + randomUUID().replaceAll("-", "");
+  await client.db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
+  const open = () => createClient({ max: 1, connection: { search_path: schema + ",public", application_name: "held-unpacked-custody-fixture" } });
+  const connection = open(), observing = open();
+  const db = connection.db, observer = observing.db;
+  const checkpoint = { held: false, foreign: false, capability: true, probes: 0 };
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    const request = new URL(String(url));
+    const id = request.pathname.match(/\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
+    expect(id).toBeTruthy();
+    expect(request.searchParams.get("checkpoint")).toBe(CHECKPOINT_RETENTION_CAPABILITY);
+    expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+    checkpoint.probes++;
+    return Response.json({ version: 1, executionId: id, solverId: solver, promiseId,
+      assignmentSignature: checkpoint.foreign ? sha("foreign assignment") : assignmentSignatures.get(id!),
+      historicalRaw: checkpoint.held },
+    { headers: checkpoint.capability ? { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } : {} });
+  });
+  try {
+    for (const definition of tableDefinitions) await db.execute(sql.raw("CREATE TABLE " + definition));
+    // Keep the existing fixture's positional insert columns, and provide every
+    // additional real column used by the production ownership predicates.
+    for (const definition of tableDefinitions) {
+      const name = definition.slice(0, definition.indexOf("("));
+      const columns = await db.execute(sql`SELECT p.attname AS name,format_type(p.atttypid,p.atttypmod) AS type
+        FROM pg_attribute p WHERE p.attrelid=to_regclass(${"public." + name}) AND p.attnum>0 AND NOT p.attisdropped
+          AND NOT EXISTS(SELECT FROM pg_attribute f WHERE f.attrelid=to_regclass(${schema + "." + name})
+            AND f.attnum>0 AND NOT f.attisdropped AND f.attname=p.attname)`);
+      for (const column of columns) await db.execute(sql`ALTER TABLE ${sql.identifier(name)}
+        ADD COLUMN ${sql.identifier(String(column.name))} ${sql.raw(String(column.type))}`);
+    }
+    for (const name of ["attempt_evidence_archives", "progressive_worker_report_conflicts", "progressive_worker_evidence_delivery_claims",
+      "progressive_worker_archive_deliveries", "progressive_historical_raw_archives", "solver_evidence_incomplete_quarantines",
+      "solver_evidence_orphan_quarantines", "result_media_repairs", "progressive_cfd_budget_extensions", "progressive_cfd_evidence",
+      "progressive_cfd_units", "progressive_work", "progressive_generations", "calculation_epochs", "sim_campaigns",
+      "progressive_cfd_execution_stops", "progressive_remote_dispatches", "progressive_cfd_runtime_progress", "result_classifications"])
+      await db.execute(sql`CREATE TABLE ${sql.identifier(name)} (LIKE public.${sql.identifier(name)} INCLUDING DEFAULTS)`);
+    await insertWorkerSettings(db);
+    await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
+    await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status) VALUES(${promiseId},${root},${solver},'cancelled')`);
+    const make = async (alpha = 12.5, speed = 30): Promise<HeldUnpackedCustodyInput> => {
+      const id = randomUUID(), objects = await fixture(db, id, 6);
+      const caseSlug = speed === 30.123456 ? "c1_u30p1235" : speed === 123456.5 ? "c1_u123456" : "c1_u30";
+      const units = [...[0, 1, 2, 3, 4, 5], alpha].map(angle => ({ unitId: randomUUID(), token: randomUUID(), alpha: angle, activeBudgetSeconds: 900 }));
+      const envelope = sealProgressiveRemoteExecution({ solverId: solver, promiseId,
+        scope: { executionContract: "progressive-cfd-v1", executionId: id, epochId: randomUUID(), generationId: randomUUID(),
+          targetId: sha("held physical target"), recipeId: sha("held numerical recipe"), stage: 3, units, tokens: units.map(unit => unit.token) },
+        request: { execution_id: id, expected_engine: { ...OPENCFD_2606_ENGINE }, expected_execution_pool: "test-pool",
+          expected_solver_budget_version: 2, expected_mesh_recovery_version: 1, airfoil: { name: "held-unpacked-fixture" },
+          chord_lengths: [1], speeds: [speed], aoa: { angles: units.map(unit => unit.alpha) }, solver: { warm_start: true },
+          resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+      assignmentSignatures.set(id, envelope.contentSignature);
+      const engine = { ...OPENCFD_2606_ENGINE, build_id: "held-custody-fixture", application_source_sha256: sha("held fixture source") };
+      const attempts: PolarPoint[] = objects.map((_, n) => ({ aoa_deg: n, cl: null, cd: null, cm: null, converged: false,
+        unsteady: true, solver_active_seconds: 1, engine, case_slug: caseSlug, first_order_fallback: false, images: {} }));
+      const polar: Polar = { chord: 1, speed, reynolds: 2000000, mach: null, points: [], attempts };
+      const result: JobResult = { job_id: id, state: "cancelled", engine, polars: [polar] };
+      const earlier = { version: 1, solverId: solver, promiseId, executionId: id, assignmentSignature: envelope.contentSignature,
+        sequence: 1, status: { job_id: id, state: "cancelled", total_cases: units.length, completed_cases: 6 },
+        result,
+        stopProof: { version: 1, job_id: id, execution_stopped: true, producer_stopped: true, namespace_verified: true,
+          remaining: [], observed_at: "2026-12-17T20:00:00Z", error: null, fence: "cancel_marker", ownership_basis: "recorded_execution_namespace" } };
+      const report = { ...earlier, sequence: 2 };
+      const reportSignature = analysisContentHash(report), earlierSignature = analysisContentHash(earlier);
+      const base = { job_id: id, bytes_freed: 17, files_removed: 2,
+        closedProgressiveScan: { reason: "held unreported solver", attempts: 2, retryAfter: "2020-01-01T00:00:00Z" } };
+      await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',strip_report=${JSON.stringify(base)}::jsonb,
+        request_payload=request_payload||${JSON.stringify({ remoteProgressiveExecution: envelope })}::jsonb WHERE id=${id}::uuid`);
+      await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${earlierSignature},assignment_signature=${envelope.contentSignature},
+        report=${JSON.stringify(earlier)}::jsonb WHERE sim_job_id=${id}::uuid`);
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,assignment_signature,stopped_engine_job_id,acknowledged_at,report)
+        VALUES(${id},2,${reportSignature},${envelope.contentSignature},${id},clock_timestamp(),${JSON.stringify(report)}::jsonb)`);
+      for (const [n, object] of objects.entries()) {
+        // These are rejected, separately retained raw URANS generations. They
+        // must stay intact and are not evidence at the inaccessible angle.
+        const oldSignature = object.signed.receipt.source.progressiveEvidence.pointContentSignature;
+        const pointSignature = progressiveReportedPointSignature(earlier.result, polar, attempts[n]!);
+        const receipt: ProgressiveEvidenceCustodyReceipt = { ...object.signed.receipt,
+          source: { ...object.signed.receipt.source, engineCaseSlug: caseSlug,
+            progressiveEvidence: { sequence: 1, reportContentSignature: earlierSignature, pointContentSignature: pointSignature } } };
+        const signed = signProgressiveEvidenceCustodyReceipt(receipt, token);
+        await db.execute(sql`UPDATE result_attempts SET aoa_deg=${n},engine_case_slug=${caseSlug},status='failed',regime='urans',
+          evidence_payload=${JSON.stringify({ attempt: attempts[n], generation: n })}::jsonb WHERE id=${object.attempt}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1,point_content_signature=${pointSignature}
+          WHERE sim_job_id=${id}::uuid AND result_attempt_id=${object.attempt}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET point_content_signature=${pointSignature}
+          WHERE sim_job_id=${id}::uuid AND result_attempt_id=${object.attempt}::uuid`);
+        await db.execute(sql`UPDATE progressive_worker_archive_receipts SET point_content_signature=${pointSignature},receipt=${JSON.stringify(signed)}::jsonb
+          WHERE sim_job_id=${id}::uuid AND point_content_signature=${oldSignature}`);
+        await db.execute(sql`UPDATE progressive_worker_archive_reclaims SET point_content_signature=${pointSignature}
+          WHERE sim_job_id=${id}::uuid AND point_content_signature=${oldSignature}`);
+      }
+      await db.execute(sql`UPDATE solver_evidence_artifacts SET storage_key=replace(storage_key,'/cases/foil/',${"/cases/" + caseSlug + "/"}) WHERE engine_job_id=${id}`);
+      await db.execute(sql`UPDATE remote_asset_references SET local_storage_key=replace(local_storage_key,'/cases/foil/',${"/cases/" + caseSlug + "/"})
+        WHERE local_storage_key LIKE ${`jobs/${id}/%`}`);
+      // A genuine archived earlier attempt is allowed; it is not treated as
+      // ownership of the held angle or as a competing cleanup operation.
+      const archivedBytes = JSON.stringify(attempts[0]);
+      await db.execute(sql`INSERT INTO attempt_evidence_archives(id,source_instance,result_attempt_id,sim_job_id,
+        source_sha256,source_byte_size,history_series,history_byte_size,envelope_sha256,envelope_byte_size,
+        stored_sha256,stored_byte_size,bucket,object_key,generation,crc32c,verified_at)
+        VALUES(${randomUUID()},'held-fixture',${objects[0]!.attempt},${id},${sha(archivedBytes)},${Buffer.byteLength(archivedBytes)},
+          '[]'::jsonb,2,${sha(archivedBytes)},${Buffer.byteLength(archivedBytes)},${sha("archived fixture blob")},64,
+          'held-fixture',${`attempt-history/${id}`},'1','AAAAAA==',clock_timestamp())`);
+      const unit = units.at(-1)!;
+      const pin = { simJobId: id, assignmentSignature: envelope.contentSignature, sequence: 2, contentSignature: reportSignature };
+      const scope: HeldUnpackedScope = { schemaVersion: 1, purpose: "held-hz-complete-pair-forensic-copy",
+        source: { instanceId: String((await db.execute(sql`SELECT instance_id FROM sync_api_settings WHERE id=1`))[0]!.instance_id),
+          solverId: solver, engineJobId: id, unitId: unit.unitId, token: unit.token, evidencePath: `cases/${caseSlug}/a6/evidence`, alpha },
+        archive: { sha256: sha(id + "archive"), byteSize: 128, tarSha256: sha(id + "tar"), tarByteSize: 10240 },
+        manifest: { sha256: sha(id + "manifest"), byteSize: 512, closedMemberCount: 4, closedMemberSetSha256: sha(id + "members") },
+        report: pin, stop: { ...pin, stoppedEngineJobId: id } };
+      const scopeSha256 = heldScopeSha256(scope);
+      return { mode: "proof", scope, scopeSha256,
+        receipt: { scopeSha256, archiveSha256: scope.archive.sha256, archiveBytes: scope.archive.byteSize,
+          manifestSha256: scope.manifest.sha256, manifestBytes: scope.manifest.byteSize,
+          generation: "18446744073709551614", proofGeneration: "18446744073709551615", receiptSha256: sha(id + "restore"), restoredAt: new Date().toISOString() },
+        plan: { state: "planned", scopeSha256, planSha256: sha(id + "locked native plan"), duplicateBytes: 256, duplicateCount: 3, removedBytes: 0 } };
+    };
+    await work({ db, observer, make, checkpoint });
+  } finally {
+    fetcher.mockRestore();
+    await connection.sql.end();
+    await observing.sql.end();
+    await client.db.execute(sql`DROP SCHEMA ${sql.identifier(schema)} CASCADE`);
+  }
+}
+
+function heldRemoved(input: HeldUnpackedCustodyInput): HeldUnpackedRemoved {
+  return { ...input.plan, state: "removed", removedBytes: input.plan.duplicateBytes };
+}
+
+// Independent native serialization: alphabetical ASCII keys, compact JSON,
+// one LF. These fixtures use an actual integer or decimal alpha.
+function heldScopeSha256(scope: HeldUnpackedScope) {
+  const canonical = (value: unknown): string => value && typeof value === "object" && !Array.isArray(value)
+    ? "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + canonical((value as Record<string, unknown>)[key])).join(",") + "}"
+    : JSON.stringify(value);
+  return sha(canonical(scope) + "\n");
+}
+
+function heldChangedScope(input: HeldUnpackedCustodyInput, scope: HeldUnpackedScope): HeldUnpackedCustodyInput {
+  const scopeSha256 = heldScopeSha256(scope);
+  return { ...input, scope, scopeSha256, receipt: { ...input.receipt, scopeSha256 }, plan: { ...input.plan, scopeSha256 } };
+}
+
+it("requires separate durable held-tree intent, applies once, and verifies without touching earlier solver data or existing retention metadata", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make, checkpoint }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const evidence = async () => (await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`)).map(row => row.row);
+    const originalEvidence = await evidence();
+    const retained = async () => observer.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE engine_job_id=${id}) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM attempt_evidence_archives a WHERE sim_job_id=${id}::uuid) AS packed,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_reports r WHERE sim_job_id=${id}::uuid) AS reports,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_receipts r WHERE sim_job_id=${id}::uuid) AS archives`);
+    const originalRetained = await retained();
+    const original = (await observer.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}::uuid`))[0]!.strip_report;
+    const proof = await heldUnpackedCustody(db, input);
+    expect(proof).toMatchObject({ complete: false, acknowledgement: null });
+    expect(proof.ownerSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect((await observer.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}::uuid`))[0]!.strip_report).toEqual(original);
+    const pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    const remove = vi.fn(async () => heldRemoved(input));
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, remove)).rejects.toThrow(/separate durable intent/);
+    expect(remove).not.toHaveBeenCalled();
+    const intent = await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+    expect(intent).toMatchObject({ complete: false, acknowledgement: { state: "intent", complete: false } });
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "intent" })).toEqual(intent);
+    const durable = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(durable).toEqual(intent.acknowledgement);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "verify" })).rejects.toThrow(/pending/);
+    const applied = await heldUnpackedCustody(db, { ...pinned, mode: "apply" }, async ack => {
+      await remove();
+      expect(Object.isFrozen(ack)).toBe(true);
+      expect(ack).toMatchObject({ state: "applying", complete: false, ownerSha256: proof.ownerSha256 });
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(ack);
+      return heldRemoved(input);
+    });
+    expect(applied).toMatchObject({ complete: true, acknowledgement: { state: "complete", complete: true, result: heldRemoved(input) } });
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "apply" }, remove)).toEqual(applied);
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "intent" })).toEqual(applied);
+    expect(await heldUnpackedCustody(db, { ...pinned, mode: "verify" })).toEqual(applied);
+    await db.transaction(async tx => {
+      await tx.execute(sql`SET TRANSACTION READ ONLY`);
+      expect(await heldUnpackedCustody(tx as unknown as DB, { ...pinned, mode: "verify" })).toEqual(applied);
+      expect(await heldUnpackedCustody(tx as unknown as DB, input)).toEqual(applied);
+    });
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(checkpoint.probes).toBeGreaterThan(5);
+    expect(await evidence()).toEqual(originalEvidence);
+    expect(await retained()).toEqual(originalRetained);
+    expect(originalEvidence).toHaveLength(6);
+    const [remaining] = await observer.execute(sql`SELECT status,engine_state,stripped_at,strip_report-'heldUnpackedCopies' AS original,
+      (SELECT count(*)::int FROM result_attempts WHERE sim_job_id=${id}::uuid AND status='failed' AND regime='urans') AS earlier,
+      (SELECT count(*)::int FROM result_attempts WHERE sim_job_id=${id}::uuid AND aoa_deg=${input.scope.source.alpha}) AS held
+      FROM sim_jobs WHERE id=${id}::uuid`);
+    expect(remaining).toMatchObject({ status: "cancelled", engine_state: "cancelled", stripped_at: null, original, earlier: 6, held: 0 });
+  });
+}, 30000);
+
+it("refuses changed held-tree pins, stale restoration, live owners, references, missing acknowledgements and corrupt science without creating intent", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make, checkpoint }) => {
+    const input = await make(12), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    const remove = vi.fn(async () => heldRemoved(input));
+    for (const change of [
+      { expectedOwnerSha256: undefined }, { expectedOwnerSha256: sha("other owner") },
+      { scopeSha256: sha("different scope") },
+      { scopeSha256: sha(JSON.stringify(input.scope)) },
+      { scope: { ...input.scope, extra: true } },
+      { scope: { ...input.scope, report: { ...input.scope.report, simJobId: randomUUID() } } },
+      { scope: { ...input.scope, stop: { ...input.scope.stop, sequence: 3 } } },
+      { scope: { ...input.scope, source: { ...input.scope.source, alpha: 12.5 } } },
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() - 600001).toISOString() } },
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() + 60000).toISOString() } },
+      { receipt: { ...input.receipt, generation: 42 } },
+      { receipt: { ...input.receipt, generation: "18446744073709551616" } },
+      { receipt: { ...input.receipt, archiveBytes: input.receipt.archiveBytes + 1 } },
+      { receipt: { ...input.receipt, receiptSha256: sha("other restoration") } },
+      { plan: { ...input.plan, duplicateCount: 2 } },
+      { plan: { ...input.plan, removedBytes: 1 } },
+      { plan: { ...input.plan, planSha256: sha("another native plan") } },
+    ]) await expect(heldUnpackedCustody(db, { ...pinned, ...change, mode: "intent" } as HeldUnpackedCustodyInput)).rejects.toThrow();
+    for (const scope of [
+      { ...input.scope, source: { ...input.scope.source, evidencePath: "cases/c1_u31/a6/evidence" } },
+      { ...input.scope, source: { ...input.scope.source, evidencePath: "cases/c1_u30/a5/evidence" } },
+      { ...input.scope, source: { ...input.scope.source, unitId: randomUUID() } },
+      { ...input.scope, source: { ...input.scope.source, token: randomUUID() } },
+      { ...input.scope, archive: { ...input.scope.archive, tarByteSize: 256 * 1024 ** 3 + 1 } },
+      { ...input.scope, manifest: { ...input.scope.manifest, byteSize: 64 * 1024 ** 2 + 1 } },
+    ]) await expect(heldUnpackedCustody(db, heldChangedScope(input, scope))).rejects.toThrow();
+    for (const speed of [30.123456, 123456.5]) {
+      const rounded = await make(12.5, speed);
+      expect(await heldUnpackedCustody(db, rounded)).toMatchObject({ complete: false, acknowledgement: null });
+      const wrong = { ...rounded.scope, source: { ...rounded.scope.source, evidencePath: "cases/c1_u31/a6/evidence" } };
+      await expect(heldUnpackedCustody(db, heldChangedScope(rounded, wrong))).rejects.toThrow(/different physical conditions/);
+    }
+    for (const key of ["held", "foreign"] as const) {
+      checkpoint[key] = true;
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow();
+      checkpoint[key] = false;
+    }
+    checkpoint.capability = false;
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/checkpoint checks/);
+    checkpoint.capability = true;
+    const [prior] = await db.execute(sql`SELECT a.id,a.result_id,s.point_content_signature FROM result_attempts a
+      JOIN progressive_worker_evidence_attempts s ON s.result_attempt_id=a.id WHERE a.sim_job_id=${id}::uuid LIMIT 1`);
+    const refuseChange = async (change: (scoped: DB) => Promise<void>, expected: RegExp) => {
+      await db.transaction(async tx => {
+        const scoped = tx as unknown as DB;
+        await change(scoped);
+        await expect(heldUnpackedCustody(scoped, pinned)).rejects.toThrow(expected);
+        tx.rollback();
+      }).catch(error => { if (error?.constructor.name !== "TransactionRollbackError") throw error; });
+    };
+    await refuseChange(scoped => scoped.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()},
+      ingest_lease_expires_at=clock_timestamp()-interval '1 minute' WHERE id=${id}::uuid`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL
+      WHERE sim_job_id=${id}::uuid AND sequence=2`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+      (sim_job_id,sequence,result_attempt_id,point_content_signature,claim_token,claim_expires_at)
+      VALUES(${id},1,${prior!.id},${prior!.point_content_signature},${randomUUID()},clock_timestamp()+interval '1 minute')`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`INSERT INTO progressive_cfd_budget_extensions
+      (unit_id,source_attempt_token,source_result_attempt_id,source_evidence_signature,source_engine_job_id,source_engine_case_slug,extension_seconds,policy_version,state)
+      VALUES(${randomUUID()},${randomUUID()},${prior!.id},${sha("held checkpoint")},${id},'c1_u30',900,'progressive-precise-budget-extension-v1','pending')`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`INSERT INTO result_media_repairs(result_id,result_attempt_id,evidence_signature,state)
+      VALUES(${prior!.result_id},${prior!.id},${sha("held repair")},'pending')`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE sim_jobs SET strip_report=strip_report||'{"closedProcessorFileRead":{}}'::jsonb
+      WHERE id=${id}::uuid`).then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL WHERE sim_job_id=${id}::uuid`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`DELETE FROM progressive_worker_hub_receipts WHERE sim_job_id=${id}::uuid`)
+      .then(() => undefined), /source ownership/);
+    await refuseChange(scoped => scoped.execute(sql`UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof,remaining}','[123]'::jsonb)
+      WHERE sim_job_id=${id}::uuid AND sequence=2`).then(() => undefined), /verified execution-stop proof/);
+    await refuseChange(async scoped => {
+      const child = randomUUID();
+      await scoped.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,parent_job_id,status,request_payload)
+        VALUES(${child},${child},${id},'cancelled','{}'),(${randomUUID()},NULL,${child},'running','{}')`);
+    }, /source ownership/);
+    // These committed owner changes are restored exactly, not repinned.
+    await db.execute(sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseId}`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}`);
+    for (const state of ["running", "failed"] as const) {
+      await db.execute(sql`UPDATE sim_jobs SET engine_state=${state} WHERE id=${id}::uuid`);
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    }
+    await db.execute(sql`UPDATE sim_jobs SET engine_state='cancelled' WHERE id=${id}::uuid`);
+    const storage = `jobs/${id}/${input.scope.source.evidencePath}/openfoam/constant/polyMesh/points`;
+    await db.execute(sql`INSERT INTO field_render_cache(storage_key) VALUES(${storage})`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${storage}`);
+    const [earlier] = await db.execute(sql`SELECT result_attempt_id AS attempt,point_content_signature AS signature,receipt
+      FROM progressive_worker_hub_receipts WHERE sim_job_id=${id}::uuid LIMIT 1`);
+    await db.execute(sql`UPDATE result_attempts SET aoa_deg=${input.scope.source.alpha} WHERE id=${earlier!.attempt}::uuid`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/source ownership/);
+    await db.execute(sql`UPDATE result_attempts SET aoa_deg=(SELECT (r.receipt#>>'{receipt,source,aoaDeg}')::float8
+      FROM progressive_worker_archive_receipts r WHERE r.sim_job_id=${id}::uuid AND r.point_content_signature=${earlier!.signature}) WHERE id=${earlier!.attempt}::uuid`);
+    await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=jsonb_set(receipt,'{receiptHmac}',to_jsonb(${sha("bad hmac")}::text))
+      WHERE sim_job_id=${id}::uuid AND point_content_signature=${earlier!.signature}`);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "intent" })).rejects.toThrow(/signature is invalid/);
+    await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, remove)).rejects.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("leaves failed or corrupt native applies incomplete and fences every replay, while read-only verify never invents success", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    for (const failure of ["throw", "partial", "extra", "owner-drift"] as const) {
+      const input = await make(), id = input.scope.source.engineJobId;
+      const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+      await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+      const perform = vi.fn(async () => {
+        if (failure === "throw") throw Error("interrupted native removal");
+        if (failure === "partial") return { ...heldRemoved(input), removedBytes: 1 };
+        if (failure === "extra") return { ...heldRemoved(input), unverified: true };
+        await observer.execute(sql`INSERT INTO field_render_cache(storage_key)
+          VALUES(${`jobs/${id}/${input.scope.source.evidencePath}/time_directories/1/U`})`);
+        return heldRemoved(input);
+      });
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, perform)).rejects.toThrow();
+      const [saved] = await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`);
+      expect(saved!.ack).toMatchObject({ complete: false, state: "applying", result: null });
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "apply" }, perform)).rejects.toThrow();
+      await expect(heldUnpackedCustody(db, { ...pinned, mode: "verify" })).rejects.toThrow();
+      expect(perform).toHaveBeenCalledTimes(1);
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved!.ack);
+    }
+  });
+}, 30000);
+
+const heldPeerSecret = "held-peer-private-fixture-" + "k".repeat(32) + "\u03b1";
+type HeldPeerFrame = { nonce: string; method: string; body: Record<string, unknown>; mac: string };
+
+// Independent worker-side wire fixture. The real DB custody/stop/assignment
+// guards and durable commits remain in use; only the private worker transport
+// is replaced. Actual Python/native reader integration is separate proof.
+function heldPeerJson(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(heldPeerJson).join(",") + "]";
+  if (value !== null && typeof value === "object") return "{" + Object.keys(value).sort()
+    .map(key => JSON.stringify(key) + ":" + heldPeerJson((value as Record<string, unknown>)[key])).join(",") + "}";
+  if (typeof value === "number" && !Number.isInteger(value) && Math.abs(value) < 1e-4)
+    return value.toExponential().replace(/e([+-]?)([0-9]+)$/, (_, sign: string, digits: string) =>
+      "e" + (sign || "+") + digits.padStart(2, "0"));
+  return JSON.stringify(value);
+}
+
+function heldPeerSigned(nonce: string, method: string, body: Record<string, unknown>): HeldPeerFrame {
+  return { nonce, method, body, mac: createHmac("sha256", Buffer.from(heldPeerSecret, "utf8"))
+    .update("held-peer-v1\n" + heldPeerJson({ nonce, method, body }), "utf8").digest("hex") };
+}
+
+function heldWorkerPeer(input: HeldUnpackedCustodyInput, inspect?: (frame: HeldPeerFrame) => Promise<void>) {
+  let nonce: string | undefined, acknowledgement: unknown, summary: Record<string, unknown> | undefined;
+  const challenge = randomBytes(32).toString("hex"), methods = new Set<string>();
+  const witness = [
+    { path: input.scope.source.evidencePath + "/openfoam/constant/polyMesh/points", byteSize: 64, sha256: sha("held fixture mesh") },
+    { path: input.scope.source.evidencePath + "/time_directories/1/U", byteSize: 64, sha256: sha("held fixture velocity") },
+  ];
+  const exchange = vi.fn(async (value: object): Promise<unknown> => {
+    const frame = value as HeldPeerFrame;
+    expect(Object.keys(frame).sort()).toEqual(["body", "mac", "method", "nonce"]);
+    expect(frame.nonce).toMatch(/^[a-f0-9]{64}$/);
+    nonce ??= frame.nonce;
+    expect(frame.nonce).toBe(nonce);
+    expect(methods.has(frame.method)).toBe(false);
+    methods.add(frame.method);
+    expect(frame).toEqual(heldPeerSigned(frame.nonce, frame.method, frame.body));
+    expect(Buffer.byteLength(heldPeerJson(frame))).toBeLessThanOrEqual(128 * 1024);
+    expect(Object.isFrozen(frame)).toBe(true);
+    expect(Object.isFrozen(frame.body)).toBe(true);
+    await inspect?.(frame);
+    if (frame.method === "plan") {
+      expect(frame.body).toEqual({ scope: input.scope, scopeSha256: input.scopeSha256 });
+      return heldPeerSigned(nonce, "planned", { plan: input.plan, witness });
+    }
+    if (frame.method === "apply" || frame.method === "verify") {
+      expect(Object.keys(frame.body)).toEqual(["acknowledgement"]);
+      acknowledgement = frame.body.acknowledgement;
+      expect(acknowledgement).toMatchObject({ scope: input.scope, scopeSha256: input.scopeSha256,
+        receipt: input.receipt, plan: input.plan, state: frame.method === "apply" ? "applying" : "complete",
+        complete: frame.method === "verify", applyToken: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+      summary = frame.method === "apply" ? { ...input.plan, witness } : {
+        ...input.plan, state: "verified", planSha256: sha("verified empty held tree"),
+        duplicateBytes: 0, duplicateCount: 0, removedBytes: 0, originalPlanSha256: input.plan.planSha256, witness,
+      };
+      return heldPeerSigned(nonce, "authorize", { acknowledgement, summary, challenge });
+    }
+    expect(frame.method).toBe("authorized");
+    expect(summary).toBeDefined();
+    expect(frame.body).toEqual({ acknowledgement, summary, challenge });
+    return methods.has("apply")
+      ? heldPeerSigned(nonce, "applied", { result: { ...heldRemoved(input), witness } })
+      : heldPeerSigned(nonce, "verified", { result: summary });
+  });
+  return { exchange, witness };
+}
+
+it("keeps held-peer proof and intent read-only on the worker, reserves once for apply and verifies the saved complete acknowledgement", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(12), id = input.scope.source.engineJobId;
+    const retained = () => observer.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE sim_job_id=${id}::uuid) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE engine_job_id=${id}) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM attempt_evidence_archives a WHERE sim_job_id=${id}::uuid) AS packed,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_reports r WHERE sim_job_id=${id}::uuid) AS reports,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_receipts r WHERE sim_job_id=${id}::uuid) AS archives`);
+    const original = await retained();
+    const { plan: _plan, ...withoutPlan } = input;
+    const proofPeer = heldWorkerPeer(input);
+    const proof = await runHeldUnpackedPeer(db, withoutPlan, proofPeer.exchange, heldPeerSecret);
+    expect(proof).toEqual({ plan: input.plan, witness: proofPeer.witness, ownerSha256: expect.stringMatching(/^[a-f0-9]{64}$/), complete: false });
+    expect(proofPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["plan"]);
+    const pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+    const intentPeer = heldWorkerPeer(input);
+    expect(await runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, intentPeer.exchange, heldPeerSecret)).toEqual(proof);
+    expect(intentPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["plan"]);
+    const savedIntent = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(savedIntent).toMatchObject({ state: "intent", complete: false, applyToken: null });
+    const applyPeer = heldWorkerPeer(input, async frame => {
+      const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+      expect(saved).toMatchObject({ state: "applying", complete: false, applyToken: expect.any(String) });
+      expect(frame.body.acknowledgement).toEqual(saved);
+    });
+    const applied = await runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, applyPeer.exchange, heldPeerSecret);
+    expect(applied).toEqual({ ...proof, complete: true });
+    expect(applyPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["apply", "authorized"]);
+    expect(new Set([proofPeer, intentPeer, applyPeer].map(peer => (peer.exchange.mock.calls[0]![0] as HeldPeerFrame).nonce)).size).toBe(3);
+    const savedComplete = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(savedComplete).toMatchObject({ state: "complete", complete: true, result: heldRemoved(input) });
+    const verifyPeer = heldWorkerPeer(input, async frame => { expect(frame.body.acknowledgement).toEqual(savedComplete); });
+    // Verification can inspect the immutable completed generation long after
+    // its original restore; it neither refreshes intent nor repeats removal.
+    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60 * 1000);
+    try {
+      expect(await runHeldUnpackedPeer(db, { ...pinned, mode: "verify" }, verifyPeer.exchange, heldPeerSecret)).toEqual(applied);
+    } finally { later.mockRestore(); }
+    expect(verifyPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["verify", "authorized"]);
+    expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(savedComplete);
+    expect(await retained()).toEqual(original);
+    expect(original[0]!.attempts).toHaveLength(6);
+    const noReplay = vi.fn();
+    await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, noReplay, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+    expect(noReplay).not.toHaveBeenCalled();
+  });
+}, 30000);
+
+it("requires held-peer plan and owner pins outside proof and rejects stale proof generations and unsafe JSON before any exchange", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), exchange = vi.fn(), id = input.scope.source.engineJobId;
+    for (const mode of ["intent", "apply", "verify"] as const) {
+      await expect(runHeldUnpackedPeer(db, { ...input, mode }, exchange, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      const { plan: _plan, ...missing } = input;
+      await expect(runHeldUnpackedPeer(db, { ...missing, mode, expectedOwnerSha256: sha("owner") }, exchange, heldPeerSecret)).rejects.toThrow();
+    }
+    for (const change of [
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() - 600001).toISOString() } },
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() + 60000).toISOString() } },
+      { receipt: { ...input.receipt, proofGeneration: "0" } },
+      { receipt: { ...input.receipt, generation: "18446744073709551616" } },
+      { scopeSha256: sha("different scope") },
+      { note: "unrecognized input" }, { note: "non-ASCII: \u00e9" },
+      { note: "x".repeat(128 * 1024) }, { note: Number.NaN }, { note: -0 },
+      { note: Number.MAX_SAFE_INTEGER + 1 }, { note: Object.create({ inherited: true }) }, { note: [ , 1] },
+    ]) await expect(runHeldUnpackedPeer(db, { ...input, ...change }, exchange, heldPeerSecret)).rejects.toThrow();
+    const getter = vi.fn(() => input.scope), unsafe = { ...input };
+    Object.defineProperty(unsafe, "scope", { enumerable: true, get: getter });
+    await expect(runHeldUnpackedPeer(db, unsafe, exchange, heldPeerSecret)).rejects.toThrow();
+    expect(getter).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("authenticates every held-peer proof frame and refuses changed plans, witnesses, echoes and replayed sessions without intent", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const mutations: ((frame: HeldPeerFrame) => unknown)[] = [
+      frame => ({ ...frame, mac: "0".repeat(64) }),
+      frame => heldPeerSigned(sha("other session"), frame.method, frame.body),
+      frame => heldPeerSigned(frame.nonce, "plan", frame.body),
+      frame => ({ ...frame, unsolicited: true }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, extra: true }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, scopeSha256: sha("other source") } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, duplicateCount: 2 } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, duplicateBytes: input.scope.archive.tarByteSize + 1 } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [
+        { path: input.scope.source.evidencePath + "/openfoam/../U", byteSize: 1, sha256: sha("bad") },
+      ] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [
+        { path: input.scope.source.evidencePath + "/openfoam/U", byteSize: 1, sha256: sha("one") },
+        { path: input.scope.source.evidencePath + "/openfoam/p", byteSize: 1, sha256: sha("two") },
+      ] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [{
+        path: input.scope.source.evidencePath + "/time_directories/1/U", byteSize: 1, sha256: sha("bad"), body: "not allowed",
+      }] }),
+      frame => ({ ...frame, body: "x".repeat(128 * 1024) }),
+      frame => ({ ...frame, body: Object.create({ inherited: "authority" }) }),
+      () => undefined,
+    ];
+    for (const mutate of mutations) {
+      const peer = heldWorkerPeer(input);
+      await expect(runHeldUnpackedPeer(db, input, async frame => mutate(await peer.exchange(frame) as HeldPeerFrame), heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      expect(peer.exchange).toHaveBeenCalledTimes(1);
+    }
+    const peer = heldWorkerPeer(input);
+    let replay: unknown;
+    await runHeldUnpackedPeer(db, input, async frame => { replay = await peer.exchange(frame); return replay; }, heldPeerSecret);
+    await expect(runHeldUnpackedPeer(db, input, async () => replay, heldPeerSecret)).rejects.toThrow();
+    const proof = await heldUnpackedCustody(db, input);
+    const changed = heldWorkerPeer({ ...input, plan: { ...input.plan, planSha256: sha("changed inode set") } });
+    await expect(runHeldUnpackedPeer(db, { ...input, mode: "intent", expectedOwnerSha256: proof.ownerSha256 }, changed.exchange, heldPeerSecret)).rejects.toThrow();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("leaves interrupted or tampered held-peer applies fenced and refuses intent, apply and verify replay", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    for (const failure of ["ack", "summary", "challenge", "partial", "extra", "witness", "repeated-method", "eof"] as const) {
+      const input = await make(), id = input.scope.source.engineJobId;
+      const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+      await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+      const originalEvidence = await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`);
+      const peer = heldWorkerPeer(input);
+      const exchange = vi.fn(async (request: object) => {
+        const reply = await peer.exchange(request) as HeldPeerFrame;
+        if (failure === "eof") throw Error(heldPeerSecret + " private provider failure");
+        const body = JSON.parse(JSON.stringify(reply.body)) as Record<string, unknown>;
+        if (reply.method === "authorize") {
+          if (failure === "ack") (body.acknowledgement as Record<string, unknown>).applyToken = randomUUID();
+          if (failure === "summary") (body.summary as Record<string, unknown>).duplicateBytes = input.plan.duplicateBytes + 1;
+          if (failure === "challenge") body.challenge = "A".repeat(64);
+        } else {
+          const result = body.result as Record<string, unknown>;
+          if (failure === "partial") result.removedBytes = 1;
+          if (failure === "extra") result.assumedComplete = true;
+          if (failure === "witness") (result.witness as { sha256: string }[])[0]!.sha256 = sha("changed final reader");
+          if (failure === "repeated-method") return heldPeerSigned(reply.nonce, "authorize", body);
+        }
+        return heldPeerSigned(reply.nonce, reply.method, body);
+      });
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, exchange, heldPeerSecret)).rejects.toThrow(/^Held unpacked peer refused; source custody remains required$/);
+      expect(exchange).toHaveBeenCalledTimes(["ack", "summary", "challenge", "eof"].includes(failure) ? 1 : 2);
+      const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+      expect(saved).toMatchObject({ state: "applying", complete: false, result: null });
+      const noReplay = vi.fn();
+      for (const mode of ["intent", "apply", "verify"] as const)
+        await expect(runHeldUnpackedPeer(db, { ...pinned, mode }, noReplay, heldPeerSecret)).rejects.toThrow();
+      expect(noReplay).not.toHaveBeenCalled();
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved);
+      expect(await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`)).toEqual(originalEvidence);
+    }
+  });
+}, 30000);
+
+it("keeps held-peer verify read-only on a signed but incomplete or changed native verification", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+    await heldUnpackedCustody(db, { ...pinned, mode: "apply" }, async () => heldRemoved(input));
+    const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    for (const failure of ["original-plan", "remaining", "ack", "final-witness"] as const) {
+      const peer = heldWorkerPeer(input);
+      const exchange = vi.fn(async (request: object) => {
+        const reply = await peer.exchange(request) as HeldPeerFrame;
+        const body = JSON.parse(JSON.stringify(reply.body)) as Record<string, unknown>;
+        if (reply.method === "authorize") {
+          if (failure === "original-plan") (body.summary as Record<string, unknown>).originalPlanSha256 = sha("wrong original plan");
+          if (failure === "remaining") (body.summary as Record<string, unknown>).duplicateCount = 1;
+          if (failure === "ack") (body.acknowledgement as Record<string, unknown>).complete = false;
+        } else if (failure === "final-witness")
+          ((body.result as Record<string, unknown>).witness as { sha256: string }[])[0]!.sha256 = sha("changed verification reader");
+        return heldPeerSigned(reply.nonce, reply.method, body);
+      });
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "verify" }, exchange, heldPeerSecret)).rejects.toThrow();
+      expect(exchange).toHaveBeenCalledTimes(failure === "final-witness" ? 2 : 1);
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved);
+    }
+  });
+}, 30000);
+
+it("rechecks restoration freshness and genuine checkpoint eligibility after held-peer proof, and bounds a silent exchange", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make, checkpoint }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    const started = Date.now(), now = vi.spyOn(Date, "now").mockReturnValue(started);
+    try {
+      const peer = heldWorkerPeer(input);
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, async frame => {
+        const reply = await peer.exchange(frame);
+        now.mockReturnValue(started + 600001);
+        return reply;
+      }, heldPeerSecret)).rejects.toThrow();
+      expect(peer.exchange).toHaveBeenCalledTimes(1);
+    } finally { now.mockRestore(); }
+    const peer = heldWorkerPeer(input);
+    await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, async frame => {
+      const reply = await peer.exchange(frame);
+      checkpoint.held = true;
+      return reply;
+    }, heldPeerSecret)).rejects.toThrow();
+    checkpoint.held = false;
+    expect(peer.exchange).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const silent = vi.fn(async () => new Promise<never>(() => {}));
+      const refused = expect(runHeldUnpackedPeer(db, input, silent, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1);
+      await refused;
+      expect(silent).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("retires an unregistered cancellation only after the hub acknowledged the signed zero-work stop", async () => {
+  const role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+  const volume = await mkdtemp(join(tmpdir(), "unstarted-retirement-"));
+  const id = randomUUID(), units = [{ unitId: randomUUID(), token: randomUUID(), alpha: 0, activeBudgetSeconds: 900 }];
+  const envelope = sealProgressiveRemoteExecution({ solverId: solver, promiseId,
+    scope: { executionContract: "progressive-cfd-v1", executionId: id, epochId: randomUUID(), generationId: randomUUID(),
+      targetId: sha("cancelled target"), recipeId: sha("cancelled recipe"), stage: 3, units, tokens: units.map(unit => unit.token) },
+    request: { execution_id: id, expected_engine: { ...OPENCFD_2606_ENGINE }, expected_execution_pool: "test-pool",
+      expected_solver_budget_version: 2, expected_mesh_recovery_version: 1, airfoil: { name: "cancelled-fixture" },
+      chord_lengths: [1], speeds: [30], aoa: { angles: [0] }, solver: { warm_start: true },
+      resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+  const payload = { remoteSolver:true, upstreamBaseUrl:root, syncPromiseId:promiseId, solverId:solver,
+    remoteProgressiveExecution:envelope, engineRequest:envelope.request };
+  const status = { job_id:id, state:"cancelled", total_cases:0, completed_cases:0, requested_engine:envelope.request.expected_engine,
+    engine:null, started_at:null, updated_at:"2026-09-09T00:00:00Z" };
+  const report = { version:1, solverId:solver, promiseId, executionId:id, assignmentSignature:envelope.contentSignature,
+    sequence:1, status, result:null, stopProof:{ version:1, job_id:id, execution_stopped:true, producer_stopped:true,
+      namespace_verified:true, remaining:[], observed_at:"2026-09-09T00:00:00Z", error:null, fence:"cancel_marker",
+      ownership_basis:"never_started_cancellation_fence" } };
+  const directory=join(volume,"jobs",id), lock=join(volume,"submissions",id);
+  try {
+    process.env.AIRFOILFOAM_DEPLOYMENT_ROLE="remote-solver";
+    await mkdir(directory,{recursive:true});
+    await mkdir(lock,{recursive:true});
+    const marker=join(lock,".submission-cancelled.json");
+    const cancellation=JSON.stringify({ version:1,job_id:id,state:"cancelled",requested_engine:status.requested_engine });
+    await writeFile(marker,cancellation);
+    await writeFile(join(lock,".submission.lock"),"");
+    for (const name of [".execute.lock",".publication.lock"]) await writeFile(join(directory,name),"");
+    await writeFile(join(directory,".execution-not-started.json"),JSON.stringify({version:1,job_id:id}));
+    await writeFile(join(directory,"cancelled"),"cancelled");
+    await writeFile(join(directory,"status.json"),JSON.stringify({...status,message:"cancelled",phase:"cancelled",active_pids:[],
+      active_solver:null,active_case_slug:null,active_aoa_deg:null,cpu_tokens_held:0,cpu_tokens_waiting:0,task_id:null,
+      queued_at:null,solver_budget_progress:null,solver_budget_error:null}));
+    await client.db.transaction(async transaction => {
+      const db = transaction as unknown as DB;
+      for (const table of ["sim_jobs","sync_sweep_promises","sync_api_settings","progressive_worker_reports",
+        "progressive_worker_report_conflicts","progressive_worker_submission_intents","progressive_worker_delivery_points",
+        "results","result_attempts"]) {
+        await db.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} ON COMMIT DROP AS
+          SELECT * FROM public.${sql.identifier(table)} WITH NO DATA`);
+      }
+      await insertWorkerSettings(db);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+        VALUES(${promiseId},${root},${solver},'cancelled')`);
+      await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,total_cases,completed_cases,request_payload,"ingestedAt")
+        VALUES(${id},'cancelled','cancelled',0,0,${JSON.stringify(payload)}::jsonb,now())`);
+      await db.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,assignment_signature,stopped_engine_job_id,
+        content_signature,report) VALUES(${id},1,${envelope.contentSignature},${id},${analysisContentHash(report)},${JSON.stringify(report)}::jsonb)`);
+      const check=(preview=false)=>retireUnstartedWorkers(db,AbortSignal.timeout(20000),{volume,preview});
+      expect(await check()).toEqual([]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=now()`);
+      expect(await check(true)).toMatchObject([{job:id,status:"planned",files:5}]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=repeat('0',64)`);
+      expect(await check(true)).toMatchObject([{job:id,status:"held"}]);
+      const noProcessList={...report,stopProof:{...report.stopProof,remaining:null}};
+      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=${analysisContentHash(noProcessList)},
+        report=${JSON.stringify(noProcessList)}::jsonb`);
+      expect(await check(true)).toMatchObject([{job:id,status:"held"}]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET content_signature=${analysisContentHash(report)},
+        report=${JSON.stringify(report)}::jsonb`);
+      await db.execute(sql`INSERT INTO result_attempts(sim_job_id) VALUES(${id})`);
+      expect(await check()).toEqual([]);
+      await db.execute(sql`DELETE FROM result_attempts WHERE sim_job_id=${id}`);
+      expect(await check()).toMatchObject([{job:id,status:"removed",files:5}]);
+      expect(await check()).toEqual([]);
+      await expect(readFile(join(directory,"status.json"))).rejects.toMatchObject({code:"ENOENT"});
+      expect(await readFile(marker,"utf8")).toBe(cancellation);
+      const [row]=await db.execute(sql`SELECT strip_report#>>'{unstartedRetirement,status}' AS receipt FROM sim_jobs`);
+      expect(row?.receipt).toBe("removed");
+    });
+  } finally {
+    if(role===undefined)delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=role;
+    await rm(volume,{recursive:true,force:true});
+  }
+}, 60000);

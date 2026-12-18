@@ -2949,6 +2949,839 @@ def test_processor_recovery_refuses_even_allowed_but_undeclared_field_directorie
 
 
 @pytest.fixture
+def terminal_rank_pilot(request, tmp_path, monkeypatch):
+    """Signed ordinary sibling cleanup, real canonical archives and fresh reads.
+
+    Extend the signed closed-progressive acceptance path from test_retention.
+    Only object transport is fake; archive packing, complete-member readback,
+    signed engine requests, native guards, locks and all disk IO remain real.
+    These are rejected attempts, never accepted coefficients or solved points.
+    """
+    from datetime import datetime, timezone
+    import runpy
+    from airfoilfoam.config import Settings
+
+    deploy = Path(__file__).resolve().parents[1] / "scripts/deploy"
+    monkeypatch.syspath_prepend(str(deploy))
+    peer = runpy.run_path(str(deploy / "hz-closed-job-engine.py"))
+    source = (deploy.parents[1] / "src/airfoilfoam/closed_progressive_retention.py").read_text()
+    options = getattr(request, "param", {})
+    post_close = options.get("post_close", False)
+    job = "97c21d82-2d59-42be-a381-e806a310b501"
+    root = tmp_path / "data/jobs" / job
+    case = root / "cases/foil"
+    preserve = None if post_close else "cases/foil/transient_a2"
+    settings = Settings(_env_file=None, data_dir=tmp_path / "data", control_plane_token="synthetic-test-only-isolated-rank-custody-token-0123456789")
+    ranks = options.get("ranks", 2)
+    client = _FakeStorageClient()
+    store = native.EvidenceObjectStore("test-bucket", tmp_path / "canonical-cache", client=client)
+
+    def write(path, raw):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        return path
+
+    def record(path, value):
+        return write(path, json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+    lock = write(root / ".execute.lock", b"original terminal lock\n")
+    write(root / ".publication.lock", b"original publication lock\n")
+    write(root / "failed", b"native terminal marker\n")
+    record(root / "request.json", {"execution_id": job})
+    terminal_state = "cancelled" if post_close else "failed"
+    record(root / "status.json", {"job_id": job, "state": terminal_state, "phase": terminal_state, "active_pids": []})
+    record(root / "runtime.json", {"job_id": job, "phase": terminal_state, "process_count": 0, "processes": []})
+    proofs, attempts, archives, selected = [], [], [], {}
+    fields = ("U", "p", "k")
+    for angle in range(2):
+        solver = case / f"transient_a{angle}"
+        folder = case / f"a{angle}/evidence"
+        members = {}
+        for time in ("1", "2", "3"):
+            for field in fields:
+                raw = f"original reconstructed a{angle} t{time} {field}\n".encode()
+                write(solver / time / field, raw)
+                members[f"time_directories/{time}/{field}"] = raw
+        history = b"# Time Cl Cd Cm\n1 0.1 0.02 0\n2 0.2 0.03 0\n"
+        write(solver / "postProcessing/forceCoeffs/0/coefficient.dat", history)
+        members["openfoam/postProcessing/forceCoeffs/0/coefficient.dat"] = history
+        for rank in range(ranks):
+            prefix = solver / f"processor{rank}"
+            for time in ("0", "1", "1.5", "2", "3"):
+                for field in fields:
+                    path = write(prefix / time / field,
+                                 f"decomposed a{angle} rank{rank} t{time} {field}\n".encode())
+                    if time in {"1", "2"}:
+                        selected[path.relative_to(root).as_posix()] = path.read_bytes()
+            # Unclaimed rank-only t=1.5, zero and latest remain useful state.
+            for name in ("constant/polyMesh/points", "constant/polyMesh/faceProcAddressing",
+                         "system/controlDict", "postProcessing/forces/0/force.dat",
+                         "1/uniform/time", "1/uniform/cumulativeContErr", "1/controlDict",
+                         "1/cellProcAddressing", "RESTART/U", "RESTART/p", "-1/U", "-1/p"):
+                write(prefix / name, f"preserve a{angle} rank{rank} {name}\n".encode())
+        for name in ("0/U", "0/p", "constant/polyMesh/points", "system/controlDict", "log.pimpleFoam"):
+            write(solver / name, f"preserve reconstructed a{angle} {name}\n".encode())
+        image = write(case / f"a{angle}/images/pressure.png", b"stored contour fixture\n" + bytes([angle]))
+        manifest = {"casePath": str(case), "postPath": str(solver), "methodKey": "openfoam.urans",
+                    "unsteady": True, "files": [
+                        {"path": name, "byteSize": len(raw), "sha256": _sha(raw)}
+                        for name, raw in sorted(members.items())],
+                    "media": {"instantaneous": {"pressure": f"a{angle}/images/pressure.png"}}}
+        if angle == 1:
+            # A native excluded-root archive truthfully leaves the claimed
+            # global fields local. Each is still authenticated by the manifest.
+            manifest["bundleExcludes"] = ["time_directories"]
+        manifest_path = record(folder / "evidence_manifest.json", manifest)
+        manifest_raw = manifest_path.read_bytes()
+        payload = tmp_path / "canonical-payloads" / f"a{angle}"
+        write(payload / "evidence_manifest.json", manifest_raw)
+        bundled = {name: raw for name, raw in members.items()
+                   if angle == 0 or not name.startswith("time_directories/")}
+        for name, raw in bundled.items():
+            write(payload / name, raw)
+        archive = native.create_tar_zst(payload, tmp_path / f"canonical-a{angle}.tar.zst", level=10)
+        pointer = store.upload_archive(archive, tmp_path / f"canonical-a{angle}.pointer.json")
+        upload = f"terminal-upload-{angle}"
+        proof = {"directory": folder.relative_to(root).as_posix(), "manifestSha256": _sha(manifest_raw),
+                 "manifestByteSize": len(manifest_raw), "brokeredUploadId": upload,
+                 "generation": str(pointer.generation), "receiptHmac": "f" * 64, "regime": "urans",
+                 "keepMedia": [{"path": image.relative_to(root).as_posix(), "byteSize": image.stat().st_size,
+                                "sha256": _sha(image.read_bytes()), "field": "pressure"}]}
+        base = f"a{angle}/evidence"
+        artifacts = [{"path": base + "/evidence_manifest.json", "kind": "manifest",
+                      "sha256": proof["manifestSha256"], "byte_size": len(manifest_raw)},
+                     {"path": base + "/engine_evidence.tar.zst", "kind": "engine_bundle",
+                      "sha256": pointer.stored_sha256, "byte_size": pointer.stored_size}]
+        proof["catalogSha256"] = _sha("\n".join(sorted(
+            f"{item['kind']}\tjobs/{job}/cases/foil/{item['path']}\t{item['byte_size']}\t{item['sha256']}"
+            for item in artifacts)).encode())
+        authorization = {"jobId": job, "caseSlug": "foil", "evidenceBase": base,
+                         "receiptHmac": proof["receiptHmac"], "receipt": {
+                             "brokeredUploadId": upload, "remote": {"generation": proof["generation"],
+                                 "manifestSha256": proof["manifestSha256"],
+                                 "storedSha256": pointer.stored_sha256, "storedByteSize": pointer.stored_size}}}
+        record(folder / "brokered_hub_binding.database.json",
+               {"schemaVersion": 1, "state": "hub_progressive_custody", "authorization": authorization})
+        intent = {"schemaVersion": 1, "kind": "brokered-local-evidence-reclaim-intent", "authorization": authorization,
+                  "paths": [], "plannedPathCount": 0, "plannedBytes": 0}
+        record(folder / "brokered_local_reclaim.intent.json", intent)
+        record(folder / "brokered_local_reclaim.json",
+               {"schemaVersion": 1, "state": "complete", "authorization": authorization,
+                "bytesDeleted": 0, "deletedPaths": [],
+                "intentSha256": _sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode())})
+        attempts.append({"case_slug": "foil", "aoa_deg": angle, "method_key": "openfoam.urans",
+                         "fidelity": "urans_full", "converged": False, "failure_disposition": "hard_solver",
+                         "error": "isolated rejected attempt", "images": {
+                             "pressure": f"/jobs/{job}/files/{image.relative_to(root).as_posix()}"},
+                         "evidence_artifacts": artifacts})
+        proofs.append(proof)
+        archives.append((proof, pointer, manifest_raw, len(bundled), archive.path))
+    record(root / "result.json", {"job_id": job, "state": terminal_state, "polars": [{"points": [], "attempts": attempts}]})
+    if not post_close:
+        next_solver = root / preserve
+        for name in ("1/U", "1/p", "processor0/1/U", "processor0/1/p", "processor1/1/U", "processor1/1/p",
+                     "constant/polyMesh/points", "system/controlDict", "postProcessing/forceCoeffs/0/coefficient.dat"):
+            write(next_solver / name, f"unique unfinished next solver {name}\n".encode())
+    scope = {"keepMedia": True, "preserveSolver": preserve, "nonce": "terminal-signed-fixture", "id": job,
+             "helper": _sha(source.encode()), "jobsInode": peer["inode"](root.parent),
+             "jobInode": peer["inode"](root), "lockInode": peer["inode"](lock)}
+
+    def readbacks():
+        values = []
+        for proof, pointer, manifest_raw, count, _ in archives:
+            downloads = client.downloads
+            assert store.verify_all_manifest_members(pointer, expected_manifest=manifest_raw, fresh_download=True) == count
+            assert client.downloads == downloads + 1
+            values.append({"brokeredUploadId": proof["brokeredUploadId"], "generation": str(pointer.generation),
+                           "storedSha256": pointer.stored_sha256, "storedByteSize": pointer.stored_size,
+                           "verifiedAt": datetime.now(timezone.utc).isoformat()})
+        return values
+
+    def signed(expected=None, restored=()):
+        mode = "proof" if expected is None else "reclaim"
+        body = json.dumps({"keepMedia": True, "preserveSolver": preserve, "id": job,
+                           "step": 1 if expected is None else 2, "helper": scope["helper"], "mode": mode,
+                           "expectedPlan": expected, "manifests": proofs, "readbacks": list(restored)})
+        packet = {"body": body, "mac": peer["signature"](settings.control_plane_token, "request", scope["nonce"], body)}
+        response = peer["run_engine"]({**scope, "mode": mode, "plan": expected}, packet, source, settings)
+        assert response["mac"] == peer["signature"](settings.control_plane_token, "response", scope["nonce"], response["body"])
+        return json.loads(response["body"])["result"]
+
+    plan = signed()
+    done = signed(plan["plan"], readbacks())
+    assert done["state"] == "reclaimed" and signed()["replayed"] is True
+    assert all((root / name).read_bytes() == raw for name, raw in selected.items())
+    module = importlib.import_module("hz_terminal_rank_scratch")
+    return SimpleNamespace(root=root, case=case, preserve=preserve, ordinary_plan=done["plan"],
+                           post_close=post_close, lock_identity=scope["lockInode"],
+                           proofs=proofs, selected=selected, readbacks=readbacks, module=module, write=write,
+                           record=record, signed=signed, archives=archives, client=client, ranks=ranks)
+
+
+def _terminal_rank_call(state, expected=None, *, readbacks=None, proofs=None, preserve=None, lock_identity=None):
+    # The standalone caller owns admission and the same original engine lock.
+    # Do not recreate a missing lock or substitute a helper's local authority.
+    descriptor = os.open(state.root / ".execute.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return state.module.terminal_rank_scratch(
+            state.root, state.proofs if proofs is None else proofs,
+            state.preserve if preserve is None else preserve, expected,
+            lock_identity=state.lock_identity if lock_identity is None else lock_identity,
+            readbacks=readbacks,
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _terminal_rank_refused(state, expected=None, **kwargs):
+    from airfoilfoam.retention import JobRetentionRefused
+
+    before = _inventory_snapshot(state.root)
+    objects = deepcopy(state.client.objects)
+    with pytest.raises((ValueError, OSError, JobRetentionRefused)):
+        _terminal_rank_call(state, expected, **kwargs)
+    assert _inventory_snapshot(state.root) == before
+    assert state.client.objects == objects
+
+
+def _post_close_call(state, expected=None, *, readbacks=None, proofs=None, ordinary_plan=None,
+                     lock_identity=None):
+    descriptor = os.open(state.root / ".execute.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return state.module.post_close_rank_scratch(
+            state.root, state.proofs if proofs is None else proofs,
+            ordinary_plan=state.ordinary_plan if ordinary_plan is None else ordinary_plan,
+            expected_plan=expected, lock_identity=state.lock_identity if lock_identity is None else lock_identity,
+            readbacks=readbacks,
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _post_close_refused(state, expected=None, **kwargs):
+    from airfoilfoam.retention import JobRetentionRefused
+
+    before = _inventory_snapshot(state.root)
+    objects = deepcopy(state.client.objects)
+    with pytest.raises((ValueError, OSError, JobRetentionRefused)):
+        _post_close_call(state, expected, **kwargs)
+    assert _inventory_snapshot(state.root) == before
+    assert state.client.objects == objects
+
+
+def _rank_scratch_call(state, expected=None, **kwargs):
+    call = _post_close_call if state.post_close else _terminal_rank_call
+    return call(state, expected, **kwargs)
+
+
+def _rank_scratch_refused(state, expected=None, **kwargs):
+    refused = _post_close_refused if state.post_close else _terminal_rank_refused
+    return refused(state, expected, **kwargs)
+
+
+def _assert_terminal_rank_effect(state, before, removed):
+    after = _inventory_snapshot(state.root)
+    assert set(before) - set(after) == set(removed)
+    parents = {PurePosixPath(name).parent.as_posix() for name in removed} | {"."}
+    for name in set(before) & set(after):
+        original, original_bytes = before[name]
+        current, current_bytes = after[name]
+        assert current_bytes == original_bytes, name
+        if stat.S_ISDIR(original[2]) and name in parents:
+            assert current[:6] == original[:6], name
+        else:
+            assert current == original, name
+    added = set(after) - set(before)
+    assert added == (state.module._POST_MARKERS if state.post_close else state.module._MARKERS)
+    assert all(stat.S_ISREG(after[name][0][2]) for name in added)
+
+
+def test_terminal_rank_scratch_signed_custody_releases_exact_old_fields_and_replays(terminal_rank_pilot):
+    state = terminal_rank_pilot
+    before = _inventory_snapshot(state.root)
+    objects = deepcopy(state.client.objects)
+    transfers = state.client.upload_attempts, state.client.downloads
+    allocated = sum((state.root / name).stat().st_blocks * 512 for name in state.selected)
+    first = _terminal_rank_call(state)
+    assert first["status"] == first["state"] == "planned" and first["replayed"] is False
+    assert first["files"] == first["remainingFiles"] == len(state.selected)
+    assert first["bytes"] == sum(map(len, state.selected.values()))
+    assert first["plannedAllocatedBytes"] == allocated
+    assert len(first["plan"]) == 64 and set(first["plan"]) <= set("0123456789abcdef")
+    assert first["workingPaths"] == sorted(state.selected)
+    assert first["workingPathsSha256"] == _sha(json.dumps(sorted(state.selected), separators=(",", ":")).encode())
+    assert first["rankScratchPaths"] == sorted({
+        PurePosixPath(name).parent.parent.as_posix() + "/" for name in state.selected})
+    assert _terminal_rank_call(state) == first
+    assert _inventory_snapshot(state.root) == before
+    assert (state.client.upload_attempts, state.client.downloads) == transfers
+    assert len(json.dumps(first).encode()) < 2 * 1024**2
+    assert len(state.selected) == 24
+    # One family is authenticated by the original archive; a1 instead retains
+    # a complete global reconstruction. Rank-only t=1.5 has neither proof.
+    assert not (state.case / "transient_a0/1/U").exists()
+    assert (state.case / "transient_a1/2/U").is_file()
+    restored = state.readbacks()
+    result = _terminal_rank_call(state, first["plan"], readbacks=restored)
+    assert result["plan"] == first["plan"]
+    assert result["status"] == result["state"] == "reclaimed" and result["remainingFiles"] == 0
+    assert result["files"] == first["files"] and result["bytes"] == first["bytes"]
+    assert result["plannedAllocatedBytes"] == result["unlinkedAllocatedBytesThisRun"] == allocated
+    _assert_terminal_rank_effect(state, before, state.selected)
+    assert state.client.objects == objects
+    after = _inventory_snapshot(state.root)
+    assert _terminal_rank_call(state)["plan"] == first["plan"]
+    replay = _terminal_rank_call(state, first["plan"], readbacks=state.readbacks())
+    assert replay["plan"] == first["plan"] and replay["replayed"] is True and replay["remainingFiles"] == 0
+    assert _inventory_snapshot(state.root) == after
+    # New markers must remain compatible with existing recovery/retention readers.
+    assert state.signed()["replayed"] is True
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+def test_post_close_rank_scratch_releases_old_fields_after_ordinary_plan_and_replays(terminal_rank_pilot):
+    state = terminal_rank_pilot
+    before = _inventory_snapshot(state.root)
+    ordinary_markers = {
+        name: (state.root / name).read_bytes()
+        for name in ("closed_progressive_duplicate_files.intent.json",
+                     "closed_progressive_duplicate_files.complete.json")
+    }
+    preview = _post_close_call(state)
+    assert preview["status"] == preview["state"] == "planned"
+    assert preview["ordinaryPlanSha256"] == state.ordinary_plan
+    assert "preservedSolver" not in preview
+    assert preview["files"] == preview["remainingFiles"] == len(state.selected)
+    assert preview["workingPaths"] == sorted(state.selected)
+    assert preview["version"] == 2
+    assert not (state.root / state.module._POST_INTENT).exists()
+    assert all((state.root / name).is_file() for name in state.selected)
+    for name, raw in ordinary_markers.items():
+        assert (state.root / name).read_bytes() == raw
+
+    result = _post_close_call(state, preview["plan"], readbacks=state.readbacks())
+    assert result["status"] == result["state"] == "reclaimed"
+    assert result["ordinaryPlanSha256"] == state.ordinary_plan
+    assert "preservedSolver" not in result
+    assert result["remainingFiles"] == 0
+    assert not any((state.root / name).exists() for name in state.selected)
+    assert all((state.root / name).read_bytes() == raw for name, raw in ordinary_markers.items())
+    assert (state.root / state.module._POST_INTENT).is_file()
+    assert (state.root / state.module._POST_DONE).is_file()
+    assert (state.root / state.module._POST_JOURNAL).is_file()
+    journal = (state.root / state.module._POST_JOURNAL).read_bytes()
+    assert journal[:36] == state.module._POST_JOURNAL_TAG + bytes.fromhex(preview["plan"])
+    assert not (state.root / state.module._INTENT).exists()
+    assert not (state.root / state.module._DONE).exists()
+    assert not (state.root / state.module._JOURNAL).exists()
+    _assert_terminal_rank_effect(state, before, state.selected)
+
+    after = _inventory_snapshot(state.root)
+    replay = _post_close_call(state, preview["plan"], readbacks=state.readbacks())
+    assert replay["replayed"] is True and replay["remainingFiles"] == 0
+    assert replay["ordinaryPlanSha256"] == state.ordinary_plan
+    assert _inventory_snapshot(state.root) == after
+    assert set(before) - set(after) == set(state.selected)
+    assert state.signed()["replayed"] is True
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+def test_post_close_rank_scratch_keeps_an_only_latest_rank_scratch(terminal_rank_pilot):
+    state = terminal_rank_pilot
+    for angle in range(2):
+        for rank in range(state.ranks):
+            for time in ("1", "1.5", "2"):
+                shutil.rmtree(state.case / f"transient_a{angle}/processor{rank}/{time}")
+    before = _inventory_snapshot(state.root)
+    preview = _post_close_call(state)
+    assert preview["files"] == preview["bytes"] == 0
+    assert preview["remainingFiles"] == 0
+    assert preview["workingPaths"] == []
+    assert (state.case / "transient_a0/3/U").is_file()
+    assert (state.case / "transient_a0/processor0/3/U").is_file()
+    result = _post_close_call(state, preview["plan"], readbacks=state.readbacks())
+    assert result["state"] == "reclaimed" and result["remainingFiles"] == 0
+    _assert_terminal_rank_effect(state, before, ())
+    assert (state.root / state.module._POST_JOURNAL).read_bytes() == (
+        state.module._POST_JOURNAL_TAG + bytes.fromhex(preview["plan"]))
+    assert (state.case / "transient_a0/3/U").is_file()
+    assert (state.case / "transient_a0/processor0/3/U").is_file()
+    after = _inventory_snapshot(state.root)
+    replay = _post_close_call(state, preview["plan"], readbacks=state.readbacks())
+    assert replay["replayed"] is True and replay["files"] == replay["remainingFiles"] == 0
+    assert _inventory_snapshot(state.root) == after
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"post_close": True}], indirect=True)
+@pytest.mark.parametrize("field", ["plan", "files"])
+def test_post_close_rank_scratch_refuses_an_altered_completed_ordinary_marker(terminal_rank_pilot, field):
+    state = terminal_rank_pilot
+    # This fixture has already completed the ordinary no-preserved-solver plan.
+    # Altering either authenticated marker field must leave rank scratch intact.
+    path = state.root / "closed_progressive_duplicate_files.complete.json"
+    value = json.loads(path.read_bytes())
+    value[field] = "0" * 64 if field == "plan" else value[field] + 1
+    state.record(path, value)
+    _post_close_refused(state)
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
+def test_terminal_rank_scratch_requires_the_exact_preview_plan(terminal_rank_pilot):
+    state = terminal_rank_pilot
+    preview = _rank_scratch_call(state)
+    restored = state.readbacks()
+    for expected in (True, 1, "", "0" * 64, preview["plan"].upper(), "../" + preview["plan"]):
+        _rank_scratch_refused(state, expected, readbacks=restored)
+    assert _rank_scratch_call(state)["plan"] == preview["plan"]
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{"ranks": 16}], indirect=True)
+def test_terminal_rank_scratch_large_selection_keeps_exact_sql_projection_in_bounded_frame(terminal_rank_pilot):
+    state = terminal_rank_pilot
+    before = _inventory_snapshot(state.root)
+    preview = _terminal_rank_call(state)
+    assert len(state.selected) == 192
+    assert "workingPaths" not in preview
+    assert preview["workingPathsSha256"] == _sha(json.dumps(sorted(state.selected), separators=(",", ":")).encode())
+    assert preview["rankScratchPaths"] == sorted({
+        PurePosixPath(name).parent.parent.as_posix() + "/" for name in state.selected})
+    assert len(json.dumps(preview).encode()) < 2 * 1024**2
+    result = _terminal_rank_call(state, preview["plan"], readbacks=state.readbacks())
+    assert result["plan"] == preview["plan"] and "workingPaths" not in result
+    assert result["rankScratchPaths"] == preview["rankScratchPaths"]
+    assert result["workingPathsSha256"] == preview["workingPathsSha256"]
+    assert len(json.dumps(result).encode()) < 2 * 1024**2
+    _assert_terminal_rank_effect(state, before, state.selected)
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
+@pytest.mark.parametrize("fault", ["missing", "empty", "last-missing", "duplicate", "foreign-upload",
+                                  "generation", "hash", "size", "boolean-size", "stale", "future", "timestamp"])
+def test_terminal_rank_scratch_requires_exhaustive_fresh_exact_canonical_readback(terminal_rank_pilot, fault):
+    from datetime import datetime, timedelta, timezone
+
+    state = terminal_rank_pilot
+    plan = _rank_scratch_call(state)
+    restored = state.readbacks()
+    if fault == "missing":
+        restored = None
+    elif fault == "empty":
+        restored = []
+    elif fault == "last-missing":
+        restored.pop()
+    elif fault == "duplicate":
+        restored[-1] = deepcopy(restored[0])
+    elif fault == "foreign-upload":
+        restored[-1]["brokeredUploadId"] = "foreign-upload"
+    elif fault == "generation":
+        restored[-1]["generation"] = str(int(restored[-1]["generation"]) + 1)
+    elif fault == "hash":
+        restored[-1]["storedSha256"] = "0" * 64
+    elif fault == "size":
+        restored[-1]["storedByteSize"] += 1
+    elif fault == "boolean-size":
+        restored[-1]["storedByteSize"] = True
+    elif fault in {"stale", "future"}:
+        delta = timedelta(hours=-1 if fault == "stale" else 1)
+        restored[-1]["verifiedAt"] = (datetime.now(timezone.utc) + delta).isoformat()
+    else:
+        restored[-1]["verifiedAt"] = "untrusted timestamp"
+    _rank_scratch_refused(state, plan["plan"], readbacks=restored)
+
+
+@pytest.mark.parametrize("fault", ["missing-intent", "missing-complete", "wrong-plan", "wrong-count",
+                                  "running", "active-process", "partial-result", "lock-inode",
+                                  "missing-manifest", "changed-manifest", "foreign-custody", "missing-custody"])
+def test_terminal_rank_scratch_requires_original_complete_native_owner(terminal_rank_pilot, fault):
+    state = terminal_rank_pilot
+    kwargs = {}
+    if fault in {"missing-intent", "missing-complete"}:
+        suffix = fault.removeprefix("missing-")
+        (state.root / f"closed_progressive_sibling_files.{suffix}.json").unlink()
+    elif fault in {"wrong-plan", "wrong-count"}:
+        path = state.root / "closed_progressive_sibling_files.complete.json"
+        value = json.loads(path.read_bytes())
+        value["plan" if fault == "wrong-plan" else "files"] = "0" * 64 if fault == "wrong-plan" else value["files"] + 1
+        state.record(path, value)
+    elif fault in {"running", "active-process", "partial-result"}:
+        name = {"running": "status.json", "active-process": "runtime.json", "partial-result": "result.json"}[fault]
+        path = state.root / name
+        value = json.loads(path.read_bytes())
+        value.update({"state": "running", "phase": "running"} if fault == "running" else
+                     {"process_count": 1, "processes": [12345]} if fault == "active-process" else {"partial": True})
+        state.record(path, value)
+    elif fault == "lock-inode":
+        kwargs["lock_identity"] = [state.lock_identity[0], state.lock_identity[1] + 1]
+    else:
+        folder = state.root / state.proofs[-1]["directory"]
+        path = folder / ("evidence_manifest.json" if "manifest" in fault else "brokered_hub_binding.database.json")
+        if fault.startswith("missing-"):
+            path.unlink()
+        elif fault == "changed-manifest":
+            value = json.loads(path.read_bytes())
+            value["postPath"] = str(state.root / state.preserve)
+            state.record(path, value)
+        else:
+            value = json.loads(path.read_bytes())
+            value["authorization"]["receipt"]["remote"]["generation"] = "999999"
+            state.record(path, value)
+    _terminal_rank_refused(state, **kwargs)
+
+
+@pytest.mark.parametrize("name", ["request.json", "status.json", "runtime.json", "result.json"])
+def test_terminal_rank_scratch_plan_pins_even_still_terminal_native_guard_changes(terminal_rank_pilot, name):
+    state = terminal_rank_pilot
+    preview = _terminal_rank_call(state)
+    path = state.root / name
+    value = json.loads(path.read_bytes())
+    # This leaves all terminal/owner/physical facts valid. Only an exact guard
+    # pin, rather than a second eligibility check, can reject the stale plan.
+    value["fixture_note"] = "native record changed after the signed preview"
+    state.record(path, value)
+    _terminal_rank_refused(state, preview["plan"], readbacks=state.readbacks())
+
+
+@pytest.mark.parametrize("fault", ["rans", "historical", "duplicate", "missing", "reordered-foreign", "preserved-source"])
+def test_terminal_rank_scratch_cannot_widen_signed_ordinary_urans_family(terminal_rank_pilot, fault):
+    state = terminal_rank_pilot
+    proofs = deepcopy(state.proofs)
+    if fault == "rans":
+        proofs[-1]["regime"] = "rans"
+    elif fault == "historical":
+        proofs[-1]["historicalRaw"] = {"generation": proofs[-1]["generation"]}
+    elif fault == "duplicate":
+        proofs[-1] = deepcopy(proofs[0])
+    elif fault == "missing":
+        proofs.pop()
+    elif fault == "reordered-foreign":
+        proofs.reverse()
+        proofs[-1]["directory"] = "cases/foreign/a0/evidence"
+    else:
+        proofs[-1]["directory"] = "cases/foil/a2/evidence"
+    _terminal_rank_refused(state, proofs=proofs)
+
+
+@pytest.mark.parametrize("fault", ["accepted", "rans", "mean_images", "video", "images", "processorRegistered", "closedProcessorFileRead"])
+def test_terminal_rank_scratch_refuses_mixed_native_point_and_registered_reader_families(terminal_rank_pilot, fault):
+    state = terminal_rank_pilot
+    result_path = state.root / "result.json"
+    result = json.loads(result_path.read_bytes())
+    last = result["polars"][0]["attempts"][-1]
+    if fault == "accepted":
+        last["converged"] = True
+    elif fault == "rans":
+        last["method_key"] = "openfoam.rans"
+    elif fault in ("mean_images", "video"):
+        last[fault] = dict(last["images"])
+    elif fault == "images":
+        last["images"] = {}
+    else:
+        last["metadata"] = {fault: {"source": "registered-fixture"}}
+    state.record(result_path, result)
+    _terminal_rank_refused(state)
+
+
+def test_terminal_rank_scratch_never_opens_the_preserved_next_solver(terminal_rank_pilot, monkeypatch):
+    state = terminal_rank_pilot
+    next_solver = state.root / state.preserve
+    before = _inventory_snapshot(state.root)
+    restored = state.readbacks()
+    opened = os.open
+
+    def exclude_next(name, flags, *args, **kwargs):
+        path = Path(os.fsdecode(name))
+        if not path.is_absolute():
+            parent = (Path(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}"))
+                      if kwargs.get("dir_fd") is not None else Path.cwd())
+            path = parent / path
+        assert not path.is_relative_to(next_solver), "preserved solver is outside even read-only scratch scope"
+        return opened(name, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", exclude_next)
+        plan = _terminal_rank_call(state)
+        result = _terminal_rank_call(state, plan["plan"], readbacks=restored)
+    assert result["plan"] == plan["plan"]
+    _assert_terminal_rank_effect(state, before, state.selected)
+
+
+@pytest.mark.parametrize("fault", ["target-missing", "target-symlink", "target-hardlink", "rank-symlink",
+                                  "solver-symlink", "manifest-symlink", "manifest-hardlink", "intent-symlink",
+                                  "complete-hardlink", "rank-alias", "time-alias", "global-time-alias",
+                                  "latest-rank-U", "latest-global-p", "global-proof-U", "global-proof-p"])
+def test_terminal_rank_scratch_refuses_missing_or_aliased_testimony_before_removal(terminal_rank_pilot, tmp_path, fault):
+    state = terminal_rank_pilot
+    plan = _terminal_rank_call(state)
+    last_solver = state.case / "transient_a1"
+    last = state.root / sorted(state.selected)[-1]
+    if fault == "target-missing":
+        last.unlink()
+    elif fault in {"target-symlink", "manifest-symlink", "intent-symlink"}:
+        path = (last if fault == "target-symlink" else
+                state.root / state.proofs[-1]["directory"] / "evidence_manifest.json" if fault == "manifest-symlink" else
+                state.root / "closed_progressive_sibling_files.intent.json")
+        other = state.write(tmp_path / "outside-testimony", path.read_bytes())
+        path.unlink()
+        path.symlink_to(other)
+    elif fault in {"target-hardlink", "manifest-hardlink", "complete-hardlink"}:
+        path = (last if fault == "target-hardlink" else
+                state.root / state.proofs[-1]["directory"] / "evidence_manifest.json" if fault == "manifest-hardlink" else
+                state.root / "closed_progressive_sibling_files.complete.json")
+        os.link(path, tmp_path / "outside-alias")
+    elif fault in {"rank-symlink", "solver-symlink"}:
+        path = last_solver / "processor1" if fault == "rank-symlink" else last_solver
+        other = tmp_path / "outside-tree"
+        path.rename(other)
+        path.symlink_to(other, target_is_directory=True)
+    elif fault == "rank-alias":
+        shutil.copytree(last_solver / "processor1", last_solver / "processor01")
+    elif fault in {"time-alias", "global-time-alias"}:
+        prefix = last_solver / "processor1" if fault == "time-alias" else last_solver
+        shutil.copytree(prefix / "2", prefix / "2.0")
+    else:
+        path = {"latest-rank-U": last_solver / "processor1/3/U",
+                "latest-global-p": last_solver / "3/p", "global-proof-U": last_solver / "2/U",
+                "global-proof-p": last_solver / "2/p"}[fault]
+        path.unlink()
+    outside = _inventory_snapshot(tmp_path / "outside-tree") if fault in {"rank-symlink", "solver-symlink"} else None
+    _terminal_rank_refused(state, plan["plan"], readbacks=state.readbacks())
+    if outside is not None:
+        assert _inventory_snapshot(tmp_path / "outside-tree") == outside
+
+
+@pytest.mark.parametrize("where", ["last-target", "last-manifest", "ordinary-complete", "latest-rank-U",
+                                  "latest-global-p", "global-reconstruction"])
+@pytest.mark.parametrize("fault", ["changed-bytes", "same-bytes-new-inode"])
+def test_terminal_rank_scratch_catches_races_during_real_testimony_reads(terminal_rank_pilot, monkeypatch, tmp_path, where, fault):
+    from airfoilfoam.retention import JobRetentionRefused
+
+    state = terminal_rank_pilot
+    plan = _terminal_rank_call(state)
+    restored = state.readbacks()
+    solver = state.case / "transient_a1"
+    path = {"last-target": state.root / sorted(state.selected)[-1],
+            "last-manifest": state.root / state.proofs[-1]["directory"] / "evidence_manifest.json",
+            "ordinary-complete": state.root / "closed_progressive_sibling_files.complete.json",
+            "latest-rank-U": solver / "processor1/3/U", "latest-global-p": solver / "3/p",
+            "global-reconstruction": solver / "2/U"}[where]
+    original = path.read_bytes()
+    identity = path.stat().st_dev, path.stat().st_ino
+    read, injected = os.read, []
+
+    def race(descriptor, size):
+        raw = read(descriptor, size)
+        info = os.fstat(descriptor)
+        if raw and not injected and (info.st_dev, info.st_ino) == identity:
+            injected.append(path)
+            if fault == "changed-bytes":
+                path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            else:
+                replacement = state.write(tmp_path / "replacement-testimony", original)
+                os.replace(replacement, path)
+        return raw
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", race)
+        with pytest.raises((ValueError, OSError, JobRetentionRefused)):
+            _terminal_rank_call(state, plan["plan"], readbacks=restored)
+    assert injected == [path], "exercise an actual testimony read, not an earlier unrelated refusal"
+    assert all((state.root / name).is_file() for name in state.selected)
+    for name, raw in state.selected.items():
+        if state.root / name != path:
+            assert (state.root / name).read_bytes() == raw
+    assert not any(name.name.endswith(".complete.json")
+                   for name in state.root.glob("*rank*.json"))
+
+
+@pytest.mark.parametrize("where", ["manifest", "ordinary-complete", "latest-rank-U", "registered-reader"])
+@pytest.mark.parametrize("when", ["leaf-read", "write-ahead-fsync"])
+def test_terminal_rank_scratch_rechecks_protected_testimony_after_final_leaf_read(terminal_rank_pilot, monkeypatch, where, when):
+    from airfoilfoam.retention import JobRetentionRefused
+
+    state = terminal_rank_pilot
+    preview = _terminal_rank_call(state)
+    restored = state.readbacks()
+    first = state.root / sorted(state.selected)[0]
+    identity = first.stat().st_dev, first.stat().st_ino
+    guard = {"manifest": state.root / state.proofs[-1]["directory"] / "evidence_manifest.json",
+             "ordinary-complete": state.root / "closed_progressive_sibling_files.complete.json",
+             "latest-rank-U": state.case / "transient_a1/processor1/3/U",
+             "registered-reader": state.root / "status.json"}[where]
+    read, fsync, visits, injected = os.read, os.fsync, [], []
+
+    def change_guard():
+        assert not injected
+        injected.append(guard)
+        if where == "registered-reader":
+            value = json.loads(guard.read_bytes())
+            value["processorRegistered"] = True
+            state.record(guard, value)
+        else:
+            original = guard.read_bytes()
+            guard.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+
+    def final_read(descriptor, size):
+        raw = read(descriptor, size)
+        info = os.fstat(descriptor)
+        if raw and (info.st_dev, info.st_ino) == identity:
+            visits.append(descriptor)
+            # First read: complete whole-job preflight. Second: the actual
+            # leaf's final hash, after the before-remove guard check.
+            if when == "leaf-read" and len(visits) == 2:
+                change_guard()
+        return raw
+
+    def flushed(descriptor):
+        result = fsync(descriptor)
+        if when == "write-ahead-fsync" and not injected:
+            path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+            if path == state.root / state.module._JOURNAL and os.fstat(descriptor).st_size > state.module._HEADER:
+                change_guard()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", final_read)
+        patch.setattr(os, "fsync", flushed)
+        with pytest.raises((ValueError, OSError, JobRetentionRefused)):
+            _terminal_rank_call(state, preview["plan"], readbacks=restored)
+    assert len(visits) >= 2 and injected == [guard], "reach the real final target read or durable write-ahead"
+    assert all((state.root / name).is_file() and (state.root / name).read_bytes() == raw
+               for name, raw in state.selected.items()), "a changed protected proof must stop the first unlink"
+    assert not (state.root / state.module._DONE).exists()
+
+
+def _interrupted_terminal_rank(state, monkeypatch, when):
+    from airfoilfoam.retention import JobRetentionRefused
+
+    plan = _rank_scratch_call(state)
+    restored = state.readbacks()
+    before = _inventory_snapshot(state.root)
+    real_unlink, attempted, removed = os.unlink, [], []
+    real_publish, publications = state.module._publish, []
+    journal_name = state.module._POST_JOURNAL if state.post_close else state.module._JOURNAL
+    done_name = state.module._POST_DONE if state.post_close else state.module._DONE
+
+    def interrupt_publication(descriptor, name, *args, **kwargs):
+        created = real_publish(descriptor, name, *args, **kwargs)
+        if created and ((when == "after-journal" and name == journal_name)
+                        or (when == "after-completion" and name == done_name)):
+            publications.append(name)
+            raise OSError("isolated lost worker after durable scratch publication")
+        return created
+
+    def interrupt(name, *args, **kwargs):
+        path = Path(os.fsdecode(name))
+        if kwargs.get("dir_fd") is not None:
+            path = Path(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}")) / path
+        relative = path.relative_to(state.root).as_posix() if path.is_relative_to(state.root) else None
+        if relative not in state.selected:
+            return real_unlink(name, *args, **kwargs)
+        attempted.append(relative)
+        # A durable intent must precede the very first real leaf removal.
+        added = set(_inventory_snapshot(state.root)) - set(before)
+        assert any(item.endswith(".intent.json") for item in added)
+        assert not any(item.endswith(".complete.json") for item in added)
+        if when == "before-first" or when == "before-second" and len(attempted) == 2:
+            raise OSError("isolated interrupted terminal scratch release")
+        result = real_unlink(name, *args, **kwargs)
+        removed.append(relative)
+        if when == "after-first":
+            raise OSError("isolated lost worker after real unlink")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", interrupt)
+        patch.setattr(state.module, "_publish", interrupt_publication)
+        with pytest.raises((ValueError, OSError, JobRetentionRefused)):
+            _rank_scratch_call(state, plan["plan"], readbacks=restored)
+    assert len(attempted) == {"before-first": 1, "before-second": 2, "after-first": 1,
+                              "after-journal": 0, "after-completion": len(state.selected)}[when]
+    assert len(removed) == {"before-first": 0, "before-second": 1, "after-first": 1,
+                            "after-journal": 0, "after-completion": len(state.selected)}[when]
+    assert publications == ([journal_name] if when == "after-journal" else
+                            [done_name] if when == "after-completion" else [])
+    partial = _inventory_snapshot(state.root)
+    assert set(before) - set(partial) == set(removed)
+    for name in set(before) & set(partial):
+        if stat.S_ISREG(before[name][0][2]):
+            assert before[name] == partial[name], name
+    return plan, before, removed
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
+@pytest.mark.parametrize("when", ["before-first", "before-second", "after-first", "after-journal", "after-completion"])
+def test_terminal_rank_scratch_interruption_requires_original_intent_and_fresh_replay(terminal_rank_pilot, monkeypatch, when):
+    state = terminal_rank_pilot
+    plan, before, _ = _interrupted_terminal_rank(state, monkeypatch, when)
+    _rank_scratch_refused(state, plan["plan"], readbacks=None)
+    _rank_scratch_refused(state, "0" * 64, readbacks=state.readbacks())
+    result = _rank_scratch_call(state, plan["plan"], readbacks=state.readbacks())
+    assert result["plan"] == plan["plan"]
+    assert result["state"] == "reclaimed" and result["replayed"] is True
+    assert result["remainingFiles"] == 0 and result["files"] == len(state.selected)
+    _assert_terminal_rank_effect(state, before, state.selected)
+    after = _inventory_snapshot(state.root)
+    assert _rank_scratch_call(state, plan["plan"], readbacks=state.readbacks())["plan"] == plan["plan"]
+    assert _inventory_snapshot(state.root) == after
+
+
+@pytest.mark.parametrize("terminal_rank_pilot", [{}, {"post_close": True}], indirect=True,
+                         ids=["sibling", "post-close"])
+@pytest.mark.parametrize("fault", ["rehashed-intent", "noncanonical-intent", "torn-journal", "reappeared",
+                                  "remaining-bytes", "manifest", "missing-journal", "crossed-journal",
+                                  "journal-suffix", "journal-name-bound", "journal-tag"])
+def test_terminal_rank_scratch_interrupted_replay_cannot_absorb_changed_or_unowned_state(terminal_rank_pilot, monkeypatch, fault):
+    state = terminal_rank_pilot
+    preview, before, removed = _interrupted_terminal_rank(state, monkeypatch, "before-second")
+    expected = preview["plan"]
+    intent_name = state.module._POST_INTENT if state.post_close else state.module._INTENT
+    journal_name = state.module._POST_JOURNAL if state.post_close else state.module._JOURNAL
+    done_name = state.module._POST_DONE if state.post_close else state.module._DONE
+    if fault == "rehashed-intent":
+        path = state.root / intent_name
+        value = json.loads(path.read_bytes())
+        value["payload"]["files"][-1]["sha256"] = "0" * 64
+        expected = value["plan"] = _sha(json.dumps(value["payload"], sort_keys=True, separators=(",", ":")).encode())
+        state.record(path, value)
+    elif fault == "noncanonical-intent":
+        path = state.root / intent_name
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif fault == "torn-journal":
+        path = state.root / journal_name
+        path.write_bytes(path.read_bytes()[:-1])
+    elif fault == "missing-journal":
+        (state.root / journal_name).unlink()
+    elif fault in {"crossed-journal", "journal-suffix", "journal-name-bound"}:
+        if fault == "crossed-journal":
+            destination = state.module._JOURNAL if state.post_close else state.module._POST_JOURNAL
+        elif fault == "journal-suffix":
+            destination = journal_name.removesuffix(".bin") + ".json"
+        else:
+            destination = journal_name.removesuffix(".bin") + "." + "x" * (254 - len(journal_name)) + ".bin"
+            assert len(destination) == 255
+        (state.root / journal_name).rename(state.root / destination)
+    elif fault == "journal-tag":
+        path = state.root / journal_name
+        other_tag = b"HTS1" if state.post_close else state.module._POST_JOURNAL_TAG
+        path.write_bytes(other_tag + path.read_bytes()[4:])
+    elif fault == "reappeared":
+        state.write(state.root / removed[0], state.selected[removed[0]])
+    else:
+        path = (state.root / sorted(state.selected)[-1] if fault == "remaining-bytes" else
+                state.root / state.proofs[-1]["directory"] / "evidence_manifest.json")
+        raw = path.read_bytes()
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    _rank_scratch_refused(state, expected, readbacks=state.readbacks())
+    assert not (state.root / done_name).exists()
+    assert set(before) - set(_inventory_snapshot(state.root)) == (set() if fault == "reappeared" else set(removed))
+
+
+@pytest.fixture
 def processor_release_pilot(processor_inventory_pilot):
     """Extend the real native custody journey; authority belongs to its caller.
 

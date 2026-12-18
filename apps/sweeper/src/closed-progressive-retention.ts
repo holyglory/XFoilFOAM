@@ -1,6 +1,7 @@
 import { assertOrdinaryRegisteredCustody, assertRegisteredCheckpointReleased } from "./registered-retention-owner";
 import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { EngineError } from "@aerodb/engine-client";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import {
@@ -11,7 +12,14 @@ import {
   type DB,
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import {
+  knownTerminalRankForeignOwner,
+  normalizedTerminalRankIndexExpression,
+  terminalRankInventoryIndexes,
+  terminalRankPathReaders,
+  terminalRankReferenceIndexes,
+} from "./terminal-rank-reference-contracts";
 import { configuredControlPlaneToken } from "./config";
 import {
   openProgressiveArchive,
@@ -62,7 +70,7 @@ export type VerifiedArchiveRestore = {
   manifestSha256: string; memberSetSha256: string; memberCount: number; sample: MediaFile;
 };
 type AutomaticVerification = {
-  state: "awaiting-readback" | "verified"; owner: ClosedProgressiveNativeOwner; restoreSha256: string;
+  state: "awaiting-readback" | "verified"; owner: ClosedProgressiveNativeOwner; restoreSha256: string; verifiedAt?: string;
 };
 
 export interface ClosedProgressiveReadback {
@@ -76,11 +84,18 @@ export interface ClosedProgressiveReadback {
   verifiedAt: string;
 }
 
-type PreservedSolver = { directory: string; treeSha256: string; entries: number; files: number;
-  byteSize: number; allocatedBytes: number; sample: MediaFile;
-  linkedContinuation?: {jobId: string; caseSlug: string; sharedFiles: number; otherLinks: number; pathSetSha256: string} };
+type PreservedTree = { directory: string; treeSha256: string; entries: number; files: number;
+  byteSize: number; allocatedBytes: number };
+type PreservedSolver = PreservedTree & {
+  linkedContinuation?: {jobId: string; caseSlug: string; sharedFiles: number; otherLinks: number; pathSetSha256: string};
+} & ({ sample: MediaFile; startupWitness?: never; startupCase?: never } |
+     { sample?: never; startupWitness: MediaFile; startupCase?: PreservedTree });
+
+/** Present only for the explicitly signed standalone startup preservation path. */
+export type ClosedProgressiveReclaimScope = { startupOnly: true };
 
 export interface ClosedProgressiveReclaimResponse {
+  startupOnly?: true;
   nativeOwner?: ClosedProgressiveNativeOwner;
   preservedSolver?: PreservedSolver;
   job_id: string;
@@ -102,6 +117,33 @@ export interface ClosedProgressiveReclaimResponse {
   files: number;
 }
 
+/** A separate native plan; it never replaces ordinary working-file custody. */
+export interface ClosedTerminalRankScratchResponse extends Omit<ClosedProgressiveReclaimResponse, "preservedSolver" | "startupOnly"> {
+  version: 1;
+  purpose: "closed-hz-terminal-rank-scratch-v1";
+  status: "planned" | "reclaimed";
+  preservedSolver: { directory: string };
+  rankScratchPaths: string[];
+  workingPathsSha256: string;
+  plannedAllocatedBytes: number;
+  remainingFiles: number;
+  unlinkedAllocatedBytesThisRun?: number;
+}
+
+/** A post-close rank plan consumes only the completed ordinary retention
+ * receipt. It never owns a preserved solver or changes that receipt. */
+export interface ClosedPostCloseRankScratchResponse extends Omit<ClosedProgressiveReclaimResponse, "preservedSolver"> {
+  version: 2;
+  purpose: "closed-hz-post-close-rank-scratch-v1";
+  status: "planned" | "reclaimed";
+  ordinaryPlanSha256: string;
+  rankScratchPaths: string[];
+  workingPathsSha256: string;
+  plannedAllocatedBytes: number;
+  remainingFiles: number;
+  unlinkedAllocatedBytesThisRun?: number;
+}
+
 export interface ClosedProgressiveBackend {
   restoreArchive?(job: string, manifest: ClosedProgressiveManifest, remote: ProgressiveEvidenceCustodyReceipt["remote"],
                   body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<VerifiedArchiveRestore>;
@@ -111,7 +153,22 @@ export interface ClosedProgressiveBackend {
     expectedPlan?: string,
     readbacks?: ClosedProgressiveReadback[],
     signal?: AbortSignal,
+    scope?: ClosedProgressiveReclaimScope,
   ): Promise<ClosedProgressiveReclaimResponse>;
+  reclaimClosedTerminalRankScratch?(
+    jobId: string,
+    manifests: ClosedProgressiveManifest[],
+    expectedPlan?: string,
+    readbacks?: ClosedProgressiveReadback[],
+    signal?: AbortSignal,
+  ): Promise<ClosedTerminalRankScratchResponse>;
+  reclaimClosedPostCloseRankScratch?(
+    jobId: string,
+    manifests: ClosedProgressiveManifest[],
+    expectedPlan?: string,
+    readbacks?: ClosedProgressiveReadback[],
+    signal?: AbortSignal,
+  ): Promise<ClosedPostCloseRankScratchResponse>;
 }
 
 type KeptImage = {
@@ -509,17 +566,44 @@ async function assertClosedContinuation(db: DB, parent: string, directory: strin
   if (rows.length !== 1) throw Error("The named linked continuation is busy or does not own this exact saved case");
 }
 
-async function checkPreservedSolver(id: string, directory: string, plan: ClosedProgressiveReclaimResponse, signal: AbortSignal) {
+function checkStartupScope(value: { startupOnly?: true }, startupOnly: boolean) {
+  if (startupOnly ? value.startupOnly !== true : "startupOnly" in value)
+    throw Error("Native startup-only scope differs from the explicit operation");
+}
+
+async function checkPreservedSolver(id: string, directory: string, plan: ClosedProgressiveReclaimResponse, signal: AbortSignal,
+  startupOnly = false) {
   const kept = plan.preservedSolver;
-  const sample = kept?.sample;
+  const sample = startupOnly ? kept?.startupWitness : kept?.sample;
   if (!kept || kept.directory !== directory || !/^[a-f0-9]{64}$/.test(kept.treeSha256) ||
       ![kept.entries, kept.files, kept.byteSize, kept.allocatedBytes].every(n => Number.isSafeInteger(n) && n >= 0) ||
       !kept.files || kept.entries < kept.files || !sample || !sample.path.startsWith(directory + "/") ||
-      sample.path.split("/").some(c => !c || c === "." || c === "..") || !/\/postProcessing\/.*\/(?:coefficient|forceCoeffs)(?:_[0-9]+)?\.dat$/.test(sample.path) ||
+      sample.path.split("/").some(c => !c || c === "." || c === "..") ||
+      (startupOnly ? "sample" in kept || kept.linkedContinuation !== undefined ||
+        sample.path !== directory + "/pressure-initialization.json" || sample.byteSize > 65536 ||
+        Object.keys(sample).sort().join(",") !== "byteSize,path,sha256" :
+        "startupWitness" in kept || "startupCase" in kept ||
+        !/\/postProcessing\/.*\/(?:coefficient|forceCoeffs)(?:_[0-9]+)?\.dat$/.test(sample.path)) ||
       !Number.isSafeInteger(sample.byteSize) || sample.byteSize <= 0 || sample.byteSize > kept.byteSize ||
       !/^[a-f0-9]{64}$/.test(sample.sha256) || !Array.isArray(plan.workingPaths) ||
       plan.workingPaths.some(p => p === directory || p.startsWith(directory + "/")))
     throw Error("Unreported solver or signed sibling path inventory differs");
+  if (startupOnly) {
+    if (!Number.isSafeInteger(plan.plannedAllocatedBytes) || plan.plannedAllocatedBytes! < 0)
+      throw Error("Startup sibling plan lacks its measured allocation");
+    const adjacent = directory.replace(/\/transient_a([0-9]+)$/, "/a$1");
+    const retainedCase = kept.startupCase;
+    if ("startupCase" in kept && (!retainedCase || retainedCase.directory !== adjacent ||
+        !/^[a-f0-9]{64}$/.test(retainedCase.treeSha256) ||
+        ![retainedCase.entries, retainedCase.files, retainedCase.byteSize, retainedCase.allocatedBytes]
+          .every(n => Number.isSafeInteger(n) && n >= 0) || retainedCase.entries < retainedCase.files ||
+        Object.keys(retainedCase).sort().join(",") !== "allocatedBytes,byteSize,directory,entries,files,treeSha256"))
+      throw Error("Unreported startup case tree differs from the named solver");
+    const protectedPaths = [directory, ...(retainedCase ? [adjacent] : [])];
+    if (plan.workingPaths!.some(p => protectedPaths.some(prefix =>
+        p === prefix || p.startsWith(prefix + "/") || prefix.startsWith(p + "/"))))
+      throw Error("Unreported startup tree overlaps the signed sibling path inventory");
+  }
   const path = sample.path.split("/").map(encodeURIComponent).join("/");
   const engine = process.env.ENGINE_URL ?? "http://api:8000";
   await readStoredFile(new URL(`/jobs/${id}/files/${path}`, engine), sample, signal, "");
@@ -597,6 +681,22 @@ async function registeredTerminalPromise(db: DB, id: string, signal?: AbortSigna
 }
 
 const LIVE = sql`('pending','submitted','running','ingesting')`;
+
+/** The retention eligibility proof includes the checkpoint custody predicate,
+ * whose join graph has grown beyond the useful JIT/planner search budget. Keep
+ * these controls local to the proof transaction so the statement deadline and
+ * the caller's session settings remain unchanged. */
+async function setClosedRetentionPlanningLimits(db: DB, timeoutMs: number, lockTimeout = true) {
+  const lock = lockTimeout ? sql`set_config('lock_timeout','500ms',true),` : sql``;
+  await db.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),${lock}
+    set_config('jit','off',true),set_config('join_collapse_limit','1',true),set_config('from_collapse_limit','1',true)`);
+}
+
+function closedFileReceipt(historical = false, preserveSolver?: string) {
+  const key = preserveSolver ? "closedProgressiveSiblingFiles" : historical ? "historicalRawFiles" : "closedProgressiveFiles";
+  return sql`j.strip_report->${key}::text`;
+}
+
 function eligible(
   now: Date,
   ageMs: number,
@@ -607,10 +707,7 @@ function eligible(
   hubStop?: RegisteredStop,
   verifyingApplied = false,
 ) {
-  const receiptKey = preserveSolver ? "closedProgressiveSiblingFiles" : historical
-    ? "historicalRawFiles"
-    : "closedProgressiveFiles";
-  const saved = sql`j.strip_report->${receiptKey}::text`;
+  const saved = closedFileReceipt(historical, preserveSolver);
   return sql`j.status IN ('done','failed','cancelled') AND j.engine_job_id=j.id::text
     AND j.request_payload ? 'remoteProgressiveExecution'
     ${preserveSolver ? sql`AND j.status='cancelled' AND (j.strip_report->'closedProgressiveFiles'->>'complete') IS DISTINCT FROM 'true'
@@ -1087,7 +1184,7 @@ async function proofs(
 }
 
 function checkReceipt(
-  r: ClosedProgressiveReclaimResponse,
+  r: Omit<ClosedProgressiveReclaimResponse, "preservedSolver">,
   id: string,
   state: "planned" | "reclaimed",
 ) {
@@ -1097,6 +1194,11 @@ function checkReceipt(
     r.bytes < 0 ||
     !Number.isSafeInteger(r.files) ||
     r.files < 0 ||
+    (r.replayed !== undefined && typeof r.replayed !== "boolean") ||
+    (r.plannedAllocatedBytes !== undefined && (!Number.isSafeInteger(r.plannedAllocatedBytes) || r.plannedAllocatedBytes < 0)) ||
+    (r.allocation != null && (!Number.isSafeInteger(r.allocation.fileAllocatedBytes) || r.allocation.fileAllocatedBytes < 0 ||
+      (r.allocation.netAttributedAllocatedBytes !== undefined && !Number.isSafeInteger(r.allocation.netAttributedAllocatedBytes)) ||
+      (r.allocation.filesystemFreeDelta !== undefined && !Number.isSafeInteger(r.allocation.filesystemFreeDelta)))) ||
     !(
       (r.state === state &&
         typeof r.plan === "string" &&
@@ -1112,29 +1214,81 @@ type CompletedScientificIdentity = {
   media?: string; complete: boolean; files: number; bytes: number;
 };
 
+type CompletedSiblingScientificIdentity = {
+  plan: string; scientific: string; media: string; complete: true; files: number; bytes: number;
+  preservedSolver: PreservedSolver;
+  registeredTerminalPromise?: RegisteredStop;
+  registeredTerminalPromiseSha256?: string;
+};
+
+type CompletedScientificProof =
+  | { kind: "automatic"; identity: CompletedScientificIdentity }
+  | { kind: "signed-sibling"; identity: CompletedSiblingScientificIdentity };
+
+function sameScientificPointInventory(current: ScientificPoint[], replayed: ScientificPoint[], allowRecoveredPayload = false) {
+  if (canonicalAnalysisJson(current) === canonicalAnalysisJson(replayed)) return true;
+  if (!allowRecoveredPayload || current.length !== replayed.length ||
+      !current.some((point, index) => point.payloadSha256 !== replayed[index]?.payloadSha256))
+    return false;
+  const withoutPayload = (points: ScientificPoint[]) =>
+    points.map(({payloadSha256: _payload, ...point}) => point);
+  return canonicalAnalysisJson(withoutPayload(current)) === canonicalAnalysisJson(withoutPayload(replayed));
+}
+
+function isClosedProgressiveNativeOwner(value: unknown): value is ClosedProgressiveNativeOwner {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const owner = value as Record<string, unknown>;
+  return ["jobs", "job", "lock"].every(key => Array.isArray(owner[key]) &&
+    (owner[key] as unknown[]).length === 2 && (owner[key] as unknown[]).every(part => typeof part === "string"));
+}
+
 /** Recover only the payload identities that changed after this exact removal receipt.
  * Resolve full and packed native proofs before checking their owners and fingerprints. */
 async function completedScientificPoints(
-  db: DB, id: string, instance: string, points: ScientificPoint[], expected: CompletedScientificIdentity,
+  db: DB, id: string, instance: string, points: ScientificPoint[], proof: CompletedScientificProof,
 ) {
+  const expected = proof.identity;
+  const automaticIdentity = proof.kind === "automatic" ? proof.identity : undefined;
+  const siblingIdentity = proof.kind === "signed-sibling" ? proof.identity : undefined;
   const requested = sql.join(points.map((p, ordinal) => sql`(${ordinal}::int,${p.attemptId}::uuid,
     ${p.resultId}::uuid,${p.pointSignature}::text,${p.canonicalAttemptId}::uuid,
     ${p.canonicalResultId}::uuid,${p.payloadSha256}::text)`), sql`,`);
-  const rows = await db.execute<{ attempt: string; source: string; pin: string }>(sql`
-    WITH requested(ordinal,attempt,result,point,hub_attempt,hub_result,payload) AS (VALUES ${requested}),
-    receipt AS MATERIALIZED (
-      SELECT j.id,j.request_payload,j.strip_report->'closedProgressiveFiles' AS saved
+  const receipt = proof.kind === "automatic"
+    ? sql`SELECT j.id,j.request_payload,j.strip_report->'closedProgressiveFiles' AS saved
       FROM sim_jobs j WHERE j.id=${id}::uuid AND j.stripped_at IS NULL
         AND j.strip_report->'closedProgressiveFiles' @> jsonb_build_object(
           'outcome','duplicate-files','complete',${expected.complete}::boolean,
           'planSha256',${expected.plan}::text,'scientificSha256',${expected.scientific}::text,
           'files',${expected.files}::int,'bytes',${expected.bytes}::bigint,'verifiedArchives',${points.length}::int,
           'automaticVerification',jsonb_build_object('state',${expected.complete ? "verified" : "awaiting-readback"}::text,
-            'owner',${JSON.stringify(expected.owner)}::jsonb,'restoreSha256',${expected.restore}::text))
-        AND j.strip_report#>'{closedProgressiveFiles,automaticVerification,owner}'=${JSON.stringify(expected.owner)}::jsonb
+            'owner',${JSON.stringify(automaticIdentity!.owner)}::jsonb,'restoreSha256',${automaticIdentity!.restore}::text))
+        AND j.strip_report#>'{closedProgressiveFiles,automaticVerification,owner}'=${JSON.stringify(automaticIdentity!.owner)}::jsonb
         AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' IS NOT DISTINCT FROM ${expected.media ?? null}::text
-        AND jsonb_typeof(j.strip_report#>'{closedProgressiveFiles,checkedAt}')='string'
-    ), events AS MATERIALIZED (
+        AND jsonb_typeof(j.strip_report#>'{closedProgressiveFiles,checkedAt}')='string'`
+    : sql`SELECT j.id,j.request_payload,j.strip_report->'closedProgressiveSiblingFiles' AS saved
+      FROM sim_jobs j WHERE j.id=${id}::uuid AND j.stripped_at IS NULL
+        AND j.strip_report->'closedProgressiveSiblingFiles' @> jsonb_build_object(
+          'outcome','signed-sibling-working-files','complete',true,
+          'planSha256',${expected.plan}::text,'scientificSha256',${expected.scientific}::text,
+          'files',${expected.files}::int,'bytes',${expected.bytes}::bigint,'verifiedArchives',${points.length}::int,
+          'mediaSha256',${siblingIdentity!.media}::text,
+          'preservedSolver',${JSON.stringify(siblingIdentity!.preservedSolver)}::jsonb)
+        AND j.strip_report#>'{closedProgressiveSiblingFiles,preservedSolver}'=${JSON.stringify(siblingIdentity!.preservedSolver)}::jsonb
+        ${siblingIdentity!.registeredTerminalPromise
+          ? sql`AND j.strip_report#>'{closedProgressiveSiblingFiles,registeredTerminalPromise}'=${JSON.stringify(siblingIdentity!.registeredTerminalPromise)}::jsonb
+            AND j.strip_report#>>'{closedProgressiveSiblingFiles,registeredTerminalPromiseSha256}'=${siblingIdentity!.registeredTerminalPromiseSha256!}`
+          : sql`AND NOT (j.strip_report->'closedProgressiveSiblingFiles' ? 'registeredTerminalPromise')
+            AND NOT (j.strip_report->'closedProgressiveSiblingFiles' ? 'registeredTerminalPromiseSha256')`}
+        AND jsonb_typeof(j.strip_report#>'{closedProgressiveSiblingFiles,checkedAt}')='string'`;
+  const signedStopScope = siblingIdentity?.registeredTerminalPromise
+    ? sql`AND e.verification#>'{dependencies,workerScope}' @> jsonb_build_object(
+        'assignment',${siblingIdentity.registeredTerminalPromise.assignmentSignature}::text,
+        'stopSequence',${siblingIdentity.registeredTerminalPromise.receivedSequence}::bigint,
+        'stopReport',${siblingIdentity.registeredTerminalPromise.stoppedReportSignature}::text)`
+    : sql``;
+  const rows = await db.execute<{ attempt: string; source: string; pin: string }>(sql`
+    WITH requested(ordinal,attempt,result,point,hub_attempt,hub_result,payload) AS (VALUES ${requested}),
+    receipt AS MATERIALIZED (${receipt}), events AS MATERIALIZED (
       SELECT e.* FROM requested q JOIN result_attempts a ON a.id=q.attempt
       JOIN receipt r ON r.id=a.sim_job_id
       JOIN attempt_evidence_read_events e ON e.id=a.evidence_storage_event_id
@@ -1142,7 +1296,9 @@ async function completedScientificPoints(
         AND e.created_at>(r.saved->>'checkedAt')::timestamptz
     ), projections AS MATERIALIZED (
       SELECT p.* FROM requested q JOIN result_attempts a ON a.id=q.attempt
+      JOIN receipt r ON r.id=a.sim_job_id
       JOIN attempt_evidence_read_projections p ON p.result_attempt_id=a.id AND p.archive_id=a.evidence_archive_id
+        AND p.created_at>(r.saved->>'checkedAt')::timestamptz
     )
     SELECT a.id AS attempt,ar.source_sha256 AS source,
       encode(sha256(convert_to(jsonb_build_array(r.saved,ar,e.id,e.created_at,e.app_readback_at,
@@ -1191,6 +1347,7 @@ async function completedScientificPoints(
       AND e.verification#>>'{dependencies,workerScope,selectionSha256}' ~ '^[a-f0-9]{64}$'
       AND e.verification#>'{dependencies,workerScope,storageOnly}'=h.receipt->'storageOnly'
       AND jsonb_typeof(h.receipt->'storageOnly')='boolean'
+      ${signedStopScope}
       AND EXISTS(SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=r.id AND w.acknowledged_at IS NOT NULL
         AND to_jsonb(w.sequence)=e.verification#>'{dependencies,workerScope,sequence}' AND w.sequence=h.sequence
         AND w.content_signature=e.verification#>>'{dependencies,workerScope,report}'
@@ -1202,6 +1359,9 @@ async function completedScientificPoints(
         AND w.assignment_signature=e.verification#>>'{dependencies,workerScope,assignment}')
       AND NOT EXISTS(SELECT FROM progressive_cfd_evidence cf WHERE cf.result_attempt_id=a.id)
     ORDER BY q.ordinal`);
+  // A receipt may contain a mixed read: some points were compacted before the
+  // receipt and some afterwards. Every returned replacement is exact; the
+  // caller's complete scientific digest rejects any unmatched changed point.
   if (!rows.length || new Set(rows.map(r => r.attempt)).size !== rows.length)
     throw Error("Scientific point evidence differs from the pinned proof");
   const replacements = new Map(rows.map(r => [r.attempt, r.source]));
@@ -1227,23 +1387,21 @@ async function record(
   preserved?: PreservedSolver,
   hubStop?: RegisteredStop,
   automatic?: AutomaticVerification,
+  startupOnly?: true,
 ) {
   const field = preserved ? "closedProgressiveSiblingFiles" : historical ? "historicalRawFiles" : "closedProgressiveFiles";
   await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(coalesce(strip_report,'{}'::jsonb),ARRAY[${field}::text],
     jsonb_build_object('checkedAt',clock_timestamp(),'complete',${complete}::boolean,'retryAfter',CASE WHEN ${complete || Boolean(automatic)}::boolean THEN NULL ELSE clock_timestamp()+interval '5 minutes' END,'outcome',${outcome}::text,'bytes',${bytes}::bigint,'files',${files}::int,'planSha256',${planSha256}::text,'verifiedArchives',${verifiedArchives}::int,'scientificSha256',${scientificSha256}::text,'allocation',${JSON.stringify(allocation ?? null)}::jsonb)
     || ${mediaSha256 ? sql`jsonb_build_object('mediaSha256',${mediaSha256}::text)` : sql`'{}'::jsonb`}
     || ${preserved ? sql`jsonb_build_object('preservedSolver',${JSON.stringify(preserved)}::jsonb)` : sql`'{}'::jsonb`}
+    || ${startupOnly ? sql`jsonb_build_object('startupOnly',true)` : sql`'{}'::jsonb`}
     || ${hubStop ? sql`jsonb_build_object('registeredTerminalPromise',${JSON.stringify(hubStop)}::jsonb,'registeredTerminalPromiseSha256',${terminalPromiseSha256(hubStop)}::text)` : sql`'{}'::jsonb`}
     || ${automatic ? sql`jsonb_build_object('automaticVerification',${JSON.stringify(automatic)}::jsonb)` : sql`'{}'::jsonb`})
     WHERE id=${id}::uuid AND (${historical} OR stripped_at IS NULL) AND (strip_report->${field}::text)->>'complete' IS DISTINCT FROM 'true'
       AND (strip_report->${field}::text)#>>'{automaticVerification,state}' IS DISTINCT FROM 'awaiting-readback'`);
 }
 
-export async function closedProgressiveJob(
-  db: DB,
-  engine: ClosedProgressiveBackend,
-  id: string,
-  options: {
+type ClosedProgressiveOptions = {
     now: Date;
     ageMs: number;
     timeoutMs: number;
@@ -1258,12 +1416,1084 @@ export async function closedProgressiveJob(
     keepMedia?: boolean;
     historicalRaw?: boolean;
     preserveSolver?: string;
+    startupOnly?: boolean;
+    terminalRanks?: boolean;
+    postCloseRanks?: boolean;
+    ordinaryPlan?: string;
+    standaloneSibling?: boolean;
     linkedContinuation?: string;
     expectedMediaSha256?: string;
     expectedPlan?: string;
     signal?: AbortSignal;
-  },
+};
+
+function matchesEvidencePins(options: ClosedProgressiveOptions, saved: {scientificSha256?: unknown; mediaSha256?: unknown}) {
+  return (options.expectedScientificSha256 === undefined || options.expectedScientificSha256 === saved.scientificSha256) &&
+    (options.expectedMediaSha256 === undefined || options.expectedMediaSha256 === saved.mediaSha256);
+}
+
+function isSha256(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function hasSiblingIdentity(value: object) {
+  return ["terminalRanks", "siblingPlanSha256", "preservedSolver", "linkedContinuation", "registeredTerminalPromise",
+    "registeredTerminalPromiseSha256"].some(key => Object.hasOwn(value, key));
+}
+
+function hasPostCloseIdentity(value: object) {
+  return Object.hasOwn(value, "postCloseRanks") || Object.hasOwn(value, "ordinaryPlanSha256") || Object.hasOwn(value, "workingReadSha256");
+}
+
+type CompletedSiblingFiles = {
+  startupOnly?: true;
+  allocation?: ClosedProgressiveReclaimResponse["allocation"];
+  complete: true; outcome: string; planSha256: string; scientificSha256: string; mediaSha256: string;
+  files: number; bytes: number; verifiedArchives: number; preservedSolver: PreservedSolver;
+  registeredTerminalPromise?: RegisteredStop; registeredTerminalPromiseSha256?: string;
+};
+type TerminalRankJobResult = {
+  terminalRanks: true; siblingPlanSha256: string; plan: ClosedTerminalRankScratchResponse;
+  points: ScientificPoint[]; readbacks: ClosedProgressiveReadback[];
+  scientificSha256: string; mediaSha256: string; keptMediaRows: KeptImage[];
+  registeredTerminalPromise?: RegisteredStop; registeredTerminalPromiseSha256?: string;
+  allocation?: ClosedProgressiveReclaimResponse["allocation"]; settled: boolean;
+};
+
+type PostCloseRankJobResult = {
+  postCloseRanks: true; ordinaryPlanSha256: string; plan: ClosedPostCloseRankScratchResponse;
+  points: ScientificPoint[]; readbacks: ClosedProgressiveReadback[];
+  scientificSha256: string; mediaSha256: string; keptMediaRows: KeptImage[];
+  allocation?: ClosedProgressiveReclaimResponse["allocation"]; settled: boolean;
+};
+
+function checkTerminalRankPlan(plan: ClosedTerminalRankScratchResponse, id: string, directory: string,
+  manifests: ClosedProgressiveManifest[], state: "planned" | "reclaimed") {
+  checkReceipt(plan, id, state);
+  const solvers = new Set(manifests.map(m => m.directory.replace(/\/a([0-9]+)\/evidence$/, "/transient_a$1")));
+  if ("startupOnly" in plan || plan.version !== 1 || plan.purpose !== "closed-hz-terminal-rank-scratch-v1" || plan.status !== state ||
+      plan.state !== state || typeof plan.replayed !== "boolean" || hasPostCloseIdentity(plan) ||
+      !plan.files || !plan.bytes || plan.files > 100_000 ||
+      canonicalAnalysisJson(plan.preservedSolver) !== canonicalAnalysisJson({directory}) ||
+      !/^[a-f0-9]{64}$/.test(plan.workingPathsSha256) ||
+      !Number.isSafeInteger(plan.plannedAllocatedBytes) || plan.plannedAllocatedBytes < 0 ||
+      !Number.isSafeInteger(plan.remainingFiles) || plan.remainingFiles < 0 || plan.remainingFiles > plan.files ||
+      !Array.isArray(plan.rankScratchPaths) || !plan.rankScratchPaths.length || plan.rankScratchPaths.length > manifests.length * 16 ||
+      (plan.unlinkedAllocatedBytesThisRun !== undefined && (!Number.isSafeInteger(plan.unlinkedAllocatedBytesThisRun) ||
+        plan.unlinkedAllocatedBytesThisRun < 0 || plan.unlinkedAllocatedBytesThisRun > plan.plannedAllocatedBytes)))
+    throw Error("Invalid terminal-rank scratch plan");
+  let previous = "";
+  for (const prefix of plan.rankScratchPaths) {
+    const match = typeof prefix === "string" && /^(cases\/[A-Za-z0-9_.-]+\/transient_a(?:0|[1-9][0-9]*))\/processor(0|[1-9][0-9]?)\/$/.exec(prefix);
+    if (!match || prefix <= previous || !solvers.has(match[1]!) || match[1] === directory || Number(match[2]) >= 16)
+      throw Error("Terminal-rank paths differ from the signed ordinary siblings");
+    previous = prefix;
+  }
+  if (plan.workingPaths !== undefined) {
+    if (!Array.isArray(plan.workingPaths) || plan.workingPaths.length !== plan.files || plan.files > 128)
+      throw Error("Incomplete terminal-rank path projection");
+    previous = "";
+    for (const path of plan.workingPaths) {
+      if (typeof path !== "string" || path <= previous || path.includes("\\") ||
+          path.split("/").some(p => !p || p === "." || p === "..") ||
+          !plan.rankScratchPaths.some(prefix => path.startsWith(prefix)))
+        throw Error("Invalid terminal-rank working path");
+      previous = path;
+    }
+    if (createHash("sha256").update(JSON.stringify(plan.workingPaths)).digest("hex") !== plan.workingPathsSha256)
+      throw Error("Terminal-rank path digest differs");
+  } else if (plan.files <= 128) {
+    throw Error("Small terminal-rank plan omitted its exact paths");
+  }
+  if (state === "reclaimed" && plan.remainingFiles !== 0)
+    throw Error("Terminal-rank removal is incomplete");
+}
+
+function checkPostCloseRankPlan(plan: ClosedPostCloseRankScratchResponse, id: string,
+  ordinaryPlan: string, manifests: ClosedProgressiveManifest[], state: "planned" | "reclaimed") {
+  checkReceipt(plan, id, state);
+  const solvers = new Set(manifests.map(m => m.directory.replace(/\/a([0-9]+)\/evidence$/, "/transient_a$1")));
+  if (plan.version !== 2 || plan.purpose !== "closed-hz-post-close-rank-scratch-v1" || plan.status !== state ||
+      plan.state !== state || typeof plan.replayed !== "boolean" || plan.ordinaryPlanSha256 !== ordinaryPlan ||
+      !/^[a-f0-9]{64}$/.test(plan.ordinaryPlanSha256) ||
+      hasSiblingIdentity(plan) ||
+      !Number.isSafeInteger(plan.files) || plan.files < 0 || plan.files > 100_000 ||
+      !Number.isSafeInteger(plan.bytes) || plan.bytes < 0 ||
+      !/^[a-f0-9]{64}$/.test(plan.workingPathsSha256) ||
+      !Number.isSafeInteger(plan.plannedAllocatedBytes) || plan.plannedAllocatedBytes < 0 ||
+      !Number.isSafeInteger(plan.remainingFiles) || plan.remainingFiles < 0 || plan.remainingFiles > plan.files ||
+      !Array.isArray(plan.rankScratchPaths) || plan.rankScratchPaths.length > manifests.length * 16 ||
+      (plan.unlinkedAllocatedBytesThisRun !== undefined && (!Number.isSafeInteger(plan.unlinkedAllocatedBytesThisRun) ||
+        plan.unlinkedAllocatedBytesThisRun < 0 || plan.unlinkedAllocatedBytesThisRun > plan.plannedAllocatedBytes)))
+    throw Error("Invalid post-close rank scratch plan");
+  let previous = "";
+  for (const prefix of plan.rankScratchPaths) {
+    const match = typeof prefix === "string" && /^(cases\/[A-Za-z0-9_.-]+\/transient_a(?:0|[1-9][0-9]*))\/processor(0|[1-9][0-9]?)\/$/.exec(prefix);
+    if (!match || prefix <= previous || !solvers.has(match[1]!) || Number(match[2]) >= 16)
+      throw Error("Post-close rank paths differ from the signed ordinary URANS family");
+    previous = prefix;
+  }
+  if (plan.workingPaths !== undefined) {
+    if (!Array.isArray(plan.workingPaths) || plan.workingPaths.length !== plan.files || plan.files > 128)
+      throw Error("Incomplete post-close rank path projection");
+    previous = "";
+    for (const path of plan.workingPaths) {
+      if (typeof path !== "string" || path <= previous || path.includes("\\") ||
+          path.split("/").some(p => !p || p === "." || p === "..") ||
+          !plan.rankScratchPaths.some(prefix => path.startsWith(prefix)))
+        throw Error("Invalid post-close rank working path");
+      previous = path;
+    }
+    if (createHash("sha256").update(JSON.stringify(plan.workingPaths)).digest("hex") !== plan.workingPathsSha256)
+      throw Error("Post-close rank path digest differs");
+  } else if (plan.files <= 128) {
+    throw Error("Small post-close rank plan omitted its exact paths");
+  }
+  if (state === "reclaimed" && plan.remainingFiles !== 0)
+    throw Error("Post-close rank removal is incomplete");
+}
+
+type RankReferenceArm = { where: SQL; index?: string; predicate?: string; wholeInventory?: boolean };
+type RankReferenceRow = Record<string, unknown>;
+
+/** These are proof budgets, never truncation/acceptance limits. A missing
+ * reverse index may be checked on a small relation, but never by searching a
+ * large relation and hoping its WHERE/LIMIT will stop the scan. Count a bounded
+ * raw prefix BEFORE evaluating any unindexed predicate or fetching TOAST data.
+ * Foreign registrations and noncanonical paths have their own narrow partial
+ * indexes. An absent/invalid/different index still requires a proven-small
+ * relation; neither LIMIT after a JSON predicate nor a timeout is a proof.
+ */
+function terminalRankReferenceReader(db: DB, lock: boolean) {
+  const limit = 4096, byteLimit = 16 * 1024 * 1024;
+  const catalogs = new Map<string, Array<{ name: string; key: string; predicate: string | null }>>();
+  let totalRows = 0, totalBytes = 0;
+  // Preserve string literals (including regexes, escapes and JSON paths).
+  // These contracts use only scalar expressions and associative OR predicates;
+  // no arbitrary predicate is allowed to borrow a partial index's proof.
+  const normalized = normalizedTerminalRankIndexExpression;
+  const small = async (table: string) => {
+    const [count] = await db.execute(sql`SELECT count(*)::int AS n FROM
+      (SELECT 1 FROM ${sql.identifier(table)} LIMIT ${limit + 1}) bounded_rank_catalog`);
+    const n = Number(count?.n);
+    if (!Number.isSafeInteger(n) || n < 0 || n > limit)
+      throw Error(`Terminal-rank references cannot be proved within bounds: ${table} needs a reverse index for this read contract`);
+  };
+  return async (table: string, fields: Record<string, SQL>, arms: RankReferenceArm[], hold = lock) => {
+    if (!arms.length) return [] as RankReferenceRow[];
+    let indexes = catalogs.get(table);
+    if (!indexes) {
+      indexes = await db.execute<{ name: string; key: string; predicate: string | null }>(sql`SELECT c.relname AS name,
+        pg_get_indexdef(i.indexrelid,1,true) AS key,pg_get_expr(i.indpred,i.indrelid) AS predicate
+        FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_am am ON am.oid=c.relam
+        WHERE i.indrelid=to_regclass(format('%I',${table}::text)) AND i.indisvalid AND i.indisready AND i.indislive AND am.amname='btree'`);
+      catalogs.set(table, indexes);
+    }
+    const matches = (arm: RankReferenceArm) => indexes!.filter(index => arm.index &&
+      normalized(index.key) === normalized(arm.index) &&
+      (arm.predicate !== undefined
+        ? index.predicate !== null && normalized(index.predicate) === normalized(arm.predicate)
+        : index.predicate === null || normalized(index.predicate) === normalized(arm.index + " IS NOT NULL")));
+    let boundedRelation = arms.some(arm => !matches(arm).length);
+    if (boundedRelation) await small(table);
+    const identify = async () => {
+      const found = new Map<string, number>();
+      for (const arm of arms) {
+        // Request the reviewed key's order so a complete partial inventory can
+        // stream from its index to LIMIT. An unordered read can instead choose
+        // a filtered heap/bitmap path even when that index is present. The plan
+        // check below still has to prove the actual access path in full.
+        const query = sql`SELECT r.ctid::text AS tid,
+          (${sql.join(Object.values(fields).map(field => sql`coalesce(pg_column_size(${field}),0)::float8`), sql` + `)}) AS bytes
+          FROM ${sql.identifier(table)} r WHERE ${arm.where}
+          ${arm.index ? sql`ORDER BY ${sql.raw(arm.index)}` : sql``} LIMIT ${limit + 1}`;
+        if (!boundedRelation) {
+          // A valid index's existence is not proof that this query uses it.
+          // In particular a PK scan with a JSON Filter or a complete bitmap
+          // construction would visit unbounded unrelated rows before LIMIT.
+          const [planned] = await db.execute(sql`EXPLAIN (FORMAT JSON) ${query}`);
+          const plan = (planned?.["QUERY PLAN"] as Array<{Plan?: Record<string,unknown>}> | undefined)?.[0]?.Plan;
+          const allowed = new Set(matches(arm).map(index => index.name));
+          // Only a whole, exact partial inventory can stream without a search
+          // condition. Even a partial jobs/ path index needs the job equality.
+          const scan = plan?.["Node Type"] === "Limit" && Array.isArray(plan.Plans) && plan.Plans.length === 1
+            ? plan.Plans[0] as Record<string,unknown> | undefined : undefined;
+          if (!scan || (scan["Node Type"] !== "Index Scan" && scan["Node Type"] !== "Index Only Scan") ||
+              scan["Relation Name"] !== table || !allowed.has(String(scan["Index Name"])) ||
+              scan.Filter !== undefined || scan.Plans !== undefined ||
+              (!arm.wholeInventory && (typeof scan["Index Cond"] !== "string" || !scan["Index Cond"].trim()))) {
+            await small(table);
+            boundedRelation = true;
+          }
+        }
+        const rows = await db.execute(query);
+        for (const row of rows) found.set(String(row.tid), Number(row.bytes));
+        if (rows.length > limit || found.size > limit)
+          throw Error(`Terminal-rank references exceed the bounded ${table} inventory`);
+      }
+      return found;
+    };
+    const found = await identify();
+    const storedBytes = [...found.values()].reduce((sum, size) => sum + size, 0);
+    if (!Number.isSafeInteger(storedBytes) || storedBytes > byteLimit)
+      throw Error(`Terminal-rank references exceed the bounded ${table} path evidence budget`);
+    if (!found.size) return [] as RankReferenceRow[];
+    const tids = [...found.keys()].sort();
+    const selected = sql`r.ctid IN (${sql.join(tids.map(tid => sql`${tid}::tid`), sql`, `)})`;
+    // pg_column_size is the stored/compressed size. Check the actual projected
+    // size too before returning JSON to the client. Only the already bounded,
+    // exact tuples enter this check; never detoast a relation to find owners.
+    const [size] = await db.execute(sql`SELECT count(*)::int AS n,
+      coalesce(sum(${sql.join(Object.values(fields).map(field => sql`coalesce(octet_length((${field})::text),0)::float8`), sql` + `)}),0)::float8 AS bytes
+      FROM ${sql.identifier(table)} r WHERE ${selected}`);
+    if (!size || Number(size.n) !== tids.length)
+      throw Error(`Terminal-rank ${table} references changed during readback`);
+    const bytes = Number(size.bytes);
+    totalRows += found.size; totalBytes += bytes;
+    if (!Number.isSafeInteger(bytes) || bytes > byteLimit || totalBytes > byteLimit * 4 || totalRows > limit * 8)
+      throw Error(`Terminal-rank references exceed the bounded ${table} path evidence budget`);
+    const rows = await db.execute(sql`SELECT r.ctid::text AS __rank_tid,
+      ${sql.join(Object.entries(fields).map(([name, value]) => sql`${value} AS ${sql.identifier(name)}`), sql`, `)}
+      FROM ${sql.identifier(table)} r WHERE ${selected}
+      ORDER BY r.ctid ${hold ? sql`FOR UPDATE OF r NOWAIT` : sql``}`);
+    if (rows.length !== tids.length || rows.some(row => !found.has(String(row.__rank_tid))))
+      throw Error(`Terminal-rank ${table} references changed during readback`);
+    if (hold) {
+      // A predicate may change while its exact rows are being locked. Do not
+      // accept a partially locked inventory or silently skip a new owner.
+      const current = [...(await identify()).keys()].sort();
+      if (canonicalAnalysisJson(current) !== canonicalAnalysisJson(tids))
+        throw Error(`Terminal-rank ${table} references changed during lock recheck`);
+    }
+    return rows as RankReferenceRow[];
+  };
+}
+
+/** Typed file references, including broken/foreign owners, are independent of
+ * scientific eligibility. Never deserialize unrelated table rows as a proxy for
+ * a path index. The unchanged ordinary proof authenticates cold projections,
+ * receipts and archives; the reverse proof reads their exact owner keys only.
+ */
+async function terminalRankReferences(db: DB, id: string, prefixes: string[], lock = false,
+  allowIndexedWorkingRead = false, timeoutMs = 4500, inTransaction = false) {
+  if (lock || inTransaction) return inspectTerminalRankReferences(db,id,prefixes,lock,allowIndexedWorkingRead);
+  return db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, timeoutMs);
+    await inspectTerminalRankReferences(tx,id,prefixes,false,allowIndexedWorkingRead);
+  });
+}
+
+async function inspectTerminalRankReferences(db: DB, id: string, prefixes: string[], lock: boolean,
+  allowIndexedWorkingRead: boolean) {
+  // Partial inventories must stream at most 4097 index entries, rather than
+  // construct a relation-wide bitmap or evaluate a JSON filter on a heap scan.
+  // EXPLAIN below still proves the chosen access path; these transaction-local
+  // planner preferences do not change a timeout or a proof budget.
+  await db.execute(sql`SELECT set_config('enable_seqscan','off',true),set_config('enable_bitmapscan','off',true)`);
+  if (lock) {
+    // Row locks fence known owners, but cannot fence an inserted dangling URL
+    // or a foreign row acquiring a local path. Hold the actual reader/source
+    // relations through native removal and the final database recheck. NOWAIT
+    // preserves the existing contention refusal rather than waiting on writers.
+    const tables = [...new Set(["sim_jobs","results","result_attempts", ...terminalRankPathReaders.map(r => r.table),
+      "solver_evidence_archives","solver_evidence_blobs","result_media_blobs","attempt_evidence_archives"])].sort();
+    await db.execute(sql`LOCK TABLE ${sql.join(tables.map(table => sql.identifier(table)), sql`, `)} IN SHARE MODE NOWAIT`);
+  }
+  const read = terminalRankReferenceReader(db, lock);
+  const scopedRead = read;
+  const fields = (...names: string[]) => Object.fromEntries(names.map(name => [name, sql`r.${sql.identifier(name)}`]));
+  const ids = (rows: RankReferenceRow[], key = "id") => [...new Set(rows.flatMap(row =>
+    typeof row[key] === "string" ? [row[key] as string] : []))];
+  const values = (items: string[]) => sql`SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(items)}::jsonb)`;
+  const by = (column: string, items: string[]): RankReferenceArm[] => items.length
+    ? [{where:sql`r.${sql.identifier(column)} IN (${sql.join([...new Set(items)].map(value => sql`${value}::uuid`),sql`, `)})`,index:column}] : [];
+  const job = (column = "sim_job_id") => by(column, [id]);
+  const engine = (column = "engine_job_id"): RankReferenceArm => ({where:sql`r.${sql.identifier(column)}=${id}`,index:column});
+  const inventory = (table: string): RankReferenceArm => {
+    const spec = terminalRankInventoryIndexes.find(index => index.table === table);
+    if (!spec) throw Error(`Missing terminal-rank inventory contract for ${table}`);
+    return {where:sql.raw(spec.predicate),index:spec.key,predicate:spec.predicate,wholeInventory:true};
+  };
+  const absolute = (column: string, disagreeingOwner = false): RankReferenceArm => ({
+    where:sql`starts_with(r.${sql.identifier(column)},'jobs/') AND split_part(r.${sql.identifier(column)},'/',2)=${id}
+      ${disagreeingOwner ? sql`AND r.engine_job_id IS DISTINCT FROM split_part(r.${sql.identifier(column)},'/',2)` : sql``}`,
+    index:`split_part(${column},'/',2)`,
+    predicate:`starts_with(${column},'jobs/')${disagreeingOwner ? ` AND engine_job_id IS DISTINCT FROM split_part(${column},'/',2)` : ""}`,
+  });
+  const root = `jobs/${id}/`;
+  let visited = 0;
+  const strings = function* (value: unknown, depth = 0): Generator<string> {
+    if (++visited > 262144 || depth > 32) throw Error("Terminal-rank references exceed the bounded path structure");
+    if (typeof value === "string") yield value;
+    else if (Array.isArray(value)) for (const child of value) yield* strings(child, depth + 1);
+    else if (value && typeof value === "object") for (const [key, child] of Object.entries(value)) {
+      yield key; yield* strings(child, depth + 1);
+    }
+  };
+  const mentions = (value: unknown, relative: boolean, caseSlug?: unknown) => {
+    for (const raw of strings(value)) {
+      let decoded = raw;
+      // URL dispatch and the engine gateway may each decode once. Discover all
+      // encoded aliases using the partial index, then resolve them within the
+      // existing structural budget; an unresolved escape cannot authorize rm.
+      for (let depth = 0; decoded.includes("%"); depth++) {
+        if (depth >= 32) throw Error("Terminal-rank references contain an unresolved encoded path");
+        try {
+          const next = decodeURIComponent(decoded);
+          if (next === decoded) break;
+          decoded = next;
+        } catch { throw Error("Terminal-rank references contain an unresolved encoded path"); }
+      }
+      const candidates = [decoded];
+      // The volume and engine readers normalize dot segments. URL paths are
+      // decoded before normalization as well, so /files/ and encoded aliases
+      // cannot evade a prefix check on an already discovered row.
+      // HTTP URL parsing also treats backslashes as separators. Keep the
+      // original volume spelling and this conservative URL spelling. Remove
+      // the URL suffix before normalization, so query values cannot move the
+      // path's dot segments into or out of a protected directory.
+      for (const spelling of new Set([decoded,decoded.replace(/\\/g,"/")])) {
+        const path = spelling.split(/[?#]/,1)[0]!;
+        if (path.includes("jobs/")) candidates.push(posix.normalize(path.slice(path.indexOf("jobs/"))));
+        if (relative) {
+          candidates.push(posix.normalize(path));
+          if (typeof caseSlug === "string") candidates.push(posix.normalize(`cases/${caseSlug}/${path}`));
+        }
+      }
+      for (const candidate of candidates) for (const prefix of prefixes) {
+        const base = prefix.replace(/\/$/, "");
+        if (candidate.includes(root + base + "/") || candidate.endsWith(root + base) ||
+            candidate.includes(root + "files/" + base + "/") || candidate.endsWith(root + "files/" + base) ||
+            (relative && (candidate === base || candidate.startsWith(base + "/")))) return true;
+        // A report/archive may retain a case-relative file without exposing
+        // its case slug in the row. Its job is known, but its case is not:
+        // refuse the ambiguous rank reference rather than guess a sibling.
+        if (relative && typeof caseSlug !== "string") {
+          const suffix = base.split("/").slice(2).join("/");
+          const processor = base.split("/").at(-1)!;
+          if (candidate === suffix || candidate.startsWith(suffix + "/") ||
+              candidate === processor || candidate.startsWith(processor + "/")) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const check = (rows: RankReferenceRow[], columns: string[], owns: (row: RankReferenceRow) => boolean = () => true) => {
+    for (const row of rows) if (columns.some(column => mentions(row[column], owns(row), row.engine_case_slug)))
+      throw Error("Terminal-rank paths have media, evidence, archive or history references");
+  };
+  // Registration is serialized by the source job. The partial index discovers
+  // foreign/malformed registrations without visiting unrelated sim_jobs or
+  // projecting request_payload/error/whole-row JSON.
+  const readers = await scopedRead("sim_jobs", {
+    ...fields("id"), processor:sql`r.strip_report->'closedProcessorFileRead'`,
+    working:sql`r.strip_report->'closedWorkingFileRead'`, registered:sql`r.strip_report->'processorRegistered'`,
+  }, [...job("id"), inventory("sim_jobs")]);
+  const nonempty = (value: unknown) => value != null && canonicalAnalysisJson(value) !== "{}";
+  for (const row of readers) {
+    const own = row.id === id;
+    if ((own && (nonempty(row.processor) || (!allowIndexedWorkingRead && nonempty(row.working)) ||
+          (row.registered != null && row.registered !== false))) ||
+        (!own && [row.processor,row.working,row.registered].some(value => [...strings(value)].some(text => {
+          for (let depth = 0; text.includes("%"); depth++) {
+            if (depth >= 32) throw Error("Terminal-rank references contain an unresolved encoded registration");
+            try { text = decodeURIComponent(text); }
+            catch { throw Error("Terminal-rank references contain an unresolved encoded registration"); }
+          }
+          return text.includes(id);
+        }))))
+      throw Error("Terminal-rank paths have registered processor or shared reader references");
+  }
+  // The pre-download check has no native rank prefixes yet. It still must
+  // prove every owner/read contract within bounds, including unknown FKs;
+  // only path matching waits for the later unlocked and locked checks.
+
+  // Separate UNION-equivalent arms retain each table's real leading index.
+  // The artifact expression index covers only NULL/disagreeing engine owners;
+  // the matching arm must use engine_job_id instead.
+  const canonicalMedia = await scopedRead("result_media", fields("id","result_id","result_attempt_id","storage_key","engine_url"), [absolute("storage_key")]);
+  check(canonicalMedia,["storage_key","engine_url"],() => false);
+  const artifactFields = () => ({...fields("id","result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug","storage_key","engine_url"),
+    evidence_base:sql`r.metadata->>'evidenceBase'`});
+  const canonicalArtifacts = await scopedRead("solver_evidence_artifacts", artifactFields(),
+    [engine(),absolute("storage_key",true)]);
+  check(canonicalArtifacts,["storage_key","engine_url","evidence_base"],row => row.engine_job_id === id);
+  for (const [table, columns] of [["field_render_cache",["storage_key","engine_url"]],
+    ["remote_asset_references",["local_storage_key","cached_storage_key"]]] as const) {
+    const rows = await scopedRead(table,fields(...columns),columns.filter(column => column !== "engine_url").map(column => absolute(column)));
+    check(rows,[...columns],() => false);
+  }
+
+  const owners = await scopedRead("sim_jobs", {
+    ...fields("id","engine_job_id","parent_job_id"),
+    source:sql`r.request_payload#>'{engineRequest,continue_from}'`,
+    remote_source:sql`r.request_payload#>'{remoteProgressiveExecution,request,continue_from}'`,
+  }, [...job("id"),engine(),...job("parent_job_id"),
+    ...terminalRankReferenceIndexes.filter(index => index.name.startsWith("sim_jobs_rank_continuation_")).map(index => ({
+      where:sql`${sql.raw(index.key)}=${id}`,index:index.key,
+    }))]);
+  if (owners.some(row => row.id !== id || row.parent_job_id != null || row.source != null || row.remote_source != null))
+    throw Error("Terminal-rank paths have shared engine, parent or continuation owner references");
+  check(owners,["source","remote_source"]);
+  let results = await scopedRead("results", fields("id","sim_job_id","engine_job_id","engine_case_slug","current_result_attempt_id"), [...job(),engine()]);
+  let attempts = await scopedRead("result_attempts", fields("id","result_id","sim_job_id","engine_job_id","engine_case_slug","evidence_archive_id","evidence_storage_event_id"),
+    [...job(),engine(),...by("result_id",ids(results)),...by("id",ids(results,"current_result_attempt_id"))]);
+  results = await scopedRead("results", fields("id","sim_job_id","engine_job_id","engine_case_slug","current_result_attempt_id"),
+    [...by("id",[...ids(results),...ids(attempts,"result_id")]),...by("current_result_attempt_id",ids(attempts))]);
+  attempts = await scopedRead("result_attempts", fields("id","result_id","sim_job_id","engine_job_id","engine_case_slug","evidence_archive_id","evidence_storage_event_id"),
+    [...by("id",[...ids(attempts),...ids(results,"current_result_attempt_id")]),...by("result_id",ids(results))]);
+  const attemptIds = ids(attempts), resultIds = ids(results);
+  const exact = (row: RankReferenceRow) => row.engine_job_id === id && row.sim_job_id === id;
+  const attemptOwners = new Map(attempts.map(row => [row.id, row]));
+  const resultOwners = new Map(results.map(row => [row.id, row]));
+  const relativeOwner = (row: RankReferenceRow) => {
+    if (row.result_attempt_id != null) {
+      const attempt = attemptOwners.get(row.result_attempt_id);
+      if (!attempt) return false;
+      if (row.result_id != null && row.result_id !== attempt.result_id)
+        throw Error("Terminal-rank references have a broken result/attempt owner chain");
+      if (["sim_job_id","engine_job_id","engine_case_slug"].some(column => row[column] != null && row[column] !== attempt[column]))
+        throw Error("Terminal-rank references have a broken evidence/attempt owner chain");
+      return exact(attempt);
+    }
+    const result = resultOwners.get(row.result_id);
+    return result !== undefined && exact(result);
+  };
+  for (const row of [...results,...attempts]) {
+    if ((row.sim_job_id === id || row.engine_job_id === id) && !exact(row))
+      throw Error("Terminal-rank references have a broken job/engine owner chain");
+  }
+  // Histories and raw attempt payloads are scientific evidence. Their actual
+  // file links are the registered artifact rows; the unchanged ordinary proof
+  // authenticates the inline/archived payload without a second path scan.
+  const evidenceOwners = [...by("result_attempt_id",attemptIds),...by("result_id",resultIds)];
+  const media = await scopedRead("result_media",fields("id","result_id","result_attempt_id","storage_key","engine_url"),
+    [...evidenceOwners,...by("id",ids(canonicalMedia))]);
+  check(media,["storage_key","engine_url"],relativeOwner);
+  const artifacts = await scopedRead("solver_evidence_artifacts",artifactFields(),
+    [...evidenceOwners,...job(),engine(),...by("id",ids(canonicalArtifacts))]);
+  check(artifacts,["storage_key","engine_url","evidence_base"],row => relativeOwner(row) || row.engine_job_id === id);
+  const archives = await scopedRead("solver_evidence_archives",fields("id","result_id","result_attempt_id","source_artifact_id","blob_id","superseded_by_archive_id"),
+    [...evidenceOwners,...by("source_artifact_id",ids(artifacts))]);
+  const bindings = await scopedRead("result_media_storage_bindings",fields("result_media_id","blob_id","local_storage_key"),by("result_media_id",ids(media)));
+  const mediaOwners = new Map(media.map(row => [row.id,row]));
+  check(bindings,["local_storage_key"],row => relativeOwner(mediaOwners.get(row.result_media_id) ?? {}));
+  await scopedRead("result_media_blobs",fields("id"),by("id",ids(bindings,"blob_id")));
+  const blobs = await scopedRead("solver_evidence_blobs",fields("id"),by("id",ids(archives,"blob_id")));
+  await scopedRead("result_media_storage_uploads",fields("result_media_id"),by("result_media_id",ids(media)));
+  const coldArchives = await scopedRead("attempt_evidence_archives",fields("id","result_id","result_attempt_id","sim_job_id"),
+    [...by("result_attempt_id",attemptIds),...by("id",ids(attempts,"evidence_archive_id"))]);
+  const scoped: Array<[string,string[],RankReferenceArm[]]> = [
+    ["field_render_cache",["id","result_id","storage_key","engine_url"],by("result_id",resultIds)],
+    ["remote_asset_references",["id","result_id","result_attempt_id","local_storage_key","cached_storage_key","remote_download_url","remote_render_url"],
+      [...evidenceOwners,...by("local_row_id",ids(media)),...by("local_row_id",ids(artifacts))]],
+    ["solver_evidence_orphan_quarantines",["id","sim_job_id","engine_job_id","engine_case_slug","evidence_path","blob_id"],
+      [...job(),engine(),...by("source_artifact_id",ids(artifacts)),...by("blob_id",ids(blobs))]],
+    ["solver_evidence_incomplete_quarantines",["id","sim_job_id","engine_job_id","engine_case_slug","evidence_path","blob_id"],
+      [...job(),engine(),...by("blob_id",ids(blobs))]],
+    ["attempt_evidence_storage_events",["id","result_attempt_id","archive_id"],
+      [...by("id",ids(attempts,"evidence_storage_event_id")),...by("result_attempt_id",attemptIds),...by("archive_id",ids(coldArchives))]],
+    ["attempt_evidence_history_projections",["result_attempt_id","archive_id"],by("result_attempt_id",attemptIds)],
+  ];
+  for (const [table,columns,arms] of scoped) {
+    const rows = await scopedRead(table,fields(...columns),arms);
+    check(rows,columns.filter(column => ["storage_key","engine_url","local_storage_key","cached_storage_key","remote_download_url",
+      "remote_render_url","evidence_path"].includes(column)),
+      row => row.result_attempt_id != null || row.result_id != null ? relativeOwner(row) : true);
+  }
+  // Every existing claim/FK owner is held by its actual typed key, including
+  // notification/outbox rows. No payload from a worker report is needed for
+  // these locks, and no unrelated report or evidence row is locked.
+  const dependent: Array<[string,string[],RankReferenceArm[]]> = [
+    ["progressive_worker_reports",["sim_job_id","sequence"],job()],
+    ["progressive_worker_evidence_attempts",["sim_job_id","result_attempt_id"],[...job(),...by("result_attempt_id",attemptIds)]],
+    ["progressive_worker_hub_receipts",["sim_job_id","result_attempt_id"],job()],
+    ["progressive_worker_archive_receipts",["sim_job_id","point_content_signature"],job()],
+    ["progressive_worker_archive_reclaims",["sim_job_id","point_content_signature"],job()],
+    ["progressive_worker_archive_deliveries",["sim_job_id","point_content_signature"],job()],
+    ["progressive_worker_delivery_failures",["sim_job_id","result_attempt_id"],job()],
+    ["progressive_worker_delivery_points",["sim_job_id","point_content_signature"],job()],
+    ["progressive_worker_delivery_order",["sim_job_id","result_attempt_id"],job()],
+    ["progressive_worker_evidence_delivery_claims",["sim_job_id","result_attempt_id"],job()],
+    ["progressive_cfd_attempts",["sim_job_id","unit_id"],job()],
+    ["progressive_cfd_budget_extensions",["unit_id","source_result_attempt_id","source_engine_job_id"],
+      [...by("source_result_attempt_id",attemptIds),engine("source_engine_job_id")]],
+    ["sim_urans_requests",["id","sim_job_id","continue_from_result_id","continue_from_result_attempt_id"],
+      [...job(),...by("continue_from_result_id",resultIds),...by("continue_from_result_attempt_id",attemptIds)]],
+    ["sim_urans_verify_queue",["id","sim_job_id","precalc_result_id","verify_result_id","latest_result_attempt_id","precalc_result_attempt_id"],
+      [...job(),...by("precalc_result_id",resultIds),...by("verify_result_id",resultIds),...by("latest_result_attempt_id",attemptIds),...by("precalc_result_attempt_id",attemptIds)]],
+    ["sim_precalc_obligation_attempts",["id","obligation_id","sim_job_id","result_attempt_id"],[...job(),...by("result_attempt_id",attemptIds)]],
+    ["result_media_repairs",["id","result_id","result_attempt_id"],evidenceOwners],
+    ["result_interpretation_recovery_actions",["id","result_id","result_attempt_id","source_archive_id"],[...evidenceOwners,...by("source_archive_id",ids(archives))]],
+    ["legacy_urans_archive_gap_recovery_actions",["id","result_id","result_attempt_id"],evidenceOwners],
+    ["progressive_cfd_recovery_plans",["id","unit_id","parent_job_id","diagnostic_attempt_id"],[...job("parent_job_id"),...by("diagnostic_attempt_id",attemptIds)]],
+  ];
+  let obligations: RankReferenceRow[] = [], recovery: RankReferenceRow[] = [];
+  for (const [table,columns,arms] of dependent) {
+    const rows = await scopedRead(table,fields(...columns),arms);
+    if (table === "sim_precalc_obligation_attempts") obligations = rows;
+    if (table === "progressive_cfd_recovery_plans") recovery = rows;
+  }
+  await scopedRead("sim_precalc_obligations",fields("id"),by("id",ids(obligations,"obligation_id")));
+  const units = await scopedRead("progressive_cfd_units",fields("id","work_id"),by("id",ids(recovery,"unit_id")));
+  const work = await scopedRead("progressive_work",fields("id","generation_id"),by("id",ids(units,"work_id")));
+  const generations = await scopedRead("progressive_generations",fields("id","epoch_id","campaign_id"),by("id",ids(work,"generation_id")));
+  await scopedRead("calculation_epochs",fields("id"),by("id",ids(generations,"epoch_id")));
+  await scopedRead("sim_campaigns",fields("id"),by("id",ids(generations,"campaign_id")));
+
+  // A registered FK owner outside the enumerated contracts is uncertainty,
+  // including new notification/claim tables added after this implementation.
+  // Resolve actual relations (respecting this transaction's search_path), and
+  // compare the complete FK tuple, not UUIDs found in unrelated columns.
+  const targets = new Map<string,string[]>([
+    ["sim_jobs",[id]],["results",resultIds],["result_attempts",attemptIds],
+    ["result_media",ids(media)],["solver_evidence_artifacts",ids(artifacts)],
+    ["solver_evidence_archives",ids(archives)],["solver_evidence_blobs",ids(blobs)],
+    ["result_media_blobs",ids(bindings,"blob_id")],["attempt_evidence_archives",ids(coldArchives)],
+  ]);
+  const foreignKeys = await db.execute<{
+    owner_schema: string; owner_table: string; target: string; local_keys: string[]; target_keys: string[];
+  }>(sql`SELECT ns.nspname AS owner_schema,c.relname AS owner_table,target.name AS target,
+      array_agg(local_attr.attname::text ORDER BY pair.ordinality) AS local_keys,
+      array_agg(remote_attr.attname::text ORDER BY pair.ordinality) AS target_keys
+    FROM jsonb_array_elements_text(${JSON.stringify([...targets.keys()])}::jsonb) target(name)
+    JOIN pg_constraint fk ON fk.confrelid=to_regclass(target.name) AND fk.contype='f'
+    JOIN pg_class c ON c.oid=fk.conrelid JOIN pg_namespace ns ON ns.oid=c.relnamespace
+    CROSS JOIN LATERAL unnest(fk.conkey,fk.confkey) WITH ORDINALITY pair(local_key,remote_key,ordinality)
+    JOIN pg_attribute local_attr ON local_attr.attrelid=fk.conrelid AND local_attr.attnum=pair.local_key
+    JOIN pg_attribute remote_attr ON remote_attr.attrelid=fk.confrelid AND remote_attr.attnum=pair.remote_key
+    GROUP BY fk.oid,ns.nspname,c.relname,target.name`);
+  for (const fk of foreignKeys) {
+    const selected = targets.get(fk.target)!;
+    if (!selected.length) continue;
+    // Never let an unqualified public FK bind to an unrelated temporary table.
+    const [resolved] = await db.execute(sql`SELECT to_regclass(format('%I',${fk.owner_table}::text))=
+      to_regclass(format('%I.%I',${fk.owner_schema}::text,${fk.owner_table}::text)) AS same`);
+    if (resolved?.same !== true) throw Error(`Terminal-rank references have an unresolved foreign owner relation: ${fk.owner_schema}.${fk.owner_table}`);
+    // A scientific/materialization FK is not local read authority. All known
+    // tuples are classified explicitly; do not lock or fetch millions of inert
+    // report, classification, fit, inventory or receipt owners. Real path and
+    // custody sources above retain their exact locks and ordinary proof.
+    if (knownTerminalRankForeignOwner(fk)) continue;
+    const where = sql`EXISTS(SELECT FROM ${sql.identifier(fk.target)} source
+      WHERE source.id IN (${values(selected)}) AND ${sql.join(fk.local_keys.map((key,i) =>
+        sql`r.${sql.identifier(key)}=source.${sql.identifier(fk.target_keys[i]!)}`),sql` AND `)})`;
+    // Unknown contracts get no speculative index proof. A bounded small
+    // relation can prove absence; a large unknown relation refuses outright.
+    const rows = await read(fk.owner_table,fields(...fk.local_keys),[{where}],false);
+    if (rows.length) throw Error(`Terminal-rank paths have unclassified registered foreign owner references: ${fk.owner_table}`);
+  }
+
+  // Only actual scalar path readers need global reverse discovery. Every
+  // absolute, normalized, escaped, relative or dangling processor alias must
+  // contain 'processor' or '%'. The exact partial predicate is checked against
+  // a valid/ready/live index before inspecting its bounded candidate tuples.
+  for (const contract of terminalRankPathReaders) {
+    const ownership = contract.table === "solver_evidence_artifacts"
+      ? fields("id","result_id","result_attempt_id","sim_job_id","engine_job_id","engine_case_slug")
+      : contract.table === "result_media" || contract.table === "remote_asset_references"
+        ? fields("id","result_id","result_attempt_id")
+        : contract.table === "field_render_cache" ? fields("id","result_id")
+            : fields("id","sim_job_id","engine_job_id","engine_case_slug");
+    const paths = Object.fromEntries(Object.entries(contract.paths).map(([name, expression]) => [name,sql.raw(expression)]));
+    const rows = await scopedRead(contract.table,{...ownership,...paths},[inventory(contract.table)]);
+    check(rows,Object.keys(paths),row => relativeOwner(row) || row.engine_job_id === id || exact(row));
+  }
+}
+
+type CompletedOrdinaryFiles = {
+  complete: true; outcome: "duplicate-files"; planSha256: string; scientificSha256: string;
+  mediaSha256: string; files: number; bytes: number; verifiedArchives: number;
+  automaticVerification?: AutomaticVerification;
+};
+type ClosedWorkingFileRead = {
+  version: 1; plan: string; filesSha256: string; workerInstance: string; assignment: string;
+  files: number; bytes: number;
+  sources: Array<{upload: string; directory: string; generation: string; manifest: string}>;
+};
+
+function checkClosedWorkingFileRead(read: unknown, saved: CompletedOrdinaryFiles,
+  archives: Archive[], ordinaryPlan: string) {
+  if (!read || typeof read !== "object" || Array.isArray(read))
+    throw Error("Post-close ranks require the prior indexed working-file read");
+  const value = read as Partial<ClosedWorkingFileRead>;
+  if (value.version !== 1 || value.plan !== ordinaryPlan || !/^[a-f0-9]{64}$/.test(value.filesSha256 ?? "") ||
+      typeof value.workerInstance !== "string" || !value.workerInstance ||
+      typeof value.assignment !== "string" || !/^[a-f0-9]{64}$/.test(value.assignment) ||
+      !Number.isSafeInteger(value.files) || value.files !== saved.files ||
+      !Number.isSafeInteger(value.bytes) || value.bytes !== saved.bytes ||
+      !Array.isArray(value.sources) || value.sources.length !== archives.length ||
+      value.sources.some(source => !source || typeof source !== "object" ||
+        typeof source.upload !== "string" || !source.upload ||
+        typeof source.directory !== "string" ||
+        !/^cases\/[A-Za-z0-9_.-]+\/a(?:0|[1-9][0-9]*)\/evidence$/.test(source.directory) ||
+        typeof source.generation !== "string" || !/^[1-9][0-9]{0,19}$/.test(source.generation) ||
+        typeof source.manifest !== "string" || !/^[a-f0-9]{64}$/.test(source.manifest)))
+    throw Error("Post-close indexed working-file read is incomplete or changed");
+  const expected = archives.map(a => ({
+    upload: a.manifest.brokeredUploadId,
+    directory: a.manifest.directory,
+    generation: a.remote.generation,
+    manifest: a.manifest.manifestSha256,
+  }));
+  if (canonicalAnalysisJson(value.sources) !== canonicalAnalysisJson(expected))
+    throw Error("Post-close indexed working-file sources differ from signed ordinary archives");
+}
+
+/** Explicit standalone operation only. Reuse the unchanged completed sibling
+ * verifier, finish all remote reads, then fence and revalidate the native apply. */
+async function closedTerminalRankScratch(db: DB, engine: ClosedProgressiveBackend, id: string,
+  options: ClosedProgressiveOptions): Promise<TerminalRankJobResult> {
+  const same = (a: unknown, b: unknown) => a === undefined || b === undefined ? a === b : canonicalAnalysisJson(a) === canonicalAnalysisJson(b);
+  const directory = options.preserveSolver;
+  if (options.terminalRanks !== true || options.standaloneSibling !== true || options.keepMedia !== true ||
+      options.historicalRaw || options.linkedContinuation !== undefined || options.automatic || options.registerCompletedRead || "startupOnly" in options ||
+      options.expectedNativeOwner !== undefined || options.expectedRestoreSha256 !== undefined ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ||
+      !directory || !/^cases\/[A-Za-z0-9_.-]+\/transient_a[0-9]+$/.test(directory) ||
+      directory.split("/").some(p => p === "." || p === "..") || !engine.reclaimClosedTerminalRankScratch)
+    throw Error("Terminal ranks require an explicit standalone named ordinary sibling scope");
+  if ((options.verifyCompleted && (!options.inspect || !isSha256(options.expectedPlan))) ||
+      (!options.inspect && (!isSha256(options.expectedPlan) || !isSha256(options.expectedScientificSha256) || !isSha256(options.expectedMediaSha256))))
+    throw Error("Terminal-rank removal or verification requires its exact pinned proof");
+  const signal = options.signal ?? AbortSignal.timeout(20 * 60_000);
+  const ownerIdentity = sql`encode(sha256(convert_to(jsonb_build_array(j.request_payload,to_jsonb(p),
+    s.instance_id,s.remote_solver_registered_id,s.upstream_base_url,s.remote_solver_transfer_paused,s.remote_solver_auth_token)::text,'UTF8')),'hex')`;
+  const [loaded] = await db.execute(sql`SELECT j.strip_report->'closedProgressiveSiblingFiles' AS sibling,
+    j.strip_report->'closedTerminalRankScratch' AS ranks,${ownerIdentity} AS owner
+    FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+    JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid`);
+  const saved = loaded?.sibling as CompletedSiblingFiles | undefined;
+  if (loaded?.ranks != null && (typeof loaded.ranks !== "object" || Array.isArray(loaded.ranks)))
+    throw Error("Invalid existing terminal-rank receipt");
+  if (!saved || "startupOnly" in saved || saved.complete !== true || saved.outcome !== "signed-sibling-working-files" || hasPostCloseIdentity(saved) ||
+      !isSha256(saved.planSha256) || !isSha256(saved.scientificSha256) || !isSha256(saved.mediaSha256) ||
+      !saved.preservedSolver || saved.preservedSolver.directory !== directory || saved.preservedSolver.linkedContinuation !== undefined ||
+      ![saved.files,saved.bytes,saved.verifiedArchives].every(n => Number.isSafeInteger(n) && n > 0) ||
+      (saved.registeredTerminalPromise === undefined ? saved.registeredTerminalPromiseSha256 !== undefined :
+        !isSha256(saved.registeredTerminalPromiseSha256) || terminalPromiseSha256(saved.registeredTerminalPromise) !== saved.registeredTerminalPromiseSha256))
+    throw Error("Terminal ranks require the intact exact completed ordinary sibling receipt");
+  const stop = terminalPromiseSha256(saved.registeredTerminalPromise);
+  if (!matchesEvidencePins(options, saved) ||
+      (options.expectedRegisteredStopSha256 !== undefined && options.expectedRegisteredStopSha256 !== stop) ||
+      (!options.inspect && stop && options.expectedRegisteredStopSha256 !== stop))
+    throw Error("Terminal-rank scientific, media or terminal owner proof differs from the original sibling receipt");
+  // Refuse an unprovable reader catalogue before downloading/replaying cold
+  // archives. The later unlocked and locked checks still run in full.
+  await terminalRankReferences(db,id,[],false,false,options.timeoutMs);
+  const replay: {manifests?: ClosedProgressiveManifest[]} = {};
+  const ordinary = await closedProgressiveJob(db, {
+    async reclaimClosedProgressiveFiles(job, proofs, expected, readbacks, nativeSignal) {
+      if (replay.manifests || job !== id || expected !== undefined || readbacks?.length)
+        throw Error("Terminal-rank verification requires one read-only ordinary replay");
+      replay.manifests = proofs;
+      return engine.reclaimClosedProgressiveFiles(job, proofs, undefined, undefined, nativeSignal);
+    },
+  }, id, {now:options.now,ageMs:options.ageMs,timeoutMs:options.timeoutMs,signal,
+    inspect:true,verifyCompleted:true,keepMedia:true,preserveSolver:directory,
+    expectedPlan:saved.planSha256,expectedScientificSha256:saved.scientificSha256,
+    expectedMediaSha256:saved.mediaSha256,expectedRegisteredStopSha256:stop});
+  const manifests = replay.manifests;
+  const ordinaryPreservedSolver = "preservedSolver" in ordinary.plan ? ordinary.plan.preservedSolver : undefined;
+  const ordinaryRegisteredTerminalPromise = "registeredTerminalPromise" in ordinary ? ordinary.registeredTerminalPromise : undefined;
+  if ("terminalRanks" in ordinary || "postCloseRanks" in ordinary || !manifests || ordinary.plan.replayed !== true ||
+      ordinary.plan.files !== saved.files || ordinary.plan.bytes !== saved.bytes ||
+      !same(ordinaryPreservedSolver, saved.preservedSolver) ||
+      ordinary.readbacks.length !== saved.verifiedArchives || ordinary.readbacks.length !== manifests.length ||
+      !ordinary.keptMediaRows || ordinary.mediaSha256 !== saved.mediaSha256 ||
+      !same(ordinaryRegisteredTerminalPromise, saved.registeredTerminalPromise))
+    throw Error("Original sibling custody, science, media or owner differs from its completed receipt");
+  const signed = manifests;
+  const source = await proofs(db, id, ordinary.keptMediaRows, undefined, true);
+  const liveScientificSha256 = createHash("sha256").update(JSON.stringify(source.archives.map(a => a.point))).digest("hex");
+  if (!same(source.archives.map(a => a.manifest), signed) ||
+      !sameScientificPointInventory(source.archives.map(a => a.point), ordinary.points, liveScientificSha256 !== ordinary.scientificSha256) ||
+      ordinary.readbacks.some((r, i) => r.brokeredUploadId !== signed[i]!.brokeredUploadId ||
+        r.generation !== source.archives[i]!.remote.generation || r.storedSha256 !== source.archives[i]!.remote.storedSha256 ||
+        r.storedByteSize !== source.archives[i]!.remote.storedByteSize))
+    throw Error("Terminal-rank archives differ from the exact verified ordinary read");
+  const completedProof: CompletedScientificProof = {kind:"signed-sibling", identity:{
+    plan:saved.planSha256, scientific:saved.scientificSha256, media:saved.mediaSha256, complete:true,
+    files:saved.files, bytes:saved.bytes, preservedSolver:saved.preservedSolver,
+    ...(saved.registeredTerminalPromise ? {registeredTerminalPromise:saved.registeredTerminalPromise} : {}),
+    ...(saved.registeredTerminalPromiseSha256 ? {registeredTerminalPromiseSha256:saved.registeredTerminalPromiseSha256} : {}),
+  }};
+  const checkpointOptions = {legacyAssignment:true};
+  const checkpoint = await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions);
+  const checkRemote = async () => {
+    if (terminalPromiseSha256(await registeredTerminalPromise(db, id, signal, Boolean(stop))) !== stop ||
+        await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions) !== checkpoint)
+      throw Error("Registered terminal ownership or checkpoint release changed during terminal-rank proof");
+  };
+  const checkDatabase = async (tx: DB, rankPlan?: ClosedTerminalRankScratchResponse, lock = false) => {
+    signal.throwIfAborted();
+    if (lock) {
+      const locked = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+        JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid
+        FOR UPDATE OF j SKIP LOCKED FOR SHARE OF s,p SKIP LOCKED`);
+      if (locked.length !== 1) throw Error("Terminal-rank job or registered owner is busy");
+    }
+    const media = await registeredImages(tx, id, lock, true);
+    const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+      JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+      WHERE j.id=${id}::uuid AND ${eligible(options.now,options.ageMs,saved.planSha256,media,false,directory,saved.registeredTerminalPromise)}
+        AND j.strip_report->'closedProgressiveSiblingFiles'=${JSON.stringify(saved)}::jsonb AND ${ownerIdentity}=${loaded!.owner}
+        AND j.strip_report->'closedTerminalRankScratch' IS NOT DISTINCT FROM
+          ${loaded!.ranks == null ? sql`NULL::jsonb` : sql`${JSON.stringify(loaded!.ranks)}::jsonb`}
+        AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
+        AND NOT EXISTS(SELECT FROM sim_urans_requests u WHERE u.state IN ${LIVE} AND u.continue_from_result_id IN
+          (SELECT result_id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id))
+        AND NOT EXISTS(SELECT FROM result_media_repairs repair WHERE repair.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND (repair.state IN ('pending','running','retry_wait') OR repair.claim_expires_at>clock_timestamp()))
+        AND NOT EXISTS(SELECT FROM result_interpretation_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.requested_action='continue_exact_case' AND recovery.state IN ('pending','routing','routed','waiting','blocked'))
+        AND NOT EXISTS(SELECT FROM legacy_urans_archive_gap_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.state IN ('pending','routing'))
+        AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans recovery
+          JOIN progressive_cfd_units unit ON unit.id=recovery.unit_id JOIN progressive_work work ON work.id=unit.work_id
+          JOIN progressive_generations generation ON generation.id=work.generation_id
+          JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+          JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+          WHERE recovery.parent_job_id=j.id AND generation.status='active'
+            AND generation.plan_revision_id=campaign.current_plan_revision_id AND campaign.status IN ('active','attention','paused')
+            AND unit.state IN ('pending','running','gap','blocked'))`);
+    if (!ready) throw Error("Terminal-rank ownership, completion, lease or recovery eligibility changed");
+    const fresh = await proofs(tx, id, media, undefined, true);
+    if (!same(media, source.media) || fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
+        !same(fresh.archives, source.archives))
+      throw Error("Terminal-rank scientific evidence, media or archive custody changed");
+    if (liveScientificSha256 !== ordinary.scientificSha256) {
+      const replayed = await completedScientificPoints(tx, id, fresh.instance, fresh.archives.map(a => a.point), completedProof);
+      if (createHash("sha256").update(JSON.stringify(replayed.points)).digest("hex") !== ordinary.scientificSha256 ||
+          canonicalAnalysisJson(replayed.points) !== canonicalAnalysisJson(ordinary.points))
+        throw Error("Terminal-rank scientific point evidence changed during locked readback");
+    }
+    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock, false, options.timeoutMs, true);
+  };
+  const checkDatabaseRead = async (rankPlan?: ClosedTerminalRankScratchResponse) => db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs, false);
+    return checkDatabase(tx, rankPlan);
+  });
+  await checkRemote();
+  await checkDatabaseRead();
+  const plan = await engine.reclaimClosedTerminalRankScratch(id, signed, undefined, undefined, signal);
+  checkTerminalRankPlan(plan, id, directory, signed, "planned");
+  if (options.expectedPlan !== undefined && options.expectedPlan !== plan.plan)
+    throw Error("Terminal-rank plan differs from the pinned proof");
+  const identity = {planSha256:plan.plan,siblingPlanSha256:saved.planSha256,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,preservedSolver:{directory},files:plan.files,bytes:plan.bytes,
+    verifiedArchives:ordinary.readbacks.length,workingPathsSha256:plan.workingPathsSha256,
+    plannedAllocatedBytes:plan.plannedAllocatedBytes,rankScratchPaths:plan.rankScratchPaths,
+    ...(saved.registeredTerminalPromise ? {registeredTerminalPromise:saved.registeredTerminalPromise,
+      registeredTerminalPromiseSha256:stop!} : {})};
+  const prior = loaded!.ranks as Record<string, unknown> | null;
+  if (prior && (prior.complete !== true || prior.outcome !== "terminal-rank-scratch" || hasPostCloseIdentity(prior) ||
+      Object.entries(identity).some(([key,value]) => !same(prior[key],value)) ||
+      (!saved.registeredTerminalPromise && (prior.registeredTerminalPromise !== undefined || prior.registeredTerminalPromiseSha256 !== undefined))))
+    throw Error("A different terminal-rank receipt already owns this job");
+  if ((options.verifyCompleted || prior) && (!prior || plan.replayed !== true || plan.remainingFiles !== 0))
+    throw Error("The exact terminal-rank completion receipt or native post-check is missing");
+  await checkRemote();
+  await checkDatabaseRead(plan);
+  const result: TerminalRankJobResult = {terminalRanks:true,siblingPlanSha256:saved.planSha256,plan,
+    points:ordinary.points,readbacks:ordinary.readbacks,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,keptMediaRows:ordinary.keptMediaRows,
+    ...(saved.registeredTerminalPromise ? {registeredTerminalPromise:saved.registeredTerminalPromise,
+      registeredTerminalPromiseSha256:stop!} : {}),settled:false};
+  if (options.inspect) return result;
+  // No archive, checkpoint-owner or media network read occurs under these locks.
+  const applied = await db.transaction(async (raw: unknown) => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs);
+    await checkDatabase(tx, plan, true);
+    const done = await engine.reclaimClosedTerminalRankScratch!(id, signed, plan.plan!, ordinary.readbacks, signal);
+    checkTerminalRankPlan(done, id, directory, signed, "reclaimed");
+    if ((plan.replayed && !done.replayed) ||
+        !same([done.plan,done.files,done.bytes,done.preservedSolver,done.rankScratchPaths,done.workingPathsSha256,done.plannedAllocatedBytes,done.workingPaths ?? null],
+      [plan.plan,plan.files,plan.bytes,plan.preservedSolver,plan.rankScratchPaths,plan.workingPathsSha256,plan.plannedAllocatedBytes,plan.workingPaths ?? null]))
+      throw Error("Terminal-rank removal differs from its exact preview");
+    await checkDatabase(tx, plan);
+    if (!prior) {
+      const changed = await tx.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,ARRAY['closedTerminalRankScratch'],
+        ${JSON.stringify({...identity,complete:true,outcome:"terminal-rank-scratch"})}::jsonb || jsonb_build_object('checkedAt',clock_timestamp()))
+        WHERE id=${id}::uuid AND strip_report->'closedProgressiveSiblingFiles'=${JSON.stringify(saved)}::jsonb
+          AND strip_report->'closedTerminalRankScratch' IS NULL RETURNING strip_report->'closedTerminalRankScratch' AS receipt`);
+      if (changed.length !== 1 || changed[0]!.receipt === null)
+        throw Error("Terminal-rank completion receipt was not recorded");
+      const receipt = changed[0]!.receipt as Record<string, unknown>;
+      if (receipt.complete !== true || Object.entries(identity).some(([key,value]) => !same(receipt[key],value)))
+        throw Error("Terminal-rank stored completion receipt differs from the verified removal");
+    }
+    signal.throwIfAborted();
+    return done;
+  });
+  return {...result,plan:applied,allocation:applied.allocation ?? null,settled:true};
+}
+
+/** Release only old post-close MPI rank fields after a completed ordinary
+ * duplicate-file plan and its indexed read have been independently verified. */
+async function closedPostCloseRankScratch(db: DB, engine: ClosedProgressiveBackend, id: string,
+  options: ClosedProgressiveOptions): Promise<PostCloseRankJobResult> {
+  const same = (a: unknown, b: unknown) => a === undefined || b === undefined ? a === b : canonicalAnalysisJson(a) === canonicalAnalysisJson(b);
+  const ordinaryPlan = options.ordinaryPlan;
+  if (options.postCloseRanks !== true || options.terminalRanks !== undefined || options.standaloneSibling !== undefined ||
+      options.keepMedia !== true || Object.prototype.hasOwnProperty.call(options, "historicalRaw") ||
+      options.preserveSolver !== undefined || options.linkedContinuation !== undefined ||
+      Object.prototype.hasOwnProperty.call(options, "automatic") ||
+      Object.prototype.hasOwnProperty.call(options, "registerCompletedRead") ||
+      options.expectedRegisteredStopSha256 !== undefined || options.expectedNativeOwner !== undefined ||
+      options.expectedRestoreSha256 !== undefined ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[0-9a-f]{12}$/.test(id) || !isSha256(ordinaryPlan) ||
+      !engine.reclaimClosedPostCloseRankScratch)
+    throw Error("Post-close ranks require one explicit keep-media ordinary plan scope");
+  if ((options.verifyCompleted && (!options.inspect || !isSha256(options.expectedPlan))) ||
+      (!options.inspect && (!isSha256(options.expectedPlan) || !isSha256(options.expectedScientificSha256) || !isSha256(options.expectedMediaSha256))))
+    throw Error("Post-close rank removal or verification requires its exact pinned proof");
+  const signal = options.signal ?? AbortSignal.timeout(20 * 60_000);
+  const ownerIdentity = sql`encode(sha256(convert_to(jsonb_build_array(j.request_payload,to_jsonb(p),
+    s.instance_id,s.remote_solver_registered_id,s.upstream_base_url,s.remote_solver_transfer_paused,s.remote_solver_auth_token)::text,'UTF8')),'hex')`;
+  const [loaded] = await db.execute(sql`SELECT j.strip_report->'closedProgressiveFiles' AS ordinary,
+    j.strip_report->'closedWorkingFileRead' AS working,
+    j.strip_report->'closedPostCloseRankScratch' AS ranks,${ownerIdentity} AS owner
+    FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+    JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid`);
+  const saved = loaded?.ordinary as CompletedOrdinaryFiles | undefined;
+  const indexed = loaded?.working;
+  const automaticReceipt = saved?.automaticVerification;
+  const automaticReceiptValid = automaticReceipt === undefined ||
+    (automaticReceipt !== null && automaticReceipt.state === "verified" &&
+      isClosedProgressiveNativeOwner(automaticReceipt.owner) &&
+      /^[a-f0-9]{64}$/.test(automaticReceipt.restoreSha256) &&
+      typeof automaticReceipt.verifiedAt === "string" && automaticReceipt.verifiedAt.length > 0);
+  if (loaded?.ranks != null && (typeof loaded.ranks !== "object" || Array.isArray(loaded.ranks)))
+    throw Error("Invalid existing post-close rank receipt");
+  if (!saved || saved.complete !== true || saved.outcome !== "duplicate-files" || !validOrdinaryFilePins(saved) ||
+      saved.planSha256 !== ordinaryPlan || !isSha256(saved.mediaSha256) || !automaticReceiptValid ||
+      ![saved.files,saved.bytes,saved.verifiedArchives].every(n => Number.isSafeInteger(n) && n >= 0))
+    throw Error("Post-close ranks require the intact exact completed ordinary receipt");
+  if (!matchesEvidencePins(options, saved))
+    throw Error("Post-close rank scientific or media proof differs from the original ordinary receipt");
+
+  await terminalRankReferences(db,id,[],false,true,options.timeoutMs);
+  const replay: {manifests?: ClosedProgressiveManifest[]} = {};
+  const ordinary = await closedProgressiveJob(db, {
+    ...(automaticReceipt ? {
+      async restoreArchive(job: string, manifest: ClosedProgressiveManifest,
+                            remote: ProgressiveEvidenceCustodyReceipt["remote"], body: ReadableStream<Uint8Array>,
+                            nativeSignal: AbortSignal) {
+        if (!engine.restoreArchive) throw Error("Post-close ranks require the verified native archive reader");
+        return engine.restoreArchive(job, manifest, remote, body, nativeSignal);
+      },
+    } : {}),
+    async reclaimClosedProgressiveFiles(job, proofs, expected, readbacks, nativeSignal) {
+      if (replay.manifests || job !== id || expected !== undefined || readbacks?.length)
+        throw Error("Post-close rank verification requires one read-only ordinary replay");
+      replay.manifests = proofs;
+      return engine.reclaimClosedProgressiveFiles(job, proofs, undefined, undefined, nativeSignal);
+    },
+  }, id, {now:options.now,ageMs:options.ageMs,timeoutMs:options.timeoutMs,signal,
+    inspect:true,verifyCompleted:true,keepMedia:true,expectedPlan:saved.planSha256,
+    expectedScientificSha256:saved.scientificSha256,expectedMediaSha256:saved.mediaSha256,
+    ...(automaticReceipt ? {automatic:true,registerCompletedRead:true,expectedNativeOwner:automaticReceipt.owner,
+      expectedRestoreSha256:automaticReceipt.restoreSha256} : {})});
+  const manifests = replay.manifests;
+  if ("terminalRanks" in ordinary || "postCloseRanks" in ordinary || !manifests || ordinary.plan.replayed !== true ||
+      ordinary.plan.files !== saved.files || ordinary.plan.bytes !== saved.bytes ||
+      hasSiblingIdentity(ordinary.plan) ||
+      ordinary.readbacks.length !== saved.verifiedArchives || ordinary.readbacks.length !== manifests.length ||
+      !ordinary.keptMediaRows || ordinary.mediaSha256 !== saved.mediaSha256)
+    throw Error("Original ordinary custody, science, media or native post-check differs from its completed receipt");
+  if (automaticReceipt) {
+    const workingRead = "workingRead" in ordinary ? ordinary.workingRead : undefined;
+    if (!workingRead || canonicalAnalysisJson(workingRead) !== canonicalAnalysisJson(indexed))
+      throw Error("Post-close indexed working-file read differs from the exact native replay");
+  }
+  const failedUrans = (points: readonly ScientificPoint[]) => {
+    if (points.some(point => point.regime !== "urans" || point.status !== "failed"))
+      throw Error("Post-close ranks require every signed ordinary point to be a failed URANS result");
+  };
+  failedUrans(ordinary.points);
+  const signed = manifests;
+  const source = await proofs(db, id, ordinary.keptMediaRows, undefined, true);
+  const liveScientificSha256 = createHash("sha256").update(JSON.stringify(source.archives.map(a => a.point))).digest("hex");
+  if (!same(source.archives.map(a => a.manifest), signed) ||
+      !sameScientificPointInventory(source.archives.map(a => a.point), ordinary.points, liveScientificSha256 !== ordinary.scientificSha256) ||
+      ordinary.readbacks.some((r, i) => r.brokeredUploadId !== signed[i]!.brokeredUploadId ||
+        r.generation !== source.archives[i]!.remote.generation || r.storedSha256 !== source.archives[i]!.remote.storedSha256 ||
+        r.storedByteSize !== source.archives[i]!.remote.storedByteSize))
+    throw Error("Post-close archives differ from the exact verified ordinary read");
+  failedUrans(source.archives.map(a => a.point));
+  const completedProof: CompletedScientificProof | undefined = automaticReceipt ? {kind:"automatic", identity:{
+    plan:saved.planSha256, scientific:saved.scientificSha256, owner:automaticReceipt.owner,
+    restore:automaticReceipt.restoreSha256, media:saved.mediaSha256, complete:true,
+    files:saved.files, bytes:saved.bytes,
+  }} : undefined;
+  checkClosedWorkingFileRead(indexed, saved, source.archives, saved.planSha256);
+  const workingReadSha256 = createHash("sha256").update(canonicalAnalysisJson(indexed)).digest("hex");
+  const checkpointOptions = {legacyAssignment:true};
+  const checkpoint = await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions);
+  const checkRemote = async () => {
+    if (await assertRegisteredCheckpointReleased(db, id, signal, checkpointOptions) !== checkpoint)
+      throw Error("Registered checkpoint ownership changed during post-close rank proof");
+  };
+  const checkDatabase = async (tx: DB, rankPlan?: ClosedPostCloseRankScratchResponse, lock = false) => {
+    signal.throwIfAborted();
+    if (lock) {
+      const locked = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+        JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId' WHERE j.id=${id}::uuid
+        FOR UPDATE OF j SKIP LOCKED FOR SHARE OF s,p SKIP LOCKED`);
+      if (locked.length !== 1) throw Error("Post-close rank job or registered owner is busy");
+    }
+    const media = await registeredImages(tx, id, lock, true);
+    const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j JOIN sync_api_settings s ON s.id=1
+      JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+      WHERE j.id=${id}::uuid AND j.status='cancelled'
+        AND ${eligible(options.now,options.ageMs,saved.planSha256,media,false,undefined,undefined)}
+        AND j.strip_report->'closedProgressiveFiles'=${JSON.stringify(saved)}::jsonb
+        AND j.strip_report->'closedWorkingFileRead'=${JSON.stringify(indexed)}::jsonb
+        AND ${ownerIdentity}=${loaded!.owner}
+        AND j.strip_report->'closedPostCloseRankScratch' IS NOT DISTINCT FROM
+          ${loaded!.ranks == null ? sql`NULL::jsonb` : sql`${JSON.stringify(loaded!.ranks)}::jsonb`}
+        AND NOT (j.strip_report ? 'closedProgressiveSiblingFiles')
+        AND NOT (j.strip_report ? 'historicalRawFiles')
+        AND NOT (j.request_payload ? 'preserveSolver')
+        AND NOT (j.request_payload ? 'linkedContinuation')
+        AND NOT (j.request_payload ? 'historicalRaw')
+        AND NOT (j.request_payload ? 'automatic')
+        AND NOT (j.request_payload ? 'autoselection')
+        AND NOT (j.request_payload ? 'autoSelection')
+        AND NOT (j.request_payload ? 'autoSelect')
+        AND NOT EXISTS(SELECT FROM result_attempts a WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id)
+          AND (a.regime IS DISTINCT FROM 'urans' OR a.status IS DISTINCT FROM 'failed'))
+        AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
+        AND NOT EXISTS(SELECT FROM sim_urans_requests u WHERE u.state IN ${LIVE} AND u.continue_from_result_id IN
+          (SELECT result_id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id))
+        AND NOT EXISTS(SELECT FROM result_media_repairs repair WHERE repair.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND (repair.state IN ('pending','running','retry_wait') OR repair.claim_expires_at>clock_timestamp()))
+        AND NOT EXISTS(SELECT FROM result_interpretation_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.requested_action='continue_exact_case' AND recovery.state IN ('pending','routing','routed','waiting','blocked'))
+        AND NOT EXISTS(SELECT FROM legacy_urans_archive_gap_recovery_actions recovery WHERE recovery.result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
+          AND recovery.state IN ('pending','routing'))
+        AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans recovery
+          JOIN progressive_cfd_units unit ON unit.id=recovery.unit_id JOIN progressive_work work ON work.id=unit.work_id
+          JOIN progressive_generations generation ON generation.id=work.generation_id
+          JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+          JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+          WHERE recovery.parent_job_id=j.id AND generation.status='active'
+            AND generation.plan_revision_id=campaign.current_plan_revision_id AND campaign.status IN ('active','attention','paused')
+            AND unit.state IN ('pending','running','gap','blocked'))`);
+    if (!ready) throw Error("Post-close rank ownership, completion, lease or recovery eligibility changed");
+    const fresh = await proofs(tx, id, media, undefined, true);
+    failedUrans(fresh.archives.map(a => a.point));
+    if (!same(media, source.media) || fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
+        !same(fresh.archives, source.archives))
+      throw Error("Post-close scientific evidence, media or archive custody changed");
+    if (completedProof && liveScientificSha256 !== ordinary.scientificSha256) {
+      const replayed = await completedScientificPoints(tx, id, fresh.instance, fresh.archives.map(a => a.point), completedProof);
+      if (createHash("sha256").update(JSON.stringify(replayed.points)).digest("hex") !== ordinary.scientificSha256 ||
+          canonicalAnalysisJson(replayed.points) !== canonicalAnalysisJson(ordinary.points))
+        throw Error("Post-close scientific point evidence changed during locked readback");
+    }
+    const [current] = await tx.execute(sql`SELECT strip_report->'closedWorkingFileRead' AS working FROM sim_jobs WHERE id=${id}::uuid`);
+    checkClosedWorkingFileRead(current?.working, saved, fresh.archives, saved.planSha256);
+    if (canonicalAnalysisJson(current?.working) !== canonicalAnalysisJson(indexed))
+      throw Error("Post-close indexed working-file read changed");
+    await terminalRankReferences(tx, id, rankPlan?.rankScratchPaths ?? [], lock, true, options.timeoutMs, true);
+  };
+  const checkDatabaseRead = async (rankPlan?: ClosedPostCloseRankScratchResponse) => db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs, false);
+    return checkDatabase(tx, rankPlan);
+  });
+  await checkRemote();
+  await checkDatabaseRead();
+  const plan = await engine.reclaimClosedPostCloseRankScratch(id, signed, undefined, undefined, signal);
+  checkPostCloseRankPlan(plan, id, saved.planSha256, signed, "planned");
+  if (options.expectedPlan !== undefined && options.expectedPlan !== plan.plan)
+    throw Error("Post-close rank plan differs from the pinned proof");
+  const identity = {planSha256:plan.plan,ordinaryPlanSha256:saved.planSha256,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,files:plan.files,bytes:plan.bytes,verifiedArchives:ordinary.readbacks.length,
+    workingPathsSha256:plan.workingPathsSha256,plannedAllocatedBytes:plan.plannedAllocatedBytes,
+    rankScratchPaths:plan.rankScratchPaths,workingReadSha256,
+  };
+  const prior = loaded!.ranks as Record<string, unknown> | null;
+  if (prior && (prior.complete !== true || prior.outcome !== "post-close-rank-scratch" ||
+      hasSiblingIdentity(prior) ||
+      Object.entries(identity).some(([key,value]) => !same(prior[key],value))))
+    throw Error("A different post-close rank receipt already owns this job");
+  if ((options.verifyCompleted || prior) && (!prior || plan.replayed !== true || plan.remainingFiles !== 0))
+    throw Error("The exact post-close rank completion receipt or native post-check is missing");
+  await checkRemote();
+  await checkDatabaseRead(plan);
+  const result: PostCloseRankJobResult = {postCloseRanks:true,ordinaryPlanSha256:saved.planSha256,plan,
+    points:ordinary.points,readbacks:ordinary.readbacks,scientificSha256:ordinary.scientificSha256,
+    mediaSha256:ordinary.mediaSha256,keptMediaRows:ordinary.keptMediaRows,settled:false};
+  if (options.inspect) return result;
+  const applied = await db.transaction(async (raw: unknown) => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, options.timeoutMs);
+    await checkDatabase(tx, plan, true);
+    const done = await engine.reclaimClosedPostCloseRankScratch!(id, signed, plan.plan!, ordinary.readbacks, signal);
+    checkPostCloseRankPlan(done, id, saved.planSha256, signed, "reclaimed");
+    if ((plan.replayed && !done.replayed) ||
+        !same([done.plan,done.ordinaryPlanSha256,done.files,done.bytes,done.rankScratchPaths,done.workingPathsSha256,
+      done.plannedAllocatedBytes,done.workingPaths ?? null],
+      [plan.plan,plan.ordinaryPlanSha256,plan.files,plan.bytes,plan.rankScratchPaths,plan.workingPathsSha256,
+        plan.plannedAllocatedBytes,plan.workingPaths ?? null]))
+      throw Error("Post-close rank removal differs from its exact preview");
+    await checkDatabase(tx, plan);
+    if (!prior) {
+      const changed = await tx.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,ARRAY['closedPostCloseRankScratch'],
+        ${JSON.stringify({...identity,complete:true,outcome:"post-close-rank-scratch"})}::jsonb || jsonb_build_object('checkedAt',clock_timestamp()))
+        WHERE id=${id}::uuid AND strip_report->'closedProgressiveFiles'=${JSON.stringify(saved)}::jsonb
+          AND strip_report->'closedWorkingFileRead'=${JSON.stringify(indexed)}::jsonb
+          AND strip_report->'closedPostCloseRankScratch' IS NULL
+          AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${ordinaryPlan}
+        RETURNING strip_report->'closedPostCloseRankScratch' AS receipt`);
+      if (changed.length !== 1 || changed[0]!.receipt === null)
+        throw Error("Post-close rank completion receipt was not recorded");
+      const receipt = changed[0]!.receipt as Record<string, unknown>;
+      if (receipt.complete !== true || Object.entries(identity).some(([key,value]) => !same(receipt[key],value)))
+        throw Error("Post-close rank stored completion receipt differs from the verified removal");
+    }
+    signal.throwIfAborted();
+    return done;
+  });
+  return {...result,plan:applied,allocation:applied.allocation ?? null,settled:true};
+}
+
+export async function closedProgressiveJob(
+  db: DB,
+  engine: ClosedProgressiveBackend,
+  id: string,
+  options: ClosedProgressiveOptions,
 ) {
+  const startupOnly = options.startupOnly === true;
+  if ("startupOnly" in options && (!startupOnly || options.standaloneSibling !== true || options.keepMedia !== true ||
+      options.historicalRaw || options.linkedContinuation !== undefined || "terminalRanks" in options ||
+      "postCloseRanks" in options || "ordinaryPlan" in options ||
+      options.automatic || options.registerCompletedRead || !options.preserveSolver ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)))
+    throw Error("Startup-only requires an explicit standalone named keep-media sibling scope");
+  if (options.postCloseRanks !== undefined) {
+    if (options.postCloseRanks !== true || options.terminalRanks !== undefined)
+      throw Error("Invalid explicit post-close-rank scope");
+    return closedPostCloseRankScratch(db, engine, id, options);
+  }
+  if (options.ordinaryPlan !== undefined)
+    throw Error("An ordinary plan binding requires explicit post-close ranks");
+  if (options.terminalRanks !== undefined) {
+    if (options.terminalRanks !== true) throw Error("Invalid explicit terminal-rank scope");
+    return closedTerminalRankScratch(db, engine, id, options);
+  }
   const { now, ageMs, timeoutMs } = options;
   if (options.registerCompletedRead && (!options.inspect || !options.verifyCompleted || !options.expectedPlan))
     throw Error("Working-file registration requires an exact completed read-only replay");
@@ -1293,29 +2523,53 @@ export async function closedProgressiveJob(
     throw Error("Registered terminal source differs from the pinned read-only proof");
   const source = await db.transaction(async (raw) => {
     const tx = raw as unknown as DB;
-    await tx.execute(
-      sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('lock_timeout','500ms',true)`,
-    );
+    await setClosedRetentionPlanningLimits(tx, timeoutMs);
     if (options.linkedContinuation !== undefined)
       await assertClosedContinuation(tx, id, options.preserveSolver!, options.linkedContinuation, false);
     const media = inspectMedia
       ? await registeredImages(tx, id, false, !historical)
       : [];
-    const [ready] = await tx.execute(
-      sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, options.verifyCompleted ? options.expectedPlan : undefined, media, options.historicalRaw, options.preserveSolver, hubStop, options.automatic)}`,
+    const saved = closedFileReceipt(options.historicalRaw, options.preserveSolver);
+    const [ready] = await tx.execute<{id: string; scientificSha256?: unknown; mediaSha256?: unknown}>(
+      sql`SELECT j.id${options.verifyCompleted ? sql`,
+        (${saved})->'scientificSha256' AS "scientificSha256", (${saved})->'mediaSha256' AS "mediaSha256"` : sql``}
+        FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, options.verifyCompleted ? options.expectedPlan : undefined, media, options.historicalRaw, options.preserveSolver, hubStop, options.automatic)}`,
     );
     if (!ready)
       throw new Error(
         "Job has active ownership, a retention refusal, unbound media or an existing completion",
       );
-    return proofs(tx, id, media, historical, options.keepMedia, options.automatic);
+    if (options.verifyCompleted && !matchesEvidencePins(options, ready))
+      throw Error("Completed scientific or media evidence differs from the pinned proof");
+    let completedSibling: CompletedSiblingFiles | undefined;
+    if (options.preserveSolver && options.verifyCompleted) {
+      const [saved] = await tx.execute(sql`SELECT strip_report->'closedProgressiveSiblingFiles' AS receipt
+        FROM sim_jobs WHERE id=${id}::uuid`);
+      completedSibling = saved?.receipt as CompletedSiblingFiles | undefined;
+      if (!completedSibling || completedSibling.complete !== true || completedSibling.planSha256 !== options.expectedPlan)
+        throw Error("Completed sibling receipt differs from the exact replay");
+      checkStartupScope(completedSibling, startupOnly);
+      if (startupOnly && (completedSibling.outcome !== "signed-sibling-working-files" ||
+          ![completedSibling.files, completedSibling.bytes, completedSibling.verifiedArchives].every(n => Number.isSafeInteger(n) && n > 0) ||
+          !/^[a-f0-9]{64}$/.test(completedSibling.scientificSha256) || !/^[a-f0-9]{64}$/.test(completedSibling.mediaSha256) ||
+          terminalPromiseSha256(completedSibling.registeredTerminalPromise) !== stopSha256 ||
+          (completedSibling.registeredTerminalPromiseSha256 ?? null) !== stopSha256))
+        throw Error("Completed startup sibling receipt differs from the signed evidence or owner");
+    }
+    return {...await proofs(tx, id, media, historical, options.keepMedia, options.automatic), completedSibling};
   });
   const restoreSignal = options.signal ?? AbortSignal.timeout(20 * 60_000);
   const ordinaryAssignment = verifyNative ? await assertOrdinaryRegisteredCustody(db,id,restoreSignal) : undefined;
   const checkpointOptions = { legacyAssignment: !verifyNative, historical: Boolean(options.historicalRaw) };
   const manifests = source.archives.map((a) => a.manifest);
-  const plan = await engine.reclaimClosedProgressiveFiles(id, manifests, undefined, undefined, options.signal);
+  const nativeScope: ClosedProgressiveReclaimScope | undefined = startupOnly ? {startupOnly:true} : undefined;
+  const plan = await engine.reclaimClosedProgressiveFiles(id, manifests, undefined, undefined, options.signal, nativeScope);
   checkReceipt(plan, id, "planned");
+  checkStartupScope(plan, startupOnly);
+  if (source.completedSibling && (canonicalAnalysisJson(source.completedSibling.preservedSolver) !== canonicalAnalysisJson(plan.preservedSolver) ||
+      source.completedSibling.files !== plan.files || source.completedSibling.bytes !== plan.bytes ||
+      startupOnly && source.completedSibling.allocation?.fileAllocatedBytes !== plan.plannedAllocatedBytes))
+    throw Error("Completed sibling preservation proof changed during replay");
   const keptImages = manifests.some(m => m.keepMedia !== undefined);
   if (verifyNative) {
     if (!plan.plan || !plan.files || !plan.bytes) throw Error("No positive verified working file copies");
@@ -1339,7 +2593,7 @@ export async function closedProgressiveJob(
         options.preserveSolver !== `${caseDir}/transient_a${manifests.length}` ||
         manifests.some((_, i) => !owners.has(`${caseDir}/a${i}/evidence`)))
       throw Error("Named solver is not the next unreported sibling");
-    await checkPreservedSolver(id, options.preserveSolver, plan, options.signal ?? AbortSignal.timeout(120_000));
+    await checkPreservedSolver(id, options.preserveSolver, plan, options.signal ?? AbortSignal.timeout(120_000), startupOnly);
   } else if (plan.preservedSolver) {
     throw Error("Unexpected preserved solver proof");
   }
@@ -1353,23 +2607,49 @@ export async function closedProgressiveJob(
   let scientificSha256 = createHash("sha256")
     .update(JSON.stringify(points))
     .digest("hex");
-  let completedIdentity: CompletedScientificIdentity | undefined;
+  let completedProof: CompletedScientificProof | undefined;
   let completedScience: Awaited<ReturnType<typeof completedScientificPoints>> | undefined;
   if (options.expectedScientificSha256 && options.expectedScientificSha256 !== scientificSha256 &&
       options.automatic && options.inspect && options.verifyCompleted && !historical && !options.preserveSolver &&
       options.expectedPlan && options.expectedNativeOwner && options.expectedRestoreSha256) {
-    completedIdentity = { plan: options.expectedPlan, scientific: options.expectedScientificSha256,
+    completedProof = {kind:"automatic", identity:{ plan: options.expectedPlan, scientific: options.expectedScientificSha256,
       owner: options.expectedNativeOwner, restore: options.expectedRestoreSha256, media: options.expectedMediaSha256,
-      complete: Boolean(options.registerCompletedRead), files: plan.files, bytes: plan.bytes };
-    completedScience = await completedScientificPoints(db, id, source.instance, points, completedIdentity);
+      complete: Boolean(options.registerCompletedRead), files: plan.files, bytes: plan.bytes }};
+    completedScience = await completedScientificPoints(db, id, source.instance, points, completedProof);
+    points = completedScience.points;
+    scientificSha256 = createHash("sha256").update(JSON.stringify(points)).digest("hex");
+  } else if (options.expectedScientificSha256 && options.expectedScientificSha256 !== scientificSha256 &&
+      options.inspect && options.verifyCompleted && !historical && options.preserveSolver &&
+      options.expectedPlan && options.expectedMediaSha256) {
+    const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveSiblingFiles' AS saved
+      FROM sim_jobs WHERE id=${id}::uuid AND stripped_at IS NULL`);
+    const sibling = row?.saved as CompletedSiblingFiles | undefined;
+    const stopSha = sibling?.registeredTerminalPromise ? terminalPromiseSha256(sibling.registeredTerminalPromise) : null;
+    const stopValid = sibling?.registeredTerminalPromise === undefined
+      ? sibling?.registeredTerminalPromiseSha256 === undefined
+      : /^[a-f0-9]{64}$/.test(sibling.registeredTerminalPromiseSha256 ?? "") &&
+        stopSha === sibling.registeredTerminalPromiseSha256;
+    if (!sibling || sibling.complete !== true || sibling.outcome !== "signed-sibling-working-files" ||
+        sibling.planSha256 !== options.expectedPlan || sibling.scientificSha256 !== options.expectedScientificSha256 ||
+        sibling.mediaSha256 !== options.expectedMediaSha256 || sibling.preservedSolver?.directory !== options.preserveSolver ||
+        sibling.preservedSolver.linkedContinuation !== undefined ||
+        canonicalAnalysisJson(sibling.preservedSolver) !== canonicalAnalysisJson(plan.preservedSolver) || sibling.files !== plan.files ||
+        sibling.bytes !== plan.bytes || sibling.verifiedArchives !== points.length || !stopValid)
+      throw Error("Scientific point evidence differs from the pinned proof");
+    completedProof = {kind:"signed-sibling", identity:{
+      plan: sibling.planSha256, scientific: sibling.scientificSha256, media: sibling.mediaSha256, complete:true,
+      files: sibling.files, bytes: sibling.bytes, preservedSolver: sibling.preservedSolver,
+      ...(sibling.registeredTerminalPromise ? {registeredTerminalPromise:sibling.registeredTerminalPromise} : {}),
+      ...(sibling.registeredTerminalPromiseSha256 ? {registeredTerminalPromiseSha256:sibling.registeredTerminalPromiseSha256} : {}),
+    }};
+    completedScience = await completedScientificPoints(db, id, source.instance, points, completedProof);
     points = completedScience.points;
     scientificSha256 = createHash("sha256").update(JSON.stringify(points)).digest("hex");
   }
-  if (
-    options.expectedScientificSha256 &&
-    options.expectedScientificSha256 !== scientificSha256
-  )
+  if (options.expectedScientificSha256 !== undefined && options.expectedScientificSha256 !== scientificSha256)
     throw new Error("Scientific point evidence differs from the pinned proof");
+  if (startupOnly && source.completedSibling && source.completedSibling.scientificSha256 !== scientificSha256)
+    throw Error("Completed startup sibling scientific evidence changed");
   let mediaSha256: string | undefined;
   if (!historical && (keptImages || verifyNative))
     await assertWorkingPathsUnreferenced(db, id, plan.workingPaths ?? []);
@@ -1381,13 +2661,12 @@ export async function closedProgressiveJob(
       options.signal ?? AbortSignal.timeout(120_000),
       Boolean(historical),
     );
-    if (
-      options.expectedMediaSha256 &&
-      options.expectedMediaSha256 !== mediaSha256
-    )
-      throw Error("Kept media differ from the pinned proof");
   }
+  if (options.expectedMediaSha256 !== undefined && options.expectedMediaSha256 !== mediaSha256)
+    throw Error("Kept media differ from the pinned proof");
   const checkpointAssignment = await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions);
+  if (startupOnly && source.completedSibling && source.completedSibling.mediaSha256 !== mediaSha256)
+    throw Error("Completed startup sibling media evidence changed");
   const readbacks: ClosedProgressiveReadback[] = [];
   if (plan.state !== "absent" && plan.files) {
     const signal = options.signal ?? AbortSignal.timeout(20 * 60_000);
@@ -1536,29 +2815,44 @@ export async function closedProgressiveJob(
   } : undefined;
   if (options.expectedRestoreSha256 && automatic?.restoreSha256 !== options.expectedRestoreSha256)
     throw Error("Post-removal archive membership or sample changed");
+  if (startupOnly && source.completedSibling && source.completedSibling.verifiedArchives !== readbacks.length)
+    throw Error("Completed startup sibling archive count changed");
+  if (startupOnly)
+    await checkPreservedSolver(id, options.preserveSolver!, plan, restoreSignal, true);
   if (options.inspect) {
-    if (completedIdentity && completedScience) {
-      if (await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
+    const proofForReadback = completedProof;
+    const scienceForReadback = completedScience;
+    if (proofForReadback && scienceForReadback) {
+      // Automatic proof owns the ordinary assignment. Sibling proof keeps its
+      // original terminal authority and the legacy-compatible checkpoint owner.
+      if (proofForReadback.kind === "automatic" &&
+          await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
         throw Error("Registered file owner changed during completed-plan verification");
+      if (proofForReadback.kind === "signed-sibling" &&
+          terminalPromiseSha256(await registeredTerminalPromise(db, id, restoreSignal,
+            Boolean(proofForReadback.identity.registeredTerminalPromise))) !==
+          terminalPromiseSha256(proofForReadback.identity.registeredTerminalPromise))
+        throw Error("Registered terminal ownership changed during completed readback");
       if (await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions) !== checkpointAssignment)
         throw Error("Registered checkpoint ownership changed during completed readback");
       // Restoring every generation can take time. Recheck the live guards,
       // catalogue, active compact bytes and immutable proof before returning it.
       const freshScience = await db.transaction(async raw => {
         const tx = raw as unknown as DB;
-        await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('lock_timeout','500ms',true)`);
+        await setClosedRetentionPlanningLimits(tx, timeoutMs);
         const media = await registeredImages(tx, id, false, true);
         const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid
-          AND ${eligible(now, ageMs, options.expectedPlan, media, false, undefined, undefined, true)}`);
+          AND ${eligible(now, ageMs, options.expectedPlan, media, false, options.preserveSolver,
+            options.preserveSolver ? hubStop : undefined, proofForReadback.kind === "automatic")}`);
         if (!ready) throw Error("Job has active ownership during completed scientific readback");
-        const fresh = await proofs(tx, id, media, undefined, options.keepMedia, true);
+        const fresh = await proofs(tx, id, media, undefined, options.keepMedia, proofForReadback.kind === "automatic");
         if (fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
             JSON.stringify(fresh.archives) !== JSON.stringify(source.archives))
           throw Error("Closed job custody changed during completed scientific readback");
         await assertWorkingPathsUnreferenced(tx, id, plan.workingPaths!);
-        return completedScientificPoints(tx, id, fresh.instance, fresh.archives.map(a => a.point), completedIdentity!);
+        return completedScientificPoints(tx, id, fresh.instance, fresh.archives.map(a => a.point), proofForReadback);
       });
-      if (canonicalAnalysisJson(freshScience) !== canonicalAnalysisJson(completedScience))
+      if (canonicalAnalysisJson(freshScience) !== canonicalAnalysisJson(scienceForReadback))
         throw Error("Scientific point evidence changed during completed readback");
     }
     // Only an exact completed native replay with every original restored can bind
@@ -1580,6 +2874,7 @@ export async function closedProgressiveJob(
     if (workingRead && !completedScience && await assertOrdinaryRegisteredCustody(db, id, restoreSignal) !== ordinaryAssignment)
       throw Error("Registered file owner changed during completed-plan verification");
     return {
+      ...(startupOnly ? {startupOnly:true as const} : {}),
       plan,
       readbacks,
       points,
@@ -1590,7 +2885,6 @@ export async function closedProgressiveJob(
       settled: false,
     };
   }
-  let allocation: ClosedProgressiveReclaimResponse["allocation"] = null;
   options.signal?.throwIfAborted();
   // All authenticated network reads finish before the write transaction starts.
   const confirmedStop = options.preserveSolver ? await registeredTerminalPromise(db, id, options.signal, Boolean(hubStop)) : undefined;
@@ -1600,22 +2894,20 @@ export async function closedProgressiveJob(
     throw Error("Registered retention assignment changed during restore");
   if (await assertRegisteredCheckpointReleased(db, id, restoreSignal, checkpointOptions) !== checkpointAssignment)
     throw Error("Registered checkpoint ownership changed during restore");
-  const settled = await db.transaction(async (raw) => {
+  const applied = await db.transaction(async (raw) => {
     const tx = raw as unknown as DB;
-    await tx.execute(
-      sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true)`,
-    );
+    await setClosedRetentionPlanningLimits(tx, timeoutMs, false);
     const [locked] = await tx.execute(
       sql`SELECT id FROM sim_jobs WHERE id=${id}::uuid FOR UPDATE SKIP LOCKED`,
     );
-    if (!locked) return false;
+    if (!locked) return undefined;
     if (options.linkedContinuation !== undefined)
       await assertClosedContinuation(tx, id, options.preserveSolver!, options.linkedContinuation, true);
     const media = inspectMedia ? await registeredImages(tx, id, true, !historical) : [];
     const [ready] = await tx.execute(
       sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, undefined, media, options.historicalRaw, options.preserveSolver, confirmedStop)}`,
     );
-    if (!ready) return false;
+    if (!ready) return undefined;
     if (options.automatic) {
       const [local] = await tx.execute(sql`SELECT j.request_payload#>>'{remoteProgressiveExecution,contentSignature}' AS assignment,
         EXISTS(SELECT FROM progressive_historical_raw_archives c WHERE c.sim_job_id=j.id) AS historical FROM sim_jobs j WHERE j.id=${id}::uuid`);
@@ -1632,6 +2924,7 @@ export async function closedProgressiveJob(
       JSON.stringify(fresh.archives) !== JSON.stringify(source.archives)
     )
       throw new Error("Closed job custody changed during preflight");
+    let completed: ClosedProgressiveReclaimResponse | undefined;
     if (plan.state !== "absent" && plan.files) {
       const done = await engine.reclaimClosedProgressiveFiles(
         id,
@@ -1639,10 +2932,17 @@ export async function closedProgressiveJob(
         plan.plan!,
         readbacks,
         options.signal,
+        nativeScope,
       );
       checkReceipt(done, id, "reclaimed");
+      checkStartupScope(done, startupOnly);
       if (options.preserveSolver && canonicalAnalysisJson(done.preservedSolver) !== canonicalAnalysisJson(plan.preservedSolver))
         throw Error("Unreported solver changed during signed sibling release");
+      if (startupOnly)
+        await checkPreservedSolver(id, options.preserveSolver!, done, restoreSignal, true);
+      if (startupOnly && (done.plannedAllocatedBytes !== plan.plannedAllocatedBytes ||
+          done.allocation?.fileAllocatedBytes !== plan.plannedAllocatedBytes))
+        throw Error("Startup sibling allocation differs from its pinned plan");
       if (
         keptImages &&
         (canonicalAnalysisJson(done.mediaFiles) !==
@@ -1656,16 +2956,19 @@ export async function closedProgressiveJob(
       if (options.automatic && (!done.allocation || !done.nativeOwner || canonicalAnalysisJson(done.nativeOwner) !== canonicalAnalysisJson(plan.nativeOwner) ||
           canonicalAnalysisJson(done.workingPaths) !== canonicalAnalysisJson(plan.workingPaths)))
         throw Error("Automatic removal differs from the measured native working set");
-      allocation = done.allocation ?? null;
       if (
         done.state !== "reclaimed" ||
+        (plan.replayed && !done.replayed) ||
+        (!options.preserveSolver && done.preservedSolver !== undefined) ||
         done.plan !== plan.plan ||
+        done.plannedAllocatedBytes !== plan.plannedAllocatedBytes ||
         done.bytes !== plan.bytes ||
         done.files !== plan.files
       )
         throw new Error(
           "Closed progressive cleanup differs from verified plan",
         );
+      completed = done;
     }
     await record(
       tx,
@@ -1683,24 +2986,26 @@ export async function closedProgressiveJob(
       plan.plan,
       readbacks.length,
       scientificSha256,
-      allocation,
+      completed?.allocation ?? null,
       mediaSha256,
       options.historicalRaw,
       plan.preservedSolver,
       confirmedStop,
       automatic,
+      startupOnly ? true : undefined,
     );
-    return true;
+    return {plan: completed ?? plan, allocation: completed?.allocation ?? null};
   });
   return {
-    plan,
+    ...(startupOnly ? {startupOnly:true as const} : {}),
+    plan: applied?.plan ?? plan,
     readbacks,
     points,
     scientificSha256,
     ...(mediaSha256 ? { mediaSha256, keptMediaRows: source.media } : {}),
     ...(confirmedStop ? { registeredTerminalPromise: confirmedStop, registeredTerminalPromiseSha256: stopSha256! } : {}),
-    allocation,
-    settled,
+    allocation: applied?.allocation ?? null,
+    settled: applied !== undefined,
   };
 }
 
@@ -1714,9 +3019,15 @@ type AppliedFileReceipt = {
   automaticVerification?: AutomaticVerification;
 };
 
+function validOrdinaryFilePins(saved: AppliedFileReceipt) {
+  return isSha256(saved.planSha256) && isSha256(saved.scientificSha256) &&
+    (saved.mediaSha256 === undefined || isSha256(saved.mediaSha256)) &&
+    !hasSiblingIdentity(saved) && !hasPostCloseIdentity(saved);
+}
+
 async function loadClosedOwnerPage(db: DB, now: Date, ageMs: number, timeoutMs: number, automatic: boolean) {
   return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true)`);
+    await setClosedRetentionPlanningLimits(tx as unknown as DB, timeoutMs, false);
     const [cursor] = await tx.execute(sql`SELECT closed_progressive_retention_after_id AS after
       FROM sweeper_state WHERE id=1`);
     if (!cursor) return null;
@@ -1754,8 +3065,7 @@ async function confirmAutomaticFiles(db: DB, engine: ClosedProgressiveBackend, i
                                     now: Date, ageMs: number, timeoutMs: number, signal: AbortSignal) {
   const proof = saved.automaticVerification;
   if (saved.complete || !proof || proof.state !== "awaiting-readback") return false;
-  if (!/^[a-f0-9]{64}$/.test(proof.restoreSha256) || !/^[a-f0-9]{64}$/.test(saved.scientificSha256) ||
-      !/^[a-f0-9]{64}$/.test(saved.planSha256) || !proof.owner)
+  if (!isSha256(proof.restoreSha256) || !validOrdinaryFilePins(saved) || !proof.owner)
     throw Error("Missing durable automatic restore identity");
   const after = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic:true,inspect:true,
     verifyCompleted:true,expectedPlan:saved.planSha256,expectedScientificSha256:saved.scientificSha256,
@@ -1788,6 +3098,8 @@ export async function registerClosedWorkingFileRead(
       AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${expectedPlan}`);
   if (!row) throw Error("No matching completed ordinary working-file receipt");
   const saved = row.saved as AppliedFileReceipt;
+  if (saved.planSha256 !== expectedPlan || !validOrdinaryFilePins(saved))
+    throw Error("Incomplete ordinary working-file evidence identity");
   const native = saved.automaticVerification;
   const verified = await closedProgressiveJob(db, engine, job, {
     now: new Date(), ageMs: 0, timeoutMs, signal, inspect: true, verifyCompleted: true, registerCompletedRead: true,
@@ -1795,7 +3107,8 @@ export async function registerClosedWorkingFileRead(
     expectedPlan, expectedScientificSha256: saved.scientificSha256, expectedMediaSha256: saved.mediaSha256,
     expectedRestoreSha256: native?.restoreSha256, expectedNativeOwner: native?.owner,
   });
-  if (!("workingRead" in verified) || !verified.workingRead || !verified.plan.replayed || verified.workingRead.sources.length === 0)
+  if (!("workingRead" in verified) || !verified.workingRead || !verified.plan.replayed ||
+      verified.mediaSha256 !== saved.mediaSha256 || verified.workingRead.sources.length === 0)
     throw Error("Native peer did not verify the completed working-file inventory");
   if (preview) return verified.workingRead;
   const body = JSON.stringify(verified.workingRead);

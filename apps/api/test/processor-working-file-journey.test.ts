@@ -796,7 +796,7 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
       let forcedResponseFault: "replay" | "missing-proof" | "proof" | "proof-format" | "duplicate-proof"
         | "content" | "truncated" | "extra" | "digest" | "generation" | "plan" | "length" | "encoding" | "content-type"
         | "transfer-encoding" | "cache" | "redirect" | "redirected" | "response-url" | "mixed-mode" | "oversize" | "partial"
-        | "job" | "path" | "nonce" | "expires" | "request" | "authority" | undefined;
+        | "job" | "path" | "nonce" | "expires" | "request" | "authority" | "late-error" | undefined;
       let expectedForcedHeader: string | undefined;
       let forcedEngineForwards = 0;
       let afterForcedResponse: (() => void) | undefined;
@@ -808,14 +808,16 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
         assertNoCliTransaction();
         const forwardedHeaders = new Headers(init?.headers);
         const forwardedChallenge = forwardedHeaders.get(processorPreflightHeader);
-        if (url.startsWith(forcedEnginePrefix) && forwardedChallenge !== null && expectedForcedHeader !== undefined) {
+        if (url.startsWith(forcedEnginePrefix) && forwardedChallenge !== null) {
           forcedEngineForwards++;
-          // Keep proof/auth material out of failed assertion output.
-          expect(forwardedChallenge === expectedForcedHeader).toBe(true);
-          expect(forwardedHeaders.get("authorization") === "Bearer " + processorControlToken).toBe(true);
-          expect(forwardedHeaders.get("accept-encoding")).toBe("identity");
-          expect(init?.method ?? "GET").toBe("GET");
-          expect(init?.redirect).toBe("error");
+          if (expectedForcedHeader !== undefined) {
+            // Keep proof/auth material out of failed assertion output.
+            expect(forwardedChallenge === expectedForcedHeader).toBe(true);
+            expect(forwardedHeaders.get("authorization") === "Bearer " + processorControlToken).toBe(true);
+            expect(forwardedHeaders.get("accept-encoding")).toBe("identity");
+            expect(init?.method ?? "GET").toBe("GET");
+            expect(init?.redirect).toBe("error");
+          }
           if (forcedResponseFault === "replay") {
             if (!previousForcedResponse) throw Error("Processor replay requires an earlier genuine HTTP response");
             const replay = new Response(previousForcedResponse.bytes, {
@@ -879,6 +881,19 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
               headers.set(processorProofHeader, processorMac(fields));
               break;
             }
+          }
+          if (forcedResponseFault === "late-error") {
+            const late = new Response(new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(bytes);
+                controller.error(Error("fixture late stream error"));
+              },
+            }), { status, headers });
+            Object.defineProperties(late, {
+              url: { value: responseUrl }, redirected: { value: redirected },
+            });
+            afterForcedResponse?.();
+            return late;
           }
           afterForcedResponse?.();
           const tampered = new Response(bytes, { status, headers });
@@ -1835,6 +1850,101 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
           await assertColdHttpRead(gateway, presentMember);
           await assertOrdinaryPresent(gateway, originalBytes);
         }
+        expect(await f.snapshot()).toEqual(beforeReads);
+        await assertOriginals(readOriginals);
+
+        // The sweeper reader must use the same private Node gateway and the
+        // installed HZ route. Its result is metadata only: the bytes and every
+        // generation/plan fact must have come from the authenticated response.
+        const { verifyProcessorDeployedDownload } = await import("../../sweeper/src/processor-working-file-download");
+        const readerBytes = memberBytes(presentMember);
+        const readerSha256 = sha(readerBytes);
+        type DeployedDownloadInput = Parameters<typeof verifyProcessorDeployedDownload>[0];
+        const readerInput = (overrides: Partial<DeployedDownloadInput> = {}): DeployedDownloadInput => ({
+          baseUrl: workerOrigin, controlToken: processorControlToken, pins: request, registration: entry,
+          relativePath: presentMember, byteSize: readerBytes.length, sha256: readerSha256,
+          signal: new AbortController().signal, ...overrides,
+        });
+        const readerExpected = {
+          route: "/jobs/{job_id}/files/{path:path}", path: presentMember, byteSize: readerBytes.length,
+          sha256: readerSha256, status: 200, contentSha256: readerSha256,
+          gcsGeneration: request.generation, workingFilePlan: source.planSha256,
+        };
+        const readerForwards = forcedEngineForwards;
+        const readerProviderReads = await providerReads();
+        const readerLocalReads = ordinaryMediaReads.mock.calls.length;
+        const firstReaderDownload = await verifyProcessorDeployedDownload(readerInput());
+        expect(firstReaderDownload).toEqual(readerExpected);
+        // A replayed nonce is consumed by the HZ gateway. Two successful reads
+        // therefore prove the caller generated two independent 32-byte nonces.
+        const secondReaderDownload = await verifyProcessorDeployedDownload(readerInput());
+        expect(secondReaderDownload).toEqual(readerExpected);
+        expect(forcedEngineForwards).toBe(readerForwards + 2);
+        expect(await providerReads()).toBe(readerProviderReads + 8);
+        expect(ordinaryMediaReads.mock.calls.length).toBe(readerLocalReads);
+        const readerMetadata = JSON.stringify(firstReaderDownload);
+        for (const secret of [processorControlToken, processorFixtureToken,
+          fixtureDatabaseEnv.PGPASSWORD, fixtureDatabaseEnv.DATABASE_URL])
+          expect(readerMetadata.includes(secret)).toBe(false);
+
+        // Every complete response fact is authenticated before the helper can
+        // return. These faults are injected after the real HZ response, so a
+        // local file or a caller-supplied digest cannot satisfy the read.
+        for (const fault of ["replay", "missing-proof", "proof", "proof-format", "duplicate-proof",
+          "content", "truncated", "extra", "late-error", "digest", "generation", "plan", "length",
+          "encoding", "content-type", "transfer-encoding", "cache", "redirect", "redirected",
+          "response-url", "mixed-mode", "oversize", "partial", "job", "path", "nonce", "expires",
+          "request", "authority"] as const) {
+          const beforeForward = forcedEngineForwards;
+          forcedResponseFault = fault;
+          try {
+            await expect(verifyProcessorDeployedDownload(readerInput())).rejects.toThrow();
+          } finally { forcedResponseFault = undefined; }
+          expect(forcedEngineForwards).toBe(beforeForward + 1);
+          expect(ordinaryMediaReads.mock.calls.length).toBe(readerLocalReads);
+        }
+
+        // The Node route requires the existing control-plane bearer. Upstream
+        // solver credentials and an empty bearer must never reach the engine.
+        for (const controlToken of ["", processorFixtureToken]) {
+          const beforeForward = forcedEngineForwards;
+          let failure: unknown;
+          try { await verifyProcessorDeployedDownload(readerInput({ controlToken })); }
+          catch (error) { failure = error; }
+          expect(failure).toBeDefined();
+          const failureText = String(failure);
+          for (const secret of [processorControlToken, processorFixtureToken,
+            fixtureDatabaseEnv.PGPASSWORD, fixtureDatabaseEnv.DATABASE_URL])
+            expect(failureText.includes(secret)).toBe(false);
+          expect(forcedEngineForwards).toBe(beforeForward);
+        }
+
+        // Stored registration identity is a scope boundary. Mismatched pins,
+        // authority, path, size, and digest are refused before a usable result.
+        const alteredGeneration = request.generation === "1" ? "2" : "1";
+        for (const input of [
+          readerInput({ pins: { ...request, generation: alteredGeneration } }),
+          readerInput({ registration: { ...entry, authoritySha256: entry.authoritySha256[0] === "0" ? "1" + entry.authoritySha256.slice(1) : "0" + entry.authoritySha256.slice(1) } }),
+          readerInput({ relativePath: presentMember.replace("/U", "/%55") }),
+          readerInput({ byteSize: readerBytes.length + 1 }),
+          readerInput({ sha256: readerSha256[0] === "0" ? "1" + readerSha256.slice(1) : "0" + readerSha256.slice(1) }),
+        ]) {
+          await expect(verifyProcessorDeployedDownload(input)).rejects.toThrow();
+        }
+
+        // Cancellation is checked both before admission and after the engine
+        // has produced its response, so no partial body can become a receipt.
+        const alreadyAborted = new AbortController();
+        alreadyAborted.abort();
+        const noForward = forcedEngineForwards;
+        await expect(verifyProcessorDeployedDownload(readerInput({ signal: alreadyAborted.signal }))).rejects.toThrow();
+        expect(forcedEngineForwards).toBe(noForward);
+        const duringRead = new AbortController();
+        afterForcedResponse = () => duringRead.abort();
+        try {
+          await expect(verifyProcessorDeployedDownload(readerInput({ signal: duringRead.signal }))).rejects.toThrow();
+        } finally { afterForcedResponse = undefined; }
+        expect(ordinaryMediaReads.mock.calls.length).toBe(readerLocalReads);
         expect(await f.snapshot()).toEqual(beforeReads);
         await assertOriginals(readOriginals);
 

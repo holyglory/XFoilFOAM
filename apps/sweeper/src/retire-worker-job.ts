@@ -1,0 +1,76 @@
+/** Manual entry point. Production uses the same safety checks as the remote sweeper. */
+import { createClient } from "@aerodb/db";
+import { retireClosedWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
+import { FileRetentionHold } from "./retention-files";
+import { channel } from "node:diagnostics_channel";
+import { ArchiveAdmissionBusy } from "./registered-retention-owner";
+
+const [mode, job, plan, ...other] = process.argv.slice(2);
+const empty = mode === "--unstarted-preview" || mode === "--unstarted-apply";
+if (empty) {
+  if (other.length || plan !== undefined || !job || (job !== "batch" && !/^[a-f0-9-]{36}$/.test(job)))
+    throw Error("Usage: retire-worker-job --unstarted-preview|--unstarted-apply UUID|batch");
+  const preview = mode === "--unstarted-preview";
+  const client = createClient({ max: 1, connection: { application_name: "unstarted-worker-retirement",
+    ...(preview ? { default_transaction_read_only: "on" } : {}) } });
+  try {
+    const receipts = await retireUnstartedWorkers(client.db, AbortSignal.timeout(45_000),
+      { preview, limit: 32, ...(job === "batch" ? {} : { job }) });
+    console.log(JSON.stringify({ job, receipts }));
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
+    console.error(JSON.stringify({ job, status:"held", reason:"Cancellation verification failed",
+      ...(cause?.code && /^[0-9A-Z]{5}$/.test(cause.code) ? { database: cause.code } : {}) }));
+    process.exitCode = 1;
+  } finally { await client.sql.end(); }
+} else {
+if (!job || !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "") ||
+    other.length || (mode === "--preview" ? plan !== undefined : !/^[0-9a-f]{64}$/.test(plan ?? ""))) {
+  throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN");
+}
+const action = mode === "--preview" ? "preview" : mode === "--recover" ? "recover" : "apply";
+const client = createClient({ max: 2, connection: { application_name: "closed-worker-retirement",
+  ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } });
+// Only retain fixed categories. Never retain signed URLs, stack traces or request objects.
+const started = performance.now();
+let route = "local", requests = 0, responses = 0, lastStatus: number | undefined, busy = 0;
+const begin = ({ request }: { request: { path: string } }) => {
+  ++requests;
+  route = request.path.includes("/retention-owner") ? "owner" :
+    request.path.includes("/evidence-uploads/") ? "evidence" : "other";
+};
+const headers = ({ response }: { response: { statusCode: number } }) => {
+  ++responses;
+  lastStatus = response.statusCode;
+  if (lastStatus === 503) ++busy;
+};
+const onRequest = (value: unknown) => begin(value as Parameters<typeof begin>[0]);
+const onResponse = (value: unknown) => headers(value as Parameters<typeof headers>[0]);
+const requestChannel = channel("undici:request:create"), headerChannel = channel("undici:request:headers");
+requestChannel.subscribe(onRequest);
+headerChannel.subscribe(onResponse);
+try {
+  const receipt = await retireClosedWorkerJob(client.db, job, {
+    action, ...(mode === "--release" ? { ordinaryPlan: plan } : { plan }),
+    volume: process.env.MEDIA_DIR ?? "/data/airfoilfoam",
+    timeoutMs: 60_000, signal: AbortSignal.timeout(30 * 60_000),
+  });
+  console.log(JSON.stringify(receipt));
+} catch (error) {
+  // Do not log request errors or SQL with payloads, bindings, signed links or credentials.
+  const reason = error instanceof ArchiveAdmissionBusy ? "Archive admission busy" :
+    error instanceof FileRetentionHold ? error.message :
+    error instanceof Error && /^[a-zA-Z0-9 ,.-]{1,140}$/.test(error.message) ? error.message : "custody check failed";
+  const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
+  console.error(JSON.stringify({ job, status: "held", reason,
+    elapsedMs: Math.round(performance.now() - started), route, requests, responses, busy, lastStatus,
+    failure: error instanceof ArchiveAdmissionBusy ? "busy" : error instanceof FileRetentionHold ? "native" :
+      error instanceof Error && ["TimeoutError","AbortError","TypeError"].includes(error.name) ? error.name : "verification",
+    ...(cause?.code && /^[0-9A-Z]{5}$/.test(cause.code) ? { database: cause.code } : {}) }));
+  process.exitCode = 1;
+} finally {
+  requestChannel.unsubscribe(onRequest);
+  headerChannel.unsubscribe(onResponse);
+  await client.sql.end();
+}
+}
