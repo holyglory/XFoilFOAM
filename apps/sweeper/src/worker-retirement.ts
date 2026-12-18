@@ -923,6 +923,213 @@ function cancellationOwner(row: CancelledRow) {
   return { job: row.id, engine: envelope.request.expected_engine };
 }
 
+function emptyCancelledResult(value: unknown) {
+  if (value === null) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const result = value as Record<string, unknown>;
+  return result.state === "cancelled" && Array.isArray(result.polars) && result.polars.length === 0 &&
+    !result.points && !result.attempts && !result.evidence_artifacts;
+}
+
+/** Authenticate the registered execution namespace before allowing a started
+ * cancellation to lose its local workspace. A zero completed-case count is
+ * necessary but is not sufficient: the stop fence and signed empty result
+ * must belong to this exact assignment. */
+function startedCancellationOwner(row: CancelledRow) {
+  const envelope = verifyProgressiveRemoteExecution(
+    row.payload.remoteProgressiveExecution,
+    {
+      executionId: row.id,
+      solverId: row.solver_id,
+      promiseId: row.promise_id,
+      contentSignature: row.assignment_signature,
+    },
+  );
+  const { report, contentSignature } = validateProgressiveRemoteReport(
+    row.report,
+    envelope,
+  );
+  const proof = report.stopProof;
+  if (
+    canonicalRemoteHubBaseUrl(row.hub) !== row.payload.upstreamBaseUrl ||
+    canonicalAnalysisJson(row.payload.engineRequest) !==
+      canonicalAnalysisJson(envelope.request) ||
+    !envelope.request.expected_engine ||
+    contentSignature !== row.content_signature ||
+    report.status.state !== "cancelled" ||
+    report.status.total_cases !== envelope.scope.units.length ||
+    report.status.completed_cases !== 0 ||
+    !emptyCancelledResult(report.result) ||
+    !proof ||
+    proof.ownership_basis !== "recorded_execution_namespace" ||
+    proof.job_id !== row.id ||
+    proof.fence !== "cancel_marker" ||
+    proof.execution_stopped !== true ||
+    proof.producer_stopped !== true ||
+    proof.namespace_verified !== true ||
+    !Array.isArray(proof.remaining) ||
+    proof.remaining.length ||
+    proof.error !== null
+  )
+    throw Error("Missing final started zero-output cancellation");
+  return { job: row.id, engine: envelope.request.expected_engine, assignmentSignature: envelope.contentSignature };
+}
+
+/** Retire only registered HZ executions that started, stopped, and produced no
+ * output. The hub's current dispatch/checkpoint affirmation is obtained before
+ * the native detach; the accepted and cancelled submission fences remain. */
+export async function retireCancelledWorkers(
+  db: DB,
+  signal: AbortSignal,
+  options: {
+    preview?: boolean;
+    volume?: string;
+    limit?: number;
+    job?: string;
+  } = {},
+): Promise<CancellationReceipt[]> {
+  const {
+    preview = false,
+    volume = process.env.MEDIA_DIR ?? "/data/airfoilfoam",
+    limit = 16,
+    job,
+  } = options;
+  if (
+    configuredDeploymentRole() !== "remote-solver" ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > 32 ||
+    (job !== undefined && !uuid.test(job))
+  )
+    throw Error("Invalid started cancellation scope");
+  signal.throwIfAborted();
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('statement_timeout','12000',true),set_config('lock_timeout','500ms',true),
+      set_config('jit','off',true)`);
+    const rows = await tx.execute<CancelledRow>(sql`SELECT j.id, j.request_payload AS payload, s.upstream_base_url AS hub,
+      p.registered_solver_id AS solver_id, p.id AS promise_id, r.report,
+      r.assignment_signature, r.content_signature
+    FROM sim_jobs j
+    JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
+    JOIN sync_api_settings s ON s.id=1 AND p.registered_solver_id=s.remote_solver_registered_id
+    JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
+    JOIN progressive_worker_reports r ON r.sim_job_id=j.id AND r.stopped_engine_job_id=j.id::text
+      AND r.sequence=(SELECT max(last.sequence) FROM progressive_worker_reports last
+        WHERE last.sim_job_id=j.id AND last.stopped_engine_job_id=j.id::text)
+    WHERE j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id=j.id::text
+      AND j.total_cases>0 AND j.completed_cases=0 AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
+      AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
+      AND j.request_payload->>'remoteSolver'='true'
+      AND j.request_payload ? 'remoteProgressiveExecution'
+      AND p.source_base_url=j.request_payload->>'upstreamBaseUrl' AND p.status IN ('cancelled','expired')
+      AND i.assignment_signature=j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
+      AND r.assignment_signature=i.assignment_signature AND r.acknowledged_at IS NOT NULL
+      AND r.report#>>'{status,state}'='cancelled' AND r.report#>>'{status,completed_cases}'='0'
+      AND r.report#>>'{stopProof,ownership_basis}'='recorded_execution_namespace'
+      AND r.report#>>'{stopProof,fence}'='cancel_marker'
+      AND (r.report->'result'='null'::jsonb OR
+        (r.report#>>'{result,state}'='cancelled' AND r.report#>'{result,polars}'='[]'::jsonb
+          AND NOT (r.report->'result' ? 'points') AND NOT (r.report->'result' ? 'attempts')))
+      AND (SELECT count(*) FROM progressive_worker_reports stopped
+        WHERE stopped.sim_job_id=j.id AND stopped.stopped_engine_job_id=j.id::text)=1
+      AND NOT EXISTS (SELECT FROM progressive_worker_reports output
+        WHERE output.sim_job_id=j.id AND
+          (COALESCE(output.report#>'{result,polars}','[]'::jsonb)<>'[]'::jsonb
+            OR output.report->'result' ? 'points' OR output.report->'result' ? 'attempts'))
+      AND NOT EXISTS (SELECT FROM progressive_worker_reports pending
+        WHERE pending.sim_job_id=j.id AND pending.acknowledged_at IS NULL)
+      AND NOT EXISTS (SELECT FROM progressive_worker_report_conflicts dispute WHERE dispute.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_submission_intents other
+        WHERE other.sim_job_id=j.id AND other.assignment_signature IS DISTINCT FROM i.assignment_signature)
+      AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.engine_job_id=j.id::text)
+      AND NOT EXISTS (SELECT FROM results actual WHERE actual.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM results actual WHERE actual.engine_job_id=j.id::text)
+      AND NOT EXISTS (SELECT FROM solver_evidence_artifacts evidence WHERE evidence.engine_job_id=j.id::text)
+      AND NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts evidence WHERE evidence.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_report_science_proofs document WHERE document.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_report_result_anchors document WHERE document.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_hub_receipts receipt WHERE receipt.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_archive_receipts receipt WHERE receipt.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_archive_deliveries delivery WHERE delivery.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_archive_reclaims reclaim WHERE reclaim.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_delivery_points point WHERE point.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_delivery_order item WHERE item.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_delivery_failures failure WHERE failure.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_staging_failures failure WHERE failure.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims claim
+        WHERE claim.sim_job_id=j.id AND claim.claim_expires_at>clock_timestamp())
+      AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts receipt WHERE receipt.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads upload WHERE upload.engine_job_id=j.id::text)
+      AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries delivery
+        WHERE delivery.sim_job_id=j.id AND delivery.state NOT IN ('delivered','superseded'))
+      AND NOT EXISTS (SELECT FROM sync_remote_hub_binding_receipts receipt WHERE receipt.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_attempts attempt
+        WHERE attempt.sim_job_id=j.id AND attempt.outcome='running')
+      AND NOT EXISTS (SELECT FROM progressive_ingestion_ownership_recoveries recovery WHERE recovery.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_publication_recoveries recovery WHERE recovery.sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans recovery WHERE recovery.parent_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id AND child.parent_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id AND child.engine_job_id=j.id::text)
+      AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id
+        AND child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.id::text)
+      AND j.strip_report->'cancelledRetirement' IS NULL
+      AND COALESCE((j.strip_report#>>'{cancelledRetry,after}')::timestamptz,'-infinity')<=clock_timestamp()
+      ${job ? sql`AND j.id=${job}::uuid` : sql``}
+    ORDER BY j.id LIMIT ${limit}
+    ${preview ? sql`` : sql`FOR UPDATE OF j SKIP LOCKED FOR SHARE OF p,i,r SKIP LOCKED`}`);
+    const owners: Array<ReturnType<typeof startedCancellationOwner>> = [];
+    const receipts: CancellationReceipt[] = [];
+    for (const row of rows) {
+      try {
+        const owner = startedCancellationOwner(row);
+        const assignment = await assertRegisteredCheckpointReleased(tx as unknown as DB, row.id, signal,
+          { workingFileReverification: true, cancelledZeroOutput: true });
+        if (assignment !== owner.assignmentSignature) throw Error("Current hub dispatch changed");
+        owners.push(owner);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        receipts.push({ job: row.id, status: "held", files: 0, allocatedBytes: 0 });
+      }
+    }
+    if (owners.length) {
+      const result = await callNative(
+        { volume, signal },
+        { action: "cancelled-zero-output", preview, owners },
+      );
+      if (
+        !Array.isArray(result) ||
+        result.length !== owners.length ||
+        result.some(
+          (item, index) =>
+            item?.job !== owners[index]?.job ||
+            !["absent", "held", "planned", preview ? "interrupted" : "removed"].includes(item.status) ||
+            !Number.isSafeInteger(item.files) ||
+            item.files < 0 ||
+            !Number.isSafeInteger(item.allocatedBytes) ||
+            item.allocatedBytes < 0,
+        )
+      )
+        throw Error("Unexpected started cancellation receipt");
+      receipts.push(...result as CancellationReceipt[]);
+    }
+    if (!preview && receipts.length) {
+      signal.throwIfAborted();
+      const saved = await tx.execute(sql`
+        UPDATE sim_jobs j SET strip_report=(coalesce(j.strip_report,'{}'::jsonb)-'cancelledRetry') ||
+          CASE WHEN entry->>'status'='held' THEN jsonb_build_object('cancelledRetry',
+            jsonb_build_object('after',clock_timestamp()+interval '30 minutes'))
+          ELSE jsonb_build_object('cancelledRetirement',entry || jsonb_build_object('checkedAt',clock_timestamp())) END
+        FROM jsonb_array_elements(${JSON.stringify(receipts)}::jsonb) entry
+        WHERE j.id=(entry->>'job')::uuid AND j.status='cancelled' AND j.engine_job_id=j.id::text
+          AND j.strip_report->'cancelledRetirement' IS NULL RETURNING j.id`);
+      if (saved.length !== receipts.length)
+        throw Error("Started cancellation changed during cleanup");
+    }
+    return receipts;
+  });
+}
+
 /** A cancellation may arrive before registration. There is deliberately no
  * request file in that case. Authenticate the single acknowledged zero-work
  * report, then check the surviving submission fence and both native locks. */

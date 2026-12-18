@@ -574,6 +574,197 @@ def retire(volume, packet):
 
 _CANCELLED = {".execute.lock", ".publication.lock", "cancelled", ".execution-not-started.json", "status.json"}
 
+_STARTED_CANCELLED = {
+    ".execute.lock", ".publication.lock", ".execution-owner.json", ".stripped.json",
+    "cancelled", "cases", "meshes", "request.json", "result.json", "runtime.json", "status.json",
+}
+_STARTED_CANCELLED_FENCE = {".submission.lock", ".submission-accepted.json", ".submission-cancelled.json"}
+_STARTED_CANCELLED_OPTIONAL_FENCE = ".submission-dispatching.json"
+
+
+@contextmanager
+def _optional_lock(path):
+    """Lock a publication fence, creating it only after execute ownership.
+
+    Older HZ roots predate the publication lock. The caller must already hold
+    ``.execute.lock`` before entering this context; that ordering closes the
+    create-versus-publish race while keeping preview read-only after exit.
+    """
+    created = False
+    fd = None
+    held = None
+    try:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            created = True
+        held = os.fstat(fd)
+        require(stat.S_ISREG(held.st_mode) and held.st_nlink == 1, "invalid publication lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(os.path.samestat(held, path.lstat()), "publication lock changed")
+        yield created
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if created and held is not None and os.path.lexists(path):
+            try:
+                if os.path.samestat(held, path.lstat()):
+                    path.unlink()
+                    _sync(path.parent)
+            except FileNotFoundError:
+                pass
+
+
+def _started_cancelled_fence(directory, job, engine, allowed):
+    names = set(os.listdir(directory)) - allowed
+    require(names <= _STARTED_CANCELLED_FENCE | {_STARTED_CANCELLED_OPTIONAL_FENCE} and
+            _STARTED_CANCELLED_FENCE <= names,
+            "submission is not an accepted cancellation fence")
+    accepted_raw, accepted = regular_json(directory / ".submission-accepted.json", 65536)
+    cancelled_raw, cancelled = regular_json(directory / ".submission-cancelled.json", 65536)
+    for value, state in ((accepted, "accepted"), (cancelled, "cancelled")):
+        require(value.get("version") == 1 and value.get("job_id") == job and
+                value.get("state") == state and value.get("recorded_at") and
+                (directory / f".submission-{state}.json").lstat().st_nlink == 1,
+                "submission fence differs")
+    require(cancelled.get("requested_engine") == engine, "cancellation route differs")
+    dispatching = None
+    if _STARTED_CANCELLED_OPTIONAL_FENCE in names:
+        dispatching_raw, dispatching = regular_json(directory / _STARTED_CANCELLED_OPTIONAL_FENCE, 65536)
+        require(dispatching.get("version") == 1 and dispatching.get("job_id") == job and
+                dispatching.get("state") == "dispatching" and
+                _SHA.fullmatch(dispatching.get("request_sha256", "")) and
+                (directory / _STARTED_CANCELLED_OPTIONAL_FENCE).lstat().st_nlink == 1,
+                "submission dispatch fence differs")
+    dispatch_digest = [hashlib.sha256(dispatching_raw).hexdigest()] if dispatching is not None else []
+    return [inode(directory), inode(directory / ".submission.lock"),
+            hashlib.sha256(accepted_raw).hexdigest(), hashlib.sha256(cancelled_raw).hexdigest(), *dispatch_digest]
+
+
+def _zero_output_entries(root):
+    """Bound the removable HZ tree without reading solver output into memory."""
+    device = root.lstat().st_dev
+    stack = [root]
+    files = 0
+    allocated = root.lstat().st_blocks * 512
+    while stack:
+        directory = stack.pop()
+        with os.scandir(directory) as children:
+            for child in children:
+                st = child.stat(follow_symlinks=False)
+                require(st.st_dev == device, "foreign mount in cancelled workspace")
+                if stat.S_ISDIR(st.st_mode):
+                    require(not stat.S_ISLNK(st.st_mode), "linked cancelled workspace directory")
+                    stack.append(Path(child.path))
+                else:
+                    require(stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode),
+                            "unexpected cancelled workspace entry")
+                    require(st.st_nlink == 1, "shared cancelled workspace entry")
+                files += 1
+                require(files <= _MAX_ENTRIES, "cancelled workspace exceeds retirement limit")
+                allocated += st.st_blocks * 512
+    return files, allocated
+
+
+def _started_cancelled_contents(directory, job, engine):
+    require(directory.resolve(strict=True) == directory and directory.is_dir(),
+            "invalid started cancellation directory")
+    names = set(os.listdir(directory))
+    require(names <= _STARTED_CANCELLED and {".execute.lock", "request.json", "status.json"} <= names,
+            "unclassified cancelled workspace")
+    for name in names:
+        path = directory / name
+        st = path.lstat()
+        if name in {"cases", "meshes"}:
+            require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+                    "cancelled workspace directory changed")
+        else:
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                    "invalid cancelled workspace metadata")
+            if name in {".execute.lock", ".publication.lock"}:
+                require(st.st_size == 0, "nonempty cancelled execution lock")
+            elif name == "cancelled":
+                require(st.st_size == 9 and path.read_bytes() == b"cancelled",
+                        "invalid cancellation marker")
+    _, request = regular_json(directory / "request.json", 2 * 1024**2)
+    _, status = regular_json(directory / "status.json", 2 * 1024**2)
+    require(request.get("execution_id") == job, "wrong cancelled execution request")
+    require(status.get("job_id") == job and status.get("state") == status.get("phase") == "cancelled" and
+            status.get("requested_engine") == engine and status.get("total_cases", 0) > 0 and
+            status.get("completed_cases") == 0 and status.get("active_pids") == [] and
+            status.get("cpu_tokens_held", 0) == status.get("cpu_tokens_waiting", 0) == 0 and
+            status.get("active_solver") is None and status.get("active_case_slug") is None and
+            not any(status.get(key) for key in ("forces", "polars", "results", "evidence_artifacts",
+                                                "frame_track", "steady_history")),
+            "cancelled workspace has execution state or evidence")
+    if "result.json" in names:
+        _, result = regular_json(directory / "result.json", 2 * 1024**2)
+        require(result.get("job_id") == job and result.get("state") == "cancelled" and
+                result.get("polars") == [] and not result.get("points") and
+                not result.get("attempts") and not result.get("evidence_artifacts"),
+                "cancelled workspace has a result")
+    files, allocated = _zero_output_entries(directory)
+    return files, allocated
+
+
+def discard_started_cancellation(volume, packet, preview):
+    """Remove a registered cancellation only after the zero-output proof."""
+    job = packet["job"]
+    engine = packet["engine"]
+    require(isinstance(engine, dict) and engine.get("family") == "openfoam" and _UUID.fullmatch(job)
+            and volume.is_absolute(), "invalid started cancellation owner")
+    root = volume / "jobs" / job
+    submission = volume / "submissions" / job
+    staged = submission / ".retiring-explicit-cancellation-v1"
+    require(root.parent.resolve(strict=True) == root.parent and submission.resolve(strict=True) == submission and
+            submission.is_dir() and submission.stat().st_dev == root.parent.stat().st_dev,
+            "unsafe started cancellation registration")
+    with _lock(submission / ".submission.lock"):
+        fence = _started_cancelled_fence(submission, job, engine, {staged.name})
+        fresh = os.path.lexists(root)
+        require(not (fresh and os.path.lexists(staged)), "both cancellation directories exist")
+        if not fresh and not os.path.lexists(staged):
+            return {"job": job, "status": "absent", "files": 0, "allocatedBytes": 0}
+        if fresh:
+            require(root.resolve(strict=True) == root and root.is_dir() and
+                    root.stat().st_dev == submission.stat().st_dev, "unsafe execution root")
+            owner = root.lstat()
+            with _lock(root / ".execute.lock"), _optional_lock(root / ".publication.lock"):
+                files, allocated = _started_cancelled_contents(root, job, engine)
+                require(os.path.samestat(owner, root.lstat()) and
+                        _started_cancelled_fence(submission, job, engine, {staged.name}) == fence,
+                        "cancelled workspace owner changed")
+                if preview:
+                    return {"job": job, "status": "planned", "files": files, "allocatedBytes": allocated}
+                _detach(root, staged)
+                require(not os.path.lexists(root) and os.path.samestat(owner, staged.lstat()),
+                        "cancelled workspace detach changed owner")
+        require(staged.resolve(strict=True) == staged and staged.is_dir() and
+                staged.stat().st_dev == submission.stat().st_dev and not os.path.lexists(root) and
+                shutil.rmtree.avoids_symlink_attacks, "unverified cancelled stage")
+        if preview:
+            return {"job": job, "status": "interrupted", "files": 0, "allocatedBytes": 0}
+        shutil.rmtree(staged)
+        _sync(submission)
+        require(not os.path.lexists(root) and not os.path.lexists(staged) and
+                _started_cancelled_fence(submission, job, engine, set()) == fence,
+                "cancelled workspace was not retired")
+        return {"job": job, "status": "removed", "files": files if fresh else 0,
+                "allocatedBytes": allocated if fresh else 0}
+
+
+def _started_cancelled_batch(volume, packet):
+    require(type(packet["preview"]) is bool and 0 < len(packet["owners"]) <= 32,
+            "invalid started cancellation batch")
+    result = []
+    for owner in packet["owners"]:
+        try:
+            result.append(discard_started_cancellation(volume, owner, packet["preview"]))
+        except (JobRetentionRefused, OSError, KeyError, TypeError, ValueError, AttributeError):
+            result.append({"job": owner["job"], "status": "held", "files": 0, "allocatedBytes": 0})
+    return result
+
 
 def _cancelled_contents(directory, job, engine, *, partial):
     require(directory.resolve(strict=True) == directory and directory.is_dir(), "invalid cancellation directory")
@@ -671,7 +862,11 @@ def main():
         raw = sys.stdin.buffer.read(4 * 1024**2 + 1)
         require(len(raw) <= 4 * 1024**2, "oversized retirement packet")
         packet = json.loads(raw)
-        operation = _cancelled_batch if packet["action"] == "cancelled-before-start" else retire
+        operation = (
+            _cancelled_batch if packet["action"] == "cancelled-before-start" else
+            _started_cancelled_batch if packet["action"] == "cancelled-zero-output" else
+            retire
+        )
         response = {"result": operation(Path(sys.argv[1]), packet)}
     except JobRetentionRefused as exc:
         response = {"refused": str(exc)[:180]}

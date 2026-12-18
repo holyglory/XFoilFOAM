@@ -7143,3 +7143,51 @@ def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_re
         expected_root=snapshots[jobs[0]]["root"], plan=plan,
     ) == "already-retired"
     assert (volume / "jobs" / "unrelated" / "keep").read_bytes() == b"keep"
+
+
+def test_started_zero_output_cancellation_retirement_keeps_fences_and_orders_missing_publication_lock(tmp_path):
+    import airfoilfoam.worker_retirement as retirement
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
+
+    job = "e07a1045-dfa6-4b93-b06a-67498a801328"
+    engine = OPENCFD_2606_IDENTITY.model_dump(mode="json")
+    packet = {"job": job, "engine": engine}
+    root = tmp_path / "jobs" / job
+    submission = tmp_path / "submissions" / job
+    _write(submission / ".submission.lock", b"")
+    _write_json(submission / ".submission-accepted.json", {
+        "version": 1, "job_id": job, "state": "accepted", "recorded_at": "2026-12-18T19:00:00Z",
+    })
+    _write_json(submission / ".submission-dispatching.json", {
+        "version": 1, "job_id": job, "state": "dispatching", "recorded_at": "2026-12-18T18:59:00Z",
+        "request_sha256": "a" * 64,
+    })
+    _write_json(submission / ".submission-cancelled.json", {
+        "version": 1, "job_id": job, "state": "cancelled", "recorded_at": "2026-12-18T19:01:00Z",
+        "requested_engine": engine,
+    })
+    _write(root / ".execute.lock", b"")
+    (root / "cases").mkdir(parents=True)
+    (root / "meshes").mkdir()
+    _write_json(root / "request.json", {"execution_id": job})
+    _write_json(root / "status.json", {
+        "job_id": job, "state": "cancelled", "phase": "cancelled", "requested_engine": engine,
+        "total_cases": 1, "completed_cases": 0, "active_pids": [], "cpu_tokens_held": 0,
+        "cpu_tokens_waiting": 0, "active_solver": None, "active_case_slug": None,
+    })
+    _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": []})
+
+    batch = {"preview": True, "owners": [packet]}
+    assert retirement._started_cancelled_batch(tmp_path, batch)[0]["status"] == "planned"
+    assert not (root / ".publication.lock").exists(), "preview must remove a lock created for an old root"
+
+    _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": [{"points": [{}]}]})
+    assert retirement._started_cancelled_batch(tmp_path, batch)[0]["status"] == "held"
+    _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": []})
+
+    result = retirement._started_cancelled_batch(tmp_path, {"preview": False, "owners": [packet]})[0]
+    assert result["status"] == "removed"
+    assert not root.exists() and not (submission / ".retiring-explicit-cancellation-v1").exists()
+    assert sorted(path.name for path in submission.iterdir()) == [
+        ".submission-accepted.json", ".submission-cancelled.json", ".submission-dispatching.json", ".submission.lock",
+    ]
