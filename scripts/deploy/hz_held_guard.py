@@ -256,6 +256,23 @@ def _empty_check(stack, job_root, scope, manifest):
     return lambda: held._recheck(tree, {}, directories, files)
 
 
+def _plan_check(stack, job_root, scope, plan):
+    """Recheck the complete native plan without accepting a new baseline."""
+    tree = held._Tree(stack, job_root, scope)
+    _require([{"name": name, "identity": list(before)}
+              for _, name, _, _, before in tree.checks] == plan["pinnedEntries"],
+             "native pinned entries changed")
+    members = {row["path"]: (row["byteSize"], row["sha256"]) for row in plan["files"]}
+    files = {row["path"]: tuple(row["identity"]) for row in plan["files"]}
+    directories = {row["path"]: tuple(row["identity"]) for row in plan["directories"]}
+
+    def check():
+        held._recheck(tree, members, directories, files)
+
+    check()
+    return check
+
+
 class _Captured(Exception):
     pass
 
@@ -320,7 +337,9 @@ def run_guard(
             original = deepcopy(plan)
             summary = {**_summary(original, expected_plan), "witness": witnesses}
             guard.check()
+            check_original = _plan_check(stack, job_root, scope, original)
             _callback(authorize, deepcopy(summary), label="authorization")
+            check_original()
             guard.check()
             # Interrupt before the immutable helper can authorize any unlink.
             raise _Captured
@@ -346,7 +365,12 @@ def run_guard(
                 _require(plan == prepared and _summary(plan, prepared_digest) == prepared_summary,
                          "native plan or lengths changed")
                 guard.check()
+                check_prepared = _plan_check(stack, job_root, scope, prepared)
                 _callback(probe, "before", deepcopy(witnesses), label="reader proof")
+                # The reader callback can change duplicate files/directories,
+                # which guard.check() alone does not pin. Keep such refusals
+                # before unlink authorization so the new marker is removed.
+                check_prepared()
                 guard.check()
                 unlink_allowed = True
                 return True

@@ -2392,8 +2392,9 @@ def test_held_unpacked_refuses_changed_remaining_set_and_never_replays_partial_c
 
 @pytest.mark.parametrize("failure", ["stored-digest", "sidecar-digest", "tar-digest", "member-count", "member-set",
                                       "partial-payload", "non-target-member", "bundled-sidecar", "trailing-frame"])
-def test_held_unpacked_requires_full_native_archive_and_exact_scope_pins_before_authorization(tmp_path, monkeypatch, failure):
-    pair = _held_unpacked_pair(tmp_path, monkeypatch)
+@pytest.mark.parametrize("boundary", ["unpacked", "guard"])
+def test_held_unpacked_requires_full_native_archive_and_exact_scope_pins_before_authorization(tmp_path, monkeypatch, failure, boundary):
+    pair = _held_guard_pair(tmp_path, monkeypatch) if boundary == "guard" else _held_unpacked_pair(tmp_path, monkeypatch)
     scope = deepcopy(pair.scope)
     archive_path, manifest_path = (pair.evidence / name for name in (pair.module.ARCHIVE, pair.module.MANIFEST))
     archive_bytes, manifest_bytes = pair.archive_bytes, pair.manifest_bytes
@@ -2436,8 +2437,18 @@ def test_held_unpacked_requires_full_native_archive_and_exact_scope_pins_before_
         pytest.fail("a broken archive/scope must never authorize or remove anything")
 
     monkeypatch.setattr(pair.unpacked.os, "unlink", forbidden)
-    with pytest.raises((ValueError, EvidenceStoreError)):
-        _held_unpacked_call(pair, expected_plan="0" * 64, authorize=forbidden)
+    if boundary == "guard":
+        # An invalid complete bundle must yield neither a usable plan nor a
+        # caller's intent/authorization, even if expanded targets are intact.
+        with pytest.raises((ValueError, EvidenceStoreError)):
+            _held_guard_call(pair)
+        with pytest.raises((ValueError, EvidenceStoreError)):
+            _held_guard_call(pair, mode="apply", expected_plan="0" * 64,
+                             control_token=pair.control_token, authorize=forbidden, probe=forbidden)
+        assert not pair.marker.exists() and not pair.authorizations and not pair.probes
+    else:
+        with pytest.raises((ValueError, EvidenceStoreError)):
+            _held_unpacked_call(pair, expected_plan="0" * 64, authorize=forbidden)
     assert archive_path.read_bytes() == archive_bytes
     assert manifest_path.read_bytes() == manifest_bytes
     assert all((pair.evidence / path).read_bytes() == payload for path, payload in pair.payloads.items())
@@ -2842,12 +2853,35 @@ def test_held_guard_literal_callbacks_preserve_preflight_or_hold_post_unlink_mar
 
 
 @pytest.mark.parametrize("stage", ["authorize", "before"])
-@pytest.mark.parametrize("change", ["status", "runtime", "result", "execution-lock", "publication-lock", "duplicate", "linked-duplicate"])
+@pytest.mark.parametrize("change", [
+    "status", "runtime", "result", "execution-lock", "publication-lock", "duplicate", "linked-duplicate",
+    "retimed-duplicate", "duplicate-directory", "extra-duplicate",
+])
 def test_held_guard_rechecks_frozen_identity_after_callbacks_before_any_unlink(tmp_path, monkeypatch, stage, change):
     pair = _held_guard_pair(tmp_path, monkeypatch)
     _held_guard_proof(pair)
+    native_open, native_unlink = os.open, os.unlink
+    marker_creations, duplicate_unlinks = [], []
+
+    def open_entry(name, flags, *args, **kwargs):
+        if name == pair.guard.MARKER and flags & os.O_CREAT:
+            marker_creations.append(name)
+        return native_open(name, flags, *args, **kwargs)
+
+    def unlink(name, *, dir_fd=None):
+        if name != pair.guard.MARKER:
+            duplicate_unlinks.append(name)
+        return native_unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(pair.guard.os, "open", open_entry)
+    monkeypatch.setattr(pair.guard.os, "unlink", unlink)
 
     def drift():
+        assert pair.marker.exists() == (stage == "before")
+        for name in (".execute.lock", ".publication.lock"):
+            with (pair.job_root / name).open("rb") as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         if change.endswith("lock"):
             path = pair.job_root / (".execute.lock" if change == "execution-lock" else ".publication.lock")
             path.rename(tmp_path / "held-original-lock")
@@ -2859,6 +2893,18 @@ def test_held_guard_rechecks_frozen_identity_after_callbacks_before_any_unlink(t
             path = pair.evidence / sorted(pair.payloads)[0]
             if change == "linked-duplicate":
                 os.link(path, tmp_path / "linked-original")
+            elif change == "retimed-duplicate":
+                before, payload = path.stat(), path.read_bytes()
+                path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            elif change == "duplicate-directory":
+                moved = tmp_path / "held-original-directory"
+                path.parent.rename(moved)
+                path.parent.mkdir()
+                for member in moved.iterdir():
+                    shutil.copyfile(member, path.parent / member.name)
+            elif change == "extra-duplicate":
+                (path.parent / "unexpected").write_bytes(b"not in the frozen plan")
             else:
                 path.write_bytes(b"changed same-sized bytes"[:path.stat().st_size])
 
@@ -2873,6 +2919,8 @@ def test_held_guard_rechecks_frozen_identity_after_callbacks_before_any_unlink(t
     with pytest.raises(ValueError):
         _held_guard_release(pair, authorize=authorize if stage == "authorize" else pair.authorize,
                             probe=probe if stage == "before" else pair.probe)
+    assert not duplicate_unlinks
+    assert marker_creations == ([pair.guard.MARKER] if stage == "before" else [])
     assert all((pair.evidence / name).exists() for name in pair.payloads)
     if stage == "authorize" or not change.endswith("lock"):
         assert not pair.marker.exists()
@@ -2881,6 +2929,8 @@ def test_held_guard_rechecks_frozen_identity_after_callbacks_before_any_unlink(t
 
 @pytest.mark.parametrize("after_unlink", [False, True])
 def test_held_guard_interrupted_unlink_never_replays_a_partial_set(tmp_path, monkeypatch, after_unlink):
+    from airfoilfoam import held_raw_restore
+
     pair = _held_guard_pair(tmp_path, monkeypatch)
     _held_guard_proof(pair)
     unlink = os.unlink
@@ -2888,6 +2938,10 @@ def test_held_guard_interrupted_unlink_never_replays_a_partial_set(tmp_path, mon
 
     def interrupt(name, *, dir_fd=None):
         if name == first:
+            for lock_name in (".execute.lock", ".publication.lock"):
+                with (pair.job_root / lock_name).open("rb") as lock:
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             if after_unlink:
                 unlink(name, dir_fd=dir_fd)
             raise OSError("injected unlink interruption")
@@ -2900,10 +2954,31 @@ def test_held_guard_interrupted_unlink_never_replays_a_partial_set(tmp_path, mon
     missing = [name for name in pair.payloads if not (pair.evidence / name).exists()]
     assert len(missing) == int(after_unlink) and pair.marker.exists() == after_unlink
     if after_unlink:
+        marker_bytes = pair.marker.read_bytes()
+        temporary_directory = held_raw_restore.tempfile.TemporaryDirectory
+        monkeypatch.setattr(held_raw_restore, "tempfile", SimpleNamespace(
+            TemporaryDirectory=lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs),
+        ))
+        # A partial application remains readable from its original archive;
+        # it must neither lose that binding nor authorize another deletion.
+        for witness in pair.intent["witness"]:
+            member = held_raw_restore.read_held_raw_member(
+                job_root=pair.job_root, job_id=pair.expected[2], requested_path=witness["path"],
+                target=pair.job_root / witness["path"],
+                settings=SimpleNamespace(control_plane_token=pair.control_token),
+            )
+            assert member is not None
+            try:
+                payload = b"".join(member.iter_bytes())
+                assert len(payload) == witness["byteSize"] and _sha(payload) == witness["sha256"]
+                assert member.plan_sha256 == pair.intent["planSha256"]
+            finally:
+                member.close()
         for mode in ("apply", "verify", "proof"):
             with pytest.raises(ValueError):
                 _held_guard_call(pair) if mode == "proof" else _held_guard_release(pair, mode=mode)
         assert missing == [name for name in pair.payloads if not (pair.evidence / name).exists()]
+        assert pair.marker.read_bytes() == marker_bytes
     _assert_unpacked_survivors(pair)
 
 

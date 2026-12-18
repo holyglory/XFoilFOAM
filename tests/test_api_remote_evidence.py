@@ -662,6 +662,410 @@ def test_held_local_peer_proof_requires_normal_original_bytes_without_authority(
     _held_peer_survivors(case)
 
 
+def _held_session_frame(nonce, method, body, *, token=HELD_CONTROL_TOKEN) -> bytes:
+    unsigned = {"nonce": nonce, "method": method, "body": body}
+    mac = hmac.new(token.encode("utf-8"), b"held-peer-v1\n" + _held_peer_json(unsigned)[:-1],
+                   hashlib.sha256).hexdigest()
+    return _held_peer_json({**unsigned, "mac": mac})
+
+
+def _held_session_decode(line):
+    frame = json.loads(line)
+    assert set(frame) == {"nonce", "method", "body", "mac"}
+    assert _held_peer_json(frame) == line
+    unsigned = {key: frame[key] for key in ("nonce", "method", "body")}
+    expected = hmac.new(HELD_CONTROL_TOKEN.encode("utf-8"),
+                        b"held-peer-v1\n" + _held_peer_json(unsigned)[:-1], hashlib.sha256).hexdigest()
+    assert hmac.compare_digest(frame["mac"], expected)
+    return frame
+
+
+@pytest.fixture
+def held_session_case(held_peer_case, held_client, monkeypatch):
+    """Drive binary pipes through the real guard/archive/API-reader fixture.
+
+    The in-process Node stand-in only signs/echoes protocol frames. It does not
+    prove Node's DB custody or the parent operator's generation-pinned restore.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "held_session_test",
+        Path(__file__).resolve().parents[1] / "scripts/deploy/hz_held_session.py",
+    )
+    session = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(session)
+    monkeypatch.setattr(session, "get_settings", lambda: held_client[1])
+    monkeypatch.setattr(session, "local_peer", held_peer_case["peer"])
+
+    class Pipe:
+        def __init__(self, method, body, *, nonce="c" * 64, answer=None, raw=None):
+            self.input = io.BytesIO(raw if raw is not None else _held_session_frame(nonce, method, body))
+            self.output = io.BytesIO()
+            self.frames, self.reads = [], []
+            self.flushed = 0
+            self.answer = answer or (lambda frame: _held_session_frame(
+                frame["nonce"], "authorized", deepcopy(frame["body"])))
+
+        def readline(self, limit):
+            assert 0 < limit <= 128 * 1024 + 2
+            self.reads.append(limit)
+            return self.input.readline(limit)
+
+        def write(self, line):
+            assert type(line) is bytes and len(line) <= 128 * 1024 + 1
+            self.frames.append(_held_session_decode(line))
+            return self.output.write(line)
+
+        def flush(self):
+            assert self.flushed + 1 == len(self.frames)
+            self.flushed += 1
+            frame = self.frames[-1]
+            if frame["method"] == "authorize":
+                self.input = io.BytesIO(self.answer(frame))
+
+    return {**held_peer_case, "session": session, "pipe": Pipe}
+
+
+def _held_session_plan(case, *, nonce="c" * 64):
+    pipe = case["pipe"]("plan", {"scope": case["scope"],
+                                 "scopeSha256": case["arguments"]["scope_sha256"]}, nonce=nonce)
+    result = case["session"].run_session(pipe, pipe)
+    assert len(pipe.frames) == 1 and pipe.frames[0]["method"] == "planned"
+    assert pipe.frames[0]["nonce"] == nonce
+    assert pipe.frames[0]["body"] == {
+        "plan": {key: value for key, value in result.items() if key != "witness"},
+        "witness": result["witness"],
+    }
+    assert pipe.reads == [128 * 1024 + 2]
+    return result, pipe
+
+
+def test_held_session_proof_apply_and_saved_complete_verify_use_exact_locked_peer(held_session_case, capsys):
+    import fcntl
+
+    case = held_session_case
+    paths = [case["root"], *case["root"].rglob("*")]
+    snapshot = {path: case["peer"].guard.held._identity(path.lstat()) for path in paths}
+    proof, planning = _held_session_plan(case)
+    assert snapshot == {path: case["peer"].guard.held._identity(path.lstat()) for path in paths}
+    assert [phase for phase, _ in case["requests"]] == ["original"] * 2
+    _held_peer_survivors(case)
+    ack = _held_peer_ack(case, proof)
+    challenges = []
+
+    def authorize(frame):
+        assert frame["body"]["acknowledgement"] == ack
+        summary = frame["body"]["summary"]
+        assert summary == (proof if not ack["complete"] else {
+            **proof, "state": "verified", "duplicateBytes": 0, "duplicateCount": 0,
+            "removedBytes": 0, "originalPlanSha256": proof["planSha256"],
+        })
+        challenge = frame["body"]["challenge"]
+        assert len(challenge) == 64 and all(character in "0123456789abcdef" for character in challenge)
+        assert challenge not in challenges and challenge != frame["nonce"]
+        challenges.append(challenge)
+        for name in (".execute.lock", ".publication.lock"):
+            with (case["root"] / name).open("rb") as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _held_session_frame(frame["nonce"], "authorized", frame["body"])
+
+    applying = case["pipe"]("apply", {"acknowledgement": ack}, nonce="d" * 64, answer=authorize)
+    removed = case["session"].run_session(applying, applying)
+    assert removed == {**proof, "state": "removed", "removedBytes": proof["duplicateBytes"]}
+    assert [frame["method"] for frame in applying.frames] == ["authorize", "applied"]
+    assert applying.frames[-1]["body"] == {"result": removed}
+    assert all(frame["nonce"] == "d" * 64 for frame in applying.frames)
+    assert len(applying.reads) == 2 and len(challenges) == 1
+    _held_peer_survivors(case, expanded=False)
+    marker = case["marker_path"].read_bytes()
+    ack.update(state="complete", complete=True,
+               result={key: value for key, value in removed.items() if key != "witness"})
+    paths = [case["root"], *case["root"].rglob("*")]
+    snapshot = {path: case["peer"].guard.held._identity(path.lstat()) for path in paths}
+    verifying = case["pipe"]("verify", {"acknowledgement": ack}, nonce="e" * 64, answer=authorize)
+    verified = case["session"].run_session(verifying, verifying)
+    assert verified == {**proof, "state": "verified", "duplicateBytes": 0, "duplicateCount": 0,
+                        "removedBytes": 0, "originalPlanSha256": proof["planSha256"]}
+    assert [frame["method"] for frame in verifying.frames] == ["authorize", "verified"]
+    assert verifying.frames[-1]["body"] == {"result": verified}
+    assert all(frame["nonce"] == "e" * 64 for frame in verifying.frames)
+    assert len(verifying.reads) == 2 and len(challenges) == 2
+    assert snapshot == {path: case["peer"].guard.held._identity(path.lstat()) for path in paths}
+    assert case["marker_path"].read_bytes() == marker
+    assert [phase for phase, _ in case["requests"]] == ["original"] * 4 + ["before"] * 2 + ["after"] * 4
+    for pipe in (planning, applying, verifying):
+        assert HELD_CONTROL_TOKEN.encode() not in pipe.output.getvalue()
+    for result in (proof, removed, verified):
+        assert HELD_CONTROL_TOKEN not in json.dumps(result)
+        assert case["scope"]["source"]["token"] not in json.dumps(result)
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+    _held_peer_survivors(case, expanded=False)
+
+
+@pytest.mark.parametrize("fault", [
+    "bad-mac", "wrong-key", "nonce", "method", "body-array", "extra-body", "extra-frame",
+    "scope-pin", "scope-source", "duplicate-key", "whitespace", "missing-lf", "crlf",
+    "raw-unicode", "escaped-unicode", "control", "unsafe-int", "nan", "infinity",
+    "negative-zero", "float-integer", "oversized", "eof", "nested", "text-stream", "reader-timeout",
+])
+def test_held_session_rejects_bad_first_frame_without_native_work(held_session_case, fault, monkeypatch, capsys):
+    case = held_session_case
+    body = {"scope": deepcopy(case["scope"]), "scopeSha256": case["arguments"]["scope_sha256"]}
+    method, nonce = "plan", "c" * 64
+    if fault == "nonce":
+        nonce = "C" * 64
+    elif fault == "method":
+        method = "authorize"
+    elif fault == "body-array":
+        body = []
+    elif fault == "extra-body":
+        body["receipt"] = {"private": HELD_CONTROL_TOKEN}
+    elif fault == "scope-pin":
+        body["scopeSha256"] = "0" * 64
+    elif fault == "scope-source":
+        body["scope"]["source"]["engineJobId"] = "../another-job"
+    elif fault in {"unsafe-int", "nan", "infinity", "negative-zero", "float-integer"}:
+        body["scope"]["source"]["alpha"] = {
+            "unsafe-int": 9_007_199_254_740_992, "nan": float("nan"), "infinity": float("inf"),
+            "negative-zero": -0.0, "float-integer": 1.0,
+        }[fault]
+    elif fault in {"raw-unicode", "escaped-unicode", "control"}:
+        body["scope"]["source"]["instanceId"] = "fixture-\u00e9" if fault != "control" else "fixture-\x00"
+    elif fault == "nested":
+        nested = body
+        for _ in range(40):
+            nested["nested"] = {}
+            nested = nested["nested"]
+    if fault in {"nan", "infinity"}:
+        # Deliberately invalid JSON constants; even an authentic-looking MAC
+        # must not reach scope validation or the native guard.
+        raw = _held_session_frame(nonce, method, {"constant": "NUMBER"})
+        raw = raw.replace(b'"NUMBER"', b"NaN" if fault == "nan" else b"Infinity")
+    else:
+        raw = _held_session_frame(nonce, method, body,
+                                  token="different-worker-control-token-32-bytes" if fault == "wrong-key" else HELD_CONTROL_TOKEN)
+    if fault in {"bad-mac", "extra-frame"}:
+        frame = json.loads(raw)
+        if fault == "bad-mac":
+            frame["mac"] = "0" * 64
+        else:
+            frame["extra"] = HELD_CONTROL_TOKEN
+        raw = _held_peer_json(frame)
+    elif fault == "duplicate-key":
+        raw = raw.replace(b'"method":"plan"', b'"method":"plan","method":"plan"')
+    elif fault == "whitespace":
+        raw = b" " + raw
+    elif fault == "missing-lf":
+        raw = raw[:-1]
+    elif fault == "crlf":
+        raw = raw[:-1] + b"\r\n"
+    elif fault == "raw-unicode":
+        raw = raw.replace(b"\\u00e9", "\u00e9".encode("utf-8"))
+    elif fault == "oversized":
+        raw = b"x" * (128 * 1024 + 1) + b"\n"
+    elif fault == "eof":
+        raw = b""
+    pipe = case["pipe"](method, body, raw=raw)
+    if fault == "text-stream":
+        pipe.input = io.StringIO(raw.decode("ascii"))
+    elif fault == "reader-timeout":
+        def readline(limit):
+            pipe.reads.append(limit)
+            raise TimeoutError(HELD_CONTROL_TOKEN + " private reader details")
+
+        monkeypatch.setattr(pipe, "readline", readline)
+    native_calls = []
+    original = case["peer"].held_local_peer
+
+    def native(**arguments):
+        native_calls.append(arguments)
+        return original(**arguments)
+
+    monkeypatch.setattr(case["peer"], "held_local_peer", native)
+    with pytest.raises(case["session"].HeldSessionRefused) as refused:
+        case["session"].run_session(pipe, pipe)
+    assert not native_calls and not case["requests"] and not pipe.frames
+    assert HELD_CONTROL_TOKEN not in str(refused.value)
+    assert pipe.reads == [128 * 1024 + 2]
+    assert not case["marker_path"].exists()
+    _held_peer_survivors(case)
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+
+
+@pytest.mark.parametrize("fault", [
+    "bad-mac", "wrong-key", "nonce", "method", "acknowledgement", "summary", "witness",
+    "challenge", "old-challenge", "extra", "duplicate-key", "whitespace", "eof", "timeout",
+    "short-write", "write-error",
+])
+def test_held_session_requires_exact_fresh_signed_authorization_before_unlink(held_session_case, fault, monkeypatch, capsys):
+    case = held_session_case
+    proof, _ = _held_session_plan(case)
+    ack = _held_peer_ack(case, proof)
+
+    def answer(frame):
+        body = deepcopy(frame["body"])
+        nonce, method = frame["nonce"], "authorized"
+        if fault == "nonce":
+            nonce = "f" * 64
+        elif fault == "method":
+            method = "apply"  # repeating the opening request is never authority
+        elif fault == "acknowledgement":
+            body["acknowledgement"]["receipt"]["generation"] = "8"
+        elif fault == "summary":
+            body["summary"]["duplicateCount"] = True
+        elif fault == "witness":
+            body["summary"]["witness"][0]["sha256"] = "0" * 64
+        elif fault in {"challenge", "old-challenge"}:
+            body["challenge"] = "F" * 64 if fault == "challenge" else "0" * 64
+        elif fault == "extra":
+            body["authority"] = True
+        elif fault == "eof":
+            return b""
+        elif fault == "timeout":
+            raise TimeoutError(HELD_CONTROL_TOKEN + " private transport details")
+        raw = _held_session_frame(nonce, method, body,
+                                  token="different-worker-control-token-32-bytes" if fault == "wrong-key" else HELD_CONTROL_TOKEN)
+        if fault == "bad-mac":
+            supplied = json.loads(raw)
+            supplied["mac"] = "0" * 64
+            return _held_peer_json(supplied)
+        if fault == "duplicate-key":
+            return raw.replace(b'"method":"authorized"', b'"method":"authorized","method":"authorized"')
+        return b" " + raw if fault == "whitespace" else raw
+
+    pipe = case["pipe"]("apply", {"acknowledgement": ack}, answer=answer)
+    if fault in {"short-write", "write-error"}:
+        original_write = pipe.write
+
+        def write(line):
+            count = original_write(line)
+            if fault == "write-error":
+                raise OSError(HELD_CONTROL_TOKEN + " private writer details")
+            return count - 1
+
+        monkeypatch.setattr(pipe, "write", write)
+    with pytest.raises(case["session"].HeldSessionRefused) as refused:
+        case["session"].run_session(pipe, pipe)
+    assert [frame["method"] for frame in pipe.frames] == ["authorize"]
+    assert not case["marker_path"].exists()
+    assert [phase for phase, _ in case["requests"]] == ["original"] * 4
+    assert HELD_CONTROL_TOKEN not in str(refused.value) and "private" not in str(refused.value)
+    assert HELD_CONTROL_TOKEN.encode() not in pipe.output.getvalue()
+    _held_peer_survivors(case)
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+
+
+@pytest.mark.parametrize("fault", ["stale", "owner", "plan", "intent", "verify-incomplete", "source-job"])
+def test_held_session_preserves_native_acknowledgement_guards(held_session_case, fault):
+    case = held_session_case
+    proof, _ = _held_session_plan(case)
+    ack = _held_peer_ack(case, proof)
+    method = "apply"
+    if fault == "stale":
+        ack["receipt"]["restoredAt"] = (datetime.now(timezone.utc) - timedelta(seconds=601)).isoformat()
+        _held_peer_owner(ack)
+    elif fault == "owner":
+        ack["databaseOwnerSha256"] = "a" * 64
+    elif fault == "plan":
+        ack["plan"]["duplicateBytes"] += 1
+        _held_peer_owner(ack)
+    elif fault == "intent":
+        ack.update(state="intent", applyToken=None)
+    elif fault == "verify-incomplete":
+        method = "verify"
+    else:
+        ack["scope"]["report"]["simJobId"] = str(uuid.uuid4())
+        ack["scopeSha256"] = hashlib.sha256(_held_peer_json(ack["scope"])).hexdigest()
+        _held_peer_owner(ack)
+    pipe = case["pipe"](method, {"acknowledgement": ack})
+    with pytest.raises(case["session"].HeldSessionRefused):
+        case["session"].run_session(pipe, pipe)
+    assert not pipe.frames and not case["marker_path"].exists()
+    _held_peer_survivors(case)
+
+
+@pytest.mark.parametrize("fault", ["readback", "terminal-write"])
+def test_held_session_interruption_cannot_replay_or_verify_incomplete_custody(held_session_case, fault, monkeypatch):
+    case = held_session_case
+    proof, _ = _held_session_plan(case)
+    ack = _held_peer_ack(case, proof)
+
+    def tamper(phase, packet):
+        if phase == "after":
+            packet["body"] = b"x" * len(packet["body"])
+
+    case["tamper"] = tamper if fault == "readback" else None
+    pipe = case["pipe"]("apply", {"acknowledgement": ack})
+    if fault == "terminal-write":
+        original_write = pipe.write
+
+        def write(line):
+            if pipe.frames:
+                raise OSError(HELD_CONTROL_TOKEN + " private terminal writer details")
+            return original_write(line)
+
+        monkeypatch.setattr(pipe, "write", write)
+    with pytest.raises(case["session"].HeldSessionRefused):
+        case["session"].run_session(pipe, pipe)
+    assert [frame["method"] for frame in pipe.frames] == ["authorize"]
+    assert case["marker_path"].exists()
+    marker = case["marker_path"].read_bytes()
+    _held_peer_survivors(case, expanded=False)
+    for method in ("apply", "verify"):
+        retry = case["pipe"](method, {"acknowledgement": ack}, nonce="f" * 64)
+        with pytest.raises(case["session"].HeldSessionRefused):
+            case["session"].run_session(retry, retry)
+        assert not retry.frames
+        assert case["marker_path"].read_bytes() == marker
+        _held_peer_survivors(case, expanded=False)
+
+
+@pytest.mark.parametrize("alpha", [0, 1, 1.25, -0.5, 0.00001])
+def test_held_session_accepts_approved_canonical_scope_number_spelling(held_session_case, alpha):
+    case = held_session_case
+    case["scope"] = deepcopy(case["scope"])
+    case["scope"]["source"]["alpha"] = alpha
+    raw = _held_peer_json(case["scope"])
+    case["arguments"] = {**case["arguments"], "scope_sha256": hashlib.sha256(raw).hexdigest()}
+    proof, _ = _held_session_plan(case)
+    assert proof["scopeSha256"] == hashlib.sha256(raw).hexdigest()
+    assert not case["marker_path"].exists()
+    _held_peer_survivors(case)
+
+
+def test_held_session_consumes_one_job_without_processing_a_queued_second_request(held_session_case):
+    case = held_session_case
+    proof = _held_peer_call(case)
+    ack = _held_peer_ack(case, proof)
+    body = {"scope": case["scope"], "scopeSha256": case["arguments"]["scope_sha256"]}
+    first = _held_session_frame("c" * 64, "plan", body)
+    queued = _held_session_frame("d" * 64, "apply", {"acknowledgement": ack})
+    pipe = case["pipe"]("plan", body, raw=first + queued)
+    assert case["session"].run_session(pipe, pipe) == proof
+    assert pipe.input.tell() == len(first)
+    assert [frame["method"] for frame in pipe.frames] == ["planned"]
+    assert pipe.reads == [128 * 1024 + 2] and not case["marker_path"].exists()
+    _held_peer_survivors(case)
+
+
+@pytest.mark.parametrize("token", [None, "short", "x" * 32 + "\r", "x" * 32 + "\n"])
+def test_held_session_requires_worker_key_before_reading_any_input(held_session_case, token, monkeypatch, capsys):
+    case = held_session_case
+    monkeypatch.setattr(case["session"], "get_settings", lambda: SimpleNamespace(control_plane_token=token))
+    pipe = case["pipe"]("plan", {"scope": case["scope"], "scopeSha256": case["arguments"]["scope_sha256"]})
+    with pytest.raises(case["session"].HeldSessionRefused) as refused:
+        case["session"].run_session(pipe, pipe)
+    assert not pipe.reads and not pipe.frames and not case["requests"]
+    assert HELD_CONTROL_TOKEN not in str(refused.value)
+    assert not case["marker_path"].exists()
+    _held_peer_survivors(case)
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+
+
 def test_remote_only_render_endpoints_hold_hydration_lease(
     client, remote_case, tmp_path, monkeypatch
 ):

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
@@ -36,6 +36,7 @@ import {
   type HeldUnpackedScope,
   type HeldUnpackedRemoved,
 } from "../src/held-unpacked-custody";
+import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
 
 const client = createClient();
@@ -2128,5 +2129,292 @@ it("leaves failed or corrupt native applies incomplete and fences every replay, 
       expect(perform).toHaveBeenCalledTimes(1);
       expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved!.ack);
     }
+  });
+}, 30000);
+
+const heldPeerSecret = "held-peer-private-fixture-" + "k".repeat(32) + "\u03b1";
+type HeldPeerFrame = { nonce: string; method: string; body: Record<string, unknown>; mac: string };
+
+// Independent worker-side wire fixture. The real DB custody/stop/assignment
+// guards and durable commits remain in use; only the private worker transport
+// is replaced. Actual Python/native reader integration is separate proof.
+function heldPeerJson(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(heldPeerJson).join(",") + "]";
+  if (value !== null && typeof value === "object") return "{" + Object.keys(value).sort()
+    .map(key => JSON.stringify(key) + ":" + heldPeerJson((value as Record<string, unknown>)[key])).join(",") + "}";
+  if (typeof value === "number" && !Number.isInteger(value) && Math.abs(value) < 1e-4)
+    return value.toExponential().replace(/e([+-]?)([0-9]+)$/, (_, sign: string, digits: string) =>
+      "e" + (sign || "+") + digits.padStart(2, "0"));
+  return JSON.stringify(value);
+}
+
+function heldPeerSigned(nonce: string, method: string, body: Record<string, unknown>): HeldPeerFrame {
+  return { nonce, method, body, mac: createHmac("sha256", Buffer.from(heldPeerSecret, "utf8"))
+    .update("held-peer-v1\n" + heldPeerJson({ nonce, method, body }), "utf8").digest("hex") };
+}
+
+function heldWorkerPeer(input: HeldUnpackedCustodyInput, inspect?: (frame: HeldPeerFrame) => Promise<void>) {
+  let nonce: string | undefined, acknowledgement: unknown, summary: Record<string, unknown> | undefined;
+  const challenge = randomBytes(32).toString("hex"), methods = new Set<string>();
+  const witness = [
+    { path: input.scope.source.evidencePath + "/openfoam/constant/polyMesh/points", byteSize: 64, sha256: sha("held fixture mesh") },
+    { path: input.scope.source.evidencePath + "/time_directories/1/U", byteSize: 64, sha256: sha("held fixture velocity") },
+  ];
+  const exchange = vi.fn(async (value: object): Promise<unknown> => {
+    const frame = value as HeldPeerFrame;
+    expect(Object.keys(frame).sort()).toEqual(["body", "mac", "method", "nonce"]);
+    expect(frame.nonce).toMatch(/^[a-f0-9]{64}$/);
+    nonce ??= frame.nonce;
+    expect(frame.nonce).toBe(nonce);
+    expect(methods.has(frame.method)).toBe(false);
+    methods.add(frame.method);
+    expect(frame).toEqual(heldPeerSigned(frame.nonce, frame.method, frame.body));
+    expect(Buffer.byteLength(heldPeerJson(frame))).toBeLessThanOrEqual(128 * 1024);
+    expect(Object.isFrozen(frame)).toBe(true);
+    expect(Object.isFrozen(frame.body)).toBe(true);
+    await inspect?.(frame);
+    if (frame.method === "plan") {
+      expect(frame.body).toEqual({ scope: input.scope, scopeSha256: input.scopeSha256 });
+      return heldPeerSigned(nonce, "planned", { plan: input.plan, witness });
+    }
+    if (frame.method === "apply" || frame.method === "verify") {
+      expect(Object.keys(frame.body)).toEqual(["acknowledgement"]);
+      acknowledgement = frame.body.acknowledgement;
+      expect(acknowledgement).toMatchObject({ scope: input.scope, scopeSha256: input.scopeSha256,
+        receipt: input.receipt, plan: input.plan, state: frame.method === "apply" ? "applying" : "complete",
+        complete: frame.method === "verify", applyToken: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+      summary = frame.method === "apply" ? { ...input.plan, witness } : {
+        ...input.plan, state: "verified", planSha256: sha("verified empty held tree"),
+        duplicateBytes: 0, duplicateCount: 0, removedBytes: 0, originalPlanSha256: input.plan.planSha256, witness,
+      };
+      return heldPeerSigned(nonce, "authorize", { acknowledgement, summary, challenge });
+    }
+    expect(frame.method).toBe("authorized");
+    expect(summary).toBeDefined();
+    expect(frame.body).toEqual({ acknowledgement, summary, challenge });
+    return methods.has("apply")
+      ? heldPeerSigned(nonce, "applied", { result: { ...heldRemoved(input), witness } })
+      : heldPeerSigned(nonce, "verified", { result: summary });
+  });
+  return { exchange, witness };
+}
+
+it("keeps held-peer proof and intent read-only on the worker, reserves once for apply and verifies the saved complete acknowledgement", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(12), id = input.scope.source.engineJobId;
+    const retained = () => observer.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE sim_job_id=${id}::uuid) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE engine_job_id=${id}) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM attempt_evidence_archives a WHERE sim_job_id=${id}::uuid) AS packed,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_worker_reports r WHERE sim_job_id=${id}::uuid) AS reports,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.point_content_signature) FROM progressive_worker_archive_receipts r WHERE sim_job_id=${id}::uuid) AS archives`);
+    const original = await retained();
+    const { plan: _plan, ...withoutPlan } = input;
+    const proofPeer = heldWorkerPeer(input);
+    const proof = await runHeldUnpackedPeer(db, withoutPlan, proofPeer.exchange, heldPeerSecret);
+    expect(proof).toEqual({ plan: input.plan, witness: proofPeer.witness, ownerSha256: expect.stringMatching(/^[a-f0-9]{64}$/), complete: false });
+    expect(proofPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["plan"]);
+    const pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+    const intentPeer = heldWorkerPeer(input);
+    expect(await runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, intentPeer.exchange, heldPeerSecret)).toEqual(proof);
+    expect(intentPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["plan"]);
+    const savedIntent = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(savedIntent).toMatchObject({ state: "intent", complete: false, applyToken: null });
+    const applyPeer = heldWorkerPeer(input, async frame => {
+      const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+      expect(saved).toMatchObject({ state: "applying", complete: false, applyToken: expect.any(String) });
+      expect(frame.body.acknowledgement).toEqual(saved);
+    });
+    const applied = await runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, applyPeer.exchange, heldPeerSecret);
+    expect(applied).toEqual({ ...proof, complete: true });
+    expect(applyPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["apply", "authorized"]);
+    expect(new Set([proofPeer, intentPeer, applyPeer].map(peer => (peer.exchange.mock.calls[0]![0] as HeldPeerFrame).nonce)).size).toBe(3);
+    const savedComplete = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    expect(savedComplete).toMatchObject({ state: "complete", complete: true, result: heldRemoved(input) });
+    const verifyPeer = heldWorkerPeer(input, async frame => { expect(frame.body.acknowledgement).toEqual(savedComplete); });
+    // Verification can inspect the immutable completed generation long after
+    // its original restore; it neither refreshes intent nor repeats removal.
+    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60 * 1000);
+    try {
+      expect(await runHeldUnpackedPeer(db, { ...pinned, mode: "verify" }, verifyPeer.exchange, heldPeerSecret)).toEqual(applied);
+    } finally { later.mockRestore(); }
+    expect(verifyPeer.exchange.mock.calls.map(([frame]) => (frame as HeldPeerFrame).method)).toEqual(["verify", "authorized"]);
+    expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(savedComplete);
+    expect(await retained()).toEqual(original);
+    expect(original[0]!.attempts).toHaveLength(6);
+    const noReplay = vi.fn();
+    await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, noReplay, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+    expect(noReplay).not.toHaveBeenCalled();
+  });
+}, 30000);
+
+it("requires held-peer plan and owner pins outside proof and rejects stale proof generations and unsafe JSON before any exchange", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), exchange = vi.fn(), id = input.scope.source.engineJobId;
+    for (const mode of ["intent", "apply", "verify"] as const) {
+      await expect(runHeldUnpackedPeer(db, { ...input, mode }, exchange, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      const { plan: _plan, ...missing } = input;
+      await expect(runHeldUnpackedPeer(db, { ...missing, mode, expectedOwnerSha256: sha("owner") }, exchange, heldPeerSecret)).rejects.toThrow();
+    }
+    for (const change of [
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() - 600001).toISOString() } },
+      { receipt: { ...input.receipt, restoredAt: new Date(Date.now() + 60000).toISOString() } },
+      { receipt: { ...input.receipt, proofGeneration: "0" } },
+      { receipt: { ...input.receipt, generation: "18446744073709551616" } },
+      { scopeSha256: sha("different scope") },
+      { note: "unrecognized input" }, { note: "non-ASCII: \u00e9" },
+      { note: "x".repeat(128 * 1024) }, { note: Number.NaN }, { note: -0 },
+      { note: Number.MAX_SAFE_INTEGER + 1 }, { note: Object.create({ inherited: true }) }, { note: [ , 1] },
+    ]) await expect(runHeldUnpackedPeer(db, { ...input, ...change }, exchange, heldPeerSecret)).rejects.toThrow();
+    const getter = vi.fn(() => input.scope), unsafe = { ...input };
+    Object.defineProperty(unsafe, "scope", { enumerable: true, get: getter });
+    await expect(runHeldUnpackedPeer(db, unsafe, exchange, heldPeerSecret)).rejects.toThrow();
+    expect(getter).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("authenticates every held-peer proof frame and refuses changed plans, witnesses, echoes and replayed sessions without intent", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const mutations: ((frame: HeldPeerFrame) => unknown)[] = [
+      frame => ({ ...frame, mac: "0".repeat(64) }),
+      frame => heldPeerSigned(sha("other session"), frame.method, frame.body),
+      frame => heldPeerSigned(frame.nonce, "plan", frame.body),
+      frame => ({ ...frame, unsolicited: true }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, extra: true }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, scopeSha256: sha("other source") } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, duplicateCount: 2 } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, plan: { ...input.plan, duplicateBytes: input.scope.archive.tarByteSize + 1 } }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [
+        { path: input.scope.source.evidencePath + "/openfoam/../U", byteSize: 1, sha256: sha("bad") },
+      ] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [
+        { path: input.scope.source.evidencePath + "/openfoam/U", byteSize: 1, sha256: sha("one") },
+        { path: input.scope.source.evidencePath + "/openfoam/p", byteSize: 1, sha256: sha("two") },
+      ] }),
+      frame => heldPeerSigned(frame.nonce, frame.method, { ...frame.body, witness: [{
+        path: input.scope.source.evidencePath + "/time_directories/1/U", byteSize: 1, sha256: sha("bad"), body: "not allowed",
+      }] }),
+      frame => ({ ...frame, body: "x".repeat(128 * 1024) }),
+      frame => ({ ...frame, body: Object.create({ inherited: "authority" }) }),
+      () => undefined,
+    ];
+    for (const mutate of mutations) {
+      const peer = heldWorkerPeer(input);
+      await expect(runHeldUnpackedPeer(db, input, async frame => mutate(await peer.exchange(frame) as HeldPeerFrame), heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      expect(peer.exchange).toHaveBeenCalledTimes(1);
+    }
+    const peer = heldWorkerPeer(input);
+    let replay: unknown;
+    await runHeldUnpackedPeer(db, input, async frame => { replay = await peer.exchange(frame); return replay; }, heldPeerSecret);
+    await expect(runHeldUnpackedPeer(db, input, async () => replay, heldPeerSecret)).rejects.toThrow();
+    const proof = await heldUnpackedCustody(db, input);
+    const changed = heldWorkerPeer({ ...input, plan: { ...input.plan, planSha256: sha("changed inode set") } });
+    await expect(runHeldUnpackedPeer(db, { ...input, mode: "intent", expectedOwnerSha256: proof.ownerSha256 }, changed.exchange, heldPeerSecret)).rejects.toThrow();
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
+  });
+}, 30000);
+
+it("leaves interrupted or tampered held-peer applies fenced and refuses intent, apply and verify replay", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    for (const failure of ["ack", "summary", "challenge", "partial", "extra", "witness", "repeated-method", "eof"] as const) {
+      const input = await make(), id = input.scope.source.engineJobId;
+      const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+      await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+      const originalEvidence = await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`);
+      const peer = heldWorkerPeer(input);
+      const exchange = vi.fn(async (request: object) => {
+        const reply = await peer.exchange(request) as HeldPeerFrame;
+        if (failure === "eof") throw Error(heldPeerSecret + " private provider failure");
+        const body = JSON.parse(JSON.stringify(reply.body)) as Record<string, unknown>;
+        if (reply.method === "authorize") {
+          if (failure === "ack") (body.acknowledgement as Record<string, unknown>).applyToken = randomUUID();
+          if (failure === "summary") (body.summary as Record<string, unknown>).duplicateBytes = input.plan.duplicateBytes + 1;
+          if (failure === "challenge") body.challenge = "A".repeat(64);
+        } else {
+          const result = body.result as Record<string, unknown>;
+          if (failure === "partial") result.removedBytes = 1;
+          if (failure === "extra") result.assumedComplete = true;
+          if (failure === "witness") (result.witness as { sha256: string }[])[0]!.sha256 = sha("changed final reader");
+          if (failure === "repeated-method") return heldPeerSigned(reply.nonce, "authorize", body);
+        }
+        return heldPeerSigned(reply.nonce, reply.method, body);
+      });
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "apply" }, exchange, heldPeerSecret)).rejects.toThrow(/^Held unpacked peer refused; source custody remains required$/);
+      expect(exchange).toHaveBeenCalledTimes(["ack", "summary", "challenge", "eof"].includes(failure) ? 1 : 2);
+      const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+      expect(saved).toMatchObject({ state: "applying", complete: false, result: null });
+      const noReplay = vi.fn();
+      for (const mode of ["intent", "apply", "verify"] as const)
+        await expect(runHeldUnpackedPeer(db, { ...pinned, mode }, noReplay, heldPeerSecret)).rejects.toThrow();
+      expect(noReplay).not.toHaveBeenCalled();
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved);
+      expect(await observer.execute(sql`SELECT to_jsonb(a) AS row FROM result_attempts a WHERE sim_job_id=${id}::uuid ORDER BY id`)).toEqual(originalEvidence);
+    }
+  });
+}, 30000);
+
+it("keeps held-peer verify read-only on a signed but incomplete or changed native verification", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    await heldUnpackedCustody(db, { ...pinned, mode: "intent" });
+    await heldUnpackedCustody(db, { ...pinned, mode: "apply" }, async () => heldRemoved(input));
+    const saved = (await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack;
+    for (const failure of ["original-plan", "remaining", "ack", "final-witness"] as const) {
+      const peer = heldWorkerPeer(input);
+      const exchange = vi.fn(async (request: object) => {
+        const reply = await peer.exchange(request) as HeldPeerFrame;
+        const body = JSON.parse(JSON.stringify(reply.body)) as Record<string, unknown>;
+        if (reply.method === "authorize") {
+          if (failure === "original-plan") (body.summary as Record<string, unknown>).originalPlanSha256 = sha("wrong original plan");
+          if (failure === "remaining") (body.summary as Record<string, unknown>).duplicateCount = 1;
+          if (failure === "ack") (body.acknowledgement as Record<string, unknown>).complete = false;
+        } else if (failure === "final-witness")
+          ((body.result as Record<string, unknown>).witness as { sha256: string }[])[0]!.sha256 = sha("changed verification reader");
+        return heldPeerSigned(reply.nonce, reply.method, body);
+      });
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "verify" }, exchange, heldPeerSecret)).rejects.toThrow();
+      expect(exchange).toHaveBeenCalledTimes(failure === "final-witness" ? 2 : 1);
+      expect((await observer.execute(sql`SELECT strip_report->'heldUnpackedCopies' AS ack FROM sim_jobs WHERE id=${id}::uuid`))[0]!.ack).toEqual(saved);
+    }
+  });
+}, 30000);
+
+it("rechecks restoration freshness and genuine checkpoint eligibility after held-peer proof, and bounds a silent exchange", async () => {
+  await heldUnpackedFixture(async ({ db, observer, make, checkpoint }) => {
+    const input = await make(), id = input.scope.source.engineJobId;
+    const proof = await heldUnpackedCustody(db, input), pinned = { ...input, expectedOwnerSha256: proof.ownerSha256 };
+    const started = Date.now(), now = vi.spyOn(Date, "now").mockReturnValue(started);
+    try {
+      const peer = heldWorkerPeer(input);
+      await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, async frame => {
+        const reply = await peer.exchange(frame);
+        now.mockReturnValue(started + 600001);
+        return reply;
+      }, heldPeerSecret)).rejects.toThrow();
+      expect(peer.exchange).toHaveBeenCalledTimes(1);
+    } finally { now.mockRestore(); }
+    const peer = heldWorkerPeer(input);
+    await expect(runHeldUnpackedPeer(db, { ...pinned, mode: "intent" }, async frame => {
+      const reply = await peer.exchange(frame);
+      checkpoint.held = true;
+      return reply;
+    }, heldPeerSecret)).rejects.toThrow();
+    checkpoint.held = false;
+    expect(peer.exchange).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const silent = vi.fn(async () => new Promise<never>(() => {}));
+      const refused = expect(runHeldUnpackedPeer(db, input, silent, heldPeerSecret)).rejects.toThrow(/Held unpacked peer refused/);
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1);
+      await refused;
+      expect(silent).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+    expect((await observer.execute(sql`SELECT strip_report ? 'heldUnpackedCopies' AS written FROM sim_jobs WHERE id=${id}::uuid`))[0]!.written).toBe(false);
   });
 }, 30000);
