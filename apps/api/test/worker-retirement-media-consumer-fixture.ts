@@ -26,6 +26,7 @@ export async function verifyRetirementMediaConsumer(
     selectedSources?: OriginalMediaSource[];
     extraFiles?: { path: string; sha256: string; byteSize: number }[];
     regime?: "rans" | "urans";
+    replayCounter?: { count: number };
     exercise: (
       run: (
         action?: "preview" | "apply" | "recover",
@@ -159,6 +160,7 @@ export async function verifyRetirementMediaConsumer(
   const scientificPeer = vi
     .spyOn(closed, "closedProgressiveJob")
     .mockImplementation(async (_db, backend) => {
+      preparation?.replayCounter && preparation.replayCounter.count++;
       await backend.reclaimClosedProgressiveFiles(
         source.executionId,
         manifests,

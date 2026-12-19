@@ -68,6 +68,10 @@ export function allowsWorkerOriginalMediaPreparation(error: unknown) {
 // The byte budget must accommodate the protocol's largest supported original.
 const transferFiles = 8;
 const transferBytes = ORIGINAL_MEDIA_MAX_BYTES;
+const smallPngBytes = 256 * 1024;
+const smallPngWaves = 8;
+const smallPngTransferFiles = transferFiles * smallPngWaves;
+const smallPngTransferBytes = 16 * 1024 ** 2;
 
 // The hub admits two non-report sync requests (four data DB connections),
 // leaving its report/control lanes available. Receipts are capped at 16 KiB;
@@ -210,6 +214,7 @@ export async function prepareWorkerRetirementOriginalMedia(
 
 export type WorkerRetirementMediaSource = {
   source: OriginalMediaSource;
+  kind?: "native" | "selected";
   put(): Promise<OriginalMediaCustodyReceipt>;
   verify(receipt: OriginalMediaCustodyReceipt, signal: AbortSignal):
     Promise<OriginalMediaCustodyReceipt & { challengeId: string }>;
@@ -221,10 +226,11 @@ export type WorkerRetirementMediaSource = {
 export async function prepareWorkerRetirementMediaSources(
   db: DB,
   entries: WorkerRetirementMediaSource[],
-  { prior, transfer, signal }: {
+  { prior, transfer, signal, allowSmallPngWaves }: {
     prior?: OriginalMediaCustodyReceipt[];
     transfer: boolean;
     signal: AbortSignal;
+    allowSmallPngWaves?: boolean;
   },
 ): Promise<WorkerRetirementOriginalMedia[]> {
   if (!entries.length || entries.length > 512 ||
@@ -239,6 +245,10 @@ export async function prepareWorkerRetirementMediaSources(
     reservedBytes = 0,
     successfulFiles = 0,
     successfulBytes = 0;
+  type Acknowledgement = {
+    item: WorkerRetirementMediaSource;
+    value: OriginalMediaCustodyReceipt | undefined;
+  };
   const read = async (entry: WorkerRetirementMediaSource, requestSignal: AbortSignal) => {
     try {
       return await readWorkerOriginalMediaCustody(db, entry.source, requestSignal);
@@ -251,7 +261,7 @@ export async function prepareWorkerRetirementMediaSources(
       return undefined;
     }
   };
-  async function* acknowledgements() {
+  async function* acknowledgements(): AsyncGenerator<Acknowledgement[]> {
     signal.throwIfAborted();
     if (prior) {
       // Replaying an immutable receipt needs no second discovery request. The
@@ -301,7 +311,28 @@ export async function prepareWorkerRetirementMediaSources(
       index += count;
     }
   }
-  for await (const wave of acknowledgements()) {
+  let collected: Acknowledgement[][] | undefined;
+  if (allowSmallPngWaves) {
+    collected = [];
+    for await (const wave of acknowledgements()) collected.push(wave);
+  }
+  const missing = collected?.flatMap((wave) =>
+    wave.filter(({ value }) => !value).map(({ item }) => item),
+  );
+  const smallPngFastPath = Boolean(
+    collected &&
+      missing?.every(
+        (item) =>
+          item.kind === "native" &&
+          item.source.mimeType === "image/png" &&
+          item.source.byteSize <= smallPngBytes,
+      ),
+  );
+  let smallPngWaveFiles = 0;
+  let smallPngWaveBytes = 0;
+  let smallPngWavesCompleted = 0;
+  const waves = collected ?? acknowledgements();
+  for await (const wave of waves) {
     // Finish this wave's missing uploads before reading the next one. A bounded
     // preparation turn must not scan the whole missing tail on every attempt.
     for (const { item: entry, value: acknowledged } of wave) {
@@ -310,9 +341,24 @@ export async function prepareWorkerRetirementMediaSources(
       let receipt = acknowledged;
       if (!receipt) {
         if (!transfer) throw Error("Missing original media acknowledgement");
+        if (smallPngFastPath &&
+            (smallPngWaveFiles === transferFiles ||
+              smallPngWaveBytes + source.byteSize > transferBytes)) {
+          signal.throwIfAborted();
+          smallPngWavesCompleted++;
+          if (smallPngWavesCompleted >= smallPngWaves)
+            throw new WorkerOriginalMediaTransferBudget(
+              successfulFiles,
+              successfulBytes,
+            );
+          smallPngWaveFiles = 0;
+          smallPngWaveBytes = 0;
+        }
+        const maxFiles = smallPngFastPath ? smallPngTransferFiles : transferFiles;
+        const maxBytes = smallPngFastPath ? smallPngTransferBytes : transferBytes;
         if (
-          reservedFiles >= transferFiles ||
-          reservedBytes + source.byteSize > transferBytes
+          reservedFiles >= maxFiles ||
+          reservedBytes + source.byteSize > maxBytes
         ) {
           if (successfulFiles > 0)
             throw new WorkerOriginalMediaTransferBudget(
@@ -329,6 +375,10 @@ export async function prepareWorkerRetirementMediaSources(
         receipt = await entry.put();
         successfulFiles++;
         successfulBytes += source.byteSize;
+        if (smallPngFastPath) {
+          smallPngWaveFiles++;
+          smallPngWaveBytes += source.byteSize;
+        }
         signal.throwIfAborted();
       }
       const pinned = prior?.find((p) => p.source.mediaId === source.mediaId);

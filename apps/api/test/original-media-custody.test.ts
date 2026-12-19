@@ -19,6 +19,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import { analysisContentHash, createClient, type DB } from "@aerodb/db";
 import {
+  originalMediaSource,
   originalMediaSourceHeader,
   ORIGINAL_MEDIA_SOURCE_HEADER,
   type OriginalMediaSource,
@@ -56,7 +57,10 @@ import {
   prepareWorkerRetirementFrameImages,
   workerFrameImageSource,
 } from "../../sweeper/src/frame-image-custody-client";
-import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
+import {
+  prepareWorkerRetirementDualMedia,
+  prepareWorkerRetirementOriginalMedia,
+} from "../../sweeper/src/worker-retirement-original-media";
 import { nativeOriginalSource } from "../../sweeper/src/native-original-media-custody-client";
 import { retireNextWorkerJob } from "../../sweeper/src/worker-retirement";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
@@ -1225,6 +1229,129 @@ it.each([8, 64])("looks up %i originals in bounded signed-point groups and repla
   }, { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 });
 }, 180_000);
 
+it("prepares 64 missing native PNGs with 64 retained selected PNGs through registered custody", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(client, "remote", async f => {
+    const probe = mediaProbe();
+    const x = await fixture(f, true, probe.setup);
+    const root = await mkdtemp(join(tmpdir(), "dual-original-media-waves-"));
+    const aggregate = {
+      planSha256: sha("dual-wave-plan"),
+      scientificSha256: sha("dual-wave-science"),
+      mediaSha256: sha("dual-wave-media"),
+    };
+    const selectedBytes = Array.from({ length: x.originals.bytes.length }, (_, index) =>
+      x.originals.bytes[index]!,
+    );
+    const nativeBytes = selectedBytes.map(bytes => execFileSync("ffmpeg", [
+      "-nostdin", "-v", "error", "-f", "image2pipe", "-i", "pipe:0",
+      "-vf", "scale=64:64", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+    ], { input: bytes, maxBuffer: 8 * 1024 ** 2 }));
+    expect(selectedBytes.every(bytes => bytes.length <= 256 * 1024)).toBe(true);
+    expect(nativeBytes.every(bytes => bytes.length <= 256 * 1024)).toBe(true);
+    const selected = Array.from({ length: 64 }, (_, index) => {
+      const base = x.sources[index % x.sources.length]!;
+      const bytes = selectedBytes[index % selectedBytes.length]!;
+      const name = base.path.split("/").at(-1)!;
+      return originalMediaSource({
+        ...base,
+        mediaId: randomUUID(),
+        aoaDeg: base.aoaDeg,
+        path: `jobs/${f.executionId}/cases/${base.caseSlug}/a${index}/evidence/scaled_media/default_v1_zoom2/v1/${name}`,
+        sha256: sha(bytes),
+        byteSize: bytes.length,
+      });
+    });
+    const nativeFiles = selected.map((source, index) => {
+      const name = source.path.split("/").at(-1)!;
+      const bytes = nativeBytes[index % nativeBytes.length]!;
+      return {
+        path: `cases/${source.caseSlug}/a${index}/images/${name}`,
+        sha256: sha(bytes),
+        byteSize: bytes.length,
+      };
+    });
+    const natives = selected.map((source, index) =>
+      nativeOriginalSource(source, nativeFiles[index]!, aggregate),
+    );
+    try {
+      await configureWorker(x, selected);
+      await x.db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
+        jsonb_build_object('closedProgressiveFiles',${JSON.stringify(aggregate)}::jsonb)
+        WHERE id=${f.executionId}::uuid`);
+      for (const [index, source] of selected.entries()) {
+        const bytes = selectedBytes[index % selectedBytes.length]!;
+        await mkdir(dirname(join(root, source.path)), { recursive: true });
+        await writeFile(join(root, source.path), bytes);
+        const response = await x.put(source, bytes);
+        expect(response.status).toBe(200);
+        await response.json();
+      }
+      for (const [index, source] of natives.entries()) {
+        const bytes = nativeBytes[index % nativeBytes.length]!;
+        await mkdir(dirname(join(root, source.path)), { recursive: true });
+        await writeFile(join(root, source.path), bytes);
+      }
+      const rawFetch = globalThis.fetch;
+      let activePuts = 0, maxPuts = 0, putCalls = 0;
+      workerHttp(async (input, init) => {
+        const isPut = init?.method === "PUT" && originalMediaRequestKind(String(input)) === "put";
+        if (isPut) {
+          putCalls++;
+          activePuts++;
+          maxPuts = Math.max(maxPuts, activePuts);
+        }
+        try {
+          return await rawFetch(input, init);
+        } finally {
+          if (isPut) activePuts--;
+        }
+      });
+      probe.reset();
+      const prepared = await prepareWorkerRetirementDualMedia(x.db, f.executionId, {
+        rows: selected.map(source => ({
+          id: source.mediaId,
+          result_id: source.remoteResultId,
+          result_attempt_id: source.remoteAttemptId,
+          storage_key: source.path,
+          mime_type: source.mimeType,
+          sha256: source.sha256,
+          byte_size: source.byteSize,
+        })),
+        files: [
+          ...selected.map(source => ({
+            path: source.path.slice(`jobs/${f.executionId}/`.length),
+            sha256: source.sha256,
+            byteSize: source.byteSize,
+          })),
+          ...nativeFiles,
+        ],
+        points: selected.map(source => ({
+          attemptId: source.remoteAttemptId,
+          resultId: source.remoteResultId,
+          pointSignature: source.pointSignature,
+        })),
+        aggregate,
+        transfer: { mediaRoot: root },
+        signal: AbortSignal.timeout(120_000),
+      });
+      await probe.idle();
+      expect(putCalls).toBe(64);
+      expect(maxPuts).toBe(1);
+      expect(probe.started.filter(request => request.kind === "lookup")).toHaveLength(32);
+      expect(probe.started.filter(request => request.kind === "verify")).toHaveLength(128);
+      expect(prepared.originalMedia).toHaveLength(64);
+      expect(prepared.selectedMedia).toHaveLength(64);
+      expect(new Set(prepared.originalMedia.map(proof => proof.receipt.source.mediaId)).size).toBe(64);
+      expect(new Set(prepared.selectedMedia.map(proof => proof.receipt.source.mediaId)).size).toBe(64);
+    } finally {
+      vi.unstubAllGlobals();
+      await x.app.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 });
+}, 180_000);
+
 it("overlaps two small original readbacks in deterministic waves while keeping signed proof and sync fairness", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(
@@ -1431,7 +1558,6 @@ it("overlaps two small original readbacks in deterministic waves while keeping s
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
   );
 }, 120_000);
-
 it("keeps videos, large images and PUTs exclusive, drains aborts and does not refill a blocked response body", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(
@@ -2392,6 +2518,7 @@ it.each([
       }, aggregate) : source);
     const selected = registered.filter(source => source.path.includes("/scaled_media/"));
     const acknowledgements: OriginalMediaCustodyReceipt[] = [];
+    const replayCounter = { count: 0 };
     try {
       await configureWorker(x, registered);
       for (const [index, source] of registered.entries()) {
@@ -2422,6 +2549,7 @@ it.each([
       });
       await verifyRetirementMediaConsumer(x.db, registered[0]!, root, () => {}, {
         sources: natives, selectedSources: selected, regime,
+        replayCounter,
         extraFiles: [{ path: oldPath.slice(("jobs/" + f.executionId + "/").length),
           sha256: sha(oldBytes), byteSize: oldBytes.length }],
         async exercise(run, plan, ordinary, capture) {
@@ -2432,6 +2560,7 @@ it.each([
           const before = await rows();
           await expect(run("preview")).rejects.toThrow(/409/);
           expect(puts).toBe(0);
+          if (!missingSelected) expect(replayCounter.count).toBe(1);
           const last = plan.mediaFiles.find(file => file.path === natives.at(-1)!.path.slice(("jobs/" + f.executionId + "/").length))!;
           const originalHash = last.sha256;
           last.sha256 = sha("unrelated native bytes");
@@ -2450,11 +2579,13 @@ it.each([
             // eight-file turn, with no intent or challenge for the missing tail.
             await expect(run("apply")).rejects.toThrow(/transfer budget/);
             expect(puts).toBe(8);
+            expect(replayCounter.count).toBe(3);
             expect((await saved()).workerRetirement).toBeUndefined();
             for (const original of natives)
               await expect(readFile(join(root, original.path))).resolves.toBeDefined();
           }
           await expect(run("apply")).rejects.toThrow(/Original media proof refused/);
+          if (!missingSelected) expect(replayCounter.count).toBe(3);
           const authorized = (await saved()).workerRetirement;
           expect(authorized.state).toBe("authorized");
           expect(authorized.originalMedia).toHaveLength(8);

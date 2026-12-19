@@ -76,6 +76,7 @@ export async function prepareWorkerRetirementDualMedia(
     if (path !== original) selectedIds.add(source.mediaId);
     entries.push({
       source,
+      kind: path === original ? "native" : "selected",
       put: () => putWorkerOriginalMediaCustody(db, transfer!.mediaRoot, job, source.mediaId),
       verify: (receipt, requestSignal) => verifyWorkerOriginalMediaCustody(db, receipt, requestSignal),
     });
@@ -103,12 +104,18 @@ export async function prepareWorkerRetirementDualMedia(
     if (transfer) await preflightNativeOriginalMedia(transfer.mediaRoot, binding, signal);
     entries.push({
       source,
+      kind: "native",
       put: () => putNativeOriginalMediaCustody(db, transfer!.mediaRoot, binding, signal),
       verify: (receipt, requestSignal) => verifyNativeOriginalMediaCustody(db, binding, receipt, requestSignal),
     });
   }
+  const nativeEntries = entries.filter(entry => entry.kind === "native");
   const proofs = await prepareWorkerRetirementMediaSources(db, entries, {
     prior: prior && [...prior, ...selectedPrior!], transfer: Boolean(transfer), signal,
+    allowSmallPngWaves: Boolean(
+      transfer && !prior && !selectedPrior && nativeEntries.length &&
+        nativeEntries.every(entry => entry.source.mimeType === "image/png" && entry.source.byteSize <= 256 * 1024),
+    ),
   });
   return {
     originalMedia: proofs.filter(proof => !selectedIds.has(proof.receipt.source.mediaId)),
