@@ -42,9 +42,16 @@ def sql(env, statement):
     ).stdout.strip()
 
 
-def main():
+def main(argv=None):
     env = os.environ.copy()
     url = test_cluster(env)
+    check = env["DEVCOORDINATOR_CHECK_NAME"]
+    arguments = sys.argv[1:] if argv is None else argv
+    if check == "engine-retention":
+        if len(arguments) != 1 or arguments[0] not in {"0", "1", "2"}:
+            raise RuntimeError("Engine retention requires one declared shard")
+    elif arguments:
+        raise RuntimeError("This retention check does not accept shard arguments")
     report = Path(env["DEVCOORDINATOR_DIAGNOSTICS_DIR"]) / "report.xml"
     owner = sql(env, """SELECT current_database()='aerodb' AND current_user='aerodb'
         AND (rolsuper OR (rolcreatedb AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')))
@@ -63,10 +70,14 @@ def main():
             sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",
             sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",
         ]
-        check = env["DEVCOORDINATOR_CHECK_NAME"]
         if check == "engine-retention":
+            private["PYTHONPATH"] = os.pathsep.join(filter(None, (
+                str(Path(__file__).resolve().parents[2]), private.get("PYTHONPATH", ""),
+            )))
             command.extend([
                 "tests/test_hz_processor_custody.py", "apps/sweeper/test/test_processor_working_file_probe.py",
+                "-k", "not cancelled_historical", "-p", "scripts.dev.retention_shard",
+                "--closed-retention-shard", arguments[0], "-vv",
             ])
         elif check == "cancelled-historical-release":
             command.extend(["-k", "cancelled_historical"])

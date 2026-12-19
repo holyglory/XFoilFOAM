@@ -27,7 +27,7 @@ case "$1" in
     test -x "$python"
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
     if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py; fi
-    if [ "$1" = engine ]; then exec "$python" scripts/dev/isolated-retirement.py; fi
+    if [ "$1" = engine ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared engine shard required}"; fi
     if [ "$1" = custody ]; then
       # Coordinator admits each workload separately with its own diagnostics.
       # Native proof needs no database; API and sweeper each get a case clone.
