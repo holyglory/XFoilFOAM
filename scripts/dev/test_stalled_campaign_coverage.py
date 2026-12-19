@@ -1669,6 +1669,9 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
             expected_cases["closed-job-custody", "closed-job-api"]["args"] = ["api"]
             expected_cases["closed-job-custody", "closed-job-native"] = {
                 "id": "closed-job-native", "args": ["native"]}
+            for index in range(3):
+                expected_cases["closed-job-file-verification", f"native-{index}"] = {
+                    "id": f"native-{index}", "args": [str(index)]}
         if graph_name == "stalled-campaign-recovery":
             expected_cases["backend-integration", "force-core"] = {"id": "force-core", "args": ["force-core"]}
             expected_cases["backend-integration", "diagnostics"] = {"id": "diagnostics", "args": ["diagnostics"]}
