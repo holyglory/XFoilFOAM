@@ -3428,7 +3428,7 @@ it("custodies frame_image originals through the separate GCS prefix and restores
         expect(x.cloud.state.reads).toBe(readsBeforeDeniedFetch);
         x.state.fetch = true;
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
-        const prepared = await prepareWorkerRetirementFrameImages(x.db, f.executionId, {
+        const retiredFrameProof = await prepareWorkerRetirementFrameImages(x.db, f.executionId, {
           rows: [{
             id: frameId,
             result_id: source.remoteResultId,
@@ -3456,8 +3456,8 @@ it("custodies frame_image originals through the separate GCS prefix and restores
           prior: [receipt],
           signal: AbortSignal.timeout(30_000),
         });
-        expect(prepared).toHaveLength(1);
-        expect(prepared[0]!.readback.challengeId).toBe(prepared[0]!.challengeId);
+        expect(retiredFrameProof).toHaveLength(1);
+        expect(retiredFrameProof[0]!.readback.challengeId).toBe(retiredFrameProof[0]!.challengeId);
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
         const restored = await nativeFetch(
           `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}`,
