@@ -3,6 +3,13 @@ import { sql } from "drizzle-orm";
 import { createClient, type DB } from "../src/client";
 import { solverQueuePressure } from "../../../apps/sweeper/src/submit-lifecycle";
 import {
+  diskAdmissionConfigFromEnv,
+  diskAdmissionExposureForJobs,
+  loadCandidateDiskAdmissionScope,
+  loadDiskAdmissionExposure,
+  type CandidateDiskJob,
+} from "../../../apps/sweeper/src/disk-admission";
+import {
   solverCpuReservationSql,
   solverCpuReservedJobIdsSql,
   solverLocalExecutionSql,
@@ -202,5 +209,102 @@ it("keeps broad and scoped queue pressure exact across local ownership and worke
     expect(
       await solverQueuePressure(db, { jobIds: ["00000000-0000-4000-8000-000000000001"] }),
     ).toBe(0);
+  });
+});
+
+it("shares exact disk reservations without losing terminal packaging or changing the fleet forecast", async () => {
+  await client.db.transaction(async transaction => {
+    await transaction.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
+      SELECT md5(label)::uuid AS id,label,status,engine_state,worker,cfd,stopped,dispatched,
+        CASE WHEN label='worker-foreign-engine' THEN 'foreign-engine'
+          WHEN status='pending' THEN NULL ELSE md5(label)::uuid::text END AS engine_job_id,
+        2::int AS total_cases,completed_cases,3::int AS admission_cpu_slots,
+        CASE WHEN label='legacy-null' THEN NULL::jsonb
+          WHEN label='legacy-json-null' THEN 'null'::jsonb
+          WHEN label='legacy-hint' THEN '{"uransFidelity":"full"}'::jsonb
+          WHEN label='malformed-engine' THEN '{"uransFidelity":"full","engineRequest":null}'::jsonb
+          ELSE '{"engineRequest":{"solver":{"force_transient":true,"transient_fallback":true,"urans_fidelity":"full"},
+            "aoa":{"angles":[0,1]},"chord_lengths":[1],"speeds":[30]},"unusedBody":"discard"}'::jsonb END AS request_payload,
+        CASE WHEN storage='ingested' THEN now() END AS "ingestedAt",
+        CASE WHEN storage='stripped' THEN now() END AS stripped_at,
+        CASE WHEN label='pending-packaging' THEN now() END AS "submittedAt"
+      FROM (VALUES
+        ('queued','pending',NULL::text,false,false,false,false,'open',0),
+        ('ambiguous','pending','unknown',false,false,false,false,'open',0),
+        ('pending-reserved','pending',NULL,true,false,false,false,'open',0),
+        ('pending-packaging','pending',NULL,false,false,false,false,'open',0),
+        ('running','running',NULL,false,false,false,false,'open',1),
+        ('legacy-null','running',NULL,false,false,false,false,'open',1),
+        ('legacy-json-null','running',NULL,false,false,false,false,'open',1),
+        ('legacy-hint','running',NULL,false,false,false,false,'open',1),
+        ('malformed-engine','running',NULL,false,false,false,false,'open',1),
+        ('worker-terminal','failed',NULL,true,false,false,false,'stripped',2),
+        ('cfd-terminal','cancelled',NULL,true,true,false,false,'ingested',2),
+        ('worker-packaging','done',NULL,true,false,true,false,'open',2),
+        ('cfd-packaging','failed',NULL,false,true,true,false,'open',2),
+        ('worker-stripped','done',NULL,true,false,true,false,'stripped',2),
+        ('cfd-ingested','done',NULL,false,true,true,false,'ingested',2),
+        ('worker-foreign-engine','failed',NULL,true,false,true,false,'stripped',2),
+        ('wrong-stop','failed',NULL,true,false,true,false,'stripped',2),
+        ('dispatched','running',NULL,true,false,false,true,'open',1)
+      ) fixture(label,status,engine_state,worker,cfd,stopped,dispatched,storage,completed_cases)`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_remote_dispatches ON COMMIT DROP AS
+      SELECT id AS sim_job_id FROM sim_jobs WHERE dispatched`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_attempts ON COMMIT DROP AS
+      SELECT id AS sim_job_id FROM sim_jobs WHERE cfd
+      UNION ALL SELECT id FROM sim_jobs WHERE cfd`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_execution_stops ON COMMIT DROP AS
+      SELECT id AS sim_job_id,engine_job_id FROM sim_jobs WHERE cfd AND stopped`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_submission_intents ON COMMIT DROP AS
+      SELECT id AS sim_job_id,'owned-signature'::text AS assignment_signature FROM sim_jobs WHERE worker`);
+    await transaction.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
+      SELECT id AS sim_job_id,
+        CASE WHEN label='wrong-stop' THEN 'unrelated-signature' ELSE 'owned-signature' END AS assignment_signature,
+        id::text AS stopped_engine_job_id FROM sim_jobs WHERE stopped`);
+    await transaction.execute(sql`CREATE TEMP TABLE sweeper_state ON COMMIT DROP AS
+      SELECT 1::int AS id,96::int AS cpu_slots,0::int AS max_concurrent_jobs`);
+
+    // Independent scalar oracle preserves the pre-optimization ownership union
+    // and full payloads; the candidate query must produce the same identities.
+    const original = await transaction.execute(sql`SELECT job.id,job.label,job.status,
+      job.engine_state AS "engineState",job.engine_job_id AS "engineJobId",
+      job.total_cases AS "totalCases",job.completed_cases AS "completedCases",
+      job.admission_cpu_slots AS "admissionCpuSlots",job.request_payload AS "requestPayload",
+      coalesce(${solverCpuReservationSql("job")},false) AS reserved,
+      coalesce((${solverCpuReservationSql("job")}
+        OR job.status IN ('submitted','running','ingesting')
+        OR (job."ingestedAt" IS NULL AND job.stripped_at IS NULL
+          AND (job.engine_job_id IS NOT NULL OR job."submittedAt" IS NOT NULL))
+        OR job.engine_state IN ('submitting','submission_cancel_pending','submission_identity_conflict',
+          'cancelling','cancel_pending','pending','running')),false) AS active
+      FROM sim_jobs job WHERE ${solverLocalExecutionSql("job")}`) as unknown as
+        Array<CandidateDiskJob & { label: string; active: boolean }>;
+    const db = transaction as unknown as DB;
+    const scope = await loadCandidateDiskAdmissionScope(db);
+    expect(scope.complete).toBe(true);
+    const ids = (jobs: readonly CandidateDiskJob[]) => jobs.map(job => job.id).sort();
+    expect(ids(scope.activeJobs)).toEqual(ids(original.filter(job => job.active)));
+    expect(ids(scope.queuedJobs)).toEqual(ids(original.filter(job => !job.active && job.status === "pending")));
+    for (const job of [...scope.activeJobs, ...scope.queuedJobs]) {
+      expect(job.reserved).toBe(original.find(row => row.id === job.id)!.reserved);
+      expect(job.requestPayload ?? {}).not.toHaveProperty("unusedBody");
+    }
+    for (const label of ["worker-terminal", "cfd-terminal", "worker-foreign-engine", "wrong-stop"]) {
+      const owner = original.find(job => job.label === label)!;
+      expect(scope.activeJobs.find(job => job.id === owner.id)?.reserved).toBe(true);
+    }
+    for (const label of ["worker-packaging", "cfd-packaging"]) {
+      const owner = original.find(job => job.label === label)!;
+      expect(scope.activeJobs.find(job => job.id === owner.id)?.reserved).toBe(false);
+    }
+    const config = diskAdmissionConfigFromEnv();
+    const expected = diskAdmissionExposureForJobs(
+      original.filter(job => job.active), config, 96,
+      original.filter(job => job.status === "pending" && job.engineState === null &&
+        job.engineJobId === null && !job.reserved),
+    );
+    expect(await loadDiskAdmissionExposure(db, config, scope)).toEqual(expected);
+    expect(await loadDiskAdmissionExposure(db, config)).toEqual(expected);
+    expect(await loadDiskAdmissionExposure(db, config, { ...scope, complete: false })).toEqual(expected);
   });
 });

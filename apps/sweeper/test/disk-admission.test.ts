@@ -1,6 +1,7 @@
 import type { DB } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
 import { drizzle } from "drizzle-orm/pg-proxy";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +18,7 @@ import {
   evaluateDiskAdmission,
   isDiskPressureEmergency,
   loadDiskAdmissionExposure,
+  refreshDiskAdmission,
   refreshSubmissionDiskAdmission,
   remoteDiskCandidateAttempted,
   withRemoteDiskAdmissionPass,
@@ -387,9 +389,9 @@ describe("disk admission", () => {
       const read = vi.fn(async (query: string, _params: unknown[]) => {
         if (query.includes('from "sweeper_state"')) return { rows: [[2, 0]] };
         expect(query).toContain('from "sim_jobs"');
-        return query.includes("jsonb_build_object")
+        return query.startsWith('select "total_cases", "completed_cases", "admission_cpu_slots",')
           ? { rows: [[12, 0, 1, projectedPayload]] }
-          : { rows: [[12, 0, payload, 1]] };
+          : { rows: [[12, 0, projectedPayload, 1]] };
       });
       const exposure = await loadDiskAdmissionExposure(
         drizzle(read) as unknown as DB,
@@ -398,7 +400,7 @@ describe("disk admission", () => {
 
       expect(read).toHaveBeenCalledTimes(3);
       const [queueQuery, queueParams] =
-        read.mock.calls.find(([query]) => query.includes("jsonb_build_object")) ?? [];
+        read.mock.calls.find(([query]) => query.startsWith('select "total_cases", "completed_cases", "admission_cpu_slots",')) ?? [];
       expect(queueQuery).toMatch(
         /^select "total_cases", "completed_cases", "admission_cpu_slots", jsonb_build_object\([\s\S]*\)\) from "sim_jobs" where /,
       );
@@ -903,11 +905,11 @@ describe("fresh submission disk proof", () => {
       events.push("exposure");
       if (query.includes('from "sweeper_state"')) return { rows: [[40, 0]] };
       expect(query).toContain('from "sim_jobs"');
-      return query.includes("jsonb_build_object")
+      return query.startsWith('select "total_cases", "completed_cases", "admission_cpu_slots",')
         ? { rows: [[job.totalCases, 0, job.admissionCpuSlots, job.requestPayload]] }
         : { rows: [] };
     });
-    const execute = vi.fn(async () => {
+    const execute = vi.fn(async (_query: Parameters<PgDialect["sqlToQuery"]>[0]) => {
       events.push("scope");
       return [{ ...job, active: false }];
     });
@@ -919,8 +921,59 @@ describe("fresh submission disk proof", () => {
       return disk;
     });
     const engine = { maintenanceDisk } as unknown as EngineClient;
-    return { db, job, engine, maintenanceDisk, events, read };
+    return { db, job, engine, maintenanceDisk, events, read, execute };
   }
+
+  function boundedFixture(fail?: "jit" | "scope") {
+    const f = fixture();
+    const statements: string[] = [];
+    const execute = vi.fn(async (query: Parameters<PgDialect["sqlToQuery"]>[0]) => {
+      const statement = new PgDialect().sqlToQuery(query).sql;
+      statements.push(statement);
+      if ((fail === "jit" && statement === "SET LOCAL jit = off") ||
+          (fail === "scope" && statement.includes("disk_reservations AS MATERIALIZED")))
+        throw new Error("disk query unavailable");
+      return statement.startsWith("SET LOCAL ") ? [] : f.execute(query);
+    });
+    const tx = new Proxy(f.db, {
+      get(target, key) { return key === "execute" ? execute : Reflect.get(target, key); },
+    });
+    const transaction = vi.fn(async (work: (connection: DB) => Promise<unknown>) => work(tx));
+    const persist = vi.fn(async () => undefined);
+    const update = () => ({ set: () => ({ where: persist }) });
+    const db = new Proxy(f.db, {
+      get(target, key) {
+        if (key === "transaction") return transaction;
+        if (key === "update") return update;
+        return Reflect.get(target, key);
+      },
+    });
+    return { ...f, db, statements, transaction, persist };
+  }
+
+  it("disables JIT only on the bounded read transaction and retains both five-second limits", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const f = boundedFixture();
+    f.maintenanceDisk.mockResolvedValueOnce({ total_bytes: 3_300 * GIB, free_bytes: 2_000 * GIB, used_pct: 40 });
+    expect(await refreshDiskAdmission(f.db, f.engine)).toMatchObject({ allowed: true });
+    expect(f.transaction).toHaveBeenCalledTimes(1);
+    expect(f.statements.slice(0, 3)).toEqual([
+      "SET LOCAL lock_timeout = '5s'", "SET LOCAL statement_timeout = '5s'", "SET LOCAL jit = off",
+    ]);
+    expect(f.statements).toHaveLength(4);
+    expect(f.persist).toHaveBeenCalledTimes(1);
+    expect(f.read).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["jit", "scope"] as const)("fails closed before probing disk if the bounded %s read fails", async fail => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const f = boundedFixture(fail);
+    expect(await refreshDiskAdmission(f.db, f.engine)).toMatchObject({
+      allowed: false, freeBytes: null, requiredFreeBytes: null,
+    });
+    expect(f.maintenanceDisk).not.toHaveBeenCalled();
+    expect(f.persist).toHaveBeenCalledTimes(1);
+  });
 
   it("loads the complete scope and growth before sampling free bytes", async () => {
     vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
@@ -931,6 +984,41 @@ describe("fresh submission disk proof", () => {
     expect(f.events.at(-1)).toBe("measurement");
     expect(f.events.lastIndexOf("exposure")).toBeLessThan(f.events.indexOf("measurement"));
     expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
+    // Both flags share one set: expanding the expensive reservation SQL in
+    // SELECT and WHERE again caused production statement timeouts.
+    const query = new PgDialect().sqlToQuery(f.execute.mock.calls[0][0]).sql;
+    expect(query.match(/reservation_cfd_jobs AS MATERIALIZED/gu)).toHaveLength(1);
+    expect(query.match(/FROM progressive_worker_reports report/gu)).toHaveLength(1);
+    expect(query).toContain("disk_reservations AS MATERIALIZED");
+    expect(query).toContain("LEFT JOIN disk_reservations disk_reservation");
+    expect(f.read).toHaveBeenCalledTimes(1);
+    expect(f.read.mock.calls[0][0]).toContain('from "sweeper_state"');
+  });
+
+  it("reuses only a complete scope and preserves the fleet queue predicate and packaging growth", async () => {
+    const f = fixture();
+    const packaging = {
+      ...f.job, id: "packaging", status: "done", completedCases: 2,
+      engineJobId: "packaging", reserved: false,
+    };
+    // A prior submission with no engine identity can still own packaging and
+    // satisfy the ordinary queue predicate. Retain both existing allowances.
+    const pendingPackaging = { ...f.job, id: "pending-packaging" };
+    const ambiguous = { ...f.job, id: "ambiguous", engineState: "unknown" };
+    const snapshot: CandidateDiskScope = {
+      activeJobs: [packaging, pendingPackaging],
+      queuedJobs: [f.job, ambiguous], complete: true,
+    };
+    const expected = diskAdmissionExposureForJobs(
+      snapshot.activeJobs, config, 40, [pendingPackaging, f.job],
+    );
+    expect(await loadDiskAdmissionExposure(f.db, config, snapshot)).toEqual(expected);
+    expect(expected.activeLocalReservedBytes).toBe(18 * GIB);
+    expect(f.read).toHaveBeenCalledTimes(1);
+
+    f.read.mockClear();
+    await loadDiskAdmissionExposure(f.db, config, { ...snapshot, complete: false });
+    expect(f.read).toHaveBeenCalledTimes(3);
   });
 
   it("retains the hub's fleet policy when only one job would fit", async () => {
