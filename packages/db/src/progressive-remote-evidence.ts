@@ -50,10 +50,53 @@ interface PreparedSource {
   applicationSha256: string;
   storage: { member?: VerifiedMember; version: string };
 }
+export interface PreparedEvidenceReportProof {
+  readonly report: Readonly<
+    Pick<ProgressiveRemoteReport, "executionId" | "sequence">
+  >;
+  readonly signature: string;
+  readonly storage: Readonly<{
+    member?: Readonly<{
+      bundleId: string;
+      identity: Readonly<VerifiedMember["identity"]>;
+    }>;
+    version: string;
+  }>;
+}
 const preparedReports = new WeakMap<
   ProgressiveRemoteEvidenceReference,
   PreparedSource
 >();
+
+/** Release the decoded body and retain only its validated storage identity.
+ * This is proof of immutable bytes, never permission to use those bytes. */
+export function takePreparedEvidenceReportProof(
+  reference: ProgressiveRemoteEvidenceReference,
+): PreparedEvidenceReportProof {
+  const prepared = preparedReports.get(reference);
+  if (!prepared)
+    throw new ProgressiveRemoteEvidenceConflict("No prepared report proof");
+  preparedReports.delete(reference);
+  const member = prepared.storage.member;
+  return Object.freeze({
+    report: Object.freeze({
+      executionId: prepared.source.report.executionId,
+      sequence: prepared.source.report.sequence,
+    }),
+    signature: prepared.signature,
+    storage: Object.freeze({
+      version: prepared.storage.version,
+      ...(member
+        ? {
+            member: Object.freeze({
+              bundleId: member.bundleId,
+              identity: Object.freeze({ ...member.identity }),
+            }),
+          }
+        : {}),
+    }),
+  });
+}
 
 // Replacements of a warm report (including normalization or archival) must
 // prepare again. A normalized result is itself immutable and content-addressed.
@@ -62,7 +105,7 @@ const rowVersion = sql`concat(tableoid::text, '/', xmin::text, '/', ctid::text)`
 /** Recheck the small storage identity; writable settlement pins it until commit. */
 export async function pinPreparedProgressiveRemoteReport(
   db: DB,
-  report: ProgressiveRemoteReport,
+  report: Pick<ProgressiveRemoteReport, "executionId" | "sequence">,
   signature: string,
   version: string,
   member?: VerifiedMember,

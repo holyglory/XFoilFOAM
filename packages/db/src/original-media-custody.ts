@@ -9,8 +9,10 @@ import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import {
+  pinPreparedProgressiveRemoteReport,
   prepareProgressiveRemoteEvidence,
-  recheckPreparedEvidenceReport,
+  takePreparedEvidenceReportProof,
+  type PreparedEvidenceReportProof,
 } from "./progressive-remote-evidence";
 
 export interface OriginalMediaOwner {
@@ -38,6 +40,99 @@ function delivery(s: OriginalMediaSource) {
       pointContentSignature: s.pointSignature,
     },
   };
+}
+
+// Only this custody path reuses immutable proof across HTTP operations/media.
+// Keep decoded bodies, request objects, credentials and current authority out.
+const proofTtlMs = 120_000;
+const maxProofs = 32;
+const maxPendingProofs = 4;
+const maxProofBytes = 8 * 1024;
+interface OriginalMediaProofCache {
+  ready: Map<string, { proof: PreparedEvidenceReportProof; expiresAt: number }>;
+  pending: Map<string, Promise<PreparedEvidenceReportProof>>;
+}
+const originalMediaProofs = new WeakMap<DB, OriginalMediaProofCache>();
+function proofBinding(s: OriginalMediaSource) {
+  // Media identity is checked separately for every request. Eight originals of
+  // one exact point may share only the signed report/point validation work.
+  return JSON.stringify([
+    s.solverId,
+    s.sourceInstanceId,
+    s.promiseId,
+    s.executionId,
+    s.assignmentSignature,
+    s.sequence,
+    s.reportSignature,
+    s.pointSignature,
+    s.remoteResultId,
+    s.remoteAttemptId,
+    s.aoaDeg,
+    s.caseSlug,
+  ]);
+}
+function proofCache(db: DB) {
+  let cache = originalMediaProofs.get(db);
+  if (!cache) {
+    cache = { ready: new Map(), pending: new Map() };
+    originalMediaProofs.set(db, cache);
+  }
+  const now = performance.now();
+  for (const [key, entry] of cache.ready) {
+    if (entry.expiresAt <= now) cache.ready.delete(key);
+  }
+  return cache;
+}
+function recheckReportProof(db: DB, proof: PreparedEvidenceReportProof) {
+  return pinPreparedProgressiveRemoteReport(
+    db,
+    proof.report,
+    proof.signature,
+    proof.storage.version,
+    proof.storage.member,
+  );
+}
+async function prepareReportProof(
+  db: DB,
+  cache: OriginalMediaProofCache,
+  key: string,
+  input: ReturnType<typeof delivery>,
+  assignmentSignature: string,
+) {
+  const ready = cache.ready.get(key);
+  if (ready) return ready.proof;
+  const pending = cache.pending.get(key);
+  if (pending) return pending;
+  if (cache.pending.size >= maxPendingProofs)
+    throw new Error("Original media report proof preparation is busy");
+  // Existing archive reads have their own bounded, cancellable cold deadline.
+  // Never evict a running preparation to admit another decode.
+  const preparation = (async () => {
+    const source = await prepareProgressiveRemoteEvidence(db, input);
+    requireCustody(
+      source && source.envelope.contentSignature === assignmentSignature,
+    );
+    return takePreparedEvidenceReportProof(input.progressiveEvidence);
+  })();
+  cache.pending.set(key, preparation);
+  try {
+    const proof = await preparation;
+    // At most 256 KiB of ready key/proof data, even for long storage keys.
+    if (
+      Buffer.byteLength(key) + Buffer.byteLength(JSON.stringify(proof)) <=
+      maxProofBytes
+    ) {
+      while (cache.ready.size >= maxProofs)
+        cache.ready.delete(cache.ready.keys().next().value!);
+      cache.ready.set(key, {
+        proof,
+        expiresAt: performance.now() + proofTtlMs,
+      });
+    }
+    return proof;
+  } finally {
+    cache.pending.delete(key);
+  }
 }
 
 /** Existing worker auth and retained evidence are authority. A closed promise is
@@ -113,15 +208,29 @@ export async function assertOriginalMediaOwner(
 export async function prepareOriginalMediaCustody(
   db: DB,
   owner: OriginalMediaOwner,
-  s: OriginalMediaSource,
+  raw: OriginalMediaSource,
 ) {
-  const ownership = await assertOriginalMediaOwner(db, owner, s);
-  const input = delivery(s);
-  const source = await prepareProgressiveRemoteEvidence(db, input);
-  requireCustody(
-    source && source.envelope.contentSignature === s.assignmentSignature,
-  );
-  return { ownership, reference: input.progressiveEvidence };
+  const s = originalMediaSource(raw);
+  const key = proofBinding(s);
+  const cache = proofCache(db);
+  const discard = () => {
+    cache.ready.delete(key);
+  };
+  try {
+    const ownership = await assertOriginalMediaOwner(db, owner, s);
+    const proof = await prepareReportProof(
+      db,
+      cache,
+      key,
+      delivery(s),
+      s.assignmentSignature,
+    );
+    requireCustody(await recheckReportProof(db, proof));
+    return { ownership, proof, key, discard };
+  } catch (error) {
+    discard();
+    throw error;
+  }
 }
 export async function recheckOriginalMediaCustody(
   db: DB,
@@ -129,11 +238,18 @@ export async function recheckOriginalMediaCustody(
   s: OriginalMediaSource,
   prepared: Awaited<ReturnType<typeof prepareOriginalMediaCustody>>,
 ) {
-  requireCustody(
-    analysisContentHash(await assertOriginalMediaOwner(db, owner, s, true)) ===
-      analysisContentHash(prepared.ownership),
-  );
-  requireCustody(await recheckPreparedEvidenceReport(db, prepared.reference));
+  try {
+    requireCustody(proofBinding(originalMediaSource(s)) === prepared.key);
+    requireCustody(
+      analysisContentHash(
+        await assertOriginalMediaOwner(db, owner, s, true),
+      ) === analysisContentHash(prepared.ownership),
+    );
+    requireCustody(await recheckReportProof(db, prepared.proof));
+  } catch (error) {
+    prepared.discard();
+    throw error;
+  }
 }
 
 export async function readOriginalMediaCustody(

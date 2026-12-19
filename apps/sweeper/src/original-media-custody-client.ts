@@ -141,7 +141,9 @@ export async function readWorkerOriginalMediaCustody(
       method: "POST",
       redirect: "error",
       signal: AbortSignal.any([
-        AbortSignal.timeout(10_000),
+        // A cold signed report can take seconds to authenticate. The caller's
+        // retirement budget/cancellation still caps this individual request.
+        AbortSignal.timeout(75_000),
         ...(signal ? [signal] : []),
       ]),
       headers: {
