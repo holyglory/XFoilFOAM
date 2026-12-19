@@ -24,12 +24,12 @@ import {
   isClosedProgressiveNativeOwner,
 } from "./closed-progressive-retention";
 import {
-  prepareWorkerRetirementOriginalMedia,
   allowsWorkerOriginalMediaPreparation,
   WorkerOriginalMediaTransferBudget,
   type WorkerRetirementMediaRow,
   type WorkerRetirementOriginalMedia,
 } from "./worker-retirement-original-media";
+import { prepareWorkerRetirementDualMedia } from "./worker-retirement-dual-media";
 import {
   workerOriginalMediaSource,
   readWorkerOriginalMediaCustody,
@@ -78,6 +78,7 @@ type Receipt = {
   allocatedBytes: number;
 };
 type Packet = {
+  kind?: "ordinary-native-selected-media-v1";
   job: string;
   action: Options["action"];
   owner?: ClosedProgressiveNativeOwner;
@@ -88,6 +89,11 @@ type Packet = {
   manifests?: ClosedProgressiveManifest[];
   readbacks?: ClosedProgressiveReadback[];
   originalMedia?: WorkerRetirementOriginalMedia[];
+  selectedMedia?: WorkerRetirementOriginalMedia[];
+  selectedMediaInventory?: {
+    mediaId: string; path: string; sha256: string; byteSize: number; mimeType: string;
+    remoteResultId: string; remoteAttemptId: string;
+  }[];
 };
 type RecordState = {
   saved: {
@@ -113,6 +119,7 @@ type RecordState = {
         authorizedAt: string;
         removedAt?: string;
         originalMedia?: WorkerRetirementOriginalMedia["receipt"][];
+        selectedMedia?: WorkerRetirementOriginalMedia["receipt"][];
         originalMediaOwner?: ClosedProgressiveNativeOwner;
         originalMediaRestoreSha256?: string;
       });
@@ -634,7 +641,14 @@ async function retireClosedWorkerJobInternal(
     action,
     owner: fileProof?.owner ?? retirement?.originalMediaOwner,
     ordinaryPlan: saved.planSha256,
+    selectedMediaInventory: prior.media.filter(row => row.storage_key.includes("/scaled_media/")).map(row => ({
+      mediaId: row.id, path: row.storage_key, sha256: row.sha256, byteSize: Number(row.byte_size),
+      mimeType: row.mime_type, remoteResultId: row.result_id, remoteAttemptId: row.result_attempt_id,
+    })),
   };
+  // Old native readers reject an unknown kind before any detach, including on
+  // recovery. They must never silently ignore the selected-rendition proofs.
+  if (packet.selectedMediaInventory?.length) packet.kind = "ordinary-native-selected-media-v1";
   if (
     retirement &&
     prior.media.length &&
@@ -650,12 +664,17 @@ async function retireClosedWorkerJobInternal(
   if (action === "recover") {
     if (!retirement || retirement.plan !== options.plan)
       throw Error("Missing durable retirement authorization");
-    if (prior.media.length)
-      packet.originalMedia = await prepareWorkerRetirementOriginalMedia(
+    if (prior.media.length) {
+      const prepared = await prepareWorkerRetirementDualMedia(
         db,
         job,
-        { rows: prior.media, prior: retirement.originalMedia, signal },
+        { rows: prior.media, prior: retirement.originalMedia, selectedPrior: retirement.selectedMedia,
+          aggregate: { planSha256: saved.planSha256, scientificSha256: saved.scientificSha256,
+            mediaSha256: saved.mediaSha256! }, signal },
       );
+      packet.originalMedia = prepared.originalMedia;
+      packet.selectedMedia = prepared.selectedMedia;
+    }
   } else {
     const peer = new RetentionFiles(options.volume, signal);
     const replay = await closedProgressiveJob(
@@ -757,7 +776,7 @@ async function retireClosedWorkerJobInternal(
     if (prior.media.length) {
       if (!replay.plan.mediaFiles)
         throw Error("Missing native original media inventory");
-      packet.originalMedia = await prepareWorkerRetirementOriginalMedia(
+      const prepared = await prepareWorkerRetirementDualMedia(
         db,
         job,
         {
@@ -765,12 +784,17 @@ async function retireClosedWorkerJobInternal(
           files: replay.plan.mediaFiles,
           points: replay.points,
           prior: retirement?.originalMedia,
+          selectedPrior: retirement?.selectedMedia,
+          aggregate: { planSha256: saved.planSha256, scientificSha256: saved.scientificSha256,
+            mediaSha256: saved.mediaSha256! },
           ...(prepareMissingOriginals
             ? { transfer: { mediaRoot: options.volume } }
             : {}),
           signal,
         },
       );
+      packet.originalMedia = prepared.originalMedia;
+      packet.selectedMedia = prepared.selectedMedia;
       const restored = createHash("sha256")
         .update(
           canonicalAnalysisJson(
@@ -813,6 +837,9 @@ async function retireClosedWorkerJobInternal(
         ...(packet.originalMedia
           ? {
               originalMedia: packet.originalMedia.map((p) => p.receipt),
+              ...(packet.selectedMedia?.length ? {
+                selectedMedia: packet.selectedMedia.map(p => p.receipt),
+              } : {}),
               originalMediaOwner: packet.owner,
               originalMediaRestoreSha256: createHash("sha256")
                 .update(

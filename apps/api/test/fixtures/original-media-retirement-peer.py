@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, sys.argv[-2])
-from airfoilfoam.worker_retirement import _originals
+from airfoilfoam.worker_retirement import _media_authority
 
 volume = Path(sys.argv[-1])
 try:
@@ -30,18 +30,24 @@ try:
                   "pointContentSignature": source["pointSignature"]}}
         declared[relative] = (signed, original["mimeType"])
         files[relative] = {"sha256": original["sha256"], "byteSize": original["byteSize"]}
-    for row in packet["originalMedia"]:
+    selected = expected.get("selectedSources", [])
+    if selected:
+        assert packet.get("kind") == "ordinary-native-selected-media-v1"
+    for presentation in selected:
+        relative = presentation["path"][len(f"jobs/{source['executionId']}/"):]
+        files[relative] = {"sha256": presentation["sha256"], "byteSize": presentation["byteSize"]}
+    for row in [*packet["originalMedia"], *packet.get("selectedMedia", [])]:
         assert row["receipt"]["source"]["sourceInstanceId"] == source["sourceInstanceId"]
         assert row["receipt"]["source"]["assignmentSignature"] == source["assignmentSignature"]
-    _originals(volume / "jobs" / source["executionId"], packet["originalMedia"],
-               declared, files)
+    _media_authority(volume / "jobs" / source["executionId"], packet["originalMedia"],
+               packet.get("selectedMedia", []), declared, files, packet.get("selectedMediaInventory", ()))
     with (volume / "retirement-packets.jsonl").open("a") as out:
         out.write(json.dumps(packet) + "\n")
     if packet["action"] != "preview":
         assert packet["plan"] == expected["retirementPlan"]
         if (volume / "retirement-fail-apply").exists():
             raise RuntimeError("injected interruption before local removal")
-        for original in sources:
+        for original in [*sources, *selected]:
             (volume / original["path"]).unlink()
     print(json.dumps({"result": {"version": 1, "job": packet["job"], "status": "planned" if packet["action"] == "preview" else "removed",
                                 "plan": expected["retirementPlan"], "files": 7, "allocatedBytes": 4096}}))

@@ -222,6 +222,46 @@ def _originals(root, rows, declared, media_files):
     return hashlib.sha256(b"XFoilFOAM original media custody v1\n" + _encode(authority)).digest()
 
 
+def _media_authority(root, originals, selected, declared, media_files, selected_inventory=()):
+    """Keep the signed native inventory exhaustive. Registered renditions have
+    separate identities and byte proofs; they can never discharge a native row.
+    """
+    native = _originals(root, originals, declared, media_files)
+    require(len(selected_inventory) == len(selected) and len(selected_inventory) <= 256,
+            "incomplete registered selected media custody")
+    if not selected:
+        return native  # Preserve existing raw-only plans and recovery journals.
+    require(isinstance(selected, list) and 0 < len(selected) <= 256, "invalid selected media custody")
+    rows = originals + selected
+    require(len({row["challengeId"] for row in rows}) == len(rows) and
+            len({row["receipt"]["source"]["mediaId"] for row in rows}) == len(rows) and
+            len({tuple(row["receipt"]["source"][key] for key in
+                       ("solverId", "promiseId", "sourceInstanceId", "assignmentSignature")) for row in rows}) == 1,
+            "independent media identities or challenges overlap")
+    selected_declared = {}
+    inventory = {entry["mediaId"]: entry for entry in selected_inventory}
+    require(len(inventory) == len(selected_inventory) and
+            len({entry["path"] for entry in selected_inventory}) == len(inventory),
+            "overlapping registered selected inventory")
+    for row in selected:
+        source = row["receipt"]["source"]
+        expected = inventory.pop(source["mediaId"], None)
+        require(expected is not None and set(expected) == {"mediaId", "path", "sha256", "byteSize", "mimeType",
+                "remoteResultId", "remoteAttemptId"} and
+                all(source[key] == value for key, value in expected.items()), "selected media differs from registered inventory")
+        prefix = f"jobs/{root.name}/"
+        require(source["path"].startswith(prefix), "foreign selected media")
+        path = source["path"][len(prefix):]
+        match = re.fullmatch(r"(cases/[^/]+/a[0-9]+)/evidence/scaled_media/default_v1_zoom2/v[0-9]+/([^/]+)", path)
+        require(match is not None, "selected rendition is not an exact scaled image")
+        original_path = match[1] + "/images/" + match[2]
+        require(original_path in declared and path in media_files and path not in selected_declared,
+                "selected rendition has no signed native image")
+        selected_declared[path] = declared[original_path]
+    presentation = _originals(root, selected, selected_declared, media_files)
+    return hashlib.sha256(b"XFoilFOAM independent native and selected media v1\n" + native + presentation).digest()
+
+
 def _scientific(root, packet):
     """The ordinary replay authenticates manifests, solver paths and all signed point receipts."""
     if packet.get("kind") == "legacy-closed-rans-retirement":
@@ -238,7 +278,9 @@ def _scientific(root, packet):
     require(replay.get("replayed") is True and replay["plan"] == plan and replay["job_id"] == root.name,
             "completed working-file plan changed")
     media_rows = packet.get("originalMedia", [])
-    require(isinstance(media_rows, list), "invalid original media inventory")
+    selected_rows = packet.get("selectedMedia", [])
+    require(isinstance(media_rows, list) and isinstance(selected_rows, list) and
+            (not selected_rows or media_rows), "invalid independent media inventories")
     with_media = bool(media_rows)
     media_files = {row["path"]: row for row in replay.get("mediaFiles", [])}
     by_path, declared = {}, {}
@@ -351,7 +393,8 @@ def _scientific(root, packet):
     require(not by_path, "unmatched archive")
     if with_media:
         require(successful > 0 and len(archive_origins) == 1, "completed job has no single successful solver scope")
-        copies["mediaAuthority"] = _originals(root, media_rows, declared, media_files)
+        copies["mediaAuthority"] = _media_authority(root, media_rows, selected_rows, declared, media_files,
+                                                   packet.get("selectedMediaInventory", ()))
     for path in (root / "continuation-metadata").glob("*"):
         require(_SHA.fullmatch(path.stem) and path.suffix == ".json", "unidentified continuation metadata")
         _, data = regular_json(path, 128 * 1024**2)
@@ -492,6 +535,16 @@ def _seal(job, owner, ordinary, fence, files, allocated, records):
 
 
 def _authority(packet):
+    if packet.get("kind") == "ordinary-native-selected-media-v1":
+        require("adoption" not in packet and isinstance(packet.get("ordinaryPlan"), str) and
+                _SHA.fullmatch(packet["ordinaryPlan"]) and
+                isinstance(packet.get("selectedMediaInventory"), list) and
+                0 < len(packet["selectedMediaInventory"]) <= 256 and
+                isinstance(packet.get("originalMedia"), list) and packet["originalMedia"] and
+                isinstance(packet.get("selectedMedia"), list) and
+                len(packet["selectedMedia"]) == len(packet["selectedMediaInventory"]),
+                "missing independent native and selected media authority")
+        return {"kind": packet["kind"], "ordinaryPlan": packet["ordinaryPlan"]}
     if packet.get("kind") == "legacy-closed-rans-retirement":
         adoption = packet["adoption"]
         require("ordinaryPlan" not in packet and isinstance(adoption, dict) and
@@ -504,6 +557,8 @@ def _authority(packet):
     require("kind" not in packet and "adoption" not in packet and
             isinstance(packet.get("ordinaryPlan"), str) and _SHA.fullmatch(packet["ordinaryPlan"]),
             "missing completed file plan")
+    require(not packet.get("selectedMedia") and not packet.get("selectedMediaInventory"),
+            "selected media requires distinct retirement authority")
     return packet["ordinaryPlan"]
 
 
