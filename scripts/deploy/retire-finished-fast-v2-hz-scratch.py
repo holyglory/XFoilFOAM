@@ -37,7 +37,7 @@ import tempfile
 BENCHMARK_ID = "low-mach-fast-v2-20261031-a"
 CAMPAIGN = "745a31d2-ea7c-4784-84d5-c1a06613fbbf"
 SOURCE_CAMPAIGN = "c24047fa-743f-4ae5-bcd6-f3071ff79fb4"
-PROOF_HASH = "75218f23ac2f9f6ad8b1404d43b9a739a1a16d712f9a7f69e8dc4e199c444ef7"
+PROOF_HASH = "75218f23ac2f9d6ad8b1404d43b9a739a1a16d712f9a7f69e8dc4e199c444ef7"
 GENERATIONS = (
     "4c47a630-4ce1-4182-974f-2b48566a5f17",
     "83510071-40bc-4b54-8dbe-ed51e45e4d0d",
@@ -45,7 +45,11 @@ GENERATIONS = (
 EXPECTED_JOBS = 61
 EXPECTED_HUB_JOBS = 62
 EXPECTED_ATTEMPTS = 54
-EXPECTED_RESULTS = 12
+EXPECTED_RESULTS = 51
+EXPECTED_ARCHIVES = 51
+EXPECTED_BLOBS = 51
+EXPECTED_JOB_OWNED_RESULTS = 12
+EXPECTED_CURRENT_ATTEMPT_RESULTS = 12
 EXPECTED_ARTIFACTS = 3523
 HUB_ONLY_JOB = "b3564c01-67c6-4f42-b801-6ccc8c4b8b5b"
 HELD_JOB = "e508e695-8ae9-4885-9b5e-2c980a1aea78"
@@ -165,6 +169,12 @@ retained AS MATERIALIZED (
 ), proof_jobs AS MATERIALIZED (
   SELECT value::uuid AS id FROM retained r,
     jsonb_array_elements_text(r.proof#>'{{ids,jobs}}') value
+), proof_attempts AS MATERIALIZED (
+  SELECT value::uuid AS id FROM retained r,
+    jsonb_array_elements_text(r.proof#>'{{ids,resultAttempts}}') value
+), proof_results AS MATERIALIZED (
+  SELECT value::uuid AS id FROM retained r,
+    jsonb_array_elements_text(r.proof#>'{{ids,results}}') value
 ), proof_generations AS MATERIALIZED (
   SELECT value::uuid AS id FROM retained r,
     jsonb_array_elements_text(r.proof#>'{{ids,generations}}') value
@@ -191,6 +201,8 @@ retained AS MATERIALIZED (
       AND jsonb_array_length(r.proof#>'{{ids,jobs}}')={EXPECTED_HUB_JOBS}
       AND jsonb_array_length(r.proof#>'{{ids,resultAttempts}}')={EXPECTED_ATTEMPTS}
       AND jsonb_array_length(r.proof#>'{{ids,results}}')={EXPECTED_RESULTS}
+      AND jsonb_array_length(r.proof#>'{{ids,evidenceArchives}}')={EXPECTED_ARCHIVES}
+      AND jsonb_array_length(r.proof#>'{{ids,evidenceBlobs}}')={EXPECTED_BLOBS}
       AND NOT EXISTS(SELECT FROM proof_generations g
         WHERE g.id<>ALL(ARRAY[{_generations_sql()}]::uuid[]))
       AND NOT EXISTS(SELECT FROM (SELECT unnest(ARRAY[{_generations_sql()}]::uuid[]) AS id) expected
@@ -258,9 +270,8 @@ retained AS MATERIALIZED (
       JOIN old o ON o.id=a.sim_job_id
       WHERE m.state<>'done' OR m.downstream_finalized_at IS NULL) AS no_open_deliveries,
   NOT EXISTS(SELECT FROM result_attempts a
-      WHERE a.result_id IN (SELECT value::uuid FROM retained r,
-        jsonb_array_elements_text(r.proof#>'{{ids,results}}') value)
-        AND NOT EXISTS(SELECT FROM old o WHERE o.id=a.sim_job_id))
+      JOIN proof_results result ON result.id=a.result_id
+      WHERE NOT EXISTS(SELECT FROM proof_attempts attempt WHERE attempt.id=a.id))
     AND NOT EXISTS(SELECT FROM sim_campaign_points p
       WHERE p.result_id IN (SELECT value::uuid FROM retained r,
         jsonb_array_elements_text(r.proof#>'{{ids,results}}') value))
@@ -287,10 +298,10 @@ retained AS MATERIALIZED (
       WHERE q.engine_job_id IN (SELECT id::text FROM old)) AS no_retained_byte_dependencies,
   NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses r JOIN proof_generations g
       ON g.id=r.source_generation_id)
-    AND NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses r JOIN old o
-      ON r.source_attempt_token IN (SELECT value::uuid FROM retained p,
+    AND NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses r
+      WHERE r.source_attempt_token IN (SELECT value::uuid FROM retained p,
         jsonb_array_elements_text(p.proof#>'{{ids,tokens}}') value)
-      WHERE r.successor_unit_id NOT IN (SELECT value::uuid FROM retained p,
+      AND r.successor_unit_id NOT IN (SELECT value::uuid FROM retained p,
         jsonb_array_elements_text(p.proof#>'{{ids,units}}') value)) AS no_evidence_reuse)
 SELECT concat_ws('|',
   retained_proof::text, proof_identity::text, proof_graph_counts::text, proof_scope_subset::text,
@@ -533,7 +544,7 @@ def _volume_mount():
 # scripts/deploy/retire-cancelled-delivered-hz.py at a11381525dda37530f042be95a2799dbdaf9cbbe.
 # Its campaign/epoch and failed-point rules belong to a different operation;
 # this command uses the exact retained benchmark graph instead.
-RELEASE = "finished-fast-v2-hz-scratch-v4"
+RELEASE = "finished-fast-v2-hz-scratch-v5"
 HUB_HOST = "airfoils.pro"
 HZ_HOST = "hz-solver2"
 HUB_CONTAINER = "app-postgres-1"
@@ -662,23 +673,30 @@ owner AS MATERIALIZED (
   JOIN proof_attempts proof ON proof.id=a.id JOIN locked_jobs j ON j.id=a.sim_job_id
   WHERE a.engine_job_id=j.id::text
   ORDER BY a.id
+), attempt_result_ids AS MATERIALIZED (
+  SELECT DISTINCT result_id AS id FROM locked_attempts WHERE result_id IS NOT NULL
 ), locked_results AS MATERIALIZED (
-  SELECT r.* FROM results r JOIN proof_results proof ON proof.id=r.id
-  WHERE EXISTS (SELECT FROM locked_attempts a WHERE a.result_id=r.id)
+  SELECT r.* FROM attempt_result_ids target JOIN results r ON r.id=target.id
   ORDER BY r.id
+), archive_ids AS MATERIALIZED (
+  SELECT a.id FROM locked_attempts owner JOIN solver_evidence_archives a ON a.result_attempt_id=owner.id
+  UNION
+  SELECT a.id FROM locked_results owner JOIN solver_evidence_archives a ON a.result_id=owner.id
 ), locked_archives AS MATERIALIZED (
-  SELECT archive.* FROM solver_evidence_archives archive
-  WHERE archive.result_attempt_id IN (SELECT id FROM locked_attempts)
+  SELECT archive.* FROM archive_ids selected JOIN solver_evidence_archives archive ON archive.id=selected.id
   ORDER BY archive.id
 ), locked_blobs AS MATERIALIZED (
   SELECT b.* FROM solver_evidence_blobs b
   WHERE b.id IN (SELECT blob_id FROM locked_archives)
   ORDER BY b.id
+), artifact_ids AS MATERIALIZED (
+  SELECT a.id FROM locked_attempts owner JOIN solver_evidence_artifacts a ON a.result_attempt_id=owner.id
+  UNION
+  SELECT a.id FROM locked_results owner JOIN solver_evidence_artifacts a ON a.result_id=owner.id
+  UNION
+  SELECT a.id FROM locked_jobs owner JOIN solver_evidence_artifacts a ON a.sim_job_id=owner.id
 ), locked_artifacts AS MATERIALIZED (
-  SELECT a.* FROM solver_evidence_artifacts a
-  WHERE a.result_attempt_id IN (SELECT id FROM locked_attempts)
-    OR a.result_id IN (SELECT id FROM locked_results)
-    OR a.sim_job_id IN (SELECT id FROM locked_jobs)
+  SELECT a.* FROM artifact_ids selected JOIN solver_evidence_artifacts a ON a.id=selected.id
   ORDER BY a.id
 ), scope AS MATERIALIZED (
   SELECT j.id,j.signature,j.status,j.engine_state,j.completed_cases,j.promise_id,j.solver_id,
@@ -716,6 +734,8 @@ owner AS MATERIALIZED (
       AND jsonb_array_length(o.proof#>'{{ids,jobs}}')={EXPECTED_HUB_JOBS}
       AND jsonb_array_length(o.proof#>'{{ids,resultAttempts}}')={EXPECTED_ATTEMPTS}
       AND jsonb_array_length(o.proof#>'{{ids,results}}')={EXPECTED_RESULTS}
+      AND jsonb_array_length(o.proof#>'{{ids,evidenceArchives}}')={EXPECTED_ARCHIVES}
+      AND jsonb_array_length(o.proof#>'{{ids,evidenceBlobs}}')={EXPECTED_BLOBS}
       AND NOT EXISTS(SELECT FROM proof_generations g WHERE g.id<>ALL(ARRAY[{generations}]::uuid[]))
       AND NOT EXISTS(SELECT FROM (SELECT unnest(ARRAY[{generations}]::uuid[]) AS id) expected
         WHERE NOT EXISTS(SELECT FROM proof_generations g WHERE g.id=expected.id))
@@ -725,9 +745,15 @@ owner AS MATERIALIZED (
       FROM owner o),false)
     AND (SELECT count(*) FROM locked_attempts)={EXPECTED_ATTEMPTS}
     AND (SELECT count(*) FROM locked_results)={EXPECTED_RESULTS}
+    AND NOT EXISTS(SELECT FROM locked_attempts WHERE result_id IS NULL)
+    AND NOT EXISTS(SELECT FROM attempt_result_ids actual WHERE NOT EXISTS(SELECT FROM proof_results p WHERE p.id=actual.id))
+    AND (SELECT count(*) FROM locked_results r WHERE r.sim_job_id IN (SELECT id FROM proof_jobs))={EXPECTED_JOB_OWNED_RESULTS}
+    AND (SELECT count(*) FROM locked_results r WHERE r.current_result_attempt_id IN (SELECT id FROM proof_attempts))={EXPECTED_CURRENT_ATTEMPT_RESULTS}
     AND (SELECT count(*) FROM locked_artifacts)={EXPECTED_ARTIFACTS}
     AND (SELECT count(*) FROM locked_archives)=(SELECT count(*) FROM proof_archives)
     AND (SELECT count(*) FROM locked_blobs)=(SELECT count(*) FROM proof_blobs)
+    AND (SELECT count(*) FROM proof_archives)={EXPECTED_ARCHIVES}
+    AND (SELECT count(*) FROM proof_blobs)={EXPECTED_BLOBS}
     AND NOT EXISTS(SELECT FROM proof_archives p WHERE NOT EXISTS(SELECT FROM locked_archives a WHERE a.id=p.id))
     AND NOT EXISTS(SELECT FROM proof_blobs p WHERE NOT EXISTS(SELECT FROM locked_blobs a WHERE a.id=p.id))
     AND NOT EXISTS(SELECT FROM proof_results p WHERE NOT EXISTS(SELECT FROM locked_results a WHERE a.id=p.id))
@@ -742,11 +768,23 @@ owner AS MATERIALIZED (
     (SELECT count(*) FROM proof_attempts) AS proof_attempts,
     (SELECT count(*) FROM proof_results) AS proof_results,
     (SELECT count(*) FROM locked_artifacts) AS locked_artifacts,
-    (SELECT count(*) FROM locked_results) AS locked_results
+    (SELECT count(*) FROM locked_results) AS locked_results,
+    (SELECT count(*) FROM locked_jobs) AS locked_jobs,
+    (SELECT count(*) FROM locked_attempts) AS locked_attempts,
+    (SELECT count(*) FROM proof_archives) AS proof_archives,
+    (SELECT count(*) FROM locked_archives) AS locked_archives,
+    (SELECT count(*) FROM proof_blobs) AS proof_blobs,
+    (SELECT count(*) FROM locked_blobs) AS locked_blobs,
+    (SELECT count(*) FROM locked_results r WHERE r.sim_job_id IN (SELECT id FROM proof_jobs)) AS job_owned_results,
+    (SELECT count(*) FROM locked_results r WHERE r.current_result_attempt_id IN (SELECT id FROM proof_attempts)) AS current_attempt_results
 )
 SELECT json_build_object(
   'proofOk',proof_ok,'proofJobs',proof_jobs,'proofAttempts',proof_attempts,
   'proofResults',proof_results,'lockedArtifacts',locked_artifacts,'lockedResults',locked_results,
+  'lockedJobs',locked_jobs,'lockedAttempts',locked_attempts,
+  'proofArchives',proof_archives,'lockedArchives',locked_archives,
+  'proofBlobs',proof_blobs,'lockedBlobs',locked_blobs,
+  'jobOwnedResults',job_owned_results,'currentAttemptResults',current_attempt_results,
   'hubOnly',(SELECT to_jsonb(h) FROM hub_only h),
   'graphSignature',encode(sha256(convert_to(jsonb_build_array(
     (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM locked_attempts a),
@@ -761,12 +799,20 @@ SELECT json_build_object(
 def _scope_rows(raw: str, pairs: list[list[str]]) -> list[dict]:
     require(len(raw.encode("utf-8")) <= MAX_RESPONSE_BYTES, "Hub response exceeds limit")
     value = json.loads(raw)
-    require(type(value) is dict and value.get("proofOk") is True and value.get("proofJobs") == EXPECTED_HUB_JOBS
-            and value.get("proofAttempts") == EXPECTED_ATTEMPTS
-            and value.get("proofResults") == EXPECTED_RESULTS
-            and value.get("lockedArtifacts") == EXPECTED_ARTIFACTS
-            and value.get("lockedResults") == EXPECTED_RESULTS,
-            "Hub retained benchmark proof or scope changed")
+    require(type(value) is dict, "Hub retained benchmark proof response is invalid")
+    expected = {
+        "proofJobs": EXPECTED_HUB_JOBS, "lockedJobs": EXPECTED_JOBS,
+        "proofAttempts": EXPECTED_ATTEMPTS, "lockedAttempts": EXPECTED_ATTEMPTS,
+        "proofResults": EXPECTED_RESULTS, "lockedResults": EXPECTED_RESULTS,
+        "lockedArtifacts": EXPECTED_ARTIFACTS,
+        "proofArchives": EXPECTED_ARCHIVES, "lockedArchives": EXPECTED_ARCHIVES,
+        "proofBlobs": EXPECTED_BLOBS, "lockedBlobs": EXPECTED_BLOBS,
+        "jobOwnedResults": EXPECTED_JOB_OWNED_RESULTS,
+        "currentAttemptResults": EXPECTED_CURRENT_ATTEMPT_RESULTS,
+    }
+    census = {key: value.get(key) if type(value.get(key)) is int else None for key in expected}
+    require(value.get("proofOk") is True and census == expected,
+            "Hub retained benchmark proof or scope changed: " + canonical(census))
     require(value.get("hubOnly") == {
         "id": HUB_ONLY_JOB, "status": "cancelled", "engine_state": "cancelled",
         "engine_job_id": HUB_ONLY_JOB, "completed_cases": 0, "ingested": True,
@@ -1156,7 +1202,10 @@ def controller(argv=None):
                      "plan": result["plan"], "proofHash": PROOF_HASH,
                      "completedCases": EXPECTED_COMPLETED_CASES,
                      "unmatchedCompletedCases": EXPECTED_UNMATCHED_CASES,
-                     "retainedAttempts": EXPECTED_ATTEMPTS}), flush=True)
+                     "retainedAttempts": EXPECTED_ATTEMPTS, "retainedResults": EXPECTED_RESULTS,
+                     "retainedArchives": EXPECTED_ARCHIVES, "retainedBlobs": EXPECTED_BLOBS,
+                     "jobOwnedResults": EXPECTED_JOB_OWNED_RESULTS,
+                     "currentAttemptResults": EXPECTED_CURRENT_ATTEMPT_RESULTS}), flush=True)
 
 
 # operator entry point
