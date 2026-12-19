@@ -790,8 +790,9 @@ afterAll(async () => {
 describe("migration 0034 schema pin", () => {
   it("results carries fidelity + steady_history; ladder tables match the pinned contract columns", async () => {
     const resultCols = (await db.execute(dsql`
-      SELECT column_name FROM information_schema.columns
-      WHERE table_name = 'results' AND column_name IN ('fidelity', 'steady_history')
+      SELECT attname AS column_name FROM pg_catalog.pg_attribute
+      WHERE attrelid = 'results'::regclass AND attnum > 0 AND NOT attisdropped
+        AND attname IN ('fidelity', 'steady_history')
     `)) as unknown as { column_name: string }[];
     expect(resultCols.map((c) => c.column_name).sort()).toEqual([
       "fidelity",
@@ -799,7 +800,8 @@ describe("migration 0034 schema pin", () => {
     ]);
 
     const verifyCols = (await db.execute(dsql`
-      SELECT column_name FROM information_schema.columns WHERE table_name = 'sim_urans_verify_queue'
+      SELECT attname AS column_name FROM pg_catalog.pg_attribute
+      WHERE attrelid = 'sim_urans_verify_queue'::regclass AND attnum > 0 AND NOT attisdropped
     `)) as unknown as { column_name: string }[];
     // Contract 4 plus migration 0056's exact execution-owner column and
     // migration 0068's durable final-recovery ledger and migration 0072's
@@ -835,7 +837,8 @@ describe("migration 0034 schema pin", () => {
       ].sort(),
     );
     const requestCols = (await db.execute(dsql`
-      SELECT column_name FROM information_schema.columns WHERE table_name = 'sim_urans_requests'
+      SELECT attname AS column_name FROM pg_catalog.pg_attribute
+      WHERE attrelid = 'sim_urans_requests'::regclass AND attnum > 0 AND NOT attisdropped
     `)) as unknown as { column_name: string }[];
     expect(requestCols.map((c) => c.column_name)).toContain("fidelity");
     expect(requestCols.map((c) => c.column_name)).toContain("sim_job_id");
@@ -843,7 +846,8 @@ describe("migration 0034 schema pin", () => {
     expect(requestCols.map((c) => c.column_name)).not.toContain("campaign_id");
 
     const verifyOwnerCols = (await db.execute(dsql`
-      SELECT column_name FROM information_schema.columns WHERE table_name = 'sim_urans_verify_queue_campaigns'
+      SELECT attname AS column_name FROM pg_catalog.pg_attribute
+      WHERE attrelid = 'sim_urans_verify_queue_campaigns'::regclass AND attnum > 0 AND NOT attisdropped
     `)) as unknown as { column_name: string }[];
     expect(verifyOwnerCols.map((c) => c.column_name).sort()).toEqual(
       [
@@ -857,7 +861,8 @@ describe("migration 0034 schema pin", () => {
     );
 
     const requestOwnerCols = (await db.execute(dsql`
-      SELECT column_name FROM information_schema.columns WHERE table_name = 'sim_urans_request_campaigns'
+      SELECT attname AS column_name FROM pg_catalog.pg_attribute
+      WHERE attrelid = 'sim_urans_request_campaigns'::regclass AND attnum > 0 AND NOT attisdropped
     `)) as unknown as { column_name: string }[];
     expect(requestOwnerCols.map((c) => c.column_name).sort()).toEqual(
       [

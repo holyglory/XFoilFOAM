@@ -535,14 +535,25 @@ describe("retention schema", () => {
   });
 
   it("pins migration 0039 sim_jobs strip columns", async () => {
-    const cols = (await db.execute(dsql`
-      SELECT column_name FROM information_schema.columns
-      WHERE table_name = 'sim_jobs' AND column_name IN ('stripped_at', 'strip_report')
-    `)) as unknown as { column_name: string }[];
-    expect(cols.map((c) => c.column_name).sort()).toEqual([
-      "strip_report",
-      "stripped_at",
-    ]);
+    await db.transaction(async (transaction) => {
+      // Other retention fixtures may expose the same columns in their own schemas.
+      const unrelatedSchema = dsql.identifier(`${PREFIX}-schema-shadow`);
+      await transaction.execute(dsql`CREATE SCHEMA ${unrelatedSchema}`);
+      await transaction.execute(dsql`CREATE TABLE ${unrelatedSchema}.sim_jobs (
+        stripped_at timestamptz, strip_report jsonb
+      )`);
+      const cols = (await transaction.execute(dsql`
+        SELECT attname AS column_name FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'sim_jobs'::regclass AND attnum > 0 AND NOT attisdropped
+          AND attname IN ('stripped_at', 'strip_report')
+      `)) as unknown as { column_name: string }[];
+      expect(cols.map((c) => c.column_name).sort()).toEqual([
+        "strip_report",
+        "stripped_at",
+      ]);
+      // Assertion failures roll back the schema creation with the transaction.
+      await transaction.execute(dsql`DROP SCHEMA ${unrelatedSchema} CASCADE`);
+    });
   });
 
   it("binds exact media before reclaiming its local bytes", async () => {
