@@ -87,7 +87,8 @@ locks or receipts. Google/network reads and full local hashing run outside the
 short final database fences. The empty existing native locks may be acquired
 read-only to exclude writers; only apply may create a missing publication lock.
 
-The scoped `cancelled-historical-release` Coordinator test graph extends the
+The scoped `cancelled-historical-release` check in the existing
+`closed-progressive-retention` Coordinator graph extends the
 existing retirement acceptance tests with no-copy assertions, full-history and
 extra-evidence refusals, Google report admission, read-only preview, interrupted
 deletion and commit-confirmation recovery. Google and production transports are
