@@ -16,16 +16,21 @@ terminal scratch. No database rows or retained evidence are deleted.
 from __future__ import annotations
 
 import argparse
+import base64
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import resource
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 
 
 BENCHMARK_ID = "low-mach-fast-v2-20261031-a"
@@ -41,6 +46,10 @@ EXPECTED_HUB_JOBS = 62
 EXPECTED_ATTEMPTS = 54
 EXPECTED_RESULTS = 12
 EXPECTED_ARTIFACTS = 3523
+HUB_ONLY_JOB = "b3564c01-67c6-4f42-b801-6ccc8c4b8b5b"
+HELD_JOB = "e508e695-8ae9-4885-9b5e-2c980a1aea78"
+MAX_INPUT_BYTES = 64 * 1024
+MAX_RESPONSE_BYTES = 1024 * 1024
 
 VOLUME_NAME = "hz-solver2_results"
 VOLUME = Path("/var/lib/docker/volumes/hz-solver2_results/_data")
@@ -59,7 +68,7 @@ SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 # These names are deliberately narrower than a generic worker cleanup.  A
 # forensic, quarantine, or retained-core marker means bytes may still be
-# needed by an independent reader, so the whole operation refuses to proceed.
+# needed by an independent reader, so the affected job stays held.
 RETAIN_MARKERS = {
     ".forensic-hold",
     ".retain-solver-core-dumps",
@@ -84,6 +93,28 @@ CHECK_NAMES = (
     "no-retained-byte-dependencies",
     "no-evidence-reuse",
 )
+
+# Row locks protect existing owners. These short, non-waiting table locks also
+# stop a new text-keyed continuation/reference from appearing during unlink.
+# Acquire them only after cloud readback, in a new transaction/snapshot.
+REFERENCE_TABLES = (
+    "progressive_cfd_attempts", "progressive_cfd_budget_extensions", "progressive_cfd_evidence_reuses",
+    "progressive_cfd_units", "progressive_generations", "progressive_historical_raw_archives",
+    "progressive_remote_dispatches", "progressive_work", "progressive_worker_archive_deliveries",
+    "progressive_worker_archive_receipts", "progressive_worker_archive_reclaims",
+    "progressive_worker_evidence_delivery_claims", "progressive_worker_reports",
+    "progressive_worker_staging_copies", "progressive_worker_submission_intents", "result_attempts",
+    "result_media", "result_media_repairs", "results", "retained_fast_v2_benchmarks",
+    "sim_campaign_lane_steps", "sim_campaign_plan_revisions", "sim_campaign_points", "sim_campaigns",
+    "sim_jobs", "sim_precalc_obligations", "sim_urans_requests", "sim_urans_verify_queue",
+    "solver_cutover_continuation_checks", "solver_evidence_archives", "solver_evidence_artifacts",
+    "solver_evidence_blobs", "solver_evidence_incomplete_quarantines", "solver_evidence_orphan_quarantines",
+    "sync_remote_result_deliveries", "sync_sweep_promises",
+)
+
+
+def _lock_references(query):
+    query("LOCK TABLE " + ",".join(REFERENCE_TABLES) + " IN SHARE MODE NOWAIT")
 
 
 def require(value, message):
@@ -298,7 +329,11 @@ def _read_tombstone(path: Path, job: str) -> dict:
             and value.get("jobId") == job and value.get("campaignId") == CAMPAIGN
             and value.get("benchmarkId") == BENCHMARK_ID and value.get("proofHash") == PROOF_HASH
             and isinstance(value.get("plan"), str) and SHA.fullmatch(value["plan"])
-            and isinstance(value.get("source"), dict), "invalid Fast-v2 retirement tombstone")
+            and type(value.get("source")) is dict
+            and set(value["source"]) == {"dev", "ino", "mode", "nlink", "size", "allocated", "mtimeNs", "ctimeNs"}
+            and all(type(item) is int and item >= 0 for item in value["source"].values())
+            and value["source"]["ino"] > 0 and stat.S_ISDIR(value["source"]["mode"]),
+            "invalid Fast-v2 retirement tombstone")
     return value
 
 
@@ -331,14 +366,14 @@ def _job_snapshot(volume: Path, job: str) -> dict:
 
 
 def filesystem_plan(volume: Path, ids: list[str]) -> tuple[str, dict[str, dict]]:
+    _ids_sql(ids)
+    require(len(ids) == len(set(ids)), "duplicate filesystem owner")
     require(volume.is_absolute() and volume.resolve(strict=True) == volume,
             "unexpected HZ results volume")
     jobs = volume / "jobs"
     submissions = volume / "submissions"
     require(jobs.is_dir() and submissions.is_dir(), "HZ results volume is incomplete")
     snapshots = {job: _job_snapshot(volume, job) for job in ids}
-    present = sum(value["root"] is not None for value in snapshots.values())
-    require(present == 47, "Fast-v2 HZ directory count changed")
     payload = {
         "version": 1,
         "benchmarkId": BENCHMARK_ID,
@@ -370,12 +405,37 @@ def _publish_tombstone(path: Path, payload: dict):
 
 
 def _reject_retained_markers(root: Path):
-    for parent, directories, files in os.walk(root, followlinks=False):
+    def unreadable(error):
+        raise error
+
+    seen = 0
+    for parent, directories, files in os.walk(root, followlinks=False, onerror=unreadable):
+        seen += len(directories) + len(files)
+        require(seen <= 1_000_000 and len(Path(parent).relative_to(root).parts) <= 64,
+                "Fast-v2 marker census exceeds limit")
         names = set(directories) | set(files)
         for marker in RETAIN_MARKERS:
-            if marker in names or any(name.startswith(marker + ".") for name in names):
+            if any(name.startswith(marker) for name in names):
                 raise ValueError("retained or forensic HZ bytes require an independent reader: " +
                                  str(Path(parent) / marker))
+
+
+def _stage_in_use(stage: Path, job: str):
+    stems = (str(stage), "/data/airfoilfoam/submissions/" + job + "/" + stage.name)
+    for pid in Path("/proc").glob("[0-9]*"):
+        if pid.name == str(os.getpid()):
+            continue
+        try:
+            paths = [pid / "cwd", *(pid / "fd").iterdir()]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for path in paths:
+            try:
+                target = os.readlink(path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            require(not any(target == stem or target.startswith(stem + "/") for stem in stems),
+                    "Fast-v2 staged bytes have a live reader")
 
 
 def retire(
@@ -391,6 +451,8 @@ def retire(
     expected_completed_cases: int | None = None,
 ) -> str:
     """Retire one exact job with the shared native lock and detach checks."""
+    require(job not in (HUB_ONLY_JOB, HELD_JOB),
+            "unsigned Hub-only and unmatched completed jobs are held")
     require(UUID.fullmatch(job) and engine in TERMINAL and job not in live,
             "active or unknown Fast-v2 owner")
     require(SHA.fullmatch(plan or "") if apply else True, "missing Fast-v2 apply plan")
@@ -406,15 +468,17 @@ def retire(
         locks.enter_context(SHARED["locked"](submissions / ".submission.lock"))
         accepted = SHARED["stable_read"](submissions / ".submission-accepted.json", job)
         require(accepted.get("state") == "accepted", "missing Fast-v2 assignment fence")
+        _reject_retained_markers(submissions)
+        resumed = not os.path.lexists(root) and os.path.lexists(stage)
         marker = _read_tombstone(intent, job) if os.path.lexists(intent) else None
         if marker is not None:
-            require(marker["plan"] == plan and marker["source"] == expected_root,
+            require((marker["plan"] == plan or plan is None and not apply) and marker["source"] == expected_root,
                     "Fast-v2 pending retirement belongs to another plan")
         if os.path.lexists(tombstone):
             complete = _read_tombstone(tombstone, job)
             require(not os.path.lexists(root), "Fast-v2 tombstone conflicts with a live directory")
             require(not os.path.lexists(stage), "Fast-v2 tombstone conflicts with a staged directory")
-            require(complete["plan"] == plan and complete["source"] == expected_root and
+            require((complete["plan"] == plan or plan is None and not apply) and complete["source"] == expected_root and
                     (marker is None or complete == marker), "Fast-v2 tombstone belongs to another plan")
             if apply and marker is not None:
                 intent.unlink()
@@ -468,6 +532,15 @@ def retire(
             require((actual["dev"], actual["ino"]) ==
                     (marker["source"]["dev"], marker["source"]["ino"]),
                     "Fast-v2 staged directory was replaced")
+            # A resumed stage may have acquired a forensic hold since detach.
+            # Submission ownership remains locked even after partial unlink
+            # has removed the native lock files.
+            _reject_retained_markers(stage)
+            if resumed:
+                for name in (".execute.lock", ".publication.lock"):
+                    if os.path.lexists(stage / name):
+                        locks.enter_context(SHARED["locked"](stage / name))
+                _stage_in_use(stage, job)
         if not apply:
             return "interrupted"
         require(lease(), "lost Fast-v2 database lease")
@@ -500,7 +573,7 @@ def _volume_mount():
 # scripts/deploy/retire-cancelled-delivered-hz.py at a11381525dda37530f042be95a2799dbdaf9cbbe.
 # Its campaign/epoch and failed-point rules belong to a different operation;
 # this command uses the exact retained benchmark graph instead.
-RELEASE = "finished-fast-v2-hz-scratch-v2"
+RELEASE = "finished-fast-v2-hz-scratch-v3"
 HUB_HOST = "airfoils.pro"
 HZ_HOST = "hz-solver2"
 HUB_CONTAINER = "app-postgres-1"
@@ -509,7 +582,7 @@ EXPECTED_UNMATCHED_CASES = 1
 
 
 def _pair_roster(values) -> list[list[str]]:
-    require(type(values) is list and 1 <= len(values) <= 128, "batch limit")
+    require(type(values) is list and 1 <= len(values) <= EXPECTED_JOBS, "batch limit")
     for pair in values:
         require(type(pair) is list and len(pair) == 2 and
                 all(type(value) is str for value in pair) and UUID.fullmatch(pair[0]) and
@@ -520,7 +593,8 @@ def _pair_roster(values) -> list[list[str]]:
 
 def hub_roster(values) -> list[list[str]]:
     pairs = _pair_roster(values)
-    require(len(pairs) == EXPECTED_HUB_JOBS, "exact 62-job Hub scope is required")
+    require(len(pairs) == EXPECTED_JOBS and HUB_ONLY_JOB not in dict(pairs) and
+            HELD_JOB in dict(pairs), "exact 61 signed pairs are required; the Hub-only job is unsigned")
     return pairs
 
 
@@ -541,9 +615,12 @@ def database(hub):
             db.stdin.write(sql + ";\n\\echo END-CHECK\n")
             db.stdin.flush()
             rows = []
+            size = 0
             while True:
-                row = db.stdout.readline()
+                row = db.stdout.readline(MAX_RESPONSE_BYTES + 1)
                 require(row, "database check interrupted")
+                size += len(row.encode("utf-8"))
+                require(size <= MAX_RESPONSE_BYTES, "database response exceeds limit")
                 if row == "END-CHECK\n":
                     return rows
                 rows.append(row.rstrip("\n"))
@@ -583,7 +660,8 @@ owner AS MATERIALIZED (
   SELECT j.id,j.status,j.engine_state,j.completed_cases,j."finishedAt",j."ingestedAt",
     j.engine_job_id,c.signature,p.status AS promise_status,d.promise_id,d.solver_id,
     d.envelope#>>'{{scope,generationId}}' AS generation_id,
-    d.envelope#>>'{{scope,epochId}}' AS epoch_id
+    d.envelope#>>'{{scope,epochId}}' AS epoch_id,
+    encode(sha256(convert_to(jsonb_build_array(j,d,p)::text,'UTF8')),'hex') AS identity
   FROM chosen c JOIN proof_jobs proof ON proof.id=c.id
   JOIN sim_jobs j ON j.id=c.id
   JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id AND d.content_signature=c.signature
@@ -600,26 +678,46 @@ owner AS MATERIALIZED (
     AND j.request_payload#>>'{{progressive,generationId}}'=d.envelope#>>'{{scope,generationId}}'
     AND j.request_payload#>>'{{progressive,epochId}}'=d.envelope#>>'{{scope,epochId}}'
     AND p.registered_solver_id=d.solver_id
+    AND j.ingest_lease_token IS NULL
   ORDER BY j.id FOR UPDATE OF j,d,p
+), hub_only AS MATERIALIZED (
+  SELECT j.id,j.status,j.engine_state,j.engine_job_id,j.completed_cases,
+    j."ingestedAt" IS NOT NULL AS ingested,j."finishedAt" IS NOT NULL AS finished,
+    (SELECT count(*) FROM progressive_remote_dispatches d WHERE d.sim_job_id=j.id) AS dispatches,
+    (SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
+      AS canonical_attempts
+  FROM sim_jobs j JOIN proof_jobs proof ON proof.id=j.id
+  WHERE j.id='{HUB_ONLY_JOB}'::uuid AND j.campaign_id IS NULL
+    AND j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id=j.id::text
+    AND j.completed_cases=0 AND j."ingestedAt" IS NOT NULL AND j."finishedAt" IS NOT NULL
+    AND j.ingest_lease_token IS NULL
+    AND NOT EXISTS(SELECT FROM progressive_remote_dispatches d WHERE d.sim_job_id=j.id)
+    AND NOT EXISTS(SELECT FROM sync_sweep_promises p
+      WHERE p.request_payload->>'progressiveExecutionId'=j.id::text)
+    AND NOT EXISTS(SELECT FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
+    AND NOT EXISTS(SELECT FROM results r WHERE r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
+    AND NOT EXISTS(SELECT FROM solver_evidence_artifacts a
+      WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
+  FOR UPDATE OF j
 ), locked_attempts AS MATERIALIZED (
-  SELECT a.id,a.sim_job_id,a.result_id FROM result_attempts a
+  SELECT a.* FROM result_attempts a
   JOIN proof_attempts proof ON proof.id=a.id JOIN locked_jobs j ON j.id=a.sim_job_id
   WHERE a.engine_job_id=j.id::text
   ORDER BY a.id FOR UPDATE OF a
 ), locked_results AS MATERIALIZED (
-  SELECT r.id FROM results r JOIN proof_results proof ON proof.id=r.id
+  SELECT r.* FROM results r JOIN proof_results proof ON proof.id=r.id
   WHERE EXISTS (SELECT FROM locked_attempts a WHERE a.result_id=r.id)
   ORDER BY r.id FOR UPDATE OF r
 ), locked_archives AS MATERIALIZED (
-  SELECT archive.id,archive.blob_id FROM solver_evidence_archives archive
+  SELECT archive.* FROM solver_evidence_archives archive
   WHERE archive.result_attempt_id IN (SELECT id FROM locked_attempts)
   ORDER BY archive.id FOR UPDATE OF archive
 ), locked_blobs AS MATERIALIZED (
-  SELECT b.id FROM solver_evidence_blobs b
+  SELECT b.* FROM solver_evidence_blobs b
   WHERE b.id IN (SELECT blob_id FROM locked_archives)
   ORDER BY b.id FOR UPDATE OF b
 ), locked_artifacts AS MATERIALIZED (
-  SELECT a.id FROM solver_evidence_artifacts a
+  SELECT a.* FROM solver_evidence_artifacts a
   WHERE a.result_attempt_id IN (SELECT id FROM locked_attempts)
     OR a.result_id IN (SELECT id FROM locked_results)
     OR a.sim_job_id IN (SELECT id FROM locked_jobs)
@@ -628,9 +726,25 @@ owner AS MATERIALIZED (
   SELECT j.id,j.signature,j.status,j.engine_state,j.completed_cases,j.promise_id,j.solver_id,
     j.generation_id,j.epoch_id,(j."ingestedAt" IS NOT NULL) AS ingested,
     (j."finishedAt" IS NOT NULL) AS finished,j.engine_job_id,j.promise_status,
+    j.identity,
     (SELECT count(*) FROM locked_attempts a WHERE a.sim_job_id=j.id) AS canonical_attempts,
     (SELECT coalesce(jsonb_agg(a.id ORDER BY a.id),'[]'::jsonb)
-       FROM locked_attempts a WHERE a.sim_job_id=j.id) AS canonical_attempt_ids
+       FROM locked_attempts a WHERE a.sim_job_id=j.id) AS canonical_attempt_ids,
+    NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND NOT EXISTS(
+      SELECT FROM locked_archives archive JOIN locked_blobs b ON b.id=archive.blob_id
+      JOIN solver_evidence_artifacts artifact ON artifact.id=archive.source_artifact_id
+      WHERE archive.result_attempt_id=a.id AND archive.result_id=a.result_id AND archive.state='current'
+        AND artifact.result_attempt_id=a.id AND artifact.result_id=a.result_id
+        AND artifact.sha256=b.sha256 AND artifact.byte_size=b.byte_size
+        AND artifact.sim_job_id=j.id AND artifact.engine_job_id=j.id::text)) AS custody_complete,
+    coalesce((SELECT jsonb_agg(jsonb_build_object(
+      'id',b.id,'backend',b.backend,'bucket',b.bucket,'object_key',b.object_key,'generation',b.generation,
+      'sha256',b.sha256,'byte_size',b.byte_size,'crc32c',b.crc32c,'compression',b.compression,
+      'uncompressed_tar_sha256',b.uncompressed_tar_sha256,
+      'uncompressed_tar_byte_size',b.uncompressed_tar_byte_size,'verified_at',b."verifiedAt") ORDER BY b.id)
+      FROM locked_blobs b WHERE b.id IN (SELECT archive.blob_id FROM locked_archives archive
+        JOIN locked_attempts a ON a.id=archive.result_attempt_id
+        WHERE a.sim_job_id=j.id AND archive.state='current')),'[]'::jsonb) AS custody
   FROM locked_jobs j
 ), proof_meta AS (
   SELECT
@@ -661,7 +775,10 @@ owner AS MATERIALIZED (
     AND NOT EXISTS(SELECT FROM proof_results p WHERE NOT EXISTS(SELECT FROM locked_results a WHERE a.id=p.id))
     AND NOT EXISTS(SELECT FROM proof_attempts p WHERE NOT EXISTS(SELECT FROM locked_attempts a WHERE a.id=p.id))
     AND NOT EXISTS(SELECT FROM chosen c WHERE NOT EXISTS(SELECT FROM proof_jobs p WHERE p.id=c.id))
-    AND NOT EXISTS(SELECT FROM proof_jobs p WHERE NOT EXISTS(SELECT FROM chosen c WHERE c.id=p.id))
+    AND NOT EXISTS(SELECT FROM proof_jobs p WHERE p.id<>'{HUB_ONLY_JOB}'::uuid
+      AND NOT EXISTS(SELECT FROM chosen c WHERE c.id=p.id))
+    AND (SELECT count(*) FROM locked_jobs)={EXPECTED_JOBS}
+    AND (SELECT count(*) FROM hub_only)=1
     AS proof_ok,
     (SELECT count(*) FROM proof_jobs) AS proof_jobs,
     (SELECT count(*) FROM proof_attempts) AS proof_attempts,
@@ -672,23 +789,39 @@ owner AS MATERIALIZED (
 SELECT json_build_object(
   'proofOk',proof_ok,'proofJobs',proof_jobs,'proofAttempts',proof_attempts,
   'proofResults',proof_results,'lockedArtifacts',locked_artifacts,'lockedResults',locked_results,
+  'hubOnly',(SELECT to_jsonb(h) FROM hub_only h),
+  'graphSignature',encode(sha256(convert_to(jsonb_build_array(
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM locked_attempts a),
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM locked_results r),
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM locked_artifacts a),
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM locked_archives a),
+    (SELECT jsonb_agg(to_jsonb(b) ORDER BY b.id) FROM locked_blobs b))::text,'UTF8')),'hex'),
   'scope',coalesce((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM scope s),'[]'::jsonb)
 )::text FROM proof_meta"""
 
 
 def _scope_rows(raw: str, pairs: list[list[str]]) -> list[dict]:
+    require(len(raw.encode("utf-8")) <= MAX_RESPONSE_BYTES, "Hub response exceeds limit")
     value = json.loads(raw)
-    require(value.get("proofOk") is True and value.get("proofJobs") == EXPECTED_HUB_JOBS
+    require(type(value) is dict and value.get("proofOk") is True and value.get("proofJobs") == EXPECTED_HUB_JOBS
             and value.get("proofAttempts") == EXPECTED_ATTEMPTS
             and value.get("proofResults") == EXPECTED_RESULTS
             and value.get("lockedArtifacts") == EXPECTED_ARTIFACTS
             and value.get("lockedResults") == EXPECTED_RESULTS,
             "Hub retained benchmark proof or scope changed")
+    require(value.get("hubOnly") == {
+        "id": HUB_ONLY_JOB, "status": "cancelled", "engine_state": "cancelled",
+        "engine_job_id": HUB_ONLY_JOB, "completed_cases": 0, "ingested": True,
+        "finished": True, "dispatches": 0, "canonical_attempts": 0,
+    }, "unsigned Hub-only job changed")
+    require(type(value.get("graphSignature")) is str and SHA.fullmatch(value["graphSignature"]),
+            "Hub graph fingerprint missing")
     rows = value.get("scope")
     require(type(rows) is list and len(rows) == len(pairs), "Hub dispatch scope is incomplete")
     expected = dict(hub_roster(pairs))
-    require({row.get("id") for row in rows} == set(expected), "Hub execution ids changed")
-    ready = []
+    require(all(type(row) is dict for row in rows) and
+            {row.get("id") for row in rows} == set(expected), "Hub execution ids changed")
+    attempt_ids = []
     for row in rows:
         require(row.get("signature") == expected[row["id"]] and row.get("engine_job_id") in (None, row["id"]),
                 "Hub execution signature changed")
@@ -697,24 +830,88 @@ def _scope_rows(raw: str, pairs: list[list[str]]) -> list[dict]:
                 row["generation_id"] in GENERATIONS, "Hub dispatch identity changed")
         require(type(row.get("completed_cases")) is int and row["completed_cases"] >= 0 and
                 type(row.get("canonical_attempts")) is int and row["canonical_attempts"] >= 0 and
-                len(row.get("canonical_attempt_ids", [])) == row["canonical_attempts"],
+                type(row.get("canonical_attempt_ids")) is list and
+                len(row["canonical_attempt_ids"]) == row["canonical_attempts"] and
+                all(type(item) is str and UUID.fullmatch(item) for item in row["canonical_attempt_ids"]),
                 "Hub completed-case/attempt join changed")
-        if (row["status"] in ("done", "failed", "cancelled") and row["engine_state"] in TERMINAL and
-                row["engine_job_id"] == row["id"] and
-                row["ingested"] is True and row["finished"] is True and
-                row["promise_status"] in ("cancelled", "expired")):
-            ready.append(row)
+        attempt_ids.extend(row["canonical_attempt_ids"])
+        require(type(row.get("identity")) is str and SHA.fullmatch(row["identity"]),
+                "Hub owner fingerprint missing")
+        row["graph_signature"] = value["graphSignature"]
+        row["hold_reason"] = None
+        if row["id"] == HELD_JOB:
+            require(row["status"] == "cancelled" and row["engine_state"] == "completed" and
+                    row["engine_job_id"] == row["id"] and row["ingested"] is False and
+                    row["finished"] is True and row["promise_status"] == "expired" and
+                    row["completed_cases"] == 1 and row["canonical_attempts"] == 0,
+                    "unmatched Hub completion changed; review its retained result")
+            row["hold_reason"] = "unmatched-completed-case"
+        else:
+            require(row["status"] in ("done", "failed", "cancelled") and row["engine_state"] in TERMINAL and
+                    row["engine_job_id"] == row["id"] and row["ingested"] is True and
+                    row["finished"] is True and row["promise_status"] == "cancelled" and
+                    row["completed_cases"] == row["canonical_attempts"],
+                    "Hub ingested benchmark scope changed")
+        require(type(row.get("custody")) is list and len(row["custody"]) <= EXPECTED_ATTEMPTS,
+                "unbounded Hub custody")
     require(sum(row["completed_cases"] for row in rows) == EXPECTED_COMPLETED_CASES and
             sum(row["canonical_attempts"] for row in rows) == EXPECTED_ATTEMPTS and
             EXPECTED_COMPLETED_CASES - EXPECTED_ATTEMPTS == EXPECTED_UNMATCHED_CASES,
             "Hub completed-case/attempt census changed")
-    # Keep the one hub-only job in the proof without inventing a worker
-    # execution for it. It contributes no completed cases or retained attempts.
-    require(len(ready) == EXPECTED_JOBS and
-            sum(row["completed_cases"] for row in ready) == EXPECTED_COMPLETED_CASES and
-            sum(row["canonical_attempts"] for row in ready) == EXPECTED_ATTEMPTS,
-            "Hub ingested benchmark scope changed")
-    return sorted(ready, key=lambda row: row["id"])
+    require(len(set(attempt_ids)) == EXPECTED_ATTEMPTS, "Hub attempts are not independent")
+    return sorted(rows, key=lambda row: row["id"])
+
+
+def _gcs_identity(blob):
+    require(type(blob) is dict and blob.get("backend") == "gcs" and
+            type(blob.get("id")) is str and UUID.fullmatch(blob["id"]) and
+            type(blob.get("bucket")) is str and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,221}[a-z0-9]", blob["bucket"]) and
+            type(blob.get("object_key")) is str and 0 < len(blob["object_key"].encode("utf-8")) <= 1024 and
+            not blob["object_key"].startswith("/") and "\\" not in blob["object_key"] and
+            not any(part in ("", ".", "..") for part in blob["object_key"].split("/")) and
+            type(blob.get("generation")) is str and re.fullmatch(r"[1-9][0-9]{0,19}", blob["generation"]) and
+            int(blob["generation"]) <= 2**64 - 1 and
+            all(type(blob.get(key)) is str and SHA.fullmatch(blob[key])
+                for key in ("sha256", "uncompressed_tar_sha256")) and
+            all(type(blob.get(key)) is int and 0 < blob[key] <= 2**63 - 1
+                for key in ("byte_size", "uncompressed_tar_byte_size")) and
+            type(blob.get("crc32c")) is str and re.fullmatch(r"[A-Za-z0-9+/]{6}==", blob["crc32c"]) and
+            base64.b64encode(base64.b64decode(blob["crc32c"], validate=True)).decode() == blob["crc32c"] and
+            blob.get("compression") in ("gzip", "zstd") and
+            type(blob.get("verified_at")) is str and bool(blob["verified_at"]),
+            "retained archive lacks strict GCS custody")
+
+
+def verify_gcs_blob(blob):
+    """Fresh generation-pinned readback; never upload, delete, or use local bytes."""
+    _gcs_identity(blob)
+    from google.cloud import storage
+    import google_crc32c
+
+    checksum = hashlib.sha256()
+    crc = google_crc32c.Checksum()
+    count = 0
+
+    class Sink:
+        def write(self, data):
+            nonlocal count
+            count += len(data)
+            require(count <= blob["byte_size"], "GCS readback exceeds retained size")
+            checksum.update(data)
+            crc.update(data)
+            return len(data)
+
+    client = storage.Client()
+    try:
+        remote_blob = client.bucket(blob["bucket"]).blob(blob["object_key"], generation=int(blob["generation"]))
+        remote_blob.chunk_size = 1024**2
+        remote_blob.download_to_file(Sink(), if_generation_match=int(blob["generation"]),
+                                     raw_download=True, checksum="crc32c", timeout=55, retry=None)
+        require(count == blob["byte_size"] and checksum.hexdigest() == blob["sha256"] and
+                base64.b64encode(crc.digest()).decode() == blob["crc32c"],
+                "GCS generation readback differs from retained evidence")
+    finally:
+        client.close()
 
 
 def worker_locked_sql(scope: list[dict]) -> str:
@@ -731,30 +928,26 @@ def worker_locked_sql(scope: list[dict]) -> str:
         f"'{r['epoch_id']}'::uuid,'{r['promise_id']}'::uuid,'{r['solver_id']}'::uuid)"
         for r in scope
     ) + ")"
-    return f"""WITH chosen(id,signature,completed_cases,generation_id,epoch_id,promise_id,solver_id) AS {chosen}
+    return f"""WITH chosen(id,signature,completed_cases,generation_id,epoch_id,promise_id,solver_id) AS {chosen},
+locked_attempts AS MATERIALIZED (
+  SELECT a.* FROM result_attempts a WHERE a.sim_job_id IN (SELECT id FROM chosen)
+    OR a.engine_job_id IN (SELECT id::text FROM chosen)
+  ORDER BY a.id FOR UPDATE OF a NOWAIT
+)
 SELECT j.id,j.engine_state,j.completed_cases,p.id,
-  encode(sha256(convert_to(jsonb_build_object('job',to_jsonb(j),'intent',to_jsonb(i),'promise',to_jsonb(p))::text,'UTF8')),'hex')
-FROM chosen c JOIN sim_jobs j ON j.id=c.id
-JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id AND i.assignment_signature=c.signature
-JOIN sync_sweep_promises p ON p.id=c.promise_id AND p.id=(j.request_payload->>'syncPromiseId')::uuid
-WHERE j.campaign_id IS NULL
-  AND j.status IN ('done','failed','cancelled') AND j.engine_state IN ('completed','failed','cancelled')
-  AND j.engine_job_id=j.id::text AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
-  AND j.ingest_lease_token IS NULL AND p.status IN ('cancelled','expired')
-  AND p.registered_solver_id=c.solver_id
-  AND i."authorization"->>'kind'='authorized' AND i."authorization"->>'executionId'=j.id::text
-  AND i."authorization"->>'contentSignature'=c.signature
-  AND j.request_payload->>'remoteSolver'='true'
-  AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
-  AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
-  AND j.request_payload#>>'{{remoteProgressiveExecution,scope,generationId}}'=c.generation_id::text
-  AND j.request_payload#>>'{{remoteProgressiveExecution,scope,epochId}}'=c.epoch_id::text
-  AND j.completed_cases=c.completed_cases
+  encode(sha256(convert_to(jsonb_build_object('job',to_jsonb(j),'intent',to_jsonb(i),'promise',to_jsonb(p),
+    'attempts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM locked_attempts a
+      WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text))::text,'UTF8')),'hex'),
+  (SELECT count(*) FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.engine_job_id=j.id::text),
+  j.status,p.status,
+  (j.completed_cases=c.completed_cases
+  AND j.parent_job_id IS NULL
   AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.parent_job_id=j.id)
   AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id AND
     (child.engine_job_id=j.id::text OR child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=j.id::text))
   AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions x WHERE x.source_engine_job_id=j.id::text)
-  AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.sim_job_id=j.id AND a.outcome='running')
+  AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.sim_job_id=j.id
+                  AND (a.outcome='running' OR a.finished_at IS NULL))
   AND NOT EXISTS (SELECT FROM progressive_worker_staging_copies x WHERE x.sim_job_id=j.id)
   AND NOT EXISTS (SELECT FROM progressive_historical_raw_archives x WHERE x.sim_job_id=j.id)
   AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines x WHERE x.engine_job_id=j.id::text)
@@ -767,15 +960,55 @@ WHERE j.campaign_id IS NULL
                                       WHERE receipt.sim_job_id=x.sim_job_id
                                         AND receipt.point_content_signature=x.point_content_signature)))
   AND NOT EXISTS (SELECT FROM progressive_worker_archive_reclaims x WHERE x.sim_job_id=j.id
-                  AND (x.claim_expires_at>now() OR x.completed_at IS NULL))
+                  AND (x.claim_token IS NOT NULL OR x.claim_expires_at>now() OR x.completed_at IS NULL))
   AND NOT EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims x WHERE x.sim_job_id=j.id
                   AND (x.claim_expires_at IS NULL OR x.claim_expires_at>now()))
   AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries x WHERE x.sim_job_id=j.id
                   AND (x.claim_expires_at>now() OR x.state NOT IN ('delivered','superseded','conflict','blocked')))
-  AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.engine_job_id=j.id::text AND a.sim_job_id IS DISTINCT FROM j.id)
-  AND NOT EXISTS (SELECT FROM result_media m JOIN result_attempts a ON a.id=m.result_attempt_id WHERE a.sim_job_id=j.id)
-  AND NOT EXISTS (SELECT FROM result_media_repairs m JOIN result_attempts a ON a.id=m.result_attempt_id
+  AND NOT EXISTS (SELECT FROM locked_attempts a WHERE
+    (a.engine_job_id=j.id::text OR a.sim_job_id=j.id)
+      AND (a.sim_job_id IS DISTINCT FROM j.id OR a.engine_job_id IS DISTINCT FROM j.id::text))
+  AND NOT EXISTS (SELECT FROM results r WHERE (r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
+                  AND NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.result_id=r.id))
+  AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id IS DISTINCT FROM j.id
+                  AND a.result_id IN (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id))
+  AND NOT EXISTS (SELECT FROM solver_evidence_blobs b WHERE b.backend='volume' AND
+                  (b.object_key LIKE 'jobs/'||j.id::text||'/%'
+                    OR b.object_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
+                    OR b.object_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%'))
+  AND NOT EXISTS (SELECT FROM solver_evidence_artifacts a WHERE
+                  (a.storage_key LIKE 'jobs/'||j.id::text||'/%'
+                    OR a.storage_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
+                    OR a.storage_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%')
+                  AND a.sim_job_id IS DISTINCT FROM j.id)
+  AND NOT EXISTS (SELECT FROM result_media m LEFT JOIN locked_attempts a ON a.id=m.result_attempt_id
+                  WHERE a.sim_job_id=j.id OR m.result_id IN
+                    (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id))
+  AND NOT EXISTS (SELECT FROM result_media_repairs m JOIN locked_attempts a ON a.id=m.result_attempt_id
                   WHERE a.sim_job_id=j.id AND (m.state<>'done' OR m.downstream_finalized_at IS NULL))
+  AND NOT EXISTS (SELECT FROM sim_urans_requests r JOIN locked_attempts a ON a.result_id=r.continue_from_result_id
+                  WHERE a.sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM sim_urans_verify_queue r JOIN locked_attempts a ON a.result_id=r.verify_result_id
+                  WHERE a.sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM sim_precalc_obligations r JOIN locked_attempts a ON a.result_id=r.source_result_id
+                  WHERE a.sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses r
+                  WHERE r.source_generation_id=c.generation_id)) AS safe
+FROM chosen c JOIN sim_jobs j ON j.id=c.id
+JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id AND i.assignment_signature=c.signature
+JOIN sync_sweep_promises p ON p.id=c.promise_id AND p.id=(j.request_payload->>'syncPromiseId')::uuid
+WHERE j.campaign_id IS NULL
+  AND j.status='cancelled' AND j.engine_state IN ('completed','failed','cancelled')
+  AND j.engine_job_id=j.id::text AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
+  AND j.ingest_lease_token IS NULL AND p.status IN ('cancelled','expired')
+  AND p.registered_solver_id=c.solver_id
+  AND i."authorization"->>'kind'='authorized' AND i."authorization"->>'executionId'=j.id::text
+  AND i."authorization"->>'contentSignature'=c.signature
+  AND j.request_payload->>'remoteSolver'='true'
+  AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
+  AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
+  AND j.request_payload#>>'{{remoteProgressiveExecution,scope,generationId}}'=c.generation_id::text
+  AND j.request_payload#>>'{{remoteProgressiveExecution,scope,epochId}}'=c.epoch_id::text
 ORDER BY j.id FOR UPDATE OF j,i,p NOWAIT"""
 
 
@@ -796,43 +1029,73 @@ def remote(scope, plans=None, *, volume=None):
         volume = VOLUME
     apply = plans is not None
     with database(False) as query:
-        query("BEGIN")
+        query("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        _lock_references(query)
         transaction, = query("SELECT txid_current()::text")
         try:
+            absent, = query(f"SELECT count(*) FROM sim_jobs WHERE id='{HUB_ONLY_JOB}'::uuid "
+                            f"OR engine_job_id='{HUB_ONLY_JOB}'")
+            require(absent == "0", "unsigned Hub-only job unexpectedly exists on HZ")
             rows = {}
             for line in query(worker_locked_sql(scope)):
-                job, engine, completed, promise, receipt = line.split("|")
+                job, engine, completed, promise, receipt, attempts, status, promise_status, safe = line.split("|")
                 require(job not in rows and SHA.fullmatch(receipt), "duplicate or invalid HZ receipt")
                 rows[job] = {"engine": engine, "completed": int(completed),
-                             "promise": promise, "receipt": receipt}
+                             "promise": promise, "receipt": receipt, "attempts": int(attempts),
+                             "status": status, "promise_status": promise_status, "safe": safe == "t"}
             ids = sorted(row["id"] for row in scope)
             require(sorted(rows) == ids, "HZ dispatch or closed-owner scope changed")
             require(sum(row["completed"] for row in rows.values()) == EXPECTED_COMPLETED_CASES,
                     "HZ completed-case census changed")
+            require(sum(row["attempts"] for row in rows.values()) == EXPECTED_COMPLETED_CASES and
+                    Counter((row["engine"], row["promise_status"]) for row in rows.values()) == {
+                        ("completed", "expired"): 26, ("failed", "expired"): 12,
+                        ("failed", "cancelled"): 8, ("cancelled", "expired"): 4,
+                        ("cancelled", "cancelled"): 11,
+                    }, "HZ terminal case/attempt/promise census changed")
+            held = {row["id"]: row["hold_reason"] for row in scope if row.get("hold_reason")}
+            for row in scope:
+                local = rows[row["id"]]
+                if not local["safe"] or local["attempts"] != row["canonical_attempts"]:
+                    held.setdefault(row["id"], "worker-dependency-or-attempt-mismatch")
+            require(rows[HELD_JOB]["engine"] == "completed" and rows[HELD_JOB]["completed"] == 1 and
+                    rows[HELD_JOB]["attempts"] == 1 and rows[HELD_JOB]["promise_status"] == "expired",
+                    "unmatched HZ completion changed; review its retained result")
             local_plan, snapshots = filesystem_plan(volume, ids)
-            plan = digest({"release": RELEASE, "proofHash": PROOF_HASH, "scope": scope,
-                           "worker": rows, "filesystem": local_plan})
-            if apply:
-                require(all(plans.get(job) == plan for job in ids), "HZ apply plan changed")
             live = set(SHARED["in_use"](volume))
 
             def lease():
                 return query("SELECT txid_current_if_assigned()::text") == [transaction]
 
-            def retire_one(job, mutate):
+            def retire_one(job, mutate, plan):
                 return retire(volume, job, rows[job]["engine"], mutate, live, lease,
                               expected_root=snapshots[job]["root"], plan=plan,
                               expected_completed_cases=rows[job]["completed"])
 
             # Check every native owner before the first deletion. Each apply
             # takes and rechecks the same submission/execution locks again.
-            result = {job: {"plan": plan, "status": retire_one(job, False)} for job in ids}
+            status = {}
+            for job in ids:
+                if job in held:
+                    continue
+                try:
+                    status[job] = retire_one(job, False, None)
+                except (OSError, ValueError):
+                    held[job] = "native-owner-or-retained-marker"
+            plan = digest({"release": RELEASE, "proofHash": PROOF_HASH, "scope": scope,
+                           "worker": rows, "filesystem": local_plan, "held": held})
             if apply:
-                for job in ids:
-                    result[job]["status"] = retire_one(job, True)
+                require(type(plans) is dict and set(plans) == set(ids) and
+                        all(plans[job] == plan for job in ids), "HZ apply plan changed")
+            result = {job: {"plan": plan, "status": value} for job, value in status.items()}
+            for job in result:
+                retire_one(job, False, plan)
+            if apply:
+                for job in result:
+                    result[job]["status"] = retire_one(job, True, plan)
             require(lease(), "lost HZ database transaction")
             query("COMMIT" if apply else "ROLLBACK")
-            return {"ok": result, "held": {}, "plan": plan}
+            return {"ok": result, "held": held, "plan": plan}
         except BaseException:
             try:
                 query("ROLLBACK")
@@ -845,11 +1108,16 @@ def remote(scope, plans=None, *, volume=None):
 def worker_call(scope, plans):
     args = {"scope": scope, "plans": plans}
     command = SHARED["ssh"](HZ_HOST) + ["ionice -c3 nice -n19 python3 -IB -"]
-    proc = subprocess.run(command, input=_embedded_source() +
-                          "\nprint(canonical(remote(**json.loads(" + repr(canonical(args)) + "))), flush=True)\n",
-                          text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          timeout=145, check=True)
-    return json.loads(proc.stdout)
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(command, input=_embedded_source() +
+                       "\nprint(canonical(remote(**json.loads(" + repr(canonical(args)) + "))), flush=True)\n",
+                       text=True, stdout=output, stderr=subprocess.DEVNULL, timeout=145, check=True,
+                       preexec_fn=lambda: resource.setrlimit(
+                           resource.RLIMIT_FSIZE, (MAX_RESPONSE_BYTES + 1, MAX_RESPONSE_BYTES + 1)))
+        output.seek(0)
+        raw = output.read(MAX_RESPONSE_BYTES + 1)
+        require(len(raw) <= MAX_RESPONSE_BYTES, "HZ response exceeds limit")
+        return json.loads(raw)
 
 
 def inspect_all(query, pairs, plans):
@@ -858,14 +1126,47 @@ def inspect_all(query, pairs, plans):
         transaction, = query("SELECT txid_current()::text")
         hub_rows = query(hub_scope_sql(pairs))
         require(len(hub_rows) == 1, "Hub proof query returned no unique scope")
-        ready = _scope_rows(hub_rows[0], pairs)
+        scope = _scope_rows(hub_rows[0], pairs)
         # These checks belong on the hub, which owns the retained plans,
         # generations and canonical result graph. HZ has none of that proof.
-        check_results("\n".join(query(_proof_checks([row["id"] for row in ready]))))
+        check_results("\n".join(query(_proof_checks([row["id"] for row in scope if row["id"] != HELD_JOB]))))
+        observed = canonical(scope)
+        verified = set()
+        for row in scope:
+            if row["hold_reason"]:
+                continue
+            try:
+                require(row.get("custody_complete") is True and
+                        (bool(row["custody"]) or row["canonical_attempts"] == 0),
+                        "missing retained archive binding")
+                for blob in row["custody"]:
+                    _gcs_identity(blob)
+                    if blob["id"] not in verified:
+                        require(query("SELECT txid_current_if_assigned()::text") == [transaction],
+                                "lost Hub ownership")
+                        verify_gcs_blob(blob)
+                        verified.add(blob["id"])
+            except Exception:
+                row["hold_reason"] = "retained-gcs-custody-or-readback"
+        # Cloud reads do not hold the dependency tables against ordinary work.
+        # Reopen with locks and a fresh snapshot, then reprove the entire graph
+        # and references before the first worker-side deletion.
         require(query("SELECT txid_current_if_assigned()::text") == [transaction], "lost Hub ownership")
-        output = worker_call(ready, plans)
+        query("ROLLBACK")
+        query("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        _lock_references(query)
+        transaction, = query("SELECT txid_current()::text")
+        refreshed, = query(hub_scope_sql(pairs))
+        require(canonical(_scope_rows(refreshed, pairs)) == observed, "Hub scope changed during GCS readback")
+        check_results("\n".join(query(_proof_checks([row["id"] for row in scope if row["id"] != HELD_JOB]))))
+        output = worker_call(scope, plans)
         require(query("SELECT txid_current_if_assigned()::text") == [transaction], "lost Hub ownership")
-        require(set(output.get("ok", {})) == {row["id"] for row in ready} and not output.get("held"),
+        require(type(output) is dict and type(output.get("ok")) is dict and
+                type(output.get("held")) is dict and
+                not set(output["ok"]) & set(output["held"]) and
+                set(output["ok"]) | set(output["held"]) == {row["id"] for row in scope} and
+                all(output["held"].get(row["id"]) == row["hold_reason"]
+                    for row in scope if row["hold_reason"]),
                 "HZ did not confirm the exact Hub scope")
         plan = output.get("plan")
         require(type(plan) is str and SHA.fullmatch(plan) and
@@ -881,10 +1182,12 @@ def inspect_all(query, pairs, plans):
 
 def controller(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--discard", help="digest of the reviewed 62 [job,signature,plan] entries")
+    parser.add_argument("--discard", help="digest of the reviewed 61 signed [job,signature,plan] entries")
     args = parser.parse_args(argv)
-    values = json.load(sys.stdin)
-    require(type(values) is list, "input")
+    raw = sys.stdin.read(MAX_INPUT_BYTES + 1)
+    require(len(raw.encode("utf-8")) <= MAX_INPUT_BYTES, "input exceeds limit")
+    values = json.loads(raw)
+    require(type(values) is list and len(values) == EXPECTED_JOBS, "exact 61 signed pairs required")
     if args.discard is None:
         pairs = hub_roster(values)
         plans = None
@@ -897,12 +1200,14 @@ def controller(argv=None):
         require(len(set(plans.values())) == 1, "exact reviewed plan required")
     with database(True) as query:
         result = inspect_all(query, pairs, plans)
-    # Keep the complete hub roster in the apply input, including its one
-    # never-ingested job. Only the 61 authenticated HZ jobs are sent to HZ.
+    # The unsigned Hub-only job is proved separately, never given a signature.
+    # Keep the held signed job in the reviewed roster so apply cannot widen it.
     reviewed = [[job, signature, result["plan"]] for job, signature in pairs]
     print(canonical({"mode": "apply" if plans is not None else "preview",
                      "sha": digest(reviewed), "reviewed": reviewed,
-                     "hubJobs": len(pairs), "workerJobs": len(result["ok"]),
+                     "hubJobs": EXPECTED_HUB_JOBS, "workerJobs": len(pairs),
+                     "hubOnlyJob": HUB_ONLY_JOB, "eligibleJobs": len(result["ok"]),
+                     "held": result["held"], "jobs": result["ok"],
                      "plan": result["plan"], "proofHash": PROOF_HASH,
                      "completedCases": EXPECTED_COMPLETED_CASES,
                      "unmatchedCompletedCases": EXPECTED_UNMATCHED_CASES,

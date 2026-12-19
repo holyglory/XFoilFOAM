@@ -6165,7 +6165,7 @@ def _fast_v2_scratch_job(module, volume, job, *, marker=None, create_root=True):
     return root, submission
 
 
-def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed():
+def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed(monkeypatch):
     import runpy
 
     module = runpy.run_path(str(Path(__file__).parents[1] /
@@ -6188,8 +6188,12 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed():
         "progressive_cfd_evidence_reuses",
     ):
         assert required in sql
-    pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate([*jobs, "00000000-0000-4000-8000-000000000062"])]
+    signed_jobs = [*jobs[:60], module["HELD_JOB"]]
+    pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate(signed_jobs)]
     assert "FOR UPDATE OF j,d,p" in module["hub_scope_sql"](pairs)
+    assert module["HUB_ONLY_JOB"] not in dict(pairs)
+    with pytest.raises(ValueError, match="unsigned"):
+        module["hub_roster"]([*pairs[:-1], [module["HUB_ONLY_JOB"], "a" * 64]])
     assert "jsonb_array_length(r.proof#>'{ids,jobs}')=62" in sql
     assert "jsonb_array_length(r.proof#>'{ids,resultAttempts}')=54" in sql
     assert "jsonb_array_length(r.proof#>'{ids,results}')=12" in sql
@@ -6202,10 +6206,23 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed():
             "f" if name == "no-open-deliveries" else "t"
             for name in module["CHECK_NAMES"]
         ))
+    # Reject bounded malformed/unscoped input before opening any database.
+    import sys
+    op = module["controller"].__globals__
+    monkeypatch.setitem(op, "database", lambda *a: pytest.fail("database opened for invalid input"))
+    for raw, message in (
+        (" " * (module["MAX_INPUT_BYTES"] + 1), "input exceeds limit"),
+        (json.dumps(pairs + [pairs[0]]), "61 signed"),
+        (json.dumps([pairs[0]] * 61), "duplicate"),
+        (json.dumps([*pairs[:-1], [module["HUB_ONLY_JOB"], "a" * 64]]), "unsigned"),
+    ):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+        with pytest.raises(ValueError, match=message):
+            module["controller"]([])
 
 
 def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_replays(
-    tmp_path,
+    tmp_path, monkeypatch,
 ):
     import runpy
 
@@ -6227,15 +6244,21 @@ def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_re
     plan, snapshots = module["filesystem_plan"](volume, jobs)
     assert snapshots[jobs[0]]["root"]
     assert sum(value["root"] is not None for value in snapshots.values()) == 47
+    for protected_job in (module["HUB_ONLY_JOB"], module["HELD_JOB"]):
+        with pytest.raises(ValueError, match="jobs are held"):
+            module["retire"](volume, protected_job, "completed", True, set(), lambda: True,
+                             expected_root=None, plan=plan)
 
     # The existing native lock is a real process-wide boundary.
-    with (roots[jobs[0]][0] / ".execute.lock").open("rb") as held:
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(BlockingIOError):
-            module["retire"](
-                volume, jobs[0], "cancelled", True, set(), lambda: True,
-                expected_root=snapshots[jobs[0]]["root"], plan=plan,
-            )
+    for path in (roots[jobs[0]][0] / ".execute.lock", roots[jobs[0]][0] / ".publication.lock",
+                 roots[jobs[0]][1] / ".submission.lock"):
+        with path.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(BlockingIOError):
+                module["retire"](
+                    volume, jobs[0], "cancelled", True, set(), lambda: True,
+                    expected_root=snapshots[jobs[0]]["root"], plan=plan,
+                )
     assert roots[jobs[0]][0].exists()
 
     # Replacing a directory after preview cannot turn the apply into a delete
@@ -6286,6 +6309,22 @@ def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_re
         expected_root=snapshots[jobs[0]]["root"], plan=plan,
     ) == "already-retired"
     assert (volume / "jobs" / "unrelated" / "keep").read_bytes() == b"keep"
+    # An interruption cannot skip a new marker inside the detached tree.
+    def interrupted_remove(path, *args, **kwargs):
+        raise OSError("fixture stopped after detach")
+    interrupted_remove.avoids_symlink_attacks = True
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupted_remove)
+        with pytest.raises(OSError, match="stopped after detach"):
+            module["retire"](volume, jobs[3], "cancelled", True, set(), lambda: True,
+                             expected_root=snapshots[jobs[3]]["root"], plan=plan)
+    staged = roots[jobs[3]][1] / (".retiring-fast-v2-" + module["PROOF_HASH"])
+    protected = _write(staged / "nested/.retention-hold.manual", b"new independent reader")
+    with pytest.raises(ValueError, match="forensic"):
+        module["retire"](volume, jobs[3], "cancelled", True, set(), lambda: True,
+                         expected_root=snapshots[jobs[3]]["root"], plan=plan)
+    assert protected.read_bytes() == b"new independent reader"
+    assert staged.is_dir() and staged.with_name(staged.name + ".json").is_file()
 
 
 @pytest.fixture
@@ -6308,8 +6347,9 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     module = runpy.run_path(str(Path(__file__).parents[1] /
                                "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
     op = module["controller"].__globals__
-    jobs = [f"00000000-0000-4000-8000-{index:012x}" for index in range(1, 63)]
-    pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate(jobs)]
+    jobs = [f"00000000-0000-4000-8000-{index:012x}" for index in range(1, 61)]
+    jobs += [op["HELD_JOB"], op["HUB_ONLY_JOB"]]
+    pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate(jobs[:61])]
     epoch, solver, plan = [str(uuid.uuid4()) for _ in range(3)]
     promises = [str(uuid.uuid4()) for _ in jobs]
     attempts = [str(uuid.uuid4()) for _ in range(54)]
@@ -6319,7 +6359,10 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     blobs = [str(uuid.uuid4()) for _ in range(54)]
     scope = [{"id": job, "signature": pairs[index][1], "generation_id": op["GENERATIONS"][index % 2],
               "epoch_id": epoch, "promise_id": promises[index], "solver_id": solver,
-              "completed_cases": int(index < 55)} for index, job in enumerate(jobs[:61])]
+              "completed_cases": int(index < 54 or index == 60)} for index, job in enumerate(jobs[:61])]
+    hz_states = (["completed"] * 25 + ["failed"] * 20 + ["cancelled"] * 15 + ["completed"])
+    hz_promises = (["expired"] * 37 + ["cancelled"] * 8 + ["expired"] * 4 +
+                   ["cancelled"] * 11 + ["expired"])
     hub, hz = "fast_v2_test_hub", "fast_v2_test_hz"
     queries = "\n".join([op["hub_scope_sql"](pairs), op["_proof_checks"](jobs[:61]),
                           op["worker_locked_sql"](scope)])
@@ -6327,7 +6370,7 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     literals = ",".join("'" + name + "'" for name in names)
     tables = sql(f"SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename IN ({literals})").splitlines()
     # Even though the worker query never reads these hub tables, retain empty
-    # copies to demonstrate the measured 1:0 proof and 62:0 dispatch split.
+    # copies to demonstrate the measured 1:0 proof and 61:0 dispatch split.
     assert {"retained_fast_v2_benchmarks", "progressive_remote_dispatches"} <= set(tables)
     for schema in (hub, hz):
         sql(f"CREATE SCHEMA {schema};" + "\n".join(
@@ -6341,25 +6384,30 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     statements = ["BEGIN;"]
     for index, job in enumerate(jobs):
         envelope = {"version": 1, "solverId": solver, "promiseId": promises[index],
-                    "contentSignature": pairs[index][1], "request": {"execution_id": job},
+                    "request": {"execution_id": job},
                     "scope": {"executionId": job, "generationId": op["GENERATIONS"][index % 2], "epochId": epoch}}
+        if index < 61:
+            envelope["contentSignature"] = pairs[index][1]
         progressive = {**envelope["scope"], "executionContract": "progressive-cfd-v1", "stage": 2}
         request = {"progressive": progressive, "engineRequest": {"execution_id": job}}
-        finished = "NULL" if index == 61 else "'2026-10-31'"
         for schema in ((hub, hz) if index < 61 else (hub,)):
+            ingested = "NULL" if index == 60 and schema == hub else "'2026-10-31'"
+            state = ("completed" if index == 60 else "cancelled") if schema == hub else hz_states[index]
             payload = request if schema == hub else {
                 "syncPromiseId": promises[index], "remoteSolver": True, "remoteProgressiveExecution": envelope}
             statements.append(f"""INSERT INTO {schema}.sim_jobs(id,engine_job_id,airfoil_id,bc_ids,
               reference_chord_m,status,engine_state,completed_cases,request_payload,"finishedAt","ingestedAt")
-              VALUES('{job}','{job}','{airfoil}','[]',1,'cancelled','cancelled',{int(index < 55)},
-                {doc(payload)},'2026-10-31',{finished});
-              INSERT INTO {schema}.sync_sweep_promises(id,registered_solver_id,status,airfoil_id,
+              VALUES('{job}','{job}','{airfoil}','[]',1,'cancelled','{state}',{int(index < 54 or index == 60)},
+                {doc(payload)},'2026-10-31',{ingested});""")
+            if index < 61:
+                promise_state = ("expired" if index == 60 else "cancelled") if schema == hub else hz_promises[index]
+                statements.append(f"""INSERT INTO {schema}.sync_sweep_promises(id,registered_solver_id,status,airfoil_id,
                 simulation_preset_revision_id,"expiresAt") VALUES('{promises[index]}','{solver}',
-                'cancelled','{airfoil}','{revision}','2026-10-31');""")
-        statements.append(f"""INSERT INTO {hub}.progressive_remote_dispatches
-          (sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
-          VALUES('{job}','{promises[index]}','{solver}',1,'{pairs[index][1]}',{doc(envelope)});""")
+                '{promise_state}','{airfoil}','{revision}','2026-10-31');""")
         if index < 61:
+            statements.append(f"""INSERT INTO {hub}.progressive_remote_dispatches
+              (sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+              VALUES('{job}','{promises[index]}','{solver}',1,'{pairs[index][1]}',{doc(envelope)});""")
             authorization = {"kind": "authorized", "executionId": job, "contentSignature": pairs[index][1]}
             statements.append(f"""INSERT INTO {hz}.progressive_worker_submission_intents
               (sim_job_id,token,assignment_signature,"authorization")
@@ -6367,10 +6415,8 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     statements.append(f"""INSERT INTO {hub}.sim_campaign_plan_revisions
       (id,retained_benchmark_campaign_id,revision_number,kind,plan,summary)
       VALUES('{plan}','{op['CAMPAIGN']}',1,'initial','{{}}','{{}}');""")
-    # The extra hub-only job may have no native execution at all. It remains
-    # part of the proof and reviewed roster, never a fabricated HZ owner.
-    statements.append(f"""UPDATE {hub}.sim_jobs SET engine_job_id=NULL,engine_state=NULL
-      WHERE id='{jobs[-1]}';""")
+    # The Hub-only job has no dispatch, promise, signature or HZ row.
+    # Its finished/ingested cancelled native identity is retained verbatim.
     for generation in op["GENERATIONS"]:
         statements.append(f"""INSERT INTO {hub}.progressive_generations
           (id,epoch_id,retained_benchmark_campaign_id,plan_revision_id,scope_key,scope_signature,
@@ -6388,12 +6434,20 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
             sim_job_id,engine_job_id,kind,storage_key,mime_type,sha256,byte_size)
           VALUES('{artifacts[index]}','{result}','{attempt}','{airfoil}','{job}','{job}',
             'log','fixture/{index}','text/plain','{index + 10000:064x}',1);
-          INSERT INTO {hub}.solver_evidence_blobs(id,backend,object_key,compression,mime_type,
+          INSERT INTO {hub}.solver_evidence_blobs(id,backend,bucket,object_key,generation,compression,mime_type,
             sha256,byte_size,crc32c,uncompressed_tar_sha256,uncompressed_tar_byte_size,"verifiedAt")
-          VALUES('{blobs[index]}','volume','fixture/{index}','zstd','application/zstd',
+          VALUES('{blobs[index]}','gcs','retention-fixture','fixture/{index}','{index + 1}','zstd','application/zstd',
             '{index + 10000:064x}',1,'AAAAAA==','{index + 10000:064x}',1,'2026-10-31');
           INSERT INTO {hub}.solver_evidence_archives(id,result_id,result_attempt_id,source_artifact_id,blob_id)
-          VALUES('{archives[index]}','{result}','{attempt}','{artifacts[index]}','{blobs[index]}');""")
+          VALUES('{archives[index]}','{result}','{attempt}','{artifacts[index]}','{blobs[index]}');
+          INSERT INTO {hz}.result_attempts
+          (id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status)
+          VALUES('{attempt}','{airfoil}','{bc}',{index},'{job}','{job}','failed');""")
+    held_result, held_attempt = str(uuid.uuid4()), str(uuid.uuid4())
+    statements.append(f"""INSERT INTO {hz}.results(id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id)
+      VALUES('{held_result}','{airfoil}','{bc}',1,'{op['HELD_JOB']}','{op['HELD_JOB']}');
+      INSERT INTO {hz}.result_attempts(id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status)
+      VALUES('{held_attempt}','{held_result}','{airfoil}','{bc}',1,'{op['HELD_JOB']}','{op['HELD_JOB']}','failed');""")
     statements.append(f"""INSERT INTO {hub}.solver_evidence_artifacts
       (result_id,result_attempt_id,airfoil_id,sim_job_id,engine_job_id,kind,storage_key,mime_type,sha256,byte_size)
       SELECT a.result_id,a.id,a.airfoil_id,a.sim_job_id,a.engine_job_id,'log',
@@ -6417,9 +6471,9 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
         (volume / "jobs").mkdir(parents=True)
         (volume / "submissions").mkdir()
         for index, row in enumerate(scope):
-            root, _ = _fast_v2_scratch_job(op, volume, row["id"], create_root=index < 47)
+            root, _ = _fast_v2_scratch_job(op, volume, row["id"], create_root=index < 47 or row["id"] == op["HELD_JOB"])
             if root:
-                _write_json(root / "status.json", {"job_id": row["id"], "state": "cancelled",
+                _write_json(root / "status.json", {"job_id": row["id"], "state": hz_states[index],
                             "active_pids": [], "completed_cases": row["completed_cases"]})
         keep = _write(volume / "jobs/unrelated/keep", b"unrelated current solver files")
         active = {}
@@ -6458,13 +6512,31 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
             assert [row["id"] for row in selected] == jobs[:61]
             return op["remote"](selected, plans, volume=volume)
 
+        gcs_reads, stage_checks = [], []
+        def verify_gcs(blob):
+            op["_gcs_identity"](blob)
+            assert active.keys() == {hub}
+            gcs_reads.append(blob["id"])
+
+        from google.cloud import storage
+        monkeypatch.setattr(storage, "Client", lambda *a, **k: pytest.fail("unexpected cloud access"))
+        monkeypatch.setitem(op, "verify_gcs_blob", verify_gcs)
+        # Production runs as the HZ volume owner; this isolated fixture must
+        # not scan unrelated host processes under the governed user account.
+        # The real /proc reader boundary is exercised separately below.
+        def staged_reader_check(stage, job):
+            assert stage == volume / "submissions" / job / (".retiring-fast-v2-" + proof_hash)
+            stage_checks.append(job)
+        monkeypatch.setitem(op, "_stage_in_use", staged_reader_check)
         monkeypatch.setitem(op, "database", database)
         monkeypatch.setitem(op, "worker_call", worker_call)
         monkeypatch.setitem(op["SHARED"], "ssh", lambda *a: pytest.fail("unexpected SSH transport"))
         monkeypatch.setitem(op["SHARED"], "in_use", lambda *a: set())
         yield dict(op=op, sql=sql, hub=hub, hz=hz, pairs=pairs, scope=scope, jobs=jobs, promises=promises,
                    results=results, attempts=attempts, artifacts=artifacts, archives=archives, blobs=blobs,
-                   plan=plan, proof=proof, hash=proof_hash, volume=volume, keep=keep, active=active, events=events)
+                   plan=plan, proof=proof, hash=proof_hash, volume=volume, keep=keep, active=active, events=events,
+                   gcs_reads=gcs_reads, stage_checks=stage_checks,
+                   held_result=held_result, held_attempt=held_attempt)
     finally:
         sql(f"SET client_min_messages=warning; DROP SCHEMA IF EXISTS {hub} CASCADE; DROP SCHEMA IF EXISTS {hz} CASCADE;")
 
@@ -6488,12 +6560,18 @@ def test_fast_v2_two_host_cli_keeps_hub_evidence_and_resumes_exact_null_campaign
     assert sql(f"SELECT count(*) FROM {hz}.progressive_remote_dispatches") == "0"
     assert sql(f"SELECT count(*) FROM {hz}.sim_jobs WHERE campaign_id IS NULL") == "61"
     assert sql(f"SELECT count(*) FROM {hz}.sim_jobs WHERE campaign_id='{op['CAMPAIGN']}'") == "0"
+    assert sql(f"SELECT count(*) FROM {hub}.progressive_remote_dispatches") == "61"
+    assert sql(f"SELECT count(*) FROM {hz}.result_attempts") == "55"
+    assert sql(f"SELECT count(*) FROM {hub}.progressive_remote_dispatches WHERE sim_job_id='{op['HUB_ONLY_JOB']}'") == "0"
+    held_root = volume / "jobs" / op["HELD_JOB"]
+    held_before = _retention_snapshot(held_root)
 
     def evidence():
         tables = [(hub, table) for table in (
             "retained_fast_v2_benchmarks", "sim_jobs", "result_attempts", "results",
             "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs")]
-        tables += [(hz, table) for table in ("sim_jobs", "progressive_worker_submission_intents", "sync_sweep_promises")]
+        tables += [(hz, table) for table in ("sim_jobs", "result_attempts", "results",
+                                            "progressive_worker_submission_intents", "sync_sweep_promises")]
         return {schema + "." + table: sql(f"""SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(r)
           ORDER BY to_jsonb(r)::text)::text,'UTF8')),'hex') FROM {schema}.{table} r""") for schema, table in tables}
 
@@ -6520,8 +6598,12 @@ def test_fast_v2_two_host_cli_keeps_hub_evidence_and_resumes_exact_null_campaign
     monkeypatch.setitem(op, "retire", retire_under_both_locks)
     preview = _fast_v2_cli(p, monkeypatch, capsys)
     assert preview["mode"] == "preview" and preview["hubJobs"] == 62 and preview["workerJobs"] == 61
+    assert preview["eligibleJobs"] == 60 and preview["held"] == {op["HELD_JOB"]: "unmatched-completed-case"}
+    assert preview["hubOnlyJob"] == op["HUB_ONLY_JOB"]
+    assert op["HUB_ONLY_JOB"] not in {row[0] for row in preview["reviewed"]}
     assert preview["completedCases"] == 55 and preview["retainedAttempts"] == 54
-    assert len(preview["reviewed"]) == 62 and op["digest"](preview["reviewed"]) == preview["sha"]
+    assert len(preview["reviewed"]) == 61 and op["digest"](preview["reviewed"]) == preview["sha"]
+    assert set(p["gcs_reads"]) == set(p["blobs"]) and len(p["gcs_reads"]) == 54
     assert checked and len(list((volume / "jobs").glob("00000000-*"))) == 47
     assert evidence() == original
 
@@ -6537,10 +6619,14 @@ def test_fast_v2_two_host_cli_keeps_hub_evidence_and_resumes_exact_null_campaign
          f"UPDATE {hub}.result_attempts SET engine_job_id='{job}' WHERE id='{attempt}'", "Hub retained benchmark"),
         (f"UPDATE {hub}.results SET id='ffffffff-ffff-4fff-8fff-ffffffffffff' WHERE id='{result}'",
          f"UPDATE {hub}.results SET id='{result}' WHERE id='ffffffff-ffff-4fff-8fff-ffffffffffff'", "Hub retained benchmark"),
+        (f"UPDATE {hub}.sim_jobs SET engine_state=NULL WHERE id='{op['HUB_ONLY_JOB']}'",
+         f"UPDATE {hub}.sim_jobs SET engine_state='cancelled' WHERE id='{op['HUB_ONLY_JOB']}'", "Hub retained benchmark"),
+        (f"""UPDATE {hub}.sim_jobs SET "ingestedAt"='2026-10-31' WHERE id='{op['HELD_JOB']}'""",
+         f"""UPDATE {hub}.sim_jobs SET "ingestedAt"=NULL WHERE id='{op['HELD_JOB']}'""", "unmatched Hub completion"),
         (f"UPDATE {hz}.sim_jobs SET campaign_id='{op['CAMPAIGN']}' WHERE id='{job}'",
          f"UPDATE {hz}.sim_jobs SET campaign_id=NULL WHERE id='{job}'", "HZ dispatch or closed-owner"),
         (f"UPDATE {hz}.sync_sweep_promises SET status='active' WHERE id='{promise}'",
-         f"UPDATE {hz}.sync_sweep_promises SET status='cancelled' WHERE id='{promise}'", "HZ dispatch or closed-owner"),
+         f"UPDATE {hz}.sync_sweep_promises SET status='expired' WHERE id='{promise}'", "HZ dispatch or closed-owner"),
         (f"UPDATE {hz}.sim_jobs SET request_payload=jsonb_set(request_payload,"
          f"'{{remoteProgressiveExecution,scope,generationId}}','\"{other_generation}\"') WHERE id='{job}'",
          f"UPDATE {hz}.sim_jobs SET request_payload=jsonb_set(request_payload,"
@@ -6565,7 +6651,7 @@ def test_fast_v2_two_host_cli_keeps_hub_evidence_and_resumes_exact_null_campaign
     # earlier directory can be detached.
     with (volume / "jobs" / p["jobs"][46] / ".execute.lock").open("rb") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(BlockingIOError):
+        with pytest.raises(ValueError, match="HZ apply plan changed"):
             _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
     assert len(list((volume / "jobs").glob("00000000-*"))) == 47
 
@@ -6592,8 +6678,160 @@ def test_fast_v2_two_host_cli_keeps_hub_evidence_and_resumes_exact_null_campaign
     assert finished["mode"] == "apply" and finished["sha"] == preview["sha"]
     assert not list((volume / "jobs").glob("00000000-*")) and not stage.exists()
     assert not stage.with_name(stage.name + ".json").exists()
+    assert p["jobs"][1] in p["stage_checks"]
     assert p["keep"].read_bytes() == b"unrelated current solver files"
+    assert _retention_snapshot(held_root) == held_before
+    assert not list((volume / "submissions" / op["HELD_JOB"]).glob(".retir*"))
+    assert sql(f"SELECT id FROM {hz}.results WHERE id='{p['held_result']}'") == p["held_result"]
     assert evidence() == original and not p["active"]
     replay = _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
-    assert replay == finished
+    assert {key: value for key, value in replay.items() if key != "jobs"} == {
+        key: value for key, value in finished.items() if key != "jobs"}
+    assert set(replay["jobs"]) == set(finished["jobs"])
+    assert {row["status"] for row in replay["jobs"].values()} <= {"already-retired", "absent"}
     assert sql(f"SELECT count(*) FROM {hz}.sim_jobs") == "61"
+
+
+@pytest.mark.parametrize("reason", ["volume-archive", "readback", "foreign-reference", "native-marker"])
+def test_fast_v2_two_host_cli_keeps_independent_jobs_eligible(
+    fast_v2_two_host_peer, monkeypatch, capsys, reason,
+):
+    p = fast_v2_two_host_peer
+    op, sql, hub, hz, volume = (p[key] for key in ("op", "sql", "hub", "hz", "volume"))
+    job = p["jobs"][0]
+    root = volume / "jobs" / job
+    if reason == "volume-archive":
+        sql(f"""UPDATE {hub}.solver_evidence_blobs SET backend='volume',bucket=NULL,generation=NULL
+          WHERE id='{p['blobs'][0]}'""")
+    elif reason == "readback":
+        verify = op["verify_gcs_blob"]
+        def failed_readback(blob):
+            if blob["id"] == p["blobs"][0]:
+                raise ValueError("fixture generation cannot be restored")
+            verify(blob)
+        monkeypatch.setitem(op, "verify_gcs_blob", failed_readback)
+    elif reason == "foreign-reference":
+        sql(f"""INSERT INTO {hz}.sim_jobs(id,engine_job_id,airfoil_id,bc_ids,reference_chord_m,status,engine_state)
+          SELECT 'ffffffff-ffff-4fff-8fff-ffffffffffff',id::text,airfoil_id,bc_ids,reference_chord_m,
+            'cancelled','cancelled' FROM {hz}.sim_jobs WHERE id='{job}'""")
+    else:
+        _write(root / "nested/.forensic-hold.manual", b"do not remove")
+    original = _retention_snapshot(root)
+    held_original = _retention_snapshot(volume / "jobs" / op["HELD_JOB"])
+    preview = _fast_v2_cli(p, monkeypatch, capsys)
+    assert preview["eligibleJobs"] == 59 and set(preview["held"]) == {job, op["HELD_JOB"]}
+    assert preview["held"][op["HELD_JOB"]] == "unmatched-completed-case"
+    applied = _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
+    assert applied["held"] == preview["held"] and applied["sha"] == preview["sha"]
+    assert _retention_snapshot(root) == original
+    assert _retention_snapshot(volume / "jobs" / op["HELD_JOB"]) == held_original
+    assert not list((volume / "submissions" / job).glob(".retir*"))
+    assert not (volume / "jobs" / p["jobs"][1]).exists()
+
+
+def test_fast_v2_two_host_cli_rechecks_references_after_gcs_readback(
+    fast_v2_two_host_peer, monkeypatch, capsys,
+):
+    p = fast_v2_two_host_peer
+    op, sql, hub = p["op"], p["sql"], p["hub"]
+    verify = op["verify_gcs_blob"]
+    inserted = False
+    def new_reader(blob):
+        nonlocal inserted
+        verify(blob)
+        if not inserted:
+            sql(f"""INSERT INTO {hub}.sim_jobs(id,parent_job_id,airfoil_id,bc_ids,reference_chord_m,status,engine_state)
+              SELECT 'ffffffff-ffff-4fff-8fff-ffffffffffff',id,airfoil_id,bc_ids,reference_chord_m,
+                'cancelled','cancelled' FROM {hub}.sim_jobs WHERE id='{p['jobs'][0]}'""")
+            inserted = True
+    monkeypatch.setitem(op, "verify_gcs_blob", new_reader)
+    with pytest.raises(ValueError, match="no-foreign-jobs"):
+        _fast_v2_cli(p, monkeypatch, capsys)
+    assert inserted and len(list((p["volume"] / "jobs").glob("00000000-*"))) == 47
+    assert not list((p["volume"] / "submissions").glob("*/.retir*"))
+
+
+def test_fast_v2_scratch_generation_readback_checks_all_bytes_without_cloud_access(monkeypatch):
+    """Isolate the existing operator's streaming transport integrity boundary."""
+    import runpy
+    import google_crc32c
+    from google.cloud import storage
+
+    op = runpy.run_path(str(Path(__file__).parents[1] /
+                           "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+    payload = b"immutable generation fixture"
+    blob = dict(id="00000000-0000-4000-8000-000000000001", backend="gcs", bucket="retention-fixture",
+                object_key="fixture/archive.tar.zst", generation="18446744073709551615",
+                sha256=hashlib.sha256(payload).hexdigest(), byte_size=len(payload),
+                crc32c=base64.b64encode(google_crc32c.value(payload).to_bytes(4, "big")).decode(),
+                uncompressed_tar_sha256="b" * 64, uncompressed_tar_byte_size=512,
+                compression="zstd", verified_at="2026-10-31T00:00:00+00:00")
+    calls, closed = [], []
+    class RemoteBlob:
+        def download_to_file(self, sink, **kwargs):
+            assert kwargs == dict(if_generation_match=int(blob["generation"]), checksum="crc32c",
+                                  raw_download=True, timeout=55, retry=None)
+            assert self.chunk_size == 1024**2
+            calls.append(kwargs)
+            sink.write(payload[:4])
+            sink.write(payload[4:])
+    class Client:
+        def bucket(self, name):
+            assert name == blob["bucket"]
+            return self
+        def blob(self, key, *, generation):
+            assert key == blob["object_key"] and generation == int(blob["generation"])
+            return RemoteBlob()
+        def close(self):
+            closed.append(True)
+    monkeypatch.setattr(storage, "Client", Client)
+    op["verify_gcs_blob"](blob)
+    for key, value in (("backend", "volume"), ("bucket", ""), ("generation", "0"),
+                       ("generation", "18446744073709551616"), ("object_key", "../archive"),
+                       ("sha256", None), ("byte_size", True), ("verified_at", None),
+                       ("uncompressed_tar_sha256", "bad"), ("crc32c", "AAAAAB==")):
+        with pytest.raises(ValueError, match="strict GCS custody"):
+            op["verify_gcs_blob"]({**blob, key: value})
+    assert len(calls) == 1
+    for key, value in (("sha256", "0" * 64), ("crc32c", "AAAAAA=="),
+                       ("byte_size", len(payload) + 1), ("byte_size", len(payload) - 1)):
+        with pytest.raises(ValueError, match="GCS.*(differs|exceeds)"):
+            op["verify_gcs_blob"]({**blob, key: value})
+    assert len(calls) == len(closed) == 5
+
+
+@pytest.mark.parametrize("reference", ["fd", "cwd"])
+def test_fast_v2_scratch_staged_reader_refuses_a_real_live_process(tmp_path, monkeypatch, reference):
+    import runpy
+    import select
+    import subprocess
+    import sys
+
+    op = runpy.run_path(str(Path(__file__).parents[1] /
+                           "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+    job = "00000000-0000-4000-8000-000000000001"
+    stage = tmp_path / "submissions" / job / (".retiring-fast-v2-" + op["PROOF_HASH"])
+    data = _write(stage / "native", b"live reader owns these bytes")
+    command = [sys.executable, "-B", "-c",
+               "import sys; handle=open(sys.argv[1],'rb'); print('ready',flush=True); sys.stdin.buffer.read(1)",
+               str(data)]
+    with subprocess.Popen(command, cwd=stage if reference == "cwd" else tmp_path,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            assert select.select([child.stdout], [], [], 5)[0]
+            assert child.stdout.readline() == "ready\n"
+            original_glob = Path.glob
+            def only_owned_process(path, pattern):
+                if path == Path("/proc") and pattern == "[0-9]*":
+                    return iter([path / str(child.pid)])
+                return original_glob(path, pattern)
+            monkeypatch.setattr(Path, "glob", only_owned_process)
+            with pytest.raises(ValueError, match="live reader"):
+                op["_stage_in_use"](stage, job)
+            assert data.read_bytes() == b"live reader owns these bytes"
+            child.communicate("x", timeout=5)
+            op["_stage_in_use"](stage, job)
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)
