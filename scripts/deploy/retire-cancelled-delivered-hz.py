@@ -554,7 +554,13 @@ def diagnostics_sql(pairs, hub):
           AND h.receipt->>'reportContentSignature'=w.content_signature
           AND h.receipt->>'pointContentSignature'=h.point_content_signature
           AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
-          AND h.sequence=w.sequence
+          -- A v1 diagnostic receipt keeps its immutable report sequence in
+          -- receipt.sequence (the joined w row). The local Hub receipt may be
+          -- stored on a later repeated association. copies_complete proves
+          -- both exact association ends and every intervening copy; v2 keeps
+          -- the old same-sequence rule.
+          AND (h.sequence=w.sequence OR
+               (h.receipt->'version'='1'::jsonb AND ({copies_complete})))
           AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
               AND ({metadata_only}) AND ({copies_complete})))
           AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
@@ -1050,7 +1056,15 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
         categories.append("report-body")
     if source_differences:
         categories.append("point-source-fields")
-    if worker_point.get("seq") != worker_point.get("reportedSeq") or worker_point.get("seq") != signed.get("seq"):
+    report_sequence = worker_point.get("seq")
+    reported_sequence = worker_point.get("reportedSeq")
+    repeated_sequence = (type(report_sequence) is int and type(reported_sequence) is int
+                         and reported_sequence >= report_sequence
+                         and reported_sequence in worker_sequences
+                         and reported_sequence in hub_sequences
+                         and reported_sequence in signed_sequences)
+    if ((report_sequence != reported_sequence and not repeated_sequence)
+            or report_sequence != signed.get("seq")):
         categories.append("sequence")
     projection_differences = []
     if (type(local_projection) is dict and type(signed_projection) is dict
@@ -1175,7 +1189,8 @@ def same_diagnostic_copies(job, local, hub, verified, query):
     if not worker_copies or not hub_copies or not signed_copies:
         return False
     if (set(worker_copies) != set(hub_copies) or set(hub_copies) != set(signed_copies)
-            or local["seq"] not in worker_copies or local.get("reportedSeq") != local["seq"]
+            or local["seq"] not in worker_copies or local.get("reportedSeq") not in worker_copies
+            or type(local.get("reportedSeq")) is not int or local["reportedSeq"] < local["seq"]
             or local["metadataOnly"] is not True):
         return False
     for sequence, signed in signed_copies.items():

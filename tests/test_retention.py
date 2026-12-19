@@ -7205,6 +7205,14 @@ def cancelled_replay_contract(obsolete_attempt_database, request):
 
 
 @pytest.fixture(scope="module")
+def cancelled_late_receipt_contract(obsolete_attempt_database):
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
+            firstSequence=3, repeatCount=1, receiptAtFirst=False,
+            cumulativeCopies=True) as peer:
+        yield _cancelled_checked_pattern(peer)
+
+
+@pytest.fixture(scope="module")
 def cancelled_disjoint_contract(obsolete_attempt_database):
     with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
             versions=[1, 1, 2, 2, 2, 2, 2, 2], singleSource=True,
@@ -7244,6 +7252,27 @@ def _cancelled_pattern_points(peer, compacted=False):
         worker, held = peer["module"]["snapshot"](query, peer["pairs"], False)
         assert held == {}
         return worker[job], peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
+
+
+def test_cancelled_v1_late_receipt_sequence_accepts_only_exact_repeated_copies(
+        cancelled_late_receipt_contract):
+    peer = cancelled_late_receipt_contract
+    m, job = peer["module"], peer["data"]["job"]
+    with _cancelled_diagnostic_transaction(peer, False, peer["compact"]) as query:
+        worker, held = m["snapshot"](query, peer["pairs"], False)
+        assert held == {}
+        assert any(point["reportedSeq"] > point["seq"] for point in worker[job][3])
+        m["compare"](job, peer["hub"][job], worker[job], query)
+        diagnostic = m["compare_diagnostic"](job, peer["hub"][job], worker[job], query)
+        assert diagnostic["mismatchCount"] == 0, diagnostic
+
+    point = peer["data"]["points"][-1]
+    with _cancelled_diagnostic_transaction(
+            peer, False,
+            f"DELETE FROM progressive_worker_evidence_attempts "
+            f"WHERE point_content_signature='{point['signature']}' AND sequence={point['sequence']}") as query:
+        worker, held = m["snapshot"](query, peer["pairs"], False)
+        assert worker == {} and set(held) == {job}
 
 
 def test_cancelled_v1_compacted_hub_and_worker_reports_keep_exact_raw_member_proof(
