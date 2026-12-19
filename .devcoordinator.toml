@@ -5647,7 +5647,7 @@ command = ["/bin/sh","scripts/dev/check-closed-retention.sh","types"]
 name = "retention"
 tier = "development"
 requires = ["seed"]
-timeout_seconds = 600
+timeout_seconds = 1200
 command = ["/bin/sh","scripts/dev/check-closed-retention.sh","node"]
 [[test.closed-progressive-retention.check]]
 name = "engine-retention"

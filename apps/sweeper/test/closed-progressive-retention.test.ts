@@ -1421,7 +1421,13 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
         VALUES(${result},${job},${p.attempt},${job},'foil','done')`);
       await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
         simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
-        VALUES(${randomUUID()},${result},${p.attempt},${foil},${randomUUID()},${index},'rans','legacy-adoption-fixture','accepted')`);
+        VALUES(${randomUUID()},${result},${count===8 ? null : p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
+      if (count===8) {
+        await db.execute(sql`UPDATE result_attempts SET simulation_preset_revision_id=${revision} WHERE id=${p.attempt}`);
+        await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
+          simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
+          VALUES(${randomUUID()},NULL,${p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
+      }
       await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE result_attempt_id=${p.attempt}`);
       await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt || ${JSON.stringify({version:1,
         kind:"retained-progressive-attempt",executionId:job,sequence:1,pointContentSignature:p.signed.receipt.source.progressiveEvidence.pointContentSignature,
@@ -1435,6 +1441,18 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
     const original = await snapshot();
     for (const [bad,restore] of [
+      ...(count===8 ? [
+        [sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id=${points[0]!.attempt}`,
+          sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id=${points[0]!.attempt}`],
+        [sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id IS NULL`,
+          sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id IS NULL`],
+        [sql`UPDATE result_classifications SET classifier_version='other' WHERE result_attempt_id IS NULL`,
+          sql`UPDATE result_classifications SET classifier_version='legacy-adoption-fixture' WHERE result_attempt_id IS NULL`],
+        [sql`UPDATE result_classifications SET aoa_deg=41 WHERE result_attempt_id=${points[0]!.attempt}`,
+          sql`UPDATE result_classifications SET aoa_deg=0 WHERE result_attempt_id=${points[0]!.attempt}`],
+        [sql`UPDATE result_classifications SET simulation_preset_revision_id=${randomUUID()} WHERE result_attempt_id IS NULL`,
+          sql`UPDATE result_classifications SET simulation_preset_revision_id=${revision} WHERE result_attempt_id IS NULL`],
+      ] : []),
       [sql`UPDATE sim_jobs SET engine_state='running' WHERE id=${job}`,sql`UPDATE sim_jobs SET engine_state='completed' WHERE id=${job}`],
       [sql`UPDATE result_attempts SET status='failed' WHERE id=${points[count-1]!.attempt}`,sql`UPDATE result_attempts SET status='done' WHERE id=${points[count-1]!.attempt}`],
       [sql`UPDATE result_attempts SET stalled=true WHERE id=${points[count-1]!.attempt}`,sql`UPDATE result_attempts SET stalled=false WHERE id=${points[count-1]!.attempt}`],

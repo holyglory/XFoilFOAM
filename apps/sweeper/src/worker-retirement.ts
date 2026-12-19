@@ -282,6 +282,25 @@ async function readState(
       SELECT a.id,a.result_id,a.sim_job_id,a.engine_job_id,a.regime,a.status,a.engine_case_slug,a.aoa_deg,a.cl,a.cd,a.cm,
         encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex') AS payload_sha
       FROM result_attempts a WHERE a.sim_job_id=${job}::uuid OR a.engine_job_id=${job}
+    ), accepted_pair AS MATERIALIZED (
+      -- A result and its selected attempt can have separate classifications.
+      -- Both records are locked and included in the binding below. A lone row,
+      -- another owner or disagreement at either level must still prevent cleanup.
+      SELECT a.id FROM owned a
+      JOIN result_attempts raw ON raw.id=a.id
+      JOIN result_classifications c ON c.result_attempt_id=a.id OR c.result_id=a.result_id
+      WHERE a.regime='rans'
+      GROUP BY a.id
+      HAVING count(*)=2
+        AND count(*) FILTER (WHERE c.result_attempt_id=a.id AND c.result_id IS NULL)=1
+        AND count(*) FILTER (WHERE c.result_id=a.result_id AND c.result_attempt_id IS NULL)=1
+        AND count(*) FILTER (WHERE c.state='accepted' AND to_jsonb(c)->>'regime'='rans'
+          AND to_jsonb(c)->>'airfoil_id'=to_jsonb(raw)->>'airfoil_id'
+          AND to_jsonb(c)->>'simulation_preset_revision_id'=to_jsonb(raw)->>'simulation_preset_revision_id'
+          AND (to_jsonb(c)->>'aoa_deg')::float8=a.aoa_deg
+          AND to_jsonb(c)->>'superseded_by_result_id' IS NULL)=2
+        AND count(DISTINCT to_jsonb(c)->>'classifier_version')=1
+        AND count(to_jsonb(c)->>'classifier_version')=2
     ), original AS MATERIALIZED (
       SELECT ar.sim_job_id,ar.point_content_signature,ar.brokered_upload_id,h.result_attempt_id,ar.receipt,h.receipt AS hub,
         r.completed_at FROM progressive_worker_archive_receipts ar
@@ -320,8 +339,9 @@ async function readState(
         AND NOT EXISTS(SELECT FROM result_media_storage_bindings b JOIN result_media m ON m.id=b.result_media_id WHERE ${mediaScope})
         AND NOT EXISTS(SELECT FROM result_media_storage_uploads u JOIN result_media m ON m.id=u.result_media_id WHERE ${mediaScope})
         AND NOT EXISTS(SELECT FROM owned a WHERE a.regime IS DISTINCT FROM 'rans' OR a.status IS DISTINCT FROM 'done'
-          OR NOT EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id
-            AND c.result_id=a.result_id AND c.state='accepted')
+          OR (NOT EXISTS(SELECT FROM accepted_pair p WHERE p.id=a.id)
+            AND NOT EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id
+              AND c.result_id=a.result_id AND c.state='accepted'))
           OR (SELECT count(*) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8
           OR (SELECT count(DISTINCT m.field) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8)
         AND NOT EXISTS(SELECT FROM result_media m WHERE ${mediaScope} AND
@@ -341,9 +361,10 @@ async function readState(
           AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
             AND r.sim_job_id=a.sim_job_id AND r.engine_job_id=a.engine_job_id AND r.engine_case_slug=a.engine_case_slug
             AND to_jsonb(r)->>'status'='done')
-          AND NOT EXISTS(SELECT FROM result_classifications c WHERE (c.result_attempt_id=a.id OR c.result_id=a.result_id)
-            AND (c.state IS DISTINCT FROM 'accepted' OR c.result_id IS DISTINCT FROM a.result_id
-              OR c.result_attempt_id IS DISTINCT FROM a.id))))
+          AND (EXISTS(SELECT FROM accepted_pair p WHERE p.id=a.id)
+            OR NOT EXISTS(SELECT FROM result_classifications c WHERE (c.result_attempt_id=a.id OR c.result_id=a.result_id)
+              AND (c.state IS DISTINCT FROM 'accepted' OR c.result_id IS DISTINCT FROM a.result_id
+                OR c.result_attempt_id IS DISTINCT FROM a.id)))))
         OR (a.status IS DISTINCT FROM 'failed' AND NOT (${hasMedia} AND a.status='done'
           AND EXISTS(SELECT FROM result_attempts raw WHERE raw.id=a.id AND to_jsonb(raw)->>'valid_for_polar'='true'
             AND to_jsonb(raw)->>'converged'='true' AND to_jsonb(raw)->>'source'='solved')
