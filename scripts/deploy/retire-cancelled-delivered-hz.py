@@ -1669,16 +1669,19 @@ VERIFY_ABORTED = r"""
 import sys,json,hashlib,os
 from pathlib import Path
 src=Path("/app/src")
-if hashlib.sha256((src/"airfoilfoam/evidence_store.py").read_bytes()).hexdigest()!="bd77f6d39fce93b4d83ab1d1fab13a4e6450bd6a7d52dd3a99f1a41acd797738":
- raise ValueError("verifier revision")
+if hashlib.sha256((src/"airfoilfoam/evidence_store.py").read_bytes()).hexdigest()!="6a8d73f28e699579f80f368cd7457f2af71852cd3c00025d7c4909d093047a58":
+ print(json.dumps({"error":"verifier-revision"}));raise SystemExit(2)
 sys.path.insert(0,str(src))
 from airfoilfoam.evidence_store import verify_local_archive_manifest_members
-d=Path('/data/airfoilfoam/jobs') / sys.argv[1]
-if d.resolve()!=d or not d.is_dir():raise ValueError("archive root")
-manifest=(d/"evidence_manifest.json").read_bytes()
-if hashlib.sha256(manifest).hexdigest()!=sys.argv[2]:raise ValueError("manifest fingerprint")
-archive,n=verify_local_archive_manifest_members(d/"engine_evidence.tar.zst",expected_manifest=manifest)
-print(json.dumps([archive.stored_sha256,archive.stored_size,archive.tar_sha256,archive.tar_size,n]))
+try:
+ d=Path('/data/airfoilfoam/jobs') / sys.argv[1]
+ if d.resolve()!=d or not d.is_dir():raise ValueError("archive root")
+ manifest=(d/"evidence_manifest.json").read_bytes()
+ if hashlib.sha256(manifest).hexdigest()!=sys.argv[2]:raise ValueError("manifest fingerprint")
+ archive,n=verify_local_archive_manifest_members(d/"engine_evidence.tar.zst",expected_manifest=manifest)
+ print(json.dumps([archive.stored_sha256,archive.stored_size,archive.tar_sha256,archive.tar_size,n]))
+except Exception:
+ print(json.dumps({"error":"archive-invalid"}));raise SystemExit(3)
 """
 
 
@@ -1704,6 +1707,14 @@ def verify_aborted_bundle(root, path, sha):
     try:
         proc = subprocess.run(cmd, input=VERIFY_ABORTED, capture_output=True, timeout=100, check=True, text=True)
         return json.loads(proc.stdout)
+    except subprocess.CalledProcessError as err:
+        try:
+            marker = json.loads(err.stdout).get("error")
+        except (TypeError, ValueError, AttributeError):
+            marker = None
+        if marker == "verifier-revision":
+            raise ValueError("interrupted archive verifier revision") from err
+        raise ValueError("unverified interrupted archive") from err
     except (subprocess.SubprocessError, ValueError) as err:
         raise ValueError("unverified interrupted archive") from err
 

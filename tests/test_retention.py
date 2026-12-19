@@ -1633,6 +1633,7 @@ def test_worker_retirement_sweeper_retention_imports_only_docker_copy_sources(tm
     import shlex
     import subprocess
     import sys
+    from airfoilfoam.evidence_store import verify_local_archive_manifest_members
     import textwrap
 
     from airfoilfoam.force_coefficient_files import FORCE_COEFFICIENT_FILENAMES, force_coefficient_file_generation
@@ -11300,6 +11301,86 @@ def test_cancelled_historical_aliases_raw_folder_boundary(cancelled_discard_alia
     else:
         with pytest.raises(ValueError,match='raw folder count'): invoke()
         assert root.exists() and not (root / '.publication.lock').exists()
+
+
+def test_cancelled_historical_aliases_embedded_interrupted_verifier_pins_current_store(
+    cancelled_discard_alias_job, tmp_path, monkeypatch,
+):
+    import subprocess
+    import sys
+    from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+
+    p = cancelled_discard_alias_job
+    repo = Path(__file__).parents[1]
+    current_source = repo / 'src/airfoilfoam/evidence_store.py'
+    assert hashlib.sha256(current_source.read_bytes()).hexdigest() == \
+        '6a8d73f28e699579f80f368cd7457f2af71852cd3c00025d7c4909d093047a58'
+    volume = tmp_path / 'volume'
+    job = p['job']
+    point = p['hub'][3][0]
+    source_folder = p['root'] / 'cases' / point['case'] / 'a0/evidence'
+    folder = volume / 'jobs' / job / 'cases' / point['case'] / 'a0/evidence'
+    shutil.copytree(source_folder, folder)
+    archive = folder / 'engine_evidence.tar.zst'
+    manifest = folder / 'evidence_manifest.json'
+    verified, member_count = verify_local_archive_manifest_members(
+        archive, expected_manifest=manifest.read_bytes())
+    manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    expected = [verified.stored_sha256, verified.stored_size, verified.tar_sha256,
+                verified.tar_size, member_count]
+    source_code = p['n']['VERIFY_ABORTED']
+    evidence_arg = f'{job}/cases/{point["case"]}/a0/evidence'
+
+    def run(source_root, data_root, expected_manifest=manifest_sha):
+        code = (source_code
+                .replace('Path("/app/src")', 'Path(' + repr(str(source_root)) + ')')
+                .replace("Path('/data/airfoilfoam/jobs')", 'Path(' + repr(str(data_root / "jobs")) + ')'))
+        return subprocess.run([sys.executable, '-I', '-', evidence_arg,
+                               expected_manifest],
+                              input=code, text=True, capture_output=True, timeout=30)
+
+    valid = run(repo / 'src', data_root=volume)
+    assert valid.returncode == 0 and not valid.stderr
+    assert json.loads(valid.stdout) == expected
+
+    original = archive.read_bytes()
+    archive.write_bytes(original[:-12])
+    corrupt = run(repo / 'src', data_root=volume)
+    assert corrupt.returncode != 0 and not corrupt.stderr
+    assert json.loads(corrupt.stdout) == {'error': 'archive-invalid'}
+    archive.write_bytes(original)
+
+    changed_root = tmp_path / 'changed-src'
+    (changed_root / 'airfoilfoam').mkdir(parents=True)
+    changed = changed_root / 'airfoilfoam/evidence_store.py'
+    changed.write_bytes(current_source.read_bytes() + b'\n# changed verifier\n')
+    changed_verifier = run(changed_root, data_root=volume)
+    assert changed_verifier.returncode != 0 and not changed_verifier.stderr
+    assert json.loads(changed_verifier.stdout) == {'error': 'verifier-revision'}
+
+    def rejected(marker):
+        def fake_run(command, **kwargs):
+            raise subprocess.CalledProcessError(
+                2, command, output=json.dumps({'error': marker}), stderr='secret diagnostic')
+        return fake_run
+
+    import runpy
+    main = runpy.run_path(str(repo / 'scripts/deploy/retire-cancelled-delivered-hz.py'),
+                          run_name='embedded-verifier-test')
+    main['VOLUME'] = p['root'].parents[1]
+    main['verify_aborted_bundle'].__globals__['VOLUME'] = p['root'].parents[1]
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, 'run', rejected('verifier-revision'))
+        with pytest.raises(ValueError, match='interrupted archive verifier revision') as error:
+            main['verify_aborted_bundle'](p['root'], p['root'] / 'cases/c1/a0/evidence',
+                                          p['hub'][3][0]['alias']['manifest_sha256'])
+        assert 'secret diagnostic' not in str(error.value)
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, 'run', rejected('archive-invalid'))
+        with pytest.raises(ValueError, match='unverified interrupted archive') as error:
+            main['verify_aborted_bundle'](p['root'], p['root'] / 'cases/c1/a0/evidence',
+                                          p['hub'][3][0]['alias']['manifest_sha256'])
+        assert 'secret diagnostic' not in str(error.value)
 
 
 def _fast_v2_install_guards(sql, schema):
