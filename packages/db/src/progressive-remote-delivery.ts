@@ -1,6 +1,9 @@
 import { sql } from "drizzle-orm";
 import type { DB } from "./client";
-import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
+import {
+  verifyProgressiveRemoteExecution,
+  type ProgressiveRemoteExecutionEnvelope,
+} from "./progressive-remote-execution";
 import { readProgressiveFailedContinuationSetSignature, readProgressiveFailedRenderSetSignature } from "./progressive-render-receipts";
 
 export async function listProgressiveRemoteAssignments(
@@ -186,6 +189,131 @@ export async function readProgressiveRemoteAssignment(
         snapshot: row.snapshot,
       },
       aoas: envelope.scope.units.map((unit) => unit.alpha),
+    },
+  };
+}
+
+export type ProgressiveCancelledPartialAuthority = {
+  version: 1;
+  executionId: string;
+  solverId: string;
+  promiseId: string;
+  assignmentSignature: string;
+  epochId: string;
+  generationId: string;
+  campaignId: string;
+  planRevisionId: string;
+  scope: ProgressiveRemoteExecutionEnvelope["scope"];
+  request: ProgressiveRemoteExecutionEnvelope["request"];
+  terminal: {
+    sequence: number;
+    reportSignature: string;
+    stopProofSignature: string;
+  };
+};
+
+/**
+ * Read the hub-only portion of the cancelled-partial retention proof.
+ *
+ * HZ keeps the signed assignment and its local custody rows, while the hub
+ * owns the dispatch, campaign, generation and current epoch. This query is
+ * deliberately opt-in and returns no partial authority when any member of
+ * that two-sided identity is absent or changed.
+ */
+export async function readProgressiveCancelledPartialAuthority(
+  db: DB,
+  input: {
+    solverId: string;
+    executionId: string;
+    envelope: ProgressiveRemoteExecutionEnvelope;
+  },
+): Promise<ProgressiveCancelledPartialAuthority | null> {
+  const [row] = await db.execute(sql`
+    SELECT dispatch.promise_id, dispatch.solver_id, dispatch.content_signature,
+      dispatch.envelope, promise.status AS promise_status,
+      job.status AS job_status, job.engine_state, job.engine_job_id,
+      job.request_payload,
+      generation.id AS generation_id, generation.epoch_id,
+      generation.campaign_id, generation.plan_revision_id,
+      generation.status AS generation_status, generation.benchmark_only,
+      generation.retained_benchmark_campaign_id,
+      epoch.current AS epoch_current,
+      campaign.current_plan_revision_id, campaign.status AS campaign_status,
+      stop.proof_signature AS stop_proof_signature,
+      latest.sequence AS report_sequence, latest.content_signature AS report_signature
+    FROM progressive_remote_dispatches dispatch
+    JOIN registered_remote_solvers solver
+      ON solver.id = dispatch.solver_id AND solver.revoked_at IS NULL
+    JOIN sync_sweep_promises promise
+      ON promise.id = dispatch.promise_id
+      AND promise.registered_solver_id = dispatch.solver_id
+    JOIN sim_jobs job ON job.id = dispatch.sim_job_id
+    JOIN progressive_generations generation
+      ON generation.id = ${input.envelope.scope.generationId}::uuid
+      AND generation.epoch_id = ${input.envelope.scope.epochId}::uuid
+    JOIN calculation_epochs epoch
+      ON epoch.id = generation.epoch_id AND epoch.current
+    JOIN sim_campaigns campaign
+      ON campaign.id = generation.campaign_id
+      AND campaign.id = job.campaign_id
+    JOIN progressive_cfd_execution_stops stop
+      ON stop.sim_job_id = job.id AND stop.engine_job_id = job.engine_job_id
+    JOIN LATERAL (
+      SELECT sequence, content_signature
+      FROM progressive_remote_reports
+      WHERE sim_job_id = job.id
+      ORDER BY sequence DESC
+      LIMIT 1
+    ) latest ON true
+    WHERE dispatch.sim_job_id = ${input.executionId}::uuid
+      AND dispatch.solver_id = ${input.solverId}::uuid
+      AND dispatch.promise_id = ${input.envelope.promiseId}::uuid
+      AND dispatch.content_signature = ${input.envelope.contentSignature}
+      AND dispatch.envelope = ${JSON.stringify(input.envelope)}::jsonb
+      AND job.engine_job_id = ${input.executionId}
+      AND job.status IN ('cancelled', 'done', 'failed')
+      AND job.engine_state IN ('cancelled', 'completed', 'failed')
+      AND job.request_payload->'progressive' = dispatch.envelope->'scope'
+      AND job.request_payload->'engineRequest' = dispatch.envelope->'request'
+      AND promise.status IN ('cancelled', 'expired')
+      AND generation.status = 'active'
+      AND NOT generation.benchmark_only
+      AND generation.retained_benchmark_campaign_id IS NULL
+      AND generation.plan_revision_id = campaign.current_plan_revision_id
+      AND campaign.status IN ('active', 'attention', 'paused')
+      AND stop.acknowledged_at IS NOT NULL
+  `);
+  if (!row || !["cancelled", "done", "failed"].includes(String(row.job_status)) ||
+      !["cancelled", "completed", "failed"].includes(String(row.engine_state)) ||
+      row.engine_job_id !== input.executionId || row.promise_status !== "cancelled" && row.promise_status !== "expired" ||
+      row.epoch_current !== true || row.generation_status !== "active" || row.benchmark_only === true ||
+      row.retained_benchmark_campaign_id !== null ||
+      !["active", "attention", "paused"].includes(String(row.campaign_status)) ||
+      String(row.current_plan_revision_id) !== String(row.plan_revision_id) ||
+      String(row.generation_id) !== input.envelope.scope.generationId ||
+      String(row.epoch_id) !== input.envelope.scope.epochId ||
+      String(row.solver_id) !== input.solverId || String(row.promise_id) !== input.envelope.promiseId ||
+      String(row.content_signature) !== input.envelope.contentSignature ||
+      !Number.isSafeInteger(Number(row.report_sequence)) || Number(row.report_sequence) < 1 ||
+      !/^[a-f0-9]{64}$/.test(String(row.report_signature)) ||
+      !/^[a-f0-9]{64}$/.test(String(row.stop_proof_signature)))
+    return null;
+  return {
+    version: 1,
+    executionId: input.executionId,
+    solverId: input.solverId,
+    promiseId: input.envelope.promiseId,
+    assignmentSignature: input.envelope.contentSignature,
+    epochId: String(row.epoch_id),
+    generationId: String(row.generation_id),
+    campaignId: String(row.campaign_id),
+    planRevisionId: String(row.plan_revision_id),
+    scope: input.envelope.scope,
+    request: input.envelope.request,
+    terminal: {
+      sequence: Number(row.report_sequence),
+      reportSignature: String(row.report_signature),
+      stopProofSignature: String(row.stop_proof_signature),
     },
   };
 }
