@@ -505,7 +505,7 @@ def snapshot(n, query, pairs, hub, expected=None, lock=False):
 # comparison with local history; canonical CFD results are never created.
 AUTHORITY = r'''
 import {readFileSync} from 'node:fs';
-import {createClient,prepareProgressiveRemoteEvidence,analysisContentHash,validateProgressiveExecutionStopProof,validateProgressiveRemoteReport} from '@aerodb/db';
+import {createClient,prepareProgressiveRemoteEvidence,analysisContentHash,validateProgressiveExecutionStopProof,validateProgressiveRemoteReport,resolveProgressiveReportedPoint} from '@aerodb/db';
 import {sql as querySql} from 'drizzle-orm';
 import {pinExactGcsGeneration} from '@aerodb/core/gcs-exact-generation';
 import {installApiReportArchiveReader} from './src/progressive-report-archive-reader.ts';
@@ -517,11 +517,21 @@ const bucket=process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim();
 if(!bucket || process.env.AIRFOILFOAM_DEPLOYMENT_ROLE!=='hub') throw Error('hub required');
 const {db,sql}=createClient({max:1});
 const must=(v,s)=>{if(!v)throw Error(s)};
+const ownsReport=(report,job,h,sequence)=>report.executionId===job && report.solverId===h.solver_id &&
+ report.promiseId===h.promise_id && report.assignmentSignature===h.assignment_signature && report.sequence===sequence;
+const retainedMember=(report,job,sequence,signature,label)=>{
+ const member=verifiedProgressiveReportMember(report);
+ must(!requireGcsReports || member,label+' history is not durably archived in Google');
+ if(member) must(member.identity.sourceKind==='remote' && member.identity.memberKind==='report' &&
+  member.identity.executionId===job && member.identity.sequence===sequence && member.identity.signature===signature,
+  label+' archived report member changed');
+ return member;
+};
 await installApiReportArchiveReader();
 try {
  for(const [job,group] of Object.entries(groups)) {
   result[job]=[];
-  let terminal, resultHeader;
+  let terminal, terminalReport, terminalChecked, resultHeader;
   for(const entry of group[3]) {
    const h=entry.historicalRaw;
    validateProgressiveExecutionStopProof(entry.stop);
@@ -531,18 +541,18 @@ try {
      progressiveEvidence:{sequence:h.sequence,reportContentSignature:h.report_signature,pointContentSignature:h.point_content_signature}});
    must(source && source.envelope.contentSignature===h.assignment_signature,'signed owner changed');
    if(!terminal) {
-    const [stored]=await db.execute(querySql`SELECT sequence,content_signature,report FROM progressive_remote_reports
+    const [stored]=await db.execute(querySql`SELECT sim_job_id,sequence,content_signature,report FROM progressive_remote_reports
       WHERE sim_job_id=${job}::uuid ORDER BY sequence DESC LIMIT 1`);
-    must(stored && Number(stored.sequence)===entry.terminal.sequence && stored.content_signature===entry.terminal.signature,
+    must(stored && stored.sim_job_id===job && Number(stored.sequence)===entry.terminal.sequence && stored.content_signature===entry.terminal.signature,
       'terminal report owner changed');
     const resolved=await resolveStoredProgressiveReport(db,'remote',stored,job);
     const checked=validateProgressiveRemoteReport(resolved,source.envelope);
+    must(ownsReport(checked.report,job,h,entry.terminal.sequence),'terminal report owner changed');
     must(checked.contentSignature===stored.content_signature && checked.report.status.completed_cases===group[1],
       'terminal report bytes changed');
     validateProgressiveExecutionStopProof(checked.report.stopProof);
     must(checked.report.stopProof.job_id===job,'terminal stop owner changed');
-    const lastMember=verifiedProgressiveReportMember(resolved);
-    must(!requireGcsReports || lastMember,'terminal history is not durably archived in Google');
+    const lastMember=retainedMember(resolved,job,checked.report.sequence,checked.contentSignature,'terminal');
     if(lastMember) await verifyRetainedReportGeneration(lastMember.identity);
     if(requireGcsReports) {
      must(checked.report.result,'terminal result is unavailable');
@@ -550,11 +560,30 @@ try {
      resultHeader=header;
     }
     terminal={sequence:checked.report.sequence,signature:checked.contentSignature,stop:checked.report.stopProof};
+    terminalReport=resolved;
+    terminalChecked=checked;
    }
    must(analysisContentHash(terminal)===analysisContentHash(entry.terminal),'terminal report identity changed');
-   const member=verifiedProgressiveReportMember(source.report);
-   must(!requireGcsReports || member,'attempt history is not durably archived in Google');
-   if(member) await verifyRetainedReportGeneration(member.identity);
+   // Preparation returns a validated clone, which cannot carry the resolver's
+   // identity-based archive pin. Restore this exact stored report independently.
+   let resolved=terminalReport, checked=terminalChecked;
+   if(h.sequence!==terminal.sequence) {
+    const [stored]=await db.execute(querySql`SELECT sim_job_id,sequence,content_signature,report FROM progressive_remote_reports
+      WHERE sim_job_id=${job}::uuid AND sequence=${h.sequence}`);
+    must(stored && stored.sim_job_id===job && Number(stored.sequence)===h.sequence && stored.content_signature===h.report_signature,
+      'attempt report owner changed');
+    resolved=await resolveStoredProgressiveReport(db,'remote',stored,job);
+    checked=validateProgressiveRemoteReport(resolved,source.envelope);
+   }
+   must(ownsReport(checked.report,job,h,h.sequence) && checked.contentSignature===h.report_signature && checked.report.result,
+     'attempt report owner or bytes changed');
+   const projected=resolveProgressiveReportedPoint(checked.report.result,{alpha:entry.alpha,caseSlug:entry.case,
+     speed:source.envelope.request.speeds[0],chord:source.envelope.request.chord_lengths[0]});
+   must(projected.contentSignature===h.point_content_signature && source.contentSignature===h.point_content_signature &&
+     analysisContentHash(projected.point)===analysisContentHash(source.point) &&
+     analysisContentHash(projected.polar)===analysisContentHash(source.polar),'attempt report point changed');
+   const member=retainedMember(resolved,job,h.sequence,h.report_signature,'attempt');
+   if(member && resolved!==terminalReport) await verifyRetainedReportGeneration(member.identity);
    const f=pinExactGcsGeneration(client.bucket(bucket).file(h.object_key),h.generation),[m]=await f.getMetadata();
    const expected={'airfoilfoam-schema-version':'1',format:'tar+zstd','stored-sha256':h.stored_sha256,
     'stored-size':String(h.stored_bytes),'tar-sha256':h.tar_sha256,'tar-size':String(h.tar_bytes),
