@@ -18,6 +18,17 @@ progressive-polars work. They do not introduce a new access policy.
 - Local archive deletion requires verified remote custody and a fresh restore
   of the exact immutable archive generation. Missing or corrupt evidence stays
   retained; it is not replaced with invented data.
+- Fully disposable cancelled historical jobs must not leave local result or
+  history copies, including under submissions. Redundant result and continuation
+  JSON may be discarded only when complete semantic equivalence, including
+  force histories, is proven against the original Google-held reports/attempts.
+  Additional irreplaceable evidence blocks removal without separate verified
+  Google custody.
+- Ephemeral request, runtime, status, stop and working metadata of these jobs
+  may be discarded after the existing ownership/cancellation fences pass.
+  Server settings and credentials must never be transferred. Keep only the
+  existing permanent anti-replay fences and the small database removal receipt;
+  the transient hash-only recovery journal may be pruned after confirmed commit.
 
 The closed-assignment storage path must preserve these boundaries and the
 existing registered-worker ownership checks. New trust principals, anonymous
