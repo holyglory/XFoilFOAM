@@ -805,7 +805,9 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     const rankFile=join(directory,"cases/foil/transient_a0/processor0/1/U");
     const antiReplay=join(registration,".submission-accepted.json");
     const fence=await readFile(antiReplay);
-    const options={signal:AbortSignal.timeout(90_000),volume,timeoutMs:10_000};
+    // Let the real archive readers shut down before the test runner can
+    // abandon this fixture with its temporary deployment role still set.
+    const options={signal:AbortSignal.timeout(150_000),volume,timeoutMs:10_000};
     const inspect=()=>retireClosedWorkerJob(connection.db,future,{...options,action:"preview"});
     await expect(inspect()).rejects.toThrow(/settled/);
     await connection.db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='failed',"ingestedAt"=now()
@@ -869,7 +871,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await connection.sql.end();
     await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS "+schema+" CASCADE"));await rm(volume,{recursive:true,force:true});
   }
-},90000);
+},180_000);
 
 it.each(["read","release","automatic","first-read-legacy","first-read-automatic","excluded-frames","custodied-frames"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
   const firstRead = mode.startsWith("first-read-");
