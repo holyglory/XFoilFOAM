@@ -5325,7 +5325,8 @@ requires=["workspace"]
 timeout_seconds=1800
 # The transaction fence needs visibility across sessions in a private database.
 env={NODE_ENV="test"}
-command=["/bin/sh","scripts/dev/check-closed-retention.sh","retirement"]
+case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","retirement"]
+cases=[{id="native-0",args=["0"]},{id="native-1",args=["1"]},{id="native-2",args=["2"]}]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
 name="worker-report-native-reclamation"

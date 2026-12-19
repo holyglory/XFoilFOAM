@@ -47,9 +47,9 @@ def main(argv=None):
     url = test_cluster(env)
     check = env["DEVCOORDINATOR_CHECK_NAME"]
     arguments = sys.argv[1:] if argv is None else argv
-    if check == "engine-retention":
+    if check in {"engine-retention", "closed-job-file-verification"}:
         if len(arguments) != 1 or arguments[0] not in {"0", "1", "2"}:
-            raise RuntimeError("Engine retention requires one declared shard")
+            raise RuntimeError("Retention check requires one declared shard")
     elif arguments:
         raise RuntimeError("This retention check does not accept shard arguments")
     report = Path(env["DEVCOORDINATOR_DIAGNOSTICS_DIR"]) / "report.xml"
@@ -64,20 +64,23 @@ def main(argv=None):
         private = dict(env, PGDATABASE=name, DATABASE_URL=urlunsplit(url._replace(path="/" + name)))
         if sql(private, "SELECT current_database()") != name:
             raise RuntimeError("Retirement database identity changed")
-        for check in ("pg16", "locks"):
-            sql(private, Path(f"scripts/dev/postgres/{check}.sql").read_text())
+        for preflight in ("pg16", "locks"):
+            sql(private, Path(f"scripts/dev/postgres/{preflight}.sql").read_text())
         command = [
             sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",
             sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",
         ]
-        if check == "engine-retention":
+        if check in {"engine-retention", "closed-job-file-verification"}:
             private["PYTHONPATH"] = os.pathsep.join(filter(None, (
                 str(Path(__file__).resolve().parents[2]), private.get("PYTHONPATH", ""),
             )))
             command.extend([
+                "-p", "scripts.dev.retention_shard", "--closed-retention-shard", arguments[0], "-vv",
+            ])
+        if check == "engine-retention":
+            command.extend([
                 "tests/test_hz_processor_custody.py", "apps/sweeper/test/test_processor_working_file_probe.py",
-                "-k", "not cancelled_historical", "-p", "scripts.dev.retention_shard",
-                "--closed-retention-shard", arguments[0], "-vv",
+                "-k", "not cancelled_historical",
             ])
         elif check == "cancelled-historical-release":
             command.extend(["-k", "cancelled_historical"])

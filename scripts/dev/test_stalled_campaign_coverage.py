@@ -1311,14 +1311,15 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
 
     archive = {check["name"]: check for check in graphs["progressive-report-archive"]["check"]}
     closed = archive["closed-job-file-verification"]
-    assert closed["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "retirement"]
-    assert "cases" not in closed and "case_command" not in closed
+    assert closed["case_command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "retirement"]
+    assert "command" not in closed
+    assert closed["cases"] == [{"id": f"native-{index}", "args": [str(index)]} for index in range(3)]
     assert closed["env"] == {"NODE_ENV": "test"}
     runner = DRIVER.with_name("isolated-retirement.py").read_text()
-    assert 'if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py; fi' in DRIVER.with_name("check-closed-retention.sh").read_text()
+    assert 'if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared retirement shard required}"; fi' in DRIVER.with_name("check-closed-retention.sh").read_text()
     assert 'sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",' in runner
     assert 'sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",' in runner
-    assert 'for check in ("pg16", "locks")' in runner
+    assert 'for preflight in ("pg16", "locks")' in runner
     assert 'pg_read_all_stats' in runner and 'GRANT ' not in runner
     assert closed["timeout_seconds"] == 1800
     assert closed["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
@@ -1392,7 +1393,8 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
         patched.setattr(retirement_runner, "sql", database)
         patched.setattr(retirement_runner, "subprocess", SimpleNamespace(run=pytest_command))
         for name, arguments in [
-            ("engine-retention", [str(index)]) for index in range(3)
+            (name, [str(index)]) for name in ("engine-retention", "closed-job-file-verification")
+            for index in range(3)
         ] + [("cancelled-historical-release", [])]:
             environment["DEVCOORDINATOR_CHECK_NAME"] = name
             assert retirement_runner.main(arguments) == 0
@@ -1407,7 +1409,7 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
                 retirement_runner.main(arguments)
         assert len(statements) == before
     databases = [name for name, _, _ in commands]
-    assert len(set(databases)) == 4 and "aerodb" not in databases
+    assert len(set(databases)) == 7 and "aerodb" not in databases
     for name, url, command in commands:
         assert url.endswith("/" + name)
         assert command[:4] == [sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--"]
@@ -1417,9 +1419,13 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
         assert "apps/sweeper/test/test_processor_working_file_probe.py" in command
         assert command[command.index("-k") + 1] == "not cancelled_historical"
         assert command[command.index("--closed-retention-shard") + 1] == str(index)
-    assert commands[3][2][-4:] == ["-k", "cancelled_historical", "-o", "tmp_path_retention_policy=failed"]
-    assert len([query for _, query in statements if query.startswith("CREATE DATABASE ")]) == 4
-    assert len([query for _, query in statements if query.startswith("DROP DATABASE ")]) == 4
+    for index, (_, _, command) in enumerate(commands[3:6]):
+        assert "-k" not in command
+        assert "tests/test_hz_processor_custody.py" not in command
+        assert command[command.index("--closed-retention-shard") + 1] == str(index)
+    assert commands[6][2][-4:] == ["-k", "cancelled_historical", "-o", "tmp_path_retention_policy=failed"]
+    assert len([query for _, query in statements if query.startswith("CREATE DATABASE ")]) == 7
+    assert len([query for _, query in statements if query.startswith("DROP DATABASE ")]) == 7
 
     spec = importlib.util.spec_from_file_location("retention_shard", DRIVER.with_name("retention_shard.py"))
     partition = importlib.util.module_from_spec(spec)
