@@ -11050,3 +11050,87 @@ def test_cancelled_v1_terminal_failed_point_cli_cannot_mix_existing_modes():
         assert result.returncode == 2
         assert "cannot be combined" in result.stderr or "not allowed with argument" in result.stderr
         assert result.stdout == ""
+
+
+def _terminal_failed_history_projection(module):
+    import copy
+
+    job, points, proof = _terminal_failed_point_fixture(module, 0, 8)
+    point = points[0]
+    history = {"t": [0.0, 0.1], "cl": [0.1, 0.11], "cd": [0.02, 0.021],
+               "cm": [-0.01, -0.011], "samples": 2, "period_s": 0.1,
+               "window_start": 0.0, "window_end": 0.1, "retained_cycles": 1,
+               "shedding_freq_hz": 10.0, "source_start_time": 0.0}
+    frame = copy.deepcopy(module["MISSING_FRAME_TRACK"])
+    payload = {"failure_disposition": "hard_solver", "error": "terminal point interrupted after failure",
+               "force_history": history, "frame_track": frame}
+    attempt = proof["report"]["result"]["polars"][0]["attempts"][0]
+    attempt.update(cl=0.1, cd=0.02, cm=-0.01, failure_disposition="hard_solver",
+                   force_history=history, frame_track=frame)
+    point["attempt"] = {"projection": {
+        "aoaDeg": point["alpha"], "status": "failed", "source": "queued", "regime": "rans",
+        "cl": 0.1, "cd": 0.02, "cm": -0.01, "converged": False,
+        "methodKey": point["method"], "engineCaseSlug": point["case"],
+        "engineJobId": job,
+        "evidencePayload": payload,
+    }}
+    return job, points, proof, history, frame
+
+
+def test_cancelled_v1_terminal_failed_point_accepts_bounded_history_and_exact_missing_frame_marker():
+    import copy
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, proof, history, frame = _terminal_failed_history_projection(module)
+    assert module["validate_terminal_failed_report"](job, points, proof, 0, 8)
+    assert "force_history" not in module["terminal_failed_attempt_guard"]() or "force_history' IS NOT NULL" not in module["terminal_failed_attempt_guard"]()
+    with pytest.raises(ValueError, match="terminal frame marker"):
+        changed = copy.deepcopy(proof)
+        changed["report"]["result"]["polars"][0]["attempts"][0]["frame_track"] = {**frame, "frames": []}
+        module["validate_terminal_failed_report"](job, points, changed, 0, 8)
+    with pytest.raises(ValueError, match="terminal force history samples"):
+        changed = copy.deepcopy(proof)
+        changed["report"]["result"]["polars"][0]["attempts"][0]["force_history"]["cl"][0] = float("nan")
+        module["validate_terminal_failed_report"](job, points, changed, 0, 8)
+
+
+def test_cancelled_v1_terminal_failed_point_compares_both_normalized_host_projections():
+    import copy
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, proof, _history, _frame = _terminal_failed_history_projection(module)
+    worker = copy.deepcopy(proof)
+    worker["sourceKind"] = "worker"
+    worker["archiveIdentity"]["sourceKind"] = "worker"
+    hub = ["cancelled", 0, "promise", points, {}, proof]
+    worker_row = ["cancelled", 0, "promise", copy.deepcopy(points), {}, worker]
+    normalized = points[0]["attempt"]["projection"]
+    cloud = {"projections": [
+        {"sourceKind": "remote", "points": [{"case": points[0]["case"], "alpha": points[0]["alpha"],
+                                               "point": {"case_slug": points[0]["case"], "aoa_deg": points[0]["alpha"]},
+                                               "projection": normalized}]},
+        {"sourceKind": "worker", "points": [{"case": points[0]["case"], "alpha": points[0]["alpha"],
+                                               "point": {"case_slug": points[0]["case"], "aoa_deg": points[0]["alpha"]},
+                                               "projection": normalized}]},
+    ]}
+    module["compare_terminal_failed"](job, hub, worker_row, cloud)
+    changed = copy.deepcopy(cloud)
+    changed["projections"][1]["points"][0]["projection"]["evidencePayload"]["error"] = "changed"
+    with pytest.raises(ValueError, match="terminal normalized projection differs"):
+        module["compare_terminal_failed"](job, hub, worker_row, changed)
+
+
+def test_cancelled_v1_terminal_failed_point_reports_preview_and_apply_as_distinct_operations():
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    source = Path(__file__).parents[1].joinpath("scripts/deploy/retire-cancelled-delivered-hz.py").read_text()
+    assert "terminal-failed-point-" in source
+    assert '"operation": "apply" if apply else "preview"' in source
+    assert "FOR UPDATE OF j SKIP LOCKED" in module["locked_sql"](
+        [["e07a1045-dfa6-4b93-b06a-67498a801328", "a" * 64]], False, terminal_failed=True)

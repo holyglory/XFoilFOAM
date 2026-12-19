@@ -13,6 +13,7 @@ import collections
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,13 @@ DIAGNOSTIC_MAX_COPIES = 128
 DIAGNOSTIC_MAX_FIELDS = 64
 STAGE = ".retiring-" + RELEASE
 JOURNAL = STAGE + ".json"
+TERMINAL_HISTORY_MAX_SAMPLES = 2000
+TERMINAL_HISTORY_SOURCE_SAMPLE_CAP = 1_000_000
+MISSING_FRAME_TRACK = {"missing": True, "stationary": False, "periods_retained": None,
+                       "reason": "engine shipped no frame_track for a shedding URANS point"}
+TERMINAL_FORCE_HISTORY_KEYS = frozenset((
+    "t", "cl", "cd", "cm", "shedding_freq_hz", "samples", "period_s", "retained_cycles",
+    "window_start", "window_end", "source_start_time"))
 DIAGNOSTIC_POINT_FIELDS = frozenset("""solver_budget solver_active_seconds case_slug continuation_transient_subdir
     aoa_deg cl cd cm cl_cd cl_std cd_std cm_std unsteady converged final_residual iterations y_plus_avg y_plus_max
     n_cells first_order_fallback images strouhal video mean_images force_history frame_track urans_cycle_certificate
@@ -287,12 +295,11 @@ def terminal_failed_attempt_guard():
         AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND (
             a.status IS DISTINCT FROM 'failed' OR a.valid_for_polar IS NOT FALSE
             OR a.converged IS NOT FALSE OR a.engine_job_id IS DISTINCT FROM j.id::text
-            OR a.cl IS NOT NULL OR a.cd IS NOT NULL OR a.cm IS NOT NULL OR a.cl_cd IS NOT NULL
-            OR a.cl_std IS NOT NULL OR a.cd_std IS NOT NULL OR a.cm_std IS NOT NULL
-            OR a.strouhal IS NOT NULL OR a.evidence_payload->>'error' IS NULL
-            OR a.evidence_payload->>'force_history' IS NOT NULL
+            OR a.evidence_payload->>'error' IS NULL
             OR a.evidence_payload->>'steady_history' IS NOT NULL
-            OR a.evidence_payload->>'frame_track' IS NOT NULL
+            OR (a.evidence_payload->'frame_track' IS NOT NULL
+                AND a.evidence_payload->'frame_track' IS DISTINCT FROM
+                  '{"missing":true,"stationary":false,"periods_retained":null,"reason":"engine shipped no frame_track for a shedding URANS point"}'::jsonb)
             OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
             OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id)))"""
 
@@ -367,6 +374,76 @@ def terminal_failed_report_summary(proof):
             "reportSha256": archive.get("reportSha256"), "reportByteSize": archive.get("reportByteSize")}
 
 
+def _finite_terminal_number(value):
+    return type(value) in (int, float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _validate_terminal_force_history(history):
+    require(type(history) is dict and set(history) <= TERMINAL_FORCE_HISTORY_KEYS,
+            "terminal force history keys")
+    for key in ("t", "cl", "cd", "cm"):
+        require(type(history.get(key)) is list and 0 < len(history[key]) <= TERMINAL_HISTORY_MAX_SAMPLES
+                and all(_finite_terminal_number(value) for value in history[key]),
+                "terminal force history samples")
+    length = len(history["t"])
+    require(all(len(history[key]) == length for key in ("cl", "cd", "cm"))
+            and all(history["t"][index + 1] > history["t"][index] for index in range(length - 1)),
+            "terminal force history alignment")
+    for key, value in history.items():
+        if key in ("t", "cl", "cd", "cm"):
+            continue
+        if key == "samples":
+            require(type(value) is int and 0 < value <= TERMINAL_HISTORY_SOURCE_SAMPLE_CAP
+                    and value >= length, "terminal force history sample count")
+        elif value is not None:
+            require(_finite_terminal_number(value) and value >= 0, "terminal force history scalar")
+
+
+def _validate_terminal_point_shape(attempt):
+    require(type(attempt) is dict, "terminal failed point")
+    for key in ("solver_active_seconds", "cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std",
+                "strouhal", "final_residual", "y_plus_avg", "y_plus_max", "n_cells"):
+        if attempt.get(key) is not None:
+            require(_finite_terminal_number(attempt[key]), "terminal failed point numeric field")
+    history = attempt.get("force_history")
+    if history is not None:
+        _validate_terminal_force_history(history)
+    frame = attempt.get("frame_track")
+    require(frame is None or (type(frame) is dict and frame == MISSING_FRAME_TRACK),
+            "terminal frame marker")
+    require(not attempt.get("images") and not attempt.get("mean_images") and not attempt.get("video"),
+            "terminal point has output or media")
+
+
+def _compare_terminal_db_projection(attempt, point):
+    stored = point.get("attempt", {}).get("projection") if type(point.get("attempt")) is dict else None
+    if stored is None:
+        return
+    require(type(stored) is dict and type(stored.get("evidencePayload")) is dict,
+            "terminal attempt projection missing")
+    fields = {"aoa_deg": "aoaDeg", "status": "status", "source": "source", "regime": "regime",
+              "cl": "cl", "cd": "cd", "cm": "cm", "cl_cd": "clCd", "cl_std": "clStd",
+              "cd_std": "cdStd", "cm_std": "cmStd", "stalled": "stalled", "unsteady": "unsteady",
+              "converged": "converged", "final_residual": "finalResidual", "iterations": "iterations",
+              "y_plus_avg": "yPlusAvg", "y_plus_max": "yPlusMax", "n_cells": "nCells",
+              "first_order_fallback": "firstOrderFallback", "strouhal": "strouhal",
+              "method_key": "methodKey", "engine_case_slug": "engineCaseSlug"}
+    for source_key, stored_key in fields.items():
+        if source_key in attempt:
+            require(same_json(attempt[source_key], stored.get(stored_key)),
+                    "terminal original projection differs")
+    payload = stored["evidencePayload"]
+    if "force_history" in attempt:
+        require(same_json(attempt["force_history"], payload.get("force_history")),
+                "terminal force history projection differs")
+    if "frame_track" in attempt:
+        require(same_json(attempt["frame_track"], payload.get("frame_track")),
+                "terminal frame projection differs")
+    for key in ("failure_disposition", "error", "fidelity", "continuation_transient_subdir"):
+        if key in attempt and key in payload:
+            require(same_json(attempt[key], payload[key]), "terminal payload projection differs")
+
+
 def validate_terminal_failed_report(job, points, proof, completed, total):
     """Bind a cancelled job to its full latest report before local retirement."""
     require(type(proof) is dict and proof.get("acknowledged") is True
@@ -406,17 +483,38 @@ def validate_terminal_failed_report(job, points, proof, completed, total):
         require(key in expected and key not in seen and attempt["method_key"] == expected[key]["method"],
                 "terminal report point identity")
         seen.add(key)
-        require(not attempt.get("images") and not attempt.get("mean_images") and not attempt.get("video")
-                and all(attempt.get(name) is None for name in (
-                    "cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std", "strouhal",
-                    "force_history", "steady_history", "frame_track", "urans_cycle_certificate",
-                    "aperiodic_mean_certificate", "no_shedding_certificate", "rans_hold_certificate")),
-                "terminal point has output or media")
+        _validate_terminal_point_shape(attempt)
+        _compare_terminal_db_projection(attempt, expected[key])
     require(seen == set(expected), "terminal report point membership")
     return terminal_failed_report_summary(proof)
 
 
-def compare_terminal_failed(job, hub, worker):
+def compare_terminal_failed_projections(job, hub, worker, cloud):
+    entries = cloud.get("projections") if type(cloud) is dict else None
+    require(type(entries) is list and len(entries) == 2
+            and {entry.get("sourceKind") for entry in entries} == {"remote", "worker"},
+            "terminal normalized projections missing")
+    db_points = {"remote": {(p["case"], p["alpha"]): p for p in hub[3]},
+                 "worker": {(p["case"], p["alpha"]): p for p in worker[3]}}
+    normalized = []
+    for entry in sorted(entries, key=lambda value: value["sourceKind"]):
+        expected = db_points[entry["sourceKind"]]
+        reported = {(p["case"], p["alpha"]): p for p in entry.get("points", [])}
+        require(set(reported) == set(expected), "terminal normalized projection membership")
+        for key, item in reported.items():
+            projection = item.get("projection")
+            stored = expected[key].get("attempt", {}).get("projection")
+            require(type(projection) is dict and type(stored) is dict
+                    and set(stored) <= set(projection)
+                    and all(same_json(stored[name], projection[name]) for name in stored),
+                    "terminal normalized projection differs")
+            require(projection.get("engineJobId") == job and projection.get("engineCaseSlug") == key[0]
+                    and projection.get("aoaDeg") == key[1], "terminal normalized projection identity")
+        normalized.append(entry["points"])
+    require(same_json(normalized[0], normalized[1]), "terminal normalized host projections differ")
+
+
+def compare_terminal_failed(job, hub, worker, cloud=None):
     """Require both hosts to expose the same latest cancelled report identity."""
     require(len(hub) > 5 and len(worker) > 5 and hub[5] and worker[5],
             "terminal report missing")
@@ -427,6 +525,8 @@ def compare_terminal_failed(job, hub, worker):
             and same_json(left["report"], right["report"]), "terminal report differs between hosts")
     require(left["sourceKind"] == "remote" and right["sourceKind"] == "worker",
             "terminal report source differs")
+    if cloud is not None:
+        compare_terminal_failed_projections(job, hub, worker, cloud)
     summary = terminal_failed_report_summary(left)
     return {"hub": summary, "worker": terminal_failed_report_summary(right),
             "sequence": left["sequence"], "contentSignature": left["contentSignature"],
@@ -523,10 +623,11 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, te
         ORDER BY j.id FOR UPDATE OF j SKIP LOCKED"""
 
 
-def points_sql(pairs, hub):
+def points_sql(pairs, hub, terminal_failed=False):
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
+    attempt_projection = ", 'attempt'," + diagnostic_attempt_json("a") if terminal_failed else ""
     if hub:
-        return prefix + """
+        return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object(
             'id',a.id,'remote',r.remote_result_attempt_id,'rid',r.remote_result_id,'seq',r.sequence,
             'point',r.point_content_signature,'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
@@ -536,7 +637,7 @@ def points_sql(pairs, hub):
             'manifest',u.manifest_sha256,'manifestSize',u.manifest_byte_size,'members',u.bundled_file_count,
             'history',CASE WHEN h.id IS NULL THEN NULL ELSE jsonb_build_object(
                 'bucket',h.bucket,'key',h.object_key,'generation',h.generation,'crc',h.crc32c,
-                'size',h.stored_byte_size,'sha',h.stored_sha256) END)
+                'size',h.stored_byte_size,'sha',h.stored_sha256) END{attempt_projection})
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_remote_evidence_receipts r ON r.sim_job_id=c.id AND r.result_attempt_id=a.id
         JOIN progressive_remote_dispatches d ON d.sim_job_id=c.id
@@ -556,13 +657,13 @@ def points_sql(pairs, hub):
             AND ((h.verified_at IS NOT NULL AND h.sim_job_id=a.sim_job_id) OR
                  (a.evidence_archive_id IS NULL AND COALESCE(a.evidence_payload->>'force_history',
                      a.evidence_payload->>'steady_history') IS NULL AND (a.evidence_payload->>'frame_track' IS NULL
-                     OR a.evidence_payload#>>'{frame_track,missing}'='true')))
+                     OR a.evidence_payload#>>'{{frame_track,missing}}'='true')))
         ORDER BY a.sim_job_id,a.id FOR SHARE OF a,u,s,b NOWAIT"""
-    return prefix + """
+    return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'rid',a.result_id,'seq',h.sequence,
             'point',h.point_content_signature,'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
             'id',h.receipt->>'resultAttemptId','upload',l.brokered_upload_id,
-            'receipt',l.receipt->'receipt','hmac',l.receipt->>'receiptHmac')
+            'receipt',l.receipt->'receipt','hmac',l.receipt->>'receiptHmac'{attempt_projection})
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_archive_receipts l ON l.sim_job_id=c.id AND l.point_content_signature=h.point_content_signature
@@ -570,7 +671,7 @@ def points_sql(pairs, hub):
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence=h.sequence
         WHERE t.completed_at IS NOT NULL AND h.delivered_at IS NOT NULL AND l.received_at IS NOT NULL
             AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
-            AND w.content_signature=l.receipt#>>'{receipt,source,progressiveEvidence,reportContentSignature}'
+            AND w.content_signature=l.receipt#>>'{{receipt,source,progressiveEvidence,reportContentSignature}}'
         ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h,l,t NOWAIT"""
 
 
@@ -801,7 +902,7 @@ def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=Non
             held[j] = "hub-owner" if hub else "worker-owner"
     selected = [p for p in pairs if p[0] in ready]
     if selected:
-        for line in query(points_sql(selected, hub)):
+        for line in query(points_sql(selected, hub, terminal_failed=terminal_failed)):
             job, item = line.split("|", 1)
             ready[job][3].append(json.loads(item))
         expected = lambda job: ready[job][1] + (1 if terminal_failed else 0)
@@ -980,6 +1081,8 @@ console.log(JSON.stringify(output));
 TERMINAL_REPORT_CLOUD = r"""
 import {visitVerifiedSignedReportArchive,reportTextIdentity} from "@aerodb/db/progressive-report-archive";
 import {validateProgressiveRemoteReport} from "@aerodb/db/progressive-remote-report";
+import {progressiveReportedPointSources} from "@aerodb/db/progressive-remote-report";
+import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-point-projection";
 import {Storage} from "@google-cloud/storage";
 import {readFileSync} from "node:fs";
 const groups=JSON.parse(readFileSync(0,"utf8"));
@@ -989,7 +1092,7 @@ if(!bucket || process.env.AIRFOILFOAM_DEPLOYMENT_ROLE==="remote-solver") process
 const output={};
 function check(ok,reason){if(!ok)throw Error(reason);}
 for(const [id,proofs] of Object.entries(groups)) {
-  output[id]={checked:0,bytes:0};
+  output[id]={checked:0,bytes:0,projections:[]};
   for(const x of proofs) {
     try {
       const a=x.archiveIdentity;
@@ -1014,6 +1117,11 @@ for(const [id,proofs] of Object.entries(groups)) {
         original=report;
       },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
       check(original!==null,"missing");
+      const points=progressiveReportedPointSources(original.result);
+      output[id].projections.push({sourceKind:x.sourceKind,points:points.map(source=>({
+        case:source.point.case_slug,alpha:source.point.aoa_deg,point:source.point,
+        projection:progressiveRemotePointProjection({...source,envelope:x.envelope,report:original}),
+      }))});
       output[id].checked++;
       output[id].bytes+=a.storedByteSize;
     } catch(e) {
@@ -1535,6 +1643,10 @@ def compare(job, hub, worker, query=None):
         p = points[key]
         require("hmac" not in p and all(p[k] == local[k] for k in (
             "upload", "seq", "id", "remote", "rid", "method", "point")), "attempt identity")
+        if "attempt" in p or "attempt" in local:
+            require(type(p.get("attempt")) is dict and type(local.get("attempt")) is dict
+                    and same_json(p["attempt"], local["attempt"]),
+                    "terminal attempt projection differs between hosts")
         r = local["receipt"]
         canonical, remote, source = r["canonical"], r["remote"], r["source"]
         require(r["kind"] == "hub-progressive-evidence-custody" and r["brokeredUploadId"] == p["upload"]
@@ -2627,11 +2739,13 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
                 continue
             try:
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
-                terminal = compare_terminal_failed(job, hub[job], worker[job]) if terminal_failed else None
                 if terminal_failed:
                     terminal_cloud = terminal_cloud_check({job: [hub[job][5], worker[job][5]]})
                     require(job in terminal_cloud and not terminal_cloud[job].get("error")
                             and terminal_cloud[job].get("checked", 0) == 2, "terminal report cloud unavailable")
+                    terminal = compare_terminal_failed(job, hub[job], worker[job], terminal_cloud[job])
+                else:
+                    terminal = None
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job],
                                 terminal_cloud.get(job) if terminal_failed else None])
                 points = compare(job, hub[job], worker[job], query)
@@ -2654,7 +2768,10 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
             for job, item in good.items():
                 confirm_retirement(VOLUME, job, item)
     after = os.statvfs(VOLUME)
-    print(encode({"ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
+    print(encode({"mode": (("terminal-failed-point-" + ("apply" if apply else "preview"))
+                           if terminal_failed else ("discard" if apply else "preview")),
+                  "operation": "apply" if apply else "preview",
+                  "ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
                   "held": held, "diagnostics": diagnostics, "free": after.f_bavail * after.f_frsize,
                   "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}), flush=True)
 
@@ -2687,6 +2804,9 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False, terminal
         out["objects"] = sum(cloud[j]["checked"] for j in out["ok"])
         if terminal_failed:
             out["terminalReportObjects"] = sum(terminal_cloud[j]["checked"] for j in out["ok"])
+        out["operation"] = "apply" if plans is not None else "preview"
+        if terminal_failed:
+            out["mode"] = "terminal-failed-point-" + out["operation"]
         return out
     finally:
         query("ROLLBACK")
@@ -2745,8 +2865,9 @@ def controller():
             groups.append(group)
             print(encode(group), flush=True)
     ready = {j: x for group in groups for j, x in group["ok"].items()}
-    print(encode({"count": len(ready),
-                  "mode": ("terminal-failed-point" if terminal_failed else
+    operation = "apply" if plans is not None else "preview"
+    print(encode({"count": len(ready), "operation": operation,
+                  "mode": (("terminal-failed-point-" + operation) if terminal_failed else
                            ("discard" if plans is not None else "preview")),
                   "sha": digest([[j, s, ready[j][0]] for j, s in pairs if j in ready])}), flush=True)
 
