@@ -17,7 +17,7 @@ import re
 import shutil
 import stat
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -542,7 +542,7 @@ def _restored_extra(entry, path, st, copies):
         return (st.st_size, digest.hexdigest()) in identities
 
 
-def _entries(root, *, detached=False, copies=None, content=False):
+def _entries(root, *, detached=False, copies=None, content=False, snapshot=None):
     """Pin each inode. Directory times change during the removal of its children."""
     device = root.lstat().st_dev
     stack = [(root, "")]
@@ -583,6 +583,8 @@ def _entries(root, *, detached=False, copies=None, content=False):
                                     "unidentified job output")
                     key.extend([st.st_size, st.st_mtime_ns, st.st_ctime_ns])
                     if content and stat.S_ISREG(st.st_mode):
+                        if snapshot is not None:
+                            snapshot.add(hashlib.sha256(_encode(key)).digest())
                         with os.fdopen(os.open(child.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
                             held = os.fstat(stream.fileno())
                             require(os.path.samestat(held, st) and held.st_size == st.st_size, "sealed file changed")
@@ -594,7 +596,10 @@ def _entries(root, *, detached=False, copies=None, content=False):
                         key.append(digest)
                     files += 1
                 require(len(fingerprints) < _MAX_ENTRIES, "working tree exceeds retirement limit")
-                fingerprints.add(hashlib.sha256(_encode(key)).digest())
+                fingerprint = hashlib.sha256(_encode(key)).digest()
+                fingerprints.add(fingerprint)
+                if snapshot is not None and not (content and stat.S_ISREG(st.st_mode)):
+                    snapshot.add(fingerprint)
                 allocated += st.st_blocks * 512
     return fingerprints, files, allocated + root.lstat().st_blocks * 512
 
@@ -714,7 +719,26 @@ def _finish(root, staged, journal, packet, fence):
             "allocatedBytes": packet["allocatedBytes"], "status": "removed"}
 
 
-def retire(volume, packet):
+@contextmanager
+def _detach_gate(plan):
+    """Keep the native owner locks across both sides of the short SQL fence."""
+    require(_SHA.fullmatch(plan), "invalid detachment digest")
+    suffix = b' ' + plan.encode('ascii') + b'\n'
+    with os.fdopen(3, 'r+b', buffering=0) as channel:
+        def exchange(stage, reply):
+            message = stage + suffix
+            require(channel.write(message) == len(message) and
+                    channel.readline(96) == reply + suffix, "missing retirement authorization")
+        exchange(b'ready', b'detach')
+        # A long inventory check can outlast the live database session.
+        # Require a fresh reply from the controller before publishing intent.
+        yield lambda: exchange(b'verified', b'rename')
+        # A lost commit reply leaves the durable journal and renamed tree for
+        # the existing recovery path. Nothing may be unlinked before commit.
+        exchange(b'detached', b'finish')
+
+
+def retire(volume, packet, *, gate=None):
     job = packet["job"]
     action = packet["action"]
     plan = packet.get("plan")
@@ -741,6 +765,11 @@ def retire(volume, packet):
             # Never initiate a detach on recovery. A pre-detach interruption
             # requires a fresh authenticated preview, including remote restores.
             require(not os.path.lexists(root), "retirement requires fresh verification")
+            if gate:
+                with gate(plan) as confirm:
+                    require(not os.path.lexists(root) and _fence(submission, job, allowed) == fence,
+                            "recovery owner changed")
+                    confirm()
             return _finish(root, staged, journal, packet, fence)
         allowed_root = _ROOT | {".stripped.json"} if packet.get("kind") == "legacy-closed-rans-retirement" else _ROOT
         require(root.resolve(strict=True) == root and root.is_dir() and set(os.listdir(root)) <= allowed_root,
@@ -748,7 +777,8 @@ def retire(volume, packet):
         with named_owner(root, owner, True), _lock(root / ".publication.lock"):
             copies = _scientific(root, packet)
             content = bool(copies and copies.get("vtkContentSealed"))
-            records, files, size = _entries(root, copies=copies, content=content)
+            snapshot = set() if gate else None
+            records, files, size = _entries(root, copies=copies, content=content, snapshot=snapshot)
             if copies and "mediaAuthority" in copies:
                 records.add(copies["mediaAuthority"])
             result, body = _seal(job, owner, authority, fence, files, size, records, content=content)
@@ -761,9 +791,22 @@ def retire(volume, packet):
             if action == "preview":
                 return result
             require(plan == result["plan"], "working files changed after verification")
-            if not published:
-                _publish_journal(journal, body)
-            _detach(root, staged)
+            with gate(plan) if gate else nullcontext() as confirm:
+                if gate:
+                    # Check all names, inode identities, modes, link targets,
+                    # sizes and nanosecond times again after acquiring the
+                    # database locks. _finish repeats the full sealed proof.
+                    require(inode(root) == owner["job"] and inode(root.parent) == owner["jobs"]
+                            and inode(root / ".execute.lock") == owner["lock"]
+                            and _fence(submission, job, allowed) == fence
+                            and _entries(root, detached=True) == (snapshot, files, size),
+                            "working files changed while waiting for retirement")
+                    if published:
+                        _read_journal(journal, plan, job, owner, authority, fence)
+                    confirm()
+                if not published:
+                    _publish_journal(journal, body)
+                _detach(root, staged)
             return _finish(root, staged, journal, {**packet, "files": files, "allocatedBytes": size}, fence)
 
 
@@ -1057,12 +1100,18 @@ def main():
         raw = sys.stdin.buffer.read(4 * 1024**2 + 1)
         require(len(raw) <= 4 * 1024**2, "oversized retirement packet")
         packet = json.loads(raw)
-        operation = (
-            _cancelled_batch if packet["action"] == "cancelled-before-start" else
-            _started_cancelled_batch if packet["action"] == "cancelled-zero-output" else
-            retire
-        )
-        response = {"result": operation(Path(sys.argv[1]), packet)}
+        if packet.get("protocol") == "fenced-detach-v1":
+            # An older peer sees no outer action and cannot unlink by mistake.
+            inner = packet["packet"]
+            require(inner["action"] in ("apply", "recover"), "invalid detachment request")
+            response = {"result": retire(Path(sys.argv[1]), inner, gate=_detach_gate)}
+        else:
+            operation = (
+                _cancelled_batch if packet["action"] == "cancelled-before-start" else
+                _started_cancelled_batch if packet["action"] == "cancelled-zero-output" else
+                retire
+            )
+            response = {"result": operation(Path(sys.argv[1]), packet)}
     except JobRetentionRefused as exc:
         response = {"refused": str(exc)[:180]}
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:

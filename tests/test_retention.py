@@ -7051,6 +7051,50 @@ def test_worker_retirement_cancelled_partial_holds_incomplete_evidence(worker_re
     assert state.other.read_bytes() == b"another execution"
 
 
+@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True, "selected": True},
+                                                  {"cancelledPartial": 3}], indirect=True)
+@pytest.mark.parametrize("fault", ["lock-refused", "changed-file", "lost-authorization", "lost-commit"])
+def test_worker_retirement_does_not_unlink_before_fence_commit(worker_retirement_job, fault):
+    from contextlib import contextmanager
+
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    planned = state.call()["result"]
+    packet = {**state.packet, **planned, "action": "apply"}
+    detached = state.fence / ".retiring"
+    journal = state.fence / ".retirement-intent"
+
+    @contextmanager
+    def interrupt(plan):
+        assert plan == planned["plan"] and state.root.is_dir()
+        if fault == "lock-refused":
+            raise InterruptedError()
+        if fault == "changed-file":
+            (state.root / "late-file").write_bytes(b"additional evidence")
+        def confirm():
+            assert fault in ("lost-authorization", "lost-commit")
+            if fault == "lost-authorization":
+                raise InterruptedError()
+        yield confirm
+        assert fault == "lost-commit" and not state.root.exists()
+        assert detached.is_dir() and journal.is_file()
+        raise InterruptedError()
+
+    with pytest.raises((InterruptedError, state.retirement.JobRetentionRefused)):
+        state.retirement.retire(state.volume, packet, gate=interrupt)
+    if fault == "lost-commit":
+        assert journal.is_file() and detached.is_dir()
+        assert _retention_snapshot(detached) == before
+        assert state.call({**packet, "action": "recover"})["result"] == {**planned, "status": "removed"}
+        assert not journal.exists() and not detached.exists()
+    else:
+        assert state.root.is_dir() and not detached.exists() and not journal.exists()
+        if fault == "changed-file":
+            assert (state.root / "late-file").read_bytes() == b"additional evidence"
+        else:
+            assert _retention_snapshot(state.root) == before
+
+
 @pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",
     pytest.param({"angle": 0.125, "wireAngle": "0.125"}, id="fractional-angle"),
     pytest.param({"angle": 1e-6, "wireAngle": "0.000001"}, id="decimal-angle"),

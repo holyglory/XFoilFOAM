@@ -10,11 +10,14 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, sys.argv[-2])
-from airfoilfoam.worker_retirement import _media_authority
+from airfoilfoam.worker_retirement import _media_authority, _detach_gate
 
 volume = Path(sys.argv[-1])
 try:
     packet = json.loads(sys.stdin.buffer.read(4 * 1024**2 + 1))
+    gated = packet.get("protocol") == "fenced-detach-v1"
+    if gated:
+        packet = packet["packet"]
     expected = json.loads((volume / "retirement-science.json").read_text())
     sources = expected["sources"]
     source = sources[0]
@@ -44,9 +47,13 @@ try:
     with (volume / "retirement-packets.jsonl").open("a") as out:
         out.write(json.dumps(packet) + "\n")
     if packet["action"] != "preview":
+        assert gated
         assert packet["plan"] == expected["retirementPlan"]
         if (volume / "retirement-fail-apply").exists():
             raise RuntimeError("injected interruption before local removal")
+        with _detach_gate(packet["plan"]) as confirm:
+            assert all((volume / item["path"]).is_file() for item in [*sources, *selected])
+            confirm()
         for original in [*sources, *selected]:
             (volume / original["path"]).unlink()
     print(json.dumps({"result": {"version": 1, "job": packet["job"], "status": "planned" if packet["action"] == "preview" else "removed",

@@ -852,7 +852,47 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     await expect(finish(planned.plan)).rejects.toThrow(/settled/);
     await connection.db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=now() WHERE sim_job_id=${future}::uuid`);
     expect(await readFile(rankFile,"utf8")).toBe("rank-local field");
-    expect(await finish(planned.plan)).toEqual({...planned,status:"removed"});
+    // The verified native process keeps the file locks throughout. Another
+    // database session can write before and after the atomic rename, even
+    // when the process has not finished deleting the detached directory.
+    const observer = open();
+    const beforePython = process.env.AIRFOILFOAM_RETENTION_PYTHON;
+    const observerScript = join(rootPath,"apps/sweeper/test-support/observe-retirement-fence.py");
+    const wrapper = join(volume,"observe-peer");
+    const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
+    await writeFile(wrapper, `#!/bin/sh
+case "$3" in
+  *airfoilfoam.worker_retirement*) exec ${quote(python)} -IB ${quote(observerScript)} "$@" ;;
+  *) exec ${quote(python)} "$@" ;;
+esac
+`, {mode:0o700});
+    process.env.AIRFOILFOAM_RETENTION_PYTHON = wrapper;
+    const applied = finish(planned.plan);
+    const ended = applied.then(() => { throw Error("peer finished before lock probe"); });
+    const phases = ["verified","detaching","unlinking"];
+    try {
+      for (const phase of phases) {
+        const marker = join(volume,phase);
+        const until = Date.now()+60_000;
+        while (!existsSync(marker)) {
+          if (Date.now() > until) throw Error("retirement peer missed " + phase);
+          await Promise.race([ended, new Promise(resolve => setTimeout(resolve,25))]);
+        }
+        const witness = await observer.db.execute(sql`SELECT id FROM sim_jobs
+          WHERE id=${future}::uuid FOR UPDATE SKIP LOCKED`);
+        expect(witness.length,phase).toBe(phase === "detaching" ? 0 : 1);
+        expect(existsSync(directory)).toBe(phase !== "unlinking");
+        expect(existsSync(join(registration,".retiring"))).toBe(phase === "unlinking");
+        await writeFile(marker+".continue","");
+      }
+      expect(await applied).toEqual({...planned,status:"removed"});
+    } finally {
+      if (beforePython === undefined) delete process.env.AIRFOILFOAM_RETENTION_PYTHON;
+      else process.env.AIRFOILFOAM_RETENTION_PYTHON = beforePython;
+      for (const phase of phases) await writeFile(join(volume,phase+".continue"),"");
+      await ended.catch(() => {});
+      await observer.sql.end();
+    }
     expect(existsSync(directory)).toBe(false);
     expect(existsSync(join(registration,".retiring"))).toBe(false);
     expect(existsSync(join(registration,".retirement-intent"))).toBe(false);
@@ -1514,7 +1554,10 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
           sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${p.attempt},${`jobs/${job}/${image.path}`},
           'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${p.remote.manifestSha256},${scale})`);
     }
-    const opts = {volume,timeoutMs:10000,signal:AbortSignal.timeout(180000)};
+    // Each invocation is a separate operator call. A deliberate failure or
+    // earlier transfer wave must not consume the next call's abort signal.
+    // The test itself still has its own wall-clock deadline.
+    const opts = {volume,timeoutMs:10000,get signal() { return AbortSignal.timeout(180000); }};
     const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
     const original = await snapshot();
     for (const [bad,restore] of [
