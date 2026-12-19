@@ -11325,8 +11325,29 @@ console.log(JSON.stringify(projectSignedProgressivePoint(input.point,
         module["validate_terminal_failed_report"](job, points, compact, 0, 8)
 
 
+def _terminal_failed_deployed_status(job, cpu_held=4, active_solver=None):
+    requested = {"family": "openfoam", "version": "2606", "distribution": "opencfd",
+                 "numerics_revision": "2", "adapter_contract_version": 1}
+    return {"phase": "cancelled", "state": "cancelled", "engine": {**requested,
+        "build_id": "hz-march-checkpoint-05399527-20261112T214508Z", "architecture": "x86_64",
+        "image_digest": None, "binary_sha256": "36b5e8b213ab5b968cd94bbbf464ea9681619192fe71550cfbd4bdb678108f6e",
+        "package_sha256": "aa20712a33e41ad7cbe5ee895355aedd7fcbdaf456ae1d4f33db3135827bc07d",
+        "source_revision": "0539952782d6f631a5e19961ae31bac03ca5d017",
+        "application_source_sha256": "a4daec8cef8624e02de349b1c9948ce7d65a49b1348f1a95d11d38e08b62d895"},
+        "job_id": job, "task_id": "isolated-cancelled-task", "queued_at": "2026-11-12T21:40:00Z",
+        "started_at": "2026-11-12T21:41:00Z", "updated_at": "2026-11-12T21:45:00Z",
+        "active_pids": [], "total_cases": 8, "active_solver": active_solver, "active_aoa_deg": -5,
+        "execution_pool": "openfoam-opencfd-2606-numerics-2", "completed_cases": 0,
+        "cpu_tokens_held": cpu_held, "active_case_slug": "c1_u90/a0",
+        "last_progress_at": "2026-11-12T21:44:00Z", "phase_started_at": "2026-11-12T21:45:00Z",
+        "requested_engine": requested, "cpu_tokens_waiting": 0, "failure_disposition": None,
+        "solver_budget_error": None, "mesh_recovery_version": 3,
+        "requested_execution_pool": "openfoam-opencfd-2606-numerics-2", "continuation_failure_kind": None,
+        "message": "isolated cancellation after interrupted failed attempt"}
+
+
 @contextlib.contextmanager
-def _terminal_failed_zero_count_peer(sql, tmp_path):
+def _terminal_failed_zero_count_peer(sql, tmp_path, status_shape=None):
     import copy
     import re
     import runpy
@@ -11335,8 +11356,13 @@ def _terminal_failed_zero_count_peer(sql, tmp_path):
 
     m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
     job, points, proof, full = _terminal_failed_compact_fixture(m)
+    if status_shape is not None:
+        full["status"] = {**_terminal_failed_deployed_status(job, *status_shape),
+                          "solver_budget_progress": None, "scheduling": None}
     p = points[0]
     root, sub = _terminal_failed_workspace(tmp_path, m, p, job)
+    if status_shape is not None:
+        _write_json(root / "status.json", full["status"])
     folder = root / "cases" / p["case"] / "a0/evidence"
     local = json.loads((root / "result.json").read_text())
     full["result"]["polars"][0]["attempts"][0].update(local["polars"][0]["attempts"][0])
@@ -11498,11 +11524,13 @@ console.log(JSON.stringify({signature:analysisContentHash(report),text:JSON.stri
             sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
 
 
+@pytest.mark.parametrize("status_shape", [None, (2, None), (2, "rhoPimpleFoam"), (4, None), (4, "rhoPimpleFoam")],
+                         ids=["legacy", "two-idle", "two-stale-solver", "four-idle", "four-stale-solver"])
 def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_confirmation(
-        obsolete_attempt_database, tmp_path, monkeypatch, capsys):
+        obsolete_attempt_database, tmp_path, monkeypatch, capsys, status_shape):
     import copy
 
-    with _terminal_failed_zero_count_peer(obsolete_attempt_database, tmp_path) as peer:
+    with _terminal_failed_zero_count_peer(obsolete_attempt_database, tmp_path, status_shape) as peer:
         m, job = peer["module"], peer["data"]["job"]
         snapshots = []
         for hub in (True, False):
@@ -11511,6 +11539,7 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
                 assert ordinary == {} and held == {job: "hub-owner" if hub else "worker-owner"}
                 ready, held = m["snapshot"](query, peer["pairs"], hub, terminal_failed=True)
                 assert not held and ready[job][1] == 0 and len(ready[job][3]) == 1
+                assert m["same_diagnostic_body"](peer["full"], ready[job][5]["report"], query)
                 snapshots.append(ready[job])
             for change in (
                 "DELETE FROM result_attempts",
@@ -11531,6 +11560,9 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
             for kind, row in zip(("remote", "worker"), snapshots)]}
         for row in snapshots:
             m["validate_terminal_failed_report"](job, row[3], row[5], 0, 8, full_report=peer["full"])
+            if status_shape is not None:
+                assert row[5]["report"]["status"]["active_solver"] == status_shape[1]
+                assert row[5]["report"]["status"]["cpu_tokens_held"] == status_shape[0]
         m["compare_terminal_failed"](job, hub_row, worker_row, cloud)
         for fault in ("id", "remote", "case", "alpha", "attempt"):
             changed = copy.deepcopy(worker_row)
@@ -11545,6 +11577,14 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         kwargs = {"terminal_failed_proof": worker_row[5], "terminal_failed_full_report": peer["full"]}
         args = (tmp_path, job, "cancelled", points, m["digest"]([hub_row, worker_row, cloud]), set(), lambda: True)
         before = (peer["root"] / "status.json").read_bytes()
+        active_status = json.loads(before)
+        active_status["active_pids"] = [12345]
+        _write_json(peer["root"] / "status.json", active_status)
+        with pytest.raises(ValueError, match="unsettled engine"):
+            m["retire"](*args, False, None, **kwargs)
+        (peer["root"] / "status.json").write_bytes(before)
+        with pytest.raises(ValueError, match="invalid or active execution"):
+            m["retire"](*args[:5], {job}, args[6], False, None, **kwargs)
         result = json.loads((peer["root"] / "result.json").read_text())
         result["polars"][0]["points"] = copy.deepcopy(result["polars"][0]["attempts"])
         _write_json(peer["root"] / "result.json", result)
@@ -11590,3 +11630,49 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         with _cancelled_diagnostic_transaction(peer, False) as query:
             ready, held = m["snapshot"](query, peer["pairs"], False, terminal_failed=True)
             assert ready == {} and held == {job: "worker-owner"}
+
+
+def test_cancelled_v1_terminal_failed_point_deployed_status_requires_exact_signed_snapshot(obsolete_attempt_database):
+    import copy
+    import runpy
+
+    m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, proof, full = _terminal_failed_compact_fixture(m)
+    full["status"] = {**_terminal_failed_deployed_status(job),
+                      "solver_budget_progress": None, "scheduling": None}
+    proof["report"] = json.loads(obsolete_attempt_database(
+        f"SELECT progressive_report_compact_header({m['diagnostic_json_literal'](full)});"))
+    before = copy.deepcopy(proof)
+    m["validate_terminal_failed_header"](job, proof, 0, 8)
+    m["validate_terminal_failed_report"](job, points, proof, 0, 8, full_report=full)
+    assert m["same_diagnostic_body"](full, proof["report"], lambda query: [obsolete_attempt_database(query)])
+    assert proof == before
+    with pytest.raises(ValueError, match="terminal full report missing"):
+        m["validate_terminal_failed_report"](job, points, proof, 0, 8)
+    for fields in (
+        {"phase": "solving_urans"}, {"active_pids": [12345]}, {"cpu_tokens_waiting": 1},
+        {"cpu_tokens_held": True}, {"cpu_tokens_held": 8}, {"active_solver": "simpleFoam"},
+        {"active_aoa_deg": float("nan")}, {"solver_budget_error": "unsettled"},
+        {"execution_pool": "another-pool"}, {"unverified_extra": True},
+    ):
+        candidate = copy.deepcopy(proof)
+        candidate["report"]["status"].update(fields)
+        with pytest.raises(ValueError, match="terminal closed snapshot"):
+            m["validate_terminal_failed_header"](job, candidate, 0, 8)
+    for field in ("message", "active_case_slug", "cpu_tokens_held", "engine"):
+        changed = copy.deepcopy(full)
+        changed["status"][field] = (2 if field == "cpu_tokens_held" else
+            {**changed["status"]["engine"], "build_id": "changed"} if field == "engine" else "changed")
+        with pytest.raises(ValueError, match="terminal compact status differs from signed report"):
+            m["validate_terminal_failed_report"](job, points, proof, 0, 8, full_report=changed)
+        assert not m["same_diagnostic_body"](changed, proof["report"],
+                                             lambda query: [obsolete_attempt_database(query)])
+    for field in ("execution_stopped", "producer_stopped", "namespace_verified"):
+        candidate = copy.deepcopy(proof)
+        candidate["report"]["stopProof"][field] = False
+        with pytest.raises(ValueError, match="terminal closed snapshot stop proof"):
+            m["validate_terminal_failed_header"](job, candidate, 0, 8)
+    changed = copy.deepcopy(full)
+    changed["stopProof"]["observed_at"] = "2026-12-19T00:01:00Z"
+    with pytest.raises(ValueError, match="terminal compact stop differs from signed report"):
+        m["validate_terminal_failed_report"](job, points, proof, 0, 8, full_report=changed)

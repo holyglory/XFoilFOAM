@@ -47,6 +47,10 @@ COMPACT_TERMINAL_HEADER_KEYS = frozenset((
     "solverId", "status", "stopProof", "version"))
 COMPACT_TERMINAL_STATUS_KEYS = frozenset(("job_id", "state", "total_cases", "completed_cases",
                                           "updated_at", "message"))
+CLOSED_TERMINAL_STATUS_KEYS = frozenset("""phase state engine job_id task_id queued_at started_at updated_at
+    active_pids total_cases active_solver active_aoa_deg execution_pool completed_cases cpu_tokens_held
+    active_case_slug last_progress_at phase_started_at requested_engine cpu_tokens_waiting failure_disposition
+    solver_budget_error mesh_recovery_version requested_execution_pool continuation_failure_kind""".split())
 TERMINAL_FORCE_HISTORY_KEYS = frozenset((
     "t", "cl", "cd", "cm", "shedding_freq_hz", "samples", "period_s", "retained_cycles",
     "window_start", "window_end", "source_start_time"))
@@ -480,6 +484,33 @@ def _validate_terminal_report_receipt(job, proof, completed, total):
             "terminal report archive identity")
 
 
+def _validate_closed_terminal_status(status):
+    require(set(status) in (CLOSED_TERMINAL_STATUS_KEYS, CLOSED_TERMINAL_STATUS_KEYS | {"message"}),
+            "terminal closed snapshot fields")
+    require(status["phase"] == "cancelled" and type(status["active_pids"]) is list
+            and status["active_pids"] == [] and type(status["cpu_tokens_waiting"]) is int
+            and status["cpu_tokens_waiting"] == 0 and type(status["cpu_tokens_held"]) is int
+            and status["cpu_tokens_held"] in (2, 4) and status["active_solver"] in (None, "rhoPimpleFoam"),
+            "terminal closed snapshot activity")
+    for key in ("task_id", "queued_at", "started_at", "updated_at", "phase_started_at", "last_progress_at",
+                "active_case_slug", "message"):
+        value = status.get(key)
+        require(value is None or type(value) is str, "terminal closed snapshot text")
+    require(status["active_aoa_deg"] is None or _finite_terminal_number(status["active_aoa_deg"]),
+            "terminal closed snapshot angle")
+    require(type(status["mesh_recovery_version"]) is int and status["mesh_recovery_version"] >= 0
+            and all(status[key] is None for key in (
+                "failure_disposition", "continuation_failure_kind", "solver_budget_error")),
+            "terminal closed snapshot disposition")
+    engine, requested = status["engine"], status["requested_engine"]
+    identity = {"family", "distribution", "version", "numerics_revision", "adapter_contract_version"}
+    require(type(engine) is dict and type(requested) is dict and set(requested) == identity
+            and identity <= set(engine) and same_json({key: engine[key] for key in identity}, requested)
+            and type(status["execution_pool"]) is str and bool(status["execution_pool"])
+            and status["execution_pool"] == status["requested_execution_pool"],
+            "terminal closed snapshot engine")
+
+
 def validate_terminal_failed_header(job, proof, completed, total):
     """Bind only the exact compact archived header and current DB status."""
     _validate_terminal_report_receipt(job, proof, completed, total)
@@ -493,14 +524,24 @@ def validate_terminal_failed_header(job, proof, completed, total):
             and header["promiseId"] == proof.get("promiseId")
             and header["result"] == {"state": "cancelled"}, "terminal compact header identity")
     status = header["status"]
-    require(type(status) is dict and set(status) <= COMPACT_TERMINAL_STATUS_KEYS
-            and {"job_id", "state", "total_cases", "completed_cases"} <= set(status)
+    require(type(status) is dict and {"job_id", "state", "total_cases", "completed_cases"} <= set(status)
             and status["job_id"] == job and status["state"] == "cancelled"
             and type(status["total_cases"]) is int and status["total_cases"] == total
             and type(status["completed_cases"]) is int and status["completed_cases"] == completed,
             "terminal compact header status")
+    if not set(status) <= COMPACT_TERMINAL_STATUS_KEYS:
+        _validate_closed_terminal_status(status)
     stop = header["stopProof"]
     require(type(stop) is dict and stop.get("job_id") == job, "terminal compact stop proof")
+    if not set(status) <= COMPACT_TERMINAL_STATUS_KEYS:
+        require(type(stop.get("version")) is int and stop["version"] == 1
+                and all(stop.get(key) is True for key in (
+                    "execution_stopped", "producer_stopped", "namespace_verified"))
+                and stop.get("remaining") == [] and stop.get("error") is None
+                and stop.get("fence") in ("cancel_marker", "terminal_result")
+                and stop.get("ownership_basis") in (None, "recorded_execution_namespace")
+                and type(stop.get("observed_at")) is str and bool(stop["observed_at"]),
+                "terminal closed snapshot stop proof")
     db_status = proof.get("dbStatus")
     require(type(db_status) is dict and set(db_status) == {
         "jobId", "status", "engineState", "completedCases", "totalCases"
@@ -534,6 +575,16 @@ def validate_terminal_failed_report(job, points, proof, completed, total, *, ful
                 and report.get("solverId") == proof.get("solverId")
                 and report.get("promiseId") == proof.get("promiseId"),
                 "terminal full report identity")
+        # Current compaction retains the entire status except these two large
+        # blocks. Compare every retained value, including message and stale CPU
+        # metadata; the signed stop proof and live runtime checks own liveness.
+        signed_status = report.get("status")
+        require(type(signed_status) is dict and same_json(
+            proof["report"]["status"], {key: value for key, value in signed_status.items()
+                                      if key not in ("solver_budget_progress", "scheduling")}),
+            "terminal compact status differs from signed report")
+        require(same_json(proof["report"]["stopProof"], report.get("stopProof")),
+                "terminal compact stop differs from signed report")
     require(type(report) is dict and report.get("executionId") == job, "terminal report identity")
     status = report.get("status")
     require(type(status) is dict and status.get("job_id") == job and status.get("state") == "cancelled"
@@ -2857,6 +2908,9 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
                             and terminal_cloud[job].get("checked", 0) == 2, "terminal report cloud unavailable")
                     reports = terminal_cloud[job].get("reports")
                     require(type(reports) is list and len(reports) == 2, "terminal full report missing")
+                    require(all(same_diagnostic_body(report, row[5]["report"], query)
+                                for report, row in zip(reports, (hub[job], worker[job]))),
+                            "terminal compact header protocol differs")
                     validate_terminal_failed_report(job, hub[job][3], hub[job][5], hub[job][1],
                                                     hub[job][5]["jobTotalCases"], full_report=reports[0])
                     validate_terminal_failed_report(job, worker[job][3], worker[job][5], worker[job][1],
@@ -2904,6 +2958,10 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False, terminal
         cloud = cloud_check(ready) if ready else {}
         terminal_cloud = terminal_cloud_check({job: [ready[job][5]] for job in ready}
                                               ) if terminal_failed and ready else {}
+        if terminal_failed:
+            for job in ready:
+                require(same_diagnostic_body(terminal_cloud[job]["reports"][0], ready[job][5]["report"], query),
+                        "terminal compact header protocol differs")
         for job, checked in cloud.items():
             if checked.get("error"):
                 held[job] = "cloud-" + checked["error"]
