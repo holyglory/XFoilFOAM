@@ -6071,7 +6071,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
 
     options = getattr(request, "param", None)
     empty = options == "failed-no-media"
-    rans = options == "accepted-rans"
+    legacy_rans = options == "closed-stripped-rans"
+    rans = options == "accepted-rans" or legacy_rans
     job = "8810be0c-7dae-4539-9024-a738a4950e7b"
     root = tmp_path / "jobs" / job
     fence = tmp_path / "submissions" / job
@@ -6130,7 +6131,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         folder = root / directory
         images = {}
         kept = []
-        success = (rans or index == 7) and not empty
+        success = ((rans and (not legacy_rans or index < 6)) or (not rans and index == 7)) and not empty
         point_originals = []
         if success:
             for number, field in enumerate(fields):
@@ -6150,7 +6151,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
             members[f"openfoam/logs/{case.name}/log.simpleFoam"] = log
             _write(case / "log.simpleFoam", log)
         manifest_path = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
-            "aoaDeg": float(angle), "methodKey": "openfoam.rans" if rans else "openfoam.urans", "unsteady": not success,
+            "aoaDeg": float(angle), "methodKey": "openfoam.rans" if rans else "openfoam.urans", "unsteady": False if rans else not success,
             "media": {"instantaneous": images}, "files": [
                 {"path": name, "sha256": sha(raw), "byteSize": len(raw)} for name, raw in sorted(members.items())]})
         manifest_raw = manifest_path.read_bytes()
@@ -6195,7 +6196,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         proof["catalogSha256"] = sha("\n".join(sorted(f"{a['kind']}\tjobs/{job}/cases/{case.name}/{a['path']}\t{a['byte_size']}\t{a['sha256']}"
                                                       for a in artifacts)).encode())
         attempts.append({"case_slug": case.name, "aoa_deg": float(angle), "method_key": "openfoam.rans" if rans else "openfoam.urans",
-                         "unsteady": not success, "converged": success, "error": None if success else "retained failed attempt",
+                         "unsteady": False if rans else not success, "converged": success, "error": None if success else "retained failed attempt",
                          "images": images, "mean_images": {}, "video": {}, "evidence_artifacts": artifacts})
         restored = restore_archive(root, {"archive": archive, "manifest": proof}, io.BytesIO(record.path.read_bytes()))
         reads.append({"brokeredUploadId": upload, "generation": archive["generation"], "storedSha256": record.stored_sha256,
@@ -6228,12 +6229,24 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                 artifact["mime_type"] = "application/json" if artifact["kind"] == "manifest" else "application/zstd"
         attempts = [PolarPoint.model_validate(attempt).model_dump(mode="json") for attempt in attempts]
     _write_json(root / "result.json", {"job_id": job, "state": state, "polars": [{"points": attempts, "attempts": attempts}]})
-    ordinary = reclaim_closed_progressive_files(root, proofs)
-    reclaim_closed_progressive_files(root, proofs, ordinary["plan"], reads)
-    assert reclaim_closed_progressive_files(root, proofs)["replayed"] is True
-    packet = {"action": "preview", "job": job, "ordinaryPlan": ordinary["plan"], "manifests": proofs, "readbacks": reads,
+    if legacy_rans:
+        # The old generic cleanup removed case state, without creating an
+        # ordinary point-by-point working-file receipt. Keep that distinction;
+        # this fixture must never manufacture a successful prerequisite.
+        shutil.rmtree(root / "cases/c0p05_u166/1")
+        _write_json(root / ".stripped.json", {"schemaVersion": 2, "complete": True,
+                    "timestamp": now(), "mode": "full", "keep_case_state": False,
+                    "bytes_freed": 4096, "files_removed": 2, "dirs_removed": 1})
+        ordinary = None
+    else:
+        ordinary = reclaim_closed_progressive_files(root, proofs)
+        reclaim_closed_progressive_files(root, proofs, ordinary["plan"], reads)
+        assert reclaim_closed_progressive_files(root, proofs)["replayed"] is True
+    packet = {"action": "preview", "job": job, "manifests": proofs, "readbacks": reads,
               "owner": {"jobs": retirement.inode(root.parent), "job": retirement.inode(root),
                         "lock": retirement.inode(root / ".execute.lock")}}
+    if ordinary is not None:
+        packet["ordinaryPlan"] = ordinary["plan"]
     if not empty:
         packet["originalMedia"] = media
 
@@ -6247,6 +6260,56 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     return SimpleNamespace(root=root, fence=fence, mesh=mesh, other=other, packet=packet, call=call,
                            originals=originals, scaled=scaled, archive_paths=archive_paths, refresh_source=refresh_source,
                            retirement=retirement, volume=tmp_path)
+
+
+@pytest.mark.parametrize("worker_retirement_job", ["closed-stripped-rans"], indirect=True)
+def test_worker_retirement_closed_stripped_rans_keeps_all_attempts_and_originals_without_a_complete_media_proof(worker_retirement_job):
+    from copy import deepcopy
+    from airfoilfoam.closed_progressive_retention import reclaim_closed_progressive_files
+    from airfoilfoam.retention import JobRetentionRefused
+
+    state = worker_retirement_job
+    packet = state.packet
+    before = _retention_snapshot(state.root)
+    fence = _retention_snapshot(state.fence)
+    archives = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in state.archive_paths}
+    assert len(packet["manifests"]) == len(packet["readbacks"]) == 8
+    assert len(packet["originalMedia"]) == len(state.originals) == len(state.scaled) == 48
+    assert "ordinaryPlan" not in packet
+    result = json.loads((state.root / "result.json").read_bytes())
+    attempts = result["polars"][0]["attempts"]
+    assert len(attempts) == 8 and sum(attempt["converged"] is True for attempt in attempts) == 6
+    assert all(read["restored"]["memberCount"] > 1 for read in packet["readbacks"])
+
+    # Every actual archive has streamed through the native all-member restore,
+    # and every original PNG has separate custody. Neither proves how an empty
+    # RANS media set belongs to a rejected attempt under the current contract.
+    with pytest.raises(JobRetentionRefused, match="point has no instantaneous image inventory"):
+        reclaim_closed_progressive_files(state.root, packet["manifests"])
+
+    # Omitting the two failed attempts, dropping their keep-sets, or calling
+    # them URANS cannot turn the old strip marker into a complete proof.
+    with pytest.raises(JobRetentionRefused, match="point (inventory differ|has no instantaneous image inventory)"):
+        reclaim_closed_progressive_files(state.root, packet["manifests"][:6])
+    partial = deepcopy(packet["manifests"])
+    for proof in partial[6:]:
+        proof.pop("keepMedia")
+    with pytest.raises(JobRetentionRefused, match="incomplete media keep-set"):
+        reclaim_closed_progressive_files(state.root, partial)
+    wrong_method = deepcopy(packet["manifests"])
+    for proof in wrong_method[6:]:
+        proof["regime"] = "urans"
+    with pytest.raises(JobRetentionRefused, match="URANS manifest does not own"):
+        reclaim_closed_progressive_files(state.root, wrong_method)
+
+    assert _retention_snapshot(state.root) == before
+    assert _retention_snapshot(state.fence) == fence
+    assert {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in state.archive_paths} == archives
+    assert all(path.is_file() for path in [*state.originals, *state.scaled])
+    assert state.other.read_bytes() == b"another execution"
+    assert not (state.fence / ".retirement-intent").exists()
+    assert not (state.root / "closed_progressive_duplicate_files.intent.json").exists()
+    assert not (state.root / "closed_progressive_duplicate_files.complete.json").exists()
 
 
 @pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",
@@ -6277,7 +6340,7 @@ def test_worker_retirement_stdin_rechecks_all_archives_and_originals(worker_reti
 @pytest.mark.parametrize("fault", [
     "unconverged", "string-convergence", "numeric-convergence", "stalled", "numeric-stalled",
     "unsteady", "numeric-unsteady", "error", "method", "urans-tag", "no-originals", "missing-original",
-    "stale-archive", "missing-archive", "changed-generation", "signed-attempt", "changed-log", "foreign-log",
+    "stale-archive", "missing-archive", "changed-generation", "signed-attempt", "changed-log", "foreign-log", "prior-strip-marker",
 ])
 def test_worker_retirement_selected_rans_preserves_unaccepted_or_unowned_evidence(worker_retirement_job, fault):
     from copy import deepcopy
@@ -6318,6 +6381,10 @@ def test_worker_retirement_selected_rans_preserves_unaccepted_or_unowned_evidenc
         log.write_bytes(b"x" * log.stat().st_size)
     elif fault == "foreign-log":
         _write(state.root / "cases/foreign/log.simpleFoam", (state.root / "cases/c0p05_u166/log.simpleFoam").read_bytes())
+    elif fault == "prior-strip-marker":
+        _write_json(state.root / ".stripped.json", {"schemaVersion": 2, "complete": True,
+                    "timestamp": "2025-01-01T00:00:00+00:00", "mode": "full", "keep_case_state": False,
+                    "bytes_freed": 4096, "files_removed": 2, "dirs_removed": 1})
     else:
         raise AssertionError(fault)
     before, fence = _retention_snapshot(state.root), _retention_snapshot(state.fence)
