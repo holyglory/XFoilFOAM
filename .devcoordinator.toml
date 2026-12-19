@@ -1,5 +1,4 @@
 schema=2
-
 [test.original-media-custody]
 timeout_seconds=1800
 [test.original-media-custody.postgres]
@@ -10,6 +9,7 @@ user="aerodb"
 name="workspace"
 tier="development"
 timeout_seconds=600
+env={COREPACK_ENABLE_NETWORK="0"}
 command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts","--offline"]
 [[test.original-media-custody.check]]
 name="schema"
@@ -56,11 +56,9 @@ requires=["workspace"]
 timeout_seconds=300
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/media-object-store.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
-
 # Compare the native and 0208 readers on temporary settled-row data.
 [test.attempt-inline-explain]
 timeout_seconds=600
-
 [test.attempt-inline-explain.postgres]
 image="postgres:16-alpine"
 database="aerodb"
@@ -76,10 +74,8 @@ tier="development"
 requires=["schema"]
 timeout_seconds=300
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","test-support/attempt-evidence-inline-explain.ts"]
-
 [test.attempt-server-consumers]
 timeout_seconds=900
-
 [test.attempt-server-consumers.postgres]
 image="postgres:16-alpine"
 database="aerodb"
@@ -125,10 +121,8 @@ requires=["schema"]
 timeout_seconds=300
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","publishes the exact pointerless URANS cycle history after verified offload"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
-
 [test.stopped-canonical-retirement]
 timeout_seconds=900
-
 [test.stopped-canonical-retirement.postgres]
 image="postgres:16-alpine"
 database="aerodb"
@@ -156,7 +150,6 @@ requires=["schema"]
 timeout_seconds=180
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-delivery-selection.test.ts","-t","selects closed terminal jobs with retained evidence for classification settlement|settles fulfilled and active jobs fairly"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
-
 [test.hz-publication-selector]
 timeout_seconds=900
 

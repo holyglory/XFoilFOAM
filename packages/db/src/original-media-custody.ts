@@ -144,6 +144,7 @@ export async function assertOriginalMediaOwner(
   owner: OriginalMediaOwner,
   raw: OriginalMediaSource,
   lock = false,
+  beforeLock?: () => Promise<void>,
 ) {
   const s = originalMediaSource(raw);
   requireCustody(
@@ -151,6 +152,35 @@ export async function assertOriginalMediaOwner(
       owner.id === s.solverId &&
       owner.instanceId === s.sourceInstanceId,
   );
+  let lockedScope: { epochId: string; campaignId: string } | undefined;
+  if (lock) {
+    // Settlement takes epoch, then campaign, before units or the job. Discover
+    // only the exact assignment's scope here; the complete check below runs
+    // afresh after both locks and must still match this pinned scope.
+    await beforeLock?.();
+    const scopes = await db.execute(sql`
+      SELECT epoch.id AS epoch_id,generation.campaign_id
+      FROM progressive_remote_dispatches d
+      JOIN progressive_generations generation ON generation.id::text=d.envelope#>>'{scope,generationId}'
+      JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+        AND epoch.id::text=d.envelope#>>'{scope,epochId}'
+      JOIN sim_jobs j ON j.id=d.sim_job_id AND j.campaign_id=generation.campaign_id
+      WHERE d.sim_job_id=${s.executionId}::uuid AND d.solver_id=${owner.id}::uuid
+        AND d.promise_id=${s.promiseId}::uuid AND d.content_signature=${s.assignmentSignature}
+      FOR SHARE OF epoch
+    `);
+    requireCustody(scopes.length === 1);
+    lockedScope = {
+      epochId: String(scopes[0]!.epoch_id),
+      campaignId: String(scopes[0]!.campaign_id),
+    };
+    await beforeLock?.();
+    const campaigns = await db.execute(sql`
+      SELECT id FROM sim_campaigns WHERE id=${lockedScope.campaignId}::uuid FOR SHARE
+    `);
+    requireCustody(campaigns.length === 1);
+  }
+  await beforeLock?.();
   const rows = await db.execute(sql`
     SELECT d.envelope,d.content_signature,a.result_id AS hub_result_id,a.id AS hub_attempt_id
     FROM progressive_remote_dispatches d
@@ -187,6 +217,7 @@ export async function assertOriginalMediaOwner(
       AND campaign.current_plan_revision_id=generation.plan_revision_id AND campaign.status NOT IN ('cancelled','archived')
     WHERE d.sim_job_id=${s.executionId}::uuid AND d.solver_id=${owner.id}::uuid AND d.promise_id=${s.promiseId}::uuid
       AND d.content_signature=${s.assignmentSignature} AND NOT generation.benchmark_only
+      ${lockedScope ? sql`AND epoch.id=${lockedScope.epochId}::uuid AND campaign.id=${lockedScope.campaignId}::uuid` : sql``}
       AND d.envelope#>'{scope,units}' @> jsonb_build_array(jsonb_build_object('token',execution.token,'unitId',unit.id,'alpha',unit.aoa_deg))
       AND NOT EXISTS(SELECT FROM progressive_cfd_attempts live WHERE live.sim_job_id=j.id AND live.outcome='running')
     ${lock ? sql`FOR SHARE OF d,worker,p,j,receipt,a,result,report,inventory,source,execution,unit,work,generation,epoch,campaign` : sql``}
@@ -237,14 +268,16 @@ export async function recheckOriginalMediaCustody(
   owner: OriginalMediaOwner,
   s: OriginalMediaSource,
   prepared: Awaited<ReturnType<typeof prepareOriginalMediaCustody>>,
+  beforeLock?: () => Promise<void>,
 ) {
   try {
     requireCustody(proofBinding(originalMediaSource(s)) === prepared.key);
     requireCustody(
       analysisContentHash(
-        await assertOriginalMediaOwner(db, owner, s, true),
+        await assertOriginalMediaOwner(db, owner, s, true, beforeLock),
       ) === analysisContentHash(prepared.ownership),
     );
+    await beforeLock?.();
     requireCustody(await recheckReportProof(db, prepared.proof));
   } catch (error) {
     prepared.discard();
