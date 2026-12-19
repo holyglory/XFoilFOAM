@@ -937,6 +937,30 @@ def _sanitized_database_error(db, prefix: str, cache: list[str | None]) -> Value
     return ValueError(prefix + ((": " + detail) if detail else ""))
 
 
+def _sanitized_worker_error(stream, phase: str, returncode: int) -> ValueError:
+    try:
+        stream.seek(0)
+        raw = stream.read(MAX_RESPONSE_BYTES + 1)
+    except (OSError, ValueError):
+        raw = b""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    detail = " ".join(raw.split())
+    detail = re.sub(
+        r"(?i)(password|secret|token|credential|authorization|bearer)\s*[:=]?\s*\S+",
+        r"\1=<redacted>", detail,
+    )
+    detail = re.sub(r"(?i)(postgres(?:ql)?://)\S+", r"\1<redacted>", detail)
+    detail = re.sub(r"/[^\x00-\u0020'\";,)]*", "<path>", detail)
+    detail = detail[-512:]
+    if len(raw.encode("utf-8", "replace")) > MAX_RESPONSE_BYTES:
+        detail = "diagnostic exceeds limit"
+    return ValueError(
+        f"HZ worker_call {phase} failed (exit {returncode})" +
+        ((": " + detail) if detail else "")
+    )
+
+
 @contextmanager
 def database(hub):
     docker = ["docker", "exec", "-i", HUB_CONTAINER if hub else POSTGRES_CONTAINER, *PSQL]
@@ -1349,9 +1373,7 @@ def worker_locked_sql(scope: list[dict]) -> str:
         f"'{r['epoch_id']}'::uuid,'{r['promise_id']}'::uuid,'{r['solver_id']}'::uuid)"
         for r in scope
     ) + ")"
-    artifact_path_job = _worker_path_job_sql("a.storage_key")
     blob_path_job = _worker_path_job_sql("b.object_key")
-    media_path_job = _worker_path_job_sql("m.storage_key")
     binding_path_job = _worker_path_job_sql("binding.local_storage_key")
     return f"""WITH chosen(id,signature,completed_cases,generation_id,epoch_id,promise_id,solver_id) AS {chosen},
 locked_attempt_ids AS MATERIALIZED (
@@ -1417,15 +1439,37 @@ locked_attempt_ids AS MATERIALIZED (
     WHERE child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=c.id::text
   ) child
 ), artifact_path_refs AS MATERIALIZED (
-  SELECT a.id, a.sim_job_id, c.id AS job_id
-  FROM solver_evidence_artifacts a JOIN chosen c ON c.id::text={artifact_path_job}
+  SELECT path.id, path.sim_job_id, c.id AS job_id
+  FROM chosen c CROSS JOIN LATERAL (
+    -- Matching engine owners are outside the partial path index predicate;
+    -- use the existing engine-owner index for this bounded path arm.
+    SELECT a.id, a.sim_job_id
+    FROM solver_evidence_artifacts a
+    WHERE a.engine_job_id=c.id::text
+      AND starts_with(a.storage_key,'jobs/')
+      AND split_part(a.storage_key,'/',2)=c.id::text
+      AND a.sim_job_id IS DISTINCT FROM c.id
+    UNION ALL
+    -- Keep this predicate text aligned with solver_evidence_artifacts_path_job_idx.
+    SELECT a.id, a.sim_job_id
+    FROM solver_evidence_artifacts a
+    WHERE starts_with(a.storage_key,'jobs/')
+      AND split_part(a.storage_key,'/',2)=c.id::text
+      AND a.engine_job_id IS DISTINCT FROM split_part(a.storage_key,'/',2)
+      AND a.sim_job_id IS DISTINCT FROM c.id
+  ) path
 ), blob_path_refs AS MATERIALIZED (
   SELECT b.id, c.id AS job_id
   FROM solver_evidence_blobs b JOIN chosen c ON c.id::text={blob_path_job}
   WHERE b.backend='volume'
 ), media_path_refs AS MATERIALIZED (
-  SELECT m.id, c.id AS job_id
-  FROM result_media m JOIN chosen c ON c.id::text={media_path_job}
+  SELECT path.id, c.id AS job_id
+  FROM chosen c CROSS JOIN LATERAL (
+    SELECT m.id
+    FROM result_media m
+    WHERE starts_with(m.storage_key,'jobs/')
+      AND split_part(m.storage_key,'/',2)=c.id::text
+  ) path
 ), binding_path_refs AS MATERIALIZED (
   SELECT binding.result_media_id, c.id AS job_id
   FROM result_media_storage_bindings binding JOIN chosen c ON c.id::text={binding_path_job}
@@ -1469,7 +1513,8 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
     (a.engine_job_id=j.id::text OR a.sim_job_id=j.id)
       AND (a.sim_job_id IS DISTINCT FROM j.id OR a.engine_job_id IS DISTINCT FROM j.id::text))
   AND NOT EXISTS (SELECT FROM job_results r
-                  WHERE NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.result_id=r.id))
+                  WHERE (r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
+                    AND NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.result_id=r.id))
   AND NOT EXISTS (SELECT FROM attempts_for_locked_results a WHERE a.sim_job_id IS DISTINCT FROM j.id
                   AND a.result_id IN (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id))
   AND NOT EXISTS (SELECT FROM blob_path_refs path WHERE path.job_id=j.id)
@@ -1778,13 +1823,21 @@ def worker_call(scope, plans, *, install_guards=False):
     _validate_plans(plans, [row['id'] for row in scope])
     args = {"scope": scope, "plans": plans, 'install_guards': install_guards}
     command = SHARED["ssh"](HZ_HOST) + ["ionice -c3 nice -n19 python3 -IB -"]
-    with tempfile.TemporaryFile() as output:
-        subprocess.run(command, input=_embedded_source() +
-                       "\nprint(canonical(remote(**json.loads(" + repr(canonical(args)) + "))), flush=True)\n",
-                       text=True, stdout=output, stderr=subprocess.DEVNULL,
-                       timeout=3600 if plans is not None else (300 if install_guards else 900), check=True,
-                       preexec_fn=lambda: resource.setrlimit(
-                           resource.RLIMIT_FSIZE, (MAX_RESPONSE_BYTES + 1, MAX_RESPONSE_BYTES + 1)))
+    phase = "guard-installation" if install_guards else ("discard" if plans is not None else "preview")
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:
+        try:
+            result = subprocess.run(command, input=_embedded_source() +
+                                    "\nprint(canonical(remote(**json.loads(" + repr(canonical(args)) + "))), flush=True)\n",
+                                    text=True, stdout=output, stderr=diagnostic,
+                                    timeout=3600 if plans is not None else (300 if install_guards else 900), check=False,
+                                    preexec_fn=lambda: resource.setrlimit(
+                                        resource.RLIMIT_FSIZE, (MAX_RESPONSE_BYTES + 1, MAX_RESPONSE_BYTES + 1)))
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"HZ worker_call {phase} timed out") from None
+        except OSError as error:
+            raise ValueError(f"HZ worker_call {phase} could not start ({type(error).__name__})") from None
+        if result.returncode != 0:
+            raise _sanitized_worker_error(diagnostic, phase, result.returncode)
         output.seek(0)
         raw = output.read(MAX_RESPONSE_BYTES + 1)
         require(len(raw) <= MAX_RESPONSE_BYTES, "HZ response exceeds limit")

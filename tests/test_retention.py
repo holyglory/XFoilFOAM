@@ -12098,6 +12098,35 @@ def test_fast_v2_database_pipe_failure_reports_sanitized_stderr(monkeypatch):
     assert "BrokenPipeError" not in message
 
 
+def test_fast_v2_worker_call_failure_reports_sanitized_bounded_diagnostic(monkeypatch):
+    import runpy
+    from types import SimpleNamespace
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                               "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+    seen = {}
+
+    def failed_run(*args, **kwargs):
+        seen["stderr"] = kwargs["stderr"]
+        kwargs["stderr"].write(
+            b"Traceback (most recent call last): File '/private/worker.py', line 7, in remote "
+            b"ValueError: worker_locked_sql password=super-secret token=private-token"
+        )
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setitem(module, "SHARED", {"ssh": lambda host: ["ssh", host]})
+    monkeypatch.setattr(module["subprocess"], "run", failed_run)
+    with pytest.raises(ValueError) as error:
+        module["worker_call"]([{"id": "00000000-0000-4000-8000-000000000001"}], None)
+    message = str(error.value)
+    assert "HZ worker_call preview failed (exit 1)" in message
+    assert "ValueError" in message and "worker_locked_sql" in message
+    assert "super-secret" not in message and "private-token" not in message
+    assert "/private/worker.py" not in message
+    assert "DEVNULL" not in module["worker_call"].__code__.co_names
+    assert seen["stderr"].closed is True
+
+
 def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_replays(
     tmp_path,
     monkeypatch,
@@ -13145,6 +13174,12 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
     worker_sql = op["worker_locked_sql"](p["scope"])
     assert "locked_attempt_ids AS MATERIALIZED" in worker_sql
     assert "job_child_refs AS MATERIALIZED" in worker_sql
+    assert "starts_with(a.storage_key,'jobs/')" in worker_sql
+    assert "split_part(a.storage_key,'/',2)=c.id::text" in worker_sql
+    assert "a.engine_job_id IS DISTINCT FROM split_part(a.storage_key,'/',2)" in worker_sql
+    assert "starts_with(m.storage_key,'jobs/')" in worker_sql
+    assert "split_part(m.storage_key,'/',2)=c.id::text" in worker_sql
+    assert "FROM solver_evidence_artifacts a JOIN chosen c ON c.id::text=CASE" not in worker_sql
     chosen = ",".join(f"('{row['id']}'::uuid)" for row in p["scope"])
     with op["database"](False) as query:
         query(op["READ_ONLY_BEGIN"])
