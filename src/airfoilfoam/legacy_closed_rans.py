@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -30,6 +31,56 @@ _LEDGERS = frozenset(("evidence_manifest.json", "brokered_hub_binding.database.j
 
 def _wire(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode()
+
+
+def _strict_value(value):
+    """Return a type-preserving key for JSON values used in polar records."""
+    kind = type(value)
+    if kind is dict:
+        require(all(type(key) is str for key in value), "legacy polar has a non-string record key")
+        return ("object", tuple((key, _strict_value(item)) for key, item in sorted(value.items())))
+    if kind is list:
+        return ("array", tuple(_strict_value(item) for item in value))
+    if kind is str:
+        return ("string", value)
+    if kind is bool:
+        return ("boolean", value)
+    if kind is int:
+        return ("integer", value)
+    if kind is float:
+        require(math.isfinite(value), "legacy polar contains a non-finite number")
+        return ("number", value.hex())
+    require(value is None, "legacy polar contains an unsupported value type")
+    return ("null",)
+
+
+def _polar_attempts(polar):
+    """Authenticate one polar's records while ignoring only list order."""
+    require(type(polar) is dict and type(polar.get("points")) is list and
+            type(polar.get("attempts")) is list, "legacy polar has invalid point lists")
+    points, attempts = polar["points"], polar["attempts"]
+    require(len(points) == len(attempts), "legacy polar point counts differ")
+
+    def indexed(records):
+        result = {}
+        for record in records:
+            require(type(record) is dict, "legacy polar record has an invalid type")
+            aoa = record.get("aoa_deg")
+            require(type(aoa) in (int, float) and (type(aoa) is int or math.isfinite(aoa)),
+                    "legacy polar record has a non-finite or invalid AoA")
+            try:
+                aoa_key = Decimal(str(aoa))
+            except (ArithmeticError, ValueError):
+                require(False, "legacy polar record has an invalid AoA")
+            require(aoa_key not in result, "legacy polar contains a duplicate AoA")
+            result[aoa_key] = _strict_value(record)
+        return result
+
+    point_records, attempt_records = indexed(points), indexed(attempts)
+    require(point_records.keys() == attempt_records.keys(), "legacy polar point/attempt AoAs differ")
+    require(all(point_records[aoa] == attempt_records[aoa] for aoa in point_records),
+            "legacy polar point/attempt records differ")
+    return attempts
 
 
 def _member_path(case, path):
@@ -101,9 +152,9 @@ def inventory(root, proofs, *, readbacks=None, scientific_points=None):
         require(len(science) == len(scientific_points) == len(proofs), "incomplete legacy scientific inventory")
     remaining = set(expected)
     original_paths = set()
+    require(type(result.get("polars")) is list, "legacy result has invalid polars")
     for polar in result["polars"]:
-        require(polar["points"] == polar["attempts"], "legacy result has unmatched attempts")
-        for point in polar["attempts"]:
+        for point in _polar_attempts(polar):
             require(point.get("method_key") == "openfoam.rans" and point.get("unsteady") is False and
                     point.get("converged") is True and point.get("error") is None and
                     point.get("stalled", False) is False and not point.get("mean_images") and not point.get("video"),
