@@ -11,6 +11,7 @@ import {
   cancelledHzScopeSha256,
   confirmInterruptedPackage,
   insertInterruptedPackage,
+  MAX_DETACHED_PROOF_BYTES,
   type CancelledHzInterruptedScope,
   type InterruptedPackageRegistration,
 } from "../src/solver-evidence-interrupted-packages";
@@ -23,6 +24,32 @@ const client = createClient({
   connection: { search_path: `${schema},pg_catalog` },
 });
 const rollback = new Error("rollback interrupted package fixture");
+
+const actualInterruptedShapes = [
+  {
+    requestedAngleCount: 4,
+    deliveredAngleCount: 0,
+    proofByteSize: 5_566_280,
+    originalManifestByteSize: 1_953_022,
+    truncatedOriginalByteSize: 1_356_270_114,
+    declaredMemberCount: 9_179,
+    packageMemberCount: 9_182,
+    restoredMemberCount: 9_183,
+    objectByteSize: 3_220_665_183,
+  },
+  {
+    requestedAngleCount: 7,
+    deliveredAngleCount: 6,
+    proofByteSize: 5_112_601,
+    originalManifestByteSize: 1_793_501,
+    truncatedOriginalByteSize: 1_597_351_263,
+    declaredMemberCount: 8_427,
+    packageMemberCount: 8_430,
+    restoredMemberCount: 8_431,
+    objectByteSize: 3_275_879_507,
+  },
+] as const;
+type ActualInterruptedShape = (typeof actualInterruptedShapes)[number];
 
 async function applyMigration() {
   const raw = readFileSync(
@@ -101,7 +128,7 @@ afterAll(async () => {
   await admin.sql.end();
 });
 
-function progressiveFixture() {
+function progressiveFixture(shape: ActualInterruptedShape) {
   const simJobId = randomUUID();
   const campaignId = randomUUID();
   const solverId = randomUUID();
@@ -109,12 +136,15 @@ function progressiveFixture() {
   const epochId = randomUUID();
   const generationId = randomUUID();
   const sourceInstanceId = "worker-interrupted-fixture";
-  const units = [0, 5, 10].map((alpha) => ({
-    unitId: randomUUID(),
-    token: randomUUID(),
-    alpha,
-    activeBudgetSeconds: 900,
-  }));
+  const units = Array.from(
+    { length: shape.requestedAngleCount },
+    (_, index) => ({
+      unitId: randomUUID(),
+      token: randomUUID(),
+      alpha: index * 5,
+      activeBudgetSeconds: 900,
+    }),
+  );
   const scope = {
     executionContract: "progressive-cfd-v1" as const,
     executionId: simJobId,
@@ -163,21 +193,24 @@ function progressiveFixture() {
     sourceInstanceId,
     envelope,
     scope,
+    shape,
   };
 }
 
 function registrationFor(
   fixture: ReturnType<typeof progressiveFixture>,
 ): InterruptedPackageRegistration {
+  const nextUnit = fixture.scope.units[fixture.shape.deliveredAngleCount];
+  if (!nextUnit) throw new Error("fixture has no interrupted next unit");
   const scope: CancelledHzInterruptedScope = {
     engineJobId: fixture.simJobId,
     engineCaseSlug: "c1_u30",
-    evidencePath: "cases/c1_u30/a1/evidence",
+    evidencePath: `cases/c1_u30/a${fixture.shape.deliveredAngleCount}/evidence`,
     hzJobStatus: "cancelled",
     engineState: "failed",
     hubJobStatus: "failed",
-    requestedAngleCount: 3,
-    deliveredAngleCount: 1,
+    requestedAngleCount: fixture.shape.requestedAngleCount,
+    deliveredAngleCount: fixture.shape.deliveredAngleCount,
   };
   const objectSha256 = "a".repeat(64);
   return {
@@ -190,13 +223,13 @@ function registrationFor(
     sourceInstanceId: fixture.sourceInstanceId,
     engineCaseSlug: scope.engineCaseSlug,
     scopeCasesPath: scope.evidencePath,
-    interruptedAoaDeg: 5,
-    deliveredCaseCount: 1,
+    interruptedAoaDeg: nextUnit.alpha,
+    deliveredCaseCount: fixture.shape.deliveredAngleCount,
     dispatchSignature: fixture.envelope.contentSignature,
     scope,
     scopeSha256: cancelledHzScopeSha256(scope),
     proofSha256: "b".repeat(64),
-    proofByteSize: 2048,
+    proofByteSize: fixture.shape.proofByteSize,
     proofObject: {
       bucket: "interrupted-fixture-bucket",
       key: `solver-evidence-partial/v1/proofs/sha256/bb/${"b".repeat(64)}.json`,
@@ -204,30 +237,30 @@ function registrationFor(
       crc32c: "AAAAAA==",
     },
     originalManifestSha256: "c".repeat(64),
-    originalManifestByteSize: 512,
+    originalManifestByteSize: fixture.shape.originalManifestByteSize,
     truncatedOriginalSha256: "d".repeat(64),
-    truncatedOriginalByteSize: 1024,
+    truncatedOriginalByteSize: fixture.shape.truncatedOriginalByteSize,
     declaredMemberSetSha256: "e".repeat(64),
-    declaredMemberCount: 2,
+    declaredMemberCount: fixture.shape.declaredMemberCount,
     retainedMemberSetSha256: "e".repeat(64),
-    retainedMemberCount: 2,
+    retainedMemberCount: fixture.shape.declaredMemberCount,
     missingMemberSetSha256:
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     missingMemberCount: 0,
     siblingDerivedMemberCount: 0,
     packageMemberSetSha256: "f".repeat(64),
-    packageMemberCount: 5,
+    packageMemberCount: fixture.shape.packageMemberCount,
     object: {
       sha256: objectSha256,
-      byteSize: 4096,
+      byteSize: fixture.shape.objectByteSize,
       crc32c: "AAAAAA==",
       bucket: "interrupted-fixture-bucket",
       key: `solver-evidence-partial/v1/sha256/aa/${objectSha256}.tar.zst`,
       generation: "123",
     },
     verification: {
-      mode: "archive+manifest+all-members-restore:5",
-      restoredMemberCount: 6,
+      mode: `archive+manifest+all-members-restore:${fixture.shape.packageMemberCount}`,
+      restoredMemberCount: fixture.shape.restoredMemberCount,
       generationPinned: true,
       allMembersRestored: true,
     },
@@ -242,8 +275,11 @@ function registrationFor(
   };
 }
 
-async function seed(db: DB) {
-  const fixture = progressiveFixture();
+async function seed(
+  db: DB,
+  shape: ActualInterruptedShape = actualInterruptedShapes[0],
+) {
+  const fixture = progressiveFixture(shape);
   await db.execute(sql`
     INSERT INTO sim_campaigns(id,status) VALUES(${fixture.campaignId}::uuid,'active')
   `);
@@ -260,7 +296,7 @@ async function seed(db: DB) {
     sql`INSERT INTO sync_api_settings(id,remote_solver_enabled) VALUES(1,false)`,
   );
   await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,campaign_id,status,engine_state,total_cases,completed_cases,request_payload)
-    VALUES(${fixture.simJobId}::uuid,${fixture.simJobId},${fixture.campaignId}::uuid,'failed','failed',3,1,
+    VALUES(${fixture.simJobId}::uuid,${fixture.simJobId},${fixture.campaignId}::uuid,'failed','failed',${shape.requestedAngleCount},${shape.deliveredAngleCount},
       ${JSON.stringify({
         engineRequest: fixture.envelope.request,
         remoteStartAuthorization: {
@@ -277,74 +313,82 @@ async function seed(db: DB) {
   return { fixture, registration: registrationFor(fixture) };
 }
 
-it("records one exact acknowledgement, confirms it read-only, and rejects drift or mutation", async () => {
-  await expect(
-    client.db.transaction(async (transaction) => {
-      const { registration } = await seed(transaction as unknown as DB);
-      const first = await insertInterruptedPackage(
-        transaction as unknown as DB,
-        registration,
-      );
-      const replay = await insertInterruptedPackage(
-        transaction as unknown as DB,
-        registration,
-      );
-      const confirmed = await confirmInterruptedPackage(
-        transaction as unknown as DB,
-        registration,
-      );
-      expect(replay.id).toBe(first.id);
-      expect(confirmed.id).toBe(first.id);
-      expect(confirmed.registration.object.key).toContain(
-        "solver-evidence-partial/v1/sha256/aa/",
-      );
-      const [proofObject] =
-        await transaction.execute(sql`SELECT proof_sha256,proof_byte_size::integer AS proof_byte_size,
+it.each(actualInterruptedShapes)(
+  "records exact detached-proof custody metadata for bounded real package shapes",
+  async (shape) => {
+    await expect(
+      client.db.transaction(async (transaction) => {
+        const { registration } = await seed(
+          transaction as unknown as DB,
+          shape,
+        );
+        const first = await insertInterruptedPackage(
+          transaction as unknown as DB,
+          registration,
+        );
+        const replay = await insertInterruptedPackage(
+          transaction as unknown as DB,
+          registration,
+        );
+        const confirmed = await confirmInterruptedPackage(
+          transaction as unknown as DB,
+          registration,
+        );
+        expect(replay.id).toBe(first.id);
+        expect(confirmed.id).toBe(first.id);
+        expect(confirmed.registration.object.key).toContain(
+          "solver-evidence-partial/v1/sha256/aa/",
+        );
+        const [proofObject] =
+          await transaction.execute(sql`SELECT proof_sha256,proof_byte_size::integer AS proof_byte_size,
         proof_object_bucket,proof_object_key,proof_object_generation,proof_object_crc32c
         FROM solver_evidence_interrupted_packages WHERE id=${first.id}::uuid`);
-      expect(proofObject).toEqual({
-        proof_sha256: registration.proofSha256,
-        proof_byte_size: registration.proofByteSize,
-        proof_object_bucket: registration.proofObject.bucket,
-        proof_object_key: registration.proofObject.key,
-        proof_object_generation: registration.proofObject.generation,
-        proof_object_crc32c: registration.proofObject.crc32c,
-      });
-      await expect(
-        confirmInterruptedPackage(transaction as unknown as DB, {
-          ...registration,
-          proofSha256: "1".repeat(64),
-          proofObject: {
-            ...registration.proofObject,
-            key: `solver-evidence-partial/v1/proofs/sha256/11/${"1".repeat(64)}.json`,
-          },
-        }),
-      ).rejects.toThrow("immutable interrupted package drift");
-      await expect(
-        confirmInterruptedPackage(transaction as unknown as DB, {
-          ...registration,
-          proofObject: { ...registration.proofObject, generation: "125" },
-        }),
-      ).rejects.toThrow("immutable interrupted package drift");
-      await expect(
-        insertInterruptedPackage(transaction as unknown as DB, {
-          ...registration,
-          proofByteSize: 262145,
-        }),
-      ).rejects.toThrow("262144-byte cap");
-      await expect(
-        transaction.transaction(async (nested) => {
-          await nested.execute(
-            sql`UPDATE solver_evidence_interrupted_packages SET proof_sha256='1' WHERE id=${first.id}::uuid`,
-          );
-        }),
-      ).rejects.toThrow(
-        "Interrupted HZ package acknowledgements are immutable",
-      );
-      throw rollback;
-    }),
-  ).rejects.toBe(rollback);
-});
+        expect(proofObject).toEqual({
+          proof_sha256: registration.proofSha256,
+          proof_byte_size: registration.proofByteSize,
+          proof_object_bucket: registration.proofObject.bucket,
+          proof_object_key: registration.proofObject.key,
+          proof_object_generation: registration.proofObject.generation,
+          proof_object_crc32c: registration.proofObject.crc32c,
+        });
+        await expect(
+          confirmInterruptedPackage(transaction as unknown as DB, {
+            ...registration,
+            proofSha256: "1".repeat(64),
+            proofObject: {
+              ...registration.proofObject,
+              key: `solver-evidence-partial/v1/proofs/sha256/11/${"1".repeat(64)}.json`,
+            },
+          }),
+        ).rejects.toThrow("immutable interrupted package drift");
+        await expect(
+          confirmInterruptedPackage(transaction as unknown as DB, {
+            ...registration,
+            proofObject: { ...registration.proofObject, generation: "125" },
+          }),
+        ).rejects.toThrow("immutable interrupted package drift");
+        await expect(
+          insertInterruptedPackage(transaction as unknown as DB, {
+            ...registration,
+            proofByteSize: MAX_DETACHED_PROOF_BYTES + 1,
+          }),
+        ).rejects.toThrow(
+          `${MAX_DETACHED_PROOF_BYTES}-byte detached proof codec limit`,
+        );
+        await expect(
+          transaction.transaction(async (nested) => {
+            await nested.execute(
+              sql`UPDATE solver_evidence_interrupted_packages SET proof_sha256='1' WHERE id=${first.id}::uuid`,
+            );
+          }),
+        ).rejects.toThrow(
+          "Interrupted HZ package acknowledgements are immutable",
+        );
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+  },
+);
 
 it.each([
   "closed campaign",
@@ -370,13 +414,13 @@ it.each([
           );
         if (fault === "attempt ownership")
           await transaction.execute(sql`INSERT INTO result_attempts(id,sim_job_id,engine_job_id,aoa_deg)
-          VALUES(${randomUUID()}::uuid,${fixture.simJobId}::uuid,${fixture.simJobId},5)`);
+          VALUES(${randomUUID()}::uuid,${fixture.simJobId}::uuid,${fixture.simJobId},${registration.interruptedAoaDeg})`);
         if (fault === "result ownership")
           await transaction.execute(sql`INSERT INTO results(id,sim_job_id,engine_job_id,aoa_deg)
-          VALUES(${randomUUID()}::uuid,${fixture.simJobId}::uuid,${fixture.simJobId},5)`);
+          VALUES(${randomUUID()}::uuid,${fixture.simJobId}::uuid,${fixture.simJobId},${registration.interruptedAoaDeg})`);
         if (fault === "artifact ownership")
           await transaction.execute(sql`INSERT INTO solver_evidence_artifacts(id,sim_job_id,engine_job_id,aoa_deg)
-          VALUES(${randomUUID()}::uuid,${fixture.simJobId}::uuid,${fixture.simJobId},5)`);
+          VALUES(${randomUUID()}::uuid,${fixture.simJobId}::uuid,${fixture.simJobId},${registration.interruptedAoaDeg})`);
         await expect(
           insertInterruptedPackage(transaction as unknown as DB, registration),
         ).rejects.toThrow();

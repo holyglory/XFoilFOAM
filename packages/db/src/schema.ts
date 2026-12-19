@@ -9980,6 +9980,8 @@ export const solverEvidenceInterruptedPackages = pgTable(
     dispatchSignature: text("dispatch_signature").notNull(),
     scopeSha256: text("scope_sha256").notNull(),
     proofSha256: text("proof_sha256").notNull(),
+    /** Detached proof JSON byte size in GCS; migration 0263 mirrors the
+     * hz_cancelled_forensic.py 64 MiB MAX_JSON limit. The payload is never in DB. */
     proofByteSize: bigint("proof_byte_size", { mode: "number" }).notNull(),
     originalManifestSha256: text("original_manifest_sha256").notNull(),
     originalManifestByteSize: bigint("original_manifest_byte_size", {

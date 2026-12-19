@@ -77,7 +77,8 @@ CREATE TABLE public.solver_evidence_interrupted_packages (
     AND object_sha256 ~ '^[a-f0-9]{64}$'
   ),
   CONSTRAINT solver_evidence_interrupted_packages_size_check CHECK (
-    proof_byte_size BETWEEN 1 AND 262144
+    -- hz_cancelled_forensic.py MAX_JSON: only detached proof metadata is kept here.
+    proof_byte_size BETWEEN 1 AND 67108864
     AND original_manifest_byte_size > 0
     AND truncated_original_byte_size > 0
     AND object_byte_size > 0

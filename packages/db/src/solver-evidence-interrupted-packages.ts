@@ -16,7 +16,9 @@ const EMPTY_MEMBER_SET_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const OBJECT_PREFIX = "solver-evidence-partial/v1/sha256/";
 const PROOF_OBJECT_PREFIX = "solver-evidence-partial/v1/proofs/sha256/";
-const MAX_PROOF_BYTES = 262_144;
+/** Matches hz_cancelled_forensic.py MAX_JSON. The DB stores only this size and
+ * the detached object's identity; it never stores the proof JSON payload. */
+export const MAX_DETACHED_PROOF_BYTES = 64 * 1024 ** 2;
 const MAX_GCS_GENERATION = 18_446_744_073_709_551_615n;
 
 export interface CancelledHzInterruptedScope {
@@ -257,8 +259,10 @@ function validateRegistration(input: InterruptedPackageRegistration): void {
     input.proofByteSize,
     "proofByteSize",
   );
-  if (proofByteSize > MAX_PROOF_BYTES)
-    fail(`proofByteSize exceeds the ${MAX_PROOF_BYTES}-byte cap`);
+  if (proofByteSize > MAX_DETACHED_PROOF_BYTES)
+    fail(
+      `proofByteSize exceeds the ${MAX_DETACHED_PROOF_BYTES}-byte detached proof codec limit`,
+    );
   hash(input.originalManifestSha256, "originalManifestSha256");
   positiveSafeInteger(
     input.originalManifestByteSize,
