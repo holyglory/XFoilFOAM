@@ -5,8 +5,9 @@ Stdin: exact [job, assignment signature] rows for a read-only preview. Applying
 requires the reviewed [job, assignment signature, plan] rows and --discard SHA
 from that preview. Fresh full Google reads, signed report equivalence, complete
 local archive/member reads and both database/native fences are mandatory.
-Unknown or untransferable files keep the entire job. Original control/history
-JSON is retained under the submission, alongside the cancellation tombstone.
+Unknown or untransferable evidence keeps the entire job. Redundant result and
+continuation JSON requires semantic equivalence with Google-held full reports.
+Disposable runtime/control JSON is discarded; no history is moved or copied.
 Nothing is scheduled automatically and no database history is deleted.
 """
 import argparse

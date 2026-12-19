@@ -6773,6 +6773,14 @@ def _cancelled_historical_directory_fixture(p):
     _write(root / 'meshes/shared/constant/polyMesh/faces', b'retained original mesh\n')
     _write(root / 'cancelled', b'cancelled')
     result = json.loads((root / 'result.json').read_bytes())
+    # These are transport stubs for already-verified Google report content, not
+    # independent custody proof. The operator boundary separately requires the
+    # actual immutable archived report members and fresh generation readbacks.
+    for collection in (p['proofs'], p['hub'][3]):
+        for item in collection:
+            item.update(reportsGcsVerified=True,
+                        resultHeader={k: v for k, v in result.items() if k != 'polars'},
+                        polarHeader=dict(item['polar']))
     for polar in result['polars']:
         case = polar['points'][0]['case_slug']
         _write_json(root / 'continuation-metadata' / (hashlib.sha256(case.encode()).hexdigest() + '.json'),
@@ -6802,24 +6810,33 @@ def _release_historical_directory(p, expected=None, guard=None):
 
 
 @pytest.mark.parametrize('publication', [True, False])
-def test_cancelled_historical_directory_releases_raw_preserves_exact_histories(cancelled_historical_directory_job, publication):
+def test_cancelled_historical_directory_releases_without_local_result_copies(cancelled_historical_directory_job, publication):
     p = cancelled_historical_directory_job
     assert p['invoke']()['files'] == 0
     if not publication:
         (p['root'] / '.publication.lock').unlink()
+    before = _inventory_snapshot(p['root'].parent.parent)
     plan = _release_historical_directory(p)
-    assert plan['files'] > 0 and not (p['sub'] / p['d']['METADATA']).exists()
-    originals = {name: (p['root'] / name).read_bytes() for name, _, _ in plan['retainedMetadata']}
+    assert _inventory_snapshot(p['root'].parent.parent) == before
+    assert plan['files'] > 0 and set(plan) == {'version', 'basis', 'job', 'authority', 'inventory',
+                                               'files', 'allocatedBytes', 'workingFiles', 'plan'}
     tombstones = {path.name: path.read_bytes() for path in p['sub'].iterdir()}
     assert _release_historical_directory(p, plan['plan']) == plan
-    assert not p['root'].exists() and not (p['sub'] / p['d']['STAGE']).exists()
-    assert {name: (p['sub'] / p['d']['METADATA'] / name).read_bytes() for name in originals} == originals
+    assert not p['root'].exists()
+    assert set(os.listdir(p['sub'])) == set(tombstones) | {p['d']['JOURNAL']}
+    journal = (p['sub'] / p['d']['JOURNAL']).read_bytes()
+    assert b'force_history' not in journal and b'polars' not in journal and b'signedPoint' not in journal
     assert {name: (p['sub'] / name).read_bytes() for name in tombstones} == tombstones
     assert _release_historical_directory(p, plan['plan']) == plan
     assert (p['sub'] / p['d']['JOURNAL']).is_file()
+    p['d']['confirm_removal'](p['root'], plan)
+    p['d']['confirm_removal'](p['root'], plan)
+    assert set(os.listdir(p['sub'])) == set(tombstones)
+    assert not list(p['root'].parent.parent.rglob('result.json'))
+    assert not list(p['root'].parent.parent.rglob('continuation-metadata'))
 
 
-def test_cancelled_historical_directory_holds_native_barriers_until_detach(cancelled_historical_directory_job):
+def test_cancelled_historical_directory_holds_native_barriers_until_removal(cancelled_historical_directory_job):
     import subprocess
     import sys
     p = cancelled_historical_directory_job
@@ -6835,8 +6852,68 @@ def test_cancelled_historical_directory_holds_native_barriers_until_detach(cance
     assert not p['root'].exists()
 
 
+@pytest.mark.parametrize(('fault', 'reason', 'reads'), [
+    ('terminal-inline', 'terminal history is not durably archived in Google', []),
+    ('attempt-inline', 'attempt history is not durably archived in Google', ['terminal']),
+    ('terminal-readback', 'terminal Google readback failed', ['terminal']),
+    ('attempt-readback', 'attempt Google readback failed', ['terminal', 'attempt']),
+    ('verified', 'raw archive read reached', ['terminal', 'attempt']),
+    ('working-inline', 'raw archive read reached', []),
+])
+def test_cancelled_historical_google_report_gate(cancelled_historical_job, fault, reason, reads):
+    """Exercise the actual hub custody script with offline transport stubs.
+
+    This covers report admission before raw archive download; native archive
+    verification and the held worker commit are exercised in the journey below.
+    No credentials, real Google client, or production endpoint is used.
+    """
+    import subprocess
+    p = cancelled_historical_job
+    entry = p['hub'][3][0]
+    payload = dict(groups={p['job']: p['hub']}, requireGcsReports=fault != 'working-inline')
+    result = json.loads((p['root'] / 'result.json').read_bytes())
+    setup = f"""
+const payload={json.dumps(payload)}, fault={json.dumps(fault)}, savedResult={json.dumps(result)};
+const entry=Object.values(payload.groups)[0][3][0], reads=[];
+const process={{env:{{AIRFOILFOAM_EVIDENCE_BUCKET:'fixture',AIRFOILFOAM_DEPLOYMENT_ROLE:'hub'}}}};
+const readFileSync=()=>JSON.stringify(payload);
+const terminalReport={{sequence:entry.terminal.sequence,status:{{completed_cases:2}},
+ stopProof:entry.stop,result:savedResult}}, attemptReport={{}};
+const createClient=()=>({{db:{{execute:async()=>[{{sequence:entry.terminal.sequence,
+ content_signature:entry.terminal.signature,report:{{}}}}]}},sql:{{end:async()=>{{}}}}}});
+const querySql=()=>null, installApiReportArchiveReader=async()=>{{}};
+const prepareProgressiveRemoteEvidence=async()=>({{envelope:{{contentSignature:entry.historicalRaw.assignment_signature}},
+ report:attemptReport,point:entry.signedPoint,polar:entry.polar}});
+const resolveStoredProgressiveReport=async()=>terminalReport;
+const validateProgressiveRemoteReport=report=>({{report,contentSignature:entry.terminal.signature}});
+const validateProgressiveExecutionStopProof=()=>{{}};
+const analysisContentHash=value=>value===entry.stop ? entry.historicalRaw.stop_signature : JSON.stringify(value);
+const verifiedProgressiveReportMember=report=>{{
+ const role=report===terminalReport?'terminal':'attempt';
+ return fault===role+'-inline'||fault==='working-inline'?null:{{identity:{{role}}}};
+}};
+const verifyRetainedReportGeneration=async identity=>{{
+ reads.push(identity.role);
+ if(fault===identity.role+'-readback')throw Error(identity.role+' Google readback failed');
+}};
+const brokerArchiveStorage=()=>({{bucket:()=>({{file:()=>({{}})}})}});
+const pinExactGcsGeneration=()=>{{throw Error('raw archive read reached')}};
+const stageBrokerArchive=()=>{{throw Error('unexpected archive staging')}};
+"""
+    source = '\n'.join(line for line in p['h']['AUTHORITY'].splitlines() if not line.startswith('import '))
+    script = setup + '\nasync function verify(){\n' + source + '\n}\n' + """
+try {await verify();throw Error('unexpected success');}
+catch(error) {console.log(JSON.stringify({error:error.message,reads}));}
+"""
+    checked = subprocess.run(['node', '--input-type=module', '-e', script],
+                             capture_output=True, text=True, timeout=15, check=True)
+    assert json.loads(checked.stdout) == {'error': reason, 'reads': reads}
+
+
 @pytest.mark.parametrize('fault', ['rank', 'unknown', 'missing-archive', 'corrupt-archive', 'hardlink',
-                                 'symlink', 'metadata', 'missing-execution', 'uncovered-history'])
+                                 'symlink', 'metadata', 'missing-execution', 'uncovered-history',
+                                 'unarchived-report', 'result-extra', 'polar-extra', 'result-force-history',
+                                 'sidecar-extra', 'legacy-retained-copy'])
 def test_cancelled_historical_directory_refuses_every_unproved_source(cancelled_historical_directory_job, fault):
     p = cancelled_historical_directory_job
     root = p['root']
@@ -6859,18 +6936,32 @@ def test_cancelled_historical_directory_refuses_every_unproved_source(cancelled_
         _write_json(path, data)
     elif fault == 'missing-execution':
         (root / '.execute.lock').unlink()
+    elif fault == 'unarchived-report':
+        p['proofs'][0].pop('reportsGcsVerified')
+    elif fault in ('result-extra', 'polar-extra', 'result-force-history'):
+        data = json.loads((root / 'result.json').read_bytes())
+        target = {'result-extra': data, 'polar-extra': data['polars'][0],
+                  'result-force-history': data['polars'][0]['attempts'][0]}[fault]
+        target['force_history'] = {'irreplaceable': [7, 8, 9]}
+        _write_json(root / 'result.json', data)
+    elif fault == 'sidecar-extra':
+        path = next((root / 'continuation-metadata').iterdir())
+        data = json.loads(path.read_bytes()); data['extra_history'] = [7, 8, 9]
+        _write_json(path, data)
+    elif fault == 'legacy-retained-copy':
+        _write(p['sub'] / 'retained-cancelled-historical-directory-v1/result.json', b'old retained history')
     else:
         _write(root / 'cases/c1/transient_a0/processor0/log.pimpleFoam', b'additional force history')
     before = {path: path.read_bytes() for path in root.rglob('*') if path.is_file()}
     with pytest.raises((ValueError, JobRetentionRefused, FileNotFoundError)):
         _release_historical_directory(p)
-    assert root.is_dir() and not (p['sub'] / p['d']['STAGE']).exists()
+    assert root.is_dir()
     assert not (p['sub'] / p['d']['JOURNAL']).exists()
     assert {path: path.read_bytes() for path in before} == before
 
 
 @pytest.mark.parametrize('fault', ['added-file', 'replaced-file', 'lost-fence', 'expired', 'denied'])
-def test_cancelled_historical_directory_rechecks_until_detach(cancelled_historical_directory_job, monkeypatch, fault):
+def test_cancelled_historical_directory_rechecks_until_removal(cancelled_historical_directory_job, monkeypatch, fault):
     import time
     p = cancelled_historical_directory_job
     plan = _release_historical_directory(p)
@@ -6887,25 +6978,43 @@ def test_cancelled_historical_directory_rechecks_until_detach(cancelled_historic
         return fault != 'denied'
     with pytest.raises((ValueError, JobRetentionRefused)):
         _release_historical_directory(p, plan['plan'], guard)
-    assert p['root'].is_dir() and not (p['sub'] / p['d']['STAGE']).exists()
+    assert p['root'].is_dir()
     assert (p['sub'] / p['d']['JOURNAL']).is_file()
 
 
-def test_cancelled_historical_directory_recovers_created_publication_before_detach(cancelled_historical_directory_job, monkeypatch):
-    from airfoilfoam import worker_retirement
+def test_cancelled_historical_directory_recovers_created_publication_before_unlink(cancelled_historical_directory_job, monkeypatch):
     p = cancelled_historical_directory_job
     (p['root'] / '.publication.lock').unlink()
     plan = _release_historical_directory(p)
-    def interrupt(*_):
-        raise InterruptedError('before atomic detach')
+    unlink = Path.unlink
+    def interrupt(path, *args, **kwargs):
+        if path.is_relative_to(p['root']):
+            raise InterruptedError('before first unlink')
+        return unlink(path, *args, **kwargs)
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(worker_retirement, '_detach', interrupt)
-        with pytest.raises(InterruptedError, match='before atomic detach'):
+        interrupted.setattr(Path, 'unlink', interrupt)
+        with pytest.raises(InterruptedError, match='before first unlink'):
             _release_historical_directory(p, plan['plan'])
     assert p['root'].is_dir() and (p['root'] / '.publication.lock').stat().st_size == 0
     assert _release_historical_directory(p) == plan
     assert _release_historical_directory(p, plan['plan']) == plan
     assert not p['root'].exists()
+
+
+def test_cancelled_historical_directory_retries_interruption_before_journal(cancelled_historical_directory_job, monkeypatch):
+    from airfoilfoam import worker_retirement
+    p = cancelled_historical_directory_job
+    (p['root'] / '.publication.lock').unlink()
+    plan = _release_historical_directory(p)
+    def interrupt(*_):
+        raise InterruptedError('before journal publication')
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(worker_retirement, '_publish_journal', interrupt)
+        with pytest.raises(InterruptedError, match='journal publication'):
+            _release_historical_directory(p, plan['plan'])
+    assert not (p['sub'] / p['d']['JOURNAL']).exists()
+    assert _release_historical_directory(p) == plan
+    assert _release_historical_directory(p, plan['plan']) == plan
 
 
 @pytest.mark.parametrize('unknown', [False, True])
@@ -6915,7 +7024,7 @@ def test_cancelled_historical_directory_recovers_only_sealed_survivors(cancelled
     unlink = Path.unlink
     calls = []
     def interrupt(path, *args, **kwargs):
-        if p['d']['STAGE'] in path.parts:
+        if path.is_relative_to(p['root']):
             if calls:
                 raise InterruptedError('after first sealed unlink')
             calls.append(path)
@@ -6924,15 +7033,44 @@ def test_cancelled_historical_directory_recovers_only_sealed_survivors(cancelled
         interrupted.setattr(Path, 'unlink', interrupt)
         with pytest.raises(InterruptedError, match='first sealed unlink'):
             _release_historical_directory(p, plan['plan'])
-    assert not p['root'].exists() and (p['sub'] / p['d']['STAGE']).is_dir()
+    assert p['root'].is_dir()
+    assert set(os.listdir(p['sub'])) == {'.submission.lock', '.submission-accepted.json',
+                                        '.submission-cancelled.json', p['d']['JOURNAL']}
     if unknown:
-        extra = _write(p['sub'] / p['d']['STAGE'] / 'unexpected', b'retain on doubt')
-        with pytest.raises(ValueError, match='unverified entry after detach'):
+        extra = _write(p['root'] / 'unexpected', b'retain on doubt')
+        with pytest.raises(ValueError, match='unverified entry during removal'):
             _release_historical_directory(p, plan['plan'])
         assert extra.read_bytes() == b'retain on doubt'
     else:
         assert _release_historical_directory(p, plan['plan']) == plan
-        assert not (p['sub'] / p['d']['STAGE']).exists()
+        assert not p['root'].exists()
+
+
+@pytest.mark.parametrize('boundary', ['.publication.lock', '.execute.lock', 'root'])
+def test_cancelled_historical_directory_retries_final_empty_lock_removal(cancelled_historical_directory_job, monkeypatch, boundary):
+    p = cancelled_historical_directory_job
+    plan = _release_historical_directory(p)
+    unlink, rmdir = Path.unlink, Path.rmdir
+    def interrupt_unlink(path, *args, **kwargs):
+        value = unlink(path, *args, **kwargs)
+        if path == p['root'] / boundary:
+            raise InterruptedError('after final lock unlink')
+        return value
+    def interrupt_rmdir(path, *args, **kwargs):
+        if path == p['root'] and boundary == 'root':
+            raise InterruptedError('before final root removal')
+        return rmdir(path, *args, **kwargs)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Path, 'unlink', interrupt_unlink)
+        interrupted.setattr(Path, 'rmdir', interrupt_rmdir)
+        with pytest.raises(InterruptedError, match='final'):
+            _release_historical_directory(p, plan['plan'])
+    assert p['root'].is_dir() and set(os.listdir(p['root'])) <= {'.execute.lock', '.publication.lock'}
+    before = _inventory_snapshot(p['root'].parent.parent)
+    assert _release_historical_directory(p) == plan
+    assert _inventory_snapshot(p['root'].parent.parent) == before
+    assert _release_historical_directory(p, plan['plan']) == plan
+    assert not p['root'].exists()
 
 
 @pytest.mark.parametrize('fault', ['corrupt-later-archive', 'missing-archive', 'extra-archive',
@@ -7409,7 +7547,8 @@ def test_cancelled_historical_native_refuses_guard_time_replacement(cancelled_hi
 
 @pytest.mark.parametrize(('directory_mode', 'fault'),
     [(False, f) for f in (None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired', 'verifier-unavailable')]
-    + [(True, f) for f in (None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired', 'verifier-unavailable')])
+    + [(True, f) for f in (None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired',
+                          'verifier-unavailable', 'lost-commit', 'lost-confirmation')])
 def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_job, monkeypatch, capsys, fault, directory_mode):
     """Real native archive/lock/unlink process, with only external transports stubbed.
 
@@ -7434,11 +7573,18 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     _write(sub / '.submission.lock', b'')
     _write_json(sub / '.submission-accepted.json', dict(job_id=p['job'], state='accepted'))
     _write_json(sub / '.submission-cancelled.json', dict(job_id=p['job'], state='cancelled'))
-    events, clock_shift = [], [0]
+    events, clock_shift, committed, pending = [], [0], [], []
     @contextlib.contextmanager
     def database(_):
         def query(text):
             events.append(text)
+            if "SELECT j.strip_report->'workerRetirement'" in text:
+                return [json.dumps(committed[0])] if committed else []
+            if text.endswith('COMMIT') and pending:
+                committed[:] = pending[:]
+                pending.clear()
+                if fault == 'lost-commit':
+                    raise ValueError('lost commit response')
             if 'txid_current' in text:
                 return ['41']
             if 'WITH planned AS MATERIALIZED' in text:
@@ -7446,6 +7592,10 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
             if 'SELECT EXISTS(SELECT FROM result_media WHERE starts_with' in text:
                 return ['t' if fault == 'late-reference' else 'f']
             if 'UPDATE sim_jobs SET strip_report' in text:
+                if directory_mode:
+                    import re
+                    value = json.loads(re.search(r"jsonb_build_object\('workerRetirement','([^']+)'::jsonb", text)[1])
+                    pending[:] = [dict(value, authorizedAt='fixture-commit', removedAt='fixture-commit')]
                 return [p['job']]
             return []
         yield query
@@ -7522,6 +7672,29 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     if fault == 'missing-publication':
         assert not (root / '.publication.lock').exists()
     events.clear()
+    if directory_mode and fault in ('lost-commit', 'lost-confirmation'):
+        confirm = None
+        if fault == 'lost-confirmation':
+            # The remote loads its own copy of this module; fail only the exact
+            # journal prune, after the database has committed its small receipt.
+            confirm = Path.unlink
+            def lost_confirmation(path, *args, **kwargs):
+                if path == sub / p['d']['JOURNAL']:
+                    raise InterruptedError('lost confirmation')
+                return confirm(path, *args, **kwargs)
+            monkeypatch.setattr(Path, 'unlink', lost_confirmation)
+        with pytest.raises((ValueError, InterruptedError), match='lost'):
+            invoke({p['job']: preview})
+        assert committed and not root.exists() and (sub / p['d']['JOURNAL']).exists()
+        if confirm is not None:
+            monkeypatch.setattr(Path, 'unlink', confirm)
+        capsys.readouterr()
+        started = len(native_processes)
+        invoke({p['job']: preview})
+        assert len(native_processes) == started and not (sub / p['d']['JOURNAL']).exists()
+        invoke({p['job']: preview})
+        assert len(native_processes) == started
+        return
     if fault in {'denied', 'hub-gone', 'late-reference', 'expired', 'verifier-unavailable'}:
         reason = {'denied':'hub authority not affirmed', 'hub-gone':'proof interrupted',
                   'late-reference':'directory acquired a reference' if directory_mode else 'working path acquired',
@@ -7540,13 +7713,16 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
         if fault == 'missing-publication' and not directory_mode:
             assert (root / '.publication.lock').is_file()
         if directory_mode:
-            assert not root.exists() and (sub / p['d']['JOURNAL']).is_file()
-            for name in ('request.json', 'status.json', 'result.json'):
-                assert (sub / p['d']['METADATA'] / name).read_bytes() == preserved[root / name]
+            assert not root.exists() and not (sub / p['d']['JOURNAL']).exists()
+            assert set(os.listdir(sub)) == {'.submission.lock', '.submission-accepted.json', '.submission-cancelled.json'}
+            started = len(native_processes)
+            invoke({p['job']: preview})
+            assert len(native_processes) == started
+            assert b'force_history' not in json.dumps(committed).encode()
         else:
             assert json.loads((root / h['DONE']).read_bytes())['state'] == 'complete'
         assert any('UPDATE sim_jobs SET strip_report' in item for item in events)
-        assert events[-1].endswith('COMMIT')
+        assert any(item.endswith('COMMIT') for item in events)
     if root.exists():
         assert {path: path.read_bytes() for path in preserved} == preserved
 

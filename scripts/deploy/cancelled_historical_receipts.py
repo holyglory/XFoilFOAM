@@ -2,7 +2,7 @@
 
 The stock native operation retains every original manifest and raw source.
 Only the separate manual directory entry point supplies directory_code, whose
-complete custody proof, retained metadata and held commit gates own removal.
+complete Google custody proof and held commit gates own removal without copies.
 Mixed canonical/historical jobs remain outside both narrow operations.
 """
 import contextlib
@@ -512,7 +512,7 @@ import {installApiReportArchiveReader} from './src/progressive-report-archive-re
 import {verifiedProgressiveReportMember,resolveStoredProgressiveReport} from '@aerodb/db/progressive-report-reader';
 import {verifyRetainedReportGeneration} from './src/progressive-report-archive-reader.ts';
 import {brokerArchiveStorage,stageBrokerArchive} from './src/report-archive-broker.ts';
-const groups=JSON.parse(readFileSync(0,'utf8')), result={}, client=brokerArchiveStorage();
+const {groups,requireGcsReports=false}=JSON.parse(readFileSync(0,'utf8')), result={}, client=brokerArchiveStorage();
 const bucket=process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim();
 if(!bucket || process.env.AIRFOILFOAM_DEPLOYMENT_ROLE!=='hub') throw Error('hub required');
 const {db,sql}=createClient({max:1});
@@ -521,7 +521,7 @@ await installApiReportArchiveReader();
 try {
  for(const [job,group] of Object.entries(groups)) {
   result[job]=[];
-  let terminal;
+  let terminal, resultHeader;
   for(const entry of group[3]) {
    const h=entry.historicalRaw;
    validateProgressiveExecutionStopProof(entry.stop);
@@ -535,17 +535,25 @@ try {
       WHERE sim_job_id=${job}::uuid ORDER BY sequence DESC LIMIT 1`);
     must(stored && Number(stored.sequence)===entry.terminal.sequence && stored.content_signature===entry.terminal.signature,
       'terminal report owner changed');
-    const checked=validateProgressiveRemoteReport(await resolveStoredProgressiveReport(db,'remote',stored,job),source.envelope);
+    const resolved=await resolveStoredProgressiveReport(db,'remote',stored,job);
+    const checked=validateProgressiveRemoteReport(resolved,source.envelope);
     must(checked.contentSignature===stored.content_signature && checked.report.status.completed_cases===group[1],
       'terminal report bytes changed');
     validateProgressiveExecutionStopProof(checked.report.stopProof);
     must(checked.report.stopProof.job_id===job,'terminal stop owner changed');
-    const lastMember=verifiedProgressiveReportMember(checked.report);
+    const lastMember=verifiedProgressiveReportMember(resolved);
+    must(!requireGcsReports || lastMember,'terminal history is not durably archived in Google');
     if(lastMember) await verifyRetainedReportGeneration(lastMember.identity);
+    if(requireGcsReports) {
+     must(checked.report.result,'terminal result is unavailable');
+     const {polars,...header}=checked.report.result;
+     resultHeader=header;
+    }
     terminal={sequence:checked.report.sequence,signature:checked.contentSignature,stop:checked.report.stopProof};
    }
    must(analysisContentHash(terminal)===analysisContentHash(entry.terminal),'terminal report identity changed');
    const member=verifiedProgressiveReportMember(source.report);
+   must(!requireGcsReports || member,'attempt history is not durably archived in Google');
    if(member) await verifyRetainedReportGeneration(member.identity);
    const f=pinExactGcsGeneration(client.bucket(bucket).file(h.object_key),h.generation),[m]=await f.getMetadata();
    const expected={'airfoilfoam-schema-version':'1',format:'tar+zstd','stored-sha256':h.stored_sha256,
@@ -559,8 +567,10 @@ try {
    const staged=await stageBrokerArchive(f.createReadStream({validation:'crc32c',decompress:false}),
     {sha256:h.stored_sha256,byteSize:h.stored_bytes},h.crc32c,1024**3);
    await staged.remove();
+   const {points,attempts,...polarHeader}=source.polar;
    result[job].push({...entry,signedPoint:source.point,polar:{chord:source.polar.chord,speed:source.polar.speed,
-    reynolds:source.polar.reynolds,mach:source.polar.mach??null}});
+    reynolds:source.polar.reynolds,mach:source.polar.mach??null},
+    ...(requireGcsReports ? {reportsGcsVerified:true,resultHeader,polarHeader} : {})});
   }
  }
  console.log(JSON.stringify(result));
@@ -700,6 +710,8 @@ def match(job, assignment, hub, worker):
         proofs.append(dict(directory=directory[len(prefix):], catalogSha256=hashlib.sha256(catalog.encode()).hexdigest(),
                            manifestSha256=h['manifest_sha256'], manifestByteSize=h['manifest_bytes'],
                            generation=h['generation'], historicalRaw=h, signedPoint=point, polar=entry['polar'],
+                           **({k: entry[k] for k in ('reportsGcsVerified', 'resultHeader', 'polarHeader')}
+                              if entry.get('reportsGcsVerified') is True else {}),
                            **({'regime': 'urans'} if local['method'] == 'openfoam.urans' else {})))
     require(not signed, "unmatched historical custody")
     return sorted(proofs, key=lambda p: p['directory'])
@@ -933,6 +945,14 @@ def remote(n, code, dependencies, pairs, hub, plans, directory_code=None):
     job, assignment = pair
     result, held = {}, {}
     with n['database'](False) as query:
+        if directory is not None and plans is not None:
+            committed = directory['committed_receipt'](n, query, pair, plans[job])
+            if committed is not None:
+                root, _ = n['position'](n['VOLUME'], job)
+                directory['confirm_removal'](root, committed)
+                result[job] = [committed['plan'], committed['allocatedBytes'], committed['files']]
+                print(encode(dict(op='result', result=dict(ok=result, held={}))), flush=True)
+                return
         # The worker-side rehearsal is a real read-only snapshot. It must not
         # hold a database lock while the native verifier hashes the saved case.
         worker, held = read_only_snapshot(n, query, pairs, False, hub)
@@ -1077,6 +1097,13 @@ except Exception as error:
                                     require("'" not in value, 'invalid historical receipt')
                                     receipt_sql = f"UPDATE sim_jobs SET strip_report=COALESCE(strip_report,'{{}}'::jsonb)||jsonb_build_object('historicalCancelledWorkingFiles','{value}'::jsonb) WHERE id='{job}' RETURNING id"
                                 require(active_query(receipt_sql) == [job], 'historical receipt not recorded')
+                            if directory is not None:
+                                # This fresh read is outside the completed commit
+                                # gate. An uncertain/lost COMMIT keeps the journal
+                                # for an exact retry; no history is retained here.
+                                committed = directory['committed_receipt'](n, query, pair, plans[job])
+                                require(committed == item, 'historical committed removal not confirmed')
+                                directory['confirm_removal'](root, committed)
                         else:
                             require(response['op'] == 'result', 'historical native result missing')
                             item = response['result']
@@ -1118,7 +1145,8 @@ def controller(n, code, source, values, discard, directory_code=None):
             if pinned:
                 command = ['docker', 'exec', '-i', '-w', '/app/apps/api', 'app-node-api-1',
                            'node', '--import', 'tsx', '--input-type=module', '-e', AUTHORITY]
-                proc = subprocess.run(n['N']['ssh']('airfoils.pro') + [shlex.join(command)], input=encode(pinned),
+                proc = subprocess.run(n['N']['ssh']('airfoils.pro') + [shlex.join(command)],
+                    input=encode(dict(groups=pinned, requireGcsReports=directory is not None)),
                     text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=True)
                 checked = json.loads(proc.stdout)
                 require(set(checked) == {job} and len(checked[job]) == pinned[job][1], 'historical hub proof incomplete')
@@ -1151,7 +1179,7 @@ def controller(n, code, source, values, discard, directory_code=None):
                                 response = read_line(proc.stdout, time.monotonic()+15)
                             else:
                                 # Keep both owners' final fences held through
-                                # the native atomic detach, not merely the reply.
+                                # the native removal, not merely the reply.
                                 with directory['held_commit'](n, query, pair, True, pinned, seconds=COMMIT_SECONDS) as active:
                                     proc.stdin.write((encode(dict(job=job,plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
                                     authorized = True

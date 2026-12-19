@@ -1,5 +1,19 @@
 schema=2
 
+[test.cancelled-historical-release]
+timeout_seconds=1800
+[test.cancelled-historical-release.postgres]
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
+[[test.cancelled-historical-release.check]]
+name="historical-release"
+tier="development"
+timeout_seconds=1500
+env={PYTHONDONTWRITEBYTECODE="1"}
+command=["/bin/bash","-c",'PYTHONPATH="$PWD/src" exec .venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- .venv/bin/python -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py -k cancelled_historical -q --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"']
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
 [test.original-media-custody]
 timeout_seconds=1800
 [test.original-media-custody.postgres]
