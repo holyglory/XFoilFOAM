@@ -1610,7 +1610,9 @@ def cloud_check(groups, *, historical_aliases=False):
     require(proc.returncode == 0, "cloud reader unavailable")
     result = json.loads(proc.stdout)
     require(set(result) == set(groups), "cloud reader incomplete")
-    for job, (_, _, _, points, _, _) in groups.items():
+    for job, group in groups.items():
+        require(type(group) is list and len(group) >= 4, "cloud group shape")
+        points = group[3]
         assets = [x for point in points for x in (point, point["history"]) if x]
         if result[job].get("error"):
             continue
