@@ -1789,6 +1789,8 @@ it("uploads and freshly verifies through the real worker client using only its e
         // The fixture hosts both schemas in one rollback transaction. Keep the
         // actual HTTP transport, switching only the two simulated process roles.
         const nativeFetch = globalThis.fetch;
+        let busyRead: "receipt" | "verify" | "unclassified" | null = null;
+        const readBodies: string[] = [];
         let requests = 0,
           replaceChallenge = false,
           replaceLocalPath = false;
@@ -1796,6 +1798,23 @@ it("uploads and freshly verifies through the real worker client using only its e
           "fetch",
           async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
             requests++;
+            if (init?.method === "POST" && typeof init.body === "string" &&
+                /\/upload\/(receipt|verify)$/.test(String(input))) {
+              readBodies.push(init.body);
+              if (busyRead === "unclassified") {
+                busyRead = null;
+                return new Response("cloud unavailable", { status: 503 });
+              }
+              if (busyRead && String(input).endsWith("/upload/" + busyRead)) {
+                busyRead = null;
+                const body = JSON.stringify({ code: "sync_capacity_busy", retryAfterMs: 1000 });
+                return new Response(body, {
+                  status: 503,
+                  headers: { "content-type": "application/json", "retry-after": "1",
+                    "content-length": String(Buffer.byteLength(body)) },
+                });
+              }
+            }
             const role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
             process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
             try {
@@ -1901,6 +1920,12 @@ it("uploads and freshly verifies through the real worker client using only its e
         // Expire only immutable proof reuse. A real slow cold archive read must
         // outlast the former ten-second receipt timeout and still succeed.
         clockOffset += 120_001;
+        busyRead = "unclassified";
+        const atCloudError = requests;
+        await expect(readWorkerOriginalMediaCustody(x.db, source)).rejects.toThrow(/503/);
+        expect(requests).toBe(atCloudError + 1);
+        busyRead = "receipt";
+        const atReceipt = readBodies.length;
         archive.state.delayMs = 16_000;
         const receiptStarted = Date.now();
         const acknowledged = await readWorkerOriginalMediaCustody(
@@ -1908,13 +1933,17 @@ it("uploads and freshly verifies through the real worker client using only its e
           source,
           AbortSignal.timeout(45_000),
         );
-        expect(Date.now() - receiptStarted).toBeGreaterThanOrEqual(15_500);
+        expect(readBodies.slice(atReceipt)).toEqual([readBodies[atReceipt], readBodies[atReceipt]]);
+        expect(Date.now() - receiptStarted).toBeGreaterThanOrEqual(16_500);
         archive.state.delayMs = 0;
         expect(acknowledged.sourceSha256).toBe(receipt.sourceSha256);
         await expect(
           readWorkerOriginalMediaCustody(x.db, source, AbortSignal.abort()),
         ).rejects.toThrow();
+        busyRead = "verify";
+        const atVerify = readBodies.length;
         const fresh = await verifyWorkerOriginalMediaCustody(x.db, receipt);
+        expect(readBodies.slice(atVerify)).toEqual([readBodies[atVerify], readBodies[atVerify]]);
         expect(fresh.object.generation).toBe(receipt.object.generation);
         expect(fresh.challengeId).toMatch(/^[a-f0-9-]{36}$/);
         const readsBeforePushOff = x.cloud.state.reads;

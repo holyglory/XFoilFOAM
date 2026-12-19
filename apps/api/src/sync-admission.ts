@@ -9,7 +9,7 @@ import type { DB } from "@aerodb/db/client";
 
 export const SYNC_DATA_CONNECTIONS = 4;
 export const SYNC_CONTROL_CONNECTIONS = 2;
-type Traffic = "control" | "report" | "polar" | "transfer";
+type Traffic = "control" | "assignment" | "report" | "polar" | "transfer" | "archive";
 export const SYNC_REPORT_LIMIT = 2;
 export const SYNC_NON_REPORT_LIMIT = 2;
 const heavyLimit = 3;
@@ -17,6 +17,7 @@ const controlLimit = 8;
 
 interface Ticket {
   kind: Traffic;
+  releaseArchiveLookup?: () => void;
   abort: AbortController;
   started: number;
   running: boolean;
@@ -38,6 +39,15 @@ const context = new AsyncLocalStorage<{
  * started writing, it retains its slot and finishes normally even if a peer left. */
 export function syncRequestSignal(): AbortSignal | undefined {
   return context.getStore()?.ticket.abort.signal;
+}
+/** The authenticated, generation-bound download has finished its last SQL
+ * lookup. Keep the stream permit until response completion or disconnect. */
+export function beginBoundArchiveStream(): void {
+  const scope = context.getStore();
+  if (scope?.ticket.kind !== "archive") return;
+  scope.ticket.abort.signal.throwIfAborted();
+  if (scope.inTransaction) throw Error("Archive stream inside transaction");
+  scope.ticket.releaseArchiveLookup?.();
 }
 export function assertSyncClientActive(): void {
   syncRequestSignal()?.throwIfAborted();
@@ -70,6 +80,11 @@ function traffic(
   const path = route.slice("/api/sync/v1/".length);
   if (path === "progressive-executions/:executionId/reports") return "report";
   if (path === "polars") return "polar";
+  if (method === "GET" || method === "HEAD") {
+    if (path === "progressive-executions" || path === "progressive-executions/:executionId")
+      return "assignment";
+    if (path === "evidence-uploads/:id/download") return "archive";
+  }
   if (
     path === "status" ||
     /^progressive-executions\/:executionId\/(?:control|start)$/.test(path) ||
@@ -166,6 +181,8 @@ function counts(): Counts {
 function counters(): Record<Traffic, Counts> {
   return {
     control: counts(),
+    assignment: counts(),
+    archive: counts(),
     report: counts(),
     polar: counts(),
     transfer: counts(),
@@ -177,11 +194,15 @@ function counters(): Record<Traffic, Counts> {
 export function installSyncAdmission(app: FastifyInstance): void {
   const active: Record<Traffic, number> = {
     control: 0,
+    assignment: 0,
+    archive: 0,
     report: 0,
     polar: 0,
     transfer: 0,
   };
   const reports = new Set<string>();
+  const downloads = new Set<string>();
+  const archiveLookups = new Set<Ticket>();
   const tickets = new WeakMap<FastifyRequest, Ticket>();
   let observed = counters();
   const outstanding = new Set<Ticket>();
@@ -237,14 +258,24 @@ export function installSyncAdmission(app: FastifyInstance): void {
               (req.params as { executionId: string }).executionId,
             ).toLowerCase()
           : undefined;
-      const nonReport = active.polar + active.transfer;
+      const download = kind === "archive"
+        ? String((req.params as { id: string }).id).toLowerCase()
+        : undefined;
+      // Use the fourth data connection for one assignment lookup, never
+      // borrowing from heartbeat/control. Downloads count against both heavy
+      // limits until authenticated. Streaming cannot occupy report capacity.
+      const nonReport = active.polar + active.transfer + archiveLookups.size;
       const busy =
         kind === "control"
           ? active.control >= controlLimit
-          : active.report + nonReport >= heavyLimit ||
-            (kind === "report"
-              ? active.report >= SYNC_REPORT_LIMIT || reports.has(key!)
-              : nonReport >= SYNC_NON_REPORT_LIMIT);
+          : kind === "assignment"
+            ? active.assignment >= SYNC_DATA_CONNECTIONS - heavyLimit
+            : active.report + nonReport >= heavyLimit ||
+              (kind === "report"
+                ? active.report >= SYNC_REPORT_LIMIT || reports.has(key!)
+                : nonReport >= SYNC_NON_REPORT_LIMIT) ||
+              (download !== undefined &&
+                (active.archive >= SYNC_NON_REPORT_LIMIT || downloads.has(download)));
       if (busy) {
         observed[kind].busy++;
         const seconds = 2 + Math.floor(Math.random() * 3);
@@ -273,6 +304,11 @@ export function installSyncAdmission(app: FastifyInstance): void {
         registrationMs: 0,
         rootInsideTransaction: 0,
       };
+      if (download !== undefined) {
+        downloads.add(download);
+        archiveLookups.add(ticket);
+        ticket.releaseArchiveLookup = () => archiveLookups.delete(ticket);
+      }
       active[kind]++;
       outstanding.add(ticket);
       observed[kind].maxActive = Math.max(
@@ -288,6 +324,10 @@ export function installSyncAdmission(app: FastifyInstance): void {
         outstanding.delete(ticket);
         active[kind]--;
         if (key) reports.delete(key);
+        if (download !== undefined) {
+          archiveLookups.delete(ticket);
+          downloads.delete(download);
+        }
         tickets.delete(req);
         req.raw.off("aborted", abort);
         reply.raw.off("close", close);

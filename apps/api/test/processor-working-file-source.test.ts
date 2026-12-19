@@ -53,11 +53,28 @@ it.each(["hub", "remote-solver"] as const)(
     type HeldPeer = { response: ServerResponse; closed: Promise<void>; socketClosed: Promise<void> };
     let announceHold: ((peer: HeldPeer) => void) | undefined;
     const peerErrors: unknown[] = [];
+    let releaseDownload!: () => void, sawDownload!: () => void;
+    const downloading = new Promise<void>(r => { sawDownload = r; });
+    const resumeDownload = new Promise<void>(r => { releaseDownload = r; });
     const peer = createServer(async (req, res) => {
       const requestMode = mode;
       const heldReady = announceHold;
       if (requestMode === "hold") announceHold = undefined;
       try {
+        if (role === "hub" && req.url === "/internal/evidence-uploads/download") {
+          expect(req.method).toBe("POST");
+          expect(req.headers.authorization).toBe("Bearer " + processorControlToken);
+          expect(req.headers["x-xfoilfoam-solver-token"]).toBeUndefined();
+          req.resume();
+          sawDownload();
+          await resumeDownload;
+          res.writeHead(200, {
+            "content-type": "application/zstd", "content-length": 512,
+            "x-content-sha256": "1".repeat(64), "x-gcs-generation": "18446744073709551614",
+          });
+          res.end(Buffer.alloc(512));
+          return;
+        }
         hits++;
         expect(req.method).toBe("POST");
         expect(req.headers["accept-encoding"]).toBe("identity");
@@ -131,6 +148,16 @@ it.each(["hub", "remote-solver"] as const)(
         const shutdown = new AbortController();
         const { registerSyncRoutes } = await import("../src/sync-routes");
         await registerSyncRoutes(app);
+        let releaseBodies!: () => void, bothBodies!: () => void, heldBodies = 0;
+        const bodies = new Promise<void>(r => { bothBodies = r; });
+        const resumeBodies = new Promise<void>(r => { releaseBodies = r; });
+        app.addHook("preParsing", async (req, _reply, body) => {
+          if (req.headers["x-fixture-transfer"] === "yes") {
+            if (++heldBodies === 2) bothBodies();
+            await resumeBodies;
+          }
+          return body;
+        });
         const origin = await app.listen({ host: "127.0.0.1", port: 0 });
         const path = role === "hub" ? `/api/sync/v1/progressive-executions/${f.job}/processor-working-files/read` :
           "/internal/processor-working-files/source";
@@ -166,6 +193,48 @@ it.each(["hub", "remote-solver"] as const)(
         }
         try {
           const before = await f.snapshot();
+          if (role === "hub") {
+            // The archive passes the real owner/SQL checks, then waits for
+            // engine headers. Both transfer slots must still be usable.
+            const sync = origin + "/api/sync/v1/";
+            const headers = { "x-xfoilfoam-solver-token": processorFixtureToken };
+            const download = () => fetch(sync + "evidence-uploads/" + f.upload + "/download",
+              { headers, signal: shutdown.signal });
+            const assignment = () => fetch(sync + "progressive-executions?limit=0",
+              { headers, signal: shutdown.signal });
+            const first = await assignment();
+            expect([400, 403]).toContain(first.status);
+            await first.text();
+            const archive = download();
+            const transfers: Promise<Response>[] = [];
+            try {
+              await transferStep("bound archive reached engine", downloading);
+              const duplicate = await download();
+              expect(duplicate.status).toBe(503);
+              expect(await duplicate.json()).toMatchObject({ code: "sync_capacity_busy" });
+              for (let i = 0; i < 2; i++) transfers.push(fetch(sync + "evidence-uploads", {
+                method: "POST", headers: { ...headers, "x-fixture-transfer": "yes", "content-type": "application/json" },
+                body: "{}", signal: shutdown.signal,
+              }));
+              await transferStep("both ordinary transfers admitted", Promise.race([
+                bodies, ...transfers.map(t => t.then(r => { throw Error("premature transfer response " + r.status); })),
+              ]));
+              const concurrent = await assignment();
+              expect(concurrent.status).toBe(first.status);
+              await concurrent.text();
+            } finally {
+              releaseBodies();
+              releaseDownload();
+              await Promise.allSettled(transfers.map(async t => (await t).text()));
+              await archive.catch(() => undefined);
+            }
+            const downloaded = await archive;
+            expect(downloaded.status).toBe(200);
+            expect((await downloaded.arrayBuffer()).byteLength).toBe(512);
+            const next = await download();
+            expect(next.status).toBe(200);
+            await next.arrayBuffer();
+          }
           const noPeer = async (operation: () => Promise<Response>, status: number) => {
             const previous = hits;
             const response = await operation();

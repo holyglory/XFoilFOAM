@@ -11,6 +11,8 @@ import {
   type DB,
 } from "@aerodb/db";
 import { sql } from "drizzle-orm";
+import { setTimeout as delay } from "node:timers/promises";
+import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
@@ -113,6 +115,24 @@ function exactReceipt(
     );
   return r;
 }
+// Only retry read-only requests the hub explicitly rejected *before*
+// admission. Keep the same challenge, source, generation and absolute
+// deadline. Uploads and ambiguous cloud/transport failures stay single-shot.
+async function readMedia(
+  url: string,
+  request: RequestInit & { method: "POST"; body: string; signal: AbortSignal },
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    request.signal.throwIfAborted();
+    const response = await fetch(url, request);
+    if (attempt === 3) return response;
+    const wait = await registeredArchiveAdmissionDelay(response);
+    if (wait === null) return response;
+    await response.body?.cancel();
+    await delay(wait, undefined, { signal: request.signal });
+  }
+}
+
 async function responseReceipt(response: Response) {
   if (!response.ok) {
     await response.body?.cancel();
@@ -135,7 +155,7 @@ export async function readWorkerOriginalMediaCustody(
     );
   originalMediaSource(source);
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
-  const response = await fetch(
+  const response = await readMedia(
     custodyUrl(owner.baseUrl, source) + "/upload/receipt",
     {
       method: "POST",
@@ -260,7 +280,7 @@ export async function verifyWorkerOriginalMediaCustody(
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
   const challengeId = randomUUID(),
     started = Date.now();
-  const response = await fetch(
+  const response = await readMedia(
     custodyUrl(owner.baseUrl, source) + "/upload/verify",
     {
       method: "POST",

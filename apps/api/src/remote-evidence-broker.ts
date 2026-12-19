@@ -1,3 +1,4 @@
+import { beginBoundArchiveStream, syncRequestSignal } from "./sync-admission";
 import {
   resolveProgressiveRemoteEvidence,
   readProgressiveRemoteEvidenceReceipt,
@@ -1296,12 +1297,15 @@ export async function fetchBoundBrokeredEvidenceArchive(
     throw new Error("bound brokered evidence generation was not found");
   if (!env.engineControlPlaneToken)
     throw new Error("engine control-plane token is not configured");
+  beginBoundArchiveStream();
+  const client = syncRequestSignal();
+  const deadline = AbortSignal.timeout(ENGINE_TIMEOUT_MS);
   const response = await fetch(
     `${env.engineUrl}/internal/evidence-uploads/download`,
     {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(ENGINE_TIMEOUT_MS),
+      signal: client ? AbortSignal.any([client, deadline]) : deadline,
       headers: {
         authorization: `Bearer ${env.engineControlPlaneToken}`,
         "content-type": "application/json",
