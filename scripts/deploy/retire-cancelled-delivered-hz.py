@@ -435,7 +435,29 @@ def database(hub):
 
 
 
-def diagnostics_sql(pairs, hub):
+def unstaged_diagnostic_copy_sql():
+    # Discovery only: the complete JSON must still match the Hub's authenticated
+    # original at this exact sequence. Never infer or create an association.
+    return """SELECT reported.sequence seq,reported.content_signature report,NULL::text staged,
+            NULL::text member,NULL::bigint "memberSize",reported.report "reportBody",true "rawUnstaged"
+        FROM progressive_worker_reports reported
+        WHERE reported.sim_job_id=c.id AND h.receipt->'version'='1'::jsonb
+            AND reported.result_payload_hash IS NULL AND reported.archive_bundle_id IS NULL
+            AND reported.archived_at IS NULL AND NOT (reported.report ? 'archivedReport')
+            AND reported.acknowledged_at IS NOT NULL AND reported.assignment_signature=c.signature
+            AND NOT EXISTS (SELECT FROM progressive_worker_evidence_receipts staged
+                WHERE staged.sim_job_id=reported.sim_job_id AND staged.sequence=reported.sequence)
+            AND NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
+                WHERE link.sim_job_id=reported.sim_job_id AND link.sequence=reported.sequence
+                    AND (link.result_attempt_id=a.id OR link.point_content_signature=h.point_content_signature))
+            AND EXISTS (SELECT FROM jsonb_array_elements(reported.report#>'{result,polars}') polar,
+                LATERAL jsonb_array_elements(COALESCE(polar->'points','[]'::jsonb) ||
+                    COALESCE(polar->'attempts','[]'::jsonb)) point
+                WHERE point->>'case_slug'=a.engine_case_slug AND point->'aoa_deg'=to_jsonb(a.aoa_deg))
+        FOR SHARE OF reported NOWAIT"""
+
+
+def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
     """Terminal failures without coefficients get signed report receipts instead of CFD archives."""
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
     if hub:
@@ -505,7 +527,32 @@ def diagnostics_sql(pairs, hub):
     # is Hub-owned inventory and is deliberately absent for a normal worker
     # execution. The worker's exact copy set is proved by its association,
     # report, and staging rows below, then compared with the Hub's returned set.
-    copies_complete = """copies.n>0 AND copies.n=(SELECT count(*) FROM progressive_worker_evidence_attempts link
+    first_association = """EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
+            AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
+    raw_copies, raw_fields, raw_count = "", "", ""
+    raw_guard, report_inventory = "", ""
+    linked_count = "copies.n"
+    if allow_unstaged_diagnostics:
+        raw_copies = " UNION ALL SELECT * FROM (" + unstaged_diagnostic_copy_sql() + ") raw"
+        raw_fields = ',false "rawUnstaged"'
+        raw_count = ',count(*) FILTER (WHERE proof."rawUnstaged") raw_n'
+        linked_count = "(copies.n-copies.raw_n)"
+        report_inventory = """,'reportSequences',(SELECT coalesce(jsonb_agg(expected.sequence
+            ORDER BY expected.sequence),'[]'::jsonb) FROM progressive_worker_reports expected
+            WHERE expected.sim_job_id=c.id AND (expected.result_payload_hash IS NOT NULL
+                OR expected.report->'result' IS DISTINCT FROM 'null'::jsonb))"""
+        # A missing original association is eligible only with an unstaged raw
+        # original and a later terminal, linked, staged and archived anchor.
+        # Missing staging on any existing link remains a hard rejection.
+        raw_anchor = """h.sequence>w.sequence AND h.sequence=(SELECT max(final.sequence)
+                FROM progressive_worker_reports final WHERE final.sim_job_id=c.id)
+            AND EXISTS (SELECT FROM progressive_worker_reports final
+                WHERE final.sim_job_id=c.id AND final.sequence=h.sequence
+                    AND final.stopped_engine_job_id=c.id::text)"""
+        raw_guard = f" AND (copies.raw_n=0 OR ({raw_anchor}))"
+        first_association = f"""({first_association} OR (({raw_anchor})
+            AND EXISTS (SELECT FROM ({unstaged_diagnostic_copy_sql()}) raw WHERE raw.seq=w.sequence)))"""
+    copies_complete = f"""copies.n>0 AND {linked_count}=(SELECT count(*) FROM progressive_worker_evidence_attempts link
             WHERE link.sim_job_id=c.id AND (link.result_attempt_id=a.id
               OR link.point_content_signature=h.point_content_signature))
         AND NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
@@ -518,9 +565,8 @@ def diagnostics_sql(pairs, hub):
               AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature))
         AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
             AND link.sequence=h.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)
-        AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
-            AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
-    worker_associations_complete = """NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
+        AND {first_association}{raw_guard}"""
+    worker_associations_complete = f"""NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
             WHERE link.sim_job_id=c.id AND
               ((link.result_attempt_id=a.id AND link.point_content_signature IS DISTINCT FROM h.point_content_signature)
                OR (link.point_content_signature=h.point_content_signature AND link.result_attempt_id IS DISTINCT FROM a.id)))
@@ -534,8 +580,7 @@ def diagnostics_sql(pairs, hub):
               AND staged.content_signature IS DISTINCT FROM expected.content_signature)
         AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
             AND link.sequence=h.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)
-        AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
-            AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
+        AND {first_association}"""
     v1_candidate = diagnostic_attempt_sql('a', failure="CASE WHEN h.receipt->'version'='1'::jsonb "
                                            "THEN 'material_domain' ELSE h.receipt->>'failureKind' END")
     v1_candidate = f"({v1_candidate}) AND ({worker_associations_complete})"
@@ -546,15 +591,15 @@ def diagnostics_sql(pairs, hub):
             'releasedCell',{released_cell_quarantine_json('a')},
             'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
             'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition',
-            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)))
+            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)){report_inventory})
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence::text=h.receipt->>'sequence'
             AND w.content_signature=h.receipt->>'reportContentSignature'
-        LEFT JOIN LATERAL (SELECT count(*) n,jsonb_agg(proof ORDER BY proof.seq) items FROM (
-            SELECT reported.sequence seq,reported.content_signature report,staged.content_signature staged,
+        LEFT JOIN LATERAL (SELECT count(*) n{raw_count},jsonb_agg(proof ORDER BY proof.seq) items FROM (
+            SELECT * FROM (SELECT reported.sequence seq,reported.content_signature report,staged.content_signature staged,
                 copy_member.report_sha256 member,copy_member.report_byte_size "memberSize",
-                resolve_progressive_report(to_jsonb(reported)) "reportBody"
+                resolve_progressive_report(to_jsonb(reported)) "reportBody"{raw_fields}
             FROM progressive_worker_evidence_attempts link
             JOIN progressive_worker_reports reported ON (reported.sim_job_id,reported.sequence)=(link.sim_job_id,link.sequence)
             JOIN progressive_worker_evidence_receipts staged ON (staged.sim_job_id,staged.sequence)=(link.sim_job_id,link.sequence)
@@ -567,7 +612,7 @@ def diagnostics_sql(pairs, hub):
                 AND copy_bundle.verified_at IS NOT NULL
             WHERE link.sim_job_id=c.id AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature
                 AND reported.acknowledged_at IS NOT NULL AND reported.assignment_signature=c.signature
-            ORDER BY reported.sequence FOR SHARE OF link,reported,staged NOWAIT) proof) copies ON true
+            ORDER BY reported.sequence FOR SHARE OF link,reported,staged NOWAIT) linked{raw_copies}) proof) copies ON true
         WHERE a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
           AND a.cl IS NULL AND a.cd IS NULL AND a.cm IS NULL AND a.evidence_archive_id IS NULL
           AND a.evidence_payload IS NOT NULL AND a.evidence_payload->>'error' IS NOT NULL
@@ -611,7 +656,7 @@ def complete_inventory(points, count, hub):
             and (hub or len({p["remote"] for p in points}) == count))
 
 
-def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None):
+def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None, allow_unstaged_diagnostics=False):
     held = {}
     ready = {}
     interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
@@ -635,7 +680,7 @@ def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=Non
             ready[job][3].append(json.loads(item))
         gaps = [p for p in selected if ready[p[0]][1] != len(ready[p[0]][3])]
         if gaps:
-            for line in query(diagnostics_sql(gaps, hub)):
+            for line in query(diagnostics_sql(gaps, hub, allow_unstaged_diagnostics=allow_unstaged_diagnostics)):
                 job, item = line.split("|", 1)
                 ready[job][3].append(json.loads(item))
     for job, (_, count, _, points, _) in list(ready.items()):
@@ -1209,7 +1254,7 @@ def worker_scope_diagnostic(query, job, signature, expected=None):
     return detail
 
 
-def same_diagnostic_copies(job, local, hub, verified, query):
+def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_diagnostics=False):
     worker_copies = diagnostic_copy_map(local.get("copies"))
     hub_copies = diagnostic_copy_map(hub.get("copies"))
     signed_copies = diagnostic_copy_map(verified.get("copies"))
@@ -1224,9 +1269,19 @@ def same_diagnostic_copies(job, local, hub, verified, query):
         return False
     for sequence, signed in signed_copies.items():
         worker, hub_copy = worker_copies[sequence], hub_copies[sequence]
+        raw = worker.get("rawUnstaged") is True
+        # JSONB retains the full value, not its original serialization. Prove
+        # that whole value against the authenticated original; do not invent
+        # local member hashes, staging receipts or compact-header authority.
+        if raw and not (allow_unstaged_diagnostics and local["diagnostic"]["version"] == 1
+                        and sequence < reported_sequence and local["seq"] < reported_sequence
+                        and worker.get("staged") is None and worker.get("member") is None
+                        and worker.get("memberSize") is None
+                        and same_json(worker.get("reportBody"), signed.get("reportBody"))):
+            return False
         if (worker["report"] != signed["report"] or hub_copy["report"] != signed["report"]
-                or worker.get("staged") != worker["report"]
-                or not same_diagnostic_member(worker, signed)
+                or (not raw and worker.get("staged") != worker["report"])
+                or (not raw and not same_diagnostic_member(worker, signed))
                 or not same_diagnostic_member(hub_copy, signed)
                 or not same_diagnostic_body(signed.get("reportBody"), hub_copy.get("reportBody"), query)
                 or not same_diagnostic_report(job, worker, signed["reportBody"], query)):
@@ -1234,8 +1289,20 @@ def same_diagnostic_copies(job, local, hub, verified, query):
     return True
 
 
-def compare(job, hub, worker, query=None):
+def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
     require(hub[:3] == worker[:3], "installation identity")
+    if allow_unstaged_diagnostics and any(copy.get("rawUnstaged") is True
+            for point in worker[3] for copy in point.get("copies", [])):
+        # Per-point discovery must not hide an extra raw report with different
+        # case coordinates, an empty polar, or otherwise unavailable sources.
+        inventories = [point.get("reportSequences") for point in worker[3]]
+        expected = inventories[0]
+        covered = {copy["seq"] for point in worker[3] for copy in point.get("copies", [])}
+        require(type(expected) is list and 0 < len(expected) <= DIAGNOSTIC_MAX_COPIES
+                and all(type(seq) is int and seq > 0 for seq in expected)
+                and len(expected) == len(set(expected))
+                and all(same_json(expected, inventory) for inventory in inventories)
+                and set(expected) == covered, "unproved worker report copy")
     points = {}
     diagnostic = {}
     for p in hub[3]:
@@ -1280,7 +1347,8 @@ def compare(job, hub, worker, query=None):
                 require(verified is not None
                         and local.get("attempt", {}).get("id") == local["remote"]
                         and same_diagnostic_report(job, local, verified["report"], query)
-                        and same_diagnostic_copies(job, local, signed, verified, query)
+                        and same_diagnostic_copies(job, local, signed, verified, query,
+                                                   allow_unstaged_diagnostics=allow_unstaged_diagnostics)
                         and projection_matches
                         and (verified["point"]["case_slug"], verified["point"]["aoa_deg"]) == key,
                         "v1 diagnostic source or attempt differs")
@@ -2339,7 +2407,7 @@ def retire_interrupted_package(package, expected_plan=None, *, python_module_roo
             query("ROLLBACK")
 
 
-def remote(pairs, hub, proofs, plans, allow_interrupted=False):
+def remote(pairs, hub, proofs, plans, allow_interrupted=False, allow_unstaged_diagnostics=False):
     check_volume()
     apply = plans is not None
     good = {}
@@ -2349,7 +2417,7 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False):
         transaction, = query("SELECT txid_current()::text")
         def lease():
             return query("SELECT txid_current_if_assigned()::text") == [transaction]
-        worker, held = snapshot(query, pairs, False)
+        worker, held = snapshot(query, pairs, False, allow_unstaged_diagnostics=allow_unstaged_diagnostics)
         live = N["in_use"](VOLUME)
         diagnostics = {}
         for job, signature in pairs:
@@ -2368,7 +2436,8 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False):
             try:
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job]])
-                points = compare(job, hub[job], worker[job], query)
+                points = compare(job, hub[job], worker[job], query,
+                                 allow_unstaged_diagnostics=allow_unstaged_diagnostics)
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
                               apply, plans[job] if apply else None, worker[job][4], allow_interrupted)
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
@@ -2392,7 +2461,7 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False):
                   "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}), flush=True)
 
 
-def inspect_group(query, pairs, plans, source, allow_interrupted=False):
+def inspect_group(query, pairs, plans, source, allow_interrupted=False, allow_unstaged_diagnostics=False):
     query("BEGIN")
     try:
         tx, = query("SELECT txid_current()::text")
@@ -2406,7 +2475,7 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False):
         if not selected:
             return {"ok": {}, "held": held}
         require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost hub ownership")
-        args = [selected, ready, cloud, plans, allow_interrupted]
+        args = [selected, ready, cloud, plans, allow_interrupted, allow_unstaged_diagnostics]
         command = N["ssh"]("hz-solver2") + ["ionice -c3 nice -n19 python3 -IB -"]
         proc = subprocess.run(command, input=source + "\nremote(*json.loads(" + repr(encode(args)) + "))\n",
                               text=True, stdout=subprocess.PIPE, timeout=145, check=True)
@@ -2431,8 +2500,11 @@ def controller():
                       help="also authenticate one unreported trailing angle of a cancelled sweep")
     mode.add_argument("--historical-working-files", action="store_true",
                       help="retain historical originals and retire only authenticated duplicate time fields")
+    mode.add_argument("--include-unstaged-diagnostics", action="store_true",
+                      help="prove earlier unlinked raw v1 diagnostics against exact cloud originals and a staged terminal copy")
     args = parser.parse_args()
-    if args.confirm_removed is not None and (args.include_aborted or args.historical_working_files):
+    if args.confirm_removed is not None and (
+            args.include_aborted or args.historical_working_files or args.include_unstaged_diagnostics):
         parser.error("--confirm-removed cannot be combined with a retirement mode")
     values = json.load(sys.stdin)
     require(type(values) is list and all(type(x) is list for x in values), "input")
@@ -2466,7 +2538,8 @@ def controller():
     with database(True) as query:
         batch = 1 if args.include_aborted else 12
         for i in range(0, len(pairs), batch):
-            group = inspect_group(query, pairs[i:i+batch], plans, source, args.include_aborted)
+            group = inspect_group(query, pairs[i:i+batch], plans, source, args.include_aborted,
+                                  args.include_unstaged_diagnostics)
             groups.append(group)
             print(encode(group), flush=True)
     ready = {j: x for group in groups for j, x in group["ok"].items()}
