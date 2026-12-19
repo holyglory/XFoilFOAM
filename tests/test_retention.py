@@ -6649,6 +6649,34 @@ def test_worker_retirement_recovers_only_the_pinned_tree(tmp_path, monkeypatch, 
     assert _retention_snapshot(fence) == before and other.read_bytes() == b"other job"
 
 
+def test_cancelled_compare_diagnostic_is_bounded_and_body_free():
+    import runpy
+
+    m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    point, signed_report, worker_report = "a" * 64, "b" * 64, "c" * 64
+    hub_point = {
+        "diagnostic": {"version": 1}, "point": point, "seq": 3, "report": signed_report,
+        "sourceCase": "condition", "sourceAlpha": 1, "method": "openfoam.rans",
+        "copies": [{"seq": 3, "report": signed_report, "reportBody": {"private": "signed"}}],
+        "verified": {"point": {"case_slug": "condition", "aoa_deg": 1, "method_key": "openfoam.rans"},
+                     "report": {"private": "signed"},
+                     "copies": [{"seq": 3, "report": signed_report, "reportBody": {"private": "signed"}}],
+                     "projection": {"error": "signed"}},
+    }
+    worker_point = {
+        "case": "condition", "alpha": 1, "method": "openfoam.rans", "failure": "material_domain",
+        "point": point, "seq": 3, "reportedSeq": 3, "report": worker_report,
+        "diagnostic": {"version": 1}, "attempt": {"projection": {"error": "worker"}},
+        "copies": [{"seq": 3, "report": worker_report, "staged": "d" * 64,
+                    "reportBody": {"private": "worker"}}],
+    }
+    result = m["compare_diagnostic"]("00000000-0000-0000-0000-000000000001",
+        ["failed", 1, "p", [hub_point], None], ["failed", 1, "p", [worker_point], None], lambda _: [])
+    assert {"copy-signature", "staging-signature", "report-body", "projection-fields"} <= \
+        set(result["mismatches"][0]["categories"])
+    assert "private" not in str(result)
+
+
 def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path, monkeypatch):
     import runpy
     m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))

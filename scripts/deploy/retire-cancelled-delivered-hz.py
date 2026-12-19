@@ -30,6 +30,9 @@ UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 SHA = re.compile(r"[a-f0-9]{64}\Z")
 RELEASE = "cancelled-compute-cloud-custody-v1"
 RELEASED_CELL_MARKER = "released-cell failure quarantined"
+DIAGNOSTIC_MAX_ANGLES = 16
+DIAGNOSTIC_MAX_COPIES = 128
+DIAGNOSTIC_MAX_FIELDS = 64
 STAGE = ".retiring-" + RELEASE
 JOURNAL = STAGE + ".json"
 DIAGNOSTIC_POINT_FIELDS = frozenset("""solver_budget solver_active_seconds case_slug continuation_transient_subdir
@@ -855,6 +858,231 @@ def diagnostic_copy_map(copies):
             return False
         result[sequence] = copy
     return result
+
+
+def diagnostic_short(value):
+    if type(value) is str and SHA.fullmatch(value):
+        return value[:12] + "..." + value[-12:]
+    if type(value) is str and UUID.fullmatch(value):
+        return value[:8] + "..." + value[-8:]
+    if type(value) in (str, int, float, bool) or value is None:
+        return value if type(value) is not str or len(value) <= 128 else value[:125] + "..."
+    return type(value).__name__
+
+
+def diagnostic_copy_summary(copies):
+    if type(copies) is not list:
+        return {"count": 0, "invalid": True, "sequences": [], "members": []}
+    members, invalid = [], False
+    for copy in copies[:DIAGNOSTIC_MAX_COPIES]:
+        if type(copy) is not dict:
+            invalid = True
+            continue
+        sequence = copy.get("seq")
+        if type(sequence) is not int or sequence <= 0:
+            invalid = True
+        members.append({
+            "sequence": sequence if type(sequence) is int else None,
+            "report": diagnostic_short(copy.get("report")),
+            "staged": diagnostic_short(copy.get("staged")),
+            "stagedMatchesReport": copy.get("staged") == copy.get("report")
+                if "staged" in copy else None,
+            "reportBodyPresent": copy.get("reportBody") is not None,
+        })
+    return {"count": len(copies), "invalid": invalid or len(copies) > DIAGNOSTIC_MAX_COPIES,
+            "sequences": [x["sequence"] for x in members], "members": members}
+
+
+def diagnostic_sequence_set(copies):
+    if type(copies) is not list:
+        return set()
+    return {copy["seq"] for copy in copies if type(copy) is dict
+            and type(copy.get("seq")) is int and copy["seq"] > 0}
+
+
+def diagnostic_field_differences(*values):
+    dictionaries = [value for value in values if type(value) is dict]
+    if not dictionaries:
+        return []
+    keys = set().union(*(value.keys() for value in dictionaries))
+    return sorted(key for key in keys
+                  if any(not same_json(value.get(key), dictionaries[0].get(key)) for value in dictionaries[1:]))[
+        :DIAGNOSTIC_MAX_FIELDS]
+
+
+def diagnostic_point_mismatch(job, hub_point, worker_point, query):
+    signed = hub_point
+    verified = signed.get("verified") if type(signed.get("verified")) is dict else {}
+    signed_point = verified.get("point") if type(verified.get("point")) is dict else {}
+    receipt = worker_point.get("diagnostic") if type(worker_point.get("diagnostic")) is dict else {}
+    source_fields = {
+        "case": (worker_point.get("case"), signed.get("sourceCase"), signed_point.get("case_slug")),
+        "alpha": (worker_point.get("alpha"), signed.get("sourceAlpha"), signed_point.get("aoa_deg")),
+        "point": (worker_point.get("point"), signed.get("point"), signed.get("point")),
+        "method": (worker_point.get("method"), signed.get("method"), signed_point.get("method_key")),
+        "failure": (worker_point.get("failure"),
+                    "material_domain" if receipt.get("version") == 1 else receipt.get("failureKind"),
+                    "material_domain" if receipt.get("version") == 1 else receipt.get("failureKind")),
+    }
+    source_differences = [name for name, values in source_fields.items()
+                          if any(not same_json(values[0], value) for value in values[1:])]
+    worker_copies = worker_point.get("copies")
+    hub_copies = signed.get("copies")
+    signed_copies = verified.get("copies")
+    worker_sequences = diagnostic_sequence_set(worker_copies)
+    hub_sequences = diagnostic_sequence_set(hub_copies)
+    signed_sequences = diagnostic_sequence_set(signed_copies)
+    categories = []
+    if len(worker_sequences) != len(worker_copies or []) or len(hub_sequences) != len(hub_copies or []) \
+            or len(signed_sequences) != len(signed_copies or []):
+        categories.append("copy-shape")
+    if worker_sequences != hub_sequences or hub_sequences != signed_sequences:
+        categories.append("copy-membership")
+    signature_differences, staging_differences, body_differences = [], [], []
+    worker_by_sequence = diagnostic_copy_map(worker_copies) or {}
+    hub_by_sequence = diagnostic_copy_map(hub_copies) or {}
+    signed_by_sequence = diagnostic_copy_map(signed_copies) or {}
+    for sequence in sorted(worker_sequences | hub_sequences | signed_sequences)[:DIAGNOSTIC_MAX_COPIES]:
+        worker = worker_by_sequence.get(sequence, {})
+        hub = hub_by_sequence.get(sequence, {})
+        original = signed_by_sequence.get(sequence, {})
+        reports = (worker.get("report"), hub.get("report"), original.get("report"))
+        if any(report != reports[0] for report in reports[1:]):
+            signature_differences.append({"sequence": sequence,
+                                          "worker": diagnostic_short(reports[0]),
+                                          "hub": diagnostic_short(reports[1]),
+                                          "signed": diagnostic_short(reports[2])})
+        if worker.get("staged") != worker.get("report"):
+            staging_differences.append({"sequence": sequence,
+                                        "report": diagnostic_short(worker.get("report")),
+                                        "staged": diagnostic_short(worker.get("staged"))})
+        hub_body_matches = same_json(hub.get("reportBody"), original.get("reportBody"))
+        try:
+            worker_body_matches = same_diagnostic_report(job, worker, original.get("reportBody"), query)
+        except (ValueError, KeyError, TypeError):
+            worker_body_matches = False
+        if not hub_body_matches or not worker_body_matches:
+            body_differences.append({"sequence": sequence, "hubMatchesSigned": hub_body_matches,
+                                     "workerMatchesSigned": worker_body_matches})
+    if signature_differences:
+        categories.append("copy-signature")
+    if staging_differences:
+        categories.append("staging-signature")
+    if body_differences:
+        categories.append("report-body")
+    if source_differences:
+        categories.append("point-source-fields")
+    if worker_point.get("seq") != worker_point.get("reportedSeq") or worker_point.get("seq") != signed.get("seq"):
+        categories.append("sequence")
+    local_projection = worker_point.get("attempt", {}).get("projection") if type(worker_point.get("attempt")) is dict else None
+    signed_projection = signed.get("attempt", {}).get("projection") if type(signed.get("attempt")) is dict else None
+    verified_projection = verified.get("projection")
+    projection_differences = diagnostic_field_differences(local_projection, signed_projection, verified_projection)
+    if projection_differences:
+        categories.append("projection-fields")
+    copy_membership = {
+        "signedCount": len(signed_sequences), "hubCount": len(hub_sequences),
+        "workerCount": len(worker_sequences),
+        "missingOnHub": sorted(signed_sequences - hub_sequences)[:DIAGNOSTIC_MAX_COPIES],
+        "missingOnWorker": sorted(signed_sequences - worker_sequences)[:DIAGNOSTIC_MAX_COPIES],
+        "extraOnHub": sorted(hub_sequences - signed_sequences)[:DIAGNOSTIC_MAX_COPIES],
+        "extraOnWorker": sorted(worker_sequences - signed_sequences)[:DIAGNOSTIC_MAX_COPIES],
+    }
+    if any(copy_membership[key] for key in ("missingOnHub", "missingOnWorker", "extraOnHub", "extraOnWorker")) \
+            and "copy-membership" not in categories:
+        categories.append("copy-membership")
+    return {
+        "point": diagnostic_short(worker_point.get("point")),
+        "sourceFields": {name: [diagnostic_short(value) for value in values] for name, values in source_fields.items()},
+        "categories": sorted(set(categories)),
+        "sequences": {"worker": worker_point.get("seq"), "reported": worker_point.get("reportedSeq"),
+                      "hub": signed.get("seq"), "signedCopies": sorted(signed_sequences)[:DIAGNOSTIC_MAX_COPIES]},
+        "copies": {"worker": diagnostic_copy_summary(worker_copies),
+                   "hub": diagnostic_copy_summary(hub_copies),
+                   "signed": diagnostic_copy_summary(signed_copies)},
+        "copyMembership": copy_membership,
+        "signatureDifferences": signature_differences,
+        "stagingDifferences": staging_differences,
+        "bodyDifferences": body_differences,
+        "projectionFields": projection_differences,
+    }
+
+
+def compare_diagnostic(job, hub, worker, query):
+    signed = {point["point"]: point for point in hub[3] if "diagnostic" in point}
+    mismatches = []
+    for local in worker[3]:
+        if "diagnostic" not in local:
+            continue
+        point = signed.get(local.get("point"))
+        if point is None:
+            mismatches.append({"point": diagnostic_short(local.get("point")),
+                               "categories": ["point-membership"]})
+            continue
+        detail = diagnostic_point_mismatch(job, point, local, query)
+        if detail["categories"]:
+            mismatches.append(detail)
+    return {"kind": "diagnostic-compare", "angles": len([p for p in worker[3] if "diagnostic" in p]),
+            "mismatchCount": len(mismatches), "mismatches": mismatches[:DIAGNOSTIC_MAX_ANGLES]}
+
+
+def worker_scope_diagnostic(query, job, signature, expected=None):
+    short = lambda expr: f"CASE WHEN {expr} IS NULL THEN NULL ELSE left({expr},12)||'...'||right({expr},12) END"
+    sql = f"""WITH chosen(id,signature) AS {selection([[job, signature]])}
+        SELECT jsonb_build_object(
+          'kind','worker-readback',
+          'counts',jsonb_build_object(
+            'completedCases',j.completed_cases,
+            'resultAttempts',(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=c.id),
+            'hubReceipts',(SELECT count(*) FROM progressive_worker_hub_receipts h WHERE h.sim_job_id=c.id),
+            'reports',(SELECT count(*) FROM progressive_worker_reports w WHERE w.sim_job_id=c.id),
+            'staged',(SELECT count(*) FROM progressive_worker_evidence_receipts e WHERE e.sim_job_id=c.id),
+            'associations',(SELECT count(*) FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id),
+            'remoteSources',(SELECT count(*) FROM progressive_remote_report_sources source WHERE source.sim_job_id=c.id)),
+          'angles',coalesce((SELECT jsonb_agg(jsonb_build_object(
+            'attempt',left(a.id::text,8),'result',left(a.result_id::text,8),
+            'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
+            'status',a.status,'source',a.source,'regime',a.regime,'converged',a.converged,
+            'validForPolar',a.valid_for_polar,
+            'failureDisposition',a.evidence_payload->>'failure_disposition',
+            'errorPresent',a.evidence_payload->>'error' IS NOT NULL,
+            'point',{short('h.point_content_signature')},'hubSequence',h.sequence,
+            'receiptSequence',h.receipt->>'sequence',
+            'receiptReport',{short("h.receipt->>'reportContentSignature'")},
+            'reportSequence',w.sequence,'report',{short('w.content_signature')},
+            'acknowledged',w.acknowledged_at IS NOT NULL,
+            'assignmentMatches',w.assignment_signature=c.signature,
+            'staged',{short('staged.content_signature')},
+            'stagingMatches',staged.content_signature=w.content_signature,
+            'associationCount',(SELECT count(*) FROM progressive_worker_evidence_attempts x
+              WHERE x.sim_job_id=c.id AND x.result_attempt_id=a.id AND x.point_content_signature=h.point_content_signature),
+            'pointAssociationCount',(SELECT count(*) FROM progressive_worker_evidence_attempts x
+              WHERE x.sim_job_id=c.id AND x.point_content_signature=h.point_content_signature),
+            'associationSequences',(SELECT coalesce(jsonb_agg(jsonb_build_object(
+              'sequence',x.sequence,'attempt',left(x.result_attempt_id::text,8),'point',{short('x.point_content_signature')})
+              ORDER BY x.sequence),'[]'::jsonb) FROM (
+                SELECT x.sequence,x.result_attempt_id,x.point_content_signature
+                FROM progressive_worker_evidence_attempts x
+                WHERE x.sim_job_id=c.id AND (x.result_attempt_id=a.id OR x.point_content_signature=h.point_content_signature)
+                ORDER BY x.sequence LIMIT {DIAGNOSTIC_MAX_COPIES}) x)
+          ) ORDER BY a.engine_case_slug,a.aoa_deg)
+          FROM result_attempts a
+          LEFT JOIN progressive_worker_hub_receipts h ON h.sim_job_id=a.sim_job_id AND h.result_attempt_id=a.id
+          LEFT JOIN progressive_worker_reports w ON w.sim_job_id=a.sim_job_id
+            AND w.sequence::text=h.receipt->>'sequence' AND w.content_signature=h.receipt->>'reportContentSignature'
+          LEFT JOIN progressive_worker_evidence_receipts staged ON staged.sim_job_id=w.sim_job_id
+            AND staged.sequence=w.sequence
+          WHERE a.sim_job_id=c.id LIMIT {DIAGNOSTIC_MAX_ANGLES}), '[]'::jsonb)
+        )::text
+        FROM chosen c JOIN sim_jobs j ON j.id=c.id"""
+    try:
+        rows = query(sql)
+        detail = json.loads(rows[0]) if rows else {"kind": "worker-readback", "missingJob": True}
+    except (ValueError, KeyError, TypeError):
+        return {"kind": "worker-readback", "queryError": "bounded-read-failed"}
+    if expected:
+        detail["expected"] = expected
+    return detail
 
 
 def same_diagnostic_copies(job, local, hub, verified, query):
@@ -1994,8 +2222,19 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False):
             return query("SELECT txid_current_if_assigned()::text") == [transaction]
         worker, held = snapshot(query, pairs, False)
         live = N["in_use"](VOLUME)
+        diagnostics = {}
         for job, signature in pairs:
             if job not in worker:
+                expected_points = []
+                for point in hub.get(job, [None, None, None, []])[3]:
+                    if "diagnostic" in point:
+                        verified = point.get("verified") if type(point.get("verified")) is dict else {}
+                        expected_points.append({"point": diagnostic_short(point.get("point")),
+                                                "copies": len(verified.get("copies", [])),
+                                                "sequence": point.get("seq")})
+                expected = {"hubAngles": len(hub.get(job, [None, None, None, []])[3]),
+                            "signedPoints": expected_points[:DIAGNOSTIC_MAX_ANGLES]}
+                diagnostics[job] = worker_scope_diagnostic(query, job, signature, expected)
                 continue
             try:
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
@@ -2005,6 +2244,10 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False):
                               apply, plans[job] if apply else None, worker[job][4], allow_interrupted)
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
                 held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
+                try:
+                    diagnostics[job] = compare_diagnostic(job, hub[job], worker[job], query)
+                except (ValueError, KeyError, TypeError, IndexError):
+                    diagnostics[job] = {"kind": "diagnostic-compare", "queryError": "bounded-read-failed"}
                 continue
             if apply:
                 require(query(record_sql(job, info)) == [job], "retirement record mismatch")
@@ -2016,7 +2259,7 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False):
                 confirm_retirement(VOLUME, job, item)
     after = os.statvfs(VOLUME)
     print(encode({"ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
-                  "held": held, "free": after.f_bavail * after.f_frsize,
+                  "held": held, "diagnostics": diagnostics, "free": after.f_bavail * after.f_frsize,
                   "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}), flush=True)
 
 
