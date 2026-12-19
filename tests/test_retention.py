@@ -6989,26 +6989,28 @@ def _cancelled_diagnostic_peer(sql, **options):
             for report in data["reports"]:
                 seq = report["sequence"]
                 anchor = next(p for p in data["reportMembers"] if p["sequence"] == seq)
-                header = {k: report[k] for k in ("version", "executionId", "sequence", "assignmentSignature")}
+                if hub:
+                    sql(f"""SET search_path={schema},public;
+                      INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report,archive_bundle_id,archived_at)
+                        VALUES('{job}',{seq},'{anchor['reportSignature']}',{literal(report)},'{bundle_id}',now());
+                      INSERT INTO progressive_report_archive_members(bundle_id,source_kind,sim_job_id,sequence,member_kind,
+                        content_signature,report_sha256,report_byte_size) VALUES('{bundle_id}','{source_kind}','{job}',{seq},'report',
+                        '{anchor['reportSignature']}','{anchor['member']}',{anchor['memberSize']});
+                      INSERT INTO progressive_remote_report_inventories(sim_job_id,sequence,report_content_signature,inventory_signature,source_count)
+                        VALUES('{job}',{seq},'{anchor['reportSignature']}','{'f' * 64}',{len(report['result']['polars'][0]['attempts'])});""")
                 sql(f"""SET search_path={schema},public;
-                  INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report,archive_bundle_id,archived_at)
-                    VALUES('{job}',{seq},'{anchor['reportSignature']}',{literal(header)},'{bundle_id}',now());
-                  INSERT INTO progressive_report_archive_members(bundle_id,source_kind,sim_job_id,sequence,member_kind,
-                    content_signature,report_sha256,report_byte_size) VALUES('{bundle_id}','{source_kind}','{job}',{seq},'report',
-                    '{anchor['reportSignature']}','{anchor['member']}',{anchor['memberSize']});
-                  INSERT INTO progressive_remote_report_inventories(sim_job_id,sequence,report_content_signature,inventory_signature,source_count)
-                    VALUES('{job}',{seq},'{anchor['reportSignature']}','{'f' * 64}',{len(report['result']['polars'][0]['attempts'])});
                   INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
                     VALUES('{job}',{seq},'{anchor['reportSignature']}',{literal(report)},now());
                   INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
                     VALUES('{job}',{seq},'{anchor['reportSignature']}');""")
                 # Sources repeat in subsequent reports; sequence alone never
                 # identifies an angle or proves receipt-to-attempt concordance.
-                angles = {p["aoa_deg"] for p in report["result"]["polars"][0]["attempts"]}
-                for p in (p for p in data["points"] if p["point"]["aoa_deg"] in angles):
-                    sql(f"""SET search_path={schema},public;
-                      INSERT INTO progressive_remote_report_sources(sim_job_id,sequence,point_content_signature,aoa_deg,case_slug)
-                      VALUES('{job}',{seq},'{p['signature']}',{p['point']['aoa_deg']},'condition');""")
+                if hub:
+                    angles = {p["aoa_deg"] for p in report["result"]["polars"][0]["attempts"]}
+                    for p in (p for p in data["points"] if p["point"]["aoa_deg"] in angles):
+                        sql(f"""SET search_path={schema},public;
+                          INSERT INTO progressive_remote_report_sources(sim_job_id,sequence,point_content_signature,aoa_deg,case_slug)
+                          VALUES('{job}',{seq},'{p['signature']}',{p['point']['aoa_deg']},'condition');""")
             for p in data["points"]:
                 attempt, result = str(uuid.uuid4()), str(uuid.uuid4())
                 point = p["point"]
@@ -7032,9 +7034,10 @@ def _cancelled_diagnostic_peer(sql, **options):
                     VALUES('{attempt}','{result}','{airfoil}','{bc}',{point['aoa_deg']},'{job}','{job}',
                       'condition','openfoam.rans','failed','queued','rans',true,false,
                       'isolated material-domain rejection',{literal(p['payload'])}{warning_values});""")
+                diagnostic_receipt = f"""INSERT INTO progressive_remote_diagnostic_receipts(sim_job_id,sequence,point_content_signature,receipt)
+                    VALUES('{job}',{p['sequence']},'{p['signature']}',{literal(p['receipt'])});""" if hub else ""
                 sql(f"""SET search_path={schema},public;
-                  INSERT INTO progressive_remote_diagnostic_receipts(sim_job_id,sequence,point_content_signature,receipt)
-                    VALUES('{job}',{p['sequence']},'{p['signature']}',{literal(p['receipt'])});
+                  {diagnostic_receipt}
                   INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
                     VALUES('{job}',{p['sequence']},'{attempt}','{p['signature']}');
                   INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
@@ -7184,6 +7187,12 @@ def cancelled_released_cell_contract(obsolete_attempt_database):
 
 def _cancelled_pattern_points(peer, compacted=False):
     job = peer["data"]["job"]
+    expected_sources = sum(len(report["result"]["polars"][0]["attempts"])
+                           for report in peer["data"]["reports"])
+    assert peer["sql"](f"SELECT count(*) FROM {peer['schemas'][0]}.progressive_remote_report_sources") == str(expected_sources)
+    assert peer["sql"](f"SELECT count(*) FROM {peer['schemas'][1]}.progressive_remote_report_sources") == "0"
+    assert "progressive_remote_report_sources" in peer["module"]["diagnostics_sql"](peer["pairs"], True)
+    assert "progressive_remote_report_sources" not in peer["module"]["diagnostics_sql"](peer["pairs"], False)
     with _cancelled_diagnostic_transaction(peer, False, peer["compact"] if compacted else "") as query:
         worker, held = peer["module"]["snapshot"](query, peer["pairs"], False)
         assert held == {}
@@ -7204,6 +7213,7 @@ def test_cancelled_v1_repeated_sequence_keeps_every_proof(cancelled_replay_contr
         assert repeated["seq"] == repeated["reportedSeq"] == expected[0]
         assert [p["seq"] for p in repeated["copies"]] == expected
         proof = next(p for p in peer["hub"][peer["data"]["job"]][3] if p["point"] == repeated["point"])
+        assert [p["seq"] for p in proof["copies"]] == expected
         assert [p["seq"] for p in proof["verified"]["copies"]] == expected
         assert proof["attempt"]["id"] and repeated["attempt"]["id"]
     contract = SimpleNamespace(module=peer["module"], data=peer["data"], points=points, count=8)
@@ -7309,6 +7319,56 @@ def test_cancelled_v1_repeated_sequence_refuses_incomplete_or_different_copies(c
                 peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
         else:
             assert worker == {} and set(held) == {job}
+
+
+@pytest.mark.parametrize("fault", [
+    "hub-source", "hub-member", "hub-body", "worker-link", "worker-staged", "worker-body",
+    "worker-receipt-sequence",
+])
+def test_cancelled_v1_split_scope_requires_every_hub_and_worker_copy_member(cancelled_replay_contract, fault):
+    peer = cancelled_replay_contract
+    job = peer["data"]["job"]
+    point = peer["data"]["points"][0]
+    sequence = point["sequence"] + 1
+    if fault == "hub-source":
+        change = (f"DELETE FROM progressive_remote_report_sources WHERE sequence={sequence} "
+                  f"AND point_content_signature='{point['signature']}'")
+    elif fault == "hub-member":
+        change = f"DELETE FROM progressive_report_archive_members WHERE sequence={sequence}"
+    elif fault == "hub-body":
+        change = (f"UPDATE progressive_remote_reports SET report=report||'{{\"changed\":true}}'::jsonb "
+                  f"WHERE sequence={sequence}")
+    elif fault == "worker-link":
+        change = (f"DELETE FROM progressive_worker_evidence_attempts WHERE sequence={sequence} "
+                  f"AND point_content_signature='{point['signature']}'")
+    elif fault == "worker-staged":
+        change = f"UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('d',64) WHERE sequence={sequence}"
+    elif fault == "worker-receipt-sequence":
+        change = (f"UPDATE progressive_worker_hub_receipts SET sequence={sequence} "
+                  f"WHERE point_content_signature='{point['signature']}'")
+    else:
+        change = (f"UPDATE progressive_worker_reports SET report=report||'{{\"changed\":true}}'::jsonb "
+                  f"WHERE sequence={sequence}")
+
+    if fault.startswith("hub-"):
+        with _cancelled_diagnostic_transaction(peer, True, change) as hub_query:
+            hub, hub_held = peer["module"]["snapshot"](hub_query, peer["pairs"], True)
+            if hub_held:
+                assert hub == {} and set(hub_held) == {job}
+                return
+            with _cancelled_diagnostic_transaction(peer, False) as worker_query:
+                worker, worker_held = peer["module"]["snapshot"](worker_query, peer["pairs"], False)
+                assert worker_held == {}
+                with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+                    peer["module"]["compare"](job, hub[job], worker[job], worker_query)
+    else:
+        with _cancelled_diagnostic_transaction(peer, False, change) as worker_query:
+            worker, worker_held = peer["module"]["snapshot"](worker_query, peer["pairs"], False)
+            if worker_held:
+                assert worker == {} and set(worker_held) == {job}
+                return
+            with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+                peer["module"]["compare"](job, peer["hub"][job], worker[job], worker_query)
 
 
 @pytest.mark.parametrize("fault", ["mesh", "point"])
