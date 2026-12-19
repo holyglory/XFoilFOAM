@@ -51,6 +51,43 @@ const verifySchema = z
   })
   .strict();
 const prefix = "worker-original-media/v1";
+const putSqlStates = new Set([
+  "57014",
+  "55P03",
+  "40P01",
+  "40001",
+  "53300",
+  "08001",
+  "08003",
+  "08006",
+]);
+const putHttpStatuses = new Set([
+  404, 408, 409, 412, 413, 429, 500, 502, 503, 504,
+]);
+function putFailureCode(error: unknown) {
+  const safe: { sqlState?: string; httpStatus?: number } = {};
+  // Database adapters may wrap the driver's error. Inspect codes only, to a
+  // fixed depth; never hand an Error (or its cause) to the logger.
+  for (
+    let depth = 0;
+    depth < 3 && error && typeof error === "object";
+    depth++
+  ) {
+    const e = error as {
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      cause?: unknown;
+    };
+    const status = e.statusCode ?? e.status ?? e.code;
+    if (typeof e.code === "string" && putSqlStates.has(e.code))
+      safe.sqlState ??= e.code;
+    if (typeof status === "number" && putHttpStatuses.has(status))
+      safe.httpStatus ??= status;
+    error = e.cause;
+  }
+  return safe;
+}
 const wireObject = (o: StoredResultMediaObject): OriginalMediaObject => ({
   ...o,
   verifiedAt: o.verifiedAt.toISOString(),
@@ -284,12 +321,15 @@ export async function registerOriginalMediaCustodyRoutes(
           });
         }
         let directory: string | undefined;
+        let stage: "prepare" | "lookup" | "body" | "store" | "locked" =
+          "prepare";
         try {
           const prepared = await prepareOriginalMediaCustody(
             access.db,
             owner,
             source,
           );
+          stage = "lookup";
           const prior = await readOriginalMediaCustody(
             access.db,
             owner,
@@ -300,6 +340,7 @@ export async function registerOriginalMediaCustodyRoutes(
             throw new OriginalMediaCustodyConflict(
               "Original media source changed",
             );
+          stage = "body";
           await stagingSpace(source.byteSize);
           directory = await mkdtemp(join(tmpdir(), "original-media-custody-"));
           const path = join(directory, "original");
@@ -331,6 +372,7 @@ export async function registerOriginalMediaCustodyRoutes(
             throw new OriginalMediaCustodyConflict(
               "Original media differs from its declared bytes",
             );
+          stage = "store";
           const storage = store();
           const object = await withMediaRequest(req, reply, (signal) =>
             prior
@@ -346,11 +388,19 @@ export async function registerOriginalMediaCustodyRoutes(
                   signal,
                 }),
           );
+          stage = "locked";
           const receipt = await locked(owner, source, prepared, (db) =>
             recordOriginalMediaCustody(db, owner, source, wireObject(object)),
           );
           return reply.send({ ...receipt, object: wireObject(object) });
         } catch (error) {
+          // Use the app logger to avoid a request child logger's identity fields.
+          // Never serialize the error, message, request, source or cloud object.
+          app.log.warn({
+            event: "original_media_put_failed",
+            stage,
+            ...putFailureCode(error),
+          });
           return fail(reply, error);
         } finally {
           if (directory) await rm(directory, { recursive: true, force: true });

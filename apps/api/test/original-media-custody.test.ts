@@ -43,6 +43,16 @@ import { retireNextWorkerJob } from "../../sweeper/src/worker-retirement";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
 import { installSyncAdmission } from "../src/sync-admission";
+import { CRC32C } from "@google-cloud/storage";
+import { archiveProgressiveReportBatch } from "../../sweeper/src/progressive-report-archive-service";
+import {
+  readProgressiveReportArchiveText,
+  verifyProgressiveReportArchive,
+  type ProgressiveReportArchiveReadIdentity,
+} from "@aerodb/db/progressive-report-archive";
+import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
+import { prepareOriginalMediaCustody } from "@aerodb/db/original-media-custody";
+import * as remoteReport from "@aerodb/db/progressive-remote-report";
 
 const client = createClient({ max: 1 });
 const sha = (bytes: string | Buffer) =>
@@ -52,9 +62,60 @@ beforeAll(() =>
 );
 afterAll(() => client.sql.end());
 afterEach(() => {
+  installProgressiveReportArchiveReader(null);
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
+
+/** Real archive/compact-header SQL and decoder; only cloud transport is local. */
+async function archivedCustodyReport(f: ArchiveFixture) {
+  const objects = new Map<string, Buffer>();
+  expect(
+    await archiveProgressiveReportBatch(
+      f.db,
+      "remote",
+      f.executionId,
+      async (path, local) => {
+        const bytes = await readFile(path);
+        const crc = new CRC32C();
+        crc.update(bytes);
+        const identity = {
+          bucket: "isolated-custody-reports",
+          objectKey: local.sha256 + ".jsonl.gz",
+          generation: "9007199254740993123",
+          mimeType: "application/gzip",
+          compression: "gzip",
+          archiveFormat: "jsonl",
+          storedSha256: local.sha256,
+          storedByteSize: local.byteSize,
+          crc32c: crc.toString(),
+          verifiedAt: new Date(),
+        };
+        await verifyProgressiveReportArchive(Readable.from([bytes]), identity);
+        objects.set(identity.objectKey, bytes);
+        return identity;
+      },
+    ),
+  ).toBe(f.reports.length);
+  const state = {
+    fail: false,
+    delayMs: 0,
+    gate: undefined as Promise<void> | undefined,
+  };
+  const entered = deferred();
+  const read = vi.fn(async (identity: ProgressiveReportArchiveReadIdentity) => {
+    entered.resolve();
+    await state.gate;
+    if (state.delayMs) await delay(state.delayMs);
+    if (state.fail) throw Error("disposable cold report read failure");
+    return readProgressiveReportArchiveText(
+      Readable.from([objects.get(identity.objectKey)!]),
+      identity,
+    );
+  });
+  installProgressiveReportArchiveReader({ read }, { timeoutMs: 30_000 });
+  return { read, state, entered };
+}
 
 async function fixture(
   f: ArchiveFixture,
@@ -971,7 +1032,7 @@ it("reserves the byte budget before dispatch and stops after a failed PUT withou
   );
 }, 120_000);
 
-it("keeps all eight original media separate from scaled public media, strictly replays, freshly verifies and restores without worker files", async () => {
+it("coalesces one immutable report proof for eight originals, strictly replays, freshly verifies and restores without worker files", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(
     client,
@@ -980,6 +1041,47 @@ it("keeps all eight original media separate from scaled public media, strictly r
       const x = await fixture(f);
       const root = await mkdtemp(join(tmpdir(), "original-media-worker-test-"));
       try {
+        const archive = await archivedCustodyReport(f);
+        const validations = vi.spyOn(
+          remoteReport,
+          "validateStoredProgressiveReport",
+        );
+        const gate = deferred();
+        archive.state.gate = gate.promise;
+        const preparing = Promise.all(
+          x.sources.map((s) =>
+            prepareOriginalMediaCustody(
+              x.db,
+              {
+                id: s.solverId,
+                instanceId: x.instance,
+                authTokenHash: sha(x.token),
+              },
+              s,
+            ),
+          ),
+        );
+        await archive.entered.promise;
+        gate.resolve();
+        const prepared = await preparing;
+        expect(archive.read).toHaveBeenCalledTimes(1);
+        expect(validations).toHaveBeenCalledTimes(1);
+        for (const p of prepared) {
+          expect(p.proof).toBe(prepared[0]!.proof);
+          expect(Object.isFrozen(p.proof)).toBe(true);
+          expect(Object.isFrozen(p.proof.report)).toBe(true);
+          expect(Object.isFrozen(p.proof.storage.member!.identity)).toBe(true);
+          expect(Object.keys(p.proof)).toEqual([
+            "report",
+            "signature",
+            "storage",
+          ]);
+          expect(Object.keys(p.proof.report)).toEqual([
+            "executionId",
+            "sequence",
+          ]);
+          expect(Buffer.byteLength(JSON.stringify(p.proof))).toBeLessThan(8192);
+        }
         const before = await archiveSnapshot(f);
         const publicBefore = [
           ...(await x.db
@@ -1012,7 +1114,19 @@ it("keeps all eight original media separate from scaled public media, strictly r
           expect(receipt.source).toEqual(source);
           expect(receipt.object.generation).toBe(x.cloud.generation);
           receipts.push(receipt);
+          const acknowledged = await x.uploadReceipt(source);
+          expect(acknowledged.status).toBe(200);
+          expect((await acknowledged.json()).sourceSha256).toBe(
+            receipt.sourceSha256,
+          );
+          const challengeId = randomUUID();
+          const readback = await x.uploadVerify(receipt, { challengeId });
+          expect(readback.status).toBe(200);
+          expect((await readback.json()).challengeId).toBe(challengeId);
         }
+        expect(archive.read).toHaveBeenCalledTimes(1);
+        expect(validations).toHaveBeenCalledTimes(1);
+        expect(x.cloud.state.reads).toBe(16); // PUT readback + fresh challenge for each original.
         expect(x.cloud.objects.size).toBe(8);
         await rm(root, { recursive: true, force: true });
         const first = receipts[0]!;
@@ -1099,9 +1213,91 @@ it("keeps all eight original media separate from scaled public media, strictly r
         );
         expect(count!.n).toBe(8);
         expect(x.cloud.pins.every((g) => g === x.cloud.generation)).toBe(true);
+        expect(archive.read).toHaveBeenCalledTimes(1);
+        expect(validations).toHaveBeenCalledTimes(1);
       } finally {
         await x.app.close();
         await rm(root, { recursive: true, force: true });
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 120_000);
+
+it("expires proof, evicts failed preparations and refuses changed report storage and point sources", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const x = await fixture(f);
+      try {
+        const archive = await archivedCustodyReport(f);
+        const source = x.sources[0]!;
+        const uploaded = await x.put(source, x.originals.bytes[0]);
+        expect(uploaded.status).toBe(200);
+        await uploaded.body?.cancel();
+        expect(archive.read).toHaveBeenCalledTimes(1);
+        const check = async (status: number) => {
+          const response = await x.uploadReceipt(source);
+          expect(response.status).toBe(status);
+          await response.body?.cancel();
+        };
+        await check(200);
+        expect(archive.read).toHaveBeenCalledTimes(1);
+        const now = performance.now.bind(performance);
+        let offset = 120_001;
+        vi.spyOn(performance, "now").mockImplementation(() => now() + offset);
+        archive.state.fail = true;
+        await check(503);
+        expect(archive.read).toHaveBeenCalledTimes(2);
+        archive.state.fail = false;
+        await check(200);
+        expect(archive.read).toHaveBeenCalledTimes(3);
+        // Replacing even an identical header changes its physical row identity.
+        await x.db
+          .execute(sql`UPDATE progressive_remote_reports SET report=report
+        WHERE sim_job_id=${source.executionId}::uuid AND sequence=${source.sequence}`);
+        await check(409);
+        expect(archive.read).toHaveBeenCalledTimes(3);
+        await check(200);
+        expect(archive.read).toHaveBeenCalledTimes(4);
+        // A warm proof cannot replace the exact live point-source lookup.
+        await x.db.execute(sql`DELETE FROM progressive_remote_report_sources
+        WHERE sim_job_id=${source.executionId}::uuid AND sequence=${source.sequence}
+          AND point_content_signature=${source.pointSignature}`);
+        await x.db.execute(sql`INSERT INTO progressive_remote_report_sources
+        (sim_job_id,sequence,point_content_signature,aoa_deg,case_slug)
+        VALUES(${source.executionId}::uuid,${source.sequence},${source.pointSignature},${source.aoaDeg},'different-case')`);
+        await check(409);
+        expect(archive.read).toHaveBeenCalledTimes(4);
+        await x.db.execute(sql`DELETE FROM progressive_remote_report_sources
+        WHERE sim_job_id=${source.executionId}::uuid AND sequence=${source.sequence}
+          AND point_content_signature=${source.pointSignature}`);
+        await x.db.execute(sql`INSERT INTO progressive_remote_report_sources
+        (sim_job_id,sequence,point_content_signature,aoa_deg,case_slug)
+        VALUES(${source.executionId}::uuid,${source.sequence},${source.pointSignature},${source.aoaDeg},${source.caseSlug})`);
+        await check(200);
+        expect(archive.read).toHaveBeenCalledTimes(5);
+        // Reuse is also scoped to this DB handle; a separate transaction prepares
+        // its own proof, without storing authorization or decoded report bodies.
+        await x.db.transaction(async (tx) => {
+          await prepareOriginalMediaCustody(
+            tx as unknown as DB,
+            {
+              id: source.solverId,
+              instanceId: x.instance,
+              authTokenHash: sha(x.token),
+            },
+            source,
+          );
+        });
+        expect(archive.read).toHaveBeenCalledTimes(6);
+        offset += 120_001;
+        await check(200);
+        expect(archive.read).toHaveBeenCalledTimes(7);
+      } finally {
+        await x.app.close();
       }
     },
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
@@ -1119,6 +1315,12 @@ it("uploads and freshly verifies through the real worker client using only its e
       const root = await mkdtemp(join(tmpdir(), "original-media-client-test-"));
       try {
         await configureWorker(x, [source]);
+        const archive = await archivedCustodyReport(f);
+        const now = performance.now.bind(performance);
+        let clockOffset = 0;
+        vi.spyOn(performance, "now").mockImplementation(
+          () => now() + clockOffset,
+        );
         // Production HZ exposes the existing authenticated evidence push lane
         // to the registered worker, while fetch permission remains disabled.
         x.state.fetch = false;
@@ -1237,8 +1439,22 @@ it("uploads and freshly verifies through the real worker client using only its e
         });
         expect(unauthorized.status).toBe(401);
         await unauthorized.body?.cancel();
-        const acknowledged = await readWorkerOriginalMediaCustody(x.db, source);
+        // Expire only immutable proof reuse. A real slow cold archive read must
+        // outlast the former ten-second receipt timeout and still succeed.
+        clockOffset += 120_001;
+        archive.state.delayMs = 16_000;
+        const receiptStarted = Date.now();
+        const acknowledged = await readWorkerOriginalMediaCustody(
+          x.db,
+          source,
+          AbortSignal.timeout(45_000),
+        );
+        expect(Date.now() - receiptStarted).toBeGreaterThanOrEqual(15_500);
+        archive.state.delayMs = 0;
         expect(acknowledged.sourceSha256).toBe(receipt.sourceSha256);
+        await expect(
+          readWorkerOriginalMediaCustody(x.db, source, AbortSignal.abort()),
+        ).rejects.toThrow();
         const fresh = await verifyWorkerOriginalMediaCustody(x.db, receipt);
         expect(fresh.object.generation).toBe(receipt.object.generation);
         expect(fresh.challengeId).toMatch(/^[a-f0-9-]{36}$/);
@@ -1769,12 +1985,19 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
       const x = await fixture(f),
         source = x.sources[0]!;
       try {
+        const warnings = vi.spyOn(x.app.log, "warn");
+        const logged = (stage: string, codes: Record<string, unknown> = {}) => {
+          expect(warnings.mock.lastCall).toEqual([
+            { event: "original_media_put_failed", stage, ...codes },
+          ]);
+        };
         await x.db.execute(
           sql`UPDATE calculation_epochs SET current=false WHERE id=${x.envelope.scope.epochId}::uuid`,
         );
         const old = await x.put(source, x.originals.bytes[0]);
         expect(old.status).toBe(409);
         await old.body?.cancel();
+        logged("prepare");
         expect(x.cloud.state.uploads).toBe(0);
         await x.db.execute(
           sql`UPDATE calculation_epochs SET current=true WHERE id=${x.envelope.scope.epochId}::uuid`,
@@ -1785,6 +2008,7 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
         );
         expect(corruptSource.status).toBe(409);
         await corruptSource.body?.cancel();
+        logged("body");
         const oversized = await fetch(x.url(source), {
           method: "PUT",
           headers: {
@@ -1802,6 +2026,44 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
         const uploaded = await x.put(source, x.originals.bytes[0]);
         expect(uploaded.status).toBe(200);
         const receipt = (await uploaded.json()) as OriginalMediaCustodyReceipt;
+        const changed = await x.put(
+          { ...source, path: source.path + ".different" },
+          x.originals.bytes[0],
+        );
+        expect(changed.status).toBe(409);
+        await changed.body?.cancel();
+        logged("lookup");
+        const storeRead = vi.spyOn(
+          ResultMediaObjectStore.prototype,
+          "verifyObject",
+        );
+        for (const [error, codes] of [
+          [
+            Object.assign(Error("private-message-and-secret"), {
+              statusCode: 503,
+              cause: Object.assign(Error("private-query"), { code: "57014" }),
+              body: { token: "never-log-this" },
+              objectKey: source.path,
+            }),
+            { sqlState: "57014", httpStatus: 503 },
+          ],
+          [
+            Object.assign(Error("private-message-and-secret"), {
+              code: "secret-not-a-code",
+              statusCode: 418,
+            }),
+            {},
+          ],
+        ] as const) {
+          storeRead.mockRejectedValueOnce(error);
+          const failed = await x.put(source, x.originals.bytes[0]);
+          expect(failed.status).toBe(503);
+          expect(await failed.json()).toEqual({
+            error: "Original media custody or exact cloud verification failed",
+          });
+          logged("store", codes);
+        }
+        storeRead.mockRestore();
         for (const mode of ["failTail", "corrupt"] as const) {
           x.cloud.state[mode] = true;
           const invalid = await x.verify(receipt);
@@ -1814,6 +2076,7 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
         const lost = await x.put(source, x.originals.bytes[0]);
         expect(lost.status).toBe(503);
         await lost.body?.cancel();
+        logged("store", { httpStatus: 404 });
         expect(x.cloud.state.uploads).toBe(1);
         stored.metadata.generation = receipt.object.generation;
         x.cloud.state.afterRead = async () => {
@@ -1827,6 +2090,19 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
         x.cloud.state.afterRead = undefined;
         await x.db.execute(
           sql`UPDATE registered_remote_solvers SET revoked_at=NULL WHERE id=${source.solverId}::uuid`,
+        );
+        x.cloud.state.afterRead = async () => {
+          await x.db.execute(
+            sql`UPDATE calculation_epochs SET current=false WHERE id=${x.envelope.scope.epochId}::uuid`,
+          );
+        };
+        const changedDuringPut = await x.put(source, x.originals.bytes[0]);
+        expect(changedDuringPut.status).toBe(409);
+        await changedDuringPut.body?.cancel();
+        logged("locked");
+        x.cloud.state.afterRead = undefined;
+        await x.db.execute(
+          sql`UPDATE calculation_epochs SET current=true WHERE id=${x.envelope.scope.epochId}::uuid`,
         );
         const recovered = await x.verify(receipt);
         expect(recovered.status).toBe(200);
